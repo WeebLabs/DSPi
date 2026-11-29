@@ -7,8 +7,9 @@
  * Bernstein's work, djbfft, available at http://cr.yp.to/djbfft.html
  *
  * This file is part of a52dec, a free ATSC A-52 stream decoder.
- * Modified for DSPi (2026-10-22): const generated tables (imdct_tables.h),
- * static FFT scratch instead of 1 KB stack buffers, no djbfft, A52_HOT.
+ * Modified for DSPi (2026-10-22, 2026-11-29): const generated tables
+ * (imdct_tables.h), static FFT scratch instead of 1 KB stack buffers, no
+ * djbfft, A52_HOT / A52_HOT_BLOCK placement.
  * See http://liba52.sourceforge.net/ for updates.
  *
  * a52dec is free software; you can redistribute it and/or modify
@@ -211,7 +212,8 @@ static void ifft32 (complex_t * buf)
     ifft_pass (buf, roots32, 8);
 }
 
-A52_HOT
+/* Only a52_imdct_256 calls this, so it shares that placement. */
+A52_HOT_BLOCK
 static void ifft64_c (complex_t * buf)
 {
     ifft32 (buf);
@@ -271,7 +273,7 @@ void a52_imdct_512 (sample_t * data, sample_t * delay, sample_t bias)
     }
 }
 
-A52_HOT
+A52_HOT_BLOCK
 void a52_imdct_256 (sample_t * data, sample_t * delay, sample_t bias)
 {
     int i, k;

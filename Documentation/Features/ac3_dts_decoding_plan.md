@@ -1,6 +1,6 @@
 # DSPi AC-3 / DTS Bitstream Decoding Plan
 
-*Version 0.5, 2026-10-22. Phases 0 to 3 implemented on branch `ac3-dts-decode`; host-verified and smoke-tested on hardware without an AC-3 source. RP2350 only. Protocol in `ac3_decoding_spec.md`.*
+*Version 0.6, 2026-11-29. Phases 0 to 3 implemented on branch `ac3-dts-decode`; host-verified and smoke-tested on hardware without an AC-3 source. RP2350 only. Protocol in `ac3_decoding_spec.md`. Version 0.6 narrows DTS to 512-sample frames (IEC 61937 type I and raw DTS CD streams) and corrects the DTS delay.*
 
 This document records the practicality assessment, the cost estimates and the phased plan for decoding AC-3 and DTS core bitstreams received on the S/PDIF input. It is a plan, not a protocol specification. Command byte layouts, notify packet formats and preset fields are decided in Phase 3 and will be written into a separate spec at that point.
 
@@ -8,7 +8,7 @@ This document records the practicality assessment, the cost estimates and the ph
 
 ## 1. Summary
 
-AC-3 decoding is practical on RP2350. The estimated cost is 7 to 12 % of core 0 at 307.2 MHz and about 20 KB of new RAM. DTS core decoding is feasible but costs roughly twice the CPU and three times the RAM, so it follows AC-3. RP2040 is excluded. It has no FPU and about 45 KB of free RAM, and core 0 already runs the Q28 pipeline sample by sample.
+AC-3 decoding is practical on RP2350. The estimated cost is 7 to 12 % of core 0 at 307.2 MHz and about 20 KB of new RAM. DTS core decoding is feasible but costs roughly twice the CPU and three times the RAM, so it follows AC-3. DTS support is limited to 512-sample frames, which covers DVD, DTS CD and the core a Blu-ray player sends over optical. RP2040 is excluded. It has no FPU and about 45 KB of free RAM, and core 0 already runs the Q28 pipeline sample by sample.
 
 The decoder runs as sliced background work on core 0's main loop, the same way the spectrum analyser FFT does. Decoded 5.1 audio enters the pipeline as six ordinary input channels with a fixed delay anchored to the IEC 61937 burst start. The receiver, the soft VCXO and the output path are untouched.
 
@@ -23,13 +23,25 @@ A bitstream on S/PDIF is an IEC 61937 data burst. The carrier is an ordinary two
 | 0 (left) | Pa | 0xF872 |
 | 1 (right) | Pb | 0x4E1F |
 | 2 (left) | Pc | burst info; bits 4:0 = data type, bit 7 = error flag |
-| 3 (right) | Pd | payload length in bits (AC-3) or bytes (DTS) |
+| 3 (right) | Pd | payload length in bits, for AC-3 and DTS core alike |
 
-Relevant data types are 1 (AC-3), 11 (DTS type I, 512-sample burst), 12 (DTS type II, 1024), 13 (DTS type III, 2048), 0 (null) and 3 (pause). Bursts repeat at exactly the frame length in carrier samples, so an AC-3 burst repeats every 1536 frames and the payload occupies the first part of each period, with zero stuffing after it. At 640 kbps the AC-3 payload is 2560 bytes, which is about 42 % of the period.
+Relevant data types are 1 (AC-3), 11 (DTS type I, 512-sample burst), 0 (null) and 3 (pause). DTS types II and III (data types 12 and 13, 1024 and 2048-sample bursts) are not supported and stay muted. They are long-frame, low-bitrate modes that DVD, DTS CD and Blu-ray core streams do not use. Bursts repeat at exactly the frame length in carrier samples, so an AC-3 burst repeats every 1536 frames and the payload occupies the first part of each period, with zero stuffing after it. At 640 kbps the AC-3 payload is 2560 bytes, which is about 42 % of the period.
 
 Only AC-3 (up to 640 kbps) and DTS core (up to 1509 kbps) travel this way. E-AC-3, TrueHD, DTS-HD and DTS:X are HDMI-only. DTS 96/24 and DTS-ES decode as their 48 kHz 5.1 core. AC-3 at 32 kHz would need receiver support for that rate and is out of scope.
 
 The channel-status non-audio bit (byte 0, bit 1) is set by most but not all sources. Detection must use the preamble, with the status bit as a confirming hint only.
+
+### DTS CD streams have no preamble
+
+A DTS music CD is an ordinary 44.1 kHz audio CD whose PCM samples are the DTS frames, packed 14 bits to each 16-bit word. A CD transport sends it unchanged, so there is no Pa/Pb, no Pc/Pd and no non-audio bit. Each frame is 512 stereo samples, 2048 bytes, which is exactly one frame period with no stuffing. It starts with the 14-bit little-endian sync word, which appears on the carrier as three consecutive 16-bit words.
+
+| Word | Value | Mask |
+|---|---|---|
+| 0 | 0x1FFF | 0xFFFF |
+| 1 | 0xE800 | 0xFFFF |
+| 2 | 0x07F0 | 0xFFF0 |
+
+That is a 44-bit match, so a false hit on real PCM is negligible, and a second sync exactly 512 carrier frames later confirms the stream. Some DVD players wrap a DTS CD in type I bursts instead, which the preamble path already covers.
 
 ## 3. Current hazard
 
@@ -55,11 +67,12 @@ Core 1 gap-filling in EQ-worker and idle modes remains a later optimisation, not
 The whole frame is buffered before decoding starts, so decoding is just-in-time against a fixed anchor.
 
 - The deframer records the carrier sample position of each Pa as the frame's anchor.
-- Decoded sample `i` of frame N is played at `anchor_N + period + i`, where `period` is 1536 for AC-3 and 512, 1024 or 2048 for DTS types I to III.
+- Decoded sample `i` of frame N is played at `anchor_N + delay + i`. For AC-3 `delay` is one burst period, 1536 frames.
+- DTS cannot use one period. At 1509 kbps the payload fills 98 % of the 512-frame period, and a DTS CD frame fills all of it, so a frame is only complete as the next one starts. The DTS delay is the period plus the decode lead, 768 frames, which keeps two frame slots sufficient. The slot arithmetic is re-checked at port time.
 - Block k of frame N is decoded one main-loop pass before it is due. At 640 kbps the payload lands by about 13 ms into a 32 ms period and the whole frame decodes in about 3 ms of CPU spread over the period, so the margin is wide.
 - Pause bursts, null bursts, sync loss and CRC failures zero-fill the affected period.
 
-Added input latency is one burst period. AC-3 adds 32 ms. DTS adds 10.7, 21.3 or 42.7 ms by burst type. Both are fixed and deterministic per format.
+Added input latency is the delay above. AC-3 adds 32 ms. DTS adds 16 ms at 48 kHz and 17.4 ms at 44.1 kHz. Both are fixed and deterministic per format.
 
 A flash write stalls XIP code for about 44 ms, which exceeds the decode margin, so a preset save produces a zero-filled gap of one frame on the decoded input. The silent-state-change machinery already fades those operations, so this is accepted.
 
@@ -67,7 +80,7 @@ A flash write stalls XIP code for about 44 ms, which exceeds the decode margin, 
 
 RP2350 has about 76 KB free after boot (`.data` 96 KB, `.bss` 286 KB, slot rings 64 KB, of 512 KB).
 
-The S/PDIF FIFO (12 KB), the I2S rings (32 KB) and the ADAT RX ring (8 KB) already overlay one 32 KB union, the input capture arena. During S/PDIF input only 12 KB of it is in use. The spare 20 KB holds the AC-3 double frame buffer (2 x 3840 B) and a 512-frame, 6-channel, 32-bit decoded ring (12 KB), 19.7 KB in all, as part of the S/PDIF member of the union. That adds nothing to BSS.
+The S/PDIF FIFO (12 KB), the I2S rings (32 KB) and the ADAT RX ring (8 KB) already overlay one 32 KB union, the input capture arena. During S/PDIF input only 12 KB of it is in use. The spare 20 KB holds the AC-3 double frame buffer (2 x 3844 B) and two decoded block buffers of six 256-sample float rows (2 x 6 KB, 12 KB) that the decoder writes in place, 19.7 KB in all, as part of the S/PDIF member of the union. That adds nothing to BSS. (Until 2026-11-29 this space held a 512-frame, 6-channel interleaved ring, and the decoder kept its own 6 KB output block in BSS.)
 
 The decoder working state must coexist with the live FIFO, so it is genuinely new RAM. AC-3 and DTS never decode at the same time, so their states overlay in one union.
 
@@ -77,6 +90,8 @@ The decoder working state must coexist with the live FIFO, so it is genuinely ne
 | AC-3 + DTS core | ~45-50 KB state (union) | ~25 KB |
 
 The ADAT output ring (30 KB) is not counted as reclaimable, because ADAT output can run alongside S/PDIF input. Making it part of the overlay is a product decision that would return about 30 KB to the DTS case.
+
+The two frame slots are 3,844 B each, sized for AC-3 at 32 kHz, which the receiver never locks to. The largest frames that can arrive are 2,788 B (AC-3 at 44.1 kHz, 640 kbps), 2,040 B (DTS type I) and 2,048 B (raw DTS CD). Shrinking the slots to 2,792 B at the DTS port frees 2.1 KB of arena for part of the DTS state.
 
 Hot loops (IMDCT, mantissa unpack, QMF synthesis) are RAM-pinned at an estimated 6 to 8 KB of `.data`. The `DATA_BUDGET` in `scripts/check_ram_placement.py` rises accordingly, and the checker runs after every hot-path change.
 
@@ -97,7 +112,7 @@ At the 150 MHz fallback clock every figure doubles.
 ## 9. Decoder sources and licensing
 
 - **liba52** (GPLv2 or later) for AC-3. Small, C, float build, self-contained IMDCT. Port needs static state instead of `malloc`, const tables instead of init-time generation, and `-ffp-contract=off` evaluated per the existing kernel measurements.
-- **libdca** (GPLv2 or later) for DTS core. Larger code and Huffman tables, flash-resident under XIP, hot synthesis loop RAM-pinned.
+- **libdca** (GPLv2 or later) for DTS core. Larger code and Huffman tables, flash-resident under XIP, hot synthesis loop RAM-pinned. It reads 14-bit and 16-bit streams of either byte order natively, so raw DTS CD frames need no repacking.
 - The repo is GPLv3, so both are licence-compatible. FFmpeg's decoders are LGPL and also compatible but drag in libavcodec infrastructure, so they are not used.
 - The AC-3 essential patents expired in 2017. The original DTS core patents appear to be past term but must be confirmed before DTS ships. Neither "Dolby Digital" nor "DTS" may be used as a product name without a trademark licence, so the feature is called AC-3 and DTS core decoding. This is not legal advice.
 
@@ -143,10 +158,12 @@ At the 150 MHz fallback clock every figure doubles.
 
 ### Phase 4. DTS core
 
-- Port libdca behind the same deframer for burst types 11 to 13.
-- Overlay its state with the AC-3 state.
+- Port libdca behind the same deframer for burst type 11 only (type I, 512-sample frames). Types 12 and 13 stay muted.
+- Detect raw DTS CD streams by the sync word in section 2 and feed them to the same capture. The frame starts at the sync word itself, is 2048 bytes long and repeats every 512 carrier frames. Mute from the first match, confirm on the second sync one period later, and release an unconfirmed match after one period.
+- The detection costs one extra compare per carrier word in the poll, estimated under 0.1 % of a core and under 100 B of RAM text, with no BSS. Keep it out of the loop's control flow the way the Phase 0 mute is, and re-run the placement checker.
+- Use the 768-frame DTS delay from section 6.
+- Overlay its state with the AC-3 state, and shrink the frame slots as section 7 describes.
 - Re-run the Phase 1 bench against the 25 % budget.
-- Decide type III (2048-sample burst) support on the RAM measured then.
 
 ## 11. Out of scope
 

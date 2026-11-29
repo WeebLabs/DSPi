@@ -10,24 +10,25 @@
 #include "input_capture_arena.h"
 #define AC3_STREAM_HOT DSP_TIME_CRITICAL
 _Static_assert(INPUT_ARENA_AC3_FRAME_BYTES == AC3_STREAM_FRAME_BYTES, "arena frame size");
-_Static_assert(INPUT_ARENA_AC3_RING_FRAMES == AC3_STREAM_RING_FRAMES, "arena ring size");
-_Static_assert(INPUT_ARENA_AC3_CHANNELS == AC3_CH_COUNT, "arena ring channels");
+_Static_assert(INPUT_ARENA_AC3_BLOCKS == AC3_STREAM_BLOCKS, "arena block count");
+_Static_assert(INPUT_ARENA_AC3_BLOCK_ROWS == AC3_BLOCK_ROWS, "arena block rows");
+_Static_assert(INPUT_ARENA_AC3_BLOCK_SAMPLES == AC3_BLOCK_SAMPLES, "arena block length");
 #else
 #define AC3_STREAM_HOT
 #endif
 
 void ac3_stream_init(Ac3Stream *s, uint8_t (*frames)[AC3_STREAM_FRAME_BYTES],
-                     float (*ring)[AC3_CH_COUNT], Ac3Decoder *dec) {
+                     Ac3Block *blocks, Ac3Decoder *dec) {
     memset(s, 0, sizeof(*s));
     s->frames = frames;
-    s->ring = ring;
+    s->blocks = blocks;
     s->dec = dec;
     ac3_stream_reset(s);
 }
 
 void ac3_stream_reset(Ac3Stream *s) {
     memset(s->slot, 0, sizeof(s->slot));
-    memset(s->ring, 0, sizeof(float) * AC3_CH_COUNT * AC3_STREAM_RING_FRAMES);
+    memset(s->blk, 0, sizeof(s->blk));
     s->cap_left = 0;
     s->cap_pos = 0;
     s->cap_slot = 0;
@@ -74,15 +75,34 @@ void ac3_stream_capture_done(Ac3Stream *s) {
 AC3_STREAM_HOT
 void ac3_stream_drain(Ac3Stream *s, uint32_t n, float *const out[AC3_CH_COUNT],
                       const float gain[AC3_CH_COUNT]) {
-    uint32_t pos = s->pos;
-    for (uint32_t i = 0; i < n; i++) {
-        float *slot = s->ring[(pos + i) & AC3_STREAM_RING_MASK];
+    const uint32_t pos = s->pos;
+    for (int ch = 0; ch < AC3_CH_COUNT; ch++)
+        for (uint32_t k = 0; k < n; k++) out[ch][k] = 0.0f;
+    // Blocks never overlap (frame_begin cuts an older frame's blocks at the
+    // new frame's start), so each covered sample is written once more here.
+    // Positions wrap: offsets are taken relative to pos and compared signed.
+    for (int b = 0; b < AC3_STREAM_BLOCKS; b++) {
+        const Ac3StreamBlock *bk = &s->blk[b];
+        if (!bk->valid) continue;
+        int32_t d0 = (int32_t)(bk->start - pos);
+        int32_t lo = d0 > 0 ? d0 : 0;
+        int32_t hi = d0 + (int32_t)bk->len;
+        if (hi > (int32_t)n) hi = (int32_t)n;
+        if (lo >= hi) continue;
         for (int ch = 0; ch < AC3_CH_COUNT; ch++) {
-            out[ch][i] = slot[ch] * gain[ch];
-            slot[ch] = 0.0f;
+            int row = bk->row[ch];
+            if (row < 0) continue;
+            const float *src = s->blocks[b][row] + (lo - d0);
+            const float g = gain[ch];
+            float *dst = out[ch] + lo;
+            for (int32_t k = 0; k < hi - lo; k++) dst[k] = src[k] * g;
         }
     }
     s->pos = pos + n;
+    // Retire passed blocks so a stale start cannot alias once pos wraps.
+    for (int b = 0; b < AC3_STREAM_BLOCKS; b++)
+        if (s->blk[b].valid && (int32_t)(s->blk[b].start + s->blk[b].len - s->pos) <= 0)
+            s->blk[b].valid = 0;
 }
 
 // Some sources send the AC-3 bytes swapped within each 16-bit word; the
@@ -93,6 +113,15 @@ static void fix_byte_order(uint8_t *buf, uint32_t bytes) {
             uint8_t t = buf[i]; buf[i] = buf[i + 1]; buf[i + 1] = t;
         }
     }
+}
+
+// A block buffer the drain has finished with, or -1.
+static int free_block(const Ac3Stream *s) {
+    for (int b = 0; b < AC3_STREAM_BLOCKS; b++) {
+        const Ac3StreamBlock *bk = &s->blk[b];
+        if (!bk->valid || (int32_t)(bk->start + bk->len - s->pos) <= 0) return b;
+    }
+    return -1;
 }
 
 int ac3_stream_decode_due(Ac3Stream *s, int max_blocks) {
@@ -129,31 +158,43 @@ int ac3_stream_decode_due(Ac3Stream *s, int max_blocks) {
         }
         s->dec_slot = (int8_t)best;
         s->next_block = 0;
+        // This frame plays from s0, so blocks of an earlier frame stop there
+        // (an early burst), and one wholly past s0 frees its buffer.
+        for (int b = 0; b < AC3_STREAM_BLOCKS; b++) {
+            Ac3StreamBlock *bk = &s->blk[b];
+            if (!bk->valid) continue;
+            uint32_t keep = s0 - bk->start;
+            if ((int32_t)keep <= 0) bk->valid = 0;
+            else if (keep < bk->len) bk->len = (uint16_t)keep;
+        }
     }
 
     while (s->dec_slot >= 0 && done < max_blocks) {
         Ac3StreamSlot *sl = &s->slot[s->dec_slot];
         uint32_t sk = sl->anchor + AC3_STREAM_DELAY + (uint32_t)s->next_block * AC3_BLOCK_SAMPLES;
         if ((int32_t)(sk - (pos + AC3_STREAM_LEAD)) > 0) break;   // not due yet
-        if (ac3_decoder_block(s->dec)) {
+        // No free buffer only happens when an early burst overlaps the
+        // previous frame's last blocks: wait for the drain to free one.
+        int b = free_block(s);
+        if (b < 0) break;
+        Ac3StreamBlock *bk = &s->blk[b];
+        bk->valid = 0;
+        if (ac3_decoder_block(s->dec, &s->blocks[b])) {
             s->decode_errors++;
             sl->ready = 0;
             s->dec_slot = -1;
             break;
         }
         done++;
-        // The drain may already be inside this block after a stall; write
-        // what is still ahead of it and count the rest as late.
-        uint32_t skip = ((int32_t)(pos - sk) > 0) ? (pos - sk) : 0;
-        if (skip >= AC3_BLOCK_SAMPLES) {
-            s->blocks_late++;
-        } else {
-            for (int ch = 0; ch < AC3_CH_COUNT; ch++) {
-                const float *src = ac3_decoder_channel(s->dec, ch);
-                for (uint32_t i = skip; i < AC3_BLOCK_SAMPLES; i++)
-                    s->ring[(sk + i) & AC3_STREAM_RING_MASK][ch] = src ? src[i] : 0.0f;
-            }
-            if (skip) s->blocks_late++;
+        // The drain may already be inside this block after a stall; it plays
+        // what is still ahead of it.  Either way the block counts as late.
+        if ((int32_t)(pos - sk) > 0) s->blocks_late++;
+        if ((int32_t)(sk + AC3_BLOCK_SAMPLES - pos) > 0) {
+            bk->start = sk;
+            bk->len = AC3_BLOCK_SAMPLES;
+            for (int ch = 0; ch < AC3_CH_COUNT; ch++)
+                bk->row[ch] = (int8_t)ac3_decoder_channel_row(s->dec, ch);
+            bk->valid = 1;
         }
         if (++s->next_block == AC3_BLOCKS_PER_FRAME) {
             sl->ready = 0;

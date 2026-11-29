@@ -28,11 +28,13 @@
 #endif
 #define INPUT_ARENA_SPDIF_WORDS  3072u
 #if PICO_RP2350
-// AC-3 decode (ac3_stream.h static-asserts these against its own sizes):
-// two frame buffers with the bit reader's 4-byte slack, and the decoded ring.
-#define INPUT_ARENA_AC3_FRAME_BYTES  3844u
-#define INPUT_ARENA_AC3_RING_FRAMES  512u
-#define INPUT_ARENA_AC3_CHANNELS     6u
+// AC-3 decode (ac3_stream.c static-asserts these against its own sizes):
+// two frame buffers with the bit reader's 4-byte slack, and two planar
+// decoded blocks of six 256-sample rows that the decoder writes in place.
+#define INPUT_ARENA_AC3_FRAME_BYTES   3844u
+#define INPUT_ARENA_AC3_BLOCKS        2u
+#define INPUT_ARENA_AC3_BLOCK_ROWS    6u
+#define INPUT_ARENA_AC3_BLOCK_SAMPLES 256u
 #endif
 
 // S/PDIF member: the receiver FIFO first (it carries the DMA alignment),
@@ -42,7 +44,8 @@ typedef struct {
     uint32_t fifo[INPUT_ARENA_SPDIF_WORDS];
 #if PICO_RP2350
     uint8_t  ac3_frames[2][INPUT_ARENA_AC3_FRAME_BYTES] __attribute__((aligned(4)));
-    float    ac3_ring[INPUT_ARENA_AC3_RING_FRAMES][INPUT_ARENA_AC3_CHANNELS];
+    float    ac3_blocks[INPUT_ARENA_AC3_BLOCKS][INPUT_ARENA_AC3_BLOCK_ROWS]
+                       [INPUT_ARENA_AC3_BLOCK_SAMPLES];
 #endif
 } InputArenaSpdif;
 

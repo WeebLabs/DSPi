@@ -30,6 +30,7 @@ TONES51='aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*554*t)|0.45*sin(2*PI*659*t)|0
 TONES20='aevalsrc=0.5*sin(2*PI*440*t)|0.4*sin(2*PI*660*t):c=stereo:s=44100'
 NOISY51='aevalsrc=0.5*sin(2*PI*440*t)*(0.6+0.4*sin(2*PI*0.7*t))+0.15*(random(0)-0.5)*(0.5+0.5*sin(2*PI*1.3*t))|0.5*sin(2*PI*554*t)*(0.6+0.4*sin(2*PI*0.9*t))+0.15*(random(1)-0.5)|0.45*sin(2*PI*659*t)+0.1*sin(2*PI*3300*t)*sin(2*PI*2*t)|0.6*sin(2*PI*55*t)*(0.5+0.5*sin(2*PI*0.3*t))|0.3*sin(2*PI*880*t)+0.2*(random(2)-0.5)*sin(2*PI*5*t)|0.3*sin(2*PI*1109*t)+0.2*(random(3)-0.5)*sin(2*PI*4*t):c=5.1:s=48000'
 NOISY20='aevalsrc=0.5*sin(2*PI*440*t)+0.2*(random(0)-0.5)|0.4*sin(2*PI*660*t)+0.2*(random(1)-0.5):c=stereo:s=44100'
+NOISY20_48K="${NOISY20/s=44100/s=48000}"
 
 gen() {  # name src rate duration
     ffmpeg -v error -y -f lavfi -i "$2" -t "$4" -c:a ac3 -b:a "$3" "$WORK/$1.ac3"
@@ -40,6 +41,10 @@ gen t20_192k_44k1 "$TONES20" 192k 1.0
 gen v51_640k "$NOISY51" 640k 1.0
 gen v51_448k "$NOISY51" 448k 1.0
 gen v20_192k_44k1 "$NOISY20" 192k 1.0
+# Layout change for the stream layer: 5.1, then 2/0, then 5.1 again.
+ffmpeg -v error -y -f lavfi -i "$NOISY51" -t 0.25 -c:a ac3 -b:a 448k "$WORK/lay_51.ac3"
+ffmpeg -v error -y -f lavfi -i "$NOISY20_48K" -t 0.25 -c:a ac3 -b:a 192k "$WORK/lay_20.ac3"
+cat "$WORK/lay_51.ac3" "$WORK/lay_20.ac3" "$WORK/lay_51.ac3" > "$WORK/layout.ac3"
 
 status=0
 check() {  # name channels min_snr
@@ -79,8 +84,8 @@ echo "== DRC modes identical on a stream without dynrng words"
 "$WORK/ac3_test" decode "$WORK/dn27.ac3" "$WORK/dn27_drc2.f32" --drc 2 >/dev/null
 cmp -s "$WORK/dn27_plain.f32" "$WORK/dn27_drc0.f32" && cmp -s "$WORK/dn27_plain.f32" "$WORK/dn27_drc2.f32" && echo PASS || { echo FAIL; status=1; }
 
-# Stream layer (ac3_stream.c): deframer, ring and just-in-time scheduler
-# against the direct decode delayed by one burst period.
+# Stream layer (ac3_stream.c): deframer, block buffers and just-in-time
+# scheduler against a model built from direct decodes (README.md).
 cc -O2 -ffp-contract=off -Wall -Wno-unused-function -I"$AC3/.." -I"$AC3" \
    -o "$WORK/stream_test" "$HERE/stream_test.c" "$AC3"/../ac3_stream.c \
    "$AC3"/parse.c "$AC3"/bitstream.c "$AC3"/bit_allocate.c "$AC3"/downmix.c \
@@ -96,6 +101,22 @@ echo "== stream 40-poll stall"; "$WORK/stream_test" "$WORK/v51_640k.ac3" --stall
 echo "== stream corrupted frame and Pc error flag (rejected, silent)"
 "$WORK/stream_test" "$WORK/v51_448k.ac3" --corrupt 5 | tail -1 || status=1
 "$WORK/stream_test" "$WORK/v51_448k.ac3" --pcerr 5 | tail -1 || status=1
+echo "== stream layout change 5.1 -> 2/0 -> 5.1 (absent channels exact zero)"
+"$WORK/stream_test" "$WORK/layout.ac3" | tail -1 || status=1
+"$WORK/stream_test" "$WORK/layout.ac3" --chunk 1 | tail -1 || status=1
+echo "== stream early burst (100 and 300 frames, overlapping) and late burst (gap)"
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --shift 10:-100 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --shift 10:-300 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/layout.ac3" --shift 8:-100 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --shift 10:200 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/layout.ac3" --shift 16:300 | tail -1 || status=1
+echo "== stream early burst the two buffers cannot absorb (late, silent or previous frame)"
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --shift 10:-240 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --shift 10:-400 --chunk 192 | tail -1 || status=1
+echo "== stream reset mid-stream"
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --reset 100 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/v51_640k.ac3" --reset 100 --chunk 1 | tail -1 || status=1
+"$WORK/stream_test" "$WORK/layout.ac3" --reset 400 | tail -1 || status=1
 
 echo "== host timing (for curiosity only; the device bench is authoritative)"
 "$WORK/ac3_test" bench "$WORK/v51_640k.ac3" 20

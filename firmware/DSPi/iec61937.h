@@ -42,7 +42,7 @@ typedef struct {
     uint8_t  data_type;    // Pc bits 4:0 of the last burst, IEC61937_TYPE_NONE if none
     uint8_t  pc_error;     // Pc bit 7 (error flag) of the last burst
     uint8_t  format;       // IEC61937_FORMAT_* derived from data_type
-    uint16_t pd;           // Pd of the last burst (length in bits for AC-3, bytes for DTS)
+    uint16_t pd;           // Pd of the last burst (length in bits, AC-3 and DTS core alike)
     uint16_t period;       // frames between the last two preambles (0 = unknown)
     uint32_t hold;         // words of mute remaining (0 = not holding)
     uint32_t since_pa;     // words since the last Pa, for period measurement

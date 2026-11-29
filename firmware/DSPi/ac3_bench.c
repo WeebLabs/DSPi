@@ -16,6 +16,7 @@ static volatile uint32_t requested_passes = 0;
 // the decoder a RAM buffer, and XIP reads would distort the timing.
 static uint8_t frame_buf[AC3_MAX_FRAME_BYTES + 4] __attribute__((aligned(4)));
 static Ac3Decoder dec;
+static Ac3Block bench_block __attribute__((aligned(16)));
 
 static uint32_t fnv1a(uint32_t h, const void *p, size_t n) {
     const uint8_t *b = p;
@@ -70,11 +71,11 @@ void ac3_bench_service(void) {
             result.header_us += t1 - t0;
             for (int b = 0; b < AC3_BLOCKS_PER_FRAME; b++) {
                 uint32_t tb = time_us_32();
-                if (ac3_decoder_block(&dec)) { result.errors++; break; }
+                if (ac3_decoder_block(&dec, &bench_block)) { result.errors++; break; }
                 result.block_us += time_us_32() - tb;
                 if (checksum_pass) {
                     for (int ch = 0; ch < AC3_CH_COUNT; ch++) {
-                        const float *s = ac3_decoder_channel(&dec, ch);
+                        const float *s = ac3_decoder_channel(&dec, &bench_block, ch);
                         for (int i = 0; i < AC3_BLOCK_SAMPLES; i++)
                             inter[i * AC3_CH_COUNT + ch] = s ? s[i] : 0.0f;
                     }

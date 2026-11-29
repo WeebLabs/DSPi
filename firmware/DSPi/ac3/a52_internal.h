@@ -4,8 +4,8 @@
  * Copyright (C) 1999-2000 Aaron Holtzman <aholtzma@ess.engr.uvic.ca>
  *
  * This file is part of a52dec, a free ATSC A-52 stream decoder.
- * Modified for DSPi (2026-10-22): float-only, no CPU state, A52_HOT
- * placement macro.
+ * Modified for DSPi (2026-10-22, 2026-11-29): float-only, no CPU state,
+ * A52_HOT placement macros, overlap history separate from the block.
  * See http://liba52.sourceforge.net/ for updates.
  *
  * a52dec is free software; you can redistribute it and/or modify
@@ -26,9 +26,9 @@
 #include <stdint.h>
 
 /* Hot-path placement.  DSPI_AC3_RAM_HOT >= 1 pins the kernels (bit reader,
- * mantissa unpack, coupling, IMDCT) in RAM (.time_critical); >= 2 also pins
- * the per-block parser and bit allocation (A52_HOT_BLOCK).  Host builds and
- * the XIP-only bench variant leave both empty. */
+ * mantissa unpack, coupling, 512-point IMDCT) in RAM (.time_critical); >= 2
+ * also pins the per-block parser, bit allocation and the transient-only
+ * 256-point IMDCT (A52_HOT_BLOCK).  Host builds and XIP-only leave both empty. */
 #ifndef A52_HOT
 #if defined(DSPI_AC3_RAM_HOT) && DSPI_AC3_RAM_HOT >= 1
 #define A52_HOT __attribute__((section(".time_critical.ac3")))
@@ -107,7 +107,7 @@ struct a52_state_s {
     expbap_t fbw_expbap[5];
     expbap_t lfe_expbap;
 
-    sample_t * samples;
+    sample_t * delay;		/* IMDCT overlap, 256 * 6 (DSPi: own buffer) */
     int downmixed;
 };
 

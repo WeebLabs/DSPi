@@ -24,7 +24,7 @@ static level_t drc_half(level_t range, void *data) {
 
 void ac3_decoder_init(Ac3Decoder *d) {
     memset(d, 0, sizeof(*d));
-    a52_init_static(&d->state, d->samples);
+    a52_init_static(&d->state, d->overlap);
     d->drc_mode = 1;
     d->dialnorm_apply = false;
 }
@@ -60,8 +60,8 @@ int ac3_decoder_frame_begin(Ac3Decoder *d, const uint8_t *frame) {
     return 0;
 }
 
-int ac3_decoder_block(Ac3Decoder *d) {
-    return a52_block(&d->state) ? -1 : 0;
+int ac3_decoder_block(Ac3Decoder *d, Ac3Block *blk) {
+    return a52_block(&d->state, &(*blk)[0][0]) ? -1 : 0;
 }
 
 // liba52 lays the LFE out first (when present), then the full-bandwidth
@@ -82,13 +82,13 @@ static const int8_t fbw_index[11][AC3_CH_COUNT] = {
     /* DOLBY   */ { 0,  1, -1, -1, -1, -1},
 };
 
-const float *ac3_decoder_channel(const Ac3Decoder *d, int ch) {
-    if (ch < 0 || ch >= AC3_CH_COUNT) return NULL;
+int ac3_decoder_channel_row(const Ac3Decoder *d, int ch) {
+    if (ch < 0 || ch >= AC3_CH_COUNT) return -1;
     int mode = d->flags & A52_CHANNEL_MASK;
     bool lfe = (d->flags & A52_LFE) != 0;
-    if (ch == AC3_CH_LFE) return lfe ? d->samples : NULL;
-    if (mode > A52_DOLBY) return NULL;
+    if (ch == AC3_CH_LFE) return lfe ? 0 : -1;
+    if (mode > A52_DOLBY) return -1;
     int idx = fbw_index[mode][ch];
-    if (idx < 0) return NULL;
-    return d->samples + AC3_BLOCK_SAMPLES * (idx + (lfe ? 1 : 0));
+    if (idx < 0) return -1;
+    return idx + (lfe ? 1 : 0);
 }

@@ -1,7 +1,7 @@
 /*
- * ac3_stream.h; AC-3 over IEC 61937: deframer, decoded ring and the
- * just-in-time block scheduler.  SDK-free so tools/ac3_test/stream_test.c
- * runs it on the host against a direct decode.
+ * ac3_stream.h; AC-3 over IEC 61937: deframer, two decoded block buffers
+ * and the just-in-time block scheduler.  SDK-free so
+ * tools/ac3_test/stream_test.c runs it on the host against a direct decode.
  *
  * Positions are carrier frame counts since reset.  A burst anchored at
  * carrier frame A plays from A + AC3_STREAM_DELAY; block k of that frame is
@@ -17,12 +17,11 @@
 #include "iec61937.h"
 #include "ac3/ac3_decoder.h"
 
-#define AC3_STREAM_RING_FRAMES  512u
-#define AC3_STREAM_RING_MASK    (AC3_STREAM_RING_FRAMES - 1u)
 #define AC3_STREAM_FRAME_BYTES  (AC3_MAX_FRAME_BYTES + 4)   // bit reader reads whole words
 #define AC3_STREAM_SLOTS        2
+#define AC3_STREAM_BLOCKS       2       // block k+1 is due once the drain is inside block k
 #define AC3_STREAM_DELAY        1536u   // anchor to playback, one burst period
-#define AC3_STREAM_LEAD         256u    // decode when due within this; ring holds 512
+#define AC3_STREAM_LEAD         256u    // decode when due within this (one block)
 
 typedef struct {
     uint32_t anchor;   // carrier frame index of the burst's Pa
@@ -30,11 +29,20 @@ typedef struct {
     uint8_t  ready;    // captured, waiting to decode
 } Ac3StreamSlot;
 
+// A decoded block buffer: plays at carrier frames [start, start + len).
+typedef struct {
+    uint32_t start;
+    uint16_t len;                   // 256, less once a later frame's window cuts it
+    uint8_t  valid;                 // decoded and not yet passed by the drain
+    int8_t   row[AC3_CH_COUNT];     // block row per DSPi channel, -1 = silent
+} Ac3StreamBlock;
+
 typedef struct {
     uint8_t (*frames)[AC3_STREAM_FRAME_BYTES];
-    float   (*ring)[AC3_CH_COUNT];
+    Ac3Block *blocks;               // AC3_STREAM_BLOCKS decode targets
     Ac3Decoder *dec;
     Ac3StreamSlot slot[AC3_STREAM_SLOTS];
+    Ac3StreamBlock blk[AC3_STREAM_BLOCKS];
     // Capture (hot path): payload words still to store, 0 = not capturing.
     uint16_t cap_left;
     uint16_t cap_pos;
@@ -44,17 +52,17 @@ typedef struct {
     int8_t   dec_slot;      // slot being decoded, -1 = none
     uint8_t  next_block;
     bool     active;        // an AC-3 frame has been queued since reset
-    uint32_t pos;           // carrier frames drained so far (ring read position)
+    uint32_t pos;           // carrier frames drained so far (read position)
     // Counters, saturating where a host shows them.
     uint32_t frames_decoded;
     uint32_t frames_dropped;   // no free slot, or stale before decode
-    uint32_t blocks_late;      // decoded after the drain had passed them
+    uint32_t blocks_late;      // decoded after the drain had reached their start
     uint32_t decode_errors;    // burst flagged bad, CRC failure, or decoder rejection
 } Ac3Stream;
 
 void ac3_stream_init(Ac3Stream *s, uint8_t (*frames)[AC3_STREAM_FRAME_BYTES],
-                     float (*ring)[AC3_CH_COUNT], Ac3Decoder *dec);
-// Drop queued frames, zero the ring and restart the decoder; the carrier
+                     Ac3Block *blocks, Ac3Decoder *dec);
+// Drop queued frames and decoded blocks and restart the decoder; the carrier
 // position carries on so a burst in flight still anchors correctly.
 void ac3_stream_reset(Ac3Stream *s);
 
@@ -84,16 +92,18 @@ static inline bool ac3_stream_feed(Ac3Stream *s, Iec61937Detector *d,
     return hold;
 }
 
-// Copy n frames from the ring at the read position into six channel
-// buffers (DSPi order), scaled by gain, zeroing the ring behind the read.
+// Write n frames at the read position into six channel buffers (DSPi order):
+// decoded samples scaled by gain where a valid block covers them, else zero.
+// An early burst's frame cuts the previous frame's blocks at its start.
 void ac3_stream_drain(Ac3Stream *s, uint32_t n, float *const out[AC3_CH_COUNT],
                       const float gain[AC3_CH_COUNT]);
 // Advance the read position without output (decode inactive).
 static inline void ac3_stream_skip(Ac3Stream *s, uint32_t n) { s->pos += n; }
 
-// Decode up to max_blocks blocks whose playback start is within
-// AC3_STREAM_LEAD of the read position, writing them into the ring.
-// Returns blocks decoded.  Main-loop service, flash-resident.
+// Decode up to max_blocks blocks due within AC3_STREAM_LEAD of the read
+// position, each into a block buffer the drain has finished with (none free:
+// wait).  The drain reads those buffers, so this and ac3_stream_drain() must
+// never interrupt each other.  Returns blocks decoded.  Flash-resident.
 int ac3_stream_decode_due(Ac3Stream *s, int max_blocks);
 
 #endif // AC3_STREAM_H

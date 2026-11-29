@@ -72,7 +72,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  data_type;     // Pc bits 4:0 of the last burst, 0xFF = none
     uint8_t  muted;         // 1 while the input is zero-filled (bitstream, not decoding)
     uint8_t  flags;         // SPDIF_BS_FLAG_*
-    uint16_t burst_length;  // Pd of the last burst (bits for AC-3, bytes for DTS)
+    uint16_t burst_length;  // Pd of the last burst (bits, AC-3 and DTS core alike)
     uint16_t burst_period;  // frames between the last two preambles (0 = unknown)
     uint32_t burst_count;   // preambles seen since the last lock
     uint8_t  decode_cpu_pct;// AC-3 decode busy time, percent of one core (1 s window)

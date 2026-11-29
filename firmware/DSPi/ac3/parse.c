@@ -4,8 +4,9 @@
  * Copyright (C) 1999-2000 Aaron Holtzman <aholtzma@ess.engr.uvic.ca>
  *
  * This file is part of a52dec, a free ATSC A-52 stream decoder.
- * Modified for DSPi (2026-10-22): static state, const tables, no CPU
- * acceleration hooks, A52_HOT placement macro; see ac3_decoder.h.
+ * Modified for DSPi (2026-10-22, 2026-11-29): static state, const tables,
+ * no CPU acceleration hooks, A52_HOT placement macro, block buffer passed
+ * to a52_block() apart from the overlap history; see ac3_decoder.h.
  * See http://liba52.sourceforge.net/ for updates.
  *
  * a52dec is free software; you can redistribute it and/or modify
@@ -42,24 +43,18 @@ typedef struct {
     int q4_ptr;
 } quantizer_set_t;
 
-/* Replaces a52_init(): the caller owns the state and the 256*12 sample
- * block (current block + IMDCT overlap for six channels), so nothing is
- * allocated at run time. */
-void a52_init_static (a52_state_t * state, sample_t * samples)
+/* Replaces a52_init(): the caller owns the state and the 256*6 overlap
+ * history, so nothing is allocated at run time. */
+void a52_init_static (a52_state_t * state, sample_t * delay)
 {
     int i;
 
     memset (state, 0, sizeof (*state));
-    state->samples = samples;
-    for (i = 0; i < 256 * 12; i++)
-	state->samples[i] = 0;
+    state->delay = delay;
+    for (i = 0; i < 256 * 6; i++)
+	state->delay[i] = 0;
     state->downmixed = 1;
     state->lfsr_state = 1;
-}
-
-sample_t * a52_samples (a52_state_t * state)
-{
-    return state->samples;
 }
 
 int a52_syncinfo (const uint8_t * buf, int * flags,
@@ -522,7 +517,7 @@ static void coeff_get_coupling (a52_state_t * state, int nfchans,
 }
 
 A52_HOT_BLOCK
-int a52_block (a52_state_t * state)
+int a52_block (a52_state_t * state, sample_t * block)
 {
     static const uint8_t nfchans_tbl[] = {2, 1, 2, 3, 3, 4, 4, 5, 1, 1, 2};
     static const int rematrix_band[4] = {25, 37, 61, 253};
@@ -533,6 +528,7 @@ int a52_block (a52_state_t * state)
     int chanbias;
     quantizer_set_t quant;
     sample_t * samples;
+    sample_t * delay;
 
     nfchans = nfchans_tbl[state->acmod];
 
@@ -762,9 +758,13 @@ int a52_block (a52_state_t * state)
 	    bitstream_get (state, 8);
     }
 
-    samples = state->samples;
-    if (state->output & A52_LFE)
+    /* delay takes the same LFE shift as samples: row i of each is one channel. */
+    samples = block;
+    delay = state->delay;
+    if (state->output & A52_LFE) {
 	samples += 256;	/* shift for LFE channel */
+	delay += 256;
+    }
 
     chanbias = a52_downmix_coeff (coeff, state->acmod, state->output,
 				  state->dynrng, state->clev, state->slev);
@@ -829,7 +829,7 @@ int a52_block (a52_state_t * state)
 		       state->dynrng, 0, 7);
 	    for (i = 7; i < 256; i++)
 		(samples-256)[i] = 0;
-	    a52_imdct_512 (samples - 256, samples + 1536 - 256, state->bias);
+	    a52_imdct_512 (samples - 256, delay - 256, state->bias);
 	} else {
 	    /* just skip the LFE coefficients */
 	    coeff_get (state, samples + 1280, &state->lfe_expbap, &quant,
@@ -846,7 +846,7 @@ int a52_block (a52_state_t * state)
     if (i < nfchans) {
 	if (state->downmixed) {
 	    state->downmixed = 0;
-	    a52_upmix (samples + 1536, state->acmod, state->output);
+	    a52_upmix (delay, state->acmod, state->output);
 	}
 
 	for (i = 0; i < nfchans; i++) {
@@ -858,10 +858,10 @@ int a52_block (a52_state_t * state)
 
 	    if (coeff[i]) {
 		if (blksw[i])
-		    a52_imdct_256 (samples + 256 * i, samples + 1536 + 256 * i,
+		    a52_imdct_256 (samples + 256 * i, delay + 256 * i,
 				   bias);
 		else 
-		    a52_imdct_512 (samples + 256 * i, samples + 1536 + 256 * i,
+		    a52_imdct_512 (samples + 256 * i, delay + 256 * i,
 				   bias);
 	    } else {
 		int j;
@@ -881,17 +881,17 @@ int a52_block (a52_state_t * state)
 
 	if (!state->downmixed) {
 	    state->downmixed = 1;
-	    a52_downmix (samples + 1536, state->acmod, state->output, 0,
+	    a52_downmix (delay, state->acmod, state->output, 0,
 			 state->clev, state->slev);
 	}
 
 	if (blksw[0])
 	    for (i = 0; i < nfchans; i++)
-		a52_imdct_256 (samples + 256 * i, samples + 1536 + 256 * i,
+		a52_imdct_256 (samples + 256 * i, delay + 256 * i,
 			       state->bias);
 	else 
 	    for (i = 0; i < nfchans; i++)
-		a52_imdct_512 (samples + 256 * i, samples + 1536 + 256 * i,
+		a52_imdct_512 (samples + 256 * i, delay + 256 * i,
 			       state->bias);
     }
 

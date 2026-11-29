@@ -118,9 +118,9 @@ static bool bs_reported_muted = false;
 static bool bs_reported_decoding = false;
 
 #if PICO_RP2350
-// AC-3 decode: the decoder state is BSS, the frame buffers and the decoded
-// ring live in the arena's S/PDIF member (ac3_stream.h).  The heavy reset
-// (12 KB ring clear, decoder init) runs in the flash service, so the
+// AC-3 decode: the decoder state is BSS, the frame buffers and the two
+// decoded block buffers live in the arena's S/PDIF member (ac3_stream.h).
+// The heavy reset (10 KB decoder init) runs in the flash service, so the
 // RAM-resident poll only raises a flag.
 volatile bool spdif_decode_active = false;
 static Ac3Decoder ac3_dec;
@@ -169,7 +169,7 @@ void spdif_input_bitstream_service(void) {
         ac3_window_start_us = time_us_32();
     }
     // Decode while enabled and an AC-3 burst stream is live.  Reset when
-    // decoding stops (the ring has played out: the hold outlasts the last
+    // decoding stops (the blocks have played out: the hold outlasts the last
     // frame) or when a stream ends while decoding is disabled, so stale
     // slots never meet a fresh stream's anchors.
     ac3_dec.drc_mode = ac3_config.drc_mode;
@@ -325,7 +325,7 @@ void spdif_input_start(void) {
     lock_debounce_polls = 0;
 #if PICO_RP2350
     ac3_stream_init(&ac3_stream, input_capture_arena.spdif.ac3_frames,
-                    input_capture_arena.spdif.ac3_ring, &ac3_dec);
+                    input_capture_arena.spdif.ac3_blocks, &ac3_dec);
 #endif
     bs_reset();
 
@@ -347,8 +347,7 @@ void spdif_input_stop(void) {
         spdif_state = SPDIF_INPUT_INACTIVE;
         spdif_rx_detected_rate = 0;
         // The main loop stops servicing this input once it is switched away,
-        // so clear any reported mute here.  The stream reset this runs
-        // zeroes the ring inside the arena, so it precedes the release.
+        // so clear any reported mute here.
         bs_reset();
         spdif_input_bitstream_service();
         input_arena_release(INPUT_ARENA_SPDIF);

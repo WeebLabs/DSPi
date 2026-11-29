@@ -53,10 +53,40 @@ reports microseconds per frame, the header/block split, the share of one core
 that real-time decode would take at 48 kHz, and whether the device decode
 matched the host checksum. Needs pyusb, as `tools/dspi_poke` does. Measured 2026-10-22: 10.9 % of one core at 307.2 MHz with the kernels in RAM; see the architecture doc for the full table.
 
+## Stream test model
+
+`stream_test` builds the expected output from direct decodes and requires it
+bit for bit. Burst f anchored at carrier frame A plays its 1536 decoded
+frames from A + 1536, and the next decoded frame's window cuts it where that
+window starts. A rejected frame (`--corrupt`, `--pcerr`) plays nothing, so
+its window is silent, and comparison stops after it because the direct
+decode's dither and overlap history no longer match. A stall longer than the
+lead stops comparison at the stall for the same reason. A reset (`--reset P`)
+silences everything from that position; frames whose `Pd` arrives after it
+play from a fresh decoder, modelled by a direct decode starting at that
+frame. Gaps, absent channels (a 2/0 frame has no C, LFE, Ls or Rs) and
+rejected windows must be exact +0.0.
+
+`--shift F:-D` makes burst F arrive D frames early, so its window overlaps
+frame F-1. With two block buffers, block 0 of frame F is decoded on time,
+and the output must match exactly, when D <= 257 - chunk (it takes the
+buffer frame F-1's block 4 frees) or 256 <= D <= 513 - 2 x chunk (frame
+F-1's block 5 is cut away entirely and its buffer is reused). Otherwise the
+block can be late: each affected sample may then also be silence or frame
+F-1's continuation, at least one block must count late, and every other
+sample is still exact. Shifts past about 512 - 2 x chunk overflow the two
+frame slots and drop a frame at capture, which the model does not cover.
+`--shift F:+D` leaves a D-frame silent gap before frame F.
+
+`run.sh` also builds a 5.1, 2/0, 5.1 concatenation (`layout.ac3`) to check
+the per-block channel mapping across layout changes. The decode harness
+alternates two block buffers and fills each with NaN before decoding into
+it, so any sample `a52_block()` leaves unwritten breaks the checksum.
+
 ## Files
 
 - `ac3_test.c`: decode, table check and host timing.
-- `stream_test.c`: wraps an .ac3 file into an IEC 61937 carrier and runs the firmware stream layer (`firmware/DSPi/ac3_stream.c`) against the direct decode delayed by one burst period; options `--swap`, `--chunk N`, `--stall N`.
+- `stream_test.c`: wraps an .ac3 file into an IEC 61937 carrier and runs the firmware stream layer (`firmware/DSPi/ac3_stream.c`) against a model built from direct decodes; options `--swap`, `--chunk N`, `--stall N`, `--corrupt N`, `--pcerr N`, `--shift F:D`, `--reset P`, `--dump FILE` (see the file header and "Stream test model" below).
 - `compare.py`, `strip_channels.py`: float32 comparison helpers.
 - `gen_imdct_tables.py`: regenerates `firmware/DSPi/ac3/imdct_tables.h`.
 - `gen_bench_frames.py`: embeds the bench vector at build time.

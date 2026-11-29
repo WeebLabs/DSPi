@@ -43,6 +43,10 @@ int g_drc_mode = 1;
 int g_dialnorm = 0;
 
 static Ac3Decoder g_dec;   // the decoder every command uses; cmd_decode reports from it
+// decode alternates two block buffers and, with g_poison, fills each with
+// NaN first: any sample a52_block() fails to write breaks the checksum.
+static Ac3Block g_blk[2];
+static int g_poison = 0;
 
 static int decode_stream(Ac3Decoder *d, const uint8_t *buf, size_t len, FILE *out,
                          uint32_t *checksum, int max_frames, int *errors) {
@@ -62,10 +66,16 @@ static int decode_stream(Ac3Decoder *d, const uint8_t *buf, size_t len, FILE *ou
         if (pos + (size_t)n > len) break;
         if (ac3_decoder_frame_begin(dec, buf + pos)) { (*errors)++; pos += n; continue; }
         for (int b = 0; b < AC3_BLOCKS_PER_FRAME; b++) {
-            if (ac3_decoder_block(dec)) { (*errors)++; break; }
+            Ac3Block *blk = &g_blk[b & 1];
+            if (g_poison) {
+                uint32_t nan = 0x7FC0DEADu;
+                for (int r = 0; r < AC3_BLOCK_ROWS; r++)
+                    for (int i = 0; i < AC3_BLOCK_SAMPLES; i++) memcpy(&(*blk)[r][i], &nan, 4);
+            }
+            if (ac3_decoder_block(dec, blk)) { (*errors)++; break; }
             float inter[AC3_BLOCK_SAMPLES * AC3_CH_COUNT];
             for (int ch = 0; ch < AC3_CH_COUNT; ch++) {
-                const float *src = ac3_decoder_channel(dec, ch);
+                const float *src = ac3_decoder_channel(dec, blk, ch);
                 for (int i = 0; i < AC3_BLOCK_SAMPLES; i++)
                     inter[i * AC3_CH_COUNT + ch] = src ? src[i] : 0.0f;
             }
@@ -92,6 +102,7 @@ static int cmd_decode(int argc, char **argv) {
     size_t len;
     uint8_t *buf = read_file(argv[1], &len);
     if (!buf) return 1;
+    g_poison = 1;
     FILE *out = outpath ? fopen(outpath, "wb") : NULL;
     if (outpath && !out) { perror(outpath); return 1; }
     uint32_t sum; int errors;

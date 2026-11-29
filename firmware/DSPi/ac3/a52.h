@@ -4,8 +4,9 @@
  * Copyright (C) 1999-2000 Aaron Holtzman <aholtzma@ess.engr.uvic.ca>
  *
  * This file is part of a52dec, a free ATSC A-52 stream decoder.
- * Modified for DSPi (2026-10-22): float-only, static state, no CPU
- * acceleration API; see ac3_decoder.h for the DSPi wrapper.
+ * Modified for DSPi (2026-10-22, 2026-11-29): float-only, static state,
+ * caller-supplied block buffer, no CPU acceleration API; see ac3_decoder.h
+ * for the DSPi wrapper.
  * See http://liba52.sourceforge.net/ for updates.
  *
  * a52dec is free software; you can redistribute it and/or modify
@@ -49,10 +50,10 @@ typedef struct a52_state_s a52_state_t;
 #define A52_LFE 16
 #define A52_ADJUST_LEVEL 32
 
-/* samples must hold 256 * 12 floats: six 256-sample output channels followed
- * by their IMDCT overlap history. */
-void a52_init_static (a52_state_t * state, sample_t * samples);
-sample_t * a52_samples (a52_state_t * state);
+/* delay holds 256 * 6 floats of IMDCT overlap history and must persist
+ * across blocks.  a52_block() decodes into samples (256 * 6 floats, LFE row
+ * first when present); nothing in samples is read from an earlier block. */
+void a52_init_static (a52_state_t * state, sample_t * delay);
 int a52_syncinfo (const uint8_t * buf, int * flags,
 		  int * sample_rate, int * bit_rate);
 int a52_crc (uint8_t * buf, int len);
@@ -60,6 +61,6 @@ int a52_frame (a52_state_t * state, const uint8_t * buf, int * flags,
 	       level_t * level, sample_t bias);
 void a52_dynrng (a52_state_t * state,
 		 level_t (* call) (level_t, void *), void * data);
-int a52_block (a52_state_t * state);
+int a52_block (a52_state_t * state, sample_t * samples);
 
 #endif /* A52_H */
