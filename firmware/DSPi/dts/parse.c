@@ -6,7 +6,7 @@
  * Modified for DSPi (2026-11-29): static state, packed side info, errors
  * instead of prints (DSYNC, block code, bitalloc, out-of-range fields), only
  * 512-sample frames whose channel count matches amode, no downmix, Huffman
- * codes decoded by generated tries (huff_tries.h), subband samples decoded
+ * codes decoded by generated lookup tables (huff_lut.h), subband samples decoded
  * into the caller's block rows, QMF and LFE synthesis moved to qmf.c,
  * dts_real_t arithmetic, scale factor adjustment by code book, joint
  * intensity reconstructed (stock behaviour kept under DTS_STOCK_COMPAT).
@@ -35,7 +35,7 @@
 #include "bitstream.h"
 
 #include "tables.h"
-#include "huff_tries.h"
+#include "huff_lut.h"
 #include "tables_quantization.h"
 #include "tables_adpcm.h"
 #include "tables_vq.h"
@@ -44,16 +44,22 @@
 
 static const float adj_table[] = { 1.0, 1.1250, 1.2500, 1.4375 };
 
-/* One Huffman code by walking its trie (huff_tries.h) a bit at a time;
- * equals stock's table search on every code (dts_test tables). */
+/* One Huffman code by table lookup (huff_lut.h): a peek per level, deeper
+ * levels only for long codes; equals stock's table search on every code. */
 DTS_HOT
-static inline int InverseQ (dca_state_t * state, const int16_t * trie)
+static inline __attribute__((always_inline))
+int InverseQ (dca_state_t * state, const uint16_t * lut)
 {
-    int c = 0;
+    unsigned nb = lut[0], e = lut[1 + bitstream_peek (state, nb)];
 
-    while ((c = trie[2 * c + bitstream_get (state, 1)]) >= 0)
-        ;
-    return c + DCA_HUFF_LEAF;
+    while (e & 0x8000)
+    {
+        bitstream_get (state, nb);
+        nb = (e >> 12) & 7;
+        e = lut[1 + (e & 0x0FFF) + bitstream_peek (state, nb)];
+    }
+    bitstream_get (state, (e >> 8) & 15);
+    return (int)(e & 0xFF) - DCA_HUFF_BIAS;
 }
 
 /* Very compact version of the block code decoder that does not use table
@@ -600,7 +606,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
             else if (abits < 11 && bitalloc_select_t[abits][sel])
             {
                 /* Huffman code */
-                const int16_t * huff = bitalloc_select_t[abits][sel];
+                const uint16_t * huff = bitalloc_select_t[abits][sel];
                 for (m=0; m<8; m++)
                     s[m * DCA_SUBBANDS] = InverseQ (state, huff);
             }

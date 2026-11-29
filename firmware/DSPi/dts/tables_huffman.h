@@ -5,8 +5,8 @@
  * This file is part of libdca, a free DTS Coherent Acoustics stream decoder.
  * Modified for DSPi (2026-11-29): packed entries, transient tables b and c
  * sorted by code length (stock's search missed their short codes), InverseQ
- * dropped.  Source of huff_tries.h (tools/dts_test/gen_huff_tries.py) and
- * of its check; the decoder itself does not include this file.
+ * dropped.  Source of huff_lut.h (tools/dts_test/gen_huff_lut.py) and of
+ * its check; the decoder itself does not include this file.
  * See http://www.videolan.org/developers/libdca.html for updates.
  *
  * libdca is free software; you can redistribute it and/or modify

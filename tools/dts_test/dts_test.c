@@ -117,11 +117,14 @@ static int cmd_decode(int argc, char **argv) {
     return (errors || frames == 0) ? 1 : 0;
 }
 
-// C recomputation of the generated tables: libdca's pre_calc_cosmod(), and
-// stock's InverseQ() search against the Huffman tries for every code.
+// C recomputation of the generated tables (libdca's pre_calc_cosmod() and
+// the fast QMF's constants), stock's InverseQ() search against the Huffman
+// lookup tables for every code, the fast DCT and the bit reader.
 #include "../../firmware/DSPi/dts/cosmod_tables.h"
+#include "../../firmware/DSPi/dts/qmf_tables.h"
 #include "../../firmware/DSPi/dts/tables_huffman.h"
-#include "../../firmware/DSPi/dts/huff_tries.h"
+#include "../../firmware/DSPi/dts/huff_lut.h"
+#include "../../firmware/DSPi/dts/bitstream.h"
 
 typedef struct { uint32_t bits; int len, pos; } BitSrc;   // MSB-first
 static int bit_next(BitSrc *b) { return b->pos < b->len ? (b->bits >> (b->len - 1 - b->pos++)) & 1 : 0; }
@@ -139,25 +142,40 @@ static int stock_search(const huff_entry_t *huff, BitSrc *b) {
     return 0;   // stock's fall-through value
 }
 
-static int trie_decode(const int16_t *t, BitSrc *b) {
-    int c = 0;
-    while ((c = t[2 * c + bit_next(b)]) >= 0);
-    return c + DCA_HUFF_LEAF;
+// parse.c's InverseQ() on a BitSrc (zeros past its end).
+static unsigned src_peek(const BitSrc *b, unsigned n) {
+    unsigned w = 0;
+    for (unsigned i = 0; i < n; i++) {
+        int p = b->pos + (int)i;
+        w = (w << 1) | (p < b->len ? (b->bits >> (b->len - 1 - p)) & 1 : 0);
+    }
+    return w;
 }
 
-// Every bit string one longer than the longest code: the trie must consume
+static int lut_decode(const uint16_t *lut, BitSrc *b) {
+    unsigned nb = lut[0], e = lut[1 + src_peek(b, nb)];
+    while (e & 0x8000) {
+        b->pos += nb;
+        nb = (e >> 12) & 7;
+        e = lut[1 + (e & 0x0FFF) + src_peek(b, nb)];
+    }
+    b->pos += (e >> 8) & 15;
+    return (int)(e & 0xFF) - DCA_HUFF_BIAS;
+}
+
+// Every bit string one longer than the longest code: the table must consume
 // and return what stock's search does.  Each entry must also decode to itself
 // (always true of the sorted tables the device build uses).
-static int check_book(const huff_entry_t *h, const int16_t *t, int self) {
+static int check_book(const huff_entry_t *h, const uint16_t *t, int self) {
     int bad = 0, maxlen = 0;
     for (int e = 0; h[e].length; e++) if (h[e].length > maxlen) maxlen = h[e].length;
     for (uint32_t n = 0; n < (1u << (maxlen + 1)); n++) {
         BitSrc s1 = { n, maxlen + 1, 0 }, s2 = s1;
-        if (stock_search(h, &s1) != trie_decode(t, &s2) || s1.pos != s2.pos) bad++;
+        if (stock_search(h, &s1) != lut_decode(t, &s2) || s1.pos != s2.pos) bad++;
     }
     for (int e = 0; self && h[e].length; e++) {
         BitSrc s = { (uint32_t)h[e].code, h[e].length, 0 };
-        if (trie_decode(t, &s) != h[e].value || s.pos != h[e].length) bad++;
+        if (lut_decode(t, &s) != h[e].value || s.pos != h[e].length) bad++;
     }
     return bad;
 }
@@ -173,9 +191,122 @@ static const huff_entry_t *const tmode_ref[] = { bitalloc_a_4, stock_b_4, stock_
 #define TMODE_SELF 1
 #endif
 
+static uint32_t g_rng = 12345;
+static uint32_t rnd(void) { g_rng = g_rng * 1664525u + 1013904223u; return g_rng >> 8; }
+
+static int same_real(dts_real_t a, double ref) { return (double)a == (double)(dts_real_t)ref && (float)a == (float)ref; }
+
+static int check_qmf_tables(void) {
+    static const double scale = 1.4142135623730951 * 32768.0;
+    int bad = 0, j = 0;
+    for (int n = 16; n >= 2; n /= 2)
+        for (int k = 0; k < n / 2; k++, j++)
+            bad += !same_real(dca_dct3_tw[j], 1.0 / (2 * cos(M_PI * (2 * k + 1) / (2 * n))));
+    for (int k = 0; k < 8; k++) {
+        bad += !same_real(dca_dct4_pre[k], cos(M_PI * (4 * k + 1) / 64));
+        bad += !same_real(dca_dct4_pre[8 + k], sin(M_PI * (4 * k + 1) / 64));
+        bad += !same_real(dca_dct4_post[k], cos(M_PI * k / 16));
+        bad += !same_real(dca_dct4_post[8 + k], sin(M_PI * k / 16));
+    }
+    for (int k = 0; k < 16; k++) {
+        bad += !same_real(dca_qmf_c1[k], 0.25 / (2 * cos((2 * k + 1) * M_PI / 128)) / scale);
+        bad += !same_real(dca_qmf_c2[k], -0.25 / (2.0 * sin((2 * k + 1) * M_PI / 128)) / scale);
+    }
+    return bad;
+}
+
+#ifndef DTS_STOCK_COMPAT
+// The fast modulation (qmf.c) and stock's matrix products in the same type,
+// both against a long double matrix: the DCT-IV A[k] of a and the DCT-III
+// B[k] of b.  Errors in units of epsilon times the inputs' sum of magnitudes.
+static double check_dct(double *matrix_worst) {
+    double worst = 0, mworst = 0;
+    for (int trial = 0; trial < 2032; trial++) {
+        dts_real_t a[16], b[16], t[16], A[16];
+        long double l1a = 0, l1b = 0;
+        for (int i = 0; i < 16; i++) {
+            if (trial < 16) { a[i] = b[i] = (i == trial) ? 1 : 0; }            // impulses
+            else if (trial < 32) { a[i] = b[i] = (i == trial - 16) ? -0.37 : 0; }
+            else { a[i] = (dts_real_t)((rnd() & 0xFFFF) / 32768.0 - 1.0); b[i] = (dts_real_t)((rnd() & 0xFFFF) / 32768.0 - 1.0); }
+            l1a += fabsl((long double)a[i]); l1b += fabsl((long double)b[i]);
+        }
+        dts_real_t B[16];
+        for (int i = 0; i < 16; i++) B[i] = b[i];
+        dca_dct4_16(a, A, t, t + 8);
+        dca_dct3(B, t, 16, dca_dct3_tw);
+        for (int k = 0; k < 16; k++) {
+            long double ra = 0, rb = 0;
+            for (int i = 0; i < 16; i++) {
+                // Arguments reduced exactly first: cos of a large multiple of a
+                // rounded pi would be the reference's own largest error.
+                ra += (long double)a[i] * cosl(((2 * i + 1) * (2 * k + 1) % 128) * (long double)M_PI / 64);
+                rb += (long double)b[i] * cosl((i * (2 * k + 1) % 64) * (long double)M_PI / 32);
+            }
+            double eps = sizeof(dts_real_t) == 8 ? 2.220446049250313e-16 : 1.1920929e-07;
+            double ea = (double)(fabsl(A[k] - ra) / l1a) / eps, eb = (double)(fabsl(B[k] - rb) / l1b) / eps;
+            if (ea > worst) worst = ea;
+            if (eb > worst) worst = eb;
+            dts_real_t ma = 0, mb = 0;
+            for (int i = 0; i < 16; i++) {
+                ma += a[i] * dca_cos_mod[16 * k + i];
+                mb += b[i] * dca_cos_mod[256 + 16 * k + i];
+            }
+            ea = (double)(fabsl(ma - ra) / l1a) / eps; eb = (double)(fabsl(mb - rb) / l1b) / eps;
+            if (ea > mworst) mworst = ea;
+            if (eb > mworst) mworst = eb;
+        }
+    }
+    *matrix_worst = mworst;
+    return worst;
+}
+#endif
+
+// The bit reader in every packing against a reference bit list: random
+// get/peek sequences, zeros past the readable words, overrun only there.
+static int check_bitreader(void) {
+    int bad = 0;
+    static dca_state_t st;
+    for (int trial = 0; trial < 400; trial++) {
+        int form = trial & 3, word14 = form < 2, be = form & 1;
+        int nbytes = 2 * (48 + (int)(rnd() % 400));
+        uint8_t *buf = calloc(1, (size_t)nbytes + 4);
+        uint8_t refbits[(1024 + 4) * 8];
+        int nref = 0;
+        for (int w = 0; w < (nbytes + 4) / 2; w++) {
+            uint32_t v = rnd() & 0xFFFF;
+            if (word14) v = (v & 0x2000) ? (v | 0xC000) : (v & 0x3FFF);   // sign-extended
+            buf[2 * w + !be] = (uint8_t)(v >> 8);
+            buf[2 * w + be] = (uint8_t)v;
+        }
+        int readable_words = (nbytes + 4) / 4;
+        for (int w = 0; w < 2 * readable_words; w++) {
+            uint32_t v = be ? (buf[2 * w] << 8 | buf[2 * w + 1]) : (buf[2 * w + 1] << 8 | buf[2 * w]);
+            for (int i = word14 ? 13 : 15; i >= 0; i--) refbits[nref++] = (v >> i) & 1;
+        }
+        dca_bitstream_init(&st, buf, nbytes, !word14, be);
+        int pos = 0;
+        while (pos < nref + 40) {
+            uint32_t want = 0;
+            if (rnd() & 1) {
+                int n = 1 + (int)(rnd() % 16);
+                for (int i = 0; i < n; i++) want = want << 1 | (pos + i < nref ? refbits[pos + i] : 0);
+                if (bitstream_peek(&st, (uint32_t)n) != want) bad++;
+            } else {
+                int n = 1 + (int)(rnd() % 24);
+                for (int i = 0; i < n; i++) want = want << 1 | (pos + i < nref ? refbits[pos + i] : 0);
+                if (bitstream_get(&st, (uint32_t)n) != want) bad++;
+                pos += n;
+                if ((pos >= nref) != (st.overrun != 0)) bad++;
+            }
+        }
+        free(buf);
+    }
+    return bad;
+}
+
 static int cmd_tables(void) {
     double ref[544];
-    int i, j, k, bad = 0, hbad = 0, books = 0;
+    int i, j, k, bad = 0, hbad = 0, qbad, rbad, books = 0;
     for (j = 0, k = 0; k < 16; k++)
         for (i = 0; i < 16; i++) ref[j++] = cos((2 * i + 1) * (2 * k + 1) * M_PI / 64);
     for (k = 0; k < 16; k++)
@@ -187,8 +318,9 @@ static int cmd_tables(void) {
         if ((double)dca_cos_mod[i] != (double)(dts_real_t)ref[i]) bad++;
         if ((float)dca_cos_mod[i] != (float)ref[i]) bad++;
     }
-    printf("tables (%s): cosine modulation %d mismatching entries of 544\n",
-           sizeof(dts_real_t) == 8 ? "double" : "float", bad);
+    qbad = check_qmf_tables();
+    printf("tables (%s): cosine modulation %d of 544, fast QMF constants %d of 79 mismatching\n",
+           sizeof(dts_real_t) == 8 ? "double" : "float", bad, qbad);
 
     for (i = 0; i < 5; i++, books++) hbad += check_book(bitalloc_12[i], bitalloc_12_t[i], 1);
     for (i = 0; i < 5; i++, books++) hbad += check_book(scales_129[i], scales_129_t[i], 1);
@@ -198,14 +330,23 @@ static int cmd_tables(void) {
             if (!bitalloc_select[i][j] != !bitalloc_select_t[i][j]) hbad++;
             if (bitalloc_select[i][j]) { hbad += check_book(bitalloc_select[i][j], bitalloc_select_t[i][j], 1); books++; }
         }
-    printf("tables: Huffman tries %d mismatches in %d codebooks%s\n", hbad, books,
+    printf("tables: Huffman lookup %d mismatches in %d code books%s\n", hbad, books,
 #ifdef DTS_STOCK_COMPAT
            " (stock compat)"
 #else
            ""
 #endif
            );
-    return (bad || hbad) ? 1 : 0;
+    rbad = check_bitreader();
+    printf("tables: bit reader %d mismatches (400 random streams, all packings)\n", rbad);
+    int dbad = 0;
+#ifndef DTS_STOCK_COMPAT
+    double mw, w = check_dct(&mw);
+    dbad = w > 16.0;
+    printf("tables: fast DCT worst error %.2f epsilon x input L1, stock's matrix %.2f "
+           "(limit 16, 2032 inputs)\n", w, mw);
+#endif
+    return (bad || hbad || qbad || rbad || dbad) ? 1 : 0;
 }
 
 static int cmd_bench(int argc, char **argv) {

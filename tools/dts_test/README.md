@@ -25,12 +25,20 @@ Requirements: ffmpeg with the `dca` encoder, a C compiler, python3 (no numpy).
 
 ## Checks
 
-1. **Generated tables.** `dts_test tables` (both builds) recomputes libdca's
-   `pre_calc_cosmod()` in C and compares it with `cosmod_tables.h`, as a double
-   and as its float rounding. It also decodes every code of every Huffman
-   codebook with stock's `InverseQ()` search over `tables_huffman.h` and with
-   the generated tries in `huff_tries.h`, and requires the same value and
-   length from both.
+1. **Tables, fast DCT and bit reader.** `dts_test tables` (all three builds)
+   recomputes in C libdca's `pre_calc_cosmod()` (`cosmod_tables.h`) and the
+   fast QMF's constants (`qmf_tables.h`), as doubles and as their float
+   rounding. It decodes every bit string one bit longer than each Huffman
+   code book's longest code with stock's `InverseQ()` search over
+   `tables_huffman.h` and with the lookup tables in `huff_lut.h`, and requires
+   the same value and length from both. It runs the bit reader's get and peek
+   in all four packings against a reference bit list, 400 random streams, past
+   the end of the readable words, with the overrun flag. In the shipped builds
+   it compares the fast modulation with a long double matrix product on 32
+   impulses and 2,000 random inputs: worst 3.8 epsilon x the inputs' L1 norm in
+   float (stock's float matrix 1.2), 9.0 in double (stock's double matrix
+   20.3, its cosine table being computed from unreduced arguments); limit 16.
+   Each generated header must also match its generator's fresh output.
 2. **Bit-exact with stock libdca.** The compat double build with `--raw` must match
    stock libdca bit for bit on every output sample of every vector (float bit
    patterns, since stock's output is float), and on every block `fuzz.py`
@@ -39,15 +47,16 @@ Requirements: ffmpeg with the `dca` encoder, a C compiler, python3 (no numpy).
    16-bit little-endian and to 14-bit in both byte orders (14 bits per word,
    sign-extended into bits 15:14, as a DTS CD carries them). Every packing
    must decode to the same checksum in both shipped builds and match stock.
-4. **Float against double.** The measured minimum per vector is 121 to
-   122.5 dB. The ADPCM vectors (`*a`) measure about 115 dB, because the
-   predictor feeds float rounding back into later samples. Each threshold
-   sits 1 to 1.5 dB under the measured minimum (2026-11-29). Both builds
-   are the shipped (non-compat) code.
+4. **Float against double.** The measured minimum per vector is 123.5 to
+   127.3 dB. The ADPCM vectors (`*a`) measure about 115 dB, because the
+   predictor feeds float rounding back into later samples. The thresholds
+   date from before the fast QMF, which raised every non-ADPCM figure by 1.3
+   to 4.7 dB, and were left as they were. Both builds are the shipped
+   (non-compat) code.
 5. **Against ffmpeg's decoder.** These checks use ffmpeg's channels in DSPi
    columns. 5.1 is L R C LFE Ls Rs in both, and the other layouts are picked
-   by `pick_channels.py`. The measured minimum is 118 to 125 dB, and 108 to
-   109 dB with ADPCM. Each threshold sits 2 to 3 dB under it.
+   by `pick_channels.py`. The measured minimum is 119.4 to 125.6 dB, and 108
+   to 109 dB with ADPCM. Each threshold sits 2 to 5 dB under it.
 
 The thresholds live in `VECTORS` in `run.sh`, one line per vector. Every
 vector is one second from ffmpeg's `dca` encoder (`t` tones, `v` noisy
@@ -83,6 +92,14 @@ material, `a` with `-dca_adpcm 1`, `cd` 44.1 kHz stereo).
 10. **Sum/difference.** `patch_flags.py` sets SUMF, SUMS or AMODE 3 on the
     stereo, mono, 4.0 (also recast as AMODE 7), 5.0 and 5.1 vectors, 11
     cases. Each decode must match ffmpeg to 116 dB (measured 118.8 to 126).
+11. **Sanitizer damage fuzz.** `asan_fuzz.c`, built with AddressSanitizer and
+    UBSan, damages random frames after the sync word (bit flips, byte
+    overwrites, 8-byte bursts) on eight vectors including 14-bit, 16-bit
+    little-endian, ADPCM and joint intensity ones. Each frame goes into an
+    allocation of exactly its header's length plus the 4-byte slack and is
+    decoded as `codec_stream.c`'s `dts_begin` and `dts_block` do, with the
+    decoder kept across frames. It must finish with no sanitizer report and
+    no non-finite output (64,000 frames, about 3 s).
 
 The decode harness alternates two block buffers and fills each with NaN
 before every block. Any sample `dts_decoder_block()` leaves unwritten breaks
@@ -91,7 +108,7 @@ zero, and a NaN anywhere also counts as an error.
 
 ## Deviations from stock (`DTS_STOCK_COMPAT`)
 
-The shipped decoder departs from stock libdca in five places. `-DDTS_STOCK_COMPAT`
+The shipped decoder departs from stock libdca in six places. `-DDTS_STOCK_COMPAT`
 restores stock in all of them, and only the bit-exact proof build uses it.
 
 - **Step sizes.** Stock scales subband samples by two-digit decimals
@@ -112,6 +129,11 @@ restores stock in all of them, and only the bit-exact proof build uses it.
   them, so a joint-coded channel loses its upper subbands. The port copies
   the source channel's subband samples scaled by annex D.3 (clause C.3.4)
   before synthesis.
+- **Synthesis.** Stock's cosine modulation is two 16 x 16 matrix products
+  per 32-sample step. The port computes the same 16-point DCT-IV through an
+  8-point complex FFT between two rotations, and the 16-point DCT-III by
+  Lee's recursion, with the output divisor folded into the history weights.
+  That changes rounding only (see check 1).
 - **Sum/difference.** Stock ignores SUMF, SUMS and AMODE 3. The port undoes
   them on the decoded rows (L = L + R, R = L - R, and likewise Ls and Rs,
   clause C.3.5). Synthesis is linear, so this equals the clause's butterfly
@@ -239,7 +261,9 @@ frame is dropped at any poll size up to 192.
 
 `dts_test bench <file> [passes]` times the decode twice: with the checksum
 and interleave, as `ac3_test bench` does, and decode only. Host numbers are
-for comparison only. The device bench is authoritative.
+for comparison only. The device bench is authoritative. The host compiler
+vectorises stock's matrix products with NEON, which the M33 does not have,
+so for kernel comparisons build with `-fno-vectorize -fno-slp-vectorize`.
 
 ## Using the decoder in another host test
 
@@ -263,8 +287,10 @@ binary, because both decoders define `decode_scratch` weak.
 - `make_joint.py`: joint intensity recoding for the joint check.
 - `patch_flags.py`: SUMF, SUMS and AMODE rewrite for the sum/difference check.
 - `gen_cosmod_tables.py`: regenerates `firmware/DSPi/dts/cosmod_tables.h`.
-- `gen_huff_tries.py`: regenerates `firmware/DSPi/dts/huff_tries.h` from
+- `gen_qmf_tables.py`: regenerates `firmware/DSPi/dts/qmf_tables.h`.
+- `gen_huff_lut.py`: regenerates `firmware/DSPi/dts/huff_lut.h` from
   `tables_huffman.h`.
+- `asan_fuzz.c`: the sanitizer damage fuzz.
 - `gen_bench_frames.py`: cuts and embeds the bench vector.
 - `vectors/`: the bench vector and its checksum sidecar.
 - `stream_test.c`: the stream layer test over type I, raw DTS CD and codec switches (see "Stream test model").

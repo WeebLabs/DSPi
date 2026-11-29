@@ -52,27 +52,46 @@ int dca_bitstream_init (dca_state_t * state, const uint8_t * buf,
     return 0;
 }
 
+/* The next stream word in reading order (28 bits in 14-bit mode), or 0 past
+ * the frame's last readable word. */
 DTS_HOT
-static inline void bitstream_fill_current (dca_state_t * state)
+static inline uint32_t next_word (const dca_state_t * state)
 {
-    uint32_t tmp = 0;
+    uint32_t tmp = 0, w;
 
     if (state->buffer_start < state->buffer_end)
         tmp = *state->buffer_start;
-    else
-        state->overrun = 1;
-    state->buffer_start++;
 
     if (state->bigendian_mode)
-        state->current_word = __builtin_bswap32 (tmp);
+        w = __builtin_bswap32 (tmp);
     else
-        state->current_word = (tmp >> 16) | (tmp << 16);
+        w = (tmp >> 16) | (tmp << 16);
 
     if (!state->word_mode)
-    {
-        state->current_word = (state->current_word & 0x00003FFF) |
-            ((state->current_word & 0x3FFF0000 ) >> 2);
-    }
+        w = (w & 0x00003FFF) | ((w & 0x3FFF0000 ) >> 2);
+    return w;
+}
+
+DTS_HOT
+static inline void bitstream_fill_current (dca_state_t * state)
+{
+    if (state->buffer_start >= state->buffer_end)
+        state->overrun = 1;
+    state->current_word = next_word (state);
+    state->buffer_start++;
+}
+
+/* Bottom half of bitstream_peek: the current word runs out, so the rest come
+ * from the next one, read without consuming it. */
+DTS_HOT
+uint32_t dca_bitstream_peek_bh (const dca_state_t * state, uint32_t num_bits)
+{
+    uint32_t bl = state->bits_left, need = num_bits - bl, hi = 0;
+    uint32_t width = state->word_mode ? 32 : 28;
+
+    if (bl)
+        hi = (state->current_word << (32 - bl)) >> (32 - bl);
+    return (hi << need) | (next_word (state) >> (width - need));
 }
 
 /*

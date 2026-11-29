@@ -24,10 +24,16 @@ cc "${CFLAGS[@]}" -DDTS_REAL_DOUBLE -DDTS_STOCK_COMPAT -o "$WORK/dts_test_ds" \
 status=0
 fail() { echo "FAIL $*"; status=1; }
 
-echo "== generated tables (cosine modulation, Huffman tries)"
+echo "== tables, fast DCT and bit reader"
 "$WORK/dts_test" tables || status=1
 "$WORK/dts_test_d" tables || status=1
 "$WORK/dts_test_ds" tables || status=1
+# The committed generated headers must match their generators' output.
+for g in gen_cosmod_tables.py:cosmod_tables.h gen_qmf_tables.py:qmf_tables.h gen_huff_lut.py:huff_lut.h; do
+    python3 "$HERE/${g%%:*}" "$WORK/regen.h" > /dev/null
+    cmp -s "$WORK/regen.h" "$DTS/${g##*:}" && echo "PASS ${g##*:} regenerates identically" \
+        || fail "${g##*:} differs from ${g%%:*} output"
+done
 
 TONES51='aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*554*t)|0.45*sin(2*PI*659*t)|0.6*sin(2*PI*55*t)|0.3*sin(2*PI*880*t)|0.3*sin(2*PI*1109*t):c=5.1(side):s=48000'
 TONES20='aevalsrc=0.5*sin(2*PI*440*t)|0.4*sin(2*PI*660*t):c=stereo:s=44100'
@@ -206,6 +212,15 @@ v40_1024 0,1,4,5 --sumf --sums
 v40_1024 0,1,2,4 --amode 7 --sumf --sums
 v50_1509 0,1,2,4,5 --sumf --sums
 CASES
+
+# Damage fuzz of the shipped float decoder under AddressSanitizer and UBSan:
+# each frame in an allocation of exactly its length plus the 4-byte slack.
+echo "== sanitizer damage fuzz"
+cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra \
+   -o "$WORK/asan_fuzz" "$HERE/asan_fuzz.c" "${SRC[@]}" -lm
+"$WORK/asan_fuzz" 1 8000 "$WORK/v51_1509a.dts" "$WORK/v51_754a.dts" "$WORK/v20_cd_14le.dts" \
+    "$WORK/t20_cd_14be.dts" "$WORK/v51_1509_16le.dts" "$WORK/jt.dts" "$WORK/v10_384.dts" \
+    "$WORK/v40_1024.dts" || fail "sanitizer damage fuzz"
 
 # The committed bench vector must still decode to the checksum the device
 # bench compares against (vectors/*.sum).

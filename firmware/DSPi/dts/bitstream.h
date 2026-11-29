@@ -32,6 +32,7 @@
 int dca_bitstream_init (dca_state_t * state, const uint8_t * buf,
                         int frame_bytes, int word_mode, int endian_mode);
 uint32_t dca_bitstream_get_bh (dca_state_t * state, uint32_t num_bits);
+uint32_t dca_bitstream_peek_bh (const dca_state_t * state, uint32_t num_bits);
 
 DTS_HOT
 static inline uint32_t bitstream_get (dca_state_t * state, uint32_t num_bits)
@@ -47,4 +48,14 @@ static inline uint32_t bitstream_get (dca_state_t * state, uint32_t num_bits)
     }
 
     return dca_bitstream_get_bh (state, num_bits);
+}
+
+/* The next num_bits (1 to 16) without consuming them; bits past the frame's
+ * last readable word read as zero (consuming them still flags overrun). */
+DTS_HOT
+static inline uint32_t bitstream_peek (const dca_state_t * state, uint32_t num_bits)
+{
+    if (num_bits <= state->bits_left)
+        return (state->current_word << (32 - state->bits_left)) >> (32 - num_bits);
+    return dca_bitstream_peek_bh (state, num_bits);
 }
