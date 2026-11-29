@@ -28,26 +28,32 @@
 #endif
 #define INPUT_ARENA_SPDIF_WORDS  3072u
 #if PICO_RP2350
-// AC-3 decode (ac3_stream.c static-asserts these against its own sizes):
-// two frame buffers with the bit reader's 4-byte slack, and two planar
-// decoded blocks of six 256-sample rows that the decoder writes in place.
-#define INPUT_ARENA_AC3_FRAME_BYTES   3844u
-#define INPUT_ARENA_AC3_BLOCKS        2u
-#define INPUT_ARENA_AC3_BLOCK_ROWS    6u
-#define INPUT_ARENA_AC3_BLOCK_SAMPLES 256u
+// AC-3 and DTS decode (codec_stream.c static-asserts these against its own
+// sizes): two frame slots sized for AC-3 at 44.1 kHz with the bit reader's
+// 4-byte slack, the DTS ADPCM history (5 x 32 x 4 floats), and two planar
+// decoded blocks of six 256-sample rows that the decoders write in place.
+#define INPUT_ARENA_CODEC_FRAME_BYTES   2792u
+#define INPUT_ARENA_CODEC_BLOCKS        2u
+#define INPUT_ARENA_CODEC_BLOCK_ROWS    6u
+#define INPUT_ARENA_CODEC_BLOCK_SAMPLES 256u
 #endif
 
 // S/PDIF member: the receiver FIFO first (it carries the DMA alignment),
-// then, on RP2350, the AC-3 decoder's buffers, which only exist while the
-// S/PDIF receiver owns the arena.  32,264 B on RP2350, under the I2S member.
+// then, on RP2350, the decoders' buffers, which only exist while the S/PDIF
+// receiver owns the arena.  32,720 B on RP2350, within the I2S member.
 typedef struct {
     uint32_t fifo[INPUT_ARENA_SPDIF_WORDS];
 #if PICO_RP2350
-    uint8_t  ac3_frames[2][INPUT_ARENA_AC3_FRAME_BYTES] __attribute__((aligned(4)));
-    float    ac3_blocks[INPUT_ARENA_AC3_BLOCKS][INPUT_ARENA_AC3_BLOCK_ROWS]
-                       [INPUT_ARENA_AC3_BLOCK_SAMPLES];
+    uint8_t  codec_frames[2][INPUT_ARENA_CODEC_FRAME_BYTES] __attribute__((aligned(4)));
+    float    dts_adpcm[5][32][4];
+    float    codec_blocks[INPUT_ARENA_CODEC_BLOCKS][INPUT_ARENA_CODEC_BLOCK_ROWS]
+                         [INPUT_ARENA_CODEC_BLOCK_SAMPLES];
 #endif
 } InputArenaSpdif;
+#if PICO_RP2350
+// The decoder buffers must not grow the arena past the I2S member.
+_Static_assert(sizeof(InputArenaSpdif) <= 32768u, "S/PDIF arena member over 32 KB");
+#endif
 
 // Alignment is the largest DMA write-wrap requirement of any member.  Each
 // I2S row is its own wrap region, so row bytes == arena alignment is what

@@ -440,9 +440,9 @@ extern volatile uint32_t nominal_feedback_10_14;
 // ac3_config.h and Documentation/Features/ac3_decoding_spec.md.
 #define REQ_AC3_CONFIG              0x02
 
-// AC-3 decode bench (DSPI_AC3_BENCH builds only, RP2350).  wValue = passes
-// starts a run (0 = read only); returns Ac3BenchResult (44 B), or zero bytes
-// in builds without the bench.  See ac3_bench.h.
+// AC-3 / DTS decode bench (DSPI_AC3_BENCH builds only, RP2350).  wValue = passes
+// starts a run (0 = read only), wIndex = codec (0 AC-3, 1 DTS); returns
+// Ac3BenchResult (48 B), or zero bytes without the bench.  See ac3_bench.h.
 #define REQ_AC3_BENCH               0x9F
 
 // Buffer statistics

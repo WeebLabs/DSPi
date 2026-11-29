@@ -1,6 +1,6 @@
 # DSPi AC-3 / DTS Bitstream Decoding Plan
 
-*Version 0.6, 2026-11-29. Phases 0 to 3 implemented on branch `ac3-dts-decode`; host-verified and smoke-tested on hardware without an AC-3 source. RP2350 only. Protocol in `ac3_decoding_spec.md`. Version 0.6 narrows DTS to 512-sample frames (IEC 61937 type I and raw DTS CD streams) and corrects the DTS delay.*
+*Version 0.7, 2026-11-29. Phases 0 to 3 implemented on branch `ac3-dts-decode`; host-verified and smoke-tested on hardware without an AC-3 source. RP2350 only. Protocol in `ac3_decoding_spec.md`. Version 0.6 narrowed DTS to 512-sample frames (IEC 61937 type I and raw DTS CD streams) and corrected the DTS delay. Version 0.7 records the measured AC-3 cost after the in-place decode and the DTS port design (sections 7 to 9, Phase 4).*
 
 This document records the practicality assessment, the cost estimates and the phased plan for decoding AC-3 and DTS core bitstreams received on the S/PDIF input. It is a plan, not a protocol specification. Command byte layouts, notify packet formats and preset fields are decided in Phase 3 and will be written into a separate spec at that point.
 
@@ -8,7 +8,7 @@ This document records the practicality assessment, the cost estimates and the ph
 
 ## 1. Summary
 
-AC-3 decoding is practical on RP2350. The estimated cost is 7 to 12 % of core 0 at 307.2 MHz and about 20 KB of new RAM. DTS core decoding is feasible but costs roughly twice the CPU and three times the RAM, so it follows AC-3. DTS support is limited to 512-sample frames, which covers DVD, DTS CD and the core a Blu-ray player sends over optical. RP2040 is excluded. It has no FPU and about 45 KB of free RAM, and core 0 already runs the Q28 pipeline sample by sample.
+AC-3 decoding is practical on RP2350. The estimated cost is 7 to 12 % of core 0 at 307.2 MHz and about 20 KB of new RAM. DTS core decoding is feasible but costs roughly twice the CPU, so it follows AC-3. Its state overlays the AC-3 state, so it adds little RAM (section 7). DTS support is limited to 512-sample frames, which covers DVD, DTS CD and the core a Blu-ray player sends over optical. RP2040 is excluded. It has no FPU and about 45 KB of free RAM, and core 0 already runs the Q28 pipeline sample by sample.
 
 The decoder runs as sliced background work on core 0's main loop, the same way the spectrum analyser FFT does. Decoded 5.1 audio enters the pipeline as six ordinary input channels with a fixed delay anchored to the IEC 61937 burst start. The receiver, the soft VCXO and the output path are untouched.
 
@@ -84,16 +84,34 @@ The S/PDIF FIFO (12 KB), the I2S rings (32 KB) and the ADAT RX ring (8 KB) alrea
 
 The decoder working state must coexist with the live FIFO, so it is genuinely new RAM. AC-3 and DTS never decode at the same time, so their states overlay in one union.
 
-| Build | New RAM | Free afterwards |
+| Build | New RAM (RP2350) | Basis |
 |---|---|---|
-| AC-3 only | ~17-20 KB state | ~55 KB |
-| AC-3 + DTS core | ~45-50 KB state (union) | ~25 KB |
+| AC-3 only | 11.7 KB BSS and 4.8 KB RAM text, 16.5 KB in all | Measured 2026-11-29 against the branch base |
+| AC-3 + DTS core | about 14 KB BSS (union) and 8 to 10 KB RAM text | Estimate from libdca's state layout |
+
+On `release/v1.1.7` (134.8 KB free at bc87a2b, measured 2026-11-29) that leaves about 118 KB with AC-3 and about 111 to 113 KB with both.
+
+### DTS state
+
+Stock libdca needs about 62 KB: a 39.7 KB state struct, a 12.3 KB heap output buffer and 10 KB of stack. The port brings that to about 14 KB, close to the AC-3 state it overlays.
+
+| Item | Stock | Port |
+|---|---|---|
+| Output buffer | 12,288 B of heap | 0. Blocks decode into the arena block buffers, as AC-3 does |
+| QMF history (5 x 512 and 5 x 64) | 23,040 B, double | 11,520 B, float |
+| ADPCM history (5 x 32 x 4) | 5,120 B, double | 2,560 B, float, in the arena space the slot trim frees |
+| Cosine modulation table | 4,352 B | 0. Const, generated, in flash |
+| Subband work array (5 x 32 x 8) | 10,240 B of stack | 0. Subband samples decode into the block rows and are synthesized in place through a 1 KB scratch shared with the AC-3 FFT |
+| Side info and header fields | 6,816 B of `int` | about 1.9 KB, packed to bytes |
+| LFE history | 384 B, double | 192 B, float |
+
+The in-place synthesis works because each 32-sample step copies its 32 inputs to a local before it writes its 32 outputs. Core 0's stack is the 4 KB scratch bank, so the stock 10 KB stack array could not stay on the stack in any case.
 
 The ADAT output ring (30 KB) is not counted as reclaimable, because ADAT output can run alongside S/PDIF input. Making it part of the overlay is a product decision that would return about 30 KB to the DTS case.
 
-The two frame slots are 3,844 B each, sized for AC-3 at 32 kHz, which the receiver never locks to. The largest frames that can arrive are 2,788 B (AC-3 at 44.1 kHz, 640 kbps), 2,040 B (DTS type I) and 2,048 B (raw DTS CD). Shrinking the slots to 2,792 B at the DTS port frees 2.1 KB of arena for part of the DTS state.
+The two frame slots are 3,844 B each, sized for AC-3 at 32 kHz, which the receiver never locks to. The largest frames that can arrive are 2,788 B (AC-3 at 44.1 kHz, 640 kbps), 2,040 B (DTS type I) and 2,048 B (raw DTS CD). Shrinking the slots to 2,792 B at the DTS port frees 2.1 KB of arena, which with the 504 B already spare holds the 2,560 B ADPCM history.
 
-Hot loops (IMDCT, mantissa unpack, QMF synthesis) are RAM-pinned at an estimated 6 to 8 KB of `.data`. The `DATA_BUDGET` in `scripts/check_ram_placement.py` rises accordingly, and the checker runs after every hot-path change.
+The AC-3 hot loops cost 3.3 KB of RAM text at placement level 1 (measured). The DTS kernels (bit reader, sample unpack, QMF synthesis) are estimated at 3 to 5 KB and are sized by the bench. The `DATA_BUDGET` in `scripts/check_ram_placement.py` rises accordingly, and the checker runs after every hot-path change.
 
 ## 8. CPU estimates
 
@@ -109,10 +127,12 @@ One core at 307.2 MHz, derived from operation counts with the measured M33 FP oc
 
 At the 150 MHz fallback clock every figure doubles.
 
+The stock libdca synthesis is not a fast algorithm. Each 32-sample step costs about 1,600 multiply-accumulates per channel (a 32 x 32 cosine modulation and the 512-tap FIR) and shifts 480 history values, which puts five channels near 20 % of a core by operation count. The port keeps the stock arithmetic first, so it can be proven against upstream. If the device bench exceeds the 25 % budget, the remedy is a DCT-based synthesis with a circular history. That changes rounding, so it comes with its own verification.
+
 ## 9. Decoder sources and licensing
 
 - **liba52** (GPLv2 or later) for AC-3. Small, C, float build, self-contained IMDCT. Port needs static state instead of `malloc`, const tables instead of init-time generation, and `-ffp-contract=off` evaluated per the existing kernel measurements.
-- **libdca** (GPLv2 or later) for DTS core. Larger code and Huffman tables, flash-resident under XIP, hot synthesis loop RAM-pinned. It reads 14-bit and 16-bit streams of either byte order natively, so raw DTS CD frames need no repacking.
+- **libdca** (GPLv2 or later) for DTS core. Larger code and Huffman tables, flash-resident under XIP, hot synthesis loop RAM-pinned. It reads 14-bit and 16-bit streams of either byte order natively, so raw DTS CD frames need no repacking. The port needs static state, float throughout with a host build switch back to double (so the restructured code can be proven bit-exact against stock before the float build is compared with it), a const generated cosine table, no stdio, and an error return where stock only prints (a failed subframe DSYNC check).
 - The repo is GPLv3, so both are licence-compatible. FFmpeg's decoders are LGPL and also compatible but drag in libavcodec infrastructure, so they are not used.
 - The AC-3 essential patents expired in 2017. The original DTS core patents appear to be past term but must be confirmed before DTS ships. Neither "Dolby Digital" nor "DTS" may be used as a product name without a trademark licence, so the feature is called AC-3 and DTS core decoding. This is not legal advice.
 
@@ -158,12 +178,20 @@ At the 150 MHz fallback clock every figure doubles.
 
 ### Phase 4. DTS core
 
-- Port libdca behind the same deframer for burst type 11 only (type I, 512-sample frames). Types 12 and 13 stay muted.
-- Detect raw DTS CD streams by the sync word in section 2 and feed them to the same capture. The frame starts at the sync word itself, is 2048 bytes long and repeats every 512 carrier frames. Mute from the first match, confirm on the second sync one period later, and release an unconfirmed match after one period.
-- The detection costs one extra compare per carrier word in the poll, estimated under 0.1 % of a core and under 100 B of RAM text, with no BSS. Keep it out of the loop's control flow the way the Phase 0 mute is, and re-run the placement checker.
-- Use the 768-frame DTS delay from section 6.
-- Overlay its state with the AC-3 state, and shrink the frame slots as section 7 describes.
-- Re-run the Phase 1 bench against the 25 % budget.
+**Status 2026-11-29.** Implemented and host-verified, then revised after an audit round the same day. Nothing has run on hardware (no DTS source), and the bench extension is compile-verified only. libdca is ported under `firmware/DSPi/dts/` (wrapper `dts_decoder.c/.h`, generated cosine and Huffman trie tables, no downmix), and `codec_stream.c/.h` replaces `ac3_stream.c/.h` with per-codec descriptors (delay 1536 or 768, blocks per frame 6 or 2, blocks per call 2 or 1). A double build with `DTS_STOCK_COMPAT` is bit-exact with stock libdca on all 10 vectors in four packings and on a differential fuzz, which proves the port's mechanics. The shipped decoder departs from stock where stock is wrong, and is checked against ffmpeg instead. Its float build agrees with ffmpeg to 118 to 125 dB on the non-ADPCM vectors and about 108 dB on the ADPCM ones (ffmpeg's ADPCM is fixed point), and with the double build to 115 to 122.6 dB. The `run.sh` thresholds are 116 to 118 dB against ffmpeg (106 dB for ADPCM) and 114 to 121 dB float against double. The bench vector's checksum is now 0x2f31ae0d. The stream test passes type I and raw DTS CD on both parities at poll sizes 1 to 192 with no late blocks or drops, plus AC-3/DTS switches, bursts followed by a raw CD at several gaps, 14-bit type I payloads, faults and resets, and it checks that no bitstream frame leaks through as PCM. The decoder state measures 12,644 B (union `codec_dec` 12,656 B, +2,080 B over AC-3) against the estimated 14 KB, and level 1 RAM text 2,952 B against 3 to 5 KB. The RP2350 release build has `.data` 105,320 B with `DATA_BUDGET` raised to 107,520 B, and 53,884 B free. CPU is unmeasured. Host timing scaled by AC-3's measured 10.9 % gives 17 to 24 % of a core, inside the 25 % budget, and the gate below still needs `bench_poll.py --codec dts` on the device. Where the design above proved wrong, the code differs as follows. Detection costs more RAM text than "under 100 B". The cold event grows about 230 to 250 B and the capture path about 420 B, while the hot poll is flat, and the detector struct grows 12 B. An unconfirmed match mutes 513 frames, not exactly one period, because confirmation can only arrive at word 1,026 and the poll also zeroes the frame of sync word 0. A CD sync can only be ignored at the head of a burst payload (hold 8,187 words), because ignoring it for the whole burst hold delayed a switch to a raw CD by 85 to 105 ms. A codec switch needs extra rules. Any frame of the other codec, queued, arriving or held, cuts the frame in progress, and a new-codec block may take the buffer of the old frame's cut-short last block, so up to 255 frames of it can play as silence. The decoder is also re-initialised when the raw CD flag changes. A host sees format OTHER for one period and then DTS at a CD start from PCM, which is two notifies. A DSYNC failure silences the rest of its frame, not only its block, and libdca checks DSYNC only after a subframe's last subsubframe, which protects only block 1 on ffmpeg's frames. Keeping stock's arithmetic for the shipped build, as section 8 intended, was wrong in five places. Transient codebooks b and c never matched their short codes. The two-digit decimal step table was up to 0.13 % low, so the shipped build uses the annex D.2 codes divided by 4,194,304. The specification contradicts itself on ADJ: clause 5.4.3 stores it per ABITS code book while the clause 5.6 pseudo-code, which stock follows, indexes it by SEL. An ffmpeg oracle with patched ADJ fields agreed to 113.6 to 119.5 dB by abits against 12.9 to 42.3 dB by SEL, so the shipped code indexes by abits. Stock ignored joint intensity, which is now decoded per annex C.3.4 and agrees with ffmpeg to 113.2 to 126 dB (16.5 to 29.8 dB before), verified for 6-bit joint scales only. Sum/difference decoding (clause C.3.5), which stock also ignores, is now undone on the decoded rows (L = L + R, R = L - R, and likewise Ls and Rs) for SUMF or AMODE 3 and for SUMS. ffmpeg's decoder on vectors with the flags patched in is the oracle, and it agrees to 118.8 dB or better in 11 cases. AMODE 5 (3/0) and 6 (2/1) keep the coded pair, because ffmpeg's encoder cannot make a three-channel stream to verify them. Several out-of-range fields also read out of bounds in stock and are now rejected. See the architecture doc's "DTS Core Decoding".
+
+**Design, decided 2026-11-29.**
+
+- **Scope.** Port libdca behind the same deframer for burst type 11 only (type I, 512-sample frames). Types 12 and 13 stay muted.
+- **DTS CD.** Detect raw DTS CD streams by the sync word in section 2 and feed them to the same capture. The frame starts at the sync word itself, is 2048 bytes long and repeats every 512 carrier frames. Mute from the first match, confirm on the second sync one period later, and release an unconfirmed match after one period.
+- **Detection cost.** One extra compare per carrier word in the poll, estimated under 0.1 % of a core and under 100 B of RAM text, with no BSS. Keep it out of the loop's control flow the way the Phase 0 mute is, and re-run the placement checker. RP2040 gains the detection too, so a DTS CD is muted there instead of playing as noise.
+- **Scheduling.** A frame is two 256-sample blocks and plays 768 frames after its anchor (section 6). The service decodes at most one DTS block per call, because a DTS block is estimated at over 1 ms against 0.55 ms for AC-3. Unmeasured.
+- **Validation.** DTS core has no mandatory CRC. A frame is accepted when its sync word, frame size and header agree with the burst, and a block that fails the subframe DSYNC check is dropped and plays as silence.
+- **State.** One union with the AC-3 state, with the port choices and the slot trim in section 7.
+- **Settings.** No new command and no wire, preset slot or directory change. `enabled` gates both decoders. `dialnorm_mode` applies the DTS dialogue normalisation gain. `drc_mode` has no effect on DTS, because core streams rarely carry dynamic range coefficients and libdca does not apply them. The status packet reports format 2, flags bit 2 means decode active for either codec, and `acmod_flags` carries the DTS layout in the AC-3 encoding.
+- **Automatic format handling.** The input needs no mode switch. PCM passes as two inputs. An AC-3 or DTS stream switches the input to six channels (L R C LFE Ls Rs) while it decodes and back to two when it ends, through `active_input_channel_count()`.
+- **Verification.** The host harness mirrors the AC-3 one: vectors from ffmpeg's encoder compared with ffmpeg's decoder, the double build bit-exact against stock libdca, the float build against the double build, and the stream test over type I and raw DTS CD carriers, including a switch between AC-3 and DTS.
+- **Gate.** Extend the bench build with a DTS vector and re-run it on hardware against the 25 % budget.
 
 ## 11. Out of scope
 

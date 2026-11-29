@@ -84,12 +84,14 @@ echo "== DRC modes identical on a stream without dynrng words"
 "$WORK/ac3_test" decode "$WORK/dn27.ac3" "$WORK/dn27_drc2.f32" --drc 2 >/dev/null
 cmp -s "$WORK/dn27_plain.f32" "$WORK/dn27_drc0.f32" && cmp -s "$WORK/dn27_plain.f32" "$WORK/dn27_drc2.f32" && echo PASS || { echo FAIL; status=1; }
 
-# Stream layer (ac3_stream.c): deframer, block buffers and just-in-time
-# scheduler against a model built from direct decodes (README.md).
+# Stream layer (codec_stream.c, shared with DTS): deframer, block buffers and
+# just-in-time scheduler against a model built from direct decodes (README.md).
+DTS="$AC3/../dts"
 cc -O2 -ffp-contract=off -Wall -Wno-unused-function -I"$AC3/.." -I"$AC3" \
-   -o "$WORK/stream_test" "$HERE/stream_test.c" "$AC3"/../ac3_stream.c \
+   -o "$WORK/stream_test" "$HERE/stream_test.c" "$AC3"/../codec_stream.c \
    "$AC3"/parse.c "$AC3"/bitstream.c "$AC3"/bit_allocate.c "$AC3"/downmix.c \
-   "$AC3"/imdct.c "$AC3"/crc.c "$AC3"/ac3_decoder.c -lm
+   "$AC3"/imdct.c "$AC3"/crc.c "$AC3"/ac3_decoder.c \
+   "$DTS"/parse.c "$DTS"/bitstream.c "$DTS"/qmf.c "$DTS"/dts_decoder.c -lm
 for v in v51_640k v51_448k v20_192k_44k1; do
     echo "== stream $v"; "$WORK/stream_test" "$WORK/$v.ac3" | tail -1 || status=1
 done

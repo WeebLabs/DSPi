@@ -34,7 +34,7 @@
 #include "iec61937.h"
 #include "notify.h"
 #if PICO_RP2350
-#include "ac3_stream.h"
+#include "codec_stream.h"
 #include "ac3_config.h"
 #endif
 
@@ -118,18 +118,18 @@ static bool bs_reported_muted = false;
 static bool bs_reported_decoding = false;
 
 #if PICO_RP2350
-// AC-3 decode: the decoder state is BSS, the frame buffers and the two
-// decoded block buffers live in the arena's S/PDIF member (ac3_stream.h).
-// The heavy reset (10 KB decoder init) runs in the flash service, so the
-// RAM-resident poll only raises a flag.
+// AC-3 and DTS core decode: one decoder union in BSS; the frame slots, the
+// DTS ADPCM history and the two decoded block buffers live in the arena's
+// S/PDIF member (codec_stream.h).  Resets and the heavy decoder init run in
+// the flash service, so the RAM-resident poll only raises a flag.
 volatile bool spdif_decode_active = false;
-static Ac3Decoder ac3_dec;
-static Ac3Stream ac3_stream;
-static bool ac3_reset_pending = false;
-static bool ac3_was_decoding = false;
-static uint32_t ac3_busy_us = 0;         // decode time in the current 1 s window
-static uint32_t ac3_window_start_us = 0;
-static uint8_t ac3_cpu_pct = 0;
+static CodecDecoder codec_dec;
+static CodecStream codec_stream;
+static bool codec_reset_pending = false;
+static bool codec_was_decoding = false;
+static uint32_t decode_busy_us = 0;      // decode time in the current 1 s window
+static uint32_t decode_window_start_us = 0;
+static uint8_t decode_cpu_pct = 0;
 #endif
 
 static void bs_reset(void) {
@@ -138,7 +138,7 @@ static void bs_reset(void) {
     bs_muted = false;
 #if PICO_RP2350
     spdif_decode_active = false;
-    ac3_reset_pending = true;
+    codec_reset_pending = true;
 #endif
 }
 
@@ -161,37 +161,38 @@ void spdif_input_bitstream_service(void) {
     }
 
 #if PICO_RP2350
-    if (ac3_reset_pending) {
-        ac3_reset_pending = false;
-        ac3_stream_reset(&ac3_stream);
-        ac3_busy_us = 0;
-        ac3_cpu_pct = 0;
-        ac3_window_start_us = time_us_32();
+    if (codec_reset_pending) {
+        codec_reset_pending = false;
+        codec_stream_reset(&codec_stream);
+        decode_busy_us = 0;
+        decode_cpu_pct = 0;
+        decode_window_start_us = time_us_32();
     }
-    // Decode while enabled and an AC-3 burst stream is live.  Reset when
-    // decoding stops (the blocks have played out: the hold outlasts the last
-    // frame) or when a stream ends while decoding is disabled, so stale
-    // slots never meet a fresh stream's anchors.
-    ac3_dec.drc_mode = ac3_config.drc_mode;
-    ac3_dec.dialnorm_apply = (ac3_config.dialnorm_mode == AC3_DIALNORM_APPLY);
-    bool decoding = ac3_config.enabled && ac3_stream.active && bs_det.hold != 0 &&
-                    bs_det.format == IEC61937_FORMAT_AC3;
-    if ((ac3_was_decoding && !decoding) ||
-        (!decoding && ac3_stream.active && bs_det.hold == 0)) {
-        ac3_stream_reset(&ac3_stream);
+    // Decode while enabled and a decodable stream is live.  Reset when
+    // decoding stops (the hold outlasts the last frame's playback) or a
+    // stream ends while disabled, so stale slots never meet fresh anchors.
+    // The settings reach each decoder as its next frame begins.
+    codec_stream.drc_mode = ac3_config.drc_mode;
+    codec_stream.dialnorm_apply = (ac3_config.dialnorm_mode == AC3_DIALNORM_APPLY);
+    codec_stream.carrier_hz = spdif_state == SPDIF_INPUT_LOCKED ? spdif_rx_detected_rate : 0;
+    bool decoding = ac3_config.enabled && codec_stream.active && bs_det.hold != 0 &&
+                    codec_stream.live != CODEC_NONE;
+    if ((codec_was_decoding && !decoding) ||
+        (!decoding && codec_stream.active && bs_det.hold == 0)) {
+        codec_stream_reset(&codec_stream);
     }
-    ac3_was_decoding = decoding;
+    codec_was_decoding = decoding;
     spdif_decode_active = decoding;
     if (decoding) {
         uint32_t t0 = time_us_32();
-        ac3_stream_decode_due(&ac3_stream, 2);
-        ac3_busy_us += time_us_32() - t0;
+        codec_stream_decode_due(&codec_stream);
+        decode_busy_us += time_us_32() - t0;
     }
     uint32_t now = time_us_32();
-    if (now - ac3_window_start_us >= 1000000u) {
-        ac3_cpu_pct = (uint8_t)(ac3_busy_us / 10000u > 100u ? 100u : ac3_busy_us / 10000u);
-        ac3_busy_us = 0;
-        ac3_window_start_us = now;
+    if (now - decode_window_start_us >= 1000000u) {
+        decode_cpu_pct = (uint8_t)(decode_busy_us / 10000u > 100u ? 100u : decode_busy_us / 10000u);
+        decode_busy_us = 0;
+        decode_window_start_us = now;
     }
 #endif
 
@@ -324,8 +325,9 @@ void spdif_input_start(void) {
     input_servo_reset();  // park the VCXO and zero the fill integrator
     lock_debounce_polls = 0;
 #if PICO_RP2350
-    ac3_stream_init(&ac3_stream, input_capture_arena.spdif.ac3_frames,
-                    input_capture_arena.spdif.ac3_blocks, &ac3_dec);
+    codec_stream_init(&codec_stream, input_capture_arena.spdif.codec_frames,
+                      input_capture_arena.spdif.codec_blocks, &codec_dec,
+                      &input_capture_arena.spdif.dts_adpcm);
 #endif
     bs_reset();
 
@@ -485,7 +487,7 @@ uint32_t spdif_input_poll(void) {
     uint32_t got = 0;
     uint32_t sample_idx = 0;
 #if PICO_RP2350
-    const uint32_t pos_base = ac3_stream.pos;   // carrier frame index of sample 0
+    const uint32_t pos_base = codec_stream.pos;   // carrier frame index of sample 0
 #endif
 
     while (got < need) {
@@ -496,15 +498,15 @@ uint32_t spdif_input_poll(void) {
         for (uint32_t i = 0; i + 1 < n; i += 2) {
             bool was_holding = bs_det.hold != 0;
 #if PICO_RP2350
-            ac3_stream_feed(&ac3_stream, &bs_det, buf[i], pos_base + sample_idx);
-            bool holding = ac3_stream_feed(&ac3_stream, &bs_det, buf[i + 1], pos_base + sample_idx);
+            codec_stream_feed(&codec_stream, &bs_det, buf[i], pos_base + sample_idx);
+            bool holding = codec_stream_feed(&codec_stream, &bs_det, buf[i + 1], pos_base + sample_idx);
 #else
             iec61937_feed(&bs_det, buf[i]);
             bool holding = iec61937_feed(&bs_det, buf[i + 1]);
 #endif
             uint32_t keep = holding ? 0u : na_mask;
-            // A preamble that straddles two frames leaves its Pa in the
-            // frame already converted; zero that one too.
+            // A preamble or DTS CD sync that straddles two frames leaves its
+            // first word in the frame already converted; zero that one too.
             if (__builtin_expect(holding && !was_holding, 0) && sample_idx > 0) {
                 buf_l[sample_idx - 1] = 0;
                 buf_r[sample_idx - 1] = 0;
@@ -535,17 +537,17 @@ uint32_t spdif_input_poll(void) {
     }
 
 #if PICO_RP2350
-    // Decoded AC-3 replaces the masked carrier samples: L/R in buf_l/buf_r,
-    // C LFE Ls Rs in the extended rows, each with its own input preamp.
-    // The read position advances either way so burst anchors stay valid.
+    // Decoded AC-3 or DTS replaces the masked carrier samples: L/R in
+    // buf_l/buf_r, C LFE Ls Rs in the extended rows, each with its own input
+    // preamp.  The read position advances either way so anchors stay valid.
     if (spdif_decode_active) {
-        float *const dst[AC3_CH_COUNT] = { buf_l, buf_r, buf_in_ext[0], buf_in_ext[1],
-                                           buf_in_ext[2], buf_in_ext[3] };
-        float gain[AC3_CH_COUNT];
-        for (int ch = 0; ch < AC3_CH_COUNT; ch++) gain[ch] = global_preamp_linear[ch];
-        ac3_stream_drain(&ac3_stream, sample_idx, dst, gain);
+        float *const dst[DECODE_CH_COUNT] = { buf_l, buf_r, buf_in_ext[0], buf_in_ext[1],
+                                              buf_in_ext[2], buf_in_ext[3] };
+        float gain[DECODE_CH_COUNT];
+        for (int ch = 0; ch < DECODE_CH_COUNT; ch++) gain[ch] = global_preamp_linear[ch];
+        codec_stream_drain(&codec_stream, sample_idx, dst, gain);
     } else {
-        ac3_stream_skip(&ac3_stream, sample_idx);
+        codec_stream_skip(&codec_stream, sample_idx);
     }
 #endif
 
@@ -678,10 +680,21 @@ void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {
     out->burst_period = bs_det.period;
     out->burst_count  = bs_det.burst_count;
 #if PICO_RP2350
-    out->decode_cpu_pct = ac3_cpu_pct;
-    out->dialnorm       = ac3_dec.state.dialnorm;
-    out->acmod_flags    = (uint8_t)(ac3_dec.flags & (A52_CHANNEL_MASK | A52_LFE));
-    out->late_blocks    = (uint8_t)(ac3_stream.blocks_late > 255 ? 255 : ac3_stream.blocks_late);
+    // The decoder union holds whichever codec ran last; none after a reset.
+    out->decode_cpu_pct = decode_cpu_pct;
+    switch (codec_stream_codec(&codec_stream)) {
+    case CODEC_AC3:
+        out->dialnorm    = codec_dec.ac3.state.dialnorm;
+        out->acmod_flags = (uint8_t)(codec_dec.ac3.flags & (A52_CHANNEL_MASK | A52_LFE));
+        break;
+    case CODEC_DTS:
+        out->dialnorm    = codec_dec.dts.dng_db;
+        out->acmod_flags = dts_decoder_acmod_flags(&codec_dec.dts);
+        break;
+    default:
+        break;
+    }
+    out->late_blocks = (uint8_t)(codec_stream.blocks_late > 255 ? 255 : codec_stream.blocks_late);
 #endif
 }
 

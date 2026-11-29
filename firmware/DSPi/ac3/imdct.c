@@ -8,8 +8,9 @@
  *
  * This file is part of a52dec, a free ATSC A-52 stream decoder.
  * Modified for DSPi (2026-10-22, 2026-11-29): const generated tables
- * (imdct_tables.h), static FFT scratch instead of 1 KB stack buffers, no
- * djbfft, A52_HOT / A52_HOT_BLOCK placement.
+ * (imdct_tables.h), FFT scratch in the 1 KB decode_scratch shared with the
+ * DTS QMF instead of stack buffers, no djbfft, A52_HOT / A52_HOT_BLOCK
+ * placement.
  * See http://liba52.sourceforge.net/ for updates.
  *
  * a52dec is free software; you can redistribute it and/or modify
@@ -31,6 +32,7 @@
 
 #include "a52.h"
 #include "a52_internal.h"
+#include "../decode_block.h"
 
 typedef struct complex_s {
     sample_t real;
@@ -41,9 +43,10 @@ typedef struct complex_s {
  * tools/ac3_test/gen_imdct_tables.py from a52_imdct_init()'s formulas. */
 #include "imdct_tables.h"
 
-/* FFT work area shared by both transforms: the core 0 stack is a 4 KB
- * scratch bank, too small for liba52's on-stack complex buffers. */
-static complex_t imdct_scratch[128];
+/* FFT work area of both transforms (128 complex_t): the core 0 stack is a
+ * 4 KB scratch bank.  Weak, as in the DTS QMF, which uses the same buffer. */
+__attribute__((weak)) DecodeScratch decode_scratch;
+#define imdct_scratch ((complex_t *)decode_scratch.f)
 
 A52_HOT
 static inline void ifft2 (complex_t * buf)

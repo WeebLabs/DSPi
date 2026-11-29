@@ -53,6 +53,14 @@ reports microseconds per frame, the header/block split, the share of one core
 that real-time decode would take at 48 kHz, and whether the device decode
 matched the host checksum. Needs pyusb, as `tools/dspi_poke` does. Measured 2026-10-22: 10.9 % of one core at 307.2 MHz with the kernels in RAM; see the architecture doc for the full table.
 
+The same build also embeds the DTS core bench vector
+(`tools/dts_test/vectors/bench_51_1509k.dts`) and times it with
+`bench_poll.py --codec dts`, which sends the codec in wIndex (0 AC-3, 1 DTS).
+The result grew from 44 to 48 bytes by appending the codec, blocks per frame
+and frame samples, so the script still reads firmware from before the DTS
+bench. `ram_hot` reports `DSPI_DTS_RAM_HOT` for a DTS run. The DTS run is
+compile-verified only (2026-11-29).
+
 ## Stream test model
 
 `stream_test` builds the expected output from direct decodes and requires it
@@ -86,7 +94,7 @@ it, so any sample `a52_block()` leaves unwritten breaks the checksum.
 ## Files
 
 - `ac3_test.c`: decode, table check and host timing.
-- `stream_test.c`: wraps an .ac3 file into an IEC 61937 carrier and runs the firmware stream layer (`firmware/DSPi/ac3_stream.c`) against a model built from direct decodes; options `--swap`, `--chunk N`, `--stall N`, `--corrupt N`, `--pcerr N`, `--shift F:D`, `--reset P`, `--dump FILE` (see the file header and "Stream test model" below).
+- `stream_test.c`: wraps an .ac3 file into an IEC 61937 carrier and runs the firmware stream layer (`firmware/DSPi/codec_stream.c`, shared with DTS) against a model built from direct decodes; options `--swap`, `--chunk N`, `--stall N`, `--corrupt N`, `--pcerr N`, `--shift F:D`, `--reset P`, `--dump FILE` (see the file header and "Stream test model" below).
 - `compare.py`, `strip_channels.py`: float32 comparison helpers.
 - `gen_imdct_tables.py`: regenerates `firmware/DSPi/ac3/imdct_tables.h`.
 - `gen_bench_frames.py`: embeds the bench vector at build time.

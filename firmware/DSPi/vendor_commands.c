@@ -4138,7 +4138,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
 #if DSPI_AC3_BENCH
                 // Static: outlives the EP0 transfer (same reason as CLOCK_DIAG).
                 static Ac3BenchResult bench;
-                if (req->wValue) ac3_bench_request(req->wValue);
+                if (req->wValue) ac3_bench_request(req->wValue, (uint8_t)req->wIndex);
                 ac3_bench_get(&bench);
                 vendor_send_response(&bench, sizeof(bench));
 #else

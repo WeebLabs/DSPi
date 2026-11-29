@@ -1,5 +1,5 @@
 /*
- * stream_test.c; host test of firmware/DSPi/ac3_stream.c.  Wraps an .ac3
+ * stream_test.c; host test of firmware/DSPi/codec_stream.c on AC-3.  Wraps an .ac3
  * file into an IEC 61937 word stream, runs it through the detector, the
  * capture, the drain and the just-in-time scheduler the way the S/PDIF poll
  * and the main-loop service do, and checks the output against a model built
@@ -14,7 +14,7 @@
  *   --pcerr N   set the Pc error flag on burst N (must be left silent)
  *   --shift F:D move bursts F onward by D carrier frames (D < 0: early burst
  *               overlapping frame F-1, D > 0: late burst leaving a gap)
- *   --reset P   call ac3_stream_reset() in the service after poll P
+ *   --reset P   call codec_stream_reset() in the service after poll P
  *   --dump FILE write the stream output (float32, six channels interleaved)
  */
 
@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include "../../firmware/DSPi/ac3_stream.h"
+#include "../../firmware/DSPi/codec_stream.h"
 
 static int failures = 0;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("  FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -143,7 +143,7 @@ static Expected expected_output(size_t cf, const size_t *anchor, int nframes, in
             if (f >= k) { src = ref2; sf = f - k; }
             else end_cap = reset_at;
         }
-        size_t w0 = anchor[f] + AC3_STREAM_DELAY;
+        size_t w0 = anchor[f] + AC3_FRAME_SAMPLES;
         for (size_t i = 0; i < AC3_FRAME_SAMPLES; i++) {
             size_t t = w0 + i;
             if (t >= cf || t >= end_cap) break;
@@ -188,12 +188,13 @@ int main(int argc, char **argv) {
                                                      shift_from, shift, anchor, &nwords);
     size_t carrier_frames = nwords / 2;
 
-    static uint8_t frames[AC3_STREAM_SLOTS][AC3_STREAM_FRAME_BYTES];
-    static Ac3Block blocks[AC3_STREAM_BLOCKS];
-    static Ac3Decoder dec;
-    Ac3Stream st; Iec61937Detector det;
+    static uint8_t frames[CODEC_STREAM_SLOTS][CODEC_STREAM_FRAME_BYTES];
+    static DecodeBlock blocks[CODEC_STREAM_BLOCKS];
+    static CodecDecoder dec;
+    static DtsAdpcmHistory adpcm;
+    CodecStream st; Iec61937Detector det;
     iec61937_reset(&det);
-    ac3_stream_init(&st, frames, blocks, &dec);
+    codec_stream_init(&st, frames, blocks, &dec, &adpcm);
 
     float *out = calloc(carrier_frames * AC3_CH_COUNT, sizeof(float));
     float gain[AC3_CH_COUNT] = {1, 1, 1, 1, 1, 1};
@@ -203,23 +204,23 @@ int main(int argc, char **argv) {
         // Poll: feed every word, then drain the batch.  The scratch outputs
         // start as NaN so a sample the drain fails to write cannot pass.
         for (size_t i = 0; i < n; i++) {
-            ac3_stream_feed(&st, &det, word_of(carrier[(fpos + i) * 2]), (uint32_t)(fpos + i));
-            ac3_stream_feed(&st, &det, word_of(carrier[(fpos + i) * 2 + 1]), (uint32_t)(fpos + i));
+            codec_stream_feed(&st, &det, word_of(carrier[(fpos + i) * 2]), (uint32_t)(fpos + i));
+            codec_stream_feed(&st, &det, word_of(carrier[(fpos + i) * 2 + 1]), (uint32_t)(fpos + i));
         }
         float *o[AC3_CH_COUNT]; float tmp[AC3_CH_COUNT][MAX_CHUNK];
         for (int ch = 0; ch < AC3_CH_COUNT; ch++) {
             o[ch] = tmp[ch];
             for (int i = 0; i < MAX_CHUNK; i++) tmp[ch][i] = NAN;
         }
-        ac3_stream_drain(&st, (uint32_t)n, o, gain);
+        codec_stream_drain(&st, (uint32_t)n, o, gain);
         for (size_t i = 0; i < n; i++)
             for (int ch = 0; ch < AC3_CH_COUNT; ch++) out[(fpos + i) * AC3_CH_COUNT + ch] = tmp[ch][i];
         fpos += n; poll++;
-        if (poll == reset_poll) { ac3_stream_reset(&st); reset_at = fpos; }
+        if (poll == reset_poll) { codec_stream_reset(&st); reset_at = fpos; }
         // Service: at most two blocks per pass, unless stalled.
         if (stall && poll == 200) stalled = stall;
         if (stalled) { stalled--; continue; }
-        blocks_done += ac3_stream_decode_due(&st, 2);
+        blocks_done += codec_stream_decode_due(&st);
     }
 
     if (dump) {
@@ -249,9 +250,9 @@ int main(int argc, char **argv) {
     // decoder's dither and overlap state out of step with the direct decode,
     // so later frames legitimately differ; compare up to that point.
     size_t limit = carrier_frames;
-    int long_stall = (size_t)stall * chunk > AC3_STREAM_LEAD;
+    int long_stall = (size_t)stall * chunk > CODEC_STREAM_LEAD;
     if (long_stall) limit = (size_t)200 * chunk;
-    if (bad >= 0) limit = anchor[bad] + AC3_STREAM_DELAY + AC3_FRAME_SAMPLES;
+    if (bad >= 0) limit = anchor[bad] + AC3_FRAME_SAMPLES + AC3_FRAME_SAMPLES;
     size_t mism = 0, compared = 0, absent_nonzero = 0, silent_nonzero = 0, late_zero = 0, late_prev = 0;
     double maxd = 0;
     for (size_t t = 0; t < limit; t++) {
@@ -282,7 +283,7 @@ int main(int argc, char **argv) {
         }
     }
     size_t pre_nonzero = 0;
-    for (size_t t = 0; t < anchor[0] + AC3_STREAM_DELAY && t < carrier_frames; t++)
+    for (size_t t = 0; t < anchor[0] + AC3_FRAME_SAMPLES && t < carrier_frames; t++)
         for (int ch = 0; ch < AC3_CH_COUNT; ch++) if (!bits_zero(out[t * AC3_CH_COUNT + ch])) pre_nonzero++;
 
     int changes = 0;
