@@ -106,8 +106,10 @@ void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out);
 // the RAM-resident pipeline, so it is a plain variable, not a function.
 #if PICO_RP2350
 extern volatile bool spdif_decode_active;
+extern volatile uint8_t spdif_decode_cpu_pct;   // decode busy %, 1 s window
 #else
 #define spdif_decode_active false
+#define spdif_decode_cpu_pct 0
 #endif
 
 // Main-loop service after spdif_input_poll(): samples the non-audio bit and

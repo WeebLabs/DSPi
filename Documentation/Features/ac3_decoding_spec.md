@@ -1,6 +1,6 @@
 # DSPi AC-3 and DTS Core Decoding Specification
 
-*Version 1.2, 2026-11-30 (last updated 2026-11-30: output latency options below 4 ms run as 4 ms while a bitstream decodes). Firmware 1.1.7 and later: wire format V37, preset slot V44, directory V27, paged commands `INPUT.DECODE_CONFIG` (0x0360) and `INPUT.SPDIF_RX_BITSTREAM_STATUS` (0x0328), notify event 0x0E. Version 1.2 moves the feature onto the paged vendor protocol of 1.1.7 and the 1.1.7 persistence versions; byte layouts are unchanged, and a SET with an out-of-range field is now refused rather than defaulted. Version 1.1 adds DTS core decoding (section 1.1) with no change to any byte layout, command or persisted field: the existing settings and status fields cover it. Decoding is RP2350 only; RP2040 detects and mutes bitstreams (raw DTS CD included since 1.1) and round-trips the settings. Hardware-untested with a real AC-3 or DTS source at the time of writing (host-verified bit-exact against upstream liba52 and libdca, and compared with ffmpeg).*
+*Version 1.2, 2026-11-30 (last updated 2026-11-30: the core 0 load includes the decode share; output latency options below 4 ms run as 4 ms while a bitstream decodes). Firmware 1.1.7 and later: wire format V37, preset slot V44, directory V27, paged commands `INPUT.DECODE_CONFIG` (0x0360) and `INPUT.SPDIF_RX_BITSTREAM_STATUS` (0x0328), notify event 0x0E. Version 1.2 moves the feature onto the paged vendor protocol of 1.1.7 and the 1.1.7 persistence versions; byte layouts are unchanged, and a SET with an out-of-range field is now refused rather than defaulted. Version 1.1 adds DTS core decoding (section 1.1) with no change to any byte layout, command or persisted field: the existing settings and status fields cover it. Decoding is RP2350 only; RP2040 detects and mutes bitstreams (raw DTS CD included since 1.1) and round-trips the settings. Hardware-untested with a real AC-3 or DTS source at the time of writing (host-verified bit-exact against upstream liba52 and libdca, and compared with ffmpeg).*
 
 This document contains what an application developer needs to integrate AC-3 and DTS core decoding: the concept, the signal path, every command byte layout, the status packet, the notify event, persistence behaviour and recommended UX. The firmware design is in `Documentation/current_architecture.md` under "IEC 61937 Bitstream Detection", "AC-3 Decoding" and "DTS Core Decoding"; the engineering history is in `ac3_dts_decoding_plan.md`.
 
@@ -109,7 +109,8 @@ bytes 4-5   burst_length    Pd of the last burst in bits (16384 for a raw DTS CD
 bytes 6-7   burst_period    carrier frames between the last two preambles or DTS CD syncs
                             (1536 for AC-3, 512 for DTS; 0 unknown)
 bytes 8-11  burst_count     preambles and confirmed DTS CD syncs seen since the receiver last locked
-byte 12     decode_cpu_pct  decode time as a percent of one core, 1 s window
+byte 12     decode_cpu_pct  decode time as a percent of one core, 1 s window; 0 while nothing
+                            decodes. Also added into the core 0 load (SYS.SYSTEM_STATUS byte 12)
 byte 13     dialnorm        AC-3: the stream's dialnorm field, 0-31 (0 means -31 dB; n means -n dB)
                             DTS: the dialogue normalisation attenuation in dB, 0-31 (section 2),
                             reported whether or not it is applied
@@ -121,7 +122,7 @@ byte 15     late_blocks     blocks decoded after their playback slot, saturating
 
 `format` is PCM whenever no bitstream is present. While AC-3 decodes, `format` is 1, `muted` is 0 and flags bit 2 is set. While DTS decodes, `format` is 2, `muted` is 0 and flags bit 2 is set; `data_type` is 11 for type I bursts and 0xFF for a raw DTS CD, which has no burst header. A DTS type II or III stream, or any DTS stream while `enabled` is 0, reads `format` 2, `muted` 1.
 
-Bytes 12 to 15 describe the codec that decoded last and read 0 after the decoder resets (lock loss, source switch, the stream ending). A DTS mono stream reads `acmod_flags` 1, a 5.1 stream 0x17, and a two-channel stream 2 whether it is coded as L/R, sum/difference or Lt/Rt.
+Bytes 13 to 15 describe the codec that decoded last and read 0 after the decoder resets (lock loss, source switch, the stream ending). Byte 12 reads 0 whenever nothing decodes, including while decoding is disabled. A DTS mono stream reads `acmod_flags` 1, a 5.1 stream 0x17, and a two-channel stream 2 whether it is coded as L/R, sum/difference or Lt/Rt.
 
 ### 3.3 Other relevant commands
 
@@ -174,7 +175,7 @@ Directory V27 appends a 4-byte block (`version`, `enabled`, `drc_mode`, `dialnor
 - While decode is active, lay the mixer out with six inputs, as for a six-channel USB alt, and name them L, R, C, LFE, Ls, Rs unless the preset carries channel names.
 - When `muted` is 1 and `format` is 2 or 3, say that the stream is a format the device does not decode rather than showing a silent meter. Check `enabled` first: a disabled decoder mutes AC-3 and DTS too. A `format` 3 lasting about 12 ms before a DTS CD decodes (when it starts from PCM) is detection, not an error, so a host may wish to debounce the badge.
 - Label the setting as applying to both codecs ("Decode AC-3 and DTS"), and say that DRC applies to AC-3 only.
-- `late_blocks` and `decode_cpu_pct` are diagnostics; a non-zero late count after a preset save is expected (flash writes stall the decoder for about one frame).
+- `late_blocks` and `decode_cpu_pct` are diagnostics, and the core 0 load a host shows already includes `decode_cpu_pct`, so do not add it again; a non-zero late count after a preset save is expected (flash writes stall the decoder for about one frame).
 
 ## 8. Limits and gotchas
 

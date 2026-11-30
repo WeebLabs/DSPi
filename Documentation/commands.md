@@ -542,7 +542,7 @@ Firmware 1.1.7 beta 1 on RP2350 answers `01 01 17 09 01 07 01`. The version is f
 | 4 | u32 | Device sample rate, Hz |
 | 8 | u16 | Core voltage, mV |
 | 10 | i16 | Chip temperature, hundredths of a degree C |
-| 12 | u8 | Core 0 load, percent |
+| 12 | u8 | Core 0 load, percent. On RP2350 it includes the AC-3 / DTS decode share (`INPUT.SPDIF_RX_BITSTREAM_STATUS` byte 12), clamped to 100 |
 | 13 | u8 | Core 1 load, percent |
 | 14 | u16 | Reserved, 0 |
 
@@ -760,7 +760,7 @@ There are four S/PDIF inputs on both platforms. Input 0 (source 1) is always ena
 | 4 | u16 | Pd of the last burst, bits (16384 for a raw DTS CD frame) |
 | 6 | u16 | Carrier frames between the last two preambles or DTS CD syncs, 0 unknown |
 | 8 | u32 | Preambles and confirmed DTS CD syncs since the receiver last locked |
-| 12 | u8 | Decode time, percent of one core over 1 s (RP2350) |
+| 12 | u8 | Decode time, percent of one core over 1 s (RP2350), 0 while nothing decodes. Included in the core 0 load |
 | 13 | u8 | AC-3 dialnorm field (0 to 31), or the DTS dialogue normalisation attenuation in dB (RP2350) |
 | 14 | u8 | Channel layout in liba52's encoding, `0x10` set when LFE is present (RP2350) |
 | 15 | u8 | Blocks decoded after their playback slot, saturating at 255 (RP2350) |

@@ -119,7 +119,8 @@ static bool codec_reset_pending = false;
 static bool codec_was_decoding = false;
 static uint32_t decode_busy_us = 0;      // decode time in the current 1 s window
 static uint32_t decode_window_start_us = 0;
-static uint8_t decode_cpu_pct = 0;
+// Added into cpu0_load by the RAM pipeline; 0 whenever nothing decodes.
+volatile uint8_t spdif_decode_cpu_pct = 0;
 static bool decode_floor_want = false;   // decode_floor.h; the main loop applies it
 #endif
 
@@ -129,6 +130,9 @@ static void bs_reset(void) {
     bs_muted = false;
 #if PICO_RP2350
     spdif_decode_active = false;
+    // Lock loss and stop can leave no packet to republish the meter without it.
+    if (spdif_decode_cpu_pct) global_status.cpu0_load = 0;
+    spdif_decode_cpu_pct = 0;
     codec_reset_pending = true;
 #endif
 }
@@ -156,7 +160,7 @@ void spdif_input_bitstream_service(void) {
         codec_reset_pending = false;
         codec_stream_reset(&codec_stream);
         decode_busy_us = 0;
-        decode_cpu_pct = 0;
+        spdif_decode_cpu_pct = 0;
         decode_window_start_us = time_us_32();
     }
     // Decode while enabled and a decodable stream is live.  Reset when
@@ -181,15 +185,21 @@ void spdif_input_bitstream_service(void) {
         .cd_pending = bs_det.cd == DTSCD_PENDING,
     };
     decode_floor_want = decode_floor_step(decode_floor_want, &fin);
-    if (decoding) {
-        uint32_t t0 = time_us_32();
-        codec_stream_decode_due(&codec_stream);
-        decode_busy_us += time_us_32() - t0;
-    }
     uint32_t now = time_us_32();
-    if (now - decode_window_start_us >= 1000000u) {
-        decode_cpu_pct = (uint8_t)(decode_busy_us / 10000u > 100u ? 100u : decode_busy_us / 10000u);
+    if (decoding) {
+        codec_stream_decode_due(&codec_stream);
+        uint32_t end = time_us_32();
+        decode_busy_us += end - now;
+        if (end - decode_window_start_us >= 1000000u) {
+            uint32_t pct = decode_busy_us / 10000u;
+            spdif_decode_cpu_pct = (uint8_t)(pct > 100u ? 100u : pct);
+            decode_busy_us = 0;
+            decode_window_start_us = end;
+        }
+    } else {
+        // Nothing decodes: the core 0 meter must not keep a stale share.
         decode_busy_us = 0;
+        spdif_decode_cpu_pct = 0;
         decode_window_start_us = now;
     }
 #endif
@@ -740,7 +750,7 @@ void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {
     out->burst_count  = bs_det.burst_count;
 #if PICO_RP2350
     // The decoder union holds whichever codec ran last; none after a reset.
-    out->decode_cpu_pct = decode_cpu_pct;
+    out->decode_cpu_pct = spdif_decode_cpu_pct;
     switch (codec_stream_codec(&codec_stream)) {
     case CODEC_AC3:
         out->dialnorm    = codec_dec.ac3.state.dialnorm;

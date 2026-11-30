@@ -1328,7 +1328,13 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             if (inst_q8 > 25600) inst_q8 = 25600;  // cap at 100%
             cpu0_load_q8 = cpu0_load_q8 - (cpu0_load_q8 >> 3) + (inst_q8 >> 3);
         }
-        global_status.cpu0_load = (uint8_t)((cpu0_load_q8 + 128) >> 8);
+        uint32_t load = (cpu0_load_q8 + 128) >> 8;
+#if PICO_RP2350
+        // AC-3 / DTS decode runs on the main loop, outside this packet meter.
+        load += spdif_decode_cpu_pct;
+        if (load > 100u) load = 100u;
+#endif
+        global_status.cpu0_load = (uint8_t)load;
     }
 }
 
