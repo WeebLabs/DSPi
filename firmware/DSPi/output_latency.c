@@ -35,6 +35,7 @@ volatile uint32_t output_ring_block_cap;
 
 static uint8_t requested_id = OUTPUT_LATENCY_DEFAULT;
 static uint8_t effective_id = OUTPUT_LATENCY_DEFAULT;
+static bool decode_floor = false;
 
 #define US_TO_FRAMES(us, fs)  ((uint32_t)(((uint64_t)(us) * (fs) + 500000u) / 1000000u))
 #define BATCH_FRAMES(us, fs)  ((uint32_t)(((uint64_t)(us) * (fs) + 999999u) / 1000000u))
@@ -69,7 +70,7 @@ const OutputLatencyOption *output_latency_find(uint8_t id) {
     return NULL;
 }
 
-const OutputLatencyOption *output_latency_resolve(uint8_t id, uint8_t source) {
+static const OutputLatencyOption *resolve_floor(uint8_t id, uint8_t source, bool floor) {
     const OutputLatencyOption *opt = output_latency_find(id);
     if (!opt) opt = output_latency_find(OUTPUT_LATENCY_DEFAULT);
     if ((opt->flags & OUTPUT_LATENCY_FLAG_STREAM_ONLY) && source == INPUT_SOURCE_USB) {
@@ -77,7 +78,22 @@ const OutputLatencyOption *output_latency_resolve(uint8_t id, uint8_t source) {
             if (!(output_latency_options[i].flags & OUTPUT_LATENCY_FLAG_STREAM_ONLY))
                 return &output_latency_options[i];
     }
+    // A decode slice outlasts the input gap a smaller target can absorb.
+    const OutputLatencyOption *min = output_latency_find(OUTPUT_LATENCY_4MS);
+    if (floor && input_source_is_spdif(source) && opt->latency_us < min->latency_us)
+        return min;
     return opt;
+}
+
+const OutputLatencyOption *output_latency_resolve(uint8_t id, uint8_t source) {
+    return resolve_floor(id, source, decode_floor);
+}
+
+void output_latency_set_decode_floor(bool on) { decode_floor = on; }
+bool output_latency_decode_floor(void) { return decode_floor; }
+
+bool output_latency_floor_changes(bool on, uint8_t source) {
+    return resolve_floor(requested_id, source, on) != resolve_floor(requested_id, source, decode_floor);
 }
 
 uint32_t output_latency_target_frames(const OutputLatencyOption *opt, uint32_t fs) {

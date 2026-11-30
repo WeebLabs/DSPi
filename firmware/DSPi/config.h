@@ -717,7 +717,8 @@ typedef struct __attribute__((packed)) {
 // the active source and rate; the requested ID is what both re-derive from.
 typedef struct __attribute__((packed)) {
     uint8_t  requested_id;       // stored OutputLatencyId
-    uint8_t  effective_id;       // option in force (a stream-only request on USB differs)
+    uint8_t  effective_id;       // option in force (differs for a stream-only request on
+                                 // USB, and below 4 ms under the AC-3 / DTS decode floor)
     uint16_t effective_us;       // ring fill target at the current rate, ceiling applied
     uint16_t target_frames;      // live slot ring fill target
     uint16_t batch_frames;       // stream-input batch at the current rate

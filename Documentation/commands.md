@@ -832,7 +832,7 @@ Lock-state changes send notification `ADAT_INPUT_STATE` (`0x0B`). Spec: `Feature
 | 2 | u8 | Dialogue normalisation: 0 ignore, 1 apply (default) |
 | 3 | u8 | Reserved, 0 |
 
-A field out of range is `VC_ERR_VALUE` and nothing changes. A SET applies at the next frame and sends one `PARAM_CHANGED` per field against bulk section `ac3`. The settings follow `STORE.OUTPUT_CONFIG_MODE` like the output limiter: the preset carries them in with-preset mode, and `STORE.OUTPUT_CONFIG_SAVE` stores them device-wide in independent mode. Decoding runs on RP2350 only. RP2040 stores and returns the settings and mutes every bitstream. While a stream decodes, the S/PDIF source has six active inputs (L, R, C, LFE, Ls, Rs) and `INPUT.STATUS` byte 1 reads 6. Spec: `Features/ac3_decoding_spec.md`.
+While a stream decodes, output latency options below 4 ms run as 4 ms (section 9.2); every output ring re-anchors together when the stream starts and again when it ends. A field out of range is `VC_ERR_VALUE` and nothing changes. A SET applies at the next frame and sends one `PARAM_CHANGED` per field against bulk section `ac3`. The settings follow `STORE.OUTPUT_CONFIG_MODE` like the output limiter: the preset carries them in with-preset mode, and `STORE.OUTPUT_CONFIG_SAVE` stores them device-wide in independent mode. Decoding runs on RP2350 only. RP2040 stores and returns the settings and mutes every bitstream. While a stream decodes, the S/PDIF source has six active inputs (L, R, C, LFE, Ls, Rs) and `INPUT.STATUS` byte 1 reads 6. Spec: `Features/ac3_decoding_spec.md`.
 
 ---
 
@@ -886,14 +886,14 @@ The output latency sets how far ahead of the output the rings are filled. It is 
 | 6 | 6 ms | |
 | 7 | 8 ms | |
 
-A stream-only option requested while the source is USB runs as 2 ms. `OUTPUT.LATENCY` takes an option ID (`VC_ERR_VALUE` for an unknown one). The main loop writes it to flash and restarts every output together. The GET returns the queued ID while a change is pending and the stored ID otherwise, so a SET reads back at once. Re-sending the stored ID with nothing pending is a no-op. No notification is sent.
+A stream-only option requested while the source is USB runs as 2 ms. While an AC-3 or DTS stream decodes on S/PDIF input (RP2350), options 1 to 4 run as 4 ms and the request returns when the stream ends (section 8.6). `OUTPUT.LATENCY` takes an option ID (`VC_ERR_VALUE` for an unknown one). The main loop writes it to flash and restarts every output together. The GET returns the queued ID while a change is pending and the stored ID otherwise, so a SET reads back at once. Re-sending the stored ID with nothing pending is a no-op. No notification is sent.
 
 `OUTPUT.LATENCY_STATUS` (12 bytes).
 
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u8 | Requested option ID (stored) |
-| 1 | u8 | Effective option ID (in force) |
+| 1 | u8 | Effective option ID (in force; differs from the request for a stream-only option on USB and under the decode floor) |
 | 2 | u16 | Effective latency, us (ring fill target at the current rate) |
 | 4 | u16 | Live ring fill target, frames |
 | 6 | u16 | Stream input batch at the current rate, frames |

@@ -114,6 +114,10 @@ extern volatile bool spdif_decode_active;
 // pushes NOTIFY_EVT_SPDIF_FORMAT on change.  Flash-resident; see the .c.
 void spdif_input_bitstream_service(void);
 
+// True while decode wants output latency options below 4 ms run as 4 ms
+// (decode_floor.h); updated by the service, applied by the main loop.
+bool spdif_input_decode_floor(void);
+
 // Called by main loop when lock event fires and rate differs from current
 // Returns true if rate change was needed
 bool spdif_input_check_rate_change(void);

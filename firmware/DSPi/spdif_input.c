@@ -36,6 +36,7 @@
 #if PICO_RP2350
 #include "codec_stream.h"
 #include "ac3_config.h"
+#include "decode_floor.h"
 #endif
 
 #include <stdio.h>
@@ -119,6 +120,7 @@ static bool codec_was_decoding = false;
 static uint32_t decode_busy_us = 0;      // decode time in the current 1 s window
 static uint32_t decode_window_start_us = 0;
 static uint8_t decode_cpu_pct = 0;
+static bool decode_floor_want = false;   // decode_floor.h; the main loop applies it
 #endif
 
 static void bs_reset(void) {
@@ -172,6 +174,13 @@ void spdif_input_bitstream_service(void) {
     }
     codec_was_decoding = decoding;
     spdif_decode_active = decoding;
+    DecodeFloorIn fin = {
+        .enabled = ac3_config.enabled != 0,
+        .live = codec_stream.live != CODEC_NONE,
+        .holding = bs_det.hold != 0,
+        .cd_pending = bs_det.cd == DTSCD_PENDING,
+    };
+    decode_floor_want = decode_floor_step(decode_floor_want, &fin);
     if (decoding) {
         uint32_t t0 = time_us_32();
         codec_stream_decode_due(&codec_stream);
@@ -710,6 +719,14 @@ void spdif_input_get_channel_status(uint8_t *out_24_bytes) {
     } else {
         memset(out_24_bytes, 0, 24);
     }
+}
+
+bool spdif_input_decode_floor(void) {
+#if PICO_RP2350
+    return decode_floor_want;
+#else
+    return false;
+#endif
 }
 
 void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {

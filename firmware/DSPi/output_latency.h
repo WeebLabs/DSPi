@@ -52,8 +52,16 @@ extern volatile uint32_t output_ring_block_cap;      // no producer delivers mor
 const OutputLatencyOption *output_latency_find(uint8_t id);
 
 // The option a source runs for a request: a stream-only request on USB runs as
-// the lowest standard option. An unknown request runs as the default.
+// the lowest standard option, and while the decode floor is set an S/PDIF source
+// runs anything below 4 ms as 4 ms. An unknown request runs as the default.
 const OutputLatencyOption *output_latency_resolve(uint8_t id, uint8_t source);
+
+// AC-3 / DTS decode floor (current_architecture.md "AC-3 Decoding"). Setting it
+// changes nothing live: output_latency_apply() inside a reset bracket does.
+void output_latency_set_decode_floor(bool on);
+bool output_latency_decode_floor(void);
+// True when setting the floor to `on` would change the option `source` runs.
+bool output_latency_floor_changes(bool on, uint8_t source);
 
 // Ring fill target, in frames, an option gives at a rate (ring ceiling applied).
 uint32_t output_latency_target_frames(const OutputLatencyOption *opt, uint32_t fs);

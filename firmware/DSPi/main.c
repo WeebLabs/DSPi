@@ -2155,6 +2155,29 @@ static void input_service_servos(void) {
     }
 }
 
+// AC-3 / DTS decode floor (decode_floor.h): re-resolve the output latency when
+// the service's wish changes what runs. Same deferred apply as OUTPUT.LATENCY,
+// minus the flash write, so the receiver is not suspended and the stream survives.
+static void decode_floor_service(void) {
+    bool want = spdif_input_decode_floor();
+    if (want == output_latency_decode_floor()) return;
+    if (!output_latency_floor_changes(want, active_input_source)) {
+        output_latency_set_decode_floor(want);   // nothing runs differently
+        return;
+    }
+    // An open S/PDIF reset (mute or prefill) re-anchors every ring at the new
+    // target through its own handshake, so it only needs the new state.
+    bool open = input_source_is_spdif(active_input_source) && (preset_loading || spdif_prefilling);
+    if (!open) {
+        if (!pipeline_reset_ready()) return;
+        prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+    }
+    output_latency_set_decode_floor(want);
+    output_latency_apply(audio_state.freq, active_input_source);
+    dsp_update_delay_samples((float)audio_state.freq);   // sub alignment
+    if (!open) complete_flash_write_operation_full();   // nothing suspended: the plain completion
+}
+
 int main(void) {
     // Initial LED on to show we're alive
     gpio_init(25); gpio_set_dir(25, GPIO_OUT);
@@ -2760,6 +2783,8 @@ int main(void) {
             perform_rate_change(r, active_input_source == INPUT_SOURCE_I2S ||
                                    active_input_source == INPUT_SOURCE_ADAT);
         }
+
+        decode_floor_service();
 
         // Loudness coefficients for the current volume step; computed by a bg job.
         if (loudness_recompute_pending) {
