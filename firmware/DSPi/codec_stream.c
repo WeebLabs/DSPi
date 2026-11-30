@@ -4,6 +4,7 @@
 
 #include "codec_stream.h"
 #include "ac3_config.h"
+#include "dts_prof.h"
 #include <string.h>
 
 #if PICO_RP2350
@@ -71,6 +72,7 @@ static void dts_init(CodecStream *s) { dts_decoder_init(&s->dec->dts, s->dts_adp
 
 // DTS core has no mandatory CRC: the header must agree with the burst.
 static int dts_begin(CodecStream *s, uint8_t *buf, uint16_t bytes, bool raw) {
+    DTS_PROF_T(t_check);
     DtsFrameInfo fi;
     int len = dts_decoder_frame_info(buf, &fi);
     if (len == 0 || len > (int)bytes) return -1;
@@ -78,6 +80,7 @@ static int dts_begin(CodecStream *s, uint8_t *buf, uint16_t bytes, bool raw) {
     if (fi.sample_blocks != DTS_FRAME_SAMPLES / 32) return -1;
     if (fi.sample_rate != 44100u && fi.sample_rate != 48000u) return -1;
     if (s->carrier_hz && fi.sample_rate != s->carrier_hz) return -1;
+    DTS_PROF_ADD(DTS_PROF_STREAM_CHECK, t_check, 1);
     s->dec->dts.dialnorm_apply = s->dialnorm_apply;
     return dts_decoder_frame_begin(&s->dec->dts, buf);
 }

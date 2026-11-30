@@ -33,6 +33,7 @@
 
 #include "dca_internal.h"
 #include "bitstream.h"
+#include "../dts_prof.h"
 
 #include "tables.h"
 #include "huff_lut.h"
@@ -560,6 +561,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
     int subsubframe = state->current_subsubframe;
 
     const dts_real_t *quant_step_table;
+    DTS_PROF_LOCAL;
 
     /*
      * Audio data
@@ -602,6 +604,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                 /* No bits allocated */
                 for (m=0; m<8; m++)
                     s[m * DCA_SUBBANDS] = 0;
+                DTS_PROF_LAP (DTS_PROF_EXT_ZERO, 1);
             }
             else if (abits < 11 && bitalloc_select_t[abits][sel])
             {
@@ -609,6 +612,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                 const uint16_t * huff = bitalloc_select_t[abits][sel];
                 for (m=0; m<8; m++)
                     s[m * DCA_SUBBANDS] = InverseQ (state, huff);
+                DTS_PROF_LAP (DTS_PROF_EXT_HUFF, 1);
             }
             else if (abits > 7)
             {
@@ -624,6 +628,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                     }
                     s[m * DCA_SUBBANDS] = q_index;
                 }
+                DTS_PROF_LAP (DTS_PROF_EXT_RAW, 1);
             }
             else
             {
@@ -636,6 +641,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                     decode_blockcode (bitstream_get (state, size), levels,
                                       s + 4 * DCA_SUBBANDS))
                     return -1;
+                DTS_PROF_LAP (DTS_PROF_EXT_BLOCK, 1);
             }
 
             /*
@@ -660,6 +666,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                                 state->scalefactor_adj[k][abits] : 0];
 #endif
             for (m=0; m<8; m++) s[m * DCA_SUBBANDS] *= rscale;
+            DTS_PROF_LAP (DTS_PROF_DEQUANT, 1);
 
             /*
              * Inverse ADPCM if in prediction mode
@@ -680,6 +687,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                             s[m * DCA_SUBBANDS] +=
                               (vb[n-1] * hist[m-n+4]/8192);
                 }
+                DTS_PROF_LAP (DTS_PROF_ADPCM, 1);
             }
         }
 
@@ -702,6 +710,8 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                         state->scale_factor[k][l][0]] / R(16.0);
             }
         }
+        DTS_PROF_LAP (DTS_PROF_VQ, state->subband_activity[k] > state->vq_start_subband[k] ?
+                      state->subband_activity[k] - state->vq_start_subband[k] : 0);
     }
 
     /* Check for DSYNC after subsubframe */
@@ -712,6 +722,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
     }
     if (state->overrun)
         return -1;
+    DTS_PROF_LAP (DTS_PROF_DSYNC, 0);
 
 #ifndef DTS_STOCK_COMPAT
     /* Joint intensity (annex C.3.4): scaled copies of the source channel's
@@ -727,9 +738,11 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
             int m;
             for (m = 0; m < 8; m++)
                 rows[k][m * DCA_SUBBANDS + l] = js * rows[src][m * DCA_SUBBANDS + l];
+            DTS_PROF_LAP (DTS_PROF_JOINT, 1);
         }
     }
 #endif
+    DTS_PROF_LAP (DTS_PROF_JOINT, 0);
 
     /* Backup predictor history for adpcm */
     for (k = 0; k < state->prim_channels; k++)
@@ -742,10 +755,12 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                     rows[k][(4 + m) * DCA_SUBBANDS + l];
         }
     }
+    DTS_PROF_LAP (DTS_PROF_PRED_HIST, 0);
 
-    /* 32 subbands QMF */
+    /* 32 subbands QMF (timed inside) */
     for (k = 0; k < state->prim_channels; k++)
         dca_qmf_32_subbands (state, k, rows[k]);
+    DTS_PROF_MARK ();
 
     /* Generate LFE samples for this subsubframe FIXME!!! */
     if (state->lfe)
@@ -755,7 +770,9 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
                                    2 * state->lfe * subsubframe,
                                    rows[state->prim_channels]);
         /* Outputs 20bits pcm samples */
+        DTS_PROF_LAP (DTS_PROF_LFE, 1);
     }
+    DTS_PROF_FLUSH_ALL ();
 
     return 0;
 }
@@ -802,7 +819,9 @@ int dca_block (dca_state_t * state, dts_real_t (*rows)[256])
     if (!state->current_subsubframe)
     {
         /* Read subframe header */
+        DTS_PROF_T (t_hdr);
         if (dca_subframe_header (state)) return -1;
+        DTS_PROF_ADD (DTS_PROF_SUBFRAME_HDR, t_hdr, 1);
     }
 
     /* Read subsubframe */
@@ -818,7 +837,9 @@ int dca_block (dca_state_t * state, dts_real_t (*rows)[256])
     if (state->current_subframe >= state->subframes)
     {
         /* Read subframe footer */
+        DTS_PROF_T (t_ftr);
         if (dca_subframe_footer (state)) return -1;
+        DTS_PROF_ADD (DTS_PROF_SUBFRAME_FTR, t_ftr, 1);
     }
 
     return 0;

@@ -1576,6 +1576,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.WIRECAP_READ` | 0xF0 | 0x52 | index | var | `DSPI_WIRECAP` | min(256, captured bytes - 256 x wValue) |
 | `DIAG.WIRECAP_CLKGEN` | 0xF0 | 0x53 | none | 24 | `DSPI_WIRECAP` |  |
 | `DIAG.AC3_BENCH_RESULT` | 0xF0 | 0x61 | none | 48 | `DSPI_AC3_BENCH` |  |
+| `DIAG.DTS_PROF` | 0xF0 | 0x62 | index | 24 | `DSPI_AC3_BENCH` |  |
+| `DIAG.DTS_PROF_INFO` | 0xF0 | 0x63 | index | 52 | `DSPI_AC3_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

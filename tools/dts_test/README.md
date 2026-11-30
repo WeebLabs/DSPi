@@ -28,7 +28,9 @@ Requirements: ffmpeg with the `dca` encoder, a C compiler, python3 (no numpy).
 1. **Tables, fast DCT and bit reader.** `dts_test tables` (all three builds)
    recomputes in C libdca's `pre_calc_cosmod()` (`cosmod_tables.h`) and the
    fast QMF's constants (`qmf_tables.h`), as doubles and as their float
-   rounding. It decodes every bit string one bit longer than each Huffman
+   rounding. It also requires the FIR table in `qmf_tables.h`, which holds the
+   coefficients in the order the FIR reads them, to equal stock's
+   `tables_fir.h` entries or their exact negations. It decodes every bit string one bit longer than each Huffman
    code book's longest code with stock's `InverseQ()` search over
    `tables_huffman.h` and with the lookup tables in `huff_lut.h`, and requires
    the same value and length from both. It runs the bit reader's get and peek
@@ -133,7 +135,11 @@ restores stock in all of them, and only the bit-exact proof build uses it.
   per 32-sample step. The port computes the same 16-point DCT-IV through an
   8-point complex FFT between two rotations, and the 16-point DCT-III by
   Lee's recursion, with the output divisor folded into the history weights.
-  That changes rounding only (see check 1).
+  The FIR sums each output's eight taps in history slot order, which is a
+  rotation of stock's tap order that changes with every step. Both change
+  rounding only (see check 1). Against the decoder before the slot order, the
+  float build differs by at most 2.4e-7 (142 dB or better on every channel of
+  every vector).
 - **Sum/difference.** Stock ignores SUMF, SUMS and AMODE 3. The port undoes
   them on the decoded rows (L = L + R, R = L - R, and likewise Ls and Rs,
   clause C.3.5). Synthesis is linear, so this equals the clause's butterfly

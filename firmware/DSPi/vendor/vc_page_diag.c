@@ -11,6 +11,8 @@
 #include "wirecap.h"
 #ifdef DSPI_AC3_BENCH
 #include "ac3_bench.h"
+#include "dts_prof.h"
+#include "hardware/clocks.h"
 #endif
 
 #if DSPI_CLOCK_DIAG
@@ -154,6 +156,47 @@ static VcResult diag_ac3_bench_result_get(VcCtx *c) {
     Ac3BenchResult r;
     ac3_bench_get(&r);
     memcpy(c->out, &r, sizeof(r));
+    return VC_OK;
+}
+#endif
+
+#ifdef DSPI_AC3_BENCH
+// Dispatch runs on the core 0 main loop, the only writer, so reads never tear.
+static VcResult diag_dts_prof_get(VcCtx *c) {
+    const DtsProf *p = (c->addr & 0x100) ? &dts_prof_bench : &dts_prof;
+    uint16_t s = c->addr & 0xFF;
+    if (s >= DTS_PROF_STAGES || (c->addr & ~0x1FFu)) return VC_ERR_ADDRESS;
+    const DtsProfStage *st = &p->st[s];
+    vc_out_u32(c, 0, (uint32_t)st->cycles);
+    vc_out_u32(c, 4, (uint32_t)(st->cycles >> 32));
+    vc_out_u32(c, 8, st->calls);
+    vc_out_u32(c, 12, st->units);
+    vc_out_u32(c, 16, st->calls ? st->min : 0);
+    vc_out_u32(c, 20, st->max);
+    return VC_OK;
+}
+
+static VcResult diag_dts_prof_info_get(VcCtx *c) {
+    if (c->addr > 1) return VC_ERR_ADDRESS;
+    const DtsProf *p = c->addr ? &dts_prof_bench : &dts_prof;
+    vc_out_u32(c, 0, DTS_PROF_STAGES);
+    vc_out_u32(c, 4, clock_get_hz(clk_sys));
+    for (int w = 0; w < DTS_PROF_XIP_WINDOWS; w++) {
+        vc_out_u32(c, (uint16_t)(8 + w * 8), p->xip_acc[w]);
+        vc_out_u32(c, (uint16_t)(12 + w * 8), p->xip_hit[w]);
+    }
+    vc_out_u32(c, 32, p->meter_busy_us);
+    vc_out_u32(c, 36, (uint32_t)p->bench_frame_cycles);
+    vc_out_u32(c, 40, (uint32_t)(p->bench_frame_cycles >> 32));
+    vc_out_u32(c, 44, p->bench_frames);
+    vc_out_u32(c, 48, p->bench_min_sum);
+    return VC_OK;
+}
+_Static_assert(DTS_PROF_XIP_WINDOWS == 3, "DIAG.DTS_PROF_INFO carries three XIP windows");
+
+static VcResult diag_dts_prof_reset_set(VcCtx *c) {
+    (void)c;
+    dts_prof_reset();
     return VC_OK;
 }
 #endif

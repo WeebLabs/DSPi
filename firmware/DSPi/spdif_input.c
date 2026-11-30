@@ -37,6 +37,7 @@
 #include "codec_stream.h"
 #include "ac3_config.h"
 #include "decode_floor.h"
+#include "dts_prof.h"
 #endif
 
 #include <stdio.h>
@@ -187,9 +188,16 @@ void spdif_input_bitstream_service(void) {
     decode_floor_want = decode_floor_step(decode_floor_want, &fin);
     uint32_t now = time_us_32();
     if (decoding) {
-        codec_stream_decode_due(&codec_stream);
+        DTS_PROF_XIP_CLEAR();
+        DTS_PROF_XIP_T(DTS_PROF_XIP_DUE);
+        DTS_PROF_T(t_due);
+        int blocks = codec_stream_decode_due(&codec_stream);
+        DTS_PROF_ADD(blocks ? DTS_PROF_DECODE_DUE : DTS_PROF_DECODE_IDLE, t_due, (uint32_t)blocks);
+        DTS_PROF_XIP_ADD(DTS_PROF_XIP_DUE);
+        (void)blocks;
         uint32_t end = time_us_32();
         decode_busy_us += end - now;
+        DTS_PROF_METER(end - now);
         if (end - decode_window_start_us >= 1000000u) {
             uint32_t pct = decode_busy_us / 10000u;
             spdif_decode_cpu_pct = (uint8_t)(pct > 100u ? 100u : pct);
@@ -545,6 +553,7 @@ uint32_t spdif_input_poll(void) {
     uint32_t sample_idx = 0;
 #if PICO_RP2350
     const uint32_t pos_base = codec_stream.pos;   // carrier frame index of sample 0
+    DTS_PROF_T(t_cap);
 #endif
 
     while (got < need) {
@@ -598,11 +607,14 @@ uint32_t spdif_input_poll(void) {
     // buf_l/buf_r, C LFE Ls Rs in the extended rows, each with its own input
     // preamp.  The read position advances either way so anchors stay valid.
     if (spdif_decode_active) {
+        DTS_PROF_ADD(DTS_PROF_CAPTURE, t_cap, sample_idx);
+        DTS_PROF_T(t_drain);
         float *const dst[DECODE_CH_COUNT] = { buf_l, buf_r, buf_in_ext[0], buf_in_ext[1],
                                               buf_in_ext[2], buf_in_ext[3] };
         float gain[DECODE_CH_COUNT];
         for (int ch = 0; ch < DECODE_CH_COUNT; ch++) gain[ch] = global_preamp_linear[ch];
         codec_stream_drain(&codec_stream, sample_idx, dst, gain);
+        DTS_PROF_ADD(DTS_PROF_DRAIN, t_drain, sample_idx);
     } else {
         codec_stream_skip(&codec_stream, sample_idx);
     }

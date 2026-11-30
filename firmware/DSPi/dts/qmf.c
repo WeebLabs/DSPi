@@ -8,7 +8,9 @@
  * through the shared decode_scratch, rotating history instead of the
  * 480-value shift, history kept as the difference and sum forms the FIR
  * reads, dts_real_t arithmetic, cosine modulation by a fast DCT with the
- * output scale folded in (stock's matrix products under DTS_STOCK_COMPAT).
+ * output scale folded in (stock's matrix products under DTS_STOCK_COMPAT);
+ * 2026-11-30: history in two parity rings laid out per output index, FIR
+ * through a rotated, sign-folded coefficient table.
  * See http://www.videolan.org/developers/libdca.html for updates.
  *
  * libdca is free software; you can redistribute it and/or modify
@@ -31,6 +33,7 @@
 
 #include "dca_internal.h"
 #include "../decode_block.h"
+#include "../dts_prof.h"
 
 #define R(x) ((dts_real_t)(x))
 
@@ -148,23 +151,31 @@ void dca_dct4_16 (const dts_real_t * x, dts_real_t * X, dts_real_t * re, dts_rea
 }
 #endif
 
+#ifndef DTS_STOCK_COMPAT
+/* The selected filter's rows, copied on a filter change: read from flash
+ * they cost XIP misses and evict the LFE table ("DTS QMF Synthesis"). */
+static dts_real_t qmf_fir_ram[16][16][4];
+static int qmf_fir_loaded;           /* filter + 1, 0 none */
+#endif
+
 /* Synthesizes one channel's subsubframe in place: samples[m * 32 + i] holds
  * subband i of step m on entry and output sample m * 32 + i on return.
- * History block n holds d[k] = v[k] - v[31-k] and s[k] = -v[k] - v[31-k]
- * of stock's 32 history values v, the only forms its FIR reads. */
+ * History holds d[k] = v[k] - v[31-k] and s[k] = -v[k] - v[31-k] of stock's
+ * values v; layout: current_architecture.md, "DTS QMF Synthesis". */
 DTS_HOT
 void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
 {
-    const dts_real_t *prCoeff;
-    int i, k, t;
+    int i, k;
     dts_real_t *Apair = DTS_SCRATCH, *Bpair = Apair + 16;
     dts_real_t *A = Bpair + 16, *B = A + 16;
 #ifdef DTS_STOCK_COMPAT
     static const dts_real_t scale = R(1.4142135623730951 /* sqrt(2) */ * 32768.0);
     const dts_real_t *cos_mod = dca_cos_mod;
-    int j;
+    const dts_real_t *prCoeff;
+    int j, t;
 #else
     dts_real_t *tmp = B + 16;
+    const dts_real_t *fir;
 #endif
 
     dts_real_t *subband_fir_hist = state->subband_fir_hist[chans];
@@ -172,19 +183,29 @@ void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
 
     int nSubIndex;
     int activity = state->qmf_activity[chans];
+    DTS_PROF_LOCAL;
 
-    /* Select filter */
-    if (!state->multirate_inter) /* Non-perfect reconstruction */
-        prCoeff = fir_32bands_nonperfect;
-    else /* Perfect reconstruction */
-        prCoeff = fir_32bands_perfect;
+    /* Select filter: non-perfect or perfect reconstruction */
+#ifdef DTS_STOCK_COMPAT
+    prCoeff = state->multirate_inter ? fir_32bands_perfect : fir_32bands_nonperfect;
+#else
+    k = state->multirate_inter ? 1 : 0;
+    if (k + 1 != qmf_fir_loaded)
+    {
+        const uint32_t *src = (const uint32_t *) dca_qmf_fir[k];
+        uint32_t *dst = (uint32_t *) qmf_fir_ram;
+        for (i = 0; i < (int) (sizeof (qmf_fir_ram) / 4); i++)
+            dst[i] = src[i];
+        qmf_fir_loaded = k + 1;
+    }
+    fir = qmf_fir_ram[0][0];
+#endif
 
     /* Reconstructed channel sample index */
     for (nSubIndex=0; nSubIndex<8; nSubIndex++)
     {
         dts_real_t *io = samples + nSubIndex * 32;
-        const dts_real_t *blk[8];
-        dts_real_t *newest;
+        dts_real_t *newest, *h;
         unsigned base = state->fir_base[chans];
 
         /* One sample from each subband, inactive subbands zero (stock's
@@ -196,6 +217,7 @@ void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
             Bpair[i] = i > 0 ? RAXIN(2*i) + RAXIN(2*i-1) : RAXIN(0);
         }
 #undef RAXIN
+        DTS_PROF_LAP (DTS_PROF_QMF_PAIR, 1);
 
 #ifdef DTS_STOCK_COMPAT
         /* Stock's 16 x 16 cosine products (host proof build only) */
@@ -217,9 +239,12 @@ void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
         dca_dct3 (Bpair, tmp, 16, dca_dct3_tw);
         B = Bpair;
 #endif
+        DTS_PROF_LAP (DTS_PROF_QMF_DCT, 1);
 
-        /* Store history: logical block 0, as the d and s halves */
-        newest = subband_fir_hist + base * 32;
+        /* Physical block base is ring base & 1, slot base >> 1; output index
+         * k's 8 d then 8 s values of a ring are contiguous at 16 k. */
+        h = subband_fir_hist + (base & 1) * 256;
+        newest = h + (base >> 1);
         for (k=0;k<16;k++)
         {
             dts_real_t sum = A[k] + B[k], diff = A[k] - B[k], v0, v1;
@@ -230,34 +255,41 @@ void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
             v0 = dca_qmf_c1[k] * sum;
             v1 = dca_qmf_c2[k] * diff;
 #endif
-            newest[k] = v0 - v1;
-            newest[16+k] = -v0 - v1;
+            newest[16*k] = v0 - v1;
+            newest[16*k+8] = -v0 - v1;
         }
+        DTS_PROF_LAP (DTS_PROF_QMF_HIST, 1);
 
-        /* Logical index 64 t + n is block 2 t, offset n (n < 32) */
-        for (t=0;t<8;t++)
-            blk[t] = subband_fir_hist + ((base + 2 * t) & 15) * 32;
-
-        /* Multiply by filter coefficients.  Each output accumulates its 8
-         * taps in stock's order; stock's upper half starts each step at 0
-         * and becomes the next step's lower half. */
-        for (i=0;i<16;i++)
+        /* Tap t (stock's block 2 t of the history) is slot (base/2 + t) & 7 of
+         * this step's ring.  Stock's upper half starts each step at 0 and
+         * becomes the next step's lower half. */
+        for (i=0;i<16;i++, h+=16)
         {
             dts_real_t lo = subband_fir_hist2[i], lo2 = subband_fir_hist2[31-i];
             dts_real_t hi = R(0.0), hi2 = R(0.0);
+#ifdef DTS_STOCK_COMPAT
+            /* Stock's tap order */
             for (t=0;t<8;t++)
             {
                 const dts_real_t *c = prCoeff + 64 * t;
-                dts_real_t d = blk[t][i], s = blk[t][16+i];
+                unsigned slot = ((base >> 1) + t) & 7;
+                dts_real_t d = h[slot], s = h[8+slot];
                 lo += c[i] * d;
                 lo2 -= c[31-i] * d;
                 hi += c[32+i] * s;
                 hi2 += c[63-i] * s;
             }
-#ifdef DTS_STOCK_COMPAT
             io[i] = lo / scale;
             io[31-i] = lo2 / scale;
 #else
+            /* Slot order: the table row for i holds taps 0-7 twice, as
+             * (c[i], -c[31-i], c[32+i], c[63-i]), read from tap -base/2. */
+            const dts_real_t *c = fir + 64 * i + 4 * (8 - (base >> 1));
+#define TAP(n) do { dts_real_t d = h[n], s = h[8+n]; \
+                lo += c[4*n] * d; lo2 += c[4*n+1] * d; \
+                hi += c[4*n+2] * s; hi2 += c[4*n+3] * s; } while (0)
+            TAP(0); TAP(1); TAP(2); TAP(3); TAP(4); TAP(5); TAP(6); TAP(7);
+#undef TAP
             /* The output scale is folded into dca_qmf_c1/c2 */
             io[i] = lo;
             io[31-i] = lo2;
@@ -268,7 +300,9 @@ void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
 
         /* Shift the history one block */
         state->fir_base[chans] = (base + 15) & 15;
+        DTS_PROF_LAP (DTS_PROF_QMF_FIR, 1);
     }
+    DTS_PROF_FLUSH_ALL ();
 }
 
 DTS_HOT

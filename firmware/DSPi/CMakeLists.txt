@@ -224,7 +224,7 @@ if (NOT PICO_PLATFORM STREQUAL "rp2040")
         COMPILE_FLAGS "${DSPI_AC3_OPT} -ffp-contract=off")
     target_compile_definitions(DSPi PRIVATE DSPI_AC3_RAM_HOT=${DSPI_AC3_RAM_HOT})
     if (DSPI_AC3_BENCH)
-        target_sources(DSPi PRIVATE ac3_bench.c ac3_bench.h)
+        target_sources(DSPi PRIVATE ac3_bench.c ac3_bench.h dts_prof.c dts_prof.h)
         set_source_files_properties(ac3_bench.c PROPERTIES COMPILE_FLAGS "${DSPI_AC3_OPT} -ffp-contract=off")
         target_compile_definitions(DSPi PRIVATE DSPI_AC3_BENCH=1)
         # The embedded frames come from the committed vector and its checksum.

@@ -120,8 +120,8 @@ typedef struct dca_state_s {
     uint8_t current_subframe;
     uint8_t current_subsubframe;
 
-    /* QMF history: subband_fir_hist is 16 blocks of 32, logical block n at
-     * physical block (fir_base + n) & 15, so the per-step shift is a rotate. */
+    /* QMF history: 16 blocks of 32, logical block n at physical block
+     * (fir_base + n) & 15, stored as two parity rings (qmf.c). */
     uint8_t fir_base[DCA_PRIM_CHANNELS_MAX];
 
     /* Bitstream handling */

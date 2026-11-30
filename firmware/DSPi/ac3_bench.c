@@ -6,6 +6,7 @@
 #include "codec_stream.h"   // CodecDecoder, the union the firmware decodes with
 #include "ac3_bench_frames.h"
 #include "dts_bench_frames.h"
+#include "dts_prof.h"
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
 #include <string.h>
@@ -63,6 +64,11 @@ void ac3_bench_service(void) {
     // pass only (decoder history makes later passes differ from the host's).
     static float inter[DECODE_BLOCK_SAMPLES * DECODE_CH_COUNT];
     uint32_t sum = 2166136261u;
+    static uint32_t frame_min[DTS_BENCH_FRAME_COUNT];
+    if (dts) {
+        dts_prof_reset();
+        for (int f = 0; f < DTS_BENCH_FRAME_COUNT; f++) frame_min[f] = 0xFFFFFFFFu;
+    }
 
     uint32_t t_run0 = time_us_32();
     for (uint32_t p = 0; p < passes; p++) {
@@ -75,12 +81,16 @@ void ac3_bench_service(void) {
             memcpy(frame_buf, src, len);
             src += len;
 
+            DTS_PROF_XIP_CLEAR();
+            uint32_t c0 = dts_prof_now();
             uint32_t t0 = time_us_32();
             int bad;
             if (dts) {
                 DtsFrameInfo info;   // the stream layer validates the header first
-                bad = dts_decoder_frame_info(frame_buf, &info) == 0
-                      || dts_decoder_frame_begin(&dec.dts, frame_buf);
+                DTS_PROF_T(t_check);
+                bad = dts_decoder_frame_info(frame_buf, &info) == 0;
+                DTS_PROF_ADD(DTS_PROF_STREAM_CHECK, t_check, 1);
+                bad = bad || dts_decoder_frame_begin(&dec.dts, frame_buf);
             } else {
                 bad = ac3_decoder_frame_begin(&dec.ac3, frame_buf);
             }
@@ -104,11 +114,22 @@ void ac3_bench_service(void) {
                 }
             }
             uint32_t frame_us = time_us_32() - t0;
+            uint32_t frame_cyc = dts_prof_now() - c0;
+            if (dts && p > 0) {
+                dts_prof.bench_frame_cycles += frame_cyc;
+                dts_prof.bench_frames++;
+                if (frame_cyc < frame_min[f]) frame_min[f] = frame_cyc;
+            }
             if (frame_us < result.min_frame_us) result.min_frame_us = frame_us;
             if (frame_us > result.max_frame_us) result.max_frame_us = frame_us;
         }
     }
     result.total_us = time_us_32() - t_run0;
+    if (dts) {
+        for (int f = 0; f < DTS_BENCH_FRAME_COUNT; f++)
+            if (frame_min[f] != 0xFFFFFFFFu) dts_prof.bench_min_sum += frame_min[f];
+        dts_prof_bench = dts_prof;
+    }
     result.checksum = sum;
     result.checksum_ok = (sum == result.expected) ? 1 : 0;
     result.state = 2;

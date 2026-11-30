@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Generate firmware/DSPi/dts/qmf_tables.h: the fast QMF's constants (DCT-III
 twiddles, DCT-IV rotations, history weights with the output scale folded in)
-as shortest round-trip doubles.  Checked by dts_test's "tables" command.
+as shortest round-trip doubles, and the FIR coefficients in qmf.c's read
+order, copied as tables_fir.h's own literals with signs folded in.  Checked by
+dts_test's "tables" command.
 Usage: gen_qmf_tables.py [output path]"""
 
 import math
+import re
 import sys
 from pathlib import Path
+
+DTS = Path(__file__).resolve().parents[2] / "firmware/DSPi/dts"
 
 SCALE = 1.4142135623730951 * 32768.0     # libdca's QMF output divisor
 
@@ -25,6 +30,31 @@ def tables():
             ("dca_qmf_c1", c1), ("dca_qmf_c2", c2)]
 
 
+def fir_literals(name):
+    text = (DTS / "tables_fir.h").read_text()
+    body = re.search(r"%s\[\]\s*=\s*\{([^}]*)\}" % name, text).group(1)
+    v = re.findall(r"[+-][0-9.]+E[+-][0-9]+", body)
+    assert len(v) == 512, name
+    return v
+
+
+def neg(lit):
+    return ("-" if lit[0] == "+" else "+") + lit[1:]
+
+
+def fir_rows():
+    """[filter][i][slot 0-15][4]: slot holds tap slot & 7 as (c[i], -c[31-i],
+    c[32+i], c[63-i]) of that tap's 64 coefficients; filter 1 is perfect."""
+    rows = []
+    for name in ("fir_32bands_nonperfect", "fir_32bands_perfect"):
+        c = fir_literals(name)
+        for i in range(16):
+            for slot in range(16):
+                t = 64 * (slot & 7)
+                rows.append([c[t + i], neg(c[t + 31 - i]), c[t + 32 + i], c[t + 63 - i]])
+    return rows
+
+
 def main():
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else \
         Path(__file__).resolve().parents[2] / "firmware/DSPi/dts/qmf_tables.h"
@@ -35,6 +65,18 @@ def main():
         for i in range(0, len(v), 4):
             lines.append("    " + ", ".join(repr(x) for x in v[i:i + 4]) + ",")
         lines.append("};\n")
+    lines += ["/* FIR coefficients [non-perfect, perfect][output index][slot][4], read",
+              " * from slot 8 - base / 2 (qmf.c); literals as in tables_fir.h. */",
+              "static const dts_real_t dca_qmf_fir[2][16][16][4] =", "{"]
+    rows = fir_rows()
+    for f in range(2):
+        lines.append("  {")
+        for i in range(16):
+            lines.append("    {")
+            lines += ["      { %s, %s, %s, %s }," % tuple(r) for r in rows[256 * f + 16 * i:256 * f + 16 * i + 16]]
+            lines.append("    },")
+        lines.append("  },")
+    lines.append("};\n")
     out.write_text("\n".join(lines))
     print("wrote %s" % out)
 

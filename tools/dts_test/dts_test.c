@@ -122,6 +122,7 @@ static int cmd_decode(int argc, char **argv) {
 // lookup tables for every code, the fast DCT and the bit reader.
 #include "../../firmware/DSPi/dts/cosmod_tables.h"
 #include "../../firmware/DSPi/dts/qmf_tables.h"
+#include "../../firmware/DSPi/dts/tables_fir.h"
 #include "../../firmware/DSPi/dts/tables_huffman.h"
 #include "../../firmware/DSPi/dts/huff_lut.h"
 #include "../../firmware/DSPi/dts/bitstream.h"
@@ -211,6 +212,15 @@ static int check_qmf_tables(void) {
     for (int k = 0; k < 16; k++) {
         bad += !same_real(dca_qmf_c1[k], 0.25 / (2 * cos((2 * k + 1) * M_PI / 128)) / scale);
         bad += !same_real(dca_qmf_c2[k], -0.25 / (2.0 * sin((2 * k + 1) * M_PI / 128)) / scale);
+    }
+    // The FIR in qmf.c's read order: exact copies and negations of stock's.
+    for (int f = 0; f < 2; f++) {
+        const dts_real_t *c = f ? fir_32bands_perfect : fir_32bands_nonperfect;
+        for (int i = 0; i < 16; i++)
+            for (int slot = 0; slot < 16; slot++) {
+                const dts_real_t *q = dca_qmf_fir[f][i][slot], *ct = c + 64 * (slot & 7);
+                bad += (q[0] != ct[i]) + (q[1] != -ct[31 - i]) + (q[2] != ct[32 + i]) + (q[3] != ct[63 - i]);
+            }
     }
     return bad;
 }
@@ -319,7 +329,7 @@ static int cmd_tables(void) {
         if ((float)dca_cos_mod[i] != (float)ref[i]) bad++;
     }
     qbad = check_qmf_tables();
-    printf("tables (%s): cosine modulation %d of 544, fast QMF constants %d of 79 mismatching\n",
+    printf("tables (%s): cosine modulation %d of 544, fast QMF constants %d of 2127 mismatching\n",
            sizeof(dts_real_t) == 8 ? "double" : "float", bad, qbad);
 
     for (i = 0; i < 5; i++, books++) hbad += check_book(bitalloc_12[i], bitalloc_12_t[i], 1);

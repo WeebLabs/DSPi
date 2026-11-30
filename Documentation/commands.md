@@ -448,7 +448,7 @@ The page map is generated from the firmware's page table. Pages `0x0D` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0xF0 | `DIAG` | 1 | 17 | Bench and diagnostic commands with no stability promise |
+| 0xF0 | `DIAG` | 1 | 20 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -1990,6 +1990,9 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x55 | `WIRECAP_RATE` | S | none | - | 4 |  | Request an output rate change through the host path, u32 Hz (USB input only) (build: `DSPI_WIRECAP` only) |
 | 0x60 | `AC3_BENCH_RUN` | S | none | - | 5 |  | Start a decode bench run: u8 codec (0 AC-3, 1 DTS), u32 passes over the embedded frames (0 runs 10) (build: `DSPI_AC3_BENCH` only) |
 | 0x61 | `AC3_BENCH_RESULT` | G | none | 48 | - |  | Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings (build: `DSPI_AC3_BENCH` only) |
+| 0x62 | `DTS_PROF` | G | index | 24 | - |  | DTS stage wValue, +0x100 for the last bench run's copy: u64 cycles, u32 calls, u32 units, u32 min, u32 max (build: `DSPI_AC3_BENCH` only) |
+| 0x63 | `DTS_PROF_INFO` | G | index | 52 | - |  | wValue 0 live, 1 bench copy: u32 stages, u32 clk_sys Hz, XIP acc/hit x3, u32 meter us, u64 bench cycles, u32 frames, u32 min sum (build: `DSPI_AC3_BENCH` only) |
+| 0x64 | `DTS_PROF_RESET` | S0 | none | - | 0 |  | Zero the live DTS stage totals (build: `DSPI_AC3_BENCH` only) |
 
 <!-- VC:END DIAG -->
 
@@ -2349,6 +2352,9 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | DISPLAY_CONFIG | [`CS.DISPLAY_CONFIG`](#15-cs-0x0a) | `0x0A70` |  |
 | DISPLAY_PAGE | [`CS.DISPLAY_PAGE`](#15-cs-0x0a) | `0x0A72` |  |
 | DISPLAY_STATUS | [`CS.DISPLAY_STATUS`](#15-cs-0x0a) | `0x0A73` |  |
+| DTS_PROF | [`DIAG.DTS_PROF`](#18-diag-0xf0) | `0xF062` | `DSPI_AC3_BENCH` |
+| DTS_PROF_INFO | [`DIAG.DTS_PROF_INFO`](#18-diag-0xf0) | `0xF063` | `DSPI_AC3_BENCH` |
+| DTS_PROF_RESET | [`DIAG.DTS_PROF_RESET`](#18-diag-0xf0) | `0xF064` | `DSPI_AC3_BENCH` |
 | ENTER_BOOTLOADER | [`SYS.ENTER_BOOTLOADER`](#6-sys-0x01) | `0x0130` |  |
 | EQ_BYPASS | [`FILTER.EQ_BYPASS`](#11-filter-0x06) | `0x0612` |  |
 | EQ_PROF | [`DIAG.EQ_PROF`](#18-diag-0xf0) | `0xF040` | `DSPI_EQ_PROF` |

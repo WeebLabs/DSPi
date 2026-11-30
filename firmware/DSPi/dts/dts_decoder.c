@@ -4,6 +4,7 @@
  */
 
 #include "dts_decoder.h"
+#include "../dts_prof.h"
 #include <string.h>
 
 // Gain from libdca's output to DSPi full scale: 1.0, it already is (measured
@@ -88,6 +89,8 @@ static void butterfly(dts_real_t *a, dts_real_t *b) {
 }
 
 int dts_decoder_frame_begin(DtsDecoder *d, const uint8_t *frame) {
+    DTS_PROF_T(t_begin);
+    DTS_PROF_XIP_T(DTS_PROF_XIP_BEGIN);
     dca_header_t h;
     int len = dca_header_info(frame, &h);
     if (len == 0 || dca_frame(&d->state, frame)) {
@@ -112,18 +115,25 @@ int dts_decoder_frame_begin(DtsDecoder *d, const uint8_t *frame) {
     d->bit_rate = (uint32_t)h.bit_rate;
     d->frame_bytes = (uint16_t)len;
     d->acmod_flags = acmod_of(s->amode, s->lfe);
+    DTS_PROF_XIP_ADD(DTS_PROF_XIP_BEGIN);
+    DTS_PROF_ADD(DTS_PROF_FRAME_HEADER, t_begin, 1);
     return 0;
 }
 
 int dts_decoder_block(DtsDecoder *d, DtsBlock *blk) {
+    DTS_PROF_T(t_block);
+    DTS_PROF_XIP_T(DTS_PROF_XIP_BLOCK);
     if (dca_block(&d->state, *blk)) {
         d->state.subframes = 0;   // the rest of the frame fails too
         return -1;
     }
+    DTS_PROF_T(t_sd);
     if (d->sumdiff & 1)
         butterfly((*blk)[d->row_map[DECODE_CH_L]], (*blk)[d->row_map[DECODE_CH_R]]);
     if (d->sumdiff & 2)
         butterfly((*blk)[d->row_map[DECODE_CH_LS]], (*blk)[d->row_map[DECODE_CH_RS]]);
+    DTS_PROF_ADD(DTS_PROF_SUMDIFF, t_sd, d->sumdiff);
+    DTS_PROF_T(t_out);
     int used = d->rows_used;
     for (int r = used; r < DTS_BLOCK_ROWS; r++)
         memset((*blk)[r], 0, sizeof((*blk)[r]));
@@ -132,6 +142,9 @@ int dts_decoder_block(DtsDecoder *d, DtsBlock *blk) {
         for (int r = 0; r < used; r++)
             for (int i = 0; i < DTS_BLOCK_SAMPLES; i++) (*blk)[r][i] *= g;
     }
+    DTS_PROF_ADD(DTS_PROF_OUTPUT, t_out, 1);
+    DTS_PROF_XIP_ADD(DTS_PROF_XIP_BLOCK);
+    DTS_PROF_ADD(DTS_PROF_BLOCK, t_block, 1);
     return 0;
 }
 
