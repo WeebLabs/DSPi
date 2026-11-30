@@ -160,7 +160,7 @@ int dca_frame (dca_state_t * state, const uint8_t * buf);
 int dca_block (dca_state_t * state, dts_real_t (*rows)[256]);
 
 /* qmf.c */
-void dca_dct3 (dts_real_t * x, dts_real_t * t, int n, const dts_real_t * tw);
+void dca_dct3_16 (dts_real_t * x);
 void dca_dct4_16 (const dts_real_t * x, dts_real_t * X, dts_real_t * re, dts_real_t * im);
 void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples);
 void dca_lfe_interpolation_fir (int nDecimationSelect, int nNumDeciSample,

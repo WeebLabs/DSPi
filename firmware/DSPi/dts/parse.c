@@ -9,7 +9,8 @@
  * codes decoded by generated lookup tables (huff_lut.h), subband samples decoded
  * into the caller's block rows, QMF and LFE synthesis moved to qmf.c,
  * dts_real_t arithmetic, scale factor adjustment by code book, joint
- * intensity reconstructed (stock behaviour kept under DTS_STOCK_COMPAT).
+ * intensity reconstructed (stock behaviour kept under DTS_STOCK_COMPAT);
+ * 2026-11-30: inverse ADPCM on a rolling register history.
  * See http://www.videolan.org/developers/libdca.html for updates.
  *
  * libdca is free software; you can redistribute it and/or modify
@@ -673,19 +674,41 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
              */
             if (state->prediction_vq[k][l] & DCA_PRED_ON)
             {
-                int n;
+                /* Each term is (c * x) * 2^-13, which rounds exactly as stock's
+                 * (c * x) / 8192.  Pre-scaling c would not once c * x overflows
+                 * or the result is subnormal. */
+                static const dts_real_t q13 = R(1.0 / 8192.0);
                 const int16_t * vb =
                     adpcm_vb[state->prediction_vq[k][l] & 0x0FFF];
                 const dts_real_t * hist = state->subband_samples_hist[k][l];
-                for (m=0; m<8; m++)
+                dts_real_t c1 = vb[0], c2 = vb[1], c3 = vb[2], c4 = vb[3];
+                dts_real_t x1, x2, x3, x4;          /* s[m-1] .. s[m-4] */
+
+                if (state->predictor_history)
                 {
-                    for (n=1; n<=4; n++)
-                        if (m-n >= 0)
-                            s[m * DCA_SUBBANDS] +=
-                              (vb[n-1] * s[(m-n) * DCA_SUBBANDS]/8192);
-                        else if (state->predictor_history)
-                            s[m * DCA_SUBBANDS] +=
-                              (vb[n-1] * hist[m-n+4]/8192);
+                    x4 = hist[0]; x3 = hist[1]; x2 = hist[2]; x1 = hist[3];
+                    m = 0;
+                }
+                else
+                {
+                    /* Taps before the block are skipped, as stock does:
+                     * adding a zero term would turn a -0 sample into +0. */
+                    x4 = s[0];
+                    x3 = s[DCA_SUBBANDS] + c1 * x4 * q13;
+                    x2 = s[2 * DCA_SUBBANDS] + c1 * x3 * q13 + c2 * x4 * q13;
+                    x1 = s[3 * DCA_SUBBANDS] + c1 * x2 * q13 + c2 * x3 * q13
+                         + c3 * x4 * q13;
+                    s[DCA_SUBBANDS] = x3;
+                    s[2 * DCA_SUBBANDS] = x2;
+                    s[3 * DCA_SUBBANDS] = x1;
+                    m = 4;
+                }
+                for (; m < 8; m++)
+                {
+                    dts_real_t v = s[m * DCA_SUBBANDS] + c1 * x1 * q13
+                                   + c2 * x2 * q13 + c3 * x3 * q13 + c4 * x4 * q13;
+                    s[m * DCA_SUBBANDS] = v;
+                    x4 = x3; x3 = x2; x2 = x1; x1 = v;
                 }
                 DTS_PROF_LAP (DTS_PROF_ADPCM, 1);
             }

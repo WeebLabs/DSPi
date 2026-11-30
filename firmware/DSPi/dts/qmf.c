@@ -10,7 +10,8 @@
  * reads, dts_real_t arithmetic, cosine modulation by a fast DCT with the
  * output scale folded in (stock's matrix products under DTS_STOCK_COMPAT);
  * 2026-11-30: history in two parity rings laid out per output index, FIR
- * through a rotated, sign-folded coefficient table.
+ * through a rotated, sign-folded coefficient table, straight-line 16-point
+ * DCT-III.
  * See http://www.videolan.org/developers/libdca.html for updates.
  *
  * libdca is free software; you can redistribute it and/or modify
@@ -54,36 +55,54 @@ __attribute__((weak)) DecodeScratch decode_scratch;
 #endif
 
 #ifndef DTS_STOCK_COMPAT
-/* X[k] = sum x[j] cos(pi j (2k + 1) / 2n), n a power of two, by Lee's
- * recursion (n/2 log2 n multiplies).  x is replaced by X; t is n of scratch. */
-DTS_HOT
-void dca_dct3 (dts_real_t * x, dts_real_t * t, int n, const dts_real_t * tw)
-{
-    int h = n >> 1, m;
+/* Lee's DCT-III recursion unrolled for n = 4 and 8: every value is the same
+ * expression of the same operands, so the result is bit-identical to the
+ * recursive form (dts_test checks it).  tw[0..h-1] is this level's twiddles,
+ * tw[h..] the levels below; constant indices let the arrays live in registers. */
+#define DCT3_BFLY(X, n, E, O, tw, m) do { dts_real_t v_ = (O)[m] * (tw)[m]; \
+        (X)[m] = (E)[m] + v_; (X)[(n) - 1 - (m)] = (E)[m] - v_; } while (0)
 
-    if (n == 2)
-    {
-        dts_real_t g = x[0], v = x[1] * tw[0];
-        x[0] = g + v;
-        x[1] = g - v;
-        return;
-    }
-    t[0] = x[0];
-    t[h] = x[1];
-    for (m = 1; m < h; m++)
-    {
-        t[m] = x[2 * m];
-        t[h + m] = x[2 * m + 1] + x[2 * m - 1];
-    }
-    dca_dct3 (t, x, h, tw + h);
-    dca_dct3 (t + h, x, h, tw + h);
-    for (m = 0; m < h; m++)
-    {
-        dts_real_t g = t[m], v = t[h + m] * tw[m];
-        x[m] = g + v;
-        x[n - 1 - m] = g - v;
-    }
+static inline __attribute__((always_inline))
+void dct3_4 (dts_real_t * x, const dts_real_t * tw)
+{
+    dts_real_t e0 = x[0], e1 = x[2], o0 = x[1], o1 = x[3] + x[1], v;
+
+    v = e1 * tw[2]; e1 = e0 - v; e0 = e0 + v;
+    v = o1 * tw[2]; o1 = o0 - v; o0 = o0 + v;
+    v = o0 * tw[0]; x[0] = e0 + v; x[3] = e0 - v;
+    v = o1 * tw[1]; x[1] = e1 + v; x[2] = e1 - v;
 }
+
+static inline __attribute__((always_inline))
+void dct3_8 (dts_real_t * x, const dts_real_t * tw)
+{
+    dts_real_t e[4] = { x[0], x[2], x[4], x[6] };
+    dts_real_t o[4] = { x[1], x[3] + x[1], x[5] + x[3], x[7] + x[5] };
+
+    dct3_4 (e, tw + 4);
+    dct3_4 (o, tw + 4);
+    DCT3_BFLY (x, 8, e, o, tw, 0); DCT3_BFLY (x, 8, e, o, tw, 1);
+    DCT3_BFLY (x, 8, e, o, tw, 2); DCT3_BFLY (x, 8, e, o, tw, 3);
+}
+
+/* X[k] = sum x[j] cos(pi j (2k + 1) / 32) in place, by Lee's recursion with
+ * the twiddles of dca_dct3_tw (16 multiplies at this level, 32 in all). */
+DTS_HOT
+void dca_dct3_16 (dts_real_t * x)
+{
+    const dts_real_t *tw = dca_dct3_tw;
+    dts_real_t e[8] = { x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14] };
+    dts_real_t o[8] = { x[1], x[3] + x[1], x[5] + x[3], x[7] + x[5],
+                        x[9] + x[7], x[11] + x[9], x[13] + x[11], x[15] + x[13] };
+
+    dct3_8 (e, tw + 8);
+    dct3_8 (o, tw + 8);
+    DCT3_BFLY (x, 16, e, o, tw, 0); DCT3_BFLY (x, 16, e, o, tw, 1);
+    DCT3_BFLY (x, 16, e, o, tw, 2); DCT3_BFLY (x, 16, e, o, tw, 3);
+    DCT3_BFLY (x, 16, e, o, tw, 4); DCT3_BFLY (x, 16, e, o, tw, 5);
+    DCT3_BFLY (x, 16, e, o, tw, 6); DCT3_BFLY (x, 16, e, o, tw, 7);
+}
+#undef DCT3_BFLY
 
 /* X[k] = sum x[j] cos(pi (2j + 1)(2k + 1) / 64) for 16 points: an 8-point
  * complex FFT between two rotations, so no gain grows any rounding error.
@@ -236,7 +255,7 @@ void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
 #else
         /* A is a 16-point DCT-IV of Apair, B a 16-point DCT-III of Bpair */
         dca_dct4_16 (Apair, A, tmp, tmp + 8);
-        dca_dct3 (Bpair, tmp, 16, dca_dct3_tw);
+        dca_dct3_16 (Bpair);
         B = Bpair;
 #endif
         DTS_PROF_LAP (DTS_PROF_QMF_DCT, 1);

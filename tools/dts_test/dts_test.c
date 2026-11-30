@@ -229,8 +229,20 @@ static int check_qmf_tables(void) {
 // The fast modulation (qmf.c) and stock's matrix products in the same type,
 // both against a long double matrix: the DCT-IV A[k] of a and the DCT-III
 // B[k] of b.  Errors in units of epsilon times the inputs' sum of magnitudes.
-static double check_dct(double *matrix_worst) {
+// dca_dct3_16 must also equal the recursive Lee form below bit for bit.
+static void dct3_lee(dts_real_t *x, dts_real_t *t, int n, const dts_real_t *tw) {
+    int h = n >> 1;
+    if (n == 2) { dts_real_t g = x[0], v = x[1] * tw[0]; x[0] = g + v; x[1] = g - v; return; }
+    t[0] = x[0]; t[h] = x[1];
+    for (int m = 1; m < h; m++) { t[m] = x[2 * m]; t[h + m] = x[2 * m + 1] + x[2 * m - 1]; }
+    dct3_lee(t, x, h, tw + h);
+    dct3_lee(t + h, x, h, tw + h);
+    for (int m = 0; m < h; m++) { dts_real_t g = t[m], v = t[h + m] * tw[m]; x[m] = g + v; x[n - 1 - m] = g - v; }
+}
+
+static double check_dct(double *matrix_worst, int *lee_bad) {
     double worst = 0, mworst = 0;
+    *lee_bad = 0;
     for (int trial = 0; trial < 2032; trial++) {
         dts_real_t a[16], b[16], t[16], A[16];
         long double l1a = 0, l1b = 0;
@@ -240,10 +252,12 @@ static double check_dct(double *matrix_worst) {
             else { a[i] = (dts_real_t)((rnd() & 0xFFFF) / 32768.0 - 1.0); b[i] = (dts_real_t)((rnd() & 0xFFFF) / 32768.0 - 1.0); }
             l1a += fabsl((long double)a[i]); l1b += fabsl((long double)b[i]);
         }
-        dts_real_t B[16];
-        for (int i = 0; i < 16; i++) B[i] = b[i];
+        dts_real_t B[16], L[16];
+        for (int i = 0; i < 16; i++) B[i] = L[i] = b[i];
         dca_dct4_16(a, A, t, t + 8);
-        dca_dct3(B, t, 16, dca_dct3_tw);
+        dca_dct3_16(B);
+        dct3_lee(L, t, 16, dca_dct3_tw);
+        *lee_bad += memcmp(B, L, sizeof B) != 0;
         for (int k = 0; k < 16; k++) {
             long double ra = 0, rb = 0;
             for (int i = 0; i < 16; i++) {
@@ -351,10 +365,12 @@ static int cmd_tables(void) {
     printf("tables: bit reader %d mismatches (400 random streams, all packings)\n", rbad);
     int dbad = 0;
 #ifndef DTS_STOCK_COMPAT
-    double mw, w = check_dct(&mw);
-    dbad = w > 16.0;
+    int lbad;
+    double mw, w = check_dct(&mw, &lbad);
+    dbad = w > 16.0 || lbad;
     printf("tables: fast DCT worst error %.2f epsilon x input L1, stock's matrix %.2f "
            "(limit 16, 2032 inputs)\n", w, mw);
+    printf("tables: DCT-III %d of 2032 outputs differ from the recursive form\n", lbad);
 #endif
     return (bad || hbad || qbad || rbad || dbad) ? 1 : 0;
 }

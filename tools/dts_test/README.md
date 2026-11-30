@@ -40,6 +40,8 @@ Requirements: ffmpeg with the `dca` encoder, a C compiler, python3 (no numpy).
    impulses and 2,000 random inputs: worst 3.8 epsilon x the inputs' L1 norm in
    float (stock's float matrix 1.2), 9.0 in double (stock's double matrix
    20.3, its cosine table being computed from unreduced arguments); limit 16.
+   On the same inputs the straight-line `dca_dct3_16()` must equal a recursive
+   copy of Lee's DCT-III bit for bit.
    Each generated header must also match its generator's fresh output.
 2. **Bit-exact with stock libdca.** The compat double build with `--raw` must match
    stock libdca bit for bit on every output sample of every vector (float bit
@@ -134,7 +136,7 @@ restores stock in all of them, and only the bit-exact proof build uses it.
 - **Synthesis.** Stock's cosine modulation is two 16 x 16 matrix products
   per 32-sample step. The port computes the same 16-point DCT-IV through an
   8-point complex FFT between two rotations, and the 16-point DCT-III by
-  Lee's recursion, with the output divisor folded into the history weights.
+  Lee's recursion (unrolled, bit-identical to the recursive form), with the output divisor folded into the history weights.
   The FIR sums each output's eight taps in history slot order, which is a
   rotation of stock's tap order that changes with every step. Both change
   rounding only (see check 1). Against the decoder before the slot order, the
