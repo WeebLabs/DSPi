@@ -4,7 +4,7 @@ describe the same state, round trips and the documented refusals.
 Never switches the input source, clock modes or anything live, and never moves I2S RX pair 1. Writes touch
 only settings that drive no hardware while USB is the source (S/PDIF inputs outside the block, inactive I2S
 pairs, the I2S rate, the disabled ADAT input pin, the S/PDIF and I2S block switches and the S/PDIF count,
-which only reserve pins) and restore them.
+which only reserve pins, and the AC-3 / DTS decode settings) and restore them.
 """
 
 import struct
@@ -257,6 +257,49 @@ def i2s_rate_roundtrip(dev, profile, chk):
     finally:
         dev.pset("INPUT.I2S_RX_RATE", orig)
         chk.eq(dev.pget("INPUT.I2S_RX_RATE", length=4), orig, "rate restored")
+
+
+AC3_WIRE_OFF = 6284   # WireBulkParams.ac3 (V37): enabled, DRC and dialnorm modes, each plus one
+
+
+@test("paged_input")
+def bitstream_status_shape(dev, profile, chk):
+    """SPDIF_RX_BITSTREAM_STATUS is 16 bytes with its enums in range; RP2040 leaves the decode bytes zero."""
+    require_page(dev, INPUT)
+    if not has_command(dev, "INPUT.SPDIF_RX_BITSTREAM_STATUS"):
+        raise Skip("no INPUT.SPDIF_RX_BITSTREAM_STATUS (firmware before the AC-3 / DTS merge)")
+    b = read_len(chk, dev, "INPUT.SPDIF_RX_BITSTREAM_STATUS", 16)
+    chk.in_range(b[0], 0, 3, "bitstream format")
+    chk.member(b[2], (0, 1), "bitstream muted flag")
+    chk.eq(b[3] & ~0x07, 0, "bitstream flags use bits 0 to 2 only")
+    chk.in_range(b[12], 0, 100, "decode CPU percent")
+    if profile.platform_id == 0:
+        chk.eq(b[12:16], bytes(4), "RP2040 decode bytes")
+
+
+@test("paged_input", mutating=True)
+def decode_config_roundtrip(dev, profile, chk):
+    """DECODE_CONFIG round-trips, mirrors into the bulk ac3 section, refuses bad fields unchanged, restores."""
+    require_page(dev, INPUT)
+    if not has_command(dev, "INPUT.DECODE_CONFIG"):
+        raise Skip("no INPUT.DECODE_CONFIG (firmware before the AC-3 / DTS merge)")
+    E = expect_stall
+    orig = read_len(chk, dev, "INPUT.DECODE_CONFIG", 4)
+    chk.eq(orig[3], 0, "DECODE_CONFIG reserved")
+    try:
+        for cfg in (bytes([0, 0, 0, 0]), bytes([1, 2, 1, 0]), bytes([1, 1, 0, 0])):
+            dev.pset("INPUT.DECODE_CONFIG", cfg)
+            chk.eq(dev.pget("INPUT.DECODE_CONFIG", length=4), cfg, f"GET after SET {cfg.hex()}")
+            chk.eq(read_bulk(dev, profile)[AC3_WIRE_OFF:AC3_WIRE_OFF + 3], bytes(v + 1 for v in cfg[:3]),
+                   f"bulk ac3 section after SET {cfg.hex()}")
+        want = dev.pget("INPUT.DECODE_CONFIG", length=4)
+        for bad in (bytes([2, 1, 1, 0]), bytes([1, 3, 1, 0]), bytes([1, 1, 2, 0])):
+            E(chk, lambda: dev.pset("INPUT.DECODE_CONFIG", bad), "VC_ERR_VALUE", f"DECODE_CONFIG {bad.hex()}")
+        chk.eq(dev.pget("INPUT.DECODE_CONFIG", length=4), want, "refused SETs change nothing")
+        E(chk, lambda: dev.pset("INPUT.DECODE_CONFIG", b"\x01\x01\x01"), "VC_ERR_LENGTH", "3-byte DECODE_CONFIG")
+    finally:
+        dev.pset("INPUT.DECODE_CONFIG", orig)
+        chk.eq(dev.pget("INPUT.DECODE_CONFIG", length=4), orig, "decode config restored")
 
 
 def _spdif_input_outside_block(dev):

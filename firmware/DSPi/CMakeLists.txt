@@ -113,6 +113,9 @@ add_executable(DSPi
     soft_vcxo.h
     spdif_input.c
     spdif_input.h
+    iec61937.h
+    ac3_config.c
+    ac3_config.h
     uart_control.c
     uart_control.h
     upmix.c
@@ -194,6 +197,73 @@ endif()
 option(DSPI_EQ_PROF "Build the EQ cascade cycle profiler (DIAG.EQ_PROF)" OFF)
 if (DSPI_EQ_PROF)
     target_compile_definitions(DSPi PRIVATE DSPI_EQ_PROF=1)
+endif()
+
+# AC-3 decoding on the S/PDIF input (RP2350 only): the ported liba52 decoder
+# (ac3/) and the stream layer shared with DTS (codec_stream.c).  -ffp-contract=off
+# keeps the device decode bit-exact with the host harness (tools/ac3_test).
+# DSPI_AC3_RAM_HOT: 0 flash only, 1 kernels in RAM (measured choice, see the
+# architecture doc), 2 kernels plus the block parser.
+# DSPI_AC3_BENCH adds ac3_bench.c and DIAG.AC3_BENCH_RUN / _RESULT, timing
+# both codecs; release builds leave it OFF.
+set(DSPI_AC3_RAM_HOT "1" CACHE STRING "AC-3 RAM placement: 0 none, 1 kernels, 2 kernels + block parser")
+# A build dir configured while this was a boolean still holds ON/OFF, which
+# the preprocessor would read as 0; map those to the levels they meant.
+if (DSPI_AC3_RAM_HOT STREQUAL "ON")
+    set(DSPI_AC3_RAM_HOT 1)
+elseif (DSPI_AC3_RAM_HOT STREQUAL "OFF")
+    set(DSPI_AC3_RAM_HOT 0)
+endif()
+set(DSPI_AC3_OPT "-O2" CACHE STRING "Optimisation level for the AC-3 decoder sources")
+option(DSPI_AC3_BENCH "Build the AC-3 and DTS decode bench (DIAG.AC3_BENCH_*)" OFF)
+if (NOT PICO_PLATFORM STREQUAL "rp2040")
+    set(AC3_SOURCES ac3/parse.c ac3/bitstream.c ac3/bit_allocate.c ac3/downmix.c
+                    ac3/imdct.c ac3/crc.c ac3/ac3_decoder.c codec_stream.c)
+    target_sources(DSPi PRIVATE ${AC3_SOURCES} codec_stream.h ac3/ac3_decoder.h)
+    set_source_files_properties(${AC3_SOURCES} PROPERTIES
+        COMPILE_FLAGS "${DSPI_AC3_OPT} -ffp-contract=off")
+    target_compile_definitions(DSPi PRIVATE DSPI_AC3_RAM_HOT=${DSPI_AC3_RAM_HOT})
+    if (DSPI_AC3_BENCH)
+        target_sources(DSPi PRIVATE ac3_bench.c ac3_bench.h)
+        set_source_files_properties(ac3_bench.c PROPERTIES COMPILE_FLAGS "${DSPI_AC3_OPT} -ffp-contract=off")
+        target_compile_definitions(DSPi PRIVATE DSPI_AC3_BENCH=1)
+        # The embedded frames come from the committed vector and its checksum.
+        set(AC3_BENCH_VECTOR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ac3_test/vectors/bench_51_640k.ac3)
+        set(AC3_BENCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/ac3_bench_frames.h)
+        add_custom_command(
+            OUTPUT ${AC3_BENCH_HEADER}
+            COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ac3_test/gen_bench_frames.py
+                    ${AC3_BENCH_VECTOR} ${AC3_BENCH_HEADER}
+            DEPENDS ${AC3_BENCH_VECTOR} ${AC3_BENCH_VECTOR}.sum
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ac3_test/gen_bench_frames.py
+            COMMENT "Embedding AC-3 bench frames"
+            VERBATIM)
+        set(DTS_BENCH_VECTOR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/dts_test/vectors/bench_51_1509k.dts)
+        set(DTS_BENCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/dts_bench_frames.h)
+        add_custom_command(
+            OUTPUT ${DTS_BENCH_HEADER}
+            COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/dts_test/gen_bench_frames.py
+                    ${DTS_BENCH_VECTOR} ${DTS_BENCH_HEADER}
+            DEPENDS ${DTS_BENCH_VECTOR} ${DTS_BENCH_VECTOR}.sum
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/dts_test/gen_bench_frames.py
+            COMMENT "Embedding DTS bench frames"
+            VERBATIM)
+        target_sources(DSPi PRIVATE ${AC3_BENCH_HEADER} ${DTS_BENCH_HEADER})
+        target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
+endif()
+
+# DTS core decoding (RP2350 only): the ported libdca decoder (dts/), same
+# flags as the AC-3 decoder so the device matches tools/dts_test bit for bit.
+# DSPI_DTS_RAM_HOT: 0 flash only, 1 kernels in RAM (bit reader, Huffman,
+# subband unpack, QMF and LFE synthesis), 2 also the header parsers.
+set(DSPI_DTS_RAM_HOT "1" CACHE STRING "DTS RAM placement: 0 none, 1 kernels, 2 kernels + header parsers")
+if (NOT PICO_PLATFORM STREQUAL "rp2040")
+    set(DTS_SOURCES dts/parse.c dts/bitstream.c dts/qmf.c dts/dts_decoder.c)
+    target_sources(DSPi PRIVATE ${DTS_SOURCES} dts/dts_decoder.h)
+    set_source_files_properties(${DTS_SOURCES} PROPERTIES
+        COMPILE_FLAGS "${DSPI_AC3_OPT} -ffp-contract=off")
+    target_compile_definitions(DSPi PRIVATE DSPI_DTS_RAM_HOT=${DSPI_DTS_RAM_HOT})
 endif()
 
 if (PICO_PLATFORM STREQUAL "rp2040")

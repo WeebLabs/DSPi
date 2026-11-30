@@ -7,7 +7,7 @@ step fails, and push the pre-test live state back.
 import struct
 
 from ..framework import test
-from ..helpers import expect_stall, push_bulk, read_bulk, settle, wait_for
+from ..helpers import expect_stall, has_command, push_bulk, read_bulk, settle, wait_for
 
 PRESET_SLOTS = 10
 
@@ -250,6 +250,40 @@ def spatial_persists(dev, profile, chk):
         chk.ok(image() != want, "live config changed before the load")
         _load(dev, scratch)
         chk.eq(image(), want, "the spatializer config comes back from the preset")
+    finally:
+        _run_all(lambda: _load(dev, orig_active),
+                 lambda: _drop_scratch(dev, scratch) if saved else None,
+                 lambda: push_bulk(dev, live))
+
+
+@test("presets", mutating=True, flash=4)
+def decode_config_persists(dev, profile, chk):
+    """In with-preset mode the AC-3 / DTS decode settings survive a preset save and load (slot V44)."""
+    if not has_command(dev, "INPUT.DECODE_CONFIG"):
+        chk.note("no INPUT.DECODE_CONFIG on this firmware, skipping")
+        return
+    if dev.pget_u8("STORE.OUTPUT_CONFIG_MODE") != 1:
+        chk.note("output config mode is independent: presets do not carry the decode settings, skipping")
+        return
+    scratch = _scratch_slot(dev)
+    if scratch is None:
+        chk.note("all preset slots occupied, skipping the decode settings persistence test")
+        return
+    live = read_bulk(dev, profile)
+    orig_active = dev.pget_u8("STORE.PRESET_ACTIVE")
+    image = lambda: bytes(dev.pget("INPUT.DECODE_CONFIG", length=4))
+    saved = False
+    try:
+        want = bytes([0, 2, 0, 0])
+        dev.pset("INPUT.DECODE_CONFIG", want)
+        chk.eq(image(), want, "decode config set")
+        dev.pset("STORE.PRESET_SAVE", b"", scratch)
+        saved = True
+        chk.eq(wait_for(lambda: _slot_used(dev, scratch), 1), 1, "scratch preset saved")
+        dev.pset("INPUT.DECODE_CONFIG", bytes([1, 1, 1, 0]))
+        chk.ok(image() != want, "live config changed before the load")
+        _load(dev, scratch)
+        chk.eq(image(), want, "the decode config comes back from the preset")
     finally:
         _run_all(lambda: _load(dev, orig_active),
                  lambda: _drop_scratch(dev, scratch) if saved else None,

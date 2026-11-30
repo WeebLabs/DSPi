@@ -24,6 +24,7 @@
 #include "tube.h"      // tube_config / tube_update_pending
 #include "spatial.h"   // spatial codec / spatial_update_pending
 #include "limiter.h"   // limiter_config / limiter_update_pending
+#include "ac3_config.h" // ac3_config / ac3_config_sanitize
 #include "notify.h"
 #include "vc_pins.h"
 
@@ -66,8 +67,11 @@ _Static_assert(sizeof(WireSpatialParams) == 32 && sizeof(WireSpatialParams) == s
                "V36 spatializer section must be 32 bytes, layout-identical to SpatialConfigPacket");
 _Static_assert(offsetof(WireBulkParams, spatial) == 6252,
                "V36 spatializer section must sit at wire offset 6252");
-_Static_assert(sizeof(WireBulkParams) == 6284,
-               "V36 wire total must be 6284 bytes");
+_Static_assert(sizeof(WireAc3Params) == 8, "V37 AC-3 section must be 8 bytes");
+_Static_assert(offsetof(WireBulkParams, ac3) == 6284,
+               "V37 AC-3 section must sit at wire offset 6284");
+_Static_assert(sizeof(WireBulkParams) == 6292,
+               "V37 wire total must be 6292 bytes");
 _Static_assert(NUM_OUTPUT_CHANNELS <= WIRE_MAX_OUTPUT_CHANNELS, "limiter wire records");
 #if PICO_RP2350
 // upmix_notify_config() and collect/apply map packet offsets onto these sections.
@@ -369,6 +373,11 @@ void bulk_params_collect(WireBulkParams *out) {
         spatial_config_to_packet(&sp);
         memcpy(&out->spatial, &sp, sizeof(sp));
     }
+
+    // AC-3 decode config (V37+), each field PLUS ONE.
+    out->ac3.enabled_p1       = (uint8_t)(ac3_config.enabled + 1);
+    out->ac3.drc_mode_p1      = (uint8_t)(ac3_config.drc_mode + 1);
+    out->ac3.dialnorm_mode_p1 = (uint8_t)(ac3_config.dialnorm_mode + 1);
 
     // Stereo upmixer (V25+).  RP2350 only; the whole section (including reserved)
     // stays zeroed on RP2040 from the memset above.
@@ -745,6 +754,17 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
             limiter_config[k].release_ms   = w->release_ms;
         }
         limiter_update_pending = true;
+    }
+
+    // AC-3 decode config (V37+).  Follows output_config_mode like the limiter;
+    // 0 = absent keeps the live value, out-of-range values take the defaults.
+    if (apply_pins) {
+        Ac3Config c = ac3_config;
+        if (in->ac3.enabled_p1)       c.enabled       = (uint8_t)(in->ac3.enabled_p1 - 1);
+        if (in->ac3.drc_mode_p1)      c.drc_mode      = (uint8_t)(in->ac3.drc_mode_p1 - 1);
+        if (in->ac3.dialnorm_mode_p1) c.dialnorm_mode = (uint8_t)(in->ac3.dialnorm_mode_p1 - 1);
+        ac3_config_sanitize(&c);
+        ac3_config = c;
     }
 
     // Upmixer profiles (V25+, both profiles V35+).  RP2350 only; RP2040 ignores

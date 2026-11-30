@@ -9,6 +9,9 @@
 #include "loop_prof.h"
 #include "eq_prof.h"
 #include "wirecap.h"
+#ifdef DSPI_AC3_BENCH
+#include "ac3_bench.h"
+#endif
 
 #if DSPI_CLOCK_DIAG
 // Served on every transport. The assert below keeps it inside the UART and I2C reply buffer.
@@ -134,6 +137,24 @@ static VcResult diag_wirecap_glitch_set(VcCtx *c) {
 
 static VcResult diag_wirecap_rate_set(VcCtx *c) {
     return wirecap_vc(wirecap_request_rate(vc_in_u32(c, 0)));
+}
+#endif
+
+#ifdef DSPI_AC3_BENCH
+static VcResult diag_ac3_bench_run_set(VcCtx *c) {
+    uint8_t codec = vc_in_u8(c, 0);
+    if (codec > AC3_BENCH_CODEC_DTS) return VC_ERR_VALUE;
+    ac3_bench_request(vc_in_u32(c, 1), codec);
+    return VC_OK;
+}
+
+_Static_assert(sizeof(Ac3BenchResult) == 48, "DIAG.AC3_BENCH_RESULT is 48 bytes");
+
+static VcResult diag_ac3_bench_result_get(VcCtx *c) {
+    Ac3BenchResult r;
+    ac3_bench_get(&r);
+    memcpy(c->out, &r, sizeof(r));
+    return VC_OK;
 }
 #endif
 

@@ -144,6 +144,8 @@ Changes from the starting map, with reasons:
 
 `overclock`, `ac3-dts-decode` and the batch bench are experiments for possible future features. They are not merged and they get no reserved numbers. If one is taken up later, it is ported then and takes numbers from the free space in the page it belongs to, which every page has.
 
+`ac3-dts-decode` landed on 1.1.7 on 2026-11-30 that way: `INPUT.SPDIF_RX_BITSTREAM_STATUS` (0x0328), `INPUT.DECODE_CONFIG` (0x0360), and on bench builds `DIAG.AC3_BENCH_RUN` / `DIAG.AC3_BENCH_RESULT` (0xF060 / 0xF061). Its old opcodes 0x02, 0xCF and 0x9F were never released and have no legacy mapping.
+
 `bRequest` 0x02 stays reserved in every page for the WebUSB vendor code, so the WebUSB spec stands as written.
 
 ## 5. New command set
@@ -187,7 +189,7 @@ Sizes are bytes. "G" is GET, "S" is SET, "S0" is a zero-length action. "Addr" is
 | 0x20 | `OUTPUT_CONFIG_MODE` | G, S | none | 1 | Deferred, flash |
 | 0x21 | `OUTPUT_CONFIG_SAVE` | S0 | none | 0 | Deferred, flash |
 | 0x30 | `FACTORY_RESET` | S0 | none | 0 | Deferred, restart |
-| 0x40 | `ALL_PARAMS` | G, S | none | 6284 | `WireBulkParams` V36. The overhaul left it untouched at V32, 6136 bytes. Bulk buffer |
+| 0x40 | `ALL_PARAMS` | G, S | none | 6292 | `WireBulkParams` V37. The overhaul left it untouched at V32, 6136 bytes. Bulk buffer |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | 1 to the rest of the struct | USB only, bulk buffer. WinUSB hosts use 4096 or less per chunk |
 
 ### 5.3 `INPUT` (0x03)
@@ -981,7 +983,7 @@ This is the summary. The guide carries the detail.
 
 ### 10.5 Experimental branches
 
-`overclock` and `ac3-dts-decode` are not merged, not rebased and not given numbers by this work (section 4.1). Their old opcode numbers no longer exist after the flip. The untracked `batch_bench.h` is left alone.
+`overclock` and `ac3-dts-decode` are not merged, not rebased and not given numbers by this work (section 4.1). `ac3-dts-decode` has since landed with paged numbers (section 4.1, 2026-11-30). Their old opcode numbers no longer exist after the flip. The untracked `batch_bench.h` is left alone.
 
 ## 11. Risks and early validation
 

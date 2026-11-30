@@ -757,7 +757,7 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x9C | `GET_CHANNEL_NAME` | R | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | G | `old` | - | 32 |
 | 0x9D | `CS_SAVE` | W-as-R | any | action | `CS.SAVE` | `0x0A18` | S0 | `0` | none | 0 |
 | 0x9E | `CS_REVERT` | W-as-R | any | action | `CS.REVERT` | `0x0A19` | S0 | `0` | none | 0 |
-| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6284 |
+| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6292 |
 | 0xA1 | [`SET_ALL_PARAMS`](#set_all_params-0xa1) | W | any | custom | `STORE.ALL_PARAMS` S | `0x0240` | - | see recipe | [see recipe](#set_all_params-0xa1) | see recipe |
 | 0xA2 | `GET_ALL_PARAMS_CHUNK` | R | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | G | `old` | - | var |
 | 0xA3 | `SET_ALL_PARAMS_CHUNK` | W | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | S | `old` | unchanged | chunk |
@@ -1372,8 +1372,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `STORE.DIRECTORY` | 0x02 | 0x15 | none | 7 |  |  |
 | `STORE.STARTUP` | 0x02 | 0x16 | none | 2 |  |  |
 | `STORE.OUTPUT_CONFIG_MODE` | 0x02 | 0x20 | none | 1 |  |  |
-| `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 6284 |  | Bulk buffer, `min(wLength, 6284)` |
-| `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | byte offset | var | USB only | min(wLength, 6284 - offset). wLength 0 is `VC_ERR_LENGTH` |
+| `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 6292 |  | Bulk buffer, `min(wLength, 6292)` |
+| `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | byte offset | var | USB only | min(wLength, 6292 - offset). wLength 0 is `VC_ERR_LENGTH` |
 | `INPUT.SOURCE` | 0x03 | 0x10 | none | 1 |  |  |
 | `INPUT.STATUS` | 0x03 | 0x11 | none | 12 |  |  |
 | `INPUT.SOURCE_NAME` | 0x03 | 0x12 | source ID | 32 |  |  |
@@ -1384,6 +1384,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `INPUT.SPDIF_RX_PIN_AVAIL` | 0x03 | 0x25 | S/PDIF input | 24 |  |  |
 | `INPUT.SPDIF_RX_COUNT` | 0x03 | 0x26 | none | 1 |  |  |
 | `INPUT.SPDIF_RX_ENABLE` | 0x03 | 0x27 | none | 1 |  |  |
+| `INPUT.SPDIF_RX_BITSTREAM_STATUS` | 0x03 | 0x28 | none | 16 |  |  |
 | `INPUT.I2S_RX_PIN` | 0x03 | 0x30 | I2S pair | 1 |  |  |
 | `INPUT.I2S_RX_CHANNELS` | 0x03 | 0x31 | none | 1 |  |  |
 | `INPUT.I2S_RX_RATE` | 0x03 | 0x32 | none | 4 |  |  |
@@ -1396,6 +1397,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `INPUT.ADAT_RX_PIN_AVAIL` | 0x03 | 0x44 | none | 24 | RP2350 only |  |
 | `INPUT.LG_SOUND_SYNC_ENABLE` | 0x03 | 0x50 | none | 1 |  |  |
 | `INPUT.LG_SOUND_SYNC_STATUS` | 0x03 | 0x51 | none | 16 |  |  |
+| `INPUT.DECODE_CONFIG` | 0x03 | 0x60 | none | 4 |  |  |
 | `OUTPUT.TYPE` | 0x04 | 0x10 | output slot | 1 |  |  |
 | `OUTPUT.PIN` | 0x04 | 0x11 | pin output | 1 |  |  |
 | `OUTPUT.PIN_AVAIL` | 0x04 | 0x12 | pin output | 24 |  |  |
@@ -1573,6 +1575,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.WIRECAP_STATUS` | 0xF0 | 0x51 | none | 32 | `DSPI_WIRECAP` |  |
 | `DIAG.WIRECAP_READ` | 0xF0 | 0x52 | index | var | `DSPI_WIRECAP` | min(256, captured bytes - 256 x wValue) |
 | `DIAG.WIRECAP_CLKGEN` | 0xF0 | 0x53 | none | 24 | `DSPI_WIRECAP` |  |
+| `DIAG.AC3_BENCH_RESULT` | 0xF0 | 0x61 | none | 48 | `DSPI_AC3_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

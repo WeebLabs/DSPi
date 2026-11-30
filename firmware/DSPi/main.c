@@ -24,6 +24,9 @@
 #include "loop_prof.h"   // DSPI_LOOP_PROF section marks (empty otherwise)
 #include "bg_job.h"
 #include "spdif_input.h"
+#if DSPI_AC3_BENCH
+#include "ac3_bench.h"
+#endif
 #include "soft_vcxo.h"
 #include "clock_diag.h"
 #include "i2s_input.h"
@@ -2244,10 +2247,23 @@ int main(void) {
         LOOP_PROF(LP_RTA);
         rta_service();
 
+#if DSPI_AC3_BENCH
+        // Bench builds only: a requested run decodes the embedded frames
+        // here and blocks the loop for its duration.
+        ac3_bench_service();
+#endif
+
         LOOP_PROF(LP_INPUT);
         input_service_handshakes();
         deliver_stream_input();
         input_service_servos();
+
+        // S/PDIF bitstream detection reporting and the AC-3 / DTS decode slices,
+        // a long segment of its own, so a delivery follows it ("Delivery points").
+        if (input_source_is_spdif(active_input_source)) {
+            spdif_input_bitstream_service();
+            deliver_stream_input();
+        }
 
         // One budgeted step of long background work (analyser transform,
         // loudness coefficients, Control Surfaces revert); see bg_job.h.

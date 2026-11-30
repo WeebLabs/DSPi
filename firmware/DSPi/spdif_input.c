@@ -28,6 +28,15 @@
 #include "pico/audio_i2s_multi.h"
 #include "adat_output.h"
 #include "input_servo.h"
+// The detector's rare path is called from the RAM-pinned poll, so it must
+// live in RAM too (check_ram_placement.py check B).
+#define IEC61937_COLD_ATTR DSP_TIME_CRITICAL __attribute__((noinline))
+#include "iec61937.h"
+#include "notify.h"
+#if PICO_RP2350
+#include "codec_stream.h"
+#include "ac3_config.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -86,6 +95,106 @@ static uint32_t servo_long_span_ms = 0; // last long-window anchor span (ms)
 #define LOCK_DEBOUNCE_US  2000u
 static uint32_t lock_time_us = 0;
 static bool     lock_debounced = false;
+
+// IEC 61937 bitstream detection.  bs_non_audio mirrors channel-status byte 0
+// bit 1; bs_muted is what the poll last applied; bs_reported_* is the last
+// state pushed as NOTIFY_EVT_SPDIF_FORMAT, so a change is pushed exactly once.
+static Iec61937Detector bs_det;
+static bool bs_non_audio = false;
+static bool bs_muted = false;            // raw PCM masked (bitstream or non-audio bit)
+static uint8_t bs_reported_format = IEC61937_FORMAT_PCM;
+static bool bs_reported_muted = false;
+static bool bs_reported_decoding = false;
+
+#if PICO_RP2350
+// AC-3 and DTS core decode: one decoder union in BSS; the frame slots, the
+// DTS ADPCM history and the two decoded block buffers live in the arena's
+// S/PDIF member (codec_stream.h).  Resets and the heavy decoder init run in
+// the flash service, so the RAM-resident poll only raises a flag.
+volatile bool spdif_decode_active = false;
+static CodecDecoder codec_dec;
+static CodecStream codec_stream;
+static bool codec_reset_pending = false;
+static bool codec_was_decoding = false;
+static uint32_t decode_busy_us = 0;      // decode time in the current 1 s window
+static uint32_t decode_window_start_us = 0;
+static uint8_t decode_cpu_pct = 0;
+#endif
+
+static void bs_reset(void) {
+    iec61937_reset(&bs_det);
+    bs_non_audio = false;
+    bs_muted = false;
+#if PICO_RP2350
+    spdif_decode_active = false;
+    codec_reset_pending = true;
+#endif
+}
+
+// Flash-resident on purpose: the poll is a RAM-pinned hot root and may not
+// call the library's channel-status copy or the notify push.  The poll
+// consumes bs_non_audio one iteration late, which is harmless.
+static uint8_t bs_flags(void) {
+    return (bs_non_audio ? SPDIF_BS_FLAG_NON_AUDIO : 0) |
+           (bs_det.pc_error ? SPDIF_BS_FLAG_PC_ERROR : 0) |
+           (spdif_decode_active ? SPDIF_BS_FLAG_DECODING : 0);
+}
+
+void spdif_input_bitstream_service(void) {
+    if (spdif_state == SPDIF_INPUT_LOCKED) {
+        uint8_t cs0;
+        spdif_rx_get_c_bits(&cs0, 1, 0);
+        bs_non_audio = (cs0 & 0x02u) != 0;
+    } else {
+        bs_non_audio = false;
+    }
+
+#if PICO_RP2350
+    if (codec_reset_pending) {
+        codec_reset_pending = false;
+        codec_stream_reset(&codec_stream);
+        decode_busy_us = 0;
+        decode_cpu_pct = 0;
+        decode_window_start_us = time_us_32();
+    }
+    // Decode while enabled and a decodable stream is live.  Reset when
+    // decoding stops (the hold outlasts the last frame's playback) or a
+    // stream ends while disabled, so stale slots never meet fresh anchors.
+    // The settings reach each decoder as its next frame begins.
+    codec_stream.drc_mode = ac3_config.drc_mode;
+    codec_stream.dialnorm_apply = (ac3_config.dialnorm_mode == AC3_DIALNORM_APPLY);
+    codec_stream.carrier_hz = spdif_state == SPDIF_INPUT_LOCKED ? spdif_rx_detected_rate : 0;
+    bool decoding = ac3_config.enabled && codec_stream.active && bs_det.hold != 0 &&
+                    codec_stream.live != CODEC_NONE;
+    if ((codec_was_decoding && !decoding) ||
+        (!decoding && codec_stream.active && bs_det.hold == 0)) {
+        codec_stream_reset(&codec_stream);
+    }
+    codec_was_decoding = decoding;
+    spdif_decode_active = decoding;
+    if (decoding) {
+        uint32_t t0 = time_us_32();
+        codec_stream_decode_due(&codec_stream);
+        decode_busy_us += time_us_32() - t0;
+    }
+    uint32_t now = time_us_32();
+    if (now - decode_window_start_us >= 1000000u) {
+        decode_cpu_pct = (uint8_t)(decode_busy_us / 10000u > 100u ? 100u : decode_busy_us / 10000u);
+        decode_busy_us = 0;
+        decode_window_start_us = now;
+    }
+#endif
+
+    bool muted = bs_muted && !spdif_decode_active;
+    uint8_t format = bs_muted ? bs_det.format : IEC61937_FORMAT_PCM;
+    if (bs_muted && format == IEC61937_FORMAT_PCM) format = IEC61937_FORMAT_OTHER;
+    if (format == bs_reported_format && muted == bs_reported_muted &&
+        spdif_decode_active == bs_reported_decoding) return;
+    bs_reported_format = format;
+    bs_reported_muted = muted;
+    bs_reported_decoding = spdif_decode_active;
+    notify_push_spdif_format(format, bs_det.data_type, muted ? 1 : 0, bs_flags());
+}
 
 // ============================================================================
 // RATE MAPPING
@@ -219,6 +328,12 @@ void spdif_input_start(void) {
     if (!spdif_trim_held) input_servo_reset();
     spdif_trim_held = false;
     lock_debounced = false;
+#if PICO_RP2350
+    codec_stream_init(&codec_stream, input_capture_arena.spdif.codec_frames,
+                      input_capture_arena.spdif.codec_blocks, &codec_dec,
+                      &input_capture_arena.spdif.dts_adpcm);
+#endif
+    bs_reset();
 
     printf("SPDIF RX: started on GPIO %u\n", spdif_active_data_pin);
 }
@@ -235,6 +350,10 @@ static void spdif_input_halt(void) {
     }
     spdif_state = SPDIF_INPUT_INACTIVE;
     spdif_rx_detected_rate = 0;
+    // The main loop stops servicing this input once it is switched away or
+    // suspended, so clear any reported mute here.
+    bs_reset();
+    spdif_input_bitstream_service();
     input_arena_release(INPUT_ARENA_SPDIF);
     printf("SPDIF RX: stopped\n");
 }
@@ -278,6 +397,21 @@ bool spdif_input_check_rate_change(void) {
 // MAIN-LOOP POLL (called every iteration when SPDIF is active input)
 // ============================================================================
 
+// Discarded words still pass the detector and advance the decoder's carrier
+// position, so a burst mask, a capture and the frame anchors stay continuous.
+static void bs_skip_words(const uint32_t *buf, uint32_t n) {
+    for (uint32_t i = 0; i + 1 < n; i += 2) {
+#if PICO_RP2350
+        codec_stream_feed(&codec_stream, &bs_det, buf[i], codec_stream.pos);
+        codec_stream_feed(&codec_stream, &bs_det, buf[i + 1], codec_stream.pos);
+        codec_stream_skip(&codec_stream, 1);
+#else
+        iec61937_feed(&bs_det, buf[i]);
+        iec61937_feed(&bs_det, buf[i + 1]);
+#endif
+    }
+}
+
 void spdif_input_discard_queued(void) {
     if (spdif_state != SPDIF_INPUT_LOCKED) return;
     uint32_t left = spdif_rx_get_fifo_count_live() & ~1u;
@@ -285,6 +419,7 @@ void spdif_input_discard_queued(void) {
     while (left) {   // at most two reads: the FIFO wraps once
         uint32_t n = spdif_rx_read_fifo_live(&buf, left);
         if (n == 0) break;
+        bs_skip_words(buf, n);
         left -= n;
     }
 }
@@ -302,6 +437,7 @@ uint32_t spdif_input_poll(void) {
         spdif_rx_detected_rate = 0;
         servo_tick_last_us = time_us_32();
         lock_debounced = false;
+        bs_reset();
         // Muting is handled by the main loop (sets preset_loading flag)
         return 0;
     }
@@ -335,6 +471,7 @@ uint32_t spdif_input_poll(void) {
         servo_meas_arm();
         lock_time_us = time_us_32();
         lock_debounced = false;
+        bs_reset();
 
         // Rate change will be handled by main loop via spdif_input_check_rate_change()
         return 0;
@@ -379,8 +516,17 @@ uint32_t spdif_input_poll(void) {
     int32_t preamp_r = global_preamp_mul[1];
 #endif
 
+    // IEC 61937 burst or channel-status non-audio bit: zero-fill, because a
+    // bitstream played as PCM is full-scale noise on every output.  The mute
+    // is a mask on the raw word, not a branch, so -O3 cannot unswitch the
+    // loop into two copies of RAM text.
+    const uint32_t na_mask = bs_non_audio ? 0u : 0xFFFFFFFFu;
+
     uint32_t got = 0;
     uint32_t sample_idx = 0;
+#if PICO_RP2350
+    const uint32_t pos_base = codec_stream.pos;   // carrier frame index of sample 0
+#endif
 
     while (got < need) {
         uint32_t *buf;
@@ -388,11 +534,27 @@ uint32_t spdif_input_poll(void) {
         if (n == 0) break;  // Underrun or wrap boundary
 
         for (uint32_t i = 0; i + 1 < n; i += 2) {
+            bool was_holding = bs_det.hold != 0;
+#if PICO_RP2350
+            codec_stream_feed(&codec_stream, &bs_det, buf[i], pos_base + sample_idx);
+            bool holding = codec_stream_feed(&codec_stream, &bs_det, buf[i + 1], pos_base + sample_idx);
+#else
+            iec61937_feed(&bs_det, buf[i]);
+            bool holding = iec61937_feed(&bs_det, buf[i + 1]);
+#endif
+            uint32_t keep = holding ? 0u : na_mask;
+            // A preamble or DTS CD sync that straddles two frames leaves its
+            // first word in the frame already converted; zero that one too.
+            if (__builtin_expect(holding && !was_holding, 0) && sample_idx > 0) {
+                buf_l[sample_idx - 1] = 0;
+                buf_r[sample_idx - 1] = 0;
+            }
+
             // Extract 24-bit signed audio from SPDIF word format:
             // bits[27:4] = 24-bit audio, bits[31:28] = VUCP
             // Shift left 4 to sign-extend into int32 full-scale
-            int32_t raw_l = (int32_t)((buf[i]     & 0x0FFFFFF0u) << 4);
-            int32_t raw_r = (int32_t)((buf[i + 1] & 0x0FFFFFF0u) << 4);
+            int32_t raw_l = (int32_t)(((buf[i]     & 0x0FFFFFF0u) << 4) & keep);
+            int32_t raw_r = (int32_t)(((buf[i + 1] & 0x0FFFFFF0u) << 4) & keep);
 
 #if PICO_RP2350
             // Float: int32 full-scale → [-1.0, 1.0] with preamp
@@ -412,9 +574,26 @@ uint32_t spdif_input_poll(void) {
         got += n;
     }
 
+#if PICO_RP2350
+    // Decoded AC-3 or DTS replaces the masked carrier samples: L/R in
+    // buf_l/buf_r, C LFE Ls Rs in the extended rows, each with its own input
+    // preamp.  The read position advances either way so anchors stay valid.
+    if (spdif_decode_active) {
+        float *const dst[DECODE_CH_COUNT] = { buf_l, buf_r, buf_in_ext[0], buf_in_ext[1],
+                                              buf_in_ext[2], buf_in_ext[3] };
+        float gain[DECODE_CH_COUNT];
+        for (int ch = 0; ch < DECODE_CH_COUNT; ch++) gain[ch] = global_preamp_linear[ch];
+        codec_stream_drain(&codec_stream, sample_idx, dst, gain);
+    } else {
+        codec_stream_skip(&codec_stream, sample_idx);
+    }
+#endif
+
     if (sample_idx > 0) {
         process_input_block(sample_idx);
     }
+
+    bs_muted = (bs_det.hold != 0) || bs_non_audio;
 
     return sample_idx;
 }
@@ -531,6 +710,34 @@ void spdif_input_get_channel_status(uint8_t *out_24_bytes) {
     } else {
         memset(out_24_bytes, 0, 24);
     }
+}
+
+void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {
+    memset(out, 0, sizeof(*out));
+    out->format       = bs_reported_format;
+    out->data_type    = bs_det.data_type;
+    out->muted        = bs_reported_muted ? 1 : 0;
+    out->flags        = bs_flags();
+    out->burst_length = bs_det.pd;
+    out->burst_period = bs_det.period;
+    out->burst_count  = bs_det.burst_count;
+#if PICO_RP2350
+    // The decoder union holds whichever codec ran last; none after a reset.
+    out->decode_cpu_pct = decode_cpu_pct;
+    switch (codec_stream_codec(&codec_stream)) {
+    case CODEC_AC3:
+        out->dialnorm    = codec_dec.ac3.state.dialnorm;
+        out->acmod_flags = (uint8_t)(codec_dec.ac3.flags & (A52_CHANNEL_MASK | A52_LFE));
+        break;
+    case CODEC_DTS:
+        out->dialnorm    = codec_dec.dts.dng_db;
+        out->acmod_flags = dts_decoder_acmod_flags(&codec_dec.dts);
+        break;
+    default:
+        break;
+    }
+    out->late_blocks = (uint8_t)(codec_stream.blocks_late > 255 ? 255 : codec_stream.blocks_late);
+#endif
 }
 
 #if DSPI_CLOCK_DIAG

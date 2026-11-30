@@ -51,3 +51,11 @@ VC_CMD(0x54, WIRECAP_CLKGEN_GLITCH, VC_NONE, diag_wirecap_glitch_set,
 VC_CMD(0x55, WIRECAP_RATE, VC_NONE, diag_wirecap_rate_set,
        NONE, 0, 4, 4, 0, 0, "Request an output rate change through the host path, u32 Hz (USB input only)")
 #endif
+
+// AC-3 and DTS decode bench (ac3_bench.h). A run blocks the main loop until it completes.
+#ifdef DSPI_AC3_BENCH
+VC_CMD(0x60, AC3_BENCH_RUN, VC_NONE, diag_ac3_bench_run_set,
+       NONE, 0, 5, 5, 0, 0, "Start a decode bench run: u8 codec (0 AC-3, 1 DTS), u32 passes over the embedded frames (0 runs 10)")
+VC_CMD(0x61, AC3_BENCH_RESULT, diag_ac3_bench_result_get, VC_NONE,
+       NONE, 48, 0, 0, 0, 0, "Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings")
+#endif

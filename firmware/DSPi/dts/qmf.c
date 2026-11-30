@@ -1,0 +1,327 @@
+/*
+ * qmf.c
+ * Copyright (C) 2004 Gildas Bazin <gbazin@videolan.org>
+ *
+ * This file is part of libdca, a free DTS Coherent Acoustics stream decoder.
+ * Modified for DSPi (2026-11-29): qmf_32_subbands and lfe_interpolation_fir
+ * split out of parse.c; const generated cosine table, in-place synthesis
+ * through the shared decode_scratch, rotating history instead of the
+ * 480-value shift, history kept as the difference and sum forms the FIR
+ * reads, dts_real_t arithmetic, cosine modulation by a fast DCT with the
+ * output scale folded in (stock's matrix products under DTS_STOCK_COMPAT).
+ * See http://www.videolan.org/developers/libdca.html for updates.
+ *
+ * libdca is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * libdca is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the
+ * Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#include <stdint.h>
+
+#include "dca_internal.h"
+#include "../decode_block.h"
+
+#define R(x) ((dts_real_t)(x))
+
+#include "tables_fir.h"
+#ifdef DTS_STOCK_COMPAT
+#include "cosmod_tables.h"
+#else
+#include "qmf_tables.h"
+#endif
+
+/* QMF working arrays; the AC-3 IMDCT uses the same buffer (decode_block.h).
+ * Weak, as in imdct.c, so either decoder links alone. */
+__attribute__((weak)) DecodeScratch decode_scratch;
+#ifdef DTS_REAL_DOUBLE
+#define DTS_SCRATCH (decode_scratch.d)
+#else
+#define DTS_SCRATCH (decode_scratch.f)
+#endif
+
+#ifndef DTS_STOCK_COMPAT
+/* X[k] = sum x[j] cos(pi j (2k + 1) / 2n), n a power of two, by Lee's
+ * recursion (n/2 log2 n multiplies).  x is replaced by X; t is n of scratch. */
+DTS_HOT
+void dca_dct3 (dts_real_t * x, dts_real_t * t, int n, const dts_real_t * tw)
+{
+    int h = n >> 1, m;
+
+    if (n == 2)
+    {
+        dts_real_t g = x[0], v = x[1] * tw[0];
+        x[0] = g + v;
+        x[1] = g - v;
+        return;
+    }
+    t[0] = x[0];
+    t[h] = x[1];
+    for (m = 1; m < h; m++)
+    {
+        t[m] = x[2 * m];
+        t[h + m] = x[2 * m + 1] + x[2 * m - 1];
+    }
+    dca_dct3 (t, x, h, tw + h);
+    dca_dct3 (t + h, x, h, tw + h);
+    for (m = 0; m < h; m++)
+    {
+        dts_real_t g = t[m], v = t[h + m] * tw[m];
+        x[m] = g + v;
+        x[n - 1 - m] = g - v;
+    }
+}
+
+/* X[k] = sum x[j] cos(pi (2j + 1)(2k + 1) / 64) for 16 points: an 8-point
+ * complex FFT between two rotations, so no gain grows any rounding error.
+ * x and X may alias; re and im are 8 of scratch each. */
+DTS_HOT
+void dca_dct4_16 (const dts_real_t * x, dts_real_t * X, dts_real_t * re, dts_real_t * im)
+{
+    static const uint8_t bitrev[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+    const dts_real_t *pc = dca_dct4_pre, *ps = dca_dct4_pre + 8;
+    const dts_real_t *qc = dca_dct4_post, *qs = dca_dct4_post + 8;
+    const dts_real_t r = R(0.70710678118654752440);
+    int j, g;
+
+    for (j = 0; j < 8; j++)
+    {
+        dts_real_t a = x[2 * j], b = x[15 - 2 * j];
+        re[j] = a * pc[j] + b * ps[j];
+        im[j] = b * pc[j] - a * ps[j];
+    }
+    /* Radix-2 decimation in frequency; the output lands bit-reversed.  The
+     * first stage's twiddles are 1, (1 - i) r, -i and (-1 - i) r. */
+    for (j = 0; j < 4; j++)
+    {
+        dts_real_t dr = re[j] - re[j + 4], di = im[j] - im[j + 4];
+        re[j] += re[j + 4];
+        im[j] += im[j + 4];
+        re[j + 4] = dr;
+        im[j + 4] = di;
+    }
+    {
+        dts_real_t dr = re[5], di = im[5];
+        re[5] = (dr + di) * r;
+        im[5] = (di - dr) * r;
+        dr = re[6];
+        re[6] = im[6];
+        im[6] = -dr;
+        dr = re[7];
+        di = im[7];
+        re[7] = (di - dr) * r;
+        im[7] = -(dr + di) * r;
+    }
+    for (g = 0; g < 8; g += 4)
+        for (j = 0; j < 2; j++)
+        {
+            dts_real_t dr = re[g + j] - re[g + j + 2], di = im[g + j] - im[g + j + 2];
+            re[g + j] += re[g + j + 2];
+            im[g + j] += im[g + j + 2];
+            re[g + j + 2] = j ? di : dr;
+            im[g + j + 2] = j ? -dr : di;
+        }
+    for (g = 0; g < 8; g += 2)
+    {
+        dts_real_t dr = re[g] - re[g + 1], di = im[g] - im[g + 1];
+        re[g] += re[g + 1];
+        im[g] += im[g + 1];
+        re[g + 1] = dr;
+        im[g + 1] = di;
+    }
+    for (j = 0; j < 8; j++)
+    {
+        dts_real_t tr = re[bitrev[j]], ti = im[bitrev[j]];
+        X[2 * j] = tr * qc[j] + ti * qs[j];
+        X[15 - 2 * j] = tr * qs[j] - ti * qc[j];
+    }
+}
+#endif
+
+/* Synthesizes one channel's subsubframe in place: samples[m * 32 + i] holds
+ * subband i of step m on entry and output sample m * 32 + i on return.
+ * History block n holds d[k] = v[k] - v[31-k] and s[k] = -v[k] - v[31-k]
+ * of stock's 32 history values v, the only forms its FIR reads. */
+DTS_HOT
+void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples)
+{
+    const dts_real_t *prCoeff;
+    int i, k, t;
+    dts_real_t *Apair = DTS_SCRATCH, *Bpair = Apair + 16;
+    dts_real_t *A = Bpair + 16, *B = A + 16;
+#ifdef DTS_STOCK_COMPAT
+    static const dts_real_t scale = R(1.4142135623730951 /* sqrt(2) */ * 32768.0);
+    const dts_real_t *cos_mod = dca_cos_mod;
+    int j;
+#else
+    dts_real_t *tmp = B + 16;
+#endif
+
+    dts_real_t *subband_fir_hist = state->subband_fir_hist[chans];
+    dts_real_t *subband_fir_hist2 = state->subband_fir_noidea[chans];
+
+    int nSubIndex;
+    int activity = state->qmf_activity[chans];
+
+    /* Select filter */
+    if (!state->multirate_inter) /* Non-perfect reconstruction */
+        prCoeff = fir_32bands_nonperfect;
+    else /* Perfect reconstruction */
+        prCoeff = fir_32bands_perfect;
+
+    /* Reconstructed channel sample index */
+    for (nSubIndex=0; nSubIndex<8; nSubIndex++)
+    {
+        dts_real_t *io = samples + nSubIndex * 32;
+        const dts_real_t *blk[8];
+        dts_real_t *newest;
+        unsigned base = state->fir_base[chans];
+
+        /* One sample from each subband, inactive subbands zero (stock's
+         * raXin), combined in pairs as the cosine modulation uses them */
+#define RAXIN(n) ((n) < activity ? io[n] : R(0.0))
+        for (i=0;i<16;i++)
+        {
+            Apair[i] = RAXIN(2*i) + RAXIN(2*i+1);
+            Bpair[i] = i > 0 ? RAXIN(2*i) + RAXIN(2*i-1) : RAXIN(0);
+        }
+#undef RAXIN
+
+#ifdef DTS_STOCK_COMPAT
+        /* Stock's 16 x 16 cosine products (host proof build only) */
+        for (j=0,k=0;k<16;k++)
+        {
+            A[k] = R(0.0);
+            for (i=0;i<16;i++)
+                A[k]+=Apair[i]*cos_mod[j++];
+        }
+        for (k=0;k<16;k++)
+        {
+            B[k] = R(0.0);
+            for (i=0;i<16;i++)
+                B[k]+=Bpair[i]*cos_mod[j++];
+        }
+#else
+        /* A is a 16-point DCT-IV of Apair, B a 16-point DCT-III of Bpair */
+        dca_dct4_16 (Apair, A, tmp, tmp + 8);
+        dca_dct3 (Bpair, tmp, 16, dca_dct3_tw);
+        B = Bpair;
+#endif
+
+        /* Store history: logical block 0, as the d and s halves */
+        newest = subband_fir_hist + base * 32;
+        for (k=0;k<16;k++)
+        {
+            dts_real_t sum = A[k] + B[k], diff = A[k] - B[k], v0, v1;
+#ifdef DTS_STOCK_COMPAT
+            v0 = cos_mod[512+k] * sum;
+            v1 = cos_mod[528+k] * diff;
+#else
+            v0 = dca_qmf_c1[k] * sum;
+            v1 = dca_qmf_c2[k] * diff;
+#endif
+            newest[k] = v0 - v1;
+            newest[16+k] = -v0 - v1;
+        }
+
+        /* Logical index 64 t + n is block 2 t, offset n (n < 32) */
+        for (t=0;t<8;t++)
+            blk[t] = subband_fir_hist + ((base + 2 * t) & 15) * 32;
+
+        /* Multiply by filter coefficients.  Each output accumulates its 8
+         * taps in stock's order; stock's upper half starts each step at 0
+         * and becomes the next step's lower half. */
+        for (i=0;i<16;i++)
+        {
+            dts_real_t lo = subband_fir_hist2[i], lo2 = subband_fir_hist2[31-i];
+            dts_real_t hi = R(0.0), hi2 = R(0.0);
+            for (t=0;t<8;t++)
+            {
+                const dts_real_t *c = prCoeff + 64 * t;
+                dts_real_t d = blk[t][i], s = blk[t][16+i];
+                lo += c[i] * d;
+                lo2 -= c[31-i] * d;
+                hi += c[32+i] * s;
+                hi2 += c[63-i] * s;
+            }
+#ifdef DTS_STOCK_COMPAT
+            io[i] = lo / scale;
+            io[31-i] = lo2 / scale;
+#else
+            /* The output scale is folded into dca_qmf_c1/c2 */
+            io[i] = lo;
+            io[31-i] = lo2;
+#endif
+            subband_fir_hist2[i] = hi;
+            subband_fir_hist2[31-i] = hi2;
+        }
+
+        /* Shift the history one block */
+        state->fir_base[chans] = (base + 15) & 15;
+    }
+}
+
+DTS_HOT
+void dca_lfe_interpolation_fir (int nDecimationSelect, int nNumDeciSample,
+                                const dts_real_t * samples_in,
+                                dts_real_t * samples_out)
+{
+    /* samples_in: An array holding decimated samples.
+     *   Samples in current subframe starts from samples_in[0],
+     *   while samples_in[-1], samples_in[-2], ..., stores samples
+     *   from last subframe as history.
+     *
+     * samples_out: An array holding interpolated samples
+     */
+
+    /* Stock divides by 2^23; multiplying by 2^-23 gives the same result */
+    static const dts_real_t scale = R(1.0 / 8388608.0);
+    int nDeciFactor, k, J;
+    const dts_real_t *prCoeff;
+
+    int NumFIRCoef = 512; /* Number of FIR coefficients */
+    int nInterpIndex = 0; /* Index to the interpolated samples */
+    int nDeciIndex;
+
+    /* Select decimation filter */
+    if (nDecimationSelect==1)
+    {
+        /* 128 decimation */
+        nDeciFactor = 128;
+        /* Pointer to the FIR coefficients array */
+        prCoeff = lfe_fir_128;
+    } else {
+        /* 64 decimation */
+        nDeciFactor = 64;
+        prCoeff = lfe_fir_64;
+    }
+
+    /* Interpolation */
+    for (nDeciIndex=0; nDeciIndex<nNumDeciSample; nDeciIndex++)
+    {
+        /* One decimated sample generates nDeciFactor interpolated ones */
+        for (k=0; k<nDeciFactor; k++)
+        {
+            /* Clear accumulation */
+            dts_real_t rTmp = R(0.0);
+
+            /* Accumulate */
+            for (J=0; J<NumFIRCoef/nDeciFactor; J++)
+                rTmp += samples_in[nDeciIndex-J]*prCoeff[k+J*nDeciFactor];
+
+            /* Save interpolated samples (stock adds a zero bias here; the
+             * sum starts at +0, so it can never be -0 and the add is a no-op) */
+            samples_out[nInterpIndex++] = rTmp * scale;
+        }
+    }
+}

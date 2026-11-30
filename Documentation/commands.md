@@ -106,7 +106,7 @@ A STALL is an answer, not a fault. Retrying the same request gives the same answ
 - **GET replies** are at most 256 bytes (`SYS.PROTOCOL_INFO` bytes 10 and 11), except for the bulk commands. A fixed-length reply always has the length in the "GET bytes" column. A `var` reply has the length the command describes.
 - **Truncation.** The device sends at most `wLength` bytes. A shorter `wLength` gets a prefix of the same reply (for example 6 bytes of `SYS.PROTOCOL_INFO` return `44 53 50 69 01 00`). A longer `wLength` gets the whole reply and a short packet, which is how a host learns the length of a `var` reply. Ask for the length you know.
 - **Long data** is read in pieces addressed by a byte offset in `wValue`. `MEAS.RTA_BINS` returns at most 256 bytes per request, and `STORE.ALL_PARAMS_CHUNK` moves the bulk structure in pieces.
-- **Bulk commands** (`BULK` flag) use the 6284-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
+- **Bulk commands** (`BULK` flag) use the 6292-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
 
 ### 1.5 Result codes and `SYS.LAST_RESULT`
 
@@ -438,7 +438,7 @@ The page map is generated from the firmware's page table. Pages `0x0D` to `0x7F`
 |---|---|---|---|---|
 | 0x01 | `SYS` | 1 | 20 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
 | 0x02 | `STORE` | 1 | 12 | Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters |
-| 0x03 | `INPUT` | 1 | 22 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names |
+| 0x03 | `INPUT` | 2 | 24 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
 | 0x04 | `OUTPUT` | 1 | 13 | Output type and pins, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 1 | 15 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
@@ -448,7 +448,7 @@ The page map is generated from the firmware's page table. Pages `0x0D` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0xF0 | `DIAG` | 1 | 15 | Bench and diagnostic commands with no stability promise |
+| 0xF0 | `DIAG` | 1 | 17 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -618,7 +618,7 @@ The preset store, the startup policy, IO configuration persistence, factory rese
 | 0x20 | `OUTPUT_CONFIG_MODE` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | IO config persistence: 0 independent, 1 with preset; other values store 0 |
 | 0x21 | `OUTPUT_CONFIG_SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the live IO config to the device-wide block |
 | 0x30 | `FACTORY_RESET` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live state to factory defaults; stored presets are kept and no flash is written |
-| 0x40 | `ALL_PARAMS` | G, S | none | 6284 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V36; a SET must be the whole struct |
+| 0x40 | `ALL_PARAMS` | G, S | none | 6292 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V37; a SET must be the whole struct |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
 <!-- VC:END STORE -->
@@ -663,7 +663,7 @@ Which parts of the state travel with a preset is set by two modes. `STORE.OUTPUT
 
 ## 8. INPUT (0x03)
 
-Input source selection, the S/PDIF, I2S and ADAT receivers, LG Sound Sync and the user names of the sources. The I2S clock pins and modes, which input and output share, are on the `CLOCK` page.
+Input source selection, the S/PDIF, I2S and ADAT receivers, LG Sound Sync, AC-3 and DTS decoding on the S/PDIF input, and the user names of the sources. The I2S clock pins and modes, which input and output share, are on the `CLOCK` page.
 
 <!-- VC:BEGIN INPUT -->
 
@@ -679,6 +679,7 @@ Input source selection, the S/PDIF, I2S and ADAT receivers, LG Sound Sync and th
 | 0x25 | `SPDIF_RX_PIN_AVAIL` | G | S/PDIF input | 24 | - |  | Pins one S/PDIF input could take: status, flags, generation, valid and free masks |
 | 0x26 | `SPDIF_RX_COUNT` | G, S | none | 1 | 1 |  | S/PDIF inputs in the block, 1 to 4; inputs 1 to N hold their pins while the block is on |
 | 0x27 | `SPDIF_RX_ENABLE` | G, S | none | 1 | 1 |  | S/PDIF input block switch, 0 or 1 |
+| 0x28 | `SPDIF_RX_BITSTREAM_STATUS` | G | none | 16 | - |  | IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info |
 | 0x30 | `I2S_RX_PIN` | G, S | I2S pair | 1 | 1 | DEFERRED, RESTART | Data GPIO of one I2S RX stereo pair; 0xFF restores its default |
 | 0x31 | `I2S_RX_CHANNELS` | G, S | none | 1 | 1 | DEFERRED, RESTART | I2S input channel count, 2, 4, 6 or 8 |
 | 0x32 | `I2S_RX_RATE` | G, S | none | 4 | 4 | DEFERRED, RESTART | Selected I2S and ADAT master rate in Hz: 44100, 48000 or 96000 |
@@ -691,6 +692,7 @@ Input source selection, the S/PDIF, I2S and ADAT receivers, LG Sound Sync and th
 | 0x44 | `ADAT_RX_PIN_AVAIL` | G | none | 24 | - |  | Pins the ADAT input could take: status, flags, generation, valid and free masks (build: `PICO_RP2350` only) |
 | 0x50 | `LG_SOUND_SYNC_ENABLE` | G, S | none | 1 | 1 |  | LG Sound Sync decoding enable |
 | 0x51 | `LG_SOUND_SYNC_STATUS` | G | none | 16 | - |  | LG Sound Sync status packet |
+| 0x60 | `DECODE_CONFIG` | G, S | none | 4 | 4 |  | AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0 |
 
 <!-- VC:END INPUT -->
 
@@ -747,7 +749,23 @@ There are four S/PDIF inputs on both platforms. Input 0 (source 1) is always ena
 | Enable with a stored pin another function holds | `VC_ERR_PIN_IN_USE` |
 | Disable while the input is the active source, or the target of a pending switch | `VC_ERR_STATE` |
 
-Spec: `Features/SPDIF_input_spec.md`.
+`INPUT.SPDIF_RX_BITSTREAM_STATUS` (16 bytes) reports IEC 61937 bitstreams on the S/PDIF input. A bitstream, a raw DTS CD stream or the channel-status non-audio bit zero-fills the input, so a bitstream never plays as noise. On RP2350 an AC-3 or DTS core stream is decoded instead while `INPUT.DECODE_CONFIG` enables it (section 8.6).
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Format: 0 PCM, 1 AC-3, 2 DTS, 3 other bitstream |
+| 1 | u8 | IEC 61937 data type (Pc bits 4:0) of the last burst. `0xFF` before any burst and for raw DTS CD |
+| 2 | u8 | 1 while the input is zero-filled (a bitstream that is not decoded) |
+| 3 | u8 | Flags: bit 0 channel-status non-audio bit, bit 1 last burst's Pc error flag, bit 2 decode active (inputs 0 to 5 carry decoded audio) |
+| 4 | u16 | Pd of the last burst, bits (16384 for a raw DTS CD frame) |
+| 6 | u16 | Carrier frames between the last two preambles or DTS CD syncs, 0 unknown |
+| 8 | u32 | Preambles and confirmed DTS CD syncs since the receiver last locked |
+| 12 | u8 | Decode time, percent of one core over 1 s (RP2350) |
+| 13 | u8 | AC-3 dialnorm field (0 to 31), or the DTS dialogue normalisation attenuation in dB (RP2350) |
+| 14 | u8 | Channel layout in liba52's encoding, `0x10` set when LFE is present (RP2350) |
+| 15 | u8 | Blocks decoded after their playback slot, saturating at 255 (RP2350) |
+
+Format, mute and decode changes send notification `SPDIF_FORMAT` (`0x0E`). Bytes 12 to 15 read 0 on RP2040 and after the decoder resets. Spec: `Features/SPDIF_input_spec.md` and `Features/ac3_decoding_spec.md`.
 
 ### 8.3 I2S receiver
 
@@ -802,6 +820,19 @@ Lock-state changes send notification `ADAT_INPUT_STATE` (`0x0B`). Spec: `Feature
 | 2 | u8 | Last decoded volume, 0 to 100. `0xFF` means never decoded since boot |
 | 3 | u8 | Last decoded mute, 0 or 1 |
 | 4 | u8[12] | Reserved |
+
+### 8.6 AC-3 and DTS decode
+
+`INPUT.DECODE_CONFIG` (4 bytes, GET and SET) holds the decode settings for AC-3 and DTS core streams on the S/PDIF input.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Enable: 0 mutes AC-3 and DTS like any other bitstream, 1 decodes them (default) |
+| 1 | u8 | AC-3 dynamic range control: 0 off, 1 full (default), 2 half. No effect on DTS |
+| 2 | u8 | Dialogue normalisation: 0 ignore, 1 apply (default) |
+| 3 | u8 | Reserved, 0 |
+
+A field out of range is `VC_ERR_VALUE` and nothing changes. A SET applies at the next frame and sends one `PARAM_CHANGED` per field against bulk section `ac3`. The settings follow `STORE.OUTPUT_CONFIG_MODE` like the output limiter: the preset carries them in with-preset mode, and `STORE.OUTPUT_CONFIG_SAVE` stores them device-wide in independent mode. Decoding runs on RP2350 only. RP2040 stores and returns the settings and mutes every bitstream. While a stream decodes, the S/PDIF source has six active inputs (L, R, C, LFE, Ls, Rs) and `INPUT.STATUS` byte 1 reads 6. Spec: `Features/ac3_decoding_spec.md`.
 
 ---
 
@@ -1957,6 +1988,8 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x53 | `WIRECAP_CLKGEN` | G, S | none | 24 | 5 |  | I2S clock generator on GPIO 24/25: SET u8 enable, u32 rate; GET status (build: `DSPI_WIRECAP` only) |
 | 0x54 | `WIRECAP_CLKGEN_GLITCH` | S | none | - | 2 |  | Inject one clock glitch: u8 kind (1 runt, 2 missing BCK, 3 LRCLK early, 4 late), u8 cells (build: `DSPI_WIRECAP` only) |
 | 0x55 | `WIRECAP_RATE` | S | none | - | 4 |  | Request an output rate change through the host path, u32 Hz (USB input only) (build: `DSPI_WIRECAP` only) |
+| 0x60 | `AC3_BENCH_RUN` | S | none | - | 5 |  | Start a decode bench run: u8 codec (0 AC-3, 1 DTS), u32 passes over the embedded frames (0 runs 10) (build: `DSPI_AC3_BENCH` only) |
+| 0x61 | `AC3_BENCH_RESULT` | G | none | 48 | - |  | Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings (build: `DSPI_AC3_BENCH` only) |
 
 <!-- VC:END DIAG -->
 
@@ -1968,19 +2001,19 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 ## 19. Bulk parameter transfer
 
-`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6284 bytes at wire format version 36, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
+`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6292 bytes at wire format version 37, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
 
 ### 19.1 `STORE.ALL_PARAMS`
 
-**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6284)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
+**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6292)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
 
-**SET.** `wValue` 0, exactly 6284 bytes. The device checks the request in two steps.
+**SET.** `wValue` 0, exactly 6292 bytes. The device checks the request in two steps.
 
 | When | Check | Result |
 |---|---|---|
-| SETUP | Length is not 6284 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
+| SETUP | Length is not 6292 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is still pending | `VC_ERR_BUSY` (UART and I2C: status `0x04`) |
-| After the data | `format_version` is not 36, `payload_length` is not 6284, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
+| After the data | `format_version` is not 37, `payload_length` is not 6292, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
 Then the main loop applies the structure under a muted, synchronized restart of every output, and sends one `BULK_INVALIDATED` notification with source 2. The bulk SET does not check float values and stores them as sent.
 
@@ -1997,11 +2030,11 @@ WinUSB limits a control transfer to 4096 bytes, so USB hosts on Windows move the
 
 **Reading in chunks.** A GET at offset 0 takes the bulk buffer and snapshots the whole state. Later GETs read that snapshot at any offset. The session ends when a chunk that reaches the end of the structure completes, or when any other USB vendor request arrives.
 
-**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6284, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
+**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6292, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
 
 | Refusal | Result |
 |---|---|
-| Offset at or past 6284 | `VC_ERR_ADDRESS` |
+| Offset at or past 6292 | `VC_ERR_ADDRESS` |
 | A SET chunk that runs past the end, or a zero-length chunk | `VC_ERR_LENGTH` |
 | A chunk with no open session, or a SET chunk at the wrong offset | `VC_ERR_STATE`. Restart at offset 0 (a SET refused for its offset keeps the session, so the right offset can be resent) |
 | The bulk buffer is held elsewhere when offset 0 arrives | `VC_ERR_BUSY` |
@@ -2042,6 +2075,7 @@ Offsets are bytes from the start of the structure. Arrays are sized for RP2350 o
 | 6028 | 108 | `limiter` | `[9]`, 12 bytes each: u8 enabled; u8 link_group (0 unlinked, 1 to 4); u8[2] reserved; f32 threshold_db; f32 release_ms |
 | 6136 | 116 | `upmix2` | Profile 0 in the `FX.UPMIX_CONFIG_EXT` layout (36 bytes), then profile 1 in the `FX.UPMIX_CONFIG` (44) and `FX.UPMIX_CONFIG_EXT` (36) layouts. Zero on RP2040 |
 | 6252 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6). Both platforms |
+| 6284 | 8 | `ac3` | u8 enabled_p1; u8 drc_mode_p1; u8 dialnorm_mode_p1, each the `INPUT.DECODE_CONFIG` value plus one; u8[5] reserved. Applied only when the SET applies pins (with-preset mode). Both platforms |
 
 Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live value" on a SET.
 
@@ -2049,13 +2083,13 @@ Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live v
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `format_version` (36). A SET must match |
+| 0 | u8 | `format_version` (37). A SET must match |
 | 1 | u8 | `platform_id`: 0 RP2040, 1 RP2350. A SET must match the device |
 | 2 | u8 | `num_channels` (7 or 17). A SET must match |
 | 3 | u8 | `num_output_channels` (5 or 9). A SET must match |
 | 4 | u8 | `num_input_channels` (2 or 8). A SET must match |
 | 5 | u8 | `max_bands` (12) |
-| 6 | u16 | `payload_length` (6284). A SET must match |
+| 6 | u16 | `payload_length` (6292). A SET must match |
 | 8 | u16 | Firmware major (GET only) |
 | 10 | u16 | Firmware minor (GET only) |
 | 12 | u32 | Reserved, 0 |
@@ -2154,7 +2188,7 @@ Every packet except the idle and the legacy master volume packet starts `[0x02, 
 | `0x0B` | `ADAT_INPUT_STATE` (RP2350) | 10 | `[2, 0x0B, 0, seq, state, rate u32, clock_mode]`, rate 0 unless locked |
 | `0x0C` | `CS_AUX` | 9 | `[2, 0x0C, 0, seq, slot, state, level u16 (8.8 percent), source]` |
 | `0x0D` | `RTA_CONFIG` | 17 | `[2, 0x0D, 0, seq, RtaConfig (12 bytes, as applied), source]` |
-| `0x0E` | reserved | | |
+| `0x0E` | `SPDIF_FORMAT` | 8 | `[2, 0x0E, 0, seq, format, data_type, muted, flags]`, the S/PDIF input's bitstream format, mute or decode state changed. Fields as in `INPUT.SPDIF_RX_BITSTREAM_STATUS` |
 | `0x0F` | `INPUT_SOURCE_NAME` | 40 | `[2, 0x0F, 0, seq, source_id, source, 0, 0, name (32)]`, all zero when cleared |
 | `0x10` | `DEVICE_NAME` | 40 | `[2, 0x10, 0, seq, 0, source, 0, 0, name (32)]` |
 
@@ -2269,6 +2303,8 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 
 | Name | Command | ID | Availability |
 |---|---|---|---|
+| AC3_BENCH_RESULT | [`DIAG.AC3_BENCH_RESULT`](#18-diag-0xf0) | `0xF061` | `DSPI_AC3_BENCH` |
+| AC3_BENCH_RUN | [`DIAG.AC3_BENCH_RUN`](#18-diag-0xf0) | `0xF060` | `DSPI_AC3_BENCH` |
 | ADAT_RX_CLOCK_MODE | [`INPUT.ADAT_RX_CLOCK_MODE`](#8-input-0x03) | `0x0342` | RP2350 only |
 | ADAT_RX_ENABLE | [`INPUT.ADAT_RX_ENABLE`](#8-input-0x03) | `0x0340` | RP2350 only |
 | ADAT_RX_PIN | [`INPUT.ADAT_RX_PIN`](#8-input-0x03) | `0x0341` | RP2350 only |
@@ -2306,6 +2342,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | DAC_MUTE_CONFIG | [`OUTPUT.DAC_MUTE_CONFIG`](#9-output-0x04) | `0x0440` |  |
 | DAC_MUTE_PIN_AVAIL | [`OUTPUT.DAC_MUTE_PIN_AVAIL`](#9-output-0x04) | `0x0442` |  |
 | DAC_MUTE_TEST | [`OUTPUT.DAC_MUTE_TEST`](#9-output-0x04) | `0x0441` |  |
+| DECODE_CONFIG | [`INPUT.DECODE_CONFIG`](#8-input-0x03) | `0x0360` |  |
 | DEVICE_NAME | [`SYS.DEVICE_NAME`](#6-sys-0x01) | `0x0124` |  |
 | DIRECTORY | [`STORE.DIRECTORY`](#7-store-0x02) | `0x0215` |  |
 | DISPLAY_CAPS | [`CS.DISPLAY_CAPS`](#15-cs-0x0a) | `0x0A71` |  |
@@ -2444,6 +2481,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | SPATIAL_SPAN | [`FX.SPATIAL_SPAN`](#13-fx-0x08) | `0x08B7` |  |
 | SPATIAL_TRIM | [`FX.SPATIAL_TRIM`](#13-fx-0x08) | `0x08BA` |  |
 | SPATIAL_WIDTH | [`FX.SPATIAL_WIDTH`](#13-fx-0x08) | `0x08B4` |  |
+| SPDIF_RX_BITSTREAM_STATUS | [`INPUT.SPDIF_RX_BITSTREAM_STATUS`](#8-input-0x03) | `0x0328` |  |
 | SPDIF_RX_CH_STATUS | [`INPUT.SPDIF_RX_CH_STATUS`](#8-input-0x03) | `0x0321` |  |
 | SPDIF_RX_CONFIG | [`INPUT.SPDIF_RX_CONFIG`](#8-input-0x03) | `0x0324` |  |
 | SPDIF_RX_COUNT | [`INPUT.SPDIF_RX_COUNT`](#8-input-0x03) | `0x0326` |  |

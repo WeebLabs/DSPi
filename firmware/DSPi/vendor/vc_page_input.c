@@ -17,6 +17,7 @@
 #include "adat_output.h"
 #include "bulk_params.h"
 #include "notify.h"
+#include "ac3_config.h"
 #include "hardware/sync.h"
 
 extern volatile bool spdif_rx_pin_change_pending;
@@ -183,6 +184,15 @@ static VcResult input_spdif_rx_config_get(VcCtx *c) {
     c->out[2] = spdif_rx_count;
     for (uint8_t i = 0; i < SPDIF_RX_NUM_INPUTS; i++)
         c->out[3 + i] = spdif_rx_pin_for_index(i);
+    return VC_OK;
+}
+
+_Static_assert(sizeof(SpdifBitstreamStatus) == 16, "INPUT.SPDIF_RX_BITSTREAM_STATUS is 16 bytes");
+
+static VcResult input_spdif_rx_bitstream_status_get(VcCtx *c) {
+    SpdifBitstreamStatus bs;
+    spdif_input_get_bitstream_status(&bs);
+    memcpy(c->out, &bs, sizeof(bs));
     return VC_OK;
 }
 
@@ -387,6 +397,30 @@ static VcResult input_lg_status_get(VcCtx *c) {
     LgSoundSyncStatus st;
     lg_sound_sync_get_status(&st);
     memcpy(c->out, &st, sizeof(st));
+    return VC_OK;
+}
+
+// ---- AC-3 and DTS decode ----
+
+static VcResult input_decode_config_get(VcCtx *c) {
+    c->out[0] = ac3_config.enabled;
+    c->out[1] = ac3_config.drc_mode;
+    c->out[2] = ac3_config.dialnorm_mode;
+    return VC_OK;
+}
+
+// Immediate, persisted by preset save or OUTPUT_CONFIG_SAVE (output_config_mode).
+// RP2040 stores and round-trips the settings without decoding.
+static VcResult input_decode_config_set(VcCtx *c) {
+    Ac3Config cfg = { vc_in_u8(c, 0), vc_in_u8(c, 1), vc_in_u8(c, 2) };
+    if (ac3_config_sanitize(&cfg)) return VC_ERR_VALUE;
+    ac3_config = cfg;
+    // The wire fields are the values plus one (bulk_params.h WireAc3Params).
+    uint8_t enc[3] = { (uint8_t)(cfg.enabled + 1), (uint8_t)(cfg.drc_mode + 1),
+                       (uint8_t)(cfg.dialnorm_mode + 1) };
+    notify_param_write(offsetof(WireBulkParams, ac3.enabled_p1), 1, &enc[0]);
+    notify_param_write(offsetof(WireBulkParams, ac3.drc_mode_p1), 1, &enc[1]);
+    notify_param_write(offsetof(WireBulkParams, ac3.dialnorm_mode_p1), 1, &enc[2]);
     return VC_OK;
 }
 

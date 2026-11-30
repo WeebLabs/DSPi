@@ -37,11 +37,11 @@
        {"cmd": 32, "name": "OUTPUT_CONFIG_MODE", "id": 544, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "IO config persistence: 0 independent, 1 with preset; other values store 0"},
        {"cmd": 33, "name": "OUTPUT_CONFIG_SAVE", "id": 545, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Persist the live IO config to the device-wide block"},
        {"cmd": 48, "name": "FACTORY_RESET", "id": 560, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Reset the live state to factory defaults; stored presets are kept and no flash is written"},
-       {"cmd": 64, "name": "ALL_PARAMS", "id": 576, "get": true, "set": true, "addr": "NONE", "get_len": 6284, "set_min": 0, "set_max": 0, "flags": ["BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams V36; a SET must be the whole struct"},
+       {"cmd": 64, "name": "ALL_PARAMS", "id": 576, "get": true, "set": true, "addr": "NONE", "get_len": 6292, "set_min": 0, "set_max": 0, "flags": ["BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams V37; a SET must be the whole struct"},
        {"cmd": 65, "name": "ALL_PARAMS_CHUNK", "id": 577, "get": true, "set": true, "addr": "OFFSET", "get_len": "var", "set_min": 0, "set_max": 0, "flags": ["USB_ONLY", "BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order"}
      ],
      "reserved": []},
-    {"page": 3, "mnemonic": "INPUT", "revision": 1, "doc": "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names",
+    {"page": 3, "mnemonic": "INPUT", "revision": 2, "doc": "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode",
      "commands": [
        {"cmd": 16, "name": "SOURCE", "id": 784, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Active input source; a SET switches source on the main loop"},
        {"cmd": 17, "name": "STATUS", "id": 785, "get": true, "set": false, "addr": "NONE", "get_len": 12, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100"},
@@ -53,6 +53,7 @@
        {"cmd": 37, "name": "SPDIF_RX_PIN_AVAIL", "id": 805, "get": true, "set": false, "addr": "SPDIF_RX", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pins one S/PDIF input could take: status, flags, generation, valid and free masks"},
        {"cmd": 38, "name": "SPDIF_RX_COUNT", "id": 806, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "S/PDIF inputs in the block, 1 to 4; inputs 1 to N hold their pins while the block is on"},
        {"cmd": 39, "name": "SPDIF_RX_ENABLE", "id": 807, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "S/PDIF input block switch, 0 or 1"},
+       {"cmd": 40, "name": "SPDIF_RX_BITSTREAM_STATUS", "id": 808, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info"},
        {"cmd": 48, "name": "I2S_RX_PIN", "id": 816, "get": true, "set": true, "addr": "I2S_PAIR", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Data GPIO of one I2S RX stereo pair; 0xFF restores its default"},
        {"cmd": 49, "name": "I2S_RX_CHANNELS", "id": 817, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "I2S input channel count, 2, 4, 6 or 8"},
        {"cmd": 50, "name": "I2S_RX_RATE", "id": 818, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Selected I2S and ADAT master rate in Hz: 44100, 48000 or 96000"},
@@ -64,7 +65,8 @@
        {"cmd": 67, "name": "ADAT_RX_STATUS", "id": 835, "get": true, "set": false, "addr": "NONE", "get_len": 20, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "PICO_RP2350", "doc": "ADAT input status packet"},
        {"cmd": 68, "name": "ADAT_RX_PIN_AVAIL", "id": 836, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "PICO_RP2350", "doc": "Pins the ADAT input could take: status, flags, generation, valid and free masks"},
        {"cmd": 80, "name": "LG_SOUND_SYNC_ENABLE", "id": 848, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "LG Sound Sync decoding enable"},
-       {"cmd": 81, "name": "LG_SOUND_SYNC_STATUS", "id": 849, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "LG Sound Sync status packet"}
+       {"cmd": 81, "name": "LG_SOUND_SYNC_STATUS", "id": 849, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "LG Sound Sync status packet"},
+       {"cmd": 96, "name": "DECODE_CONFIG", "id": 864, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0"}
      ],
      "reserved": []},
     {"page": 4, "mnemonic": "OUTPUT", "revision": 1, "doc": "Output type and pins, output latency, ADAT TX, DAC hardware mute",
@@ -301,7 +303,9 @@
        {"cmd": 82, "name": "WIRECAP_READ", "id": 61522, "get": true, "set": false, "addr": "INDEX", "get_len": "var", "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_WIRECAP", "doc": "Captured bytes, 256-byte chunk wValue"},
        {"cmd": 83, "name": "WIRECAP_CLKGEN", "id": 61523, "get": true, "set": true, "addr": "NONE", "get_len": 24, "set_min": 5, "set_max": 5, "flags": [], "arg": "0", "build": "DSPI_WIRECAP", "doc": "I2S clock generator on GPIO 24/25: SET u8 enable, u32 rate; GET status"},
        {"cmd": 84, "name": "WIRECAP_CLKGEN_GLITCH", "id": 61524, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 2, "set_max": 2, "flags": [], "arg": "0", "build": "DSPI_WIRECAP", "doc": "Inject one clock glitch: u8 kind (1 runt, 2 missing BCK, 3 LRCLK early, 4 late), u8 cells"},
-       {"cmd": 85, "name": "WIRECAP_RATE", "id": 61525, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": "DSPI_WIRECAP", "doc": "Request an output rate change through the host path, u32 Hz (USB input only)"}
+       {"cmd": 85, "name": "WIRECAP_RATE", "id": 61525, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": "DSPI_WIRECAP", "doc": "Request an output rate change through the host path, u32 Hz (USB input only)"},
+       {"cmd": 96, "name": "AC3_BENCH_RUN", "id": 61536, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 5, "set_max": 5, "flags": [], "arg": "0", "build": "DSPI_AC3_BENCH", "doc": "Start a decode bench run: u8 codec (0 AC-3, 1 DTS), u32 passes over the embedded frames (0 runs 10)"},
+       {"cmd": 97, "name": "AC3_BENCH_RESULT", "id": 61537, "get": true, "set": false, "addr": "NONE", "get_len": 48, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_AC3_BENCH", "doc": "Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings"}
      ],
      "reserved": []}
   ]

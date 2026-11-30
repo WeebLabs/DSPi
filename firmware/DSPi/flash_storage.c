@@ -46,6 +46,7 @@
 #include "tube.h"            // tube_config + TUBE_DEFAULT_*
 #include "spatial.h"         // spatial codec and defaults
 #include "limiter.h"         // limiter_config + limiter_config_defaults
+#include "ac3_config.h"      // ac3_config + defaults (slot V44, directory V27)
 #include "notify.h"
 #include "vc_pins.h"         // pin_restore_apply: the restore paths' one pin check
 #include "bulk_params.h"     // WireBulkParams offsets for user_mute notify
@@ -203,16 +204,19 @@
 //        older slots load with every limiter off at the defaults (apply is
 //        gated on version >= 39).
 //   V41: Input blocks.  The V24 spdif_rx_enabled_ext byte becomes input_blocks
-//        (input_blocks_encode()); no size change.  V40 is held by the unmerged
-//        ac3-dts-decode branch.  Older slots map their mask through
-//        input_blocks_from_legacy().
+//        (input_blocks_encode()); no size change.  V40 is never accepted: the
+//        ac3-dts-decode branch wrote it before landing as V44.  Older slots map
+//        their mask through input_blocks_from_legacy().
 //   V42: Upmixer v2 appended (WireUpmixV2Params, 116 bytes: profile 0's sources,
 //        active counts, back offset and routes, then profile 1 whole).  Older
 //        slots with the upmixer on get routes from their matrix rows 0..4
 //        (upmix_routes_from_v1(), spec 8.1); RP2350 only, zeros on RP2040.
 //   V43: Stereo spatializer appended (WireSpatialParams, 32 bytes, both
 //        platforms).  Older slots load the defaults with the stage off.
-#define SLOT_DATA_VERSION       43
+//   V44: AC-3 decode config appended (enabled, DRC mode, dialnorm mode; 3
+//        bytes, both platforms).  Older slots load the defaults (apply is gated
+//        on version >= 44 in apply_output_config_from_mode()).
+#define SLOT_DATA_VERSION       44
 
 // ============================================================================
 // ON-FLASH STRUCTURES
@@ -646,6 +650,11 @@ typedef struct __attribute__((packed)) {
 // V23 migrates by a whole-block prefix copy; a zeroed entry means unnamed.
 //
 // V25 appends the board name after the source names, migrated the same way.
+//
+// V27 appends the device-global AC-3 decode block (FlashAc3Config), the
+// INDEPENDENT-mode store for ac3_config.  V25/V26 migrate by a whole-block
+// prefix copy; the zeroed block reads as "never saved" and dir_sanitize_ac3()
+// seeds the defaults.
 
 // Device-global output limiter settings, used when output_config_mode is
 // INDEPENDENT.  Fixed at the RP2350 output count so the layout is the same on
@@ -675,6 +684,15 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved[2];
 } FlashOutputLatencyConfig;                  // 4 bytes
 #define FLASH_OUTPUT_LATENCY_CONFIG_VERSION 1
+
+// AC-3 decode config for INDEPENDENT mode (see ac3_config.h).
+typedef struct __attribute__((packed)) {
+    uint8_t  version;                        // 0 = never saved (defaults), 1 = current
+    uint8_t  enabled;
+    uint8_t  drc_mode;
+    uint8_t  dialnorm_mode;
+} FlashAc3Config;                            // 4 bytes
+#define FLASH_AC3_CONFIG_VERSION 1
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;                          // DIR_MAGIC
@@ -752,6 +770,10 @@ typedef struct __attribute__((packed)) {
     // V25 addition: user name for the board (device-global).  All zeros =
     // unnamed; hosts supply their own fallback.
     char device_name[DEVICE_NAME_LEN];       // 32 bytes
+
+    // V27 addition: AC-3 decode config for INDEPENDENT mode (see
+    // apply_output_config_from_mode()).  version 0 = never saved.
+    FlashAc3Config ac3;                      // 4 bytes
 } PresetDirectory;
 
 // Historical directory layout at V4, where output_config was the 20-byte
@@ -1268,6 +1290,13 @@ _Static_assert(offsetof(PresetDirectory, device_name) == PRESET_DIRECTORY_V24_SI
 _Static_assert(sizeof(((PresetDirectory *)0)->device_name) == 32,
                "V25 device name block geometry is frozen");
 
+// V27 only appends, so a V25 or V26 directory (same layout) migrates by copying
+// its whole data block.
+#define PRESET_DIRECTORY_V26_SIZE (PRESET_DIRECTORY_V24_SIZE + 32)
+_Static_assert(offsetof(PresetDirectory, ac3) == PRESET_DIRECTORY_V26_SIZE,
+               "V27 AC-3 block must directly follow the V26 layout");
+_Static_assert(sizeof(FlashAc3Config) == 4, "V27 AC-3 block geometry is frozen");
+
 // V20 only differs by the trailing aux table, so the V20->V21 migration is a
 // prefix copy that stops at cs_aux; everything ahead of it must match V21.
 _Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirectory, cs_display),
@@ -1276,7 +1305,7 @@ _Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirec
 _Static_assert(sizeof(PresetDirectory_v20) == 3327,
                "V20 directory geometry is frozen; snapshot any struct that grew");
 
-#define DIR_VERSION_CURRENT  26
+#define DIR_VERSION_CURRENT  27
 
 // The directory occupies exactly one flash sector; growth past it would
 // silently overrun into preset slot 0.
@@ -1551,6 +1580,12 @@ typedef struct __attribute__((packed)) {
 
     // V43: stereo spatializer, same layout as the wire section.  Gated on version >= 43.
     WireSpatialParams spatial;
+
+    // V44: AC-3 decode config (see ac3_config.h).  Gated on version >= 44 in
+    // apply_output_config_from_mode(); out-of-range values take the defaults.
+    uint8_t  ac3_enabled;
+    uint8_t  ac3_drc_mode;
+    uint8_t  ac3_dialnorm_mode;
 } PresetSlot;
 
 // The whole slot must fit its 2-sector (8 KB) flash allocation.
@@ -1620,6 +1655,7 @@ static void dir_sanitize_cs_macros(void);                             // defined
 static void dir_sanitize_cs_display(void);                            // defined below
 static void dir_sanitize_limiter(void);                               // defined below
 static void dir_sanitize_output_latency(void);                        // defined below
+static void dir_sanitize_ac3(void);                                   // defined below
 static void dir_sanitize_input_source_names(void);                    // defined below
 static void cs_config_from_v1(CsFlashConfig *dst, const CsFlashConfig_v1 *src);  // defined below
 static void cs_ir_from_v1(CsIrConfig *dst, const CsIrConfig_v1 *src);            // defined below
@@ -1917,20 +1953,24 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_sanitize_input_source_names();
         dir_cache_valid = true;
         return true;
     }
 
-    if (flash_dir->version == 25) {
-        // V25 -> V26 migration.  Same layout; only the input block byte changes meaning.
-        const uint8_t *v25_data_start = (const uint8_t *)&flash_dir->startup_mode;
-        size_t v25_data_len = sizeof(PresetDirectory) - offsetof(PresetDirectory, startup_mode);
-        if (crc32(v25_data_start, v25_data_len) != flash_dir->crc32) {
+    if (flash_dir->version == 26) {
+        // V26 -> V27 migration.  V27 only appends the AC-3 block, so the whole
+        // V26 data block copies across and the AC-3 block reads as never saved.
+        const uint8_t *v26_data_start = (const uint8_t *)&flash_dir->startup_mode;
+        size_t v26_data_len = PRESET_DIRECTORY_V26_SIZE - offsetof(PresetDirectory, startup_mode);
+        if (crc32(v26_data_start, v26_data_len) != flash_dir->crc32) {
             dir_cache_valid = false;
             return false;
         }
-        memcpy(&dir_cache, flash_dir, sizeof(dir_cache));
+        memset(&dir_cache, 0, sizeof(dir_cache));
+        // Header excluded: dir_flush() restamps magic/version/crc.
+        memcpy(&dir_cache.startup_mode, v26_data_start, v26_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -1939,6 +1979,34 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
+        dir_sanitize_input_source_names();
+        dir_cache_valid = true;
+        (void)dir_flush();   // persist at the current version
+        return true;
+    }
+
+    if (flash_dir->version == 25) {
+        // V25 -> V27 migration.  V26 has the V25 layout and only changes what the
+        // input block byte means; V27 appends the AC-3 block.
+        const uint8_t *v25_data_start = (const uint8_t *)&flash_dir->startup_mode;
+        size_t v25_data_len = PRESET_DIRECTORY_V26_SIZE - offsetof(PresetDirectory, startup_mode);
+        if (crc32(v25_data_start, v25_data_len) != flash_dir->crc32) {
+            dir_cache_valid = false;
+            return false;
+        }
+        memset(&dir_cache, 0, sizeof(dir_cache));
+        // Header excluded: dir_flush() restamps magic/version/crc.
+        memcpy(&dir_cache.startup_mode, v25_data_start, v25_data_len);
+        dir_sanitize_ctrl_iface();
+        dir_sanitize_cs_config();
+        dir_sanitize_cs_ir();
+        dir_sanitize_cs_groups();
+        dir_sanitize_cs_macros();
+        dir_sanitize_cs_display();
+        dir_sanitize_limiter();
+        dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_sanitize_input_source_names();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
@@ -1966,6 +2034,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_sanitize_input_source_names();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
@@ -1993,6 +2062,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2021,6 +2091,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2051,6 +2122,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2080,6 +2152,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2109,6 +2182,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2139,6 +2213,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2172,6 +2247,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2216,6 +2292,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2262,6 +2339,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2307,6 +2385,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2353,6 +2432,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2398,6 +2478,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2443,6 +2524,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2486,6 +2568,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2524,6 +2607,7 @@ static bool dir_load_cache(void) {
         cs_config_from_v1(&dir_cache.cs_config, &v8->cs_config);
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2569,6 +2653,7 @@ static bool dir_load_cache(void) {
         cs_config_from_v1(&dir_cache.cs_config, &v7->cs_config);
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2605,6 +2690,7 @@ static bool dir_load_cache(void) {
         dir_cache.cs_config.version  = CS_CONFIG_VERSION;
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2639,6 +2725,7 @@ static bool dir_load_cache(void) {
         ctrl_iface_defaults(&dir_cache.uart_ctrl, &dir_cache.i2c_ctrl);
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist at the current version
@@ -2675,6 +2762,7 @@ static bool dir_load_cache(void) {
         ctrl_iface_defaults(&dir_cache.uart_ctrl, &dir_cache.i2c_ctrl);  // V6 blocks
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
         (void)dir_flush();   // persist as V5
@@ -2714,6 +2802,7 @@ static bool dir_load_cache(void) {
         ctrl_iface_defaults(&dir_cache.uart_ctrl, &dir_cache.i2c_ctrl);  // V6 blocks
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         (void)dir_flush();
         return true;
@@ -2750,6 +2839,7 @@ static bool dir_load_cache(void) {
         ctrl_iface_defaults(&dir_cache.uart_ctrl, &dir_cache.i2c_ctrl);  // V6 blocks
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         (void)dir_flush();
         return true;
@@ -2784,6 +2874,7 @@ static bool dir_load_cache(void) {
         ctrl_iface_defaults(&dir_cache.uart_ctrl, &dir_cache.i2c_ctrl);  // V6 blocks
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
+        dir_sanitize_ac3();
         dir_cache_valid = true;
         (void)dir_flush();  // persist as V4; if the flush fails, cache stays valid in RAM
         return true;
@@ -3072,6 +3163,25 @@ static void dir_sanitize_output_latency(void) {
     c->reserved[0] = c->reserved[1] = 0;
 }
 
+// Seed the AC-3 block when it was never saved, else clamp it so corrupt flash
+// cannot reach the decoder settings.
+static void dir_sanitize_ac3(void) {
+    FlashAc3Config *c = &dir_cache.ac3;
+    Ac3Config cfg;
+    if (c->version != FLASH_AC3_CONFIG_VERSION) {
+        ac3_config_defaults(&cfg);
+    } else {
+        cfg.enabled = c->enabled;
+        cfg.drc_mode = c->drc_mode;
+        cfg.dialnorm_mode = c->dialnorm_mode;
+        ac3_config_sanitize(&cfg);
+    }
+    c->version = FLASH_AC3_CONFIG_VERSION;
+    c->enabled = cfg.enabled;
+    c->drc_mode = cfg.drc_mode;
+    c->dialnorm_mode = cfg.dialnorm_mode;
+}
+
 // Corruption guard: no entry may reach a reader unterminated.
 static void dir_sanitize_input_source_names(void) {
     for (int s = 0; s < INPUT_SOURCE_NAME_SLOTS; s++)
@@ -3122,6 +3232,7 @@ static void dir_ensure(void) {
     ctrl_iface_defaults(&dir_cache.uart_ctrl, &dir_cache.i2c_ctrl);  // V6 control interfaces
     dir_sanitize_limiter();                        // V22 limiter defaults
     dir_sanitize_output_latency();
+    dir_sanitize_ac3();
     dir_cache_valid = true;
     // Don't flush yet — will be flushed on first preset save
 }
@@ -3462,6 +3573,25 @@ static void limiter_from_dir(void) {
     }
 }
 
+static void ac3_from_slot(const PresetSlot *slot) {
+    Ac3Config c = { slot->ac3_enabled, slot->ac3_drc_mode, slot->ac3_dialnorm_mode };
+    ac3_config_sanitize(&c);
+    ac3_config = c;
+}
+
+static void ac3_from_dir(void) {
+    Ac3Config c = { dir_cache.ac3.enabled, dir_cache.ac3.drc_mode, dir_cache.ac3.dialnorm_mode };
+    ac3_config_sanitize(&c);
+    ac3_config = c;
+}
+
+static void ac3_to_dir(void) {
+    dir_cache.ac3.version = FLASH_AC3_CONFIG_VERSION;
+    dir_cache.ac3.enabled = ac3_config.enabled;
+    dir_cache.ac3.drc_mode = ac3_config.drc_mode;
+    dir_cache.ac3.dialnorm_mode = ac3_config.dialnorm_mode;
+}
+
 static void limiter_to_dir(void) {
     memset(&dir_cache.limiter, 0, sizeof(dir_cache.limiter));
     dir_cache.limiter.version = FLASH_LIMITER_CONFIG_VERSION;
@@ -3503,10 +3633,14 @@ static void apply_output_config_from_mode(const PresetSlot *slot_or_null, bool i
         if (slot_or_null && slot_or_null->version >= 39) limiter_from_slot(slot_or_null);
         else                                             limiter_config_defaults();
         limiter_update_pending = true;
+        // Slots before V44 carry no AC-3 config: the defaults.
+        if (slot_or_null && slot_or_null->version >= 44) ac3_from_slot(slot_or_null);
+        else                                             ac3_config_defaults(&ac3_config);
     } else if (is_boot) {
         io_config_apply(&dir_cache.output_config, pin_flags);
         limiter_from_dir();
         limiter_update_pending = true;
+        ac3_from_dir();
     } else {
         // INDEPENDENT + runtime: live IO and limiter survive, but the preset's PDM
         // enable and input source still have to claim their pins.
@@ -3675,6 +3809,11 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
         spatial_config_to_packet(&sp);
         memcpy(&slot->spatial, &sp, sizeof(sp));
     }
+
+    // AC-3 decode config (V44; both platforms round-trip it).
+    slot->ac3_enabled       = ac3_config.enabled;
+    slot->ac3_drc_mode      = ac3_config.drc_mode;
+    slot->ac3_dialnorm_mode = ac3_config.dialnorm_mode;
 
     // ADAT input (V32): raw pin (0xFF unset) + enable + clock mode (both
     // platforms; RP2040 stores its default state for round-trips).
@@ -4296,13 +4435,17 @@ static void apply_slot_to_live(const PresetSlot *slot) {
 #define SLOT_DATA_SIZE_V42 \
     (offsetof(PresetSlot, spatial) - offsetof(PresetSlot, filter_recipes))
 #define SLOT_DATA_SIZE_V43 \
+    (offsetof(PresetSlot, ac3_enabled) - offsetof(PresetSlot, filter_recipes))
+#define SLOT_DATA_SIZE_V44 \
     (sizeof(PresetSlot) - offsetof(PresetSlot, filter_recipes))
 
 // Stored byte range per accepted slot version; 0 rejects (older than V21, V40 of
-// another branch, unknown).  History: the SLOT_DATA_VERSION comment above.
+// the pre-merge ac3-dts-decode branch, unknown).  History: the SLOT_DATA_VERSION comment above.
 static size_t slot_data_size_for_version(uint16_t version) {
     switch (version) {
-        case SLOT_DATA_VERSION:   // 43
+        case SLOT_DATA_VERSION:   // 44
+            return SLOT_DATA_SIZE_V44;
+        case 43:
             return SLOT_DATA_SIZE_V43;
         case 42:
             return SLOT_DATA_SIZE_V42;
@@ -4781,14 +4924,15 @@ float preset_get_saved_master_volume(void) {
     return dir_cache.master_volume_db;
 }
 
-// STORE.OUTPUT_CONFIG_SAVE: snapshot the live IO config and output limiter
-// settings into the directory's device-global blocks and persist.  Accepted in
+// STORE.OUTPUT_CONFIG_SAVE: snapshot the live IO config, output limiter and
+// AC-3 decode settings into the directory's device-global blocks and persist.  Accepted in
 // both modes (dormant in WITH_PRESET); also syncs the legacy spdif_rx_pin byte.
 uint8_t preset_save_output_config(void) {
     dir_ensure();
     io_config_from_live(&dir_cache.output_config);
     dir_cache.spdif_rx_pin = dir_cache.output_config.spdif_rx_pin;
     limiter_to_dir();
+    ac3_to_dir();
     if (dir_flush() != 0) return PRESET_ERR_FLASH_WRITE;
     return PRESET_OK;
 }
