@@ -1068,8 +1068,8 @@ static bool uac1_open_stream_eps(uint8_t rhport, uint8_t alt) {
 // without any packet; see usb_notify_drain.
 #define NOTIFY_IDLE_KEEPALIVE_US 100000u
 
-// When the last packet (event or idle) was armed.  Written from both the main
-// loop and USB IRQ context; a stale read only shifts one keep-alive.
+// When the last packet (event or idle) was armed.  Written only on the main
+// loop (usb_notify_tick and the EP 0x83 xfer_cb inside tud_task).
 static uint32_t notify_last_arm_us;
 
 // Drain the notification queue to the bulk IN endpoint with TinyUSB's claim,

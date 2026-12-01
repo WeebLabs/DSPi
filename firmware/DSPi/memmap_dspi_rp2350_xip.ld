@@ -93,7 +93,6 @@ SECTIONS
             .text.clock_configure_undivided .text.clock_configure_int_divider
             .text.check_sys_clock_hz .text.set_sys_clock_pll
             .text.clock_gpio_init_int_frac16)
-        *DSPi.dir/notify.c.o(.text.notify_init)
         *pico_spdif_rx/spdif_rx.c.o(.text.spdif_rx_*_program_get_default_config
             .text.spdif_rx_start .text.spdif_rx_end
             .text.spdif_rx_set_callback_on_stable
@@ -119,8 +118,8 @@ SECTIONS
            queue, float_math hosts the leveller's per-block log10f
            wrapper, and the alarm pool (pico_time/pheap/hardware_timer) is
            cancelled and re-armed from the SPDIF RX DMA ISR on every block.
-           spdif_rx FIFO accessors and clocks (servo path) plus the notify
-           ring (drained from the USB ISR) are steady-state hot as well.
+           spdif_rx FIFO accessors and clocks (servo path) are steady-state
+           hot as well.
            Paths are anchored so unrelated same-named objects cannot match.
            The extra newlib patterns cover Arm GNU toolchains that link
            libg.a with libc_a-*.o member names; the SDK pattern misses them
@@ -133,7 +132,7 @@ SECTIONS
             *tinyusb/src/common/tusb_fifo.c.o *tinyusb/src/tusb.c.o
             *pico_float/float_math.c.o *pico_time/time.c.o
             *pico_util/pheap.c.o *hardware_timer/timer.c.o
-            *hardware_clocks/clocks.c.o *DSPi.dir/notify.c.o
+            *hardware_clocks/clocks.c.o
             *pico_spdif_rx/spdif_rx.c.o) .text*)
         *(.fini)
         /* Pull all c'tors into .text */
@@ -213,7 +212,7 @@ SECTIONS
             *tinyusb/src/common/tusb_fifo.c.o *tinyusb/src/tusb.c.o
             *pico_float/float_math.c.o *pico_time/time.c.o
             *pico_util/pheap.c.o *hardware_timer/timer.c.o
-            *hardware_clocks/clocks.c.o *DSPi.dir/notify.c.o
+            *hardware_clocks/clocks.c.o
             *pico_spdif_rx/spdif_rx.c.o) .rodata*)
         *(.srodata*)
         . = ALIGN(4);
@@ -286,7 +285,6 @@ SECTIONS
         *pico_util/pheap.c.o(.text* .rodata*)
         *hardware_timer/timer.c.o(.text* .rodata*)
         *hardware_clocks/clocks.c.o(.text* .rodata*)
-        *DSPi.dir/notify.c.o(.text* .rodata*)
         *pico_spdif_rx/spdif_rx.c.o(.text* .rodata*)
         __ram_code_pull_end__ = .;
 

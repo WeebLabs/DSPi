@@ -116,10 +116,6 @@ COMMON = [
     # since the input path went word-granular and may be inlined/gc'd away.
     ("spdif_rx_read_fifo_live", False),
     ("spdif_rx_get_fifo_count_live", False),
-    # Notify ring: drained from the USB ISR while parameters change.
-    ("notify_has_pending_for", False),
-    ("notify_peek_next_for", False),
-    ("notify_commit_pop_for", False),
     ("multicore_lockout_handler", True),
     ("dspi_flash_range_erase", False),
     ("dspi_flash_range_program", False),

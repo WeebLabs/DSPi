@@ -22,6 +22,8 @@
  *     the producer or another consumer: the producer force-drops the
  *     laggard's oldest entry to make room, and the consumer detects the
  *     loss as a sequence gap and re-reads full state.
+ *   - This file executes from flash (XIP).  Never call it from an IRQ
+ *     handler, from Core 1, or inside a flash erase/program window.
  */
 
 #include "notify.h"
