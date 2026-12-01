@@ -277,6 +277,12 @@ void dac_hw_mute_commit(const DacHwMuteConfig *cfg) {
                        sizeof(DacHwMuteConfig), cfg);
 }
 
+void dac_hw_mute_apply_live(const DacHwMuteConfig *cfg) {
+    dac_hw_mute_init(cfg);
+    notify_param_write(offsetof(WireBulkParams, dac_hw_mute),
+                       sizeof(DacHwMuteConfig), cfg);
+}
+
 uint8_t dac_hw_mute_set_config(const DacHwMuteConfig *cfg) {
     uint8_t st = dac_hw_mute_validate(cfg);
     if (st != PIN_CONFIG_SUCCESS) return st;

@@ -1669,6 +1669,8 @@ static size_t slot_data_size_for_version(uint16_t version);
 // loaded once at boot.  Avoids repeated flash reads for queries.
 static PresetDirectory dir_cache;
 static bool dir_cache_valid = false;
+// dir_cache holds changes not yet written (preset_dir_flush_service()).
+static bool dir_flush_deferred = false;
 
 // Flash mute hold time in samples (rate-aware).
 //
@@ -3203,6 +3205,7 @@ static int dir_flush(void) {
     if (flash_write_sector(DIR_SECTOR_OFFSET, &dir_cache, sizeof(dir_cache)) != 0) {
         return -1;
     }
+    dir_flush_deferred = false;
     return 0;
 }
 
@@ -4765,6 +4768,21 @@ void preset_get_dac_hw_mute(DacHwMuteConfig *out) {
     if (!out) return;
     dir_ensure();
     memcpy(out, &dir_cache.dac_hw_mute, sizeof(*out));
+}
+
+void preset_defer_dac_hw_mute(const DacHwMuteConfig *cfg) {
+    if (!cfg) return;
+    dir_ensure();
+    memcpy(&dir_cache.dac_hw_mute, cfg, sizeof(dir_cache.dac_hw_mute));
+    dir_flush_deferred = true;
+}
+
+bool preset_dir_flush_pending(void) { return dir_flush_deferred; }
+
+// One attempt, like the synchronous setters: a failed write is not retried.
+uint8_t preset_dir_flush_service(void) {
+    dir_flush_deferred = false;
+    return dir_flush() == 0 ? PRESET_OK : PRESET_ERR_FLASH_WRITE;
 }
 
 void preset_set_output_latency(uint8_t id) {

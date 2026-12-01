@@ -2656,6 +2656,13 @@ int main(void) {
                 complete_flash_write_operation_full();
             }
 
+            // A directory write a restore deferred and that did not land inline.
+            if (preset_dir_flush_pending()) {
+                prepare_flash_write_operation();
+                (void)preset_dir_flush_service();
+                complete_flash_write_operation_full();
+            }
+
             // DAC hardware mute test pulse — starts asynchronously and
             // releases via dac_hw_mute_tick() on the main loop's normal
             // cadence.  A synchronous busy-wait here would block the
@@ -3203,8 +3210,6 @@ int main(void) {
 
         // Handle bulk parameter SET (deferred from USB IRQ)
         if (bulk_params_pending && pipeline_reset_ready()) {
-            bulk_params_pending = false;
-
             extern uint8_t output_types[];
 
             // Snapshot current output types BEFORE apply so we can detect
@@ -3257,6 +3262,13 @@ int main(void) {
             preset_get_directory(&_occ, &_m, &_d, &_la, &oc_mode, &_mv_mode);
             int err = bulk_params_apply((const WireBulkParams *)bulk_param_buf,
                                         oc_mode == OUTPUT_CONFIG_MODE_WITH_PRESET);
+            // The flag guards bulk_param_buf against a new acquire, so it drops
+            // only after the apply's last read of the payload.
+            __dmb();
+            bulk_params_pending = false;
+            // The apply deferred its directory write (DAC mute) until the payload
+            // was consumed; it lands here, inside this handler's mute bracket.
+            if (preset_dir_flush_pending()) (void)preset_dir_flush_service();
             if (err == 0) {
                 float rate = (float)audio_state.freq;
                 dsp_recalculate_all_filters(rate);

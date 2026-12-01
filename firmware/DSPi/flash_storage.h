@@ -102,6 +102,14 @@ float preset_get_saved_master_volume(void);
 void preset_set_dac_hw_mute(const DacHwMuteConfig *cfg);
 void preset_get_dac_hw_mute(DacHwMuteConfig *out);
 
+// Restore paths only: updates the directory cache now and defers the write to
+// preset_dir_flush_service(), so no flash write lands mid-restore.
+void preset_defer_dac_hw_mute(const DacHwMuteConfig *cfg);
+
+// A directory write deferred by a restore. Any directory write clears it.
+bool preset_dir_flush_pending(void);
+uint8_t preset_dir_flush_service(void);
+
 // Output latency option (OutputLatencyId; device-global, directory-stored, V23+).
 // The setter writes flash: main loop only, inside a flash write bracket.
 void preset_set_output_latency(uint8_t id);

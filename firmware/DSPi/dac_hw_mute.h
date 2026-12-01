@@ -194,6 +194,10 @@ uint8_t dac_hw_mute_validate(const DacHwMuteConfig *cfg);
  * unit validator (pin_config_validate) has already judged the config. */
 void dac_hw_mute_commit(const DacHwMuteConfig *cfg);
 
+/* dac_hw_mute_commit() without the directory write, for bulk_params_apply(),
+ * which defers the persist (preset_defer_dac_hw_mute) until its payload is read. */
+void dac_hw_mute_apply_live(const DacHwMuteConfig *cfg);
+
 /* Snapshot the current live config into *out.  Used by
  * OUTPUT.DAC_MUTE_CONFIG GET and bulk_params_collect().  Always
  * succeeds; out is fully populated even when the feature is

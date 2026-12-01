@@ -19,6 +19,7 @@
 #include "leveller.h"
 #include "lg_sound_sync.h"
 #include "dac_hw_mute.h"
+#include "flash_storage.h"   // preset_defer_dac_hw_mute
 #include "adat_output.h"
 #include "upmix.h"     // upmix_config / upmix_update_pending (RP2350; header body #if-guarded)
 #include "tube.h"      // tube_config / tube_update_pending
@@ -545,7 +546,8 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
     if (pc.has_dac_mute) {
         dac.enabled = pc.dac_mute_enabled;
         dac.pin = pc.dac_mute_pin;
-        dac_hw_mute_commit(&dac);
+        dac_hw_mute_apply_live(&dac);
+        preset_defer_dac_hw_mute(&dac);
     }
 
     // EQ bands
