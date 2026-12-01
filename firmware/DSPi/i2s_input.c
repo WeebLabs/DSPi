@@ -893,7 +893,6 @@ static void i2s_slave_drop_lock(void) {
 // Read and clear the framing-slip flags from both PIO blocks: the RX SMs
 // (checked slave program) and the external-clock I2S output SMs, which the
 // library stops first because they park re-raising the flag.
-DSP_TIME_CRITICAL
 static bool i2s_slave_slip_check(void) {
     bool slip = false;
     if (pio_interrupt_get(i2s_rx_pio, I2S_RX_SLIP_IRQ)) {
@@ -906,7 +905,7 @@ static bool i2s_slave_slip_check(void) {
     return slip;
 }
 
-DSP_TIME_CRITICAL
+// Runs from flash (XIP): Core 0 main loop only, never from an IRQ, Core 1 or a flash window.
 void i2s_slave_poll(void) {
     if (i2s_slave_state == I2S_SLAVE_INACTIVE || i2s_state != I2S_INPUT_RUNNING)
         return;
@@ -1043,7 +1042,6 @@ bool i2s_slave_check_rate_change(void) {
     return false;
 }
 
-DSP_TIME_CRITICAL
 void i2s_slave_update_clock_servo(void) {
     if (i2s_slave_state != I2S_SLAVE_LOCKED) return;
 

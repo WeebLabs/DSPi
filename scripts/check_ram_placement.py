@@ -60,7 +60,6 @@ COMMON = [
     ("usb_audio_drain_ring", False),
     ("usb_audio_flush_ring", False),
     ("spdif_input_poll", False),
-    ("spdif_input_update_clock_servo", False),
     ("i2s_input_poll", False),
     ("pdm_core1_entry", False),
     ("pdm_processing_loop", True),
@@ -110,7 +109,7 @@ COMMON = [
     ("alarm_pool_add_alarm_at", False),
     ("time_us_64", False),
     ("hardware_alarm_set_target", True),
-    # Steady-state servo and SPDIF-input poll path.
+    # ADAT-input poll path (RP2350). The input clock servo runs from flash.
     ("clock_get_hz", False),
     # Live-tail variants; the plain read_fifo/get_fifo_count are internal-only
     # since the input path went word-granular and may be inlined/gc'd away.

@@ -81,7 +81,7 @@ static float last_cmd_ppm = 0.0f;
 static InputServoDiag diag_servo = { .fill_slot = -1 };
 #endif
 
-DSP_TIME_CRITICAL
+// Runs from flash (XIP): Core 0 main loop only, never from an IRQ, Core 1 or a flash window.
 void input_servo_apply(float actual_freq, int fill_slot) {
     if (actual_freq < 20000.0f || actual_freq > 200000.0f) return;
 

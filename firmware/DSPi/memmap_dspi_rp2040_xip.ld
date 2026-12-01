@@ -127,8 +127,8 @@ SECTIONS
            queue, float_math hosts the leveller's per-block log10f
            wrapper, and the alarm pool (pico_time/pheap/hardware_timer) is
            cancelled and re-armed from the SPDIF RX DMA ISR on every block.
-           spdif_rx FIFO accessors and clocks (servo path) are steady-state
-           hot as well.
+           spdif_rx FIFO accessors are steady-state hot as well; clocks
+           (clock_get_hz) has no RAM caller on RP2040 and costs 12 B here.
            Paths are anchored so unrelated same-named objects cannot match.
            The extra newlib patterns cover Arm GNU toolchains that link
            libg.a with libc_a-*.o member names; the SDK pattern misses them

@@ -634,7 +634,7 @@ uint32_t spdif_input_poll(void) {
 // CLOCK SERVO
 // ============================================================================
 
-DSP_TIME_CRITICAL
+// Runs from flash (XIP): Core 0 main loop only, never from an IRQ, Core 1 or a flash window.
 void spdif_input_update_clock_servo(void) {
     if (spdif_state != SPDIF_INPUT_LOCKED)
         return;

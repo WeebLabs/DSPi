@@ -141,7 +141,8 @@ void soft_vcxo_init(void) {
     vcxo_ready = true;
 }
 
-DSP_TIME_CRITICAL
+// Runs from flash (XIP): Core 0 main loop only. The pulse train needs no CPU and its
+// DMA reads only RAM (fbdivs, fbdivs_addr), so it keeps running through flash windows.
 void soft_vcxo_set_ppm(float ppm) {
     if (!vcxo_ready) return;
     if (ppm >  SOFT_VCXO_MAX_PPM) { ppm =  SOFT_VCXO_MAX_PPM;

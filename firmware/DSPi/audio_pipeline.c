@@ -1781,7 +1781,7 @@ uint32_t producer_block_bounds(uint32_t *min_frames) {
 // latched together at the end of each block write, so the measurement is
 // taken at a constant production phase and the block-arrival sawtooth
 // never enters it. Negative = no valid reading this tick.
-DSP_TIME_CRITICAL
+// Flash-resident: called only from the servo tick (input_servo_apply).
 float get_slot_consumer_fill_frac(uint slot) {
     if (output_type_switch_in_progress) return -1.0f;
 

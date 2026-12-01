@@ -436,7 +436,7 @@ static void i2s_ring_dma_arm(audio_i2s_instance_t *inst) {
     restore_interrupts(save);
 }
 
-I2S_TIME_CRITICAL
+__attribute__((noinline))
 static void i2s_ring_dma_stop(audio_i2s_instance_t *inst) {
 #if !PICO_RP2350
     // Break the chain loop before aborting so the reload cannot re-arm the
@@ -1110,7 +1110,7 @@ int8_t audio_i2s_get_clock_master_index(void) {
 // enabled flag), then clear the flag: a parked SM re-raises it every cycle.
 // Disabled slots leave admission/fade/underrun accounting; only the
 // synchronized start (enable_sync_prepare) brings them back.
-void __time_critical_func(audio_i2s_extclk_stop)(void) {
+void audio_i2s_extclk_stop(void) {
     uint32_t save = save_and_disable_interrupts();
     for (uint i = 0; i < i2s_instance_count; i++) {
         audio_i2s_instance_t *inst = i2s_instances[i];
@@ -1129,7 +1129,7 @@ void __time_critical_func(audio_i2s_extclk_stop)(void) {
 
 // Read-and-clear; only extclk SMs raise PIO irqs on this block. Stops them
 // first (audio_i2s_extclk_stop) so one slip reads once until the restart.
-bool __time_critical_func(audio_i2s_extclk_framing_slipped)(void) {
+bool audio_i2s_extclk_framing_slipped(void) {
     bool slipped = false;
     for (uint8_t idx = 0; idx < 3; idx++) {
         if (i2s_extclk_pio_program_offset[idx] < 0) continue;
