@@ -290,22 +290,31 @@ uint8_t __not_in_flash_func(active_input_channel_count)(void) {
 #if PICO_RP2350
 // RTA taps run before finalization because the ADAT-mode conversion
 // overwrites the float rows. Not inlined: one RAM copy serves all three callers.
+// The delay runs on the S24 data (rows in ADAT mode, since ADAT reads them).
 uint8_t __noinline DSP_TIME_CRITICAL output_pairs_meter_finalize(int first_pair, int n_pairs,
                                                       int32_t *const *stage,
-                                                      bool finalize_s24, uint32_t n) {
+                                                      bool finalize_s24, uint32_t n,
+                                                      uint32_t delay_widx) {
     float pk[NUM_SPDIF_INSTANCES * 2];
     uint8_t silent = 0;
     int first = first_pair * 2;
     int end = first + n_pairs * 2;
+    bool dly = any_delay_active;
     for (int out = first; out < end; out++) {
         rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], n);
-        if (finalize_s24)
+        if (finalize_s24) {
             pk[out] = output_block_to_s24_inplace(buf_out[out], n);
+            if (dly)
+                delay24_run(out, (delay_s24_t *)buf_out[out], 1, delay_widx, n,
+                            matrix_mixer.outputs[out].enabled);
+        }
     }
     for (int p = 0; p < n_pairs; p++) {
         int l = first + p * 2;
         int r = l + 1;
-        if (!matrix_mixer.outputs[l].enabled && !matrix_mixer.outputs[r].enabled) {
+        bool en_l = matrix_mixer.outputs[l].enabled;
+        bool en_r = matrix_mixer.outputs[r].enabled;
+        if (!en_l && !en_r) {
             memset(stage[p], 0, n * 8);
             silent |= (uint8_t)(1u << (first_pair + p));
             // Nothing from a disabled pair reaches a slot, so its meters read silence.
@@ -314,6 +323,10 @@ uint8_t __noinline DSP_TIME_CRITICAL output_pairs_meter_finalize(int first_pair,
             output_pair_interleave_s24(stage[p], buf_out[l], buf_out[r], n);
         } else {
             output_pair_convert_interleave(stage[p], buf_out[l], buf_out[r], n, &pk[l]);
+        }
+        if (dly && !finalize_s24) {
+            delay24_run(l, stage[p], 2, delay_widx, n, en_l);
+            delay24_run(r, stage[p] + 1, 2, delay_widx, n, en_r);
         }
     }
     for (int out = first; out < end; out++) {
@@ -692,20 +705,13 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // link group spans both cores (limiter.h).
         limiter_process_outputs(0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count, 0);
 
-        // Core 0: Delay for outputs 0-1
-        if (any_delay_active) {
-            for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
-                delay_run_output(out, buf_out[out], delay_write_idx, sample_count,
-                                 matrix_mixer.outputs[out].enabled);
-            }
-        }
-
         // PDM is inactive in EQ_WORKER mode
         global_status.peaks[CH_OUT_SUB] = 0;
 
-        // Core 0: meter + finalize S/PDIF pair 0 (outputs 0-1).
+        // Core 0: meter + finalize + delay S/PDIF pair 0 (outputs 0-1).
         int32_t *const stage0[1] = { slot_stage[0] };
-        slot_silent = output_pairs_meter_finalize(0, 1, stage0, finalize_s24, sample_count);
+        slot_silent = output_pairs_meter_finalize(0, 1, stage0, finalize_s24, sample_count,
+                                                  delay_write_idx);
 
         // Wait for Core 1 (EQ + delay + S/PDIF for outputs 2-7)
         while (!core1_eq_work.work_done) {
@@ -803,38 +809,47 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // Output limiter, post-gain and ahead of the delay lines (limiter.h).
         limiter_process_outputs(0, NUM_OUTPUT_CHANNELS - 1, buf_out, sample_count, 0);
 
-        // Delay
-        if (any_delay_active) {
-            for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
-                delay_run_output(out, buf_out[out], delay_write_idx, sample_count,
-                                 matrix_mixer.outputs[out].enabled);
-            }
-            delay_write_idx = (delay_write_idx + sample_count) & MAX_DELAY_MASK;
-        }
-
-        // Meter + finalize all S/PDIF pairs (outputs 0-7).
+        // Meter + finalize + delay all S/PDIF pairs (outputs 0-7).
+        uint32_t widx = delay_write_idx;
         int32_t *const stage_all[NUM_SPDIF_INSTANCES] = {
             slot_stage[0], slot_stage[1], slot_stage[2], slot_stage[3] };
         slot_silent = output_pairs_meter_finalize(0, NUM_SPDIF_INSTANCES, stage_all,
-                                    finalize_s24, sample_count);
+                                    finalize_s24, sample_count, widx);
 
 #if ENABLE_SUB
-        if (matrix_mixer.outputs[NUM_OUTPUT_CHANNELS-1].enabled) {
-            float peak_sub = block_peak_abs(buf_out[NUM_OUTPUT_CHANNELS-1], sample_count);
+        int sub = NUM_OUTPUT_CHANNELS - 1;
+        if (matrix_mixer.outputs[sub].enabled) {
+            float peak_sub = block_peak_abs(buf_out[sub], sample_count);
             global_status.peaks[CH_OUT_SUB] = (uint16_t)(fminf(1.0f, peak_sub) * 32767.0f);
             if (peak_sub > CLIP_THRESH_F) global_status.clip_flags |= (1u << CH_OUT_SUB);
-            rta_tap(RTA_TAP_OUTPUT, NUM_OUTPUT_CHANNELS - 1, buf_out[NUM_OUTPUT_CHANNELS-1], sample_count);
-            if (rings_admit) {
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)sub, buf_out[sub], sample_count);
+            if (any_delay_active && channel_delay_samples[sub] > 0) {
+                // Delay the Q14 value PDM uses (q28 >> 14), so its input stays bit-exact.
+                delay_s24_t *q = (delay_s24_t *)buf_out[sub];
                 for (uint32_t i = 0; i < sample_count; i++) {
-                    float x = fmaxf(-1.0f, fminf(1.0f, buf_out[NUM_OUTPUT_CHANNELS-1][i]));
+                    float x = fmaxf(-1.0f, fminf(1.0f, buf_out[sub][i]));
+                    q[i] = (int32_t)(x * pdm_scale) >> 14;
+                }
+                delay24_run(sub, q, 1, widx, sample_count, true);
+                if (rings_admit) {
+                    for (uint32_t i = 0; i < sample_count; i++)
+                        pdm_push_sample(q[i] * 16384, false);
+                }
+            } else if (rings_admit) {
+                for (uint32_t i = 0; i < sample_count; i++) {
+                    float x = fmaxf(-1.0f, fminf(1.0f, buf_out[sub][i]));
                     int32_t pdm_sample_q28 = (int32_t)(x * pdm_scale);
                     pdm_push_sample(pdm_sample_q28, false);
                 }
             }
         } else {
             global_status.peaks[CH_OUT_SUB] = 0;
+            if (any_delay_active)
+                delay24_run(sub, (delay_s24_t *)buf_out[sub], 1, widx, sample_count, false);
         }
 #endif
+        if (any_delay_active)
+            delay_write_idx = (widx + sample_count) & MAX_DELAY_MASK;
     }
     limiter_packet_end(sample_count);
 
@@ -1097,14 +1112,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // link group spans both cores (limiter.h).
         limiter_process_outputs(0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count, 0);
 
-        // Core 0: Delay for outputs 0-1
-        if (any_delay_active) {
-            for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
-                delay_run_output(out, buf_out[out], delay_write_idx, sample_count,
-                                 matrix_mixer.outputs[out].enabled);
-            }
-        }
-
         // Core 0: Peaks for outputs 0..CORE1_EQ_FIRST_OUTPUT-1
         for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
             int32_t peak = 0;
@@ -1129,6 +1136,12 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                     out_ptr[i*2]   = q28_to_s24(buf_out[0][i]);
                     out_ptr[i*2+1] = q28_to_s24(buf_out[1][i]);
                 }
+            }
+            // Delay on the S24 slot data; a disabled output only parks its line.
+            if (any_delay_active) {
+                for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++)
+                    delay24_run(out, slot_stage[0] + out, 2, delay_write_idx, sample_count,
+                                matrix_mixer.outputs[out].enabled);
             }
         }
 
@@ -1227,15 +1240,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // Output limiter, post-gain and ahead of the delay lines (limiter.h).
         limiter_process_outputs(0, NUM_OUTPUT_CHANNELS - 1, buf_out, sample_count, 0);
 
-        // Delay (all outputs use same base write index)
-        if (any_delay_active) {
-            for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
-                delay_run_output(out, buf_out[out], saved_delay_write_idx, sample_count,
-                                 matrix_mixer.outputs[out].enabled);
-            }
-            delay_write_idx = (saved_delay_write_idx + sample_count) & MAX_DELAY_MASK;
-        }
-
         // Peaks for all SPDIF outputs
         for (int out = 0; out < NUM_SPDIF_INSTANCES * 2; out++) {
             int32_t peak = 0;
@@ -1252,14 +1256,21 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (int pair = 0; pair < NUM_SPDIF_INSTANCES; pair++) {
             int left_ch = pair * 2;
             int right_ch = pair * 2 + 1;
-            if (!matrix_mixer.outputs[left_ch].enabled && !matrix_mixer.outputs[right_ch].enabled) {
-                memset(slot_stage[pair], 0, sample_count * 8);
-                continue;
-            }
+            bool en_l = matrix_mixer.outputs[left_ch].enabled;
+            bool en_r = matrix_mixer.outputs[right_ch].enabled;
             int32_t *out_ptr = slot_stage[pair];
-            for (uint32_t i = 0; i < sample_count; i++) {
-                out_ptr[i*2]   = q28_to_s24(buf_out[left_ch][i]);
-                out_ptr[i*2+1] = q28_to_s24(buf_out[right_ch][i]);
+            if (!en_l && !en_r) {
+                memset(out_ptr, 0, sample_count * 8);
+            } else {
+                for (uint32_t i = 0; i < sample_count; i++) {
+                    out_ptr[i*2]   = q28_to_s24(buf_out[left_ch][i]);
+                    out_ptr[i*2+1] = q28_to_s24(buf_out[right_ch][i]);
+                }
+            }
+            // All outputs share one base write index; disabled outputs only park.
+            if (any_delay_active) {
+                delay24_run(left_ch, out_ptr, 2, saved_delay_write_idx, sample_count, en_l);
+                delay24_run(right_ch, out_ptr + 1, 2, saved_delay_write_idx, sample_count, en_r);
             }
         }
 
@@ -1274,15 +1285,30 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             global_status.peaks[CH_OUT_SUB] = peak_to_meter_q28(peak_sub);
             if (peak_sub > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << CH_OUT_SUB);
             rta_tap(RTA_TAP_OUTPUT, (uint8_t)pdm_out, buf_out[pdm_out], sample_count);
-            if (rings_admit) {
+            if (any_delay_active && channel_delay_samples[pdm_out] > 0) {
+                // Delay the Q14 value PDM uses (sample >> 14), so its input stays bit-exact.
+                int32_t *q = buf_out[pdm_out];
+                for (uint32_t i = 0; i < sample_count; i++)
+                    q[i] >>= 14;
+                delay24_run(pdm_out, q, 1, saved_delay_write_idx, sample_count, true);
+                if (rings_admit) {
+                    for (uint32_t i = 0; i < sample_count; i++)
+                        pdm_push_sample(q[i] * 16384, false);
+                }
+            } else if (rings_admit) {
                 for (uint32_t i = 0; i < sample_count; i++) {
                     pdm_push_sample(buf_out[pdm_out][i], false);
                 }
             }
         } else {
             global_status.peaks[CH_OUT_SUB] = 0;
+            if (any_delay_active)
+                delay24_run(pdm_out, buf_out[pdm_out], 1, saved_delay_write_idx, sample_count,
+                            false);
         }
 #endif
+        if (any_delay_active)
+            delay_write_idx = (saved_delay_write_idx + sample_count) & MAX_DELAY_MASK;
     }
     limiter_packet_end(sample_count);
 
@@ -1305,7 +1331,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 
 #if PICO_RP2350
     // ADAT bulk output tap: in finalize_s24 mode buf_out[0..7] hold in-place
-    // S24 for every pipeline variant here (see output_s24.h), and pushing
+    // delayed S24 for every pipeline variant here (see output_s24.h), and pushing
     // AFTER the slot writes keeps the ADAT ring lead bounded by the slot-0
     // fill; see adat_output.c.  The snapshot gate keeps the push and the
     // conversion mode consistent within the packet.

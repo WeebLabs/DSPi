@@ -6,11 +6,11 @@
 // Two modes, chosen once per packet from the ADAT-active snapshot (both cores
 // use the same snapshot via core1_eq_work.finalize_s24):
 //
-// ADAT active: after the last float consumer (EQ/gain, loudness, delay, peak
+// ADAT active: after the last float consumer (EQ/gain, loudness, peak
 // metering), each output channel row of buf_out is converted IN PLACE to a
-// clamped 24-bit sample held in an int32.  The slot interleave and the ADAT
-// encoder both read this integer form, so the clamp/scale runs exactly once
-// per sample per channel instead of once per consumer.
+// clamped 24-bit sample held in an int32, then delayed in place.  The slot
+// interleave and the ADAT encoder both read this integer form, so the
+// clamp/scale runs exactly once per sample per channel.
 //
 // ADAT inactive: the staging pass is skipped and each slot pair is converted
 // and interleaved in one fused pass (the rows stay float), avoiding the

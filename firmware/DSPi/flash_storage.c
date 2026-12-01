@@ -4590,13 +4590,7 @@ uint8_t preset_load(uint8_t slot) {
     // previous preset's delay lines bleeds through — e.g. switching from
     // a 40ms delay to 0ms would replay ~40ms of old audio as the write
     // index wraps past the old data.
-    extern
-#if PICO_RP2350
-    float delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#else
-    int32_t delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#endif
-    memset(delay_lines, 0, sizeof(delay_lines));
+    delay_lines_clear();
     limiter_reset_all();   // its lookahead rings are delay lines too
 
     // Transition Core 1 mode to match the new output enable state

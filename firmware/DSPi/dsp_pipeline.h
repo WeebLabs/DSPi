@@ -13,46 +13,34 @@ extern uint16_t peq_qp_x512[NUM_CHANNELS][MAX_BANDS];
 extern float channel_delays_ms[NUM_CHANNELS];
 extern bool channel_bypassed[NUM_CHANNELS];  // true if all bands in channel are flat
 
-// Delay Lines — all 9 output channels on both platforms
-// RP2350: float, 2048-sample ring (42 ms at 48 kHz)
-// RP2040: int32_t, 1024-sample ring (21 ms at 48 kHz)
+// Delay lines: all output channels on both platforms. Each holds the final
+// signed 24-bit integer (S24, or Q14 PDM for the sub), split into an int16
+// high plane and a uint8 low plane so every access stays aligned on M0+.
 #define NUM_DELAY_CHANNELS NUM_OUTPUT_CHANNELS
-#if PICO_RP2350
-extern float delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#else
-extern int32_t delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#endif
+extern int16_t delay_hi[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
+extern uint8_t delay_lo[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
 extern uint32_t delay_write_idx;
 extern int32_t channel_delay_samples[NUM_DELAY_CHANNELS];
 extern bool any_delay_active;  // True if any channel has non-zero delay
 extern bool delay_parked[NUM_DELAY_CHANNELS];
 
-#if PICO_RP2350
-typedef float delay_sample_t;
-#else
-typedef int32_t delay_sample_t;
-#endif
+// may_alias: on RP2350 the delay also runs on float rows finalized in place.
+typedef int32_t delay_s24_t __attribute__((may_alias));
 
-// One packet of output delay. A disabled output zeroes its line once, then skips:
-// zeros written per packet would not do, a later longer delay reads older slots.
-static inline __attribute__((always_inline))
-void delay_run_output(int out, delay_sample_t *dst, uint32_t widx, uint32_t n, bool enabled) {
-    int32_t dly = channel_delay_samples[out];
-    if (dly <= 0) return;
-    delay_sample_t *dline = delay_lines[out];
-    if (!enabled) {
-        if (!delay_parked[out]) {
-            memset(dline, 0, sizeof(delay_lines[0]));
-            delay_parked[out] = true;
-        }
-        return;
-    }
-    delay_parked[out] = false;
-    for (uint32_t i = 0; i < n; i++) {
-        dline[widx] = dst[i];
-        dst[i] = dline[(widx - dly) & MAX_DELAY_MASK];
-        widx = (widx + 1) & MAX_DELAY_MASK;
-    }
+static inline void delay_lines_clear(void) {
+    memset(delay_hi, 0, sizeof(delay_hi));
+    memset(delay_lo, 0, sizeof(delay_lo));
+}
+
+void delay24_apply(int out, delay_s24_t *dst, uint32_t stride, uint32_t widx, uint32_t n,
+                   bool enabled);
+
+// One packet of output delay on n 24-bit ints, stride 1 (row) or 2 (interleaved pair).
+// The zero-delay test is inline so undelayed outputs cost no call.
+static inline void delay24_run(int out, delay_s24_t *dst, uint32_t stride, uint32_t widx,
+                               uint32_t n, bool enabled) {
+    if (channel_delay_samples[out] > 0)
+        delay24_apply(out, dst, stride, widx, n, enabled);
 }
 
 // API

@@ -49,14 +49,9 @@ uint16_t peq_qp_x512[NUM_CHANNELS][MAX_BANDS];
 float channel_delays_ms[NUM_CHANNELS] = {0};  // All 11 channels initialized to 0
 bool channel_bypassed[NUM_CHANNELS];
 
-// Delay Line State (all output channels on both platforms)
-// RP2350: float, 170ms max delay (8192 samples), 9 channels
-// RP2040: int32_t, 50ms software cap (4096 samples hardware), 5 channels
-#if PICO_RP2350
-float delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#else
-int32_t delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#endif
+// Delay line state: packed S24 planes, see dsp_pipeline.h.
+int16_t delay_hi[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
+uint8_t delay_lo[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
 uint32_t delay_write_idx = 0;
 int32_t channel_delay_samples[NUM_DELAY_CHANNELS] = {0};
 bool any_delay_active = false;
@@ -370,6 +365,57 @@ void dsp_init_default_filters() {
     // Crossover bands default-init.  Writes wire-band-index (XOVER_BAND_BASE + i)
     // into each recipe's `band` field; see crossover_filters_spec.md.
     xover_init_default_filters();
+}
+
+// One wrap-free run of the packed delay; the read slot sits roff samples from
+// the write slot, so both planes need only one moving pointer each.
+static inline __attribute__((always_inline))
+void delay24_seg(delay_s24_t *dst, uint32_t stride, uint32_t seg, int16_t *hw, uint8_t *lw,
+                 int32_t roff) {
+    delay_s24_t *end = dst + seg * stride;
+    do {
+        int32_t s = *dst;
+        *hw = (int16_t)(s >> 8);
+        *lw = (uint8_t)s;
+        *dst = hw[roff] * 256 + lw[roff];
+        hw++;
+        lw++;
+        dst += stride;
+    } while (dst != end);
+}
+
+// A disabled output zeroes its line once, then skips: zeros written per packet
+// would not do, a later longer delay reads older slots. Values must fit 24 bits.
+// Runs in segments where neither index wraps, so the inner loop needs no mask.
+void __noinline DSP_TIME_CRITICAL delay24_apply(int out, delay_s24_t *dst, uint32_t stride,
+                                                uint32_t widx, uint32_t n, bool enabled) {
+    int32_t dly = channel_delay_samples[out];
+    if (dly <= 0) return;
+    int16_t *hi = delay_hi[out];
+    uint8_t *lo = delay_lo[out];
+    if (!enabled) {
+        if (!delay_parked[out]) {
+            memset(hi, 0, sizeof(delay_hi[0]));
+            memset(lo, 0, sizeof(delay_lo[0]));
+            delay_parked[out] = true;
+        }
+        return;
+    }
+    delay_parked[out] = false;
+    uint32_t ridx = (widx - (uint32_t)dly) & MAX_DELAY_MASK;
+    while (n) {
+        uint32_t seg = MAX_DELAY_SAMPLES - (widx > ridx ? widx : ridx);
+        if (seg > n) seg = n;
+        n -= seg;
+        int32_t roff = (int32_t)ridx - (int32_t)widx;
+        if (stride == 2)
+            delay24_seg(dst, 2, seg, hi + widx, lo + widx, roff);
+        else
+            delay24_seg(dst, 1, seg, hi + widx, lo + widx, roff);
+        dst += seg * stride;
+        widx = (widx + seg) & MAX_DELAY_MASK;
+        ridx = (ridx + seg) & MAX_DELAY_MASK;
+    }
 }
 
 void dsp_update_delay_samples(float sample_rate) {

@@ -102,7 +102,7 @@ extern volatile uint32_t nominal_feedback_10_14;
 // DELAY CONFIGURATION
 // Per-platform maximum delay line length.  RP2040 has 264 KB SRAM total; under
 // the XIP-with-hot-RAM layout the delay arrays (NUM_DELAY_CHANNELS ×
-// MAX_DELAY_SAMPLES × 4 bytes) still compete with the RAM-resident hot text and
+// MAX_DELAY_SAMPLES × 3 bytes, packed S24) still compete with the RAM-resident hot text and
 // heap.  Keep RP2040 at 21 ms; RP2350 has ample SRAM for the longer window.
 #if PICO_RP2350
 #define MAX_DELAY_SAMPLES 2048   // 42 ms at 48 kHz

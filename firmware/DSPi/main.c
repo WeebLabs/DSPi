@@ -3118,13 +3118,7 @@ int main(void) {
                 spatial_update_pending = true;
 
                 // Zero delay lines to prevent stale audio bleed-through
-                extern
-#if PICO_RP2350
-                float delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#else
-                int32_t delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
-#endif
-                memset(delay_lines, 0, sizeof(delay_lines));
+                delay_lines_clear();
                 limiter_reset_all();
 
                 // Transition Core 1 mode to match new output enable state

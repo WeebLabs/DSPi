@@ -695,19 +695,12 @@ static void __not_in_flash_func(eq_worker_loop)() {
         limiter_process_outputs(CORE1_EQ_FIRST_OUTPUT, CORE1_EQ_LAST_OUTPUT,
                                 buf_out, sample_count, 1);
 
-        // Delay for Core 1 outputs
-        if (any_delay_active) {
-            for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
-                delay_run_output(out, buf_out[out], core1_eq_work.delay_write_idx, sample_count,
-                                 matrix_mixer.outputs[out].enabled);
-            }
-        }
-
-        // Meter + finalize pairs 1-3 (outputs 2-7), using Core 0's
+        // Meter + finalize + delay pairs 1-3 (outputs 2-7), using Core 0's
         // per-packet finalize mode snapshot so both cores agree.
         core1_eq_work.silent_pairs = output_pairs_meter_finalize(CORE1_EQ_FIRST_OUTPUT / 2, 3,
                                     core1_eq_work.spdif_out,
-                                    core1_eq_work.finalize_s24 != 0, sample_count);
+                                    core1_eq_work.finalize_s24 != 0, sample_count,
+                                    core1_eq_work.delay_write_idx);
 
         uint32_t work_end = time_us_32();
 
@@ -872,14 +865,6 @@ static void __not_in_flash_func(eq_worker_loop)() {
         limiter_process_outputs(CORE1_EQ_FIRST_OUTPUT, CORE1_EQ_LAST_OUTPUT,
                                 buf_out, sample_count, 1);
 
-        // Delay for Core 1 outputs
-        if (any_delay_active) {
-            for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
-                delay_run_output(out, buf_out[out], core1_eq_work.delay_write_idx, sample_count,
-                                 matrix_mixer.outputs[out].enabled);
-            }
-        }
-
         // Peak metering for Core 1 outputs
         for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
             int32_t peak = 0;
@@ -905,6 +890,13 @@ static void __not_in_flash_func(eq_worker_loop)() {
                     out_ptr[i*2]   = q28_to_s24(buf_out[left_out][i]);
                     out_ptr[i*2+1] = q28_to_s24(buf_out[right_out][i]);
                 }
+            }
+            // Delay on the S24 slot data; a disabled output only parks its line.
+            if (any_delay_active) {
+                for (int out = left_out; out <= right_out; out++)
+                    delay24_run(out, out_ptr + (out - left_out), 2,
+                                core1_eq_work.delay_write_idx, sample_count,
+                                matrix_mixer.outputs[out].enabled);
             }
         }
 
