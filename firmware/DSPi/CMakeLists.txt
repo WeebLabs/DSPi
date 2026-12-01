@@ -346,6 +346,9 @@ target_compile_definitions(DSPi PRIVATE
     # RP2040 mem_ops ROM shims (memset/memcpy wraps) go to RAM; called from core 1
     # and per-block paths. No effect on RP2350 (compiler mem ops; see linker script).
     PICO_MEM_IN_RAM=1
+    # No allocator is linked (no malloc or _sbrk in the image), so crt0 reserves no
+    # .heap. Anything that starts calling malloc must restore a reservation here.
+    PICO_HEAP_SIZE=0
 )
 
 target_link_libraries(DSPi
