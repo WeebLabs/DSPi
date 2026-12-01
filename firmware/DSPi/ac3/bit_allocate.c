@@ -24,6 +24,7 @@
  */
 
 #include <inttypes.h>
+#include <string.h>
 
 #include "a52.h"
 #include "a52_internal.h"
@@ -100,6 +101,29 @@ static const int8_t latab[256] = {
       0,   0,   0,   0
 };
 
+static const int slowgain[4] = {0x540, 0x4d8, 0x478, 0x410};
+static const int dbpbtab[4]  = {0xc00, 0x500, 0x300, 0x100};
+static const int floortab[8] = {0x910, 0x950, 0x990, 0x9d0,
+			       0xa10, 0xa90, 0xb10, 0x1400};
+
+void a52_bit_allocate_tables_load (a52_tables_t * tab)
+{
+    memcpy (tab->baptab, baptab, sizeof (tab->baptab));
+    memcpy (tab->bndtab, bndtab, sizeof (tab->bndtab));
+    memcpy (tab->latab, latab, sizeof (tab->latab));
+    memcpy (tab->slowgain, slowgain, sizeof (tab->slowgain));
+    memcpy (tab->dbpbtab, dbpbtab, sizeof (tab->dbpbtab));
+    memcpy (tab->floortab, floortab, sizeof (tab->floortab));
+    tab->hth_fscod = 0xff;
+}
+
+void a52_bit_allocate_hth_load (a52_tables_t * tab, int fscod)
+{
+    _Static_assert (sizeof (tab->hth) == sizeof (hthtab[0]), "hth row");
+    memcpy (tab->hth, hthtab[fscod], sizeof (tab->hth));
+    tab->hth_fscod = fscod;
+}
+
 #define UPDATE_LEAK() 		\
 do {				\
     fastleak += fdecay;		\
@@ -126,11 +150,10 @@ void a52_bit_allocate (a52_state_t * state, ba_t * ba, int bndstart,
 		       int start, int end, int fastleak, int slowleak,
 		       expbap_t * expbap)
 {
-    static const int slowgain[4] = {0x540, 0x4d8, 0x478, 0x410};
-    static const int dbpbtab[4]  = {0xc00, 0x500, 0x300, 0x100};
-    static const int floortab[8] = {0x910, 0x950, 0x990, 0x9d0,
-			      0xa10, 0xa90, 0xb10, 0x1400};
-
+    const a52_tables_t * tab = state->tab;
+    const int8_t * baptab = tab->baptab;
+    const int8_t * latab = tab->latab;
+    const int * bndtab = tab->bndtab;
     int i, j;
     uint8_t * exp;
     int8_t * bap;
@@ -144,15 +167,15 @@ void a52_bit_allocate (a52_state_t * state, ba_t * ba, int bndstart,
     fdecay = (63 + 20 * ((state->bai >> 7) & 3)) >> halfrate;	/* fdcycod */
     fgain = 128 + 128 * (ba->bai & 7);				/* fgaincod */
     sdecay = (15 + 2 * (state->bai >> 9)) >> halfrate;		/* sdcycod */
-    sgain = slowgain[(state->bai >> 5) & 3];			/* sgaincod */
-    dbknee = dbpbtab[(state->bai >> 3) & 3];			/* dbpbcod */
-    hth = hthtab[state->fscod];
+    sgain = tab->slowgain[(state->bai >> 5) & 3];			/* sgaincod */
+    dbknee = tab->dbpbtab[(state->bai >> 3) & 3];			/* dbpbcod */
+    hth = tab->hth;
     /*
      * if there is no delta bit allocation, make deltba point to an area
      * known to contain zeroes. baptab+156 here.
      */
     deltba = (ba->deltbae == DELTA_BIT_NONE) ? baptab + 156 : ba->deltba;
-    floor = floortab[state->bai & 7];				/* floorcod */
+    floor = tab->floortab[state->bai & 7];				/* floorcod */
     snroffset = 960 - 64 * state->csnroffst - 4 * (ba->bai >> 3) + floor;
     floor >>= 5;
 

@@ -188,16 +188,22 @@ void spdif_input_bitstream_service(void) {
     decode_floor_want = decode_floor_step(decode_floor_want, &fin);
     uint32_t now = time_us_32();
     if (decoding) {
-        DTS_PROF_XIP_CLEAR();
-        DTS_PROF_XIP_T(DTS_PROF_XIP_DUE);
-        DTS_PROF_T(t_due);
-        int blocks = codec_stream_decode_due(&codec_stream);
-        DTS_PROF_ADD(blocks ? DTS_PROF_DECODE_DUE : DTS_PROF_DECODE_IDLE, t_due, (uint32_t)blocks);
-        DTS_PROF_XIP_ADD(DTS_PROF_XIP_DUE);
-        (void)blocks;
-        uint32_t end = time_us_32();
-        decode_busy_us += end - now;
-        DTS_PROF_METER(end - now);
+        // Most passes find nothing due: those skip the call and add nothing to the meter.
+        uint32_t end = now;
+        if (!codec_stream_idle(&codec_stream)) {
+            DTS_PROF_IRQ_HOOK(1);
+            DTS_PROF_XIP_CLEAR();
+            DTS_PROF_XIP_T(DTS_PROF_XIP_DUE);
+            DTS_PROF_T(t_due);
+            int blocks = codec_stream_decode_due(&codec_stream);
+            DTS_PROF_ADD(blocks ? DTS_PROF_DECODE_DUE : DTS_PROF_DECODE_IDLE, t_due, (uint32_t)blocks);
+            DTS_PROF_XIP_ADD(DTS_PROF_XIP_DUE);
+            DTS_PROF_IRQ_HOOK(0);
+            (void)blocks;
+            end = time_us_32();
+            decode_busy_us += end - now;
+            DTS_PROF_METER(end - now);
+        }
         if (end - decode_window_start_us >= 1000000u) {
             uint32_t pct = decode_busy_us / 10000u;
             spdif_decode_cpu_pct = (uint8_t)(pct > 100u ? 100u : pct);
@@ -533,16 +539,6 @@ uint32_t spdif_input_poll(void) {
     if (need > max_subframes) need = max_subframes;
     need &= ~1u;  // Round down to stereo pairs
 
-    // Apply preamp and fill buf_l/buf_r
-#if PICO_RP2350
-    float preamp_l = global_preamp_linear[0];
-    float preamp_r = global_preamp_linear[1];
-    const float inv_2147483648 = 1.0f / 2147483648.0f;
-#else
-    int32_t preamp_l = global_preamp_mul[0];
-    int32_t preamp_r = global_preamp_mul[1];
-#endif
-
     // IEC 61937 burst or channel-status non-audio bit: zero-fill, because a
     // bitstream played as PCM is full-scale noise on every output.  The mute
     // is a mask on the raw word, not a branch, so -O3 cannot unswitch the
@@ -552,9 +548,42 @@ uint32_t spdif_input_poll(void) {
     uint32_t got = 0;
     uint32_t sample_idx = 0;
 #if PICO_RP2350
+    // Apply preamp and fill buf_l/buf_r (codec_stream_rx); main-loop only, so
+    // the decode flag holds for the whole poll.
+    const float preamp_l = global_preamp_linear[0];
+    const float preamp_r = global_preamp_linear[1];
+    const bool decoding = spdif_decode_active;
     const uint32_t pos_base = codec_stream.pos;   // carrier frame index of sample 0
     DTS_PROF_T(t_cap);
-#endif
+
+    while (got < need) {
+        uint32_t *buf;
+        uint32_t n = spdif_rx_read_fifo_live(&buf, need - got);
+        if (n == 0) break;  // Underrun or wrap boundary
+        sample_idx = codec_stream_rx(&codec_stream, &bs_det, buf, n, pos_base, sample_idx,
+                                     buf_l, buf_r, preamp_l, preamp_r, na_mask, decoding);
+        got += n;
+    }
+
+    // Decoded AC-3 or DTS replaces the masked carrier samples: L/R in
+    // buf_l/buf_r, C LFE Ls Rs in the extended rows, each with its own input
+    // preamp.  The read position advances either way so anchors stay valid.
+    if (decoding) {
+        DTS_PROF_ADD(DTS_PROF_CAPTURE, t_cap, sample_idx);
+        DTS_PROF_T(t_drain);
+        float *const dst[DECODE_CH_COUNT] = { buf_l, buf_r, buf_in_ext[0], buf_in_ext[1],
+                                              buf_in_ext[2], buf_in_ext[3] };
+        float gain[DECODE_CH_COUNT];
+        for (int ch = 0; ch < DECODE_CH_COUNT; ch++) gain[ch] = global_preamp_linear[ch];
+        codec_stream_drain(&codec_stream, sample_idx, dst, gain);
+        DTS_PROF_ADD(DTS_PROF_DRAIN, t_drain, sample_idx);
+    } else {
+        codec_stream_skip(&codec_stream, sample_idx);
+    }
+#else
+    // Apply preamp and fill buf_l/buf_r
+    int32_t preamp_l = global_preamp_mul[0];
+    int32_t preamp_r = global_preamp_mul[1];
 
     while (got < need) {
         uint32_t *buf;
@@ -563,13 +592,8 @@ uint32_t spdif_input_poll(void) {
 
         for (uint32_t i = 0; i + 1 < n; i += 2) {
             bool was_holding = bs_det.hold != 0;
-#if PICO_RP2350
-            codec_stream_feed(&codec_stream, &bs_det, buf[i], pos_base + sample_idx);
-            bool holding = codec_stream_feed(&codec_stream, &bs_det, buf[i + 1], pos_base + sample_idx);
-#else
             iec61937_feed(&bs_det, buf[i]);
             bool holding = iec61937_feed(&bs_det, buf[i + 1]);
-#endif
             uint32_t keep = holding ? 0u : na_mask;
             // A preamble or DTS CD sync that straddles two frames leaves its
             // first word in the frame already converted; zero that one too.
@@ -584,11 +608,6 @@ uint32_t spdif_input_poll(void) {
             int32_t raw_l = (int32_t)(((buf[i]     & 0x0FFFFFF0u) << 4) & keep);
             int32_t raw_r = (int32_t)(((buf[i + 1] & 0x0FFFFFF0u) << 4) & keep);
 
-#if PICO_RP2350
-            // Float: int32 full-scale → [-1.0, 1.0] with preamp
-            buf_l[sample_idx] = (float)raw_l * inv_2147483648 * preamp_l;
-            buf_r[sample_idx] = (float)raw_r * inv_2147483648 * preamp_r;
-#else
             // Q28: int32 full-scale >> 2 -> Q28, then apply preamp.
             // Matches the RP2040 USB 24-bit path (net 24-bit sample << 6),
             // so the later Q28 -> int24 output shift preserves unity gain.
@@ -596,27 +615,9 @@ uint32_t spdif_input_poll(void) {
             int32_t q28_r = raw_r >> 2;
             buf_l[sample_idx] = fast_mul_q28(q28_l, preamp_l);
             buf_r[sample_idx] = fast_mul_q28(q28_r, preamp_r);
-#endif
             sample_idx++;
         }
         got += n;
-    }
-
-#if PICO_RP2350
-    // Decoded AC-3 or DTS replaces the masked carrier samples: L/R in
-    // buf_l/buf_r, C LFE Ls Rs in the extended rows, each with its own input
-    // preamp.  The read position advances either way so anchors stay valid.
-    if (spdif_decode_active) {
-        DTS_PROF_ADD(DTS_PROF_CAPTURE, t_cap, sample_idx);
-        DTS_PROF_T(t_drain);
-        float *const dst[DECODE_CH_COUNT] = { buf_l, buf_r, buf_in_ext[0], buf_in_ext[1],
-                                              buf_in_ext[2], buf_in_ext[3] };
-        float gain[DECODE_CH_COUNT];
-        for (int ch = 0; ch < DECODE_CH_COUNT; ch++) gain[ch] = global_preamp_linear[ch];
-        codec_stream_drain(&codec_stream, sample_idx, dst, gain);
-        DTS_PROF_ADD(DTS_PROF_DRAIN, t_drain, sample_idx);
-    } else {
-        codec_stream_skip(&codec_stream, sample_idx);
     }
 #endif
 

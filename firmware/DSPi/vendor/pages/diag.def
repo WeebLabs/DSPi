@@ -60,9 +60,11 @@ VC_CMD(0x61, AC3_BENCH_RESULT, diag_ac3_bench_result_get, VC_NONE,
        NONE, 48, 0, 0, 0, 0, "Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings")
 // DTS stage profiler (dts_prof.h): totals since boot or DTS_PROF_RESET; a DTS bench run resets them.
 VC_CMD(0x62, DTS_PROF, diag_dts_prof_get, VC_NONE,
-       INDEX, 24, 0, 0, 0, 0, "DTS stage wValue, +0x100 for the last bench run's copy: u64 cycles, u32 calls, u32 units, u32 min, u32 max")
+       INDEX, 40, 0, 0, 0, 0, "Stage wValue, +0x100 for the bench copy: u64 cycles, u32 calls, units, min, max, u64 handler cycles, u32 XIP acc, hit")
 VC_CMD(0x63, DTS_PROF_INFO, diag_dts_prof_info_get, VC_NONE,
-       INDEX, 52, 0, 0, 0, 0, "wValue 0 live, 1 bench copy: u32 stages, u32 clk_sys Hz, XIP acc/hit x3, u32 meter us, u64 bench cycles, u32 frames, u32 min sum")
+       INDEX, 64, 0, 0, 0, 0, "wValue 0 live, 1 bench copy: u32 stages, clk_sys Hz, XIP acc/hit x3, meter us, u64 bench cycles, u32 frames, min sum, u64 handler cycles, u32 handler count")
 VC_CMD(0x64, DTS_PROF_RESET, VC_NONE, diag_dts_prof_reset_set,
        NONE, 0, 0, 0, 0, 0, "Zero the live DTS stage totals")
+VC_CMD(0x65, DTS_PROF_IRQ, diag_dts_prof_irq_get, VC_NONE,
+       INDEX, 8, 0, 0, 0, 0, "Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows")
 #endif

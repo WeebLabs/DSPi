@@ -5,6 +5,7 @@
 
 #include "ac3_decoder.h"
 #include <string.h>
+#include <stddef.h>
 #include <math.h>
 
 // Dialnorm field -> gain that brings dialogue to -31 dBFS: 10^((n - 31) / 20),
@@ -23,8 +24,9 @@ static level_t drc_half(level_t range, void *data) {
 #define AC3_REQUEST_FLAGS   (A52_3F2R | A52_LFE)
 
 void ac3_decoder_init(Ac3Decoder *d) {
-    memset(d, 0, sizeof(*d));
-    a52_init_static(&d->state, d->overlap);
+    // a52_init_static() overwrites every table, so the memset stops short of them.
+    memset(d, 0, offsetof(Ac3Decoder, tables));
+    a52_init_static(&d->state, d->overlap, &d->tables);
     d->drc_mode = 1;
     d->dialnorm_apply = false;
 }

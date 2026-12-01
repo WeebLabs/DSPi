@@ -240,9 +240,52 @@ static void dct3_lee(dts_real_t *x, dts_real_t *t, int n, const dts_real_t *tw) 
     for (int m = 0; m < h; m++) { dts_real_t g = t[m], v = t[h + m] * tw[m]; x[m] = g + v; x[n - 1 - m] = g - v; }
 }
 
-static double check_dct(double *matrix_worst, int *lee_bad) {
+// Reference for dca_dct4_16: the same arithmetic as loops over arrays; the
+// straight-line kernel must match it bit for bit.
+static void dct4_loops(const dts_real_t *x, dts_real_t *X) {
+    static const uint8_t bitrev[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+    const dts_real_t *pc = dca_dct4_pre, *ps = dca_dct4_pre + 8;
+    const dts_real_t *qc = dca_dct4_post, *qs = dca_dct4_post + 8;
+    const dts_real_t r = (dts_real_t)0.70710678118654752440;
+    dts_real_t re[8], im[8];
+    int j, g;
+    for (j = 0; j < 8; j++) {
+        dts_real_t a = x[2 * j], b = x[15 - 2 * j];
+        re[j] = a * pc[j] + b * ps[j];
+        im[j] = b * pc[j] - a * ps[j];
+    }
+    for (j = 0; j < 4; j++) {
+        dts_real_t dr = re[j] - re[j + 4], di = im[j] - im[j + 4];
+        re[j] += re[j + 4]; im[j] += im[j + 4]; re[j + 4] = dr; im[j + 4] = di;
+    }
+    {
+        dts_real_t dr = re[5], di = im[5];
+        re[5] = (dr + di) * r; im[5] = (di - dr) * r;
+        dr = re[6]; re[6] = im[6]; im[6] = -dr;
+        dr = re[7]; di = im[7];
+        re[7] = (di - dr) * r; im[7] = -(dr + di) * r;
+    }
+    for (g = 0; g < 8; g += 4)
+        for (j = 0; j < 2; j++) {
+            dts_real_t dr = re[g + j] - re[g + j + 2], di = im[g + j] - im[g + j + 2];
+            re[g + j] += re[g + j + 2]; im[g + j] += im[g + j + 2];
+            re[g + j + 2] = j ? di : dr; im[g + j + 2] = j ? -dr : di;
+        }
+    for (g = 0; g < 8; g += 2) {
+        dts_real_t dr = re[g] - re[g + 1], di = im[g] - im[g + 1];
+        re[g] += re[g + 1]; im[g] += im[g + 1]; re[g + 1] = dr; im[g + 1] = di;
+    }
+    for (j = 0; j < 8; j++) {
+        dts_real_t tr = re[bitrev[j]], ti = im[bitrev[j]];
+        X[2 * j] = tr * qc[j] + ti * qs[j];
+        X[15 - 2 * j] = tr * qs[j] - ti * qc[j];
+    }
+}
+
+static double check_dct(double *matrix_worst, int *lee_bad, int *dct4_bad) {
     double worst = 0, mworst = 0;
     *lee_bad = 0;
+    *dct4_bad = 0;
     for (int trial = 0; trial < 2032; trial++) {
         dts_real_t a[16], b[16], t[16], A[16];
         long double l1a = 0, l1b = 0;
@@ -254,7 +297,14 @@ static double check_dct(double *matrix_worst, int *lee_bad) {
         }
         dts_real_t B[16], L[16];
         for (int i = 0; i < 16; i++) B[i] = L[i] = b[i];
-        dca_dct4_16(a, A, t, t + 8);
+        dts_real_t A4[16], Aa[16];
+        dca_dct4_16(a, A);
+        dct4_loops(a, A4);
+        *dct4_bad += memcmp(A, A4, sizeof A) != 0;
+        // In place, as x and X may alias
+        memcpy(Aa, a, sizeof Aa);
+        dca_dct4_16(Aa, Aa);
+        *dct4_bad += memcmp(Aa, A4, sizeof Aa) != 0;
         dca_dct3_16(B);
         dct3_lee(L, t, 16, dca_dct3_tw);
         *lee_bad += memcmp(B, L, sizeof B) != 0;
@@ -284,6 +334,39 @@ static double check_dct(double *matrix_worst, int *lee_bad) {
     return worst;
 }
 #endif
+
+// Reference for dca_lfe_interpolation_fir: stock's loop on the flash tables,
+// matched bit for bit on both filters, zero runs included for signed zeros.
+static void lfe_ref(int sel, int ndeci, const dts_real_t *in, dts_real_t *out) {
+    int factor = sel == 1 ? 128 : 64, n = 0;
+    const dts_real_t *c = sel == 1 ? lfe_fir_128 : lfe_fir_64;
+    for (int d = 0; d < ndeci; d++)
+        for (int k = 0; k < factor; k++) {
+            dts_real_t t = 0.0;
+            for (int j = 0; j < 512 / factor; j++) t += in[d - j] * c[k + j * factor];
+            out[n++] = t * (dts_real_t)(1.0 / 8388608.0);
+        }
+}
+
+static int check_lfe(int *outputs) {
+    static dca_state_t st;
+    int bad = 0;
+    *outputs = 0;
+    for (int trial = 0; trial < 600; trial++) {
+        int sel = (trial % 3 == 0) ? 1 : 2, nd = 2 * sel;
+        dts_real_t in[DCA_LFE_HIST + DCA_LFE_CUR], a[256], b[256];
+        for (int i = 0; i < DCA_LFE_HIST + DCA_LFE_CUR; i++) {
+            int r = (int)(rnd() % 256) - 128;
+            if (trial % 5 == 1 || (trial % 5 == 2 && (rnd() & 1))) r = 0;
+            in[i] = (dts_real_t)r * (dts_real_t)(0.035 * (1 + rnd() % 1000));
+        }
+        lfe_ref(sel, nd, in + DCA_LFE_HIST, a);
+        dca_lfe_interpolation_fir(&st, sel, nd, in + DCA_LFE_HIST, b);
+        bad += memcmp(a, b, sizeof a) != 0;
+        *outputs += 256;
+    }
+    return bad;
+}
 
 // The bit reader in every packing against a reference bit list: random
 // get/peek sequences, zeros past the readable words, overrun only there.
@@ -365,14 +448,18 @@ static int cmd_tables(void) {
     printf("tables: bit reader %d mismatches (400 random streams, all packings)\n", rbad);
     int dbad = 0;
 #ifndef DTS_STOCK_COMPAT
-    int lbad;
-    double mw, w = check_dct(&mw, &lbad);
-    dbad = w > 16.0 || lbad;
+    int lbad, d4bad;
+    double mw, w = check_dct(&mw, &lbad, &d4bad);
+    dbad = w > 16.0 || lbad || d4bad;
     printf("tables: fast DCT worst error %.2f epsilon x input L1, stock's matrix %.2f "
            "(limit 16, 2032 inputs)\n", w, mw);
     printf("tables: DCT-III %d of 2032 outputs differ from the recursive form\n", lbad);
+    printf("tables: DCT-IV %d of 4064 transforms (2032 inputs, out of place and in place) differ from the looped form\n", d4bad);
 #endif
-    return (bad || hbad || qbad || rbad || dbad) ? 1 : 0;
+    int lfe_n, lfe_bad = check_lfe(&lfe_n);
+    printf("tables: LFE interpolation %d of 600 calls differ from stock's loop (%d outputs, both filters)\n",
+           lfe_bad, lfe_n);
+    return (bad || hbad || qbad || rbad || dbad || lfe_bad) ? 1 : 0;
 }
 
 static int cmd_bench(int argc, char **argv) {

@@ -145,7 +145,7 @@ static VcResult diag_wirecap_rate_set(VcCtx *c) {
 #ifdef DSPI_AC3_BENCH
 static VcResult diag_ac3_bench_run_set(VcCtx *c) {
     uint8_t codec = vc_in_u8(c, 0);
-    if (codec > AC3_BENCH_CODEC_DTS) return VC_ERR_VALUE;
+    if (codec > AC3_BENCH_CODEC_AC3_LIVE) return VC_ERR_VALUE;
     ac3_bench_request(vc_in_u32(c, 1), codec);
     return VC_OK;
 }
@@ -173,6 +173,10 @@ static VcResult diag_dts_prof_get(VcCtx *c) {
     vc_out_u32(c, 12, st->units);
     vc_out_u32(c, 16, st->calls ? st->min : 0);
     vc_out_u32(c, 20, st->max);
+    vc_out_u32(c, 24, (uint32_t)st->irq);
+    vc_out_u32(c, 28, (uint32_t)(st->irq >> 32));
+    vc_out_u32(c, 32, st->xacc);
+    vc_out_u32(c, 36, st->xhit);
     return VC_OK;
 }
 
@@ -190,6 +194,18 @@ static VcResult diag_dts_prof_info_get(VcCtx *c) {
     vc_out_u32(c, 40, (uint32_t)(p->bench_frame_cycles >> 32));
     vc_out_u32(c, 44, p->bench_frames);
     vc_out_u32(c, 48, p->bench_min_sum);
+    vc_out_u32(c, 52, (uint32_t)p->irq_cyc);
+    vc_out_u32(c, 56, (uint32_t)(p->irq_cyc >> 32));
+    vc_out_u32(c, 60, p->irq_n);
+    return VC_OK;
+}
+
+static VcResult diag_dts_prof_irq_get(VcCtx *c) {
+    const DtsProf *p = (c->addr & 0x100) ? &dts_prof_bench : &dts_prof;
+    uint16_t v = c->addr & 0xFF;
+    if (v >= sizeof(p->vec_n) / sizeof(p->vec_n[0]) || (c->addr & ~0x1FFu)) return VC_ERR_ADDRESS;
+    vc_out_u32(c, 0, p->vec_cyc[v]);
+    vc_out_u32(c, 4, p->vec_n[v]);
     return VC_OK;
 }
 _Static_assert(DTS_PROF_XIP_WINDOWS == 3, "DIAG.DTS_PROF_INFO carries three XIP windows");

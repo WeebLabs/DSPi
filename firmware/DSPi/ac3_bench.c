@@ -40,22 +40,37 @@ void ac3_bench_get(Ac3BenchResult *out) {
     memcpy(out, &result, sizeof(*out));
 }
 
+// A live run waits here for the stream layer's next CRC-checked frame.
+static volatile uint8_t grab_want, grab_have;
+static uint32_t grab_len;
+
+void ac3_bench_grab(const uint8_t *buf, uint32_t len) {
+    if (!grab_want || len > sizeof(frame_buf)) return;
+    memcpy(frame_buf, buf, len);
+    grab_len = len;
+    grab_want = 0;
+    grab_have = 1;
+}
+
 void ac3_bench_service(void) {
     uint32_t passes = requested_passes;
     if (!passes) return;
+    bool live = requested_codec == AC3_BENCH_CODEC_AC3_LIVE;
+    if (live && !grab_have) { grab_want = 1; return; }
     requested_passes = 0;
+    grab_have = 0;
     bool dts = requested_codec == AC3_BENCH_CODEC_DTS;
 
     memset(&result, 0, sizeof(result));
     result.state = 1;
-    result.codec = dts ? AC3_BENCH_CODEC_DTS : AC3_BENCH_CODEC_AC3;
+    result.codec = requested_codec;
     result.blocks_per_frame = dts ? DTS_BLOCKS_PER_FRAME : AC3_BLOCKS_PER_FRAME;
     result.frame_samples = dts ? DTS_FRAME_SAMPLES : AC3_FRAME_SAMPLES;
     // 1 = kernels, 2 = kernels + block parser (AC-3) or header parsers (DTS)
     result.ram_hot = dts ? DSPI_DTS_RAM_HOT : DSPI_AC3_RAM_HOT;
-    result.frame_count = dts ? DTS_BENCH_FRAME_COUNT : AC3_BENCH_FRAME_COUNT;
+    result.frame_count = live ? 1 : dts ? DTS_BENCH_FRAME_COUNT : AC3_BENCH_FRAME_COUNT;
     result.passes = passes;
-    result.expected = dts ? DTS_BENCH_CHECKSUM : AC3_BENCH_CHECKSUM;
+    result.expected = live ? 0 : dts ? DTS_BENCH_CHECKSUM : AC3_BENCH_CHECKSUM;
     result.sys_clk_hz = clock_get_hz(clk_sys);
     result.min_frame_us = 0xFFFFFFFFu;
 
@@ -64,11 +79,10 @@ void ac3_bench_service(void) {
     // pass only (decoder history makes later passes differ from the host's).
     static float inter[DECODE_BLOCK_SAMPLES * DECODE_CH_COUNT];
     uint32_t sum = 2166136261u;
-    static uint32_t frame_min[DTS_BENCH_FRAME_COUNT];
-    if (dts) {
-        dts_prof_reset();
-        for (int f = 0; f < DTS_BENCH_FRAME_COUNT; f++) frame_min[f] = 0xFFFFFFFFu;
-    }
+    static uint32_t frame_min[16];
+    _Static_assert(DTS_BENCH_FRAME_COUNT <= 16 && AC3_BENCH_FRAME_COUNT <= 16, "frame_min");
+    dts_prof_reset();
+    for (int f = 0; f < 16; f++) frame_min[f] = 0xFFFFFFFFu;
 
     uint32_t t_run0 = time_us_32();
     for (uint32_t p = 0; p < passes; p++) {
@@ -77,10 +91,13 @@ void ac3_bench_service(void) {
         const uint8_t *src = dts ? dts_bench_frames : ac3_bench_frames;
         bool checksum_pass = (p == 0);
         for (int f = 0; f < result.frame_count; f++) {
-            uint32_t len = dts ? dts_bench_frame_len[f] : ac3_bench_frame_len[f];
-            memcpy(frame_buf, src, len);
-            src += len;
+            if (!live) {
+                uint32_t len = dts ? dts_bench_frame_len[f] : ac3_bench_frame_len[f];
+                memcpy(frame_buf, src, len);
+                src += len;
+            }
 
+            DTS_PROF_IRQ_HOOK(1);
             DTS_PROF_XIP_CLEAR();
             uint32_t c0 = dts_prof_now();
             uint32_t t0 = time_us_32();
@@ -92,18 +109,22 @@ void ac3_bench_service(void) {
                 DTS_PROF_ADD(DTS_PROF_STREAM_CHECK, t_check, 1);
                 bad = bad || dts_decoder_frame_begin(&dec.dts, frame_buf);
             } else {
+                AC3_PROF_VMARK(m);
                 bad = ac3_decoder_frame_begin(&dec.ac3, frame_buf);
+                AC3_PROF_VLAP(m, AC3_PROF_FRAME, 1);
             }
-            if (bad) { result.errors++; continue; }
+            if (bad) { DTS_PROF_IRQ_HOOK(0); result.errors++; continue; }
             uint32_t t1 = time_us_32();
             result.header_us += t1 - t0;
             for (int b = 0; b < result.blocks_per_frame; b++) {
                 uint32_t tb = time_us_32();
+                AC3_PROF_VMARK(mb);
                 int err = dts ? dts_decoder_block(&dec.dts, &bench_block)
                               : ac3_decoder_block(&dec.ac3, &bench_block);
+                if (!dts) AC3_PROF_VLAP(mb, AC3_PROF_BLOCK, 1);
                 if (err) { result.errors++; break; }
                 result.block_us += time_us_32() - tb;
-                if (checksum_pass) {
+                if (checksum_pass && !live) {
                     for (int ch = 0; ch < DECODE_CH_COUNT; ch++) {
                         int row = dts ? dts_decoder_channel_row(&dec.dts, ch)
                                       : ac3_decoder_channel_row(&dec.ac3, ch);
@@ -115,7 +136,8 @@ void ac3_bench_service(void) {
             }
             uint32_t frame_us = time_us_32() - t0;
             uint32_t frame_cyc = dts_prof_now() - c0;
-            if (dts && p > 0) {
+            DTS_PROF_IRQ_HOOK(0);
+            if (p > 0) {
                 dts_prof.bench_frame_cycles += frame_cyc;
                 dts_prof.bench_frames++;
                 if (frame_cyc < frame_min[f]) frame_min[f] = frame_cyc;
@@ -125,11 +147,9 @@ void ac3_bench_service(void) {
         }
     }
     result.total_us = time_us_32() - t_run0;
-    if (dts) {
-        for (int f = 0; f < DTS_BENCH_FRAME_COUNT; f++)
-            if (frame_min[f] != 0xFFFFFFFFu) dts_prof.bench_min_sum += frame_min[f];
-        dts_prof_bench = dts_prof;
-    }
+    for (int f = 0; f < 16; f++)
+        if (frame_min[f] != 0xFFFFFFFFu) dts_prof.bench_min_sum += frame_min[f];
+    dts_prof_bench = dts_prof;
     result.checksum = sum;
     result.checksum_ok = (sum == result.expected) ? 1 : 0;
     result.state = 2;

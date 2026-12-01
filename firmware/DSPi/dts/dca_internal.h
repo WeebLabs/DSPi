@@ -141,6 +141,19 @@ typedef struct dca_state_s {
 
     dts_real_t subband_fir_hist[DCA_PRIM_CHANNELS_MAX][512];
     dts_real_t subband_fir_noidea[DCA_PRIM_CHANNELS_MAX][32];  /* stock's [64], low half */
+
+#ifndef DTS_STOCK_COMPAT
+    /* The selected QMF filter's rows, copied from flash on a filter change */
+    dts_real_t qmf_fir_ram[16][16][4];
+#endif
+    /* The selected LFE filter as [output phase][tap], 8 or 4 taps per phase */
+    dts_real_t lfe_fir_ram[512];
+
+    /* Which filter each RAM table above holds, 0 none; init zeroes them so
+     * the first use after a decoder start reloads (qmf.c).  Kept last: an
+     * earlier field shifts the QMF history, and the FIR is layout-sensitive. */
+    uint8_t qmf_fir_loaded;         /* QMF filter + 1 */
+    uint8_t lfe_fir_loaded;         /* LFE decimation select, 1 or 2 */
 } dca_state_t;
 
 typedef struct {
@@ -161,9 +174,10 @@ int dca_block (dca_state_t * state, dts_real_t (*rows)[256]);
 
 /* qmf.c */
 void dca_dct3_16 (dts_real_t * x);
-void dca_dct4_16 (const dts_real_t * x, dts_real_t * X, dts_real_t * re, dts_real_t * im);
+void dca_dct4_16 (const dts_real_t * x, dts_real_t * X);
 void dca_qmf_32_subbands (dca_state_t * state, int chans, dts_real_t * samples);
-void dca_lfe_interpolation_fir (int nDecimationSelect, int nNumDeciSample,
+void dca_lfe_interpolation_fir (dca_state_t * state,
+                                int nDecimationSelect, int nNumDeciSample,
                                 const dts_real_t * samples_in,
                                 dts_real_t * samples_out);
 

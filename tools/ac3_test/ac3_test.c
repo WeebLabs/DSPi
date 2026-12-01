@@ -129,10 +129,7 @@ extern const float *test_tables_window(void);
 
 static int cmd_tables(void) {
     // The tables are static in imdct.c; re-include the header here to read them.
-    #define sample_t float
-    typedef struct complex_s { sample_t real; sample_t imag; } complex_t;
     #include "../../firmware/DSPi/ac3/imdct_tables.h"
-    #undef sample_t
     int bad = 0;
     double local[256], sum = 0;
     for (int i = 0; i < 256; i++) {
@@ -167,6 +164,14 @@ static int cmd_tables(void) {
         if (post2[i].real != (float)cos((M_PI / 128) * (i + 0.5))) bad++;
         if (post2[i].imag != (float)sin((M_PI / 128) * (i + 0.5))) bad++;
     }
+    // The decoder reads the RAM copies made at init; they must equal the source.
+    ac3_decoder_init(&g_dec);
+    const a52_tables_t *t = &g_dec.tables;
+    if (memcmp(t->pre1, pre1, sizeof pre1) || memcmp(t->post1, post1, sizeof post1) ||
+        memcmp(t->window, a52_imdct_window, sizeof a52_imdct_window) ||
+        memcmp(t->roots32, roots32, sizeof roots32) ||
+        memcmp(t->roots64, roots64, sizeof roots64) || memcmp(t->roots128, roots128, sizeof roots128) ||
+        memcmp(t->fftorder, fftorder, sizeof fftorder)) bad++;
     printf("tables: %d mismatching entries\n", bad);
     return bad ? 1 : 0;
 }

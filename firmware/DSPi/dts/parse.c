@@ -788,7 +788,7 @@ static int dca_subsubframe (dca_state_t * state, dts_real_t (*rows)[256])
     /* Generate LFE samples for this subsubframe FIXME!!! */
     if (state->lfe)
     {
-        dca_lfe_interpolation_fir (state->lfe, 2 * state->lfe,
+        dca_lfe_interpolation_fir (state, state->lfe, 2 * state->lfe,
                                    state->lfe_data + DCA_LFE_HIST +
                                    2 * state->lfe * subsubframe,
                                    rows[state->prim_channels]);

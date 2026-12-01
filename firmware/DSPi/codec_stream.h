@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include "iec61937.h"
 #include "decode_block.h"
 #include "ac3/ac3_decoder.h"
@@ -126,6 +127,53 @@ static inline bool codec_stream_feed(CodecStream *s, Iec61937Detector *d,
     return hold;
 }
 
+// codec_stream_feed() over up to `pairs` stereo frames with the detector in
+// SCAN, its state in registers.  Stops before a frame with a Pa/Pb or DTS CD
+// sync match and leaves a capture's last word to codec_stream_feed(), so no
+// event can fall inside.  Returns the frames fed.  RAM-placed in the firmware.
+uint32_t codec_stream_feed_run(CodecStream *s, Iec61937Detector *d, const uint32_t *buf,
+                               uint32_t pairs);
+
+// The S/PDIF poll's receive loop over one FIFO read: n words (an odd last one
+// is dropped), L/R written from frame idx, the next idx returned.  While
+// decoding, the drain overwrites every frame this poll writes, so frames the
+// run takes skip the PCM conversion.
+static inline __attribute__((always_inline))
+uint32_t codec_stream_rx(CodecStream *s, Iec61937Detector *d, const uint32_t *buf, uint32_t n,
+                         uint32_t pos_base, uint32_t idx, float *buf_l, float *buf_r,
+                         float preamp_l, float preamp_r, uint32_t na_mask, bool decoding) {
+    const float inv_2147483648 = 1.0f / 2147483648.0f;
+    // Folded into the phase test so -O3 cannot unswitch the loop on it.
+    const uint32_t no_run = decoding ? 0u : 0xFFu;
+    uint32_t i = 0;
+    while (i + 1 < n) {
+        if ((d->phase | no_run) == IEC61937_PHASE_SCAN) {
+            uint32_t k = codec_stream_feed_run(s, d, buf + i, (n - i) / 2u);
+            i += 2u * k;
+            idx += k;
+            if (i + 1 >= n) break;
+        }
+        bool was_holding = d->hold != 0;
+        codec_stream_feed(s, d, buf[i], pos_base + idx);
+        bool holding = codec_stream_feed(s, d, buf[i + 1], pos_base + idx);
+        uint32_t keep = holding ? 0u : na_mask;
+        // A preamble or DTS CD sync that straddles two frames leaves its
+        // first word in the frame already converted; zero that one too.
+        if (__builtin_expect(holding && !was_holding, 0) && idx > 0) {
+            buf_l[idx - 1] = 0;
+            buf_r[idx - 1] = 0;
+        }
+        // 24-bit audio in bits 27:4 (VUCP above), shifted to int32 full scale.
+        int32_t raw_l = (int32_t)(((buf[i]     & 0x0FFFFFF0u) << 4) & keep);
+        int32_t raw_r = (int32_t)(((buf[i + 1] & 0x0FFFFFF0u) << 4) & keep);
+        buf_l[idx] = (float)raw_l * inv_2147483648 * preamp_l;
+        buf_r[idx] = (float)raw_r * inv_2147483648 * preamp_r;
+        idx++;
+        i += 2;
+    }
+    return idx;
+}
+
 // Write n frames at the read position into six channel buffers (DSPi order):
 // decoded samples scaled by gain where a valid block covers them, else zero.
 // A frame that starts early cuts the previous frame's blocks at its start.
@@ -139,6 +187,51 @@ static inline void codec_stream_skip(CodecStream *s, uint32_t n) { s->pos += n; 
 // so this and codec_stream_drain() must never interrupt each other.  Returns
 // blocks decoded.  Flash-resident.
 int codec_stream_decode_due(CodecStream *s);
+
+// Earliest-anchored ready slot, or -1.
+static inline int codec_stream_earliest_ready(const CodecStream *s) {
+    int best = -1;
+    for (int i = 0; i < CODEC_STREAM_SLOTS; i++) {
+        if (!s->slot[i].ready) continue;
+        if (best < 0 || (int32_t)(s->slot[i].anchor - s->slot[best].anchor) < 0) best = i;
+    }
+    return best;
+}
+
+static inline uint32_t codec_stream_slot_start(const CodecStream *s, int i) {
+    return s->slot[i].anchor + codec_desc[s->slot[i].codec].delay;
+}
+
+// The decoders share one state, so a frame of the other codec, queued, still
+// arriving or awaiting DTS CD confirmation, that starts at or before sk ends
+// the current frame there.  Waiting longer could keep both slots busy.
+static inline bool codec_stream_other_codec_cuts(const CodecStream *s, uint8_t codec, uint32_t sk) {
+    for (int i = 0; i < CODEC_STREAM_SLOTS; i++) {
+        const CodecStreamSlot *c = &s->slot[i];
+        if (i == s->dec_slot || c->codec == codec) continue;
+        if (!(c->ready || c->held || (s->cap_left && i == s->cap_slot))) continue;
+        if ((int32_t)(codec_stream_slot_start(s, i) - sk) <= 0) return true;
+    }
+    return false;
+}
+
+// True only when codec_stream_decode_due() would return 0 and change nothing
+// (it mirrors that function's first tests), so the caller may skip the call.
+static inline bool codec_stream_idle(const CodecStream *s) {
+    const uint32_t due = s->pos + CODEC_STREAM_LEAD;
+    if (s->dec_slot < 0) {
+        int best = codec_stream_earliest_ready(s);
+        if (best < 0) return true;
+        uint32_t s0 = codec_stream_slot_start(s, best);
+        uint32_t frame_samples =
+            (uint32_t)codec_desc[s->slot[best].codec].blocks_per_frame * DECODE_BLOCK_SAMPLES;
+        return (int32_t)(s0 + frame_samples - s->pos) > 0 && (int32_t)(s0 - due) > 0;
+    }
+    const CodecStreamSlot *sl = &s->slot[s->dec_slot];
+    const CodecDesc *cd = &codec_desc[sl->codec];
+    uint32_t sk = sl->anchor + cd->delay + (uint32_t)s->next_block * DECODE_BLOCK_SAMPLES;
+    return !codec_stream_other_codec_cuts(s, sl->codec, sk) && (int32_t)(sk - due) > 0;
+}
 
 // Codec of the frame being decoded or last decoded, CODEC_NONE after a reset.
 static inline uint8_t codec_stream_codec(const CodecStream *s) { return s->dec_codec; }

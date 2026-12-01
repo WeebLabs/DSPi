@@ -1,10 +1,11 @@
 /*
  * ac3_decoder.h; DSPi wrapper around the ported liba52 AC-3 decoder.
  *
- * Static-state float decoder: one Ac3Decoder holds the state and the IMDCT
- * overlap (about 10.6 KB), nothing is allocated.  Each block decodes into a
- * caller-owned Ac3Block of six 256-sample rows, six blocks per frame, full
- * scale = 1.0.  See Documentation/Features/ac3_dts_decoding_plan.md.
+ * Static-state float decoder: one Ac3Decoder holds the state, the IMDCT
+ * overlap and RAM copies of the hot tables (about 19 KB), nothing is
+ * allocated.  Each block decodes into a caller-owned Ac3Block of six
+ * 256-sample rows, six blocks per frame, full scale = 1.0.
+ * See Documentation/Features/ac3_dts_decoding_plan.md.
  */
 
 #ifndef AC3_DECODER_H
@@ -42,6 +43,7 @@ typedef struct {
     uint8_t drc_mode;     // 0 off, 1 as sent (default), 2 half the gain change in dB
     bool  dialnorm_apply; // scale by 10^((dialnorm - 31) / 20); default off here,
                           // the firmware sets it from ac3_config every frame
+    a52_tables_t tables;  // filled by ac3_decoder_init(), read through state.tab
 } Ac3Decoder;
 
 void ac3_decoder_init(Ac3Decoder *d);

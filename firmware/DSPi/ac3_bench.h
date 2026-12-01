@@ -15,6 +15,7 @@
 // Codec selector, byte 0 of DIAG.AC3_BENCH_RUN.
 #define AC3_BENCH_CODEC_AC3  0
 #define AC3_BENCH_CODEC_DTS  1
+#define AC3_BENCH_CODEC_AC3_LIVE 2   // the next live AC-3 frame, captured after its CRC
 
 typedef struct __attribute__((packed)) {
     uint8_t  state;         // 0 idle, 1 requested, 2 done
@@ -42,5 +43,7 @@ void ac3_bench_request(uint32_t passes, uint8_t codec);
 // Main loop: runs a requested bench to completion (blocks the loop).
 void ac3_bench_service(void);
 void ac3_bench_get(Ac3BenchResult *out);
+// Stream layer hook: copies a CRC-checked live AC-3 frame when a live run waits for one.
+void ac3_bench_grab(const uint8_t *buf, uint32_t len);
 
 #endif // AC3_BENCH_H

@@ -36,6 +36,26 @@ enum {
     DTS_PROF_DECODE_IDLE,    // codec_stream_decode_due calls that decoded nothing
     DTS_PROF_DRAIN,          // codec_stream_drain (units: frames)
     DTS_PROF_CAPTURE,        // poll's receive loop while decoding: detector, capture, masked PCM
+    AC3_PROF_CHECK,          // stream layer: byte order fix and syncinfo
+    AC3_PROF_CRC,            // a52_crc over the frame
+    AC3_PROF_FRAME,          // ac3_decoder_frame_begin: a52_frame, DRC and dialnorm setup
+    AC3_PROF_SIDE,           // block side info up to the exponents (blksw, dynrng, coupling, rematrix flags)
+    AC3_PROF_EXP,            // parse_exponents (units: exponent sets)
+    AC3_PROF_BA_PARAMS,      // bit allocation and delta fields, skip field
+    AC3_PROF_BITALLOC,       // a52_bit_allocate (units: calls)
+    AC3_PROF_DMIX_COEFF,     // a52_downmix_coeff
+    AC3_PROF_MANT,           // coeff_get, full-bandwidth channels (units: channels)
+    AC3_PROF_CPL,            // coeff_get_coupling
+    AC3_PROF_ZERO,           // zero fill above each channel's end mantissa
+    AC3_PROF_REMAT,          // rematrixing (2/0 only)
+    AC3_PROF_LFE,            // LFE mantissas, zero fill and IMDCT
+    AC3_PROF_IMDCT,          // full-bandwidth IMDCTs and a52_downmix (units: transforms)
+    AC3_PROF_IMDCT_PRE,      // nested in LFE and IMDCT: 512-point pre-twiddle (units: transforms)
+    AC3_PROF_IMDCT_FFT,      // nested: 128-point complex IFFT
+    AC3_PROF_IMDCT_POST,     // nested: post-twiddle, window, overlap-add
+    AC3_PROF_IMDCT_256,      // nested: whole 256-point transform (transient blocks)
+    AC3_PROF_BLOCK,          // ac3_decoder_block, inclusive
+    AC3_PROF_ROWMAP,         // stream layer: channel row map after each block
     DTS_PROF_STAGES
 };
 
@@ -51,6 +71,8 @@ typedef struct {
     uint32_t units;
     uint32_t min;
     uint32_t max;
+    uint64_t irq;                 // handler cycles inside (AC-3 laps and windows only)
+    uint32_t xacc, xhit;          // XIP cache deltas inside (AC-3 laps only)
 } DtsProfStage;
 
 // XIP cache counter deltas over three windows; both cores and DMA count.
@@ -66,12 +88,26 @@ typedef struct {
     uint64_t bench_frame_cycles;
     uint32_t bench_frames;
     uint32_t bench_min_sum;
+    uint64_t irq_cyc;             // handler cycles inside decode windows (outermost only)
+    uint32_t irq_n;
+    uint32_t vec_cyc[16 + 52];    // per exception number, inclusive of nesting
+    uint32_t vec_n[16 + 52];
 } DtsProf;
 
 extern DtsProf dts_prof;          // live and bench decodes add here
 extern DtsProf dts_prof_bench;    // copy taken at the end of a DTS bench run
 
 void dts_prof_reset(void);
+
+// Handler time: while hooked, core 0's VTOR points at a table of timing
+// trampolines; nothing may install a handler in between (see dts_prof.c).
+extern volatile uint32_t dts_prof_irq_total;
+void dts_prof_irq_hook(int on);
+
+typedef struct { uint32_t t, irq, xa, xh; } DtsProfMark;
+extern DtsProfMark ac3_prof_m, ac3_prof_mi;
+void ac3_prof_mark(DtsProfMark *m);
+void ac3_prof_lap(DtsProfMark *m, int s, uint32_t n);
 
 static inline __attribute__((always_inline)) uint32_t dts_prof_now(void) {
     return m33_hw->dwt_cyccnt;
@@ -108,6 +144,14 @@ static inline __attribute__((always_inline)) void dts_prof_xip_clear(void) {
                                       dts_prof.xip_hit[w] += xip_ctrl_hw->ctr_hit - _xh##w; } while (0)
 #define DTS_PROF_XIP_CLEAR()     dts_prof_xip_clear()
 #define DTS_PROF_METER(us)       (dts_prof.meter_busy_us += (us))
+#define DTS_PROF_IRQ_HOOK(on)    dts_prof_irq_hook(on)
+// AC-3 laps: an out-of-line RAM call, so flash-resident callers grow little.
+#define AC3_PROF_MARK()          ac3_prof_mark(&ac3_prof_m)
+#define AC3_PROF_LAP(s, n)       ac3_prof_lap(&ac3_prof_m, (s), (n))
+#define AC3_PROF_IMARK()         ac3_prof_mark(&ac3_prof_mi)
+#define AC3_PROF_ILAP(s, n)      ac3_prof_lap(&ac3_prof_mi, (s), (n))
+#define AC3_PROF_VMARK(v)        DtsProfMark v; ac3_prof_mark(&v)
+#define AC3_PROF_VLAP(v, s, n)   ac3_prof_lap(&v, (s), (n))
 
 #else
 
@@ -121,6 +165,13 @@ static inline __attribute__((always_inline)) void dts_prof_xip_clear(void) {
 #define DTS_PROF_XIP_ADD(w)      do { } while (0)
 #define DTS_PROF_XIP_CLEAR()     do { } while (0)
 #define DTS_PROF_METER(us)       do { } while (0)
+#define DTS_PROF_IRQ_HOOK(on)    do { } while (0)
+#define AC3_PROF_MARK()          do { } while (0)
+#define AC3_PROF_LAP(s, n)       do { } while (0)
+#define AC3_PROF_IMARK()         do { } while (0)
+#define AC3_PROF_ILAP(s, n)      do { } while (0)
+#define AC3_PROF_VMARK(v)        do { } while (0)
+#define AC3_PROF_VLAP(v, s, n)   do { } while (0)
 
 #endif
 

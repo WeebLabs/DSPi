@@ -5,6 +5,9 @@
 #include "codec_stream.h"
 #include "ac3_config.h"
 #include "dts_prof.h"
+#if defined(DSPI_AC3_BENCH) && PICO_RP2350
+#include "ac3_bench.h"
+#endif
 #include <string.h>
 
 #if PICO_RP2350
@@ -47,19 +50,32 @@ static void fix_byte_order(uint8_t *buf, uint32_t bytes) {
 
 static int ac3_begin(CodecStream *s, uint8_t *buf, uint16_t bytes, bool raw) {
     (void)raw;
+    AC3_PROF_VMARK(m);
     fix_byte_order(buf, bytes);
     // The sync check alone passes a frame mangled by a FIFO overrun, and
     // liba52 would then unpack it as full-scale noise: insist on the CRCs.
     int flags, sr, br;
     int len = ac3_decoder_frame_info(buf, &flags, &sr, &br);
-    if (len == 0 || len > (int)bytes || a52_crc(buf, len)) return -1;
+    if (len == 0 || len > (int)bytes) return -1;
+    AC3_PROF_VLAP(m, AC3_PROF_CHECK, 1);
+    if (a52_crc(&s->dec->ac3.state, buf, len)) return -1;
+    AC3_PROF_VLAP(m, AC3_PROF_CRC, 1);
+#if defined(DSPI_AC3_BENCH) && PICO_RP2350
+    ac3_bench_grab(buf, (uint32_t)len);
+#endif
     s->dec->ac3.drc_mode = s->drc_mode;
     s->dec->ac3.dialnorm_apply = s->dialnorm_apply;
-    return ac3_decoder_frame_begin(&s->dec->ac3, buf);
+    AC3_PROF_VLAP(m, AC3_PROF_CHECK, 0);
+    int r = ac3_decoder_frame_begin(&s->dec->ac3, buf);
+    AC3_PROF_VLAP(m, AC3_PROF_FRAME, 1);
+    return r;
 }
 
 static int ac3_block(CodecStream *s, DecodeBlock *blk) {
-    return ac3_decoder_block(&s->dec->ac3, (Ac3Block *)blk);
+    AC3_PROF_VMARK(m);
+    int r = ac3_decoder_block(&s->dec->ac3, (Ac3Block *)blk);
+    AC3_PROF_VLAP(m, AC3_PROF_BLOCK, 1);
+    return r;
 }
 
 static int ac3_row(const CodecStream *s, int ch) {
@@ -221,6 +237,38 @@ void codec_stream_capture_event(CodecStream *s, const Iec61937Detector *d,
     start_capture(s, i, s->pending_anchor, bytes, codec, 0, (d->pd + 15u) / 16u);
 }
 
+// Kept out of line: one copy serves every FIFO read of the poll.
+CODEC_STREAM_HOT
+uint32_t codec_stream_feed_run(CodecStream *s, Iec61937Detector *d, const uint32_t *buf,
+                               uint32_t pairs) {
+    uint32_t left = s->cap_left;
+    if (left && pairs > (left - 1u) / 2u) pairs = (left - 1u) / 2u;
+    uint32_t sink;   // payload stores land here while nothing is captured
+    uint8_t *dst = left ? s->frames[s->cap_slot] + s->cap_pos : (uint8_t *)&sink;
+    const uint32_t step = left ? 4u : 0u;
+    uint32_t prev = d->prev, k = 0;
+    for (; k < pairs; k++) {
+        uint32_t w0 = (buf[2 * k] >> 12) & 0xFFFFu, w1 = (buf[2 * k + 1] >> 12) & 0xFFFFu;
+        uint32_t p0 = (prev << 16) | w0;
+        if (p0 == IEC61937_PAPB || p0 == DTSCD_SYNC01) break;
+        uint32_t p1 = (w0 << 16) | w1;
+        if (p1 == IEC61937_PAPB || p1 == DTSCD_SYNC01) break;
+        prev = p1;
+        // Both payload words, first byte first: the pair stored big-endian.
+        uint32_t be = __builtin_bswap32(p1);
+        memcpy(dst, &be, 4);
+        dst += step;
+    }
+    d->prev = prev;
+    d->words += 2u * k;
+    d->hold = d->hold > 2u * k ? d->hold - 2u * k : 0u;
+    if (left) {
+        s->cap_pos = (uint16_t)(s->cap_pos + 4u * k);
+        s->cap_left = (uint16_t)(left - 2u * k);
+    }
+    return k;
+}
+
 CODEC_STREAM_HOT
 void codec_stream_capture_done(CodecStream *s) {
     CodecStreamSlot *sl = &s->slot[s->cap_slot];
@@ -233,11 +281,32 @@ CODEC_STREAM_HOT
 void codec_stream_drain(CodecStream *s, uint32_t n, float *const out[DECODE_CH_COUNT],
                         const float gain[DECODE_CH_COUNT]) {
     const uint32_t pos = s->pos;
-    for (int ch = 0; ch < DECODE_CH_COUNT; ch++)
-        for (uint32_t k = 0; k < n; k++) out[ch][k] = 0.0f;
-    // Blocks never overlap (a frame's begin cuts an older frame's blocks at
-    // its start), so each covered sample is written once more here.
+    // A channel is zeroed first unless the playing blocks cover all n samples
+    // with a row for it, the steady state, where every sample is written once.
     // Positions wrap: offsets are taken relative to pos and compared signed.
+    int32_t cov_lo = (int32_t)n, cov_hi = 0;   // union of the playing blocks
+    uint32_t covered = 0;                      // their samples, summed
+    for (int b = 0; b < CODEC_STREAM_BLOCKS; b++) {
+        const CodecStreamBlock *bk = &s->blk[b];
+        int32_t d0 = (int32_t)(bk->start - pos);
+        int32_t lo = d0 > 0 ? d0 : 0;
+        int32_t hi = d0 + (int32_t)bk->len;
+        if (hi > (int32_t)n) hi = (int32_t)n;
+        if (!bk->valid || lo >= hi) continue;
+        if (lo < cov_lo) cov_lo = lo;
+        if (hi > cov_hi) cov_hi = hi;
+        covered += (uint32_t)(hi - lo);
+    }
+    // Spans inside [0, n) summing to n with union [0, n) leave no gap.
+    bool full = cov_lo == 0 && cov_hi == (int32_t)n && covered == n;
+    for (int ch = 0; ch < DECODE_CH_COUNT; ch++) {
+        bool zero = !full;
+        for (int b = 0; b < CODEC_STREAM_BLOCKS; b++)
+            if (s->blk[b].valid && s->blk[b].row[ch] < 0) zero = true;
+        if (zero) memset(out[ch], 0, n * sizeof(float));
+    }
+    // Blocks never overlap (a frame's begin cuts an older frame's blocks at
+    // its start), so the copy below writes each covered sample once.
     for (int b = 0; b < CODEC_STREAM_BLOCKS; b++) {
         const CodecStreamBlock *bk = &s->blk[b];
         if (!bk->valid) continue;
@@ -284,33 +353,6 @@ static int steal_block(const CodecStream *s, uint8_t codec) {
     return b;
 }
 
-// Earliest-anchored ready slot other than `except`, or -1.
-static int earliest_ready(const CodecStream *s, int except) {
-    int best = -1;
-    for (int i = 0; i < CODEC_STREAM_SLOTS; i++) {
-        if (!s->slot[i].ready || i == except) continue;
-        if (best < 0 || (int32_t)(s->slot[i].anchor - s->slot[best].anchor) < 0) best = i;
-    }
-    return best;
-}
-
-static uint32_t slot_start(const CodecStream *s, int i) {
-    return s->slot[i].anchor + codec_desc[s->slot[i].codec].delay;
-}
-
-// The decoders share one state, so a frame of the other codec, queued, still
-// arriving or awaiting DTS CD confirmation, that starts at or before sk ends
-// the current frame there.  Waiting longer could keep both slots busy.
-static bool other_codec_cuts(const CodecStream *s, uint8_t codec, uint32_t sk) {
-    for (int i = 0; i < CODEC_STREAM_SLOTS; i++) {
-        const CodecStreamSlot *c = &s->slot[i];
-        if (i == s->dec_slot || c->codec == codec) continue;
-        if (!(c->ready || c->held || (s->cap_left && i == s->cap_slot))) continue;
-        if ((int32_t)(slot_start(s, i) - sk) <= 0) return true;
-    }
-    return false;
-}
-
 int codec_stream_decode_due(CodecStream *s) {
     int done = 0;
     uint32_t pos = s->pos;
@@ -318,11 +360,11 @@ int codec_stream_decode_due(CodecStream *s) {
     // A second pass only follows a frame abandoned for a codec change.
     for (int pass = 0; pass < 2; pass++) {
         if (s->dec_slot < 0) {
-            int best = earliest_ready(s, -1);
+            int best = codec_stream_earliest_ready(s);
             if (best < 0) return done;
             CodecStreamSlot *sl = &s->slot[best];
             const CodecDesc *cd = &codec_desc[sl->codec];
-            uint32_t s0 = slot_start(s, best);
+            uint32_t s0 = codec_stream_slot_start(s, best);
             uint32_t frame_samples = (uint32_t)cd->blocks_per_frame * DECODE_BLOCK_SAMPLES;
             if ((int32_t)(s0 + frame_samples - pos) <= 0) {
                 // Whole frame already behind the drain (a long stall): drop it.
@@ -360,7 +402,7 @@ int codec_stream_decode_due(CodecStream *s) {
         const CodecDesc *cd = &codec_desc[sl->codec];
         while (s->dec_slot >= 0 && done < cd->blocks_per_call) {
             uint32_t sk = sl->anchor + cd->delay + (uint32_t)s->next_block * DECODE_BLOCK_SAMPLES;
-            if (other_codec_cuts(s, sl->codec, sk)) {
+            if (codec_stream_other_codec_cuts(s, sl->codec, sk)) {
                 sl->ready = 0;
                 s->dec_slot = -1;
                 s->frames_decoded++;
@@ -391,8 +433,10 @@ int codec_stream_decode_due(CodecStream *s) {
                 bk->start = sk;
                 bk->len = DECODE_BLOCK_SAMPLES;
                 bk->codec = sl->codec;
+                AC3_PROF_VMARK(mr);
                 for (int ch = 0; ch < DECODE_CH_COUNT; ch++)
                     bk->row[ch] = (int8_t)cd->channel_row(s, ch);
+                AC3_PROF_VLAP(mr, AC3_PROF_ROWMAP, 1);
                 bk->valid = 1;
             }
             if (++s->next_block == cd->blocks_per_frame) {

@@ -33,6 +33,7 @@ typedef float sample_t;
 typedef float level_t;
 
 typedef struct a52_state_s a52_state_t;
+typedef struct a52_tables_s a52_tables_t;
 
 #define A52_CHANNEL 0
 #define A52_MONO 1
@@ -52,11 +53,13 @@ typedef struct a52_state_s a52_state_t;
 
 /* delay holds 256 * 6 floats of IMDCT overlap history and must persist
  * across blocks.  a52_block() decodes into samples (256 * 6 floats, LFE row
- * first when present); nothing in samples is read from an earlier block. */
-void a52_init_static (a52_state_t * state, sample_t * delay);
+ * first when present); nothing in samples is read from an earlier block.
+ * tab receives the RAM table copies and must live as long as the state. */
+void a52_init_static (a52_state_t * state, sample_t * delay,
+		      a52_tables_t * tab);
 int a52_syncinfo (const uint8_t * buf, int * flags,
 		  int * sample_rate, int * bit_rate);
-int a52_crc (uint8_t * buf, int len);
+int a52_crc (const a52_state_t * state, uint8_t * buf, int len);
 int a52_frame (a52_state_t * state, const uint8_t * buf, int * flags,
 	       level_t * level, sample_t bias);
 void a52_dynrng (a52_state_t * state,

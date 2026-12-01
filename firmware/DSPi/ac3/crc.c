@@ -23,6 +23,7 @@
  */
 
 #include <inttypes.h>
+#include <string.h>
 
 #include "a52.h"
 #include "a52_internal.h"
@@ -63,7 +64,12 @@ static const uint16_t crc_lut[256] =
     0x8213,0x0216,0x021c,0x8219,0x0208,0x820d,0x8207,0x0202
 };
 
-uint16_t a52_crc16_block(uint8_t * data, uint32_t num_bytes)
+void a52_crc_tables_load (a52_tables_t * tab)
+{
+    memcpy (tab->crc_lut, crc_lut, sizeof (tab->crc_lut));
+}
+
+uint16_t a52_crc16_block(const uint16_t * crc_lut, uint8_t * data, uint32_t num_bytes)
 {
     uint32_t i;
     uint16_t state=0;

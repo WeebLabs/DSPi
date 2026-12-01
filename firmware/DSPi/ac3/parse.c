@@ -29,6 +29,7 @@
 
 #include "a52.h"
 #include "a52_internal.h"
+#include "../dts_prof.h"
 #include "bitstream.h"
 #include "tables.h"
 
@@ -43,13 +44,38 @@ typedef struct {
     int q4_ptr;
 } quantizer_set_t;
 
-/* Replaces a52_init(): the caller owns the state and the 256*6 overlap
- * history, so nothing is allocated at run time. */
-void a52_init_static (a52_state_t * state, sample_t * delay)
+#define TAB_COPY(t, name) memcpy ((t)->name, name, sizeof ((t)->name))
+
+/* Replaces a52_init(): the caller owns the state, the 256*6 overlap
+ * history and the RAM tables, so nothing is allocated at run time. */
+void a52_init_static (a52_state_t * state, sample_t * delay,
+		      a52_tables_t * tab)
 {
     int i;
 
     memset (state, 0, sizeof (*state));
+    _Static_assert (sizeof (tab->q_2_0) == sizeof (q_2_0) &&
+		    sizeof (tab->dither_lut) == sizeof (dither_lut) &&
+		    sizeof (tab->exp_3) == sizeof (exp_3), "RAM table shapes");
+    TAB_COPY (tab, q_1_0);
+    TAB_COPY (tab, q_1_1);
+    TAB_COPY (tab, q_1_2);
+    TAB_COPY (tab, q_2_0);
+    TAB_COPY (tab, q_2_1);
+    TAB_COPY (tab, q_2_2);
+    TAB_COPY (tab, q_3);
+    TAB_COPY (tab, q_4_0);
+    TAB_COPY (tab, q_4_1);
+    TAB_COPY (tab, q_5);
+    TAB_COPY (tab, scale_factor);
+    TAB_COPY (tab, dither_lut);
+    TAB_COPY (tab, exp_1);
+    TAB_COPY (tab, exp_2);
+    TAB_COPY (tab, exp_3);
+    a52_imdct_tables_load (tab);
+    a52_bit_allocate_tables_load (tab);
+    a52_crc_tables_load (tab);
+    state->tab = tab;
     state->delay = delay;
     for (i = 0; i < 256 * 6; i++)
 	state->delay[i] = 0;
@@ -102,11 +128,12 @@ int a52_syncinfo (const uint8_t * buf, int * flags,
     }
 }
 
-int a52_crc (uint8_t * buf, int len)
+int a52_crc (const a52_state_t * state, uint8_t * buf, int len)
 {
     int len58 = ((len>>2) + (len>>4)) << 1;
-    uint16_t crc1 = a52_crc16_block(&(buf[2]), len58-2);
-    uint16_t crc2 = a52_crc16_block(&(buf[len58]), len-len58);
+    const uint16_t * lut = state->tab->crc_lut;
+    uint16_t crc1 = a52_crc16_block(lut, &(buf[2]), len58-2);
+    uint16_t crc2 = a52_crc16_block(lut, &(buf[len58]), len-len58);
     if (crc1 == 0 && crc2 == 0) { return 0; }
     else { return 1; }
 }
@@ -122,6 +149,8 @@ int a52_frame (a52_state_t * state, const uint8_t * buf, int * flags,
     int acmod;
 
     state->fscod = buf[4] >> 6;
+    if (state->tab->hth_fscod != state->fscod)
+	a52_bit_allocate_hth_load (state->tab, state->fscod);
     state->halfrate = halfrate[buf[5] >> 3];
     state->acmod = acmod = buf[6] >> 5;
 
@@ -204,12 +233,13 @@ A52_HOT_BLOCK
 static int parse_exponents (a52_state_t * state, int expstr, int ngrps,
 			    uint8_t exponent, uint8_t * dest)
 {
+    const a52_tables_t * tab = state->tab;
     int exps;
 
     while (ngrps--) {
 	exps = bitstream_get (state, 7);
 
-	exponent += exp_1[exps];
+	exponent += tab->exp_1[exps];
 	if (exponent > 24)
 	    return 1;
 
@@ -223,7 +253,7 @@ static int parse_exponents (a52_state_t * state, int expstr, int ngrps,
 	    *(dest++) = exponent;
 	}
 
-	exponent += exp_2[exps];
+	exponent += tab->exp_2[exps];
 	if (exponent > 24)
 	    return 1;
 
@@ -237,7 +267,7 @@ static int parse_exponents (a52_state_t * state, int expstr, int ngrps,
 	    *(dest++) = exponent;
 	}
 
-	exponent += exp_3[exps];
+	exponent += tab->exp_3[exps];
 	if (exponent > 24)
 	    return 1;
 
@@ -297,7 +327,7 @@ static inline int16_t dither_gen (a52_state_t * state)
 {
     int16_t nstate;
 
-    nstate = dither_lut[state->lfsr_state >> 8] ^ (state->lfsr_state << 8);
+    nstate = state->tab->dither_lut[state->lfsr_state >> 8] ^ (state->lfsr_state << 8);
 	
     state->lfsr_state = (uint16_t) nstate;
 
@@ -311,6 +341,7 @@ static void coeff_get (a52_state_t * state, sample_t * coeff,
 		       expbap_t * expbap, quantizer_set_t * quant,
 		       level_t level, int dither, int end)
 {
+    const a52_tables_t * tab = state->tab;
     int i;
     uint8_t * exp;
     int8_t * bap;
@@ -318,7 +349,7 @@ static void coeff_get (a52_state_t * state, sample_t * coeff,
     sample_t factor[25];
 
     for (i = 0; i <= 24; i++)
-	factor[i] = scale_factor[i] * level;
+	factor[i] = tab->scale_factor[i] * level;
 
     exp = expbap->exp;
     bap = expbap->bap;
@@ -348,9 +379,9 @@ static void coeff_get (a52_state_t * state, sample_t * coeff,
 		code = bitstream_get (state, 5);
 
 		quant->q1_ptr = 1;
-		quant->q1[0] = q_1_2[code];
-		quant->q1[1] = q_1_1[code];
-		COEFF (coeff[i], q_1_0[code], level, factor, exp[i]);
+		quant->q1[0] = tab->q_1_2[code];
+		quant->q1[1] = tab->q_1_1[code];
+		COEFF (coeff[i], tab->q_1_0[code], level, factor, exp[i]);
 		continue;
 	    }
 
@@ -365,14 +396,14 @@ static void coeff_get (a52_state_t * state, sample_t * coeff,
 		code = bitstream_get (state, 7);
 
 		quant->q2_ptr = 1;
-		quant->q2[0] = q_2_2[code];
-		quant->q2[1] = q_2_1[code];
-		COEFF (coeff[i], q_2_0[code], level, factor, exp[i]);
+		quant->q2[0] = tab->q_2_2[code];
+		quant->q2[1] = tab->q_2_1[code];
+		COEFF (coeff[i], tab->q_2_0[code], level, factor, exp[i]);
 		continue;
 	    }
 
 	case 3:
-	    COEFF (coeff[i], q_3[bitstream_get (state, 3)], level,
+	    COEFF (coeff[i], tab->q_3[bitstream_get (state, 3)], level,
 		   factor, exp[i]);
 	    continue;
 
@@ -387,13 +418,13 @@ static void coeff_get (a52_state_t * state, sample_t * coeff,
 		code = bitstream_get (state, 7);
 
 		quant->q4_ptr = 0;
-		quant->q4 = q_4_1[code];
-		COEFF (coeff[i], q_4_0[code], level, factor, exp[i]);
+		quant->q4 = tab->q_4_1[code];
+		COEFF (coeff[i], tab->q_4_0[code], level, factor, exp[i]);
 		continue;
 	    }
 
 	case 4:
-	    COEFF (coeff[i], q_5[bitstream_get (state, 4)], level,
+	    COEFF (coeff[i], tab->q_5[bitstream_get (state, 4)], level,
 		   factor, exp[i]);
 	    continue;
 
@@ -409,6 +440,7 @@ static void coeff_get_coupling (a52_state_t * state, int nfchans,
 				level_t * coeff, sample_t (* samples)[256],
 				quantizer_set_t * quant, uint8_t dithflag[5])
 {
+    const a52_tables_t * tab = state->tab;
     int cplbndstrc, bnd, i, i_end, ch;
     uint8_t * exp;
     int8_t * bap;
@@ -440,7 +472,7 @@ static void coeff_get_coupling (a52_state_t * state, int nfchans,
 		for (ch = 0; ch < nfchans; ch++)
 		    if ((state->chincpl >> ch) & 1) {
 			if (dithflag[ch])
-			    samples[ch][i] = (scale_factor[exp[i]] *
+			    samples[ch][i] = (tab->scale_factor[exp[i]] *
 					      cplco[ch] * dither_gen (state));
 			else
 			    samples[ch][i] = 0;
@@ -458,9 +490,9 @@ static void coeff_get_coupling (a52_state_t * state, int nfchans,
 		    code = bitstream_get (state, 5);
 
 		    quant->q1_ptr = 1;
-		    quant->q1[0] = q_1_2[code];
-		    quant->q1[1] = q_1_1[code];
-		    cplcoeff = q_1_0[code];
+		    quant->q1[0] = tab->q_1_2[code];
+		    quant->q1[1] = tab->q_1_1[code];
+		    cplcoeff = tab->q_1_0[code];
 		    break;
 		}
 
@@ -474,14 +506,14 @@ static void coeff_get_coupling (a52_state_t * state, int nfchans,
 		    code = bitstream_get (state, 7);
 
 		    quant->q2_ptr = 1;
-		    quant->q2[0] = q_2_2[code];
-		    quant->q2[1] = q_2_1[code];
-		    cplcoeff = q_2_0[code];
+		    quant->q2[0] = tab->q_2_2[code];
+		    quant->q2[1] = tab->q_2_1[code];
+		    cplcoeff = tab->q_2_0[code];
 		    break;
 		}
 
 	    case 3:
-		cplcoeff = q_3[bitstream_get (state, 3)];
+		cplcoeff = tab->q_3[bitstream_get (state, 3)];
 		break;
 
 	    case -3:
@@ -495,19 +527,19 @@ static void coeff_get_coupling (a52_state_t * state, int nfchans,
 		    code = bitstream_get (state, 7);
 
 		    quant->q4_ptr = 0;
-		    quant->q4 = q_4_1[code];
-		    cplcoeff = q_4_0[code];
+		    quant->q4 = tab->q_4_1[code];
+		    cplcoeff = tab->q_4_0[code];
 		    break;
 		}
 
 	    case 4:
-		cplcoeff = q_5[bitstream_get (state, 4)];
+		cplcoeff = tab->q_5[bitstream_get (state, 4)];
 		break;
 
 	    default:
 		cplcoeff = bitstream_get_2 (state, bapi) << (16 - bapi);
 	    }
-	    cplcoeff *= scale_factor[exp[i]];
+	    cplcoeff *= tab->scale_factor[exp[i]];
 	    for (ch = 0; ch < nfchans; ch++)
 	       if ((state->chincpl >> ch) & 1)
 		    samples[ch][i] = cplcoeff * cplco[ch];
@@ -530,6 +562,7 @@ int a52_block (a52_state_t * state, sample_t * block)
     sample_t * samples;
     sample_t * delay;
 
+    AC3_PROF_MARK ();
     nfchans = nfchans_tbl[state->acmod];
 
     for (i = 0; i < nfchans; i++)
@@ -548,7 +581,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 		level_t range;
 
 		range = ((((dynrng & 0x1f) | 0x20) << 13) *
-			 scale_factor[3 - (dynrng >> 5)]);
+			 state->tab->scale_factor[3 - (dynrng >> 5)]);
 		if (state->dynrngcall)
 		    range = state->dynrngcall (range, state->dynrngdata);
 		state->dynrng = MUL_L (state->level, range);
@@ -611,7 +644,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 			else
 			    cplcomant = (cplcomant | 0x10) << 13;
 			state->cplco[i][j] =
-			    cplcomant * scale_factor[cplcoexp + mstrcplco];
+			    cplcomant * state->tab->scale_factor[cplcoexp + mstrcplco];
 
 		    }
 		}
@@ -656,6 +689,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 	}
 
     do_bit_alloc = 0;
+    AC3_PROF_LAP (AC3_PROF_SIDE, 1);
 
     if (cplexpstr != EXP_REUSE) {
 	int cplabsexp, ncplgrps;
@@ -689,6 +723,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 			     state->lfe_expbap.exp + 1))
 	    return 1;
     }
+    AC3_PROF_LAP (AC3_PROF_EXP, __builtin_popcount (do_bit_alloc));
 
     if (bitstream_get (state, 1)) {	/* baie */
 	do_bit_alloc = 127;
@@ -726,6 +761,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 		return 1;
     }
 
+    AC3_PROF_LAP (AC3_PROF_BA_PARAMS, 1);
     if (do_bit_alloc) {
 	if (zero_snr_offsets (nfchans, state)) {
 	    memset (state->cpl_expbap.bap, 0, sizeof (state->cpl_expbap.bap));
@@ -752,6 +788,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 	}
     }
 
+    AC3_PROF_LAP (AC3_PROF_BITALLOC, do_bit_alloc ? 1 : 0);
     if (bitstream_get (state, 1)) {	/* skiple */
 	i = bitstream_get (state, 9);	/* skipl */
 	while (i--)
@@ -766,8 +803,10 @@ int a52_block (a52_state_t * state, sample_t * block)
 	delay += 256;
     }
 
+    AC3_PROF_LAP (AC3_PROF_BA_PARAMS, 0);
     chanbias = a52_downmix_coeff (coeff, state->acmod, state->output,
 				  state->dynrng, state->clev, state->slev);
+    AC3_PROF_LAP (AC3_PROF_DMIX_COEFF, 1);
 
     quant.q1_ptr = quant.q2_ptr = quant.q4_ptr = -1;
     done_cpl = 0;
@@ -777,6 +816,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 
 	coeff_get (state, samples + 256 * i, state->fbw_expbap +i, &quant,
 		   coeff[i], dithflag[i], state->endmant[i]);
+	AC3_PROF_LAP (AC3_PROF_MANT, 1);
 
 	if ((state->chincpl >> i) & 1) {
 	    if (!done_cpl) {
@@ -784,6 +824,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 		coeff_get_coupling (state, nfchans, coeff,
 				    (sample_t (*)[256])samples, &quant,
 				    dithflag);
+		AC3_PROF_LAP (AC3_PROF_CPL, 1);
 	    }
 	    j = state->cplendmant;
 	} else
@@ -791,6 +832,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 	do
 	    (samples + 256 * i)[j] = 0;
 	while (++j < 256);
+	AC3_PROF_LAP (AC3_PROF_ZERO, 1);
     }
 
     if (state->acmod == 2) {
@@ -823,13 +865,14 @@ int a52_block (a52_state_t * state, sample_t * block)
 	} while (j < end);
     }
 
+    AC3_PROF_LAP (AC3_PROF_REMAT, state->acmod == 2);
     if (state->lfeon) {
 	if (state->output & A52_LFE) {
 	    coeff_get (state, samples - 256, &state->lfe_expbap, &quant,
 		       state->dynrng, 0, 7);
 	    for (i = 7; i < 256; i++)
 		(samples-256)[i] = 0;
-	    a52_imdct_512 (samples - 256, delay - 256, state->bias);
+	    a52_imdct_512 (state->tab, samples - 256, delay - 256, state->bias);
 	} else {
 	    /* just skip the LFE coefficients */
 	    coeff_get (state, samples + 1280, &state->lfe_expbap, &quant,
@@ -837,6 +880,7 @@ int a52_block (a52_state_t * state, sample_t * block)
 	}
     }
 
+    AC3_PROF_LAP (AC3_PROF_LFE, state->lfeon);
     i = 0;
     if (nfchans_tbl[state->output & A52_CHANNEL_MASK] < nfchans)
 	for (i = 1; i < nfchans; i++)
@@ -858,11 +902,11 @@ int a52_block (a52_state_t * state, sample_t * block)
 
 	    if (coeff[i]) {
 		if (blksw[i])
-		    a52_imdct_256 (samples + 256 * i, delay + 256 * i,
-				   bias);
+		    a52_imdct_256 (state->tab, samples + 256 * i,
+				   delay + 256 * i, bias);
 		else 
-		    a52_imdct_512 (samples + 256 * i, delay + 256 * i,
-				   bias);
+		    a52_imdct_512 (state->tab, samples + 256 * i,
+				   delay + 256 * i, bias);
 	    } else {
 		int j;
 
@@ -887,13 +931,14 @@ int a52_block (a52_state_t * state, sample_t * block)
 
 	if (blksw[0])
 	    for (i = 0; i < nfchans; i++)
-		a52_imdct_256 (samples + 256 * i, delay + 256 * i,
-			       state->bias);
+		a52_imdct_256 (state->tab, samples + 256 * i,
+			       delay + 256 * i, state->bias);
 	else 
 	    for (i = 0; i < nfchans; i++)
-		a52_imdct_512 (samples + 256 * i, delay + 256 * i,
-			       state->bias);
+		a52_imdct_512 (state->tab, samples + 256 * i,
+			       delay + 256 * i, state->bias);
     }
 
+    AC3_PROF_LAP (AC3_PROF_IMDCT, nfchans);
     return 0;
 }
