@@ -121,7 +121,8 @@ typedef struct audio_spdif_config {
  * \ingroup audio_spdif
  *
  * Resets the slot ring and programs the nominal divider for \p sample_freq.
- * Audio reaches the instance only through audio_spdif_ring_write_s32().
+ * Audio reaches the instance only through audio_spdif_ring_write_s32() and
+ * audio_spdif_ring_write_silence().
  *
  * \param inst The instance to initialize (caller-allocated, zero-initialized)
  * \param sample_freq Output sample rate in Hz
@@ -178,7 +179,7 @@ void audio_spdif_teardown(audio_spdif_instance_t *inst);
 // Ring output API
 // ---------------------------------------------------------------------------
 
-/** \brief Encode a block of interleaved S32 L/R frames into the slot ring.
+/** \brief Encode a block of S32 L/R frames, given as two planar arrays, into the slot ring.
  *
  * Stamps IEC preamble/channel-status per frame from the absolute frame
  * index (phase = total frames mod 192), then extends the erase-ahead
@@ -187,7 +188,11 @@ void audio_spdif_teardown(audio_spdif_instance_t *inst);
  * snapshot pair on return.
  */
 void audio_spdif_ring_write_s32(audio_spdif_instance_t *inst,
-                                const int32_t *interleaved_lr, uint32_t frames);
+                                const int32_t *l, const int32_t *r, uint32_t frames);
+
+// Same as writing `frames` all-zero frames with audio_spdif_ring_write_s32(),
+// byte for byte, without a source buffer.
+void audio_spdif_ring_write_silence(audio_spdif_instance_t *inst, uint32_t frames);
 
 /** \brief Monotonic DMA words consumed since the last ring reset.
  *

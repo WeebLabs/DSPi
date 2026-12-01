@@ -44,11 +44,12 @@ SPDIF_STAMP_INLINE uint32_t spdif_stamp_seg(uint32_t pos, uint32_t phase,
     return len;
 }
 
-// Stamp n audio frames from interleaved L/R at absolute frames [w, w+n).
+// Stamp n audio frames from planar L and R at absolute frames [w, w+n).
 // ring_frames must be a power of two; ring holds 2 words per frame.
 SPDIF_STAMP_INLINE void spdif_stamp_audio(uint32_t *ring, uint32_t ring_frames,
                                           const uint8_t *cs, uint32_t w,
-                                          const int32_t *lr, uint32_t n) {
+                                          const int32_t *l, const int32_t *r,
+                                          uint32_t n) {
     uint32_t phase = w % SPDIF_STAMP_BLOCK_FRAMES;
     while (n) {
         uint32_t pos = w & (ring_frames - 1u);
@@ -56,20 +57,18 @@ SPDIF_STAMP_INLINE void spdif_stamp_audio(uint32_t *ring, uint32_t ring_frames,
         uint32_t *p = ring + pos * 2u;
         if (phase >= SPDIF_STAMP_CS_FRAMES) {
             for (uint32_t i = 0; i < len; i++) {
-                p[0] = spdif_stamp_sample(lr[0]) | SPDIF_WORD_PRE_X;
-                p[1] = spdif_stamp_sample(lr[1]) | SPDIF_WORD_PRE_Y;
+                p[0] = spdif_stamp_sample(*l++) | SPDIF_WORD_PRE_X;
+                p[1] = spdif_stamp_sample(*r++) | SPDIF_WORD_PRE_Y;
                 p += 2;
-                lr += 2;
             }
         } else {
             for (uint32_t i = 0; i < len; i++) {
                 uint32_t ph = phase + i;
                 uint32_t c = spdif_stamp_cs(cs, ph);
-                p[0] = spdif_stamp_sample(lr[0]) | c |
+                p[0] = spdif_stamp_sample(*l++) | c |
                        (ph == 0 ? SPDIF_WORD_PRE_Z : SPDIF_WORD_PRE_X);
-                p[1] = spdif_stamp_sample(lr[1]) | c | SPDIF_WORD_PRE_Y;
+                p[1] = spdif_stamp_sample(*r++) | c | SPDIF_WORD_PRE_Y;
                 p += 2;
-                lr += 2;
             }
         }
         w += len;
@@ -79,7 +78,8 @@ SPDIF_STAMP_INLINE void spdif_stamp_audio(uint32_t *ring, uint32_t ring_frames,
     }
 }
 
-// Stamp n silence frames at absolute frames [e, e+n).
+// Stamp n silence frames at absolute frames [e, e+n); the same words
+// spdif_stamp_audio() writes for all-zero samples.
 SPDIF_STAMP_INLINE void spdif_stamp_silence(uint32_t *ring, uint32_t ring_frames,
                                             const uint8_t *cs, uint32_t e, uint32_t n) {
     uint32_t phase = e % SPDIF_STAMP_BLOCK_FRAMES;

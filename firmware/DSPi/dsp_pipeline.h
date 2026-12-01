@@ -24,7 +24,7 @@ extern int32_t channel_delay_samples[NUM_DELAY_CHANNELS];
 extern bool any_delay_active;  // True if any channel has non-zero delay
 extern bool delay_parked[NUM_DELAY_CHANNELS];
 
-// may_alias: on RP2350 the delay also runs on float rows finalized in place.
+// may_alias: on RP2350 the delay runs on float rows finalized in place.
 typedef int32_t delay_s24_t __attribute__((may_alias));
 
 static inline void delay_lines_clear(void) {
@@ -32,15 +32,14 @@ static inline void delay_lines_clear(void) {
     memset(delay_lo, 0, sizeof(delay_lo));
 }
 
-void delay24_apply(int out, delay_s24_t *dst, uint32_t stride, uint32_t widx, uint32_t n,
-                   bool enabled);
+void delay24_apply(int out, delay_s24_t *dst, uint32_t widx, uint32_t n, bool enabled);
 
-// One packet of output delay on n 24-bit ints, stride 1 (row) or 2 (interleaved pair).
+// One packet of output delay, in place on a row of n 24-bit ints.
 // The zero-delay test is inline so undelayed outputs cost no call.
-static inline void delay24_run(int out, delay_s24_t *dst, uint32_t stride, uint32_t widx,
-                               uint32_t n, bool enabled) {
+static inline void delay24_run(int out, delay_s24_t *dst, uint32_t widx, uint32_t n,
+                               bool enabled) {
     if (channel_delay_samples[out] > 0)
-        delay24_apply(out, dst, stride, widx, n, enabled);
+        delay24_apply(out, dst, widx, n, enabled);
 }
 
 // API

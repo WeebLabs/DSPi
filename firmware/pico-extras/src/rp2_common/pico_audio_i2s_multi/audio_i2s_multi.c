@@ -122,11 +122,12 @@ void i2s_stamp_pad_run(int32_t *ring, uint32_t e, uint32_t n) {
     }
 }
 
-// Stamp n audio frames from interleaved L/R at absolute frames [w, w+n): 24-bit
+// Stamp n audio frames from planar L and R at absolute frames [w, w+n): 24-bit
 // audio at [31:8], pad pattern below so a 32-bit DAC's zero-detect never latches.
 static inline __attribute__((always_inline))
 void i2s_stamp_audio_run(int32_t *__restrict ring, uint32_t w,
-                         const int32_t *__restrict lr, uint32_t n) {
+                         const int32_t *__restrict l, const int32_t *__restrict r,
+                         uint32_t n) {
     while (n) {
         uint32_t pos = w & I2S_RING_MASK;
         uint32_t seg = I2S_RING_FRAMES - pos;
@@ -139,10 +140,9 @@ void i2s_stamp_audio_run(int32_t *__restrict ring, uint32_t w,
         __asm__("" : "+r"(pad));
         int32_t *end = dst + seg * 2u;
         do {
-            uint32_t l = (uint32_t)lr[0], r = (uint32_t)lr[1];
-            lr += 2;
-            dst[0] = (int32_t)((l << 8) | pad);
-            dst[1] = (int32_t)((r << 8) | pad);
+            uint32_t sl = (uint32_t)*l++, sr = (uint32_t)*r++;
+            dst[0] = (int32_t)((sl << 8) | pad);
+            dst[1] = (int32_t)((sr << 8) | pad);
             dst += 2;
         } while (dst != end);
     }
@@ -318,8 +318,8 @@ void audio_i2s_ring_silence_pump(audio_i2s_instance_t *inst, uint32_t max_frames
 // A silent block encodes to I2S_PAD_PATTERN in every word, so with the whole ring
 // already pad its stores are skipped. Counters and snapshots advance identically.
 static inline __attribute__((always_inline))
-void i2s_ring_write(audio_i2s_instance_t *inst, const int32_t *lr, uint32_t frames,
-                    bool silent) {
+void i2s_ring_write(audio_i2s_instance_t *inst, const int32_t *l, const int32_t *r,
+                    uint32_t frames, bool silent) {
     uint32_t consumed = audio_i2s_ring_consumed_frames(inst);
     // Reader ahead of the writer is a deficit, not a full ring (see the
     // S/PDIF twin): rejecting it would split this slot's wr from its peers'.
@@ -344,7 +344,7 @@ void i2s_ring_write(audio_i2s_instance_t *inst, const int32_t *lr, uint32_t fram
     const bool stores = !silent || tail0 < I2S_RING_FRAMES;
     if (stores) {
         if (silent) i2s_stamp_pad_run(ring, w, frames);
-        else        i2s_stamp_audio_run(ring, w, lr, frames);
+        else        i2s_stamp_audio_run(ring, w, l, r, frames);
     }
     w += frames;
     inst->wr_frames = w;
@@ -379,13 +379,13 @@ void i2s_ring_write(audio_i2s_instance_t *inst, const int32_t *lr, uint32_t fram
 
 I2S_TIME_CRITICAL
 void audio_i2s_ring_write_s32(audio_i2s_instance_t *inst,
-                              const int32_t *lr, uint32_t frames) {
-    i2s_ring_write(inst, lr, frames, false);
+                              const int32_t *l, const int32_t *r, uint32_t frames) {
+    i2s_ring_write(inst, l, r, frames, false);
 }
 
 I2S_TIME_CRITICAL
 void audio_i2s_ring_write_silence(audio_i2s_instance_t *inst, uint32_t frames) {
-    i2s_ring_write(inst, NULL, frames, true);
+    i2s_ring_write(inst, NULL, NULL, frames, true);
 }
 
 // ---------------------------------------------------------------------------

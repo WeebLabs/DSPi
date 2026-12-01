@@ -73,10 +73,6 @@ float buf_out[NUM_OUTPUT_CHANNELS][192];
 int32_t buf_out[NUM_OUTPUT_CHANNELS][192];
 #endif
 
-// Per-slot staging: one block of interleaved S24 frames per slot, written by
-// both cores, copied into the slot ring only when the block is admitted.
-static int32_t slot_stage[NUM_SPDIF_INSTANCES][AUDIO_BUFFER_SAMPLES * 2];
-
 // Shared input buffers — file scope for pipeline access.  `input_bufs[]` lets
 // the per-input EQ + metering and the matrix address any input channel
 // uniformly (input k -> input_bufs[k]).  Inputs 0/1 are the stereo bus
@@ -288,11 +284,9 @@ uint8_t __not_in_flash_func(active_input_channel_count)(void) {
 }
 
 #if PICO_RP2350
-// RTA taps run before finalization because the ADAT-mode conversion
-// overwrites the float rows. Not inlined: one RAM copy serves all three callers.
-// The delay runs on the S24 data (rows in ADAT mode, since ADAT reads them).
+// RTA taps run before finalization because the conversion overwrites the float
+// rows. Not inlined: one RAM copy serves all three callers.
 uint8_t __noinline DSP_TIME_CRITICAL output_pairs_meter_finalize(int first_pair, int n_pairs,
-                                                      int32_t *const *stage,
                                                       bool finalize_s24, uint32_t n,
                                                       uint32_t delay_widx) {
     float pk[NUM_SPDIF_INSTANCES * 2];
@@ -300,40 +294,48 @@ uint8_t __noinline DSP_TIME_CRITICAL output_pairs_meter_finalize(int first_pair,
     int first = first_pair * 2;
     int end = first + n_pairs * 2;
     bool dly = any_delay_active;
-    for (int out = first; out < end; out++) {
-        rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], n);
-        if (finalize_s24) {
-            pk[out] = output_block_to_s24_inplace(buf_out[out], n);
+    for (int l = first; l < end; l += 2) {
+        bool en[2] = { matrix_mixer.outputs[l].enabled, matrix_mixer.outputs[l + 1].enabled };
+        // A fully disabled pair's slot plays silence and only ADAT reads its rows, so they
+        // are converted (and metered) only while ADAT runs. Its delay lines just park.
+        bool conv = en[0] || en[1] || finalize_s24;
+        for (int k = 0; k < 2; k++) {
+            int out = l + k;
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], n);
+            pk[out] = conv ? output_block_to_s24_inplace(buf_out[out], n) : 0.0f;
             if (dly)
-                delay24_run(out, (delay_s24_t *)buf_out[out], 1, delay_widx, n,
-                            matrix_mixer.outputs[out].enabled);
+                delay24_run(out, (delay_s24_t *)buf_out[out], delay_widx, n, en[k]);
         }
-    }
-    for (int p = 0; p < n_pairs; p++) {
-        int l = first + p * 2;
-        int r = l + 1;
-        bool en_l = matrix_mixer.outputs[l].enabled;
-        bool en_r = matrix_mixer.outputs[r].enabled;
-        if (!en_l && !en_r) {
-            memset(stage[p], 0, n * 8);
-            silent |= (uint8_t)(1u << (first_pair + p));
-            // Nothing from a disabled pair reaches a slot, so its meters read silence.
-            if (!finalize_s24) pk[l] = pk[r] = 0.0f;
-        } else if (finalize_s24) {
-            output_pair_interleave_s24(stage[p], buf_out[l], buf_out[r], n);
-        } else {
-            output_pair_convert_interleave(stage[p], buf_out[l], buf_out[r], n, &pk[l]);
-        }
-        if (dly && !finalize_s24) {
-            delay24_run(l, stage[p], 2, delay_widx, n, en_l);
-            delay24_run(r, stage[p] + 1, 2, delay_widx, n, en_r);
-        }
+        if (!en[0] && !en[1]) silent |= (uint8_t)(1u << (l / 2));
     }
     for (int out = first; out < end; out++) {
         global_status.peaks[CH_OUT_1 + out] = (uint16_t)(fminf(1.0f, pk[out]) * 32767.0f);
         if (pk[out] > CLIP_THRESH_F) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
     }
     return silent;
+}
+#else
+// Both cores call it for their own pair; a disabled output's delay only parks its line.
+void __noinline DSP_TIME_CRITICAL output_pair_finalize_q28(int pair, uint32_t n,
+                                                          uint32_t delay_widx) {
+    int l = pair * 2;
+    int32_t *bl = buf_out[l];
+    int32_t *br = buf_out[l + 1];
+    bool en_l = matrix_mixer.outputs[l].enabled;
+    bool en_r = matrix_mixer.outputs[l + 1].enabled;
+    if (!en_l && !en_r) {
+        memset(bl, 0, n * sizeof(int32_t));
+        memset(br, 0, n * sizeof(int32_t));
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            bl[i] = q28_to_s24(bl[i]);
+            br[i] = q28_to_s24(br[i]);
+        }
+    }
+    if (any_delay_active) {
+        delay24_run(l, bl, delay_widx, n, en_l);
+        delay24_run(l + 1, br, delay_widx, n, en_r);
+    }
 }
 #endif
 
@@ -353,7 +355,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // outputs acquire a permanent content offset. Space only grows between
     // here and the writes, so early admission stays valid.
     bool rings_admit = output_rings_pre_give(sample_count);
-    // Slots whose staging finalize zeroed this packet. Unset bits are always safe.
+    // Slots that play silence this packet (both outputs disabled). RP2040 zeroes
+    // those rows instead and never sets a bit.
     uint8_t slot_silent = 0;
     if (!rings_admit && sample_count) output_ring_drops++;
 
@@ -557,8 +560,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         siggen_render(buf_out, sample_count, sample_rate_hz);
 
     // ========== PASS 5-7: Per-Output EQ + Gain + Delay + Output ==========
-    // Slot finalization mode for THIS packet (see output_s24.h): in-place S24
-    // staging while ADAT consumes it, fused convert+interleave otherwise.
+    // ADAT-active snapshot for THIS packet: gates the ADAT push and whether a
+    // disabled pair is converted and metered (output_pairs_meter_finalize).
     // Sampled once so both cores and the ADAT push agree within the packet
     // (resync runs on this same thread, so the value cannot change mid-call).
     bool finalize_s24 = adat_output_is_active();
@@ -595,9 +598,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         core1_eq_work.subharm_mask = sh_mask;
         core1_eq_work.subharm_flags = sh_flags;
         core1_eq_work.subharm_phase = sh_phase;
-        core1_eq_work.spdif_out[0] = slot_stage[1];
-        core1_eq_work.spdif_out[1] = slot_stage[2];
-        core1_eq_work.spdif_out[2] = slot_stage[3];
         core1_eq_work.work_done = false;
         __dmb();
         core1_eq_work.work_ready = true;
@@ -709,8 +709,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         global_status.peaks[CH_OUT_SUB] = 0;
 
         // Core 0: meter + finalize + delay S/PDIF pair 0 (outputs 0-1).
-        int32_t *const stage0[1] = { slot_stage[0] };
-        slot_silent = output_pairs_meter_finalize(0, 1, stage0, finalize_s24, sample_count,
+        slot_silent = output_pairs_meter_finalize(0, 1, finalize_s24, sample_count,
                                                   delay_write_idx);
 
         // Wait for Core 1 (EQ + delay + S/PDIF for outputs 2-7)
@@ -811,9 +810,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 
         // Meter + finalize + delay all S/PDIF pairs (outputs 0-7).
         uint32_t widx = delay_write_idx;
-        int32_t *const stage_all[NUM_SPDIF_INSTANCES] = {
-            slot_stage[0], slot_stage[1], slot_stage[2], slot_stage[3] };
-        slot_silent = output_pairs_meter_finalize(0, NUM_SPDIF_INSTANCES, stage_all,
+        slot_silent = output_pairs_meter_finalize(0, NUM_SPDIF_INSTANCES,
                                     finalize_s24, sample_count, widx);
 
 #if ENABLE_SUB
@@ -830,7 +827,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                     float x = fmaxf(-1.0f, fminf(1.0f, buf_out[sub][i]));
                     q[i] = (int32_t)(x * pdm_scale) >> 14;
                 }
-                delay24_run(sub, q, 1, widx, sample_count, true);
+                delay24_run(sub, q, widx, sample_count, true);
                 if (rings_admit) {
                     for (uint32_t i = 0; i < sample_count; i++)
                         pdm_push_sample(q[i] * 16384, false);
@@ -845,7 +842,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         } else {
             global_status.peaks[CH_OUT_SUB] = 0;
             if (any_delay_active)
-                delay24_run(sub, (delay_s24_t *)buf_out[sub], 1, widx, sample_count, false);
+                delay24_run(sub, (delay_s24_t *)buf_out[sub], widx, sample_count, false);
         }
 #endif
         if (any_delay_active)
@@ -1011,7 +1008,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         core1_eq_work.subharm_mask = sh_mask;
         core1_eq_work.subharm_flags = sh_flags;
         core1_eq_work.subharm_phase = sh_phase;
-        core1_eq_work.spdif_out[0] = slot_stage[1];
         core1_eq_work.work_done = false;
         __dmb();
         core1_eq_work.work_ready = true;
@@ -1126,24 +1122,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // PDM is inactive in EQ_WORKER mode
         global_status.peaks[CH_OUT_SUB] = 0;
 
-        // Core 0: S/PDIF conversion for pair 1
-        {
-            if (!matrix_mixer.outputs[0].enabled && !matrix_mixer.outputs[1].enabled) {
-                memset(slot_stage[0], 0, sample_count * 8);
-            } else {
-                int32_t *out_ptr = slot_stage[0];
-                for (uint32_t i = 0; i < sample_count; i++) {
-                    out_ptr[i*2]   = q28_to_s24(buf_out[0][i]);
-                    out_ptr[i*2+1] = q28_to_s24(buf_out[1][i]);
-                }
-            }
-            // Delay on the S24 slot data; a disabled output only parks its line.
-            if (any_delay_active) {
-                for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++)
-                    delay24_run(out, slot_stage[0] + out, 2, delay_write_idx, sample_count,
-                                matrix_mixer.outputs[out].enabled);
-            }
-        }
+        // Core 0: S24 finalize + delay for pair 1 (outputs 0-1)
+        output_pair_finalize_q28(0, sample_count, delay_write_idx);
 
         // Wait for Core 1 (EQ + delay + S/PDIF for outputs 2-3)
         while (!core1_eq_work.work_done) {
@@ -1252,27 +1232,9 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
 
-        // S/PDIF conversion (2 stereo pairs)
-        for (int pair = 0; pair < NUM_SPDIF_INSTANCES; pair++) {
-            int left_ch = pair * 2;
-            int right_ch = pair * 2 + 1;
-            bool en_l = matrix_mixer.outputs[left_ch].enabled;
-            bool en_r = matrix_mixer.outputs[right_ch].enabled;
-            int32_t *out_ptr = slot_stage[pair];
-            if (!en_l && !en_r) {
-                memset(out_ptr, 0, sample_count * 8);
-            } else {
-                for (uint32_t i = 0; i < sample_count; i++) {
-                    out_ptr[i*2]   = q28_to_s24(buf_out[left_ch][i]);
-                    out_ptr[i*2+1] = q28_to_s24(buf_out[right_ch][i]);
-                }
-            }
-            // All outputs share one base write index; disabled outputs only park.
-            if (any_delay_active) {
-                delay24_run(left_ch, out_ptr, 2, saved_delay_write_idx, sample_count, en_l);
-                delay24_run(right_ch, out_ptr + 1, 2, saved_delay_write_idx, sample_count, en_r);
-            }
-        }
+        // S24 finalize + delay (2 stereo pairs); all outputs share one base write index.
+        for (int pair = 0; pair < NUM_SPDIF_INSTANCES; pair++)
+            output_pair_finalize_q28(pair, sample_count, saved_delay_write_idx);
 
 #if ENABLE_SUB
         // PDM sub output
@@ -1290,7 +1252,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                 int32_t *q = buf_out[pdm_out];
                 for (uint32_t i = 0; i < sample_count; i++)
                     q[i] >>= 14;
-                delay24_run(pdm_out, q, 1, saved_delay_write_idx, sample_count, true);
+                delay24_run(pdm_out, q, saved_delay_write_idx, sample_count, true);
                 if (rings_admit) {
                     for (uint32_t i = 0; i < sample_count; i++)
                         pdm_push_sample(q[i] * 16384, false);
@@ -1303,7 +1265,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         } else {
             global_status.peaks[CH_OUT_SUB] = 0;
             if (any_delay_active)
-                delay24_run(pdm_out, buf_out[pdm_out], 1, saved_delay_write_idx, sample_count,
+                delay24_run(pdm_out, buf_out[pdm_out], saved_delay_write_idx, sample_count,
                             false);
         }
 #endif
@@ -1316,12 +1278,15 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 #endif
 
 #ifdef DSPI_LOOPBACK
-    // Loopback capture tap (debug build): copy slot 0's finalized, interleaved
-    // 24-bit output into the capture ring.  By here slot 0 is fully written for
-    // every pipeline variant, including the silence (memset) branch.  Gated on
-    // admission like every output, so the capture holds exactly what slot 0 plays.
+    // Loopback capture tap (debug build): slot 0's finalized 24-bit rows, or
+    // silence when the slot plays silence. Gated on admission like every output,
+    // so the capture holds exactly what slot 0 plays.
     if (rings_admit) {
-        loopback_push_slot0(slot_stage[0], sample_count);
+        if (slot_silent & 1u)
+            loopback_push_slot0(NULL, NULL, sample_count);
+        else
+            loopback_push_slot0((const out_s24_t *)buf_out[0], (const out_s24_t *)buf_out[1],
+                                sample_count);
     }
 #endif
 
@@ -1330,8 +1295,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     if (rings_admit) output_rings_write_block(sample_count, slot_silent);
 
 #if PICO_RP2350
-    // ADAT bulk output tap: in finalize_s24 mode buf_out[0..7] hold in-place
-    // delayed S24 for every pipeline variant here (see output_s24.h), and pushing
+    // ADAT bulk output tap: buf_out[0..7] hold in-place delayed S24 for every
+    // pipeline variant here (see output_s24.h), and pushing
     // AFTER the slot writes keeps the ADAT ring lead bounded by the slot-0
     // fill; see adat_output.c.  The snapshot gate keeps the push and the
     // conversion mode consistent within the packet.
@@ -1490,24 +1455,33 @@ static bool output_rings_pre_give(uint32_t frames) {
     return true;
 }
 
-// Copy one admitted block from staging into every set-up slot ring, enabled
-// or not (a ring may be prefilling before its synchronized start). A silent_slots
-// bit means that slot's staging is all zero this packet (finalize zeroed it).
+// Copy one admitted block from the finalized S24 rows into every set-up slot
+// ring, enabled or not (a ring may be prefilling before its synchronized start).
+// A silent_slots bit means that slot plays all-zero frames this packet.
 DSP_TIME_CRITICAL
 static void output_rings_write_block(uint32_t frames, uint8_t silent_slots) {
     uint32_t low = output_ring_min_prewrite;
     for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+#if PICO_RP2350
+        const int32_t *l = (const out_s24_t *)buf_out[i * 2];
+        const int32_t *r = (const out_s24_t *)buf_out[i * 2 + 1];
+#else
+        const int32_t *l = buf_out[i * 2];
+        const int32_t *r = buf_out[i * 2 + 1];
+#endif
+        bool silent = (silent_slots >> i) & 1u;
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (!inst || !inst->ring) continue;
-            if ((silent_slots >> i) & 1u) audio_i2s_ring_write_silence(inst, frames);
-            else audio_i2s_ring_write_s32(inst, slot_stage[i], frames);
+            if (silent) audio_i2s_ring_write_silence(inst, frames);
+            else audio_i2s_ring_write_s32(inst, l, r, frames);
             if (inst->enabled && inst->recovery_prewrite_fill_frames < low)
                 low = inst->recovery_prewrite_fill_frames;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (!inst || !inst->ring) continue;
-            audio_spdif_ring_write_s32(inst, slot_stage[i], frames);
+            if (silent) audio_spdif_ring_write_silence(inst, frames);
+            else audio_spdif_ring_write_s32(inst, l, r, frames);
             if (inst->enabled && inst->recovery_prewrite_fill_frames < low)
                 low = inst->recovery_prewrite_fill_frames;
         }

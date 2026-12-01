@@ -76,6 +76,7 @@ COMMON = [
     ("spdif_rx_callback_func", False),
     # Output rings: block writers, group admission and the silence pumps.
     ("audio_spdif_ring_write_s32", False),
+    ("audio_spdif_ring_write_silence", False),
     ("audio_spdif_ring_consumed_words", False),
     ("audio_spdif_ring_silence_pump", False),
     ("audio_spdif_ring_skip", False),
@@ -217,6 +218,8 @@ RP2040_EXTRA = [
     ("__wrap___aeabi_idivmod", False),
     ("__wrap___aeabi_uidiv", False),
     ("__wrap___aeabi_uidivmod", False),
+    # In-place S24 finalize + delay of one output pair, called by both cores.
+    ("output_pair_finalize_q28", False),
     # Reload-channel source words (RP2040 has no ENDLESS DMA mode).
     ("spdif_ring_words_const", False),
     ("i2s_ring_words_const", False),

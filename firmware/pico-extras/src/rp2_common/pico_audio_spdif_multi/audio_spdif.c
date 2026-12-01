@@ -99,11 +99,11 @@ void stamp_silence_run(const audio_spdif_instance_t *inst, uint32_t e, uint32_t 
     spdif_stamp_silence(inst->ring, RING_FRAMES, spdif_channel_status, e, n);
 }
 
-// Stamp n audio frames from interleaved L/R samples at absolute frames [w, w+n).
+// Stamp n audio frames from planar L/R samples at absolute frames [w, w+n).
 static inline __attribute__((always_inline))
 void stamp_audio_run(const audio_spdif_instance_t *inst, uint32_t w,
-                     const int32_t *lr, uint32_t n) {
-    spdif_stamp_audio(inst->ring, RING_FRAMES, spdif_channel_status, w, lr, n);
+                     const int32_t *l, const int32_t *r, uint32_t n) {
+    spdif_stamp_audio(inst->ring, RING_FRAMES, spdif_channel_status, w, l, r, n);
 }
 
 // (Re)initialise an instance's SM with the block's loaded program.
@@ -262,9 +262,11 @@ void audio_spdif_ring_silence_pump(audio_spdif_instance_t *inst, uint32_t max_fr
 // Ring writer
 // ---------------------------------------------------------------------------
 
-SPDIF_TIME_CRITICAL
-void audio_spdif_ring_write_s32(audio_spdif_instance_t *inst,
-                                const int32_t *lr, uint32_t frames) {
+// Silent stamps the words all-zero audio would, so both entries leave the
+// ring and every counter byte-identical for a zero block. One RAM copy for both.
+static SPDIF_TIME_CRITICAL
+void spdif_ring_write(audio_spdif_instance_t *inst, const int32_t *l, const int32_t *r,
+                      uint32_t frames, bool silent) {
     uint32_t consumed = audio_spdif_ring_consumed_frames(inst);
     // Reader ahead of the writer is a deficit, not a full ring: it can
     // overtake between the give path's admission and this write, and a
@@ -288,7 +290,8 @@ void audio_spdif_ring_write_s32(audio_spdif_instance_t *inst,
     // uninterrupted streaming, and any ring reset restarts the clock) the
     // phase steps by 64 for one block; receivers resync on the next Z.
     uint32_t w = inst->wr_frames;
-    stamp_audio_run(inst, w, lr, frames);
+    if (silent) stamp_silence_run(inst, w, frames);
+    else        stamp_audio_run(inst, w, l, r, frames);
     w += frames;
     inst->wr_frames = w;
 
@@ -314,6 +317,17 @@ void audio_spdif_ring_write_s32(audio_spdif_instance_t *inst,
     // the clock servo's cumulative-count observable).
     inst->snap_produced_frames = w;
     inst->snap_consumed_frames = consumed;
+}
+
+SPDIF_TIME_CRITICAL
+void audio_spdif_ring_write_s32(audio_spdif_instance_t *inst,
+                                const int32_t *l, const int32_t *r, uint32_t frames) {
+    spdif_ring_write(inst, l, r, frames, false);
+}
+
+SPDIF_TIME_CRITICAL
+void audio_spdif_ring_write_silence(audio_spdif_instance_t *inst, uint32_t frames) {
+    spdif_ring_write(inst, NULL, NULL, frames, true);
 }
 
 // ---------------------------------------------------------------------------

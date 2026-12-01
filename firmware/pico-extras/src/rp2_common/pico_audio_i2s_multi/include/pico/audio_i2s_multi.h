@@ -135,11 +135,11 @@ typedef struct audio_i2s_config {
 // Ring output API (same model as pico_audio_spdif_multi)
 // ---------------------------------------------------------------------------
 
-// Encode a block of interleaved S32 L/R frames into the slot ring
+// Encode a block of S32 L/R frames from two planar arrays into the slot ring
 // (<<8 | pad pattern), extend the erase-ahead silence region, latch the
 // coherent produced/consumed snapshot pair.
 void audio_i2s_ring_write_s32(audio_i2s_instance_t *inst,
-                              const int32_t *interleaved_lr, uint32_t frames);
+                              const int32_t *l, const int32_t *r, uint32_t frames);
 
 // Same as writing `frames` all-zero frames with audio_i2s_ring_write_s32(), byte for
 // byte. Once the whole ring is known to hold pad it only advances the counters.

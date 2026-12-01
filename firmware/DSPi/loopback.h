@@ -27,16 +27,15 @@
 extern "C" {
 #endif
 
-// Push slot-0's finalized, interleaved 24-bit L/R samples into the loopback
-// capture ring.  Called from the audio pipeline (process_input_block) right
-// before slot 0's output buffer is handed to the output DMA.
-// `interleaved_s24` points at 2*frames int32 words, each holding a sign-
-// extended 24-bit sample (range +/-8388607); only the low 24 bits are used.
+// Push slot-0's finalized 24-bit L/R samples into the loopback capture ring.
+// Called from the audio pipeline (process_input_block) right before slot 0's
+// ring write. `l` and `r` each point at `frames` int32 words holding a sign-
+// extended 24-bit sample (range +/-8388607); `l == NULL` pushes silence.
 //
-// Read-only with respect to the source buffer — it copies out, never writes
-// back — so it cannot perturb inter-slot output alignment.  RAM-resident
-// (runs in the audio callback); drops on ring overflow and never blocks.
-void loopback_push_slot0(const int32_t *interleaved_s24, uint32_t frames);
+// Read-only with respect to the source buffer, so it cannot perturb inter-slot
+// output alignment. RAM-resident (runs in the audio callback); drops on ring
+// overflow and never blocks.
+void loopback_push_slot0(const int32_t *l, const int32_t *r, uint32_t frames);
 
 // Capture-glitch counters, surfaced via DIAG.LOOPBACK_STATS.  A dropped or inserted
 // frame is indistinguishable from a DSP fault in the captured audio, so the

@@ -698,7 +698,6 @@ static void __not_in_flash_func(eq_worker_loop)() {
         // Meter + finalize + delay pairs 1-3 (outputs 2-7), using Core 0's
         // per-packet finalize mode snapshot so both cores agree.
         core1_eq_work.silent_pairs = output_pairs_meter_finalize(CORE1_EQ_FIRST_OUTPUT / 2, 3,
-                                    core1_eq_work.spdif_out,
                                     core1_eq_work.finalize_s24 != 0, sample_count,
                                     core1_eq_work.delay_write_idx);
 
@@ -877,28 +876,9 @@ static void __not_in_flash_func(eq_worker_loop)() {
             rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
 
-        // S/PDIF conversion for Core 1's pair (outputs 2-3 → int32 24-bit)
-        {
-            int32_t *out_ptr = core1_eq_work.spdif_out[0];
-            int left_out = CORE1_EQ_FIRST_OUTPUT;
-            int right_out = CORE1_EQ_FIRST_OUTPUT + 1;
-            if (!matrix_mixer.outputs[left_out].enabled &&
-                !matrix_mixer.outputs[right_out].enabled) {
-                memset(out_ptr, 0, sample_count * 8);
-            } else {
-                for (uint32_t i = 0; i < sample_count; i++) {
-                    out_ptr[i*2]   = q28_to_s24(buf_out[left_out][i]);
-                    out_ptr[i*2+1] = q28_to_s24(buf_out[right_out][i]);
-                }
-            }
-            // Delay on the S24 slot data; a disabled output only parks its line.
-            if (any_delay_active) {
-                for (int out = left_out; out <= right_out; out++)
-                    delay24_run(out, out_ptr + (out - left_out), 2,
-                                core1_eq_work.delay_write_idx, sample_count,
-                                matrix_mixer.outputs[out].enabled);
-            }
-        }
+        // S24 finalize + delay for Core 1's pair (outputs 2-3), in place in buf_out.
+        output_pair_finalize_q28(CORE1_EQ_FIRST_OUTPUT / 2, sample_count,
+                                 core1_eq_work.delay_write_idx);
 
         uint32_t work_end = time_us_32();
 

@@ -82,7 +82,7 @@ static inline uint32_t ring_count(void) {
 uint32_t loopback_get_overflow_count(void) { return ring_overflow_count; }
 uint32_t loopback_get_underrun_count(void) { return ring_underrun_count; }
 
-void __not_in_flash_func(loopback_push_slot0)(const int32_t *interleaved_s24, uint32_t frames) {
+void __not_in_flash_func(loopback_push_slot0)(const int32_t *l, const int32_t *r, uint32_t frames) {
     uint32_t h = ring_head;
     uint32_t t = ring_tail;
     for (uint32_t i = 0; i < frames; i++) {
@@ -93,8 +93,8 @@ void __not_in_flash_func(loopback_push_slot0)(const int32_t *interleaved_s24, ui
             break;
         }
         uint32_t idx = (h & RING_MASK) * 2u;
-        loopback_ring[idx]     = interleaved_s24[i * 2u];
-        loopback_ring[idx + 1] = interleaved_s24[i * 2u + 1u];
+        loopback_ring[idx]     = l ? l[i] : 0;
+        loopback_ring[idx + 1] = l ? r[i] : 0;
         h++;
     }
     ring_head = h;   /* publish after the data writes */

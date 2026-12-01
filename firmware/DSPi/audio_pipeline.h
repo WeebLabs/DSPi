@@ -80,15 +80,19 @@ extern float buf_out[NUM_OUTPUT_CHANNELS][192];
 extern float buf_in_ext[NUM_INPUT_CHANNELS - NUM_STEREO_INPUTS][192];
 
 // Last float pass over output pairs [first_pair, first_pair + n_pairs): RTA tap,
-// peak/clip metering, finalization into stage[0..n_pairs-1] and the output delay
-// at delay_widx (meters see the pre-delay signal). Both cores call
-// it for their own pairs; see "Output metering and finalization" in current_architecture.md.
-// Returns a mask of absolute pair indices whose staging was zeroed (both outputs disabled).
-uint8_t output_pairs_meter_finalize(int first_pair, int n_pairs, int32_t *const *stage,
-                                    bool finalize_s24, uint32_t n, uint32_t delay_widx);
+// peak/clip metering, in-place S24 conversion of the rows and the output delay at
+// delay_widx (meters see the pre-delay signal). Both cores call it for their own
+// pairs; see "Output metering and finalization" in current_architecture.md.
+// Returns a mask of absolute pair indices whose slots must play silence (both outputs disabled).
+uint8_t output_pairs_meter_finalize(int first_pair, int n_pairs, bool finalize_s24,
+                                    uint32_t n, uint32_t delay_widx);
 #else
 extern int32_t buf_l[192], buf_r[192];
 extern int32_t buf_out[NUM_OUTPUT_CHANNELS][192];
+
+// Converts pair's two Q28 rows to S24 in place (zeroed when both outputs are
+// disabled) and runs their output delay at delay_widx. Call after every Q28 reader.
+void output_pair_finalize_q28(int pair, uint32_t n, uint32_t delay_widx);
 #endif
 
 // Buffer statistics helpers (used by the vendor/ handlers and pipeline)

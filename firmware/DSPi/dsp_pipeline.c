@@ -370,9 +370,8 @@ void dsp_init_default_filters() {
 // One wrap-free run of the packed delay; the read slot sits roff samples from
 // the write slot, so both planes need only one moving pointer each.
 static inline __attribute__((always_inline))
-void delay24_seg(delay_s24_t *dst, uint32_t stride, uint32_t seg, int16_t *hw, uint8_t *lw,
-                 int32_t roff) {
-    delay_s24_t *end = dst + seg * stride;
+void delay24_seg(delay_s24_t *dst, uint32_t seg, int16_t *hw, uint8_t *lw, int32_t roff) {
+    delay_s24_t *end = dst + seg;
     do {
         int32_t s = *dst;
         *hw = (int16_t)(s >> 8);
@@ -380,15 +379,15 @@ void delay24_seg(delay_s24_t *dst, uint32_t stride, uint32_t seg, int16_t *hw, u
         *dst = hw[roff] * 256 + lw[roff];
         hw++;
         lw++;
-        dst += stride;
+        dst++;
     } while (dst != end);
 }
 
 // A disabled output zeroes its line once, then skips: zeros written per packet
 // would not do, a later longer delay reads older slots. Values must fit 24 bits.
 // Runs in segments where neither index wraps, so the inner loop needs no mask.
-void __noinline DSP_TIME_CRITICAL delay24_apply(int out, delay_s24_t *dst, uint32_t stride,
-                                                uint32_t widx, uint32_t n, bool enabled) {
+void __noinline DSP_TIME_CRITICAL delay24_apply(int out, delay_s24_t *dst, uint32_t widx,
+                                                uint32_t n, bool enabled) {
     int32_t dly = channel_delay_samples[out];
     if (dly <= 0) return;
     int16_t *hi = delay_hi[out];
@@ -408,11 +407,8 @@ void __noinline DSP_TIME_CRITICAL delay24_apply(int out, delay_s24_t *dst, uint3
         if (seg > n) seg = n;
         n -= seg;
         int32_t roff = (int32_t)ridx - (int32_t)widx;
-        if (stride == 2)
-            delay24_seg(dst, 2, seg, hi + widx, lo + widx, roff);
-        else
-            delay24_seg(dst, 1, seg, hi + widx, lo + widx, roff);
-        dst += seg * stride;
+        delay24_seg(dst, seg, hi + widx, lo + widx, roff);
+        dst += seg;
         widx = (widx + seg) & MAX_DELAY_MASK;
         ridx = (ridx + seg) & MAX_DELAY_MASK;
     }

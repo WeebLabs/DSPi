@@ -31,7 +31,7 @@ static uint32_t rnd(void) {
 
 int main(void) {
     static uint32_t a[RING_FRAMES * 2], b[RING_FRAMES * 2];
-    static int32_t lr[RING_FRAMES * 2];
+    static int32_t l[RING_FRAMES], r[RING_FRAMES];
     unsigned fails = 0, runs = 0;
     for (int it = 0; it < 200000; it++) {
         uint32_t start;
@@ -44,13 +44,13 @@ int main(void) {
         uint32_t n = (it % 8 == 0) ? rnd() % (RING_FRAMES + 1u) : rnd() % 300u;
         int silence = it & 1;
         for (uint32_t i = 0; i < RING_FRAMES * 2; i++) a[i] = b[i] = rnd();
-        for (uint32_t i = 0; i < n * 2; i++) lr[i] = (int32_t)rnd();
+        for (uint32_t i = 0; i < n; i++) { l[i] = (int32_t)rnd(); r[i] = (int32_t)rnd(); }
         if (silence) {
             spdif_stamp_silence(a, RING_FRAMES, cs, start, n);
             for (uint32_t i = 0; i < n; i++) ref_frame(b, start + i, 0, 0);
         } else {
-            spdif_stamp_audio(a, RING_FRAMES, cs, start, lr, n);
-            for (uint32_t i = 0; i < n; i++) ref_frame(b, start + i, lr[i * 2], lr[i * 2 + 1]);
+            spdif_stamp_audio(a, RING_FRAMES, cs, start, l, r, n);
+            for (uint32_t i = 0; i < n; i++) ref_frame(b, start + i, l[i], r[i]);
         }
         runs++;
         if (memcmp(a, b, sizeof a) != 0) {
