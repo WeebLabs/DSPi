@@ -777,11 +777,11 @@ void __isr __time_critical_func(spdif_rx_dma_irq_handler)()
             accum += block_interval[i];
         }
         float ave_block_interval = (float) accum / NUM_AVE;
-        float bitrate_16b = (float) SPDIF_BLOCK_SIZE * 2 * 8 * 1e6 / ave_block_interval;
-        samp_freq_actual = bitrate_16b / 32.0;
+        float bitrate_16b = (float) SPDIF_BLOCK_SIZE * 2 * 8 * 1e6f / ave_block_interval;
+        samp_freq_actual = bitrate_16b / 32.0f;
         spdif_rx_samp_freq_t sf = SAMP_FREQ_NONE;
         for (int sf_id = 0; sf_id < _NUM_SAMP_FREQ_IDS_; sf_id++) {
-            if (_spdif_rx_check_criteria(sf_id, (int) (samp_freq_actual + 0.5), CHK_SAMP_FREQ)) {
+            if (_spdif_rx_check_criteria(sf_id, (int) (samp_freq_actual + 0.5f), CHK_SAMP_FREQ)) {
                 sf = sf_info_sets[sf_id].sf;
                 break;
             }

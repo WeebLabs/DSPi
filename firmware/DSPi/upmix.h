@@ -268,6 +268,7 @@ typedef struct {
     float corr_thresh;         // 0..1
     float inv_thresh_range;    // 1 / (1 - corr_thresh)
     float alpha_att, alpha_rel;// per-sample gain smoothing retentions
+    float ln_att, ln_rel;      // their logs, raised to the block size via expf
     float alpha_corr;          // per-sample estimator retention
     float det_hp_a;            // detector one-pole HP coefficient
     float pres_a1, pres_a2, pres_a3, pres_m1;  // centre presence bell, TPT SVF
@@ -277,6 +278,7 @@ typedef struct {
     float alpha_w;             // per-sample residual-weight estimator retention
     float duck_af, duck_as;    // duck fast/slow envelope coefficients
     float alpha_drel;          // per-sample duck release retention
+    float ln_drel;             // its log
     // Surround engine
     float ls_cl, ls_cr;        // passive feed: Ls = ls_cl*L' + ls_cr*R' (Rs mirrored)
     float ap_g;                // Schroeder allpass gain (+ on Ls, - on Rs)

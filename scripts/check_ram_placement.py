@@ -122,7 +122,6 @@ COMMON = [
     ("multicore_lockout_handler", True),
     ("dspi_flash_range_erase", False),
     ("dspi_flash_range_program", False),
-    ("__wrap_powf", False),
     ("__wrap_log10f", False),
     ("dsp_process_channel_block", False),
     ("xover_process_channel_block", False),

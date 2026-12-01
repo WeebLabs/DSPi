@@ -4,7 +4,7 @@
  *
  * Coefficient design notes:
  *   - All smoothers are one-pole with retention alpha = exp(-1/(fs*tau)).
- *     Centre-gain ballistics apply per block via powf(alpha, n) (leveller
+ *     Centre-gain ballistics apply per block via expf(n * ln(alpha)) (leveller
  *     pattern), so behavior is independent of packet size.
  *   - Correlation is estimated on a bass-cut detector path (one-pole HP);
  *     long-wavelength content correlates by coincidence and would pump the
@@ -176,8 +176,10 @@ void upmix_compute_coefficients(UpmixCoeffs *c, const UpmixConfig *cfg, float sa
 
     float att_s = clampf(cfg->attack_ms, UPMIX_ATTACK_MIN, UPMIX_ATTACK_MAX) * 0.001f;
     float rel_s = clampf(cfg->release_ms, UPMIX_RELEASE_MIN, UPMIX_RELEASE_MAX) * 0.001f;
-    c->alpha_att  = expf(-1.0f / (fs * att_s));
-    c->alpha_rel  = expf(-1.0f / (fs * rel_s));
+    c->ln_att     = -1.0f / (fs * att_s);
+    c->ln_rel     = -1.0f / (fs * rel_s);
+    c->alpha_att  = expf(c->ln_att);
+    c->alpha_rel  = expf(c->ln_rel);
     c->alpha_corr = expf(-1.0f / (fs * UPMIX_CORR_TAU_MS * 0.001f));
     c->alpha_dom  = expf(-1.0f / (fs * UPMIX_DOM_TAU_MS * 0.001f));
 
@@ -203,7 +205,8 @@ void upmix_compute_coefficients(UpmixCoeffs *c, const UpmixConfig *cfg, float sa
     c->alpha_w = expf(-1.0f / (fs * UPMIX_W_TAU_MS * 0.001f));
     c->duck_af = 1.0f - expf(-1.0f / (fs * UPMIX_DUCK_FAST_MS * 0.001f));
     c->duck_as = 1.0f - expf(-1.0f / (fs * UPMIX_DUCK_SLOW_MS * 0.001f));
-    c->alpha_drel = expf(-1.0f / (fs * UPMIX_DUCK_REL_MS * 0.001f));
+    c->ln_drel    = -1.0f / (fs * UPMIX_DUCK_REL_MS * 0.001f);
+    c->alpha_drel = expf(c->ln_drel);
 
     c->ap_g = 0.5f * clampf(cfg->decorr_pct, UPMIX_DECORR_MIN, UPMIX_DECORR_MAX) * 0.01f;
 
@@ -484,7 +487,7 @@ void upmix_begin(const UpmixCoeffs * __restrict c, uint32_t n) {
         g_target = c->strength;
     }
     // Attack/release ballistics, applied per block (packet-size independent)
-    float alpha_blk = powf(g_target > um.g_c ? c->alpha_att : c->alpha_rel, (float)n);
+    float alpha_blk = expf((g_target > um.g_c ? c->ln_att : c->ln_rel) * (float)n);
     um.g_c = g_target + (um.g_c - g_target) * alpha_blk;
     // Centre OFF skips the release ballistic: the gain must reach exactly zero,
     // not decay toward it forever, or L/R would never be bit-exact again.  The
@@ -540,7 +543,7 @@ void upmix_begin(const UpmixCoeffs * __restrict c, uint32_t n) {
         wl_t = clampf(lr1 / (rr1 + reg), fl, UPMIX_W_CEIL);
         wr_t = clampf(lr1 / (ll1 + reg), fr, UPMIX_W_CEIL);
         // Transient duck: attenuation jumps to the onset excess, then releases
-        float rel = powf(c->alpha_drel, (float)n);
+        float rel = expf(c->ln_drel * (float)n);
         for (int ch = 0; ch < 2; ch++) {
             float ratio = um.s.ef[ch] / (um.s.es[ch] + 1e-12f);
             float tgt = ratio <= UPMIX_DUCK_THR ? 1.0f

@@ -340,8 +340,9 @@ target_compile_definitions(DSPi PRIVATE
     PICO_RP2040_USB_FAST_IRQ=1
     # SDK float shims go to .time_critical; used per block by the feedback servo and leveller.
     PICO_FLOAT_IN_RAM=1
-    # Double shims too: the leveller's powf reaches double helpers per block.
-    PICO_DOUBLE_IN_RAM=1
+    # Double shims stay in flash: no RAM code may call a double routine or powf
+    # (powf computes in double). Per-block code uses expf with precomputed logs.
+    PICO_DOUBLE_IN_RAM=0
     # RP2040 mem_ops ROM shims (memset/memcpy wraps) go to RAM; called from core 1
     # and per-block paths. No effect on RP2350 (compiler mem ops; see linker script).
     PICO_MEM_IN_RAM=1

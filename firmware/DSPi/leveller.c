@@ -43,9 +43,14 @@ static const float speed_presets[LEVELLER_SPEED_COUNT][3] = {
 // Form A: env = alpha * env + (1-alpha) * x
 // alpha near 1.0 = slow, alpha near 0.0 = fast.
 // T is the 0%-to-90% step response time.
+static float compute_ln_alpha(float sample_rate, float time_sec) {
+    if (time_sec <= 0.0f || sample_rate <= 0.0f) return LEVELLER_LN_ALPHA_ZERO;
+    return -logf(10.0f) / (sample_rate * time_sec);
+}
+
 static float compute_alpha(float sample_rate, float time_sec) {
     if (time_sec <= 0.0f || sample_rate <= 0.0f) return 0.0f;
-    return expf(-logf(10.0f) / (sample_rate * time_sec));
+    return expf(compute_ln_alpha(sample_rate, time_sec));
 }
 
 void leveller_compute_coefficients(LevellerCoeffs *out,
@@ -66,6 +71,8 @@ void leveller_compute_coefficients(LevellerCoeffs *out,
     out->alpha_rms     = compute_alpha(sample_rate, rms_sec);
     out->alpha_attack  = compute_alpha(sample_rate, attack_sec);
     out->alpha_release = compute_alpha(sample_rate, release_sec);
+    out->ln_alpha_attack  = compute_ln_alpha(sample_rate, attack_sec);
+    out->ln_alpha_release = compute_ln_alpha(sample_rate, release_sec);
 
     // Fixed compression curve parameters
     out->threshold_db      = LEVELLER_THRESHOLD_DB;
@@ -317,15 +324,15 @@ void leveller_process_block(LevellerState *state,
     // alpha_attack/release are per-SAMPLE coefficients. Since we apply the
     // smoother once per BLOCK, raise to the block size to get the correct
     // per-block alpha. Without this, time constants are block_size× too slow.
-    float alpha_sample = (gc_db < state->gain_smooth_db) ? coeffs->alpha_attack
-                                                          : coeffs->alpha_release;
-    float alpha = powf(alpha_sample, (float)count);
+    float ln_alpha = (gc_db < state->gain_smooth_db) ? coeffs->ln_alpha_attack
+                                                      : coeffs->ln_alpha_release;
+    float alpha = expf(ln_alpha * (float)count);
     state->gain_smooth_db = alpha * state->gain_smooth_db
                           + (1.0f - alpha) * gc_db;
 
     // Save previous gain for interpolation, compute new linear gain
     state->gain_prev_linear = state->gain_linear;
-    state->gain_linear = powf(10.0f, state->gain_smooth_db / 20.0f);
+    state->gain_linear = expf(state->gain_smooth_db * LEVELLER_DB_TO_LN);
 
     // Snapshot the applied-channel buffers once (not per sample)
     float *ap[NUM_INPUT_CHANNELS];
@@ -622,15 +629,15 @@ void leveller_process_block(LevellerState *state,
 
     // Asymmetric gain smoothing (float)
     // Raise per-sample alpha to block size for correct per-block time constant
-    float alpha_sample = (gc_db < state->gain_smooth_db) ? coeffs->alpha_attack
-                                                          : coeffs->alpha_release;
-    float alpha = powf(alpha_sample, (float)count);
+    float ln_alpha = (gc_db < state->gain_smooth_db) ? coeffs->ln_alpha_attack
+                                                      : coeffs->ln_alpha_release;
+    float alpha = expf(ln_alpha * (float)count);
     state->gain_smooth_db = alpha * state->gain_smooth_db
                           + (1.0f - alpha) * gc_db;
 
     // Convert smoothed gain to Q28 linear; clamp below 8.0 so the
     // conversion cannot overflow (coeffs already cap max gain at 18 dB)
-    float gain_linear = powf(10.0f, state->gain_smooth_db / 20.0f);
+    float gain_linear = expf(state->gain_smooth_db * LEVELLER_DB_TO_LN);
     if (gain_linear > 7.99f) gain_linear = 7.99f;
     state->gain_prev_q28 = state->gain_q28;
     state->gain_q28 = (int32_t)(gain_linear * (float)(1 << FILTER_SHIFT));

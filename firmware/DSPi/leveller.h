@@ -97,6 +97,11 @@ typedef struct {
 #define LEVELLER_DEFAULT_DETECTOR_MASK 0xFF   // All inputs
 #define LEVELLER_DEFAULT_APPLY_MASK    0xFF   // All inputs
 
+// ln of alpha when alpha is 0. Finite, so ln * 0 stays 0 (expf gives 1, like powf(0, 0)).
+#define LEVELLER_LN_ALPHA_ZERO (-1.0e30f)
+// ln(10) / 20: dB to linear as expf(dB * LEVELLER_DB_TO_LN).
+#define LEVELLER_DB_TO_LN      0.115129254649702f
+
 // ---------------------------------------------------------------------------
 // Derived Coefficients (recomputed on config or sample rate change)
 // ---------------------------------------------------------------------------
@@ -106,6 +111,8 @@ typedef struct {
     float alpha_rms;         // RMS envelope time constant
     float alpha_attack;      // Gain smoother attack (gain decreasing)
     float alpha_release;     // Gain smoother release (gain recovering)
+    float ln_alpha_attack;   // logf(alpha_attack), raised to the block size via expf
+    float ln_alpha_release;  // logf(alpha_release)
 
     // Compression curve parameters
     float threshold_db;      // = LEVELLER_THRESHOLD_DB

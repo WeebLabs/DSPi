@@ -107,14 +107,17 @@ SECTIONS
         *pico_float/float_sci_m33_vfp.S.o(.time_critical.__wrap_tanf)
         *pico_float/float_math.c.o(.text.__wrap_exp2f .text.__wrap_log2f
             .text.__wrap_expm1f .text.__wrap_ceilf)
+        /* powf computes in double; nothing in RAM may call it. */
+        *pico_float/float_math.c.o(.text.__wrap_powf .text.fpow_0 .text.fpow_int2)
+        *libgcc.a:_arm_addsubdf3.o(.text)
         *libm.a:*sf_lrint.o(.text.lrintf)
         *libm.a:*sf_lround.o(.text.lroundf)
         *libgcc.a:_popcountsi2.o(.text.__popcountsi2)
         /* DSPi: also exclude the hot USB/audio-support objects (RAM code pull
            list in .data below): TinyUSB device core + tusb.c helpers run per
            ISO transfer and inside the USB ISR, tusb_fifo backs the OSAL event
-           queue, float_math hosts the leveller's per-block powf/log10f
-           wrappers, and the alarm pool (pico_time/pheap/hardware_timer) is
+           queue, float_math hosts the leveller's per-block log10f
+           wrapper, and the alarm pool (pico_time/pheap/hardware_timer) is
            cancelled and re-armed from the SPDIF RX DMA ISR on every block.
            spdif_rx FIFO accessors and clocks (servo path) plus the notify
            ring (drained from the USB ISR) are steady-state hot as well.
