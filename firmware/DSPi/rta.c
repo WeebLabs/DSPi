@@ -14,6 +14,7 @@
 #include "audio_pipeline.h"
 #include "usb_audio.h"
 #include "bg_job.h"
+#include "transient_region.h"
 #include "pico/time.h"
 #include "hardware/sync.h"
 #include <string.h>
@@ -23,7 +24,24 @@
 // ---------------------------------------------------------------------------
 
 RtaPacketView rta_view;
-rta_sample_t  rta_buf[RTA_MAX_POINTS];
+#define rta_buf (transient_region.rta.samples)
+
+// Eviction handshake (current_architecture.md "Transient Region"). A writer sets
+// its busy flag, then reads rta_evicted; an evicting owner sets rta_evicted, then
+// reads the busy flags. With a barrier between each pair one side sees the other.
+static volatile uint8_t rta_evicted;
+static volatile uint8_t rta_tap_busy;    // tap copy, either core
+static volatile uint8_t rta_step_busy;   // transform chunk, main loop
+
+void rta_evict(void) {
+    rta_evicted = 1;
+    __dmb();
+}
+
+bool rta_writer_busy(void) {
+    __dmb();
+    return (rta_tap_busy | rta_step_busy) != 0;
+}
 
 // ---------------------------------------------------------------------------
 // Engine state (Core 0 only)
@@ -289,11 +307,13 @@ static void advance(void) {
 // Transform job (bg_job.h), started by rta_packet_end() when a frame fills and
 // finished once that frame is published. The publish is indivisible, so it
 // only ever starts a step and never lands on top of one nearly out of time.
+// An eviction ends the job; rta_service() then restarts the fill.
 static bool transform_step(void *ctx, uint32_t deadline_us) {
     (void)ctx;
     uint32_t t0 = time_us_32(), t_frame = t0;
     bool worked = false, published = false;
     while (rta.state != RTA_STATE_IDLE && rta.phase != PH_FILL) {
+        if (rta_evicted) return true;
         if (rta.phase == PH_PUBLISH) {
             if (worked) break;
             // Charge the transform to the frame before publish reads the total.
@@ -309,6 +329,12 @@ static bool transform_step(void *ctx, uint32_t deadline_us) {
         if (slot > RTA_CHUNK_EST_FINISH) slot = RTA_CHUNK_EST_FINISH;
         if (worked && bg_out_of_time(deadline_us, rta.chunk_est_us[slot])) break;
         uint32_t c0 = time_us_32();
+        rta_step_busy = 1;
+        __dmb();
+        if (rta_evicted) {
+            rta_step_busy = 0;
+            return true;
+        }
         if (rta.phase == PH_FFT) {
             if (rta_fft_step(rta_buf, rta.order, &rta.fft, RTA_FFT_UNITS_PER_CHUNK)) {
                 rta_fft_finish_begin(&rta.finish);
@@ -318,6 +344,8 @@ static bool transform_step(void *ctx, uint32_t deadline_us) {
                                        rta.bin_stage, RTA_FINISH_BINS_PER_CHUNK)) {
             rta.phase = PH_PUBLISH;
         }
+        __dmb();
+        rta_step_busy = 0;
         uint32_t dt = time_us_32() - c0;
         rta.chunk_est_us[slot] = (uint16_t)(dt >= BG_UNIT_UNMEASURED ? BG_UNIT_UNMEASURED - 1u : dt);
         worked = true;
@@ -544,7 +572,7 @@ void __not_in_flash_func(rta_packet_begin)(uint32_t sample_count) {
         }
     }
     rta.bass_mask = v->bass_mask;
-    if (rta.state == RTA_STATE_CAPTURING && rta.phase == PH_FILL) {
+    if (rta.state == RTA_STATE_CAPTURING && rta.phase == PH_FILL && !rta_evicted) {
         uint32_t room = rta.n - rta.wr;
         v->take = (uint16_t)(sample_count < room ? sample_count : room);
         v->wr = rta.wr;
@@ -586,6 +614,13 @@ void DSP_TIME_CRITICAL rta_tap(uint8_t tap, uint8_t row, const rta_pipe_t *buf, 
     if (v->tap != tap || v->row != row || !v->take) return;
     uint32_t take = v->take;
     rta_sample_t *dst = &rta_buf[v->wr];
+    // An eviction after rta_packet_begin() lands here: copy nothing, produce 0.
+    rta_tap_busy = 1;
+    __dmb();
+    if (rta_evicted) {
+        rta_tap_busy = 0;
+        return;
+    }
 #if PICO_RP2350
     for (uint32_t i = 0; i < take; i++) dst[i] = buf[i];
 #else
@@ -596,11 +631,27 @@ void DSP_TIME_CRITICAL rta_tap(uint8_t tap, uint8_t row, const rta_pipe_t *buf, 
     }
 #endif
     v->produced = (uint16_t)take;
+    __dmb();
+    rta_tap_busy = 0;
 }
 
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
+
+// While evicted: no transform, and the fill waits at its start. The region check
+// and the flag clear are one critical section, so an owner that acquires in
+// between (the I2C ISR) keeps the analyser evicted.
+static bool resume_after_eviction(void) {
+    bg_job_cancel(&transform_job);
+    uint32_t save = save_and_disable_interrupts();
+    bool free = transient_region_rta_free();
+    if (rta.state != RTA_STATE_IDLE) start_fill(rta.ch);
+    __dmb();
+    if (free) rta_evicted = 0;
+    restore_interrupts(save);
+    return free;
+}
 
 void rta_service(void) {
     if (rta.cfg_pending) {
@@ -609,6 +660,7 @@ void rta_service(void) {
     }
     uint32_t now = time_us_32();
     tick_stats(now);
+    if (rta_evicted && !resume_after_eviction()) return;
     if (rta.state == RTA_STATE_IDLE) return;
 
     // MANUAL hands the run state to CONTROL entirely: no auto-start, no

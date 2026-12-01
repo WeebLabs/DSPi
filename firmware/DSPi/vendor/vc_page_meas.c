@@ -10,6 +10,7 @@
 #include "rta.h"
 #include "siggen.h"
 #include "bulk_params.h"
+#include "transient_region.h"
 
 // ---- Meters and clip flags ----
 
@@ -158,8 +159,8 @@ _Static_assert(sizeof(SiggenConfig) == 36 && sizeof(SiggenStatus) == 16 &&
                sizeof(SiggenCapsHeader) == 8 && sizeof(SiggenTypeDesc) == 62,
                "MEAS siggen reply sizes are in pages/meas.def");
 _Static_assert(2 * NUM_CHANNELS + 7 <= VC_REPLY_MAX, "MEAS.LEVELS must fit the reply buffer");
-_Static_assert(RTA_MAX_TRACKED * sizeof(RtaBandFrame) <= WIRE_BULK_BUF_SIZE,
-               "MEAS.RTA_BANDS_ALL must fit bulk_param_buf");
+_Static_assert(RTA_MAX_TRACKED * sizeof(RtaBandFrame) <= TRANSIENT_RTA_OFFSET,
+               "MEAS.RTA_BANDS_ALL must end below the analyser tail (it does not evict it)");
 
 #define VC_PAGE_DEF "pages/meas.def"
 #include "vc_page_table.inc"

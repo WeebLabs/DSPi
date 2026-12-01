@@ -28,7 +28,7 @@ bool vendor_bulk_usb_holds(void);
 // vc_bulk.c: VC_F_BULK routing against the bulk_param_buf lock.
 uint8_t *vc_bulk_buf(void);
 uint16_t vc_bulk_cap(void);
-bool     vc_bulk_usb_acquire(void);
+bool     vc_bulk_usb_acquire(bool evicts);   // evicts: reaches the analyser tail
 void     vc_bulk_usb_release(void);
 VcResult vc_bulk_ext_check(CtrlSource src, uint16_t id, const VcCmd *e);
 

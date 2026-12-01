@@ -181,7 +181,13 @@ typedef struct {
 } RtaPacketView;
 
 extern RtaPacketView rta_view;
-extern rta_sample_t  rta_buf[RTA_MAX_POINTS];
+
+// The capture buffer is the tail of the transient region (transient_region.h).
+// A region owner that reaches it evicts the analyser; rta_service() resumes it
+// with a fresh fill once the region is free. Both are IRQ-safe.
+void rta_evict(void);
+// True while a tap or transform step may be touching the capture buffer.
+bool rta_writer_busy(void);
 
 // Core 0: top of process_input_block() and after the Core 1 join.
 void rta_packet_begin(uint32_t sample_count);

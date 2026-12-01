@@ -1,7 +1,8 @@
 /*
  * transient_region.h: one RAM region for the buffers that are idle almost all
- * the time: the bulk parameter buffer and the flash staging buffer. The bulk
- * lock in vendor/vc_bulk.c decides who owns it. Design and sizes:
+ * the time: the bulk parameter buffer, the flash staging buffer and, in its
+ * tail, the spectrum analyser's capture buffer. The bulk lock in vendor/vc_bulk.c
+ * decides who owns it. Design, sizes and the eviction handshake:
  * Documentation/current_architecture.md "Transient Region".
  */
 
@@ -10,8 +11,10 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "pico.h"
 #include "bulk_params.h"
+#include "rta_fft.h"   // rta_sample_t, RTA_MAX_POINTS
 
 // Flash staging size, round_up(max(sizeof(PresetSlot), sizeof(PresetDirectory)), 256).
 // flash_storage.c asserts the exact value, so a layout change fails the build here.
@@ -26,12 +29,27 @@
     TRANSIENT_ROUND256(WIRE_BULK_BUF_SIZE > TRANSIENT_STAGE_BYTES ? WIRE_BULK_BUF_SIZE \
                                                                   : TRANSIENT_STAGE_BYTES)
 
-// Every view starts at offset 0. The flash stage is reached through a may_alias
-// PresetSlot type inside flash_storage.c, where that type is private.
+// The analyser capture buffer ends the region. A region owner whose extent
+// reaches TRANSIENT_RTA_OFFSET must evict the analyser (rta_evict()) first.
+#define TRANSIENT_RTA_BYTES    (RTA_MAX_POINTS * sizeof(rta_sample_t))
+#define TRANSIENT_RTA_OFFSET   (TRANSIENT_REGION_BYTES - TRANSIENT_RTA_BYTES)
+#define TRANSIENT_FLASH_EVICTS_RTA  (TRANSIENT_STAGE_BYTES > TRANSIENT_RTA_OFFSET)
+
+// The bulk and analyser views start at 0. The flash stage is reached through a
+// may_alias PresetSlot type inside flash_storage.c, where that type is private.
 typedef union {
     uint8_t        bytes[TRANSIENT_REGION_BYTES];
     WireBulkParams bulk;
+    struct {
+        uint8_t      below[TRANSIENT_RTA_OFFSET];
+        rta_sample_t samples[RTA_MAX_POINTS];
+    } rta;
 } __attribute__((aligned(256))) TransientRegion;
+
+_Static_assert(sizeof(TransientRegion) == TRANSIENT_REGION_BYTES &&
+               offsetof(TransientRegion, rta.samples) == TRANSIENT_RTA_OFFSET &&
+               TRANSIENT_RTA_OFFSET % 8u == 0,
+               "the analyser tail must end the region, sample-aligned");
 
 extern TransientRegion transient_region;
 
@@ -42,5 +60,9 @@ extern TransientRegion transient_region;
 bool transient_region_flash_acquire(void);
 void transient_region_flash_release(void);
 bool transient_region_flash_holds(void);
+
+// True when no owner whose extent reaches the analyser tail holds the region and
+// no bulk SET awaits apply. Call with interrupts disabled (rta.c resume).
+bool transient_region_rta_free(void);
 
 #endif // TRANSIENT_REGION_H

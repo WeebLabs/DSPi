@@ -49,6 +49,14 @@ static void bg_run_one(void) {
     BgJob *j = bg_registered;
     if (j && j->active && j->step(j->ctx, 0)) j->active = false;
 }
+// The capture buffer is the tail of the real transient region; the region lock
+// (vendor/vc_bulk.c) is reduced to the one answer rta.c asks of it.
+static uint32_t save_and_disable_interrupts(void) { return 0; }
+static void restore_interrupts(uint32_t s) { (void)s; }
+#include "transient_region.h"
+TransientRegion transient_region;
+static bool region_free = true;
+bool transient_region_rta_free(void) { return region_free; }
 #include "rta.c"
 static int evt_count; static RtaConfig evt_cfg; static ParamSource evt_src;
 void notify_push_rta_config(const void *c, ParamSource src) {
@@ -169,12 +177,38 @@ int main(void) {
     rta_note_read();assert(rta.state!=RTA_STATE_IDLE);
     now+=6000000; rta_service(); rta_get_status(&st); assert(st.state==RTA_STATE_IDLE);
     rta_note_read(); rta_service(); assert(evt_count==before);
+    // Eviction: no take, no transform, published frames kept, then a fresh fill.
+    for (int ch=0; ch<NUM_OUTPUT_CHANNELS; ++ch) matrix_mixer.outputs[ch].enabled=true;
+    cfg.tap=RTA_TAP_OUTPUT; cfg.channel_mask=1; cfg.fft_order=8;
+    assert(rta_set_config(&cfg,sizeof(cfg),PARAM_SRC_HOST_SET)); rta_service();
+    rta_restart(); tone_hz=1000;
+    for (int i=0;i<100;i++) { rta_note_read(); packet(true); }
+    assert(rta.bin_seq != 0);
+    // Stop with a filled frame whose transform has not run yet.
+    while (rta.phase == PH_FILL) {
+        rta_note_read(); rta_packet_begin(48);
+        rta_pipe_t z[48] = {0}; rta_tap(RTA_TAP_OUTPUT, 0, z, 48); rta_packet_end(48);
+    }
+    uint8_t seq0 = rta.bin_seq;
+    assert(transform_job.active);
+    rta_evict(); region_free = false;
+    rta_packet_begin(48); assert(rta_view.take == 0); rta_packet_end(48);
+    for (int i=0;i<50;i++) { rta_note_read(); packet(true); }
+    assert(rta.bin_seq == seq0 && rta.phase == PH_FILL && rta.wr == 0 && !transform_job.active);
+    assert(!rta_writer_busy());
+    memset(rta_buf, 0x55, sizeof(rta_buf));             // the evicting owner's bytes
+    region_free = true;
+    for (int i=0;i<100;i++) { rta_note_read(); packet(false); }
+    assert(rta.bin_seq != seq0);
+    // Silence after the resume: a frame built from leftover owner bytes would not be.
+    bytes=rta_bin_frame(&len); h=(const RtaBinFrameHeader *)bytes;
+    for (unsigned b=0; b<h->n_bins; b++) assert(bytes[sizeof(RtaBinFrameHeader)+b]==0);
     return 0;
 }
 '''
 with tempfile.TemporaryDirectory() as temp:
     tmp = Path(temp)
-    for name in ('pico/time.h', 'hardware/sync.h'):
+    for name in ('pico/time.h', 'hardware/sync.h', 'pico.h'):
         p = tmp / name; p.parent.mkdir(exist_ok=True); p.write_text('')
     source = tmp / 'engine.c'; source.write_text(HARNESS)
     for flt in (0, 1):
@@ -185,4 +219,4 @@ with tempfile.TemporaryDirectory() as temp:
                         '-I'+str(tmp),'-I'+str(DSP),str(source),
                         str(DSP/'rta_fft.c'),str(DSP/'rta_bass.c'),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
-        print('PASS engine %s: protocol, all-channel cadence, bins, liveness, restart, off, timeout' % ('float' if flt else 'Q28'))
+        print('PASS engine %s: protocol, all-channel cadence, bins, liveness, restart, off, timeout, eviction' % ('float' if flt else 'Q28'))

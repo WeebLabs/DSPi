@@ -9,11 +9,14 @@
 #include "usb_audio.h"
 #include "bulk_params.h"
 #include "transient_region.h"
+#include "rta.h"
 #include "hardware/sync.h"
 #include "pico/time.h"
 
 _Static_assert(WIRE_BULK_BUF_SIZE <= 0xFFFFu, "bulk length must fit a u16 wLength");
 _Static_assert(sizeof(WireBulkParams) <= WIRE_BULK_BUF_SIZE, "chunk offsets index bulk_param_buf");
+_Static_assert(TRANSIENT_RTA_OFFSET <= WIRE_BULK_BUF_SIZE,
+               "STORE.ALL_PARAMS reaches the analyser tail, so it is the evicting command");
 
 #define VC_BULK_PARAMS_LEN ((uint16_t)sizeof(WireBulkParams))
 
@@ -26,26 +29,46 @@ uint16_t vc_bulk_cap(void) { return (uint16_t)WIRE_BULK_BUF_SIZE; }
 // ---- Transient region lock ----
 // One owner at a time; after a SET is handed over, bulk_params_pending guards the
 // buffer until the main loop has applied it. Owner is CtrlSource + 1, 0 = free.
+// An owner that reaches the analyser tail "evicts" (transient_region.h).
 #define BULK_OWNER_NONE  0u
 #define BULK_OWNER_USB   ((uint8_t)(CTRL_SOURCE_USB + 1))
 #define BULK_OWNER_FLASH 0x80u
 static volatile uint8_t bulk_buf_owner = BULK_OWNER_NONE;
+static volatile bool bulk_owner_evicts;
+static bool bulk_tail_checked;          // the owner's first tail store passed its check
 static uint32_t bulk_owner_since;
 
 static inline uint8_t bulk_owner_for(CtrlSource src) { return (uint8_t)(src + 1); }
 
-// The I2C target ISR acquires when a bulk SET header arrives, racing the main loop.
 // USB gets a longer stale window because EP0 has no refresh hook; FLASH never expires.
-static bool bulk_take(uint8_t owner) {
-    uint32_t save = save_and_disable_interrupts();
-    if (bulk_buf_owner != BULK_OWNER_NONE && bulk_buf_owner != BULK_OWNER_FLASH) {
-        uint32_t limit = (bulk_buf_owner == BULK_OWNER_USB) ? 3000000u : 500000u;
-        if ((uint32_t)(time_us_32() - bulk_owner_since) > limit)
-            bulk_buf_owner = BULK_OWNER_NONE;
+// Interrupts disabled by the caller.
+static void bulk_reclaim_stale(void) {
+    if (bulk_buf_owner == BULK_OWNER_NONE || bulk_buf_owner == BULK_OWNER_FLASH) return;
+    uint32_t limit = (bulk_buf_owner == BULK_OWNER_USB) ? 3000000u : 500000u;
+    if ((uint32_t)(time_us_32() - bulk_owner_since) > limit) {
+        bulk_buf_owner = BULK_OWNER_NONE;
+        bulk_owner_evicts = false;
     }
+}
+
+// Interrupts disabled by the caller. In thread context an analyser writer can
+// only be mid-write on core 1 or under us, so refuse and let the caller retry;
+// the I2C ISR instead checks at its first tail byte (vendor_bulk_store).
+static bool bulk_evict_rta(void) {
+    rta_evict();
+    return __get_current_exception() != 0 || !rta_writer_busy();
+}
+
+// The I2C target ISR acquires when a bulk SET header arrives, racing the main loop.
+static bool bulk_take(uint8_t owner, bool evicts) {
+    uint32_t save = save_and_disable_interrupts();
+    bulk_reclaim_stale();
     bool ok = (bulk_buf_owner == BULK_OWNER_NONE && !bulk_params_pending);
+    if (ok && evicts) ok = bulk_evict_rta();
     if (ok) {
         bulk_buf_owner = owner;
+        bulk_owner_evicts = evicts;
+        bulk_tail_checked = false;
         bulk_owner_since = time_us_32();
     }
     restore_interrupts(save);
@@ -54,22 +77,38 @@ static bool bulk_take(uint8_t owner) {
 
 static void bulk_drop(uint8_t owner) {
     uint32_t save = save_and_disable_interrupts();
-    if (bulk_buf_owner == owner) bulk_buf_owner = BULK_OWNER_NONE;
+    if (bulk_buf_owner == owner) {
+        bulk_buf_owner = BULK_OWNER_NONE;
+        bulk_owner_evicts = false;
+    }
     restore_interrupts(save);
 }
 
-bool vendor_bulk_try_acquire(CtrlSource src) { return bulk_take(bulk_owner_for(src)); }
+// Every external caller streams STORE.ALL_PARAMS, which reaches the analyser tail.
+bool vendor_bulk_try_acquire(CtrlSource src) { return bulk_take(bulk_owner_for(src), true); }
 void vendor_bulk_release(CtrlSource src) { bulk_drop(bulk_owner_for(src)); }
 
-bool transient_region_flash_acquire(void) { return bulk_take(BULK_OWNER_FLASH); }
+bool transient_region_flash_acquire(void) {
+    return bulk_take(BULK_OWNER_FLASH, TRANSIENT_FLASH_EVICTS_RTA);
+}
 void transient_region_flash_release(void) { bulk_drop(BULK_OWNER_FLASH); }
 bool transient_region_flash_holds(void) { return bulk_buf_owner == BULK_OWNER_FLASH; }
 
+bool transient_region_rta_free(void) {
+    bulk_reclaim_stale();
+    return !(bulk_buf_owner != BULK_OWNER_NONE && bulk_owner_evicts) && !bulk_params_pending;
+}
+
 // The owner check and the store are one step, so a stale reclaim (by FLASH, say)
-// can never land behind a byte from the transport it took the region from.
+// can never land behind a byte from the transport it took the region from. The
+// first tail byte also waits out an analyser write that began before the eviction.
 bool vendor_bulk_store(CtrlSource src, uint16_t idx, uint8_t b) {
     uint32_t save = save_and_disable_interrupts();
     bool ok = bulk_buf_owner == bulk_owner_for(src) && idx < sizeof(transient_region.bytes);
+    if (ok && idx >= TRANSIENT_RTA_OFFSET && !bulk_tail_checked) {
+        ok = bulk_owner_evicts && !rta_writer_busy();
+        bulk_tail_checked = ok;
+    }
     if (ok) transient_region.bytes[idx] = b;
     restore_interrupts(save);
     return ok;
@@ -97,8 +136,17 @@ bool ctrl_is_bulk_get(uint16_t wIndex, uint8_t bRequest) {
 
 // USB holds the lock from SETUP to the status ACK (vc_usb.c); the SETUP-stage
 // cleanup in tud_vendor_control_xfer_cb drops it if the host abandons a transfer.
-bool vc_bulk_usb_acquire(void) { return vendor_bulk_try_acquire(CTRL_SOURCE_USB); }
+bool vc_bulk_usb_acquire(bool evicts) { return bulk_take(BULK_OWNER_USB, evicts); }
 void vc_bulk_usb_release(void) { vendor_bulk_release(CTRL_SOURCE_USB); }
+
+// A chunk session reaches the analyser tail; an earlier USB hold may not have.
+static bool vc_bulk_usb_hold_evicting(void) {
+    uint32_t save = save_and_disable_interrupts();
+    bool ok = bulk_buf_owner == BULK_OWNER_USB && (bulk_owner_evicts || bulk_evict_rta());
+    if (ok) bulk_owner_evicts = true;
+    restore_interrupts(save);
+    return ok;
+}
 
 // UART and I2C stream only STORE.ALL_PARAMS (ctrl_dispatch_get/set supply the
 // buffer); internal callers have no bulk buffer. USB-only bulk commands never get here.
@@ -172,7 +220,8 @@ bool vc_bulk_chunk_continues(uint16_t id, bool is_get) {
 // Offset 0 (re)opens a session under the lock; later offsets must continue the
 // session the lock still guards.
 static VcResult vc_chunk_open(bool is_get) {
-    if (!vendor_bulk_usb_holds() && !vendor_bulk_try_acquire(CTRL_SOURCE_USB))
+    if (vendor_bulk_usb_holds() ? !vc_bulk_usb_hold_evicting()
+                                : !vc_bulk_usb_acquire(true))
         return VC_ERR_BUSY;
     usb_chunk_sessions_close();
     if (is_get) usb_chunk_get_open = true;
@@ -257,12 +306,13 @@ VcResult vc_bulk_usb_setup(uint16_t id, bool is_get, uint16_t wValue, uint16_t w
         return is_get ? VC_OK : vc_chunk_set_begin(wValue, wLength);   // a GET opens in its handler
     if (id == VC_STORE_ALL_PARAMS && !is_get && wLength != VC_BULK_PARAMS_LEN)
         return VC_ERR_LENGTH;
-    return vc_bulk_usb_acquire() ? VC_OK : VC_ERR_BUSY;
+    return vc_bulk_usb_acquire(id == VC_STORE_ALL_PARAMS) ? VC_OK : VC_ERR_BUSY;
 }
 
+// Every other bulk reply ends below the analyser tail, so it never evicts it.
 uint8_t *vc_bulk_usb_window(uint16_t id, uint16_t wValue, uint16_t wLength, uint16_t *cap) {
     if (id != VC_STORE_ALL_PARAMS_CHUNK) {
-        *cap = vc_bulk_cap();
+        *cap = (id == VC_STORE_ALL_PARAMS) ? vc_bulk_cap() : (uint16_t)TRANSIENT_RTA_OFFSET;
         return bulk_param_buf;
     }
     if (wValue >= VC_BULK_PARAMS_LEN) {
