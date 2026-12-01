@@ -12,6 +12,7 @@
 #include "vc_pins.h"
 #include "usb_audio.h"
 #include "bulk_params.h"
+#include "transient_region.h"
 #include "notify.h"
 #include "config.h"
 
@@ -299,7 +300,7 @@ static void frame_complete(bool good) {
         return;
     }
     if (discard) {
-        // Nothing was acquired (bulk-locked never acquired; oversize is non-bulk).
+        // Nothing is held (bulk-locked released or never acquired; oversize is non-bulk).
         start_tx_status(resp_type, deferred_status);
         discard = false;
         return;
@@ -341,8 +342,15 @@ static void feed_byte(uint8_t b) {
         case RX_PAYLOAD:
             rx_crc = crc16_step(rx_crc, b);
             if (!discard) {
-                if (to_bulk) bulk_param_buf[payload_pos] = b;
-                else         payload_buf[payload_pos] = b;
+                if (!to_bulk) {
+                    payload_buf[payload_pos] = b;
+                } else if (!vendor_bulk_store(CTRL_SOURCE_UART, payload_pos, b)) {
+                    // Lost the region mid-frame: consume the rest and answer BULK_LOCKED.
+                    release_parser_bulk();
+                    to_bulk = false;
+                    discard = true;
+                    deferred_status = CTRL_STATUS_BULK_LOCKED;
+                }
             }
             payload_pos++;
             if (payload_pos == wLen) { crc_pos = 0; rx_state = RX_CRC; }

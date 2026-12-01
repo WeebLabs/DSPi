@@ -1,12 +1,14 @@
 /*
- * vc_bulk.c: the bulk_param_buf lock shared by USB, UART and I2C, VC_F_BULK
- * routing on every transport, and the USB chunk sessions of STORE.ALL_PARAMS_CHUNK.
+ * vc_bulk.c: the transient region and its lock, shared by USB, UART, I2C and
+ * flash writes, VC_F_BULK routing on every transport, and the USB chunk sessions
+ * of STORE.ALL_PARAMS_CHUNK.
  */
 
 #include "vc_internal.h"
 #include "config.h"
 #include "usb_audio.h"
 #include "bulk_params.h"
+#include "transient_region.h"
 #include "hardware/sync.h"
 #include "pico/time.h"
 
@@ -15,41 +17,62 @@ _Static_assert(sizeof(WireBulkParams) <= WIRE_BULK_BUF_SIZE, "chunk offsets inde
 
 #define VC_BULK_PARAMS_LEN ((uint16_t)sizeof(WireBulkParams))
 
+// In .bss_aligned, where its 256-byte alignment costs no padding (zeroed by audio_input.c).
+TransientRegion __attribute__((section(".bss.aligned.transient_region"))) transient_region;
+
 uint8_t *vc_bulk_buf(void) { return bulk_param_buf; }
 uint16_t vc_bulk_cap(void) { return (uint16_t)WIRE_BULK_BUF_SIZE; }
 
-// ---- bulk_param_buf lock ----
+// ---- Transient region lock ----
 // One owner at a time; after a SET is handed over, bulk_params_pending guards the
 // buffer until the main loop has applied it. Owner is CtrlSource + 1, 0 = free.
 #define BULK_OWNER_NONE  0u
 #define BULK_OWNER_USB   ((uint8_t)(CTRL_SOURCE_USB + 1))
+#define BULK_OWNER_FLASH 0x80u
 static volatile uint8_t bulk_buf_owner = BULK_OWNER_NONE;
 static uint32_t bulk_owner_since;
 
 static inline uint8_t bulk_owner_for(CtrlSource src) { return (uint8_t)(src + 1); }
 
 // The I2C target ISR acquires when a bulk SET header arrives, racing the main loop.
-// USB gets a longer stale window because EP0 has no refresh hook.
-bool vendor_bulk_try_acquire(CtrlSource src) {
+// USB gets a longer stale window because EP0 has no refresh hook; FLASH never expires.
+static bool bulk_take(uint8_t owner) {
     uint32_t save = save_and_disable_interrupts();
-    if (bulk_buf_owner != BULK_OWNER_NONE) {
+    if (bulk_buf_owner != BULK_OWNER_NONE && bulk_buf_owner != BULK_OWNER_FLASH) {
         uint32_t limit = (bulk_buf_owner == BULK_OWNER_USB) ? 3000000u : 500000u;
         if ((uint32_t)(time_us_32() - bulk_owner_since) > limit)
             bulk_buf_owner = BULK_OWNER_NONE;
     }
     bool ok = (bulk_buf_owner == BULK_OWNER_NONE && !bulk_params_pending);
     if (ok) {
-        bulk_buf_owner = bulk_owner_for(src);
+        bulk_buf_owner = owner;
         bulk_owner_since = time_us_32();
     }
     restore_interrupts(save);
     return ok;
 }
 
-void vendor_bulk_release(CtrlSource src) {
+static void bulk_drop(uint8_t owner) {
     uint32_t save = save_and_disable_interrupts();
-    if (bulk_buf_owner == bulk_owner_for(src)) bulk_buf_owner = BULK_OWNER_NONE;
+    if (bulk_buf_owner == owner) bulk_buf_owner = BULK_OWNER_NONE;
     restore_interrupts(save);
+}
+
+bool vendor_bulk_try_acquire(CtrlSource src) { return bulk_take(bulk_owner_for(src)); }
+void vendor_bulk_release(CtrlSource src) { bulk_drop(bulk_owner_for(src)); }
+
+bool transient_region_flash_acquire(void) { return bulk_take(BULK_OWNER_FLASH); }
+void transient_region_flash_release(void) { bulk_drop(BULK_OWNER_FLASH); }
+bool transient_region_flash_holds(void) { return bulk_buf_owner == BULK_OWNER_FLASH; }
+
+// The owner check and the store are one step, so a stale reclaim (by FLASH, say)
+// can never land behind a byte from the transport it took the region from.
+bool vendor_bulk_store(CtrlSource src, uint16_t idx, uint8_t b) {
+    uint32_t save = save_and_disable_interrupts();
+    bool ok = bulk_buf_owner == bulk_owner_for(src) && idx < sizeof(transient_region.bytes);
+    if (ok) transient_region.bytes[idx] = b;
+    restore_interrupts(save);
+    return ok;
 }
 
 // A slow transport refreshes the stale timer while it streams (a full bulk
@@ -171,7 +194,7 @@ VcResult vc_bulk_chunk_get(VcCtx *c) {
     if (off == 0) {
         VcResult r = vc_chunk_open(true);
         if (r != VC_OK) return r;
-        bulk_params_collect((WireBulkParams *)bulk_param_buf);
+        bulk_params_collect(&transient_region.bulk);
     } else if (!vc_chunk_live(true)) {
         return VC_ERR_STATE;   // no snapshot: restart at offset 0
     }

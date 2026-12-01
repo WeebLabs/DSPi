@@ -71,11 +71,16 @@ uint8_t ctrl_dispatch_set(CtrlSource src, uint8_t bRequest, uint16_t wValue,
 bool vendor_is_bulk_set(uint16_t wIndex, uint8_t bRequest, uint16_t wLength);
 bool ctrl_is_bulk_get(uint16_t wIndex, uint8_t bRequest);
 
-// bulk_param_buf ownership across USB, UART and I2C. External owners go stale
-// after 500 ms without vendor_bulk_touch(), a USB owner after 3 s. IRQ-safe.
+// bulk_param_buf ownership across USB, UART, I2C and flash writes (transient_region.h).
+// External owners go stale after 500 ms without vendor_bulk_touch(), a USB owner
+// after 3 s. IRQ-safe.
 bool vendor_bulk_try_acquire(CtrlSource src);
 void vendor_bulk_release(CtrlSource src);
 void vendor_bulk_touch(CtrlSource src);
+
+// Stores one streamed payload byte at idx. False once src no longer owns the
+// region: the transport then drops the frame as CTRL_STATUS_BULK_LOCKED.
+bool vendor_bulk_store(CtrlSource src, uint16_t idx, uint8_t b);
 
 // SYS.ENTER_BOOTLOADER over UART or I2C: the transport reboots once its reply is out.
 void ctrl_reboot_request(CtrlSource src);

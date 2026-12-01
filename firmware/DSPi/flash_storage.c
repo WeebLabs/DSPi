@@ -54,6 +54,7 @@
 #include "audio_pipeline.h"  // output-ring stall bracket around the flash window
 #include "output_latency.h"  // option IDs for the V23 latency block sanitize
 #include "input_source_names.h"
+#include "transient_region.h"  // flash_stage is the head of the shared region
 
 #include "hardware/flash.h"
 #include "hardware/sync.h"
@@ -1313,7 +1314,8 @@ _Static_assert(sizeof(PresetDirectory) <= FLASH_SECTOR_SIZE,
                "PresetDirectory must fit the single directory sector");
 
 // --- Preset Slot (sectors 1-10) ---
-typedef struct __attribute__((packed)) {
+// may_alias: preset_save() builds a slot in place in the byte-typed transient region.
+typedef struct __attribute__((packed, may_alias)) {
     uint32_t magic;                          // SLOT_MAGIC
     uint16_t version;                        // Data format version (matches SLOT_DATA_VERSION)
     uint16_t slot_index;                     // Which slot this is (sanity check)
@@ -1818,21 +1820,35 @@ static float db_to_linear(float db) {
 // LOW-LEVEL FLASH HELPERS
 // ============================================================================
 
-// Page-aligned staging buffer for every flash record, sized for the largest
-// (a preset slot).  preset_save() builds its slot here in place.
-static union {
-    PresetSlot slot;
-    uint8_t    bytes[SLOT_BYTES];
-} __attribute__((aligned(256))) flash_stage;
+// Staging for every flash record: the first FLASH_STAGE_BYTES of the transient
+// region, usable only while the caller holds it as the FLASH owner.  preset_save()
+// builds its slot there in place (PresetSlot is may_alias for that).
+#define FLASH_STAGE_BYTES  TRANSIENT_STAGE_BYTES
+#define flash_stage_bytes  (transient_region.bytes)
+#define FLASH_STAGE_MAX(a, b)  ((a) > (b) ? (a) : (b))
+_Static_assert(FLASH_STAGE_BYTES ==
+               TRANSIENT_ROUND256(FLASH_STAGE_MAX(sizeof(PresetSlot), sizeof(PresetDirectory))),
+               "TRANSIENT_STAGE_BYTES must track the largest flash record");
+_Static_assert(FLASH_STAGE_BYTES % FLASH_PAGE_SIZE == 0 &&
+               FLASH_STAGE_BYTES <= sizeof(transient_region.bytes),
+               "the stage must hold whole program pages inside the region");
 
-// Erase the sector(s) covering the first `len` bytes of flash_stage and
+// Refuses (visibly) a write whose caller does not hold the region: the bytes
+// would land in a bulk payload or reply someone else owns.
+static bool flash_stage_held(void) {
+    if (transient_region_flash_holds()) return true;
+    printf("flash: write refused, staging region not held\n");
+    return false;
+}
+
+// Erase the sector(s) covering the first `len` bytes of the stage and
 // program them.  `offset` is the byte offset from the start of flash (not
-// XIP address).  The caller must have 0xFF-filled flash_stage past `len`.
+// XIP address).  The caller must have 0xFF-filled the stage past `len`.
 static int flash_program_staged(uint32_t offset, size_t len) {
     // Program size rounds to a page; erase size rounds to a sector.
     size_t write_size = (len + FLASH_PAGE_SIZE - 1)   & ~(FLASH_PAGE_SIZE - 1);
     size_t erase_size = (len + FLASH_SECTOR_SIZE - 1) & ~(FLASH_SECTOR_SIZE - 1);
-    if (len > sizeof(flash_stage.bytes)) return -1;
+    if (len > FLASH_STAGE_BYTES || !flash_stage_held()) return -1;
 
     // Never poll audio input in here: a Core 1 dispatch inside flash prep
     // crashes.  The SPDIF RX pre-drain lives in prepare_flash_write_operation().
@@ -1860,7 +1876,7 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     // playing framed silence for the whole erase/program window.
     flash_irq_blackout_begin();
     dspi_flash_range_erase(offset, erase_size);
-    dspi_flash_range_program(offset, flash_stage.bytes, write_size);
+    dspi_flash_range_program(offset, flash_stage_bytes, write_size);
     flash_irq_blackout_end();
 
     if (do_lockout) multicore_lockout_end_blocking();
@@ -1877,8 +1893,9 @@ static int flash_program_staged(uint32_t offset, size_t len) {
 
     // Verify magic survived the write
     const uint32_t *verify = (const uint32_t *)(XIP_BASE + offset);
-    const uint32_t *expected = (const uint32_t *)flash_stage.bytes;
-    if (*verify != *expected) {
+    uint32_t expected;
+    memcpy(&expected, flash_stage_bytes, sizeof(expected));
+    if (*verify != expected) {
         return -1;  // Write verification failed
     }
     return 0;
@@ -1886,9 +1903,9 @@ static int flash_program_staged(uint32_t offset, size_t len) {
 
 // Stage `len` bytes of `data` (0xFF-padded) and write them to `offset`.
 static int flash_write_sector(uint32_t offset, const void *data, size_t len) {
-    if (len > sizeof(flash_stage.bytes)) return -1;
-    memset(flash_stage.bytes, 0xFF, sizeof(flash_stage.bytes));
-    memcpy(flash_stage.bytes, data, len);
+    if (len > FLASH_STAGE_BYTES || !flash_stage_held()) return -1;
+    memset(flash_stage_bytes, 0xFF, FLASH_STAGE_BYTES);
+    memcpy(flash_stage_bytes, data, len);
     return flash_program_staged(offset, len);
 }
 
@@ -1929,6 +1946,7 @@ static void dir_upgrade_input_blocks(void) {
 // master_volume_mode).  The independent master_volume_db defaults to
 // MASTER_VOL_MAX_DB so boot-time audible behavior is unchanged post-upgrade.
 static int dir_flush(void);  // forward decl — migration calls it
+static void dir_flush_or_defer(void);  // restores: preset_load, preset_delete
 static bool dir_load_cache(void) {
     const PresetDirectory *flash_dir = DIR_ADDR;
     if (flash_dir->magic != DIR_MAGIC) {
@@ -4520,11 +4538,12 @@ uint8_t preset_save(uint8_t slot) {
     if (slot >= PRESET_SLOTS) return PRESET_ERR_INVALID_SLOT;
 
     dir_ensure();
+    if (!flash_stage_held()) return PRESET_ERR_FLASH_WRITE;
 
-    // Build the slot in place in the flash staging buffer.  Nothing else may
-    // touch flash_stage until the slot write below has finished.
-    memset(flash_stage.bytes, 0xFF, sizeof(flash_stage.bytes));
-    collect_live_state(&flash_stage.slot, slot);
+    // Build the slot in place in the stage, which the caller holds until the
+    // slot and directory writes below have finished.
+    memset(flash_stage_bytes, 0xFF, FLASH_STAGE_BYTES);
+    collect_live_state((PresetSlot *)flash_stage_bytes, slot);
 
     // Engage mute before flash writes to prevent audio glitches
     preset_mute_counter = flash_mute_hold_samples();
@@ -4608,7 +4627,7 @@ uint8_t preset_load(uint8_t slot) {
 
     // Update directory: set last active
     dir_cache.last_active_slot = slot;
-    dir_flush();  // Best-effort; preset is already loaded even if dir write fails
+    dir_flush_or_defer();  // Best-effort; preset is already loaded even if dir write fails
 
     // Close the bulk bracket; emits one BULK_INVALIDATED with source=PRESET.
     notify_end_bulk();
@@ -4656,7 +4675,7 @@ uint8_t preset_delete(uint8_t slot) {
     // Update directory — clear occupied bit and name, keep slot selected if active
     dir_cache.slot_occupied &= ~(1u << slot);
     memset(dir_cache.slot_names[slot], 0, PRESET_NAME_LEN);
-    dir_flush();
+    dir_flush_or_defer();
 
     // If deleting the active slot, apply factory defaults to live state
     if (slot == dir_cache.last_active_slot) {
@@ -4778,6 +4797,13 @@ void preset_defer_dac_hw_mute(const DacHwMuteConfig *cfg) {
 }
 
 bool preset_dir_flush_pending(void) { return dir_flush_deferred; }
+
+// A restore (load, delete) writes the directory now if its caller holds the
+// stage, else leaves it to preset_dir_flush_service() so the restore itself never waits.
+static void dir_flush_or_defer(void) {
+    if (transient_region_flash_holds()) (void)dir_flush();
+    else dir_flush_deferred = true;
+}
 
 // One attempt, like the synchronous setters: a failed write is not retried.
 uint8_t preset_dir_flush_service(void) {

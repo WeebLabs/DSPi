@@ -58,6 +58,7 @@
 #include "spatial.h"
 #include "leveller.h"
 #include "bulk_params.h"
+#include "transient_region.h"
 #include "pico/audio_spdif.h"
 #include "usb_feedback_controller.h"
 #include "usb_descriptors.h"
@@ -1756,7 +1757,10 @@ void core0_init() {
 
     // Load preset from flash.  Always selects a preset (factory defaults if
     // the target slot is empty).  Migrates legacy data on first boot.
+    // Nothing else can own the region before the transports start below.
+    bool boot_flash = transient_region_flash_acquire();
     preset_boot_load();
+    if (boot_flash) transient_region_flash_release();
     output_latency_request(preset_get_output_latency());
     output_latency_apply(48000u, active_input_source);
 
@@ -2303,9 +2307,11 @@ int main(void) {
         // even though only metadata changed: the flash blackout froze the output
         // clocks mid-frame, and external DACs clocked from BCK need the clean
         // synchronized restart (see the completion helper's comment).
+        // Each write first takes the transient region as its FLASH owner; when
+        // that fails its flag stays set and the next pass retries.
         {
             extern volatile bool flash_set_name_pending;
-            if (flash_set_name_pending) {
+            if (flash_set_name_pending && transient_region_flash_acquire()) {
                 char name[PRESET_NAME_LEN];
                 uint8_t slot;
                 uint32_t f = save_and_disable_interrupts();
@@ -2317,6 +2323,7 @@ int main(void) {
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 uint8_t status = preset_set_name(slot, name);
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
                 if (status != PRESET_OK) {
                     printf("preset_set_name failed: slot=%u err=%u\n",
@@ -2325,7 +2332,7 @@ int main(void) {
             }
 
             extern volatile bool flash_set_startup_pending;
-            if (flash_set_startup_pending) {
+            if (flash_set_startup_pending && transient_region_flash_acquire()) {
                 uint8_t mode, slot;
                 uint32_t f = save_and_disable_interrupts();
                 extern uint8_t flash_set_startup_mode;
@@ -2336,6 +2343,7 @@ int main(void) {
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 uint8_t status = preset_set_startup(mode, slot);
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
                 if (status != PRESET_OK) {
                     printf("preset_set_startup failed: mode=%u slot=%u err=%u\n",
@@ -2343,19 +2351,21 @@ int main(void) {
                 }
             }
 
-            if (input_source_names_pending()) {
+            if (input_source_names_pending() && transient_region_flash_acquire()) {
                 prepare_flash_write_operation();
                 input_source_names_apply_pending();
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
             // Latency: the full completion restarts every output at the new
             // target together, so slot alignment is untouched by the change.
             // Pending stays set until then, so a host can tell when it landed.
-            if (flash_set_output_latency_pending) {
+            if (flash_set_output_latency_pending && transient_region_flash_acquire()) {
                 uint8_t id = flash_set_output_latency_id;
                 prepare_flash_write_operation();
                 preset_set_output_latency(id);
+                transient_region_flash_release();
                 output_latency_request(id);
                 output_latency_apply(audio_state.freq, active_input_source);
                 dsp_update_delay_samples((float)audio_state.freq);   // sub alignment
@@ -2366,7 +2376,7 @@ int main(void) {
             }
 
             extern volatile bool flash_set_output_config_mode_pending;
-            if (flash_set_output_config_mode_pending) {
+            if (flash_set_output_config_mode_pending && transient_region_flash_acquire()) {
                 uint8_t val;
                 uint32_t f = save_and_disable_interrupts();
                 extern uint8_t flash_set_output_config_mode_val;
@@ -2375,21 +2385,23 @@ int main(void) {
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 preset_set_output_config_mode(val);
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
             extern volatile bool flash_save_output_config_pending;
-            if (flash_save_output_config_pending) {
+            if (flash_save_output_config_pending && transient_region_flash_acquire()) {
                 uint32_t f = save_and_disable_interrupts();
                 flash_save_output_config_pending = false;
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 preset_save_output_config();
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
             extern volatile bool flash_set_master_volume_mode_pending;
-            if (flash_set_master_volume_mode_pending) {
+            if (flash_set_master_volume_mode_pending && transient_region_flash_acquire()) {
                 uint8_t val;
                 uint32_t f = save_and_disable_interrupts();
                 extern uint8_t flash_set_master_volume_mode_val;
@@ -2398,16 +2410,18 @@ int main(void) {
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 preset_set_master_volume_mode(val);
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
             extern volatile bool flash_save_master_volume_pending;
-            if (flash_save_master_volume_pending) {
+            if (flash_save_master_volume_pending && transient_region_flash_acquire()) {
                 uint32_t f = save_and_disable_interrupts();
                 flash_save_master_volume_pending = false;
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 preset_save_master_volume();
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
@@ -2415,7 +2429,7 @@ int main(void) {
             // Live apply first (GPIO/IRQ work, no flash); persist to the
             // directory only when the new config validated, so a bad SET
             // can never clobber a good stored config.
-            if (ctrl_set_uart_pending) {
+            if (ctrl_set_uart_pending && transient_region_flash_acquire()) {
                 UartCtrlConfig cfg;
                 uint32_t f = save_and_disable_interrupts();
                 memcpy(&cfg, (const void *)&ctrl_set_uart_val, sizeof(cfg));
@@ -2426,11 +2440,14 @@ int main(void) {
                 if (status == PIN_CONFIG_SUCCESS) {
                     prepare_flash_write_operation();
                     preset_set_ctrl_iface(&cfg, NULL);
+                    transient_region_flash_release();
                     complete_flash_write_operation_full();
+                } else {
+                    transient_region_flash_release();
                 }
             }
 
-            if (ctrl_set_i2c_pending) {
+            if (ctrl_set_i2c_pending && transient_region_flash_acquire()) {
                 I2cCtrlConfig cfg;
                 uint32_t f = save_and_disable_interrupts();
                 memcpy(&cfg, (const void *)&ctrl_set_i2c_val, sizeof(cfg));
@@ -2441,7 +2458,10 @@ int main(void) {
                 if (status == PIN_CONFIG_SUCCESS) {
                     prepare_flash_write_operation();
                     preset_set_ctrl_iface(NULL, &cfg);
+                    transient_region_flash_release();
                     complete_flash_write_operation_full();
+                } else {
+                    transient_region_flash_release();
                 }
             }
 
@@ -2603,7 +2623,7 @@ int main(void) {
                 // (bindings + IR commands + slot names + groups + macros + display
                 // config and pages) in one directory flash write, then clear the
                 // dirty preview flag on success.
-                if (cs_save_pending) {
+                if (cs_save_pending && transient_region_flash_acquire()) {
                     uint32_t f = save_and_disable_interrupts();
                     cs_save_pending = false;
                     restore_interrupts(f);
@@ -2617,6 +2637,7 @@ int main(void) {
                                                    control_surfaces_group_config(),
                                                    control_surfaces_macro_config(),
                                                    control_surfaces_display_flash());
+                    transient_region_flash_release();
                     complete_flash_write_operation_full();
                     cs_last_status = (rc == PRESET_OK) ? PIN_CONFIG_SUCCESS
                                                        : CS_STATUS_FLASH_ERROR;
@@ -2645,7 +2666,7 @@ int main(void) {
             // and other peripherals survive the flash blackout.
             extern volatile bool flash_set_dac_hw_mute_pending;
             extern DacHwMuteConfig flash_set_dac_hw_mute_val;
-            if (flash_set_dac_hw_mute_pending) {
+            if (flash_set_dac_hw_mute_pending && transient_region_flash_acquire()) {
                 DacHwMuteConfig hw;
                 uint32_t f = save_and_disable_interrupts();
                 memcpy(&hw, (const void *)&flash_set_dac_hw_mute_val, sizeof(hw));
@@ -2653,13 +2674,15 @@ int main(void) {
                 restore_interrupts(f);
                 prepare_flash_write_operation();
                 (void)dac_hw_mute_set_config(&hw);
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
             // A directory write a restore deferred and that did not land inline.
-            if (preset_dir_flush_pending()) {
+            if (preset_dir_flush_pending() && transient_region_flash_acquire()) {
                 prepare_flash_write_operation();
                 (void)preset_dir_flush_service();
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
@@ -2949,7 +2972,11 @@ int main(void) {
                 // Apply the new preset: overwrites all DSP state (EQ, delays,
                 // matrix, gains, output_types[]), recalculates filter coefficients,
                 // transitions Core 1 mode, and writes the directory to flash.
+                // Without the region the load still runs now and its directory
+                // write is deferred, so it keeps its place against a bulk SET.
+                bool dir_held = transient_region_flash_acquire();
                 preset_load(pending_preset_load_slot);
+                if (dir_held) transient_region_flash_release();
 
                 // SPDIF RX restart is deferred until after process_type_switches
                 // (or the no-type-change branch) below.  Restarting here would
@@ -3017,7 +3044,7 @@ int main(void) {
                 }
             }
 
-            if (preset_save_pending) {
+            if (preset_save_pending && transient_region_flash_acquire()) {
                 preset_save_pending = false;
                 __dmb();
 
@@ -3027,6 +3054,7 @@ int main(void) {
                 // cannot remain in a skewed/underfilled state.
                 prepare_flash_write_operation();
                 uint8_t status = preset_save(pending_preset_save_slot);
+                transient_region_flash_release();
                 complete_flash_write_operation_full();
                 if (status != PRESET_OK) {
                     printf("preset_save failed: slot=%u err=%u\n",
@@ -3053,12 +3081,16 @@ int main(void) {
 
                 // Single prepare/complete bracket around all deletes —
                 // each preset_delete() does its own flash erase internally.
+                // The erase needs no stage; only the directory write is
+                // deferred when the region is busy, as for a preset load.
+                bool dir_held = transient_region_flash_acquire();
                 prepare_flash_write_operation();
                 for (int slot = 0; slot < PRESET_SLOTS; slot++) {
                     if (mask & (1u << slot)) {
                         preset_delete(slot);
                     }
                 }
+                if (dir_held) transient_region_flash_release();
 
                 // Deleting the active slot applies factory defaults, which can
                 // change output types and pins.  A transition does the restart
@@ -3260,15 +3292,19 @@ int main(void) {
             // explicit STORE.OUTPUT_CONFIG_SAVE, so a bulk push doesn't stomp it.
             uint16_t _occ; uint8_t _m, _d, _la, oc_mode, _mv_mode;
             preset_get_directory(&_occ, &_m, &_d, &_la, &oc_mode, &_mv_mode);
-            int err = bulk_params_apply((const WireBulkParams *)bulk_param_buf,
+            int err = bulk_params_apply(&transient_region.bulk,
                                         oc_mode == OUTPUT_CONFIG_MODE_WITH_PRESET);
             // The flag guards bulk_param_buf against a new acquire, so it drops
             // only after the apply's last read of the payload.
             __dmb();
             bulk_params_pending = false;
             // The apply deferred its directory write (DAC mute) until the payload
-            // was consumed; it lands here, inside this handler's mute bracket.
-            if (preset_dir_flush_pending()) (void)preset_dir_flush_service();
+            // was consumed; it lands here, inside this handler's mute bracket,
+            // unless a transport took the region first (then a later pass writes it).
+            if (preset_dir_flush_pending() && transient_region_flash_acquire()) {
+                (void)preset_dir_flush_service();
+                transient_region_flash_release();
+            }
             if (err == 0) {
                 float rate = (float)audio_state.freq;
                 dsp_recalculate_all_filters(rate);

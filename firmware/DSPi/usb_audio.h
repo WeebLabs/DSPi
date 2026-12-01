@@ -112,7 +112,6 @@ void wirecap_usb_set_selected_rate(uint32_t rate);
 #endif
 extern volatile bool bulk_params_pending;
 extern volatile bool output_type_switch_in_progress;
-extern uint8_t bulk_param_buf[];
 extern char channel_names[NUM_CHANNELS][PRESET_NAME_LEN];
 // Compute the canonical default name for a channel given input source and output slot types.
 // `output_types` may be NULL when `ch` is an input channel or PDM.

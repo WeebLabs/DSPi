@@ -12,6 +12,7 @@
 #include "vc_pins.h"
 #include "usb_audio.h"
 #include "bulk_params.h"
+#include "transient_region.h"
 
 #include <string.h>
 #include "pico/stdlib.h"
@@ -128,7 +129,14 @@ static void on_receive_byte(uint8_t b) {
 
     uint32_t pidx = rx_count - I2C_CTRL_HEADER_LEN;
     if (rx_bulk) {
-        if (pidx < sizeof(WireBulkParams)) bulk_param_buf[pidx] = b;
+        if (pidx < sizeof(WireBulkParams) &&
+            !vendor_bulk_store(CTRL_SOURCE_I2C, (uint16_t)pidx, b)) {
+            // Lost the region mid-frame: consume the rest and answer BULK_LOCKED.
+            vendor_bulk_release(CTRL_SOURCE_I2C);
+            rx_bulk = false;
+            rx_discard = true;
+            rx_discard_status = CTRL_STATUS_BULK_LOCKED;
+        }
     } else if (!rx_discard && pidx < sizeof(rx_payload)) {
         rx_payload[pidx] = b;
     }
