@@ -1889,6 +1889,9 @@ void core0_init() {
     // "feedback targeting lower fill" asymmetry between boot-with-SPDIF and
     // the runtime USB→SPDIF switch.  The runtime path already calls this;
     // boot was the odd one out.
+    // Only the switch handler writes the source, so it is USB here; should that
+    // change, hand USB's arena claim over before a receiver start panics on it.
+    if (active_input_source != INPUT_SOURCE_USB) usb_audio_arena_release();
     if (input_source_is_spdif(active_input_source)) {
         prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
         spdif_input_start();
@@ -3640,7 +3643,12 @@ int main(void) {
                     }
                 }
 
+                // The USB ring slots live in the input capture arena. Claim it
+                // before the flip; on leaving USB, no push can follow the flip,
+                // so flush and release before the new receiver's start claims.
+                if (new_source == INPUT_SOURCE_USB) usb_audio_arena_claim();
                 active_input_source = new_source;
+                if (old_source == INPUT_SOURCE_USB) usb_audio_arena_release();
                 rta_restart();
 
                 // The option in force depends on the source (low latency needs a

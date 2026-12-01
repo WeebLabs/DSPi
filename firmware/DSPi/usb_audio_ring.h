@@ -4,7 +4,7 @@
  * Lock-free single-producer single-consumer ring buffer for decoupling
  * the USB isochronous audio packet ISR from main-loop DSP processing.
  *
- * Producer: USB audio packet ISR (_as_audio_packet) on Core 0
+ * Producer: uac1_driver_xfer_cb, dispatched by tud_task() on the Core 0 main loop
  * Consumer: main loop (usb_audio_drain_ring) on Core 0
  *
  * Design follows the PDM ring pattern in pdm_generator.c.  Fixed-slot
@@ -58,7 +58,9 @@ typedef struct {
 } usb_audio_slot_t;
 
 typedef struct {
-    usb_audio_slot_t slots[USB_RING_SLOTS];
+    // The input capture arena's usb_slots member (input_capture_arena.h). Other
+    // receivers overwrite it while they own the arena, so head must equal tail then.
+    usb_audio_slot_t *slots;
     volatile uint8_t head;              // Written by USB ISR (producer) only
     volatile uint8_t tail;              // Written by main loop (consumer) only
     volatile uint32_t overrun_count;    // Ring-full drops + oversize drops

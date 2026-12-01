@@ -1,8 +1,9 @@
 /*
  * input_capture_arena.h; shared storage for the input capture buffers.
  *
- * The SPDIF RX FIFO, the I2S RX rings and the ADAT RX ring are mutually
- * exclusive (one input source runs at a time), so they overlay one arena.
+ * The SPDIF RX FIFO, the I2S RX rings, the ADAT RX ring and the USB packet
+ * ring's slots are mutually exclusive (one input source runs at a time), so
+ * they overlay one arena.
  * See Documentation/current_architecture.md "Input Capture Arena" for the
  * ownership invariant and the per-platform sizes.
  */
@@ -12,6 +13,7 @@
 
 #include <stdint.h>
 #include "pico.h"
+#include "usb_audio_ring.h"
 
 // Geometry mirrors the owning modules' own ring constants; each module
 // static-asserts its constants against these, so a size change there breaks
@@ -64,7 +66,10 @@ typedef union {
 #endif
     uint32_t i2s_ring[INPUT_ARENA_I2S_PAIRS][INPUT_ARENA_I2S_WORDS];
     InputArenaSpdif spdif;
+    usb_audio_slot_t usb_slots[USB_RING_SLOTS];
 } __attribute__((aligned(INPUT_ARENA_ALIGN))) InputCaptureArena;
+_Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= sizeof(InputArenaSpdif),
+               "USB ring slots must not grow the arena");
 
 extern InputCaptureArena input_capture_arena;
 
@@ -73,11 +78,12 @@ typedef enum {
     INPUT_ARENA_SPDIF,
     INPUT_ARENA_I2S,
     INPUT_ARENA_ADAT,
+    INPUT_ARENA_USB,
 } InputArenaOwner;
 
 // Claim panics unless the arena is free or already held by the same owner:
 // two live receivers would write the same bytes.  Release by a non-owner is
-// a no-op.  USB claims nothing.
+// a no-op.  USB owns it exactly while it is the active source (boot included).
 void input_arena_claim(InputArenaOwner owner);
 void input_arena_release(InputArenaOwner owner);
 InputArenaOwner input_arena_get_owner(void);

@@ -47,6 +47,7 @@
 #include "bulk_params.h"
 #include "notify.h"
 #include "usb_audio_ring.h"
+#include "input_capture_arena.h"
 #include "usb_feedback_controller.h"
 #include "audio_input.h"
 #include "lg_sound_sync.h"
@@ -119,9 +120,9 @@ volatile uint8_t pending_preset_save_slot = 0;
 volatile uint16_t preset_delete_mask = 0;  // Bitmask of slots pending delete
 volatile bool factory_reset_pending = false;
 
-// SPSC ring buffer: USB audio ISR pushes raw packets, main loop consumes
-// and runs the DSP pipeline.  Placed in RAM for flash-operation safety.
-static usb_audio_ring_t __not_in_flash("audio_ring") audio_ring;
+// SPSC ring buffer: xfer_cb pushes raw packets, the main loop consumes and runs
+// the DSP pipeline.  Slots are arena storage, valid only while USB owns the arena.
+static usb_audio_ring_t audio_ring = { .slots = input_capture_arena.usb_slots };
 
 // USB packet arrival timestamp for gap detection.  File-scope (not function-
 // local) so it can be reset to 0 on stream lifecycle transitions in
@@ -773,6 +774,18 @@ DSP_TIME_CRITICAL
 void usb_audio_flush_ring(void) {
     usb_audio_ring_flush(&audio_ring);
     audio_ring_last_push_us = 0;
+}
+
+// Source-switch handover (main.c).  Release only after the source has left USB,
+// so no push can follow the flush; claim before the flip back.
+void usb_audio_arena_release(void) {
+    usb_audio_ring_flush(&audio_ring);
+    input_arena_release(INPUT_ARENA_USB);
+}
+
+void usb_audio_arena_claim(void) {
+    input_arena_claim(INPUT_ARENA_USB);
+    usb_audio_ring_flush(&audio_ring);
 }
 
 // Ring overrun accessor (audio_ring is static)
@@ -1468,7 +1481,7 @@ static bool uac1_driver_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_cont
 
 // ----------------------------------------------------------------------------
 // Endpoint transfer completion — audio RX producer + feedback re-arm.
-// Runs in USB IRQ context (rp2040/rp2350 DCD fires xfer_cb synchronously).
+// Runs in tud_task() on the main loop (the DCD queues XFER_COMPLETE from the IRQ).
 // ----------------------------------------------------------------------------
 
 static bool __not_in_flash_func(uac1_driver_xfer_cb)(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
@@ -1488,10 +1501,8 @@ static bool __not_in_flash_func(uac1_driver_xfer_cb)(uint8_t rhport, uint8_t ep_
             }
             audio_ring_last_push_us = now;
 
-            // Only queue host audio when USB is the active DSP input source.
-            // In SPDIF mode the ring would never be drained, every push past
-            // the 4-slot ring fill would bump overrun_count for no reason,
-            // and (more importantly) the data would be discarded anyway.
+            // Only queue host audio while USB is the active source: otherwise
+            // another receiver owns the arena holding the slots (main.c switch).
             if (active_input_source == INPUT_SOURCE_USB) {
                 usb_audio_ring_push(&audio_ring, ep_out_buf,
                                     xferred_bytes > 0xFFFFu ? 0xFFFFu : (uint16_t)xferred_bytes);

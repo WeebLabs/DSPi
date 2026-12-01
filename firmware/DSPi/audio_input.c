@@ -23,7 +23,9 @@ static void __attribute__((constructor)) bss_aligned_clear(void) {
     memset(__bss_aligned_start__, 0,
            (size_t)(__bss_aligned_end__ - __bss_aligned_start__));
 }
-static InputArenaOwner arena_owner = INPUT_ARENA_FREE;
+// USB from reset, matching active_input_source's initialiser: the USB ring
+// slots are live from the first packet. Only the source switch hands it over.
+static InputArenaOwner arena_owner = INPUT_ARENA_USB;
 
 void input_arena_claim(InputArenaOwner owner) {
     // A second live owner would write another receiver's ring; fail loudly at
