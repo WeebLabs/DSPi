@@ -106,24 +106,30 @@ void __not_in_flash_func(loopback_push_slot0)(const int32_t *l, const int32_t *r
 static uint32_t g_last_freq     = 0;
 static float    g_nominal_fpf   = 48.0f;   /* nominal stereo frames per USB frame */
 static float    g_acc           = 0.0f;    /* fractional-sample accumulator */
-static uint32_t g_silence_frames = 48;     /* silence packet size = rate / 1000  */
+static uint32_t g_silence_frames = 48;     /* rate / 1000, clamped to one packet */
 static bool     g_primed        = false;   /* ring has reached target at least once */
 
 /* IN packet scratch (.bss). Only touched while no transfer is in flight. */
 static uint8_t __attribute__((aligned(4))) g_pkt[LOOPBACK_EP_IN_SIZE];
+_Static_assert(sizeof(g_pkt) == LOOPBACK_MAX_FRAMES_PER_PACKET * LOOPBACK_BYTES_PER_FRAME,
+               "g_pkt must hold exactly one maximum-size capture packet");
 
 static inline void refresh_rate(void) {
     uint32_t f = audio_state.freq;
     if (f != g_last_freq) {
         g_last_freq      = f;
         g_nominal_fpf    = (float)f / 1000.0f;
+        /* Above 52 kHz rate/1000 exceeds g_pkt; an overrun here zeroes TinyUSB's EP0 state. */
         g_silence_frames = f / 1000u;
+        if (g_silence_frames > LOOPBACK_MAX_FRAMES_PER_PACKET)
+            g_silence_frames = LOOPBACK_MAX_FRAMES_PER_PACKET;
         g_acc            = 0.0f;
     }
 }
 
 static inline uint16_t silence_bytes(void) {
-    return (uint16_t)(g_silence_frames * LOOPBACK_BYTES_PER_FRAME);
+    uint32_t n = g_silence_frames * LOOPBACK_BYTES_PER_FRAME;
+    return (uint16_t)(n > sizeof(g_pkt) ? sizeof(g_pkt) : n);
 }
 
 /*

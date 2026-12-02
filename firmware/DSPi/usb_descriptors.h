@@ -105,8 +105,8 @@
 // LOOPBACK CAPTURE FUNCTION (DSPI_LOOPBACK, debug build only)
 //
 // A second UAC1 audio function exposing output slot 0 as a 2-ch 24-bit
-// isochronous IN (recording) endpoint.  Rates are capped at DSPi's operating
-// range (44.1/48 kHz) which also keeps the RP2040 USB DPRAM budget small.
+// isochronous IN (recording) endpoint.  It advertises 44.1/48 kHz only, which
+// keeps the RP2040 USB DPRAM budget small; faster DSPi rates are clamped to a packet.
 // ----------------------------------------------------------------------------
 #ifdef DSPI_LOOPBACK
 #define LOOPBACK_IN_ENDPOINT        0x81U  // isochronous async IN (capture)

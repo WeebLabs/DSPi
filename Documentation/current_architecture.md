@@ -566,7 +566,7 @@ Block-based two-phase architecture with dual-core EQ processing, all in Q28 fixe
 ---
 
 ## USB Audio Loopback Capture (DSPI_LOOPBACK)
-*Last updated: 2026-12-01 (data path: the tap reads the finalized S24 rows, NULL for a silent slot). Previously 2026-11-16 (harness capture retry described as built: `_capture`, three attempts, then SKIP). Previously 2026-11-16 (glitch counters read through `DIAG.LOOPBACK_STATS`); 2026-11-15 (Host side: harness already captures from DSPi; release builds read 0 at GET_STATUS 24/25); 2026-08-02 (capture glitch counters on REQ_GET_STATUS 24/25)*
+*Last updated: 2026-12-02 (silence fill clamped to one packet; 96 kHz capture is not a measurement mode). Previously 2026-12-01 (data path: the tap reads the finalized S24 rows, NULL for a silent slot). Previously 2026-11-16 (harness capture retry described as built: `_capture`, three attempts, then SKIP). Previously 2026-11-16 (glitch counters read through `DIAG.LOOPBACK_STATS`); 2026-11-15 (Host side: harness already captures from DSPi; release builds read 0 at GET_STATUS 24/25); 2026-08-02 (capture glitch counters on REQ_GET_STATUS 24/25)*
 
 A **debug/verification-only** feature, compiled in only when the `DSPI_LOOPBACK`
 build flag is defined. It folds the standalone `~/USBrx` S/PDIF-to-USB recorder's
@@ -638,6 +638,14 @@ slot-0 final 24-bit samples (buf_out rows 0 and 1 after finalization, admitted b
   correction toward `TARGET_FILL_FRAMES` = 256 (~5.3 ms), with a fractional-sample
   accumulator. Primes to target before streaming; underrun emits silence and
   re-primes. Ported from USBrx, reading the internal ring instead of a S/PDIF FIFO.
+- **Packet bound (2026-12-02):** every packet, silence included, is at most
+  `LOOPBACK_MAX_FRAMES_PER_PACKET` (52 frames, the size of `g_pkt`). The silence
+  packet was `rate / 1000` frames unclamped, so at 96 kHz the prime and underrun
+  paths wrote 576 B into the 312 B `g_pkt` and overran TinyUSB's endpoint table
+  behind it, killing EP0 until a power cycle. Capture at 96 kHz (or 88.2 kHz) is
+  still not a valid measurement mode: the endpoint advertises 44.1/48 kHz only,
+  and the servo can send at most 52 frames per USB frame, so the ring overflows
+  continuously. The fix only keeps the device alive in that state.
 
 ### Glitch counters (`DIAG.LOOPBACK_STATS`)
 The capture is asynchronous to the host, so it can lose or insert frames in two
