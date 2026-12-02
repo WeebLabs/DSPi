@@ -95,7 +95,7 @@ static uint64_t sample(inst_t *in) {
     if (expected < 0) expected = 0;
     uint32_t w = expected < (int64_t)(PWM_FIFO_WORDS / 2) ? delta : pwm_fifo_lap_words(delta, (uint64_t)expected);
     if (w != tru) FAIL("unwrap: got %u, true %llu", w, (unsigned long long)tru);
-    pwm_fifo_play_advance(&in->s.play, w, K);
+    pwm_fifo_play_advance(&in->s.play, w, K, pwm_fifo_kinv(K));
     if (in->s.play.words != (uint32_t)Tn || in->s.play.frames != (uint32_t)(Tn / K) || in->s.play.rem != (uint32_t)(Tn % K))
         FAIL("play tracker diverged from truth");
     in->last_T = Tn;
@@ -184,7 +184,7 @@ static int service(inst_t *in, uint64_t start_us) {
             in->settled = 1;
             return 1;
         }
-        c += CYC((uint64_t)p.nframes * (COST_FRAME + K * COST_PULSE));
+        c += CYC(COST_CALL + (uint64_t)p.nframes * (COST_FRAME + K * COST_PULSE));
         uint32_t lead = pwm_fifo_reader_lead_frames(K, in->off.n, in->off.d);
         uint64_t play_frame = Ts / K;
         for (uint32_t f = 0; f < p.nframes; f++) {
@@ -307,49 +307,93 @@ int main(int argc, char **argv) {
 }
 """
 
-# Pump costs per platform in sys cycles at 307.2 MHz, High, per slot. frame/pulse: run_high's per-frame
-# and per-pulse paths (static counts of the compiled kernel).
-# sample: play sample and plan before a segment's first write; inst: rest of a slot's per-pass cost.
+# Pump costs per platform in sys cycles at 307.2 MHz, High, per slot. frame/pulse/call: run_high's
+# per-frame, per-pulse and per-call paths, from qemu instruction counts of the compiled kernel times 1.2
+# (M33) or 1.4 (M0+) cycles per instruction. sample: play sample and plan before a segment's first write;
+# inst: rest of a slot's per-pass cost. Estimates; pwm_output_plan.md "Core 1 load" has the derivation.
+# A row with "over" scales the kernel costs so a full chunk at each rate takes 95 % of
+# PWM_PUMP_SEG_MAX_US: the most the segment bound allows, which overloads the pass with in-bound segments.
 COSTS = {
-    "rp2040": dict(n_inst=2, frame=491, pulse=166, fill=8, ramp=14, sample=200, inst=800, irq=150, margin_pct=110),
-    "rp2350": dict(n_inst=4, frame=339, pulse=108, fill=6, ramp=10, sample=200, inst=600, irq=150, margin_pct=110),
-    "rp2350x2": dict(n_inst=2, frame=339, pulse=108, fill=6, ramp=10, sample=200, inst=600, irq=150, margin_pct=110),
+    "rp2040": dict(n_inst=2, frame=280, pulse=157, call=460, fill=8, ramp=14, sample=200, inst=800, irq=150,
+                   margin_pct=110),
+    "rp2350": dict(n_inst=4, frame=190, pulse=67, call=250, fill=6, ramp=10, sample=200, inst=600, irq=150,
+                   margin_pct=110),
+    "rp2350x2": dict(n_inst=2, frame=190, pulse=67, call=250, fill=6, ramp=10, sample=200, inst=600, irq=150,
+                     margin_pct=110),
+    "rp2040over": dict(n_inst=2, frame=280, pulse=157, call=460, fill=8, ramp=14, sample=200, inst=800, irq=150,
+                       margin_pct=110, over=True),
+    "rp2350over": dict(n_inst=4, frame=190, pulse=67, call=250, fill=6, ramp=10, sample=200, inst=600, irq=150,
+                       margin_pct=110, over=True),
 }
+SCALED = ("frame", "pulse", "call")
 RATES = {44100: 9, 48000: 8, 96000: 4}
 SYS_HZ = 307.2e6
 
 
-def header_consts():
-    text = open(os.path.join(LIB, "include", "pico", "pwm_fifo_math.h")).read()
-    get = lambda name: int(re.search(rf"#define {name}\s+(\d+)u", text).group(1))
-    c = {n: get(n) for n in ("PWM_PUMP_PERIOD_US", "PWM_PUMP_BUDGET_US", "PWM_PUMP_MIN_GAP_US",
-                             "PWM_PUMP_LEAD_WORDS", "PWM_PUMP_CHUNK_WORDS", "PWM_PUMP_SEG_MAX_US",
-                             "PWM_PULSE_HZ_MAX")}
-    c["GUARD"] = -(-c["PWM_PULSE_HZ_MAX"] * c["PWM_PUMP_SEG_MAX_US"] // 1000000) + 1
+HEADER_NAMES = ("PWM_PUMP_PERIOD_US", "PWM_PUMP_BUDGET_US", "PWM_PUMP_MIN_GAP_US", "PWM_PUMP_LEAD_WORDS",
+                "PWM_PUMP_CHUNK_WORDS", "PWM_PUMP_SEG_MAX_US", "PWM_PULSE_HZ_MAX", "PWM_PUMP_GUARD_WORDS")
+
+
+def rp2350(plat):
+    return plat.startswith("rp2350")
+
+
+def header_consts(tmp, is_rp2350):
+    """The pump constants as the header resolves them for one platform."""
+    src = os.path.join(tmp, "consts.c")
+    with open(src, "w") as f:
+        f.write('#include <stdio.h>\n#include "pico/pwm_fifo_math.h"\nint main(void) {\n')
+        for n in HEADER_NAMES:
+            f.write(f'    printf("{n} %u\\n", (unsigned){n});\n')
+        f.write("    return 0;\n}\n")
+    exe = os.path.join(tmp, "consts")
+    subprocess.check_call(["cc", "-std=c11", f"-DPICO_RP2350={int(is_rp2350)}", "-I", os.path.join(LIB, "include"),
+                           src, "-o", exe])
+    out = subprocess.run([exe], capture_output=True, text=True).stdout
+    c = {n: int(v) for n, v in (l.split() for l in out.splitlines())}
+    c["GUARD"] = c["PWM_PUMP_GUARD_WORDS"]
+    assert c["GUARD"] == -(-c["PWM_PULSE_HZ_MAX"] * c["PWM_PUMP_SEG_MAX_US"] // 1000000) + 1
+    return c
+
+
+def seg_cycles(c, h, k):
+    """Longest segment: a play sample, a behind gap fill and one full chunk, with the margin."""
+    nf = max(1, h["PWM_PUMP_CHUNK_WORDS"] // k)
+    return (c["sample"] + (h["GUARD"] + k) * c["fill"] + c["call"] + nf * (c["frame"] + k * c["pulse"])) \
+        * c["margin_pct"] / 100
+
+
+def scaled(plat, h, k):
+    """COSTS[plat], with an "over" row's kernel costs scaled to 95 % of the segment bound at this K."""
+    c = dict(COSTS[plat])
+    if c.get("over"):
+        f = 0.95 * h["PWM_PUMP_SEG_MAX_US"] * SYS_HZ / 1e6 / seg_cycles(c, h, k)
+        for n in SCALED:
+            c[n] = int(c[n] * f)
     return c
 
 
 def load_pct(c, fs, k):
-    per_s = c["n_inst"] * ((c["frame"] + k * (c["pulse"] + c["fill"])) * fs + (c["inst"] + c["sample"]) * 4000)
+    per_pass = c["inst"] + c["sample"] + c["call"]
+    per_s = c["n_inst"] * ((c["frame"] + k * (c["pulse"] + c["fill"])) * fs + per_pass * 4000)
     return (per_s + c["irq"] * 2 * 4000) * c["margin_pct"] / 100 / SYS_HZ * 100
 
 
-def derivation(h):
+def derivation(plat, h):
     G, lead, rate = h["GUARD"], h["PWM_PUMP_LEAD_WORDS"], h["PWM_PULSE_HZ_MAX"]
-    print(f"budget {h['PWM_PUMP_BUDGET_US']} us, min gap {h['PWM_PUMP_MIN_GAP_US']} us, period "
+    slack = lead - G - -(-rate * (h["PWM_PUMP_PERIOD_US"] + h["PWM_PUMP_SEG_MAX_US"]) // 1000000)
+    print(f"{plat}: budget {h['PWM_PUMP_BUDGET_US']} us, min gap {h['PWM_PUMP_MIN_GAP_US']} us, period "
           f"{h['PWM_PUMP_PERIOD_US']} us, chunk {h['PWM_PUMP_CHUNK_WORDS']} words, segment max "
           f"{h['PWM_PUMP_SEG_MAX_US']} us")
-    print(f"guard {G} words, lead {lead} words, lead - guard {lead - G} words = "
-          f"{(lead - G) / rate * 1e6:.0f} us at {rate} Hz")
-    ok = True
-    for plat, c in COSTS.items():
-        for fs, k in RATES.items():
-            nf = max(1, h["PWM_PUMP_CHUNK_WORDS"] // k)
-            seg = (c["sample"] + (G + k) * c["fill"] + nf * (c["frame"] + k * c["pulse"])) * c["margin_pct"] / 100
-            seg_us = seg / SYS_HZ * 1e6
-            ok &= seg_us <= h["PWM_PUMP_SEG_MAX_US"]
-            print(f"  {plat:8s} {fs:6d} Hz: longest segment {seg_us:5.1f} us ({seg_us * rate / 1e6:4.1f} words), "
-                  f"steady load {load_pct(c, fs, k):5.1f} % of Core 1")
+    print(f"  guard {G} words, lead {lead} words, lead - guard {lead - G} words = "
+          f"{(lead - G) / rate * 1e6:.0f} us at {rate} Hz; static-assert slack {slack} words")
+    ok = slack > 0
+    for fs, k in RATES.items():
+        c = scaled(plat, h, k)
+        seg_us = seg_cycles(c, h, k) / SYS_HZ * 1e6
+        ok &= seg_us <= h["PWM_PUMP_SEG_MAX_US"]
+        print(f"  {fs:6d} Hz: longest segment {seg_us:5.1f} us ({seg_us * rate / 1e6:4.1f} words), "
+              f"steady load {load_pct(c, fs, k):5.1f} % of Core 1")
     return ok
 
 
@@ -358,13 +402,14 @@ def fits(c, fs, k, h):
     return load_pct(c, fs, k) / 100 * h["PWM_PUMP_PERIOD_US"] < h["PWM_PUMP_BUDGET_US"] * 0.92
 
 
-def build(tmp, name, plat, extra=()):
-    c = COSTS[plat]
+def build(tmp, name, plat, h, k, extra=()):
+    c = scaled(plat, h, k)
     src = os.path.join(tmp, "harness.c")
     exe = os.path.join(tmp, name)
-    defs = [f"-DN_INST={c['n_inst']}", f"-DCOST_FRAME={c['frame']}u", f"-DCOST_PULSE={c['pulse']}u",
-            f"-DCOST_FILL={c['fill']}u", f"-DCOST_RAMP={c['ramp']}u", f"-DCOST_INST={c['inst']}u",
-            f"-DCOST_SAMPLE={c['sample']}u", f"-DCOST_IRQ={c['irq']}u", f"-DCOST_MARGIN_PCT={c['margin_pct']}u"]
+    defs = [f"-DPICO_RP2350={int(rp2350(plat))}", f"-DN_INST={c['n_inst']}", f"-DCOST_FRAME={c['frame']}u",
+            f"-DCOST_PULSE={c['pulse']}u", f"-DCOST_FILL={c['fill']}u", f"-DCOST_RAMP={c['ramp']}u", f"-DCOST_INST={c['inst']}u",
+            f"-DCOST_SAMPLE={c['sample']}u", f"-DCOST_CALL={c['call']}u", f"-DCOST_IRQ={c['irq']}u",
+            f"-DCOST_MARGIN_PCT={c['margin_pct']}u"]
     cmd = ["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-I", os.path.join(LIB, "include"), *defs, *extra,
            src, os.path.join(LIB, "pwm_mod.c"), "-o", exe]
     b = subprocess.run(cmd, capture_output=True, text=True)
@@ -408,6 +453,20 @@ int main(void) {
     }
     uint32_t k, top;
     bad |= !pwm_fifo_derive_k_top(8000, &k, &top) || k != 10;   // the unlimited split keeps TOP <= 400
+    // The reciprocal play update against plain division, every K, across its 4096 boundary and the wrap.
+    for (uint32_t kk = 1; kk <= PWM_MOD_K_MAX; kk++) {
+        for (uint32_t t = 0; t < 70000u; t++) {
+            uint32_t rem = t % kk, d = t - rem;
+            pwm_fifo_play_t p = {0xFFFFFF00u, 7u, rem}, q = p;
+            pwm_fifo_play_advance(&p, d, kk, pwm_fifo_kinv(kk));
+            q.words += d; q.frames += (rem + d) / kk; q.rem = (rem + d) % kk;
+            if (p.words != q.words || p.frames != q.frames || p.rem != q.rem) { bad = 1; break; }
+        }
+    }
+    // No elapsed time up to PWM_LAP_FREE_US can round to half a FIFO at the fastest pulse rate.
+    uint32_t q32 = (uint32_t)(((uint64_t)PWM_PULSE_HZ_MAX << 32) / 1000000u);
+    bad |= (uint32_t)(((uint64_t)PWM_LAP_FREE_US * q32 + (1ull << 31)) >> 32) >= PWM_FIFO_WORDS / 2u;
+    bad |= (uint32_t)(((uint64_t)(PWM_LAP_FREE_US + 1u) * q32 + (1ull << 31)) >> 32) < PWM_FIFO_WORDS / 2u;
     printf("%s\n", bad ? "offsets/splits FAILED" : "offsets/splits PASSED");
     return bad;
 }
@@ -427,17 +486,20 @@ int main(void) {
 
 
 def main():
-    h = header_consts()
-    ok = derivation(h)
-    ok &= offsets_and_splits()
+    ok = offsets_and_splits()
     with tempfile.TemporaryDirectory() as tmp:
+        hdr = {p: header_consts(tmp, p) for p in (False, True)}
+        for plat in COSTS:
+            ok &= derivation(plat, hdr[rp2350(plat)])
         with open(os.path.join(tmp, "harness.c"), "w") as f:
             f.write(HARNESS)
-        for plat, c in COSTS.items():
-            exe = build(tmp, "h_" + plat, plat)
-            if not exe:
-                return 1
+        for plat in COSTS:
+            h = hdr[rp2350(plat)]
             for fs, k in RATES.items():
+                c = scaled(plat, h, k)
+                exe = build(tmp, f"h_{plat}_{k}", plat, h, k)
+                if not exe:
+                    return 1
                 fit = fits(c, fs, k, h)
                 print(f"--- {plat} {c['n_inst']}x High {fs} Hz ({'fits' if fit else 'overloaded'})")
                 for stress in (0, 1):
@@ -450,8 +512,11 @@ def main():
                     if not stress and not fit and jumps <= 0:
                         print("FAIL: an over-budget load never fell behind, so overload went untested")
                         ok = False
+                if c.get("over") and fit:
+                    print("FAIL: the segment bound leaves no overload to test at this rate")
+                    ok = False
         print("--- rp2040, 4-word guard (must fail the fetched-word check)")
-        exe = build(tmp, "h_small", "rp2040", ["-DPWM_PUMP_GUARD_WORDS=4u"])
+        exe = build(tmp, "h_small", "rp2040", hdr[False], 4, ["-DPWM_PUMP_GUARD_WORDS=4u"])
         rc, out, _ = run(exe, 4, 0)
         n = len(re.findall(r"write on fetched word", out))
         print(f"small guard: {n} fetched-word failures reported (exit {rc})")

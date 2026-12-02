@@ -23,7 +23,7 @@ LEVEL_PROTO = {LOW: dict(interp=0, correct=0, order=2), MEDIUM: dict(interp=3, c
 
 class Ch(ctypes.Structure):
     _fields_ = [("hist", ctypes.c_int32 * 9), ("z", ctypes.c_uint32 * 4), ("i", ctypes.c_uint32 * 4),
-                ("e", ctypes.c_int32 * 3)]
+                ("e", ctypes.c_int32 * 3), ("c", ctypes.c_int32 * 2)]
 
 
 class Cfg(ctypes.Structure):

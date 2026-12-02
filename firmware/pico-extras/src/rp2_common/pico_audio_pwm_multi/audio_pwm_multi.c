@@ -27,6 +27,9 @@ _Static_assert(PWM_PUMP_CHUNK_WORDS >= PWM_MOD_K_MAX, "a run segment must hold a
 // One period plus one segment of start jitter between services must leave a slot above the guard.
 _Static_assert(PWM_PUMP_GUARD_WORDS + (PWM_PULSE_HZ_MAX * (PWM_PUMP_PERIOD_US + PWM_PUMP_SEG_MAX_US) + 999999u)
                / 1000000u < PWM_PUMP_LEAD_WORDS, "one timer period leaves the next pass behind");
+// An elapsed time up to PWM_LAP_FREE_US must round to under half a FIFO at the fastest pulse rate.
+_Static_assert((uint64_t)PWM_LAP_FREE_US * (((uint64_t)PWM_PULSE_HZ_MAX << 32) / 1000000u) + (1ull << 31) <
+               ((uint64_t)(PWM_FIFO_WORDS / 2u) << 32), "lap fast path could hide a whole FIFO lap");
 // M0+ keeps the top two priority bits; the lockout IRQ keeps the SDK default.
 _Static_assert((AUDIO_PWM_PUMP_IRQ_PRIORITY & 0xC0u) > (PICO_DEFAULT_IRQ_PRIORITY & 0xC0u),
                "the pump must sit below the multicore lockout IRQ");
@@ -104,14 +107,22 @@ static inline __attribute__((always_inline)) uint32_t hold_word(const audio_pwm_
     return duty_word((uint32_t)inst->ramp_acc >> 16);
 }
 
+// Ascending word order, in at most two contiguous runs split at the FIFO end.
 static inline __attribute__((always_inline)) void fifo_fill(uint32_t *fifo, uint32_t word, uint32_t count,
                                                             uint32_t value) {
-    for (; count; count--, word++) fifo[word & PWM_FIFO_MASK] = value;
+    while (count) {
+        uint32_t b = word & PWM_FIFO_MASK, run = PWM_FIFO_WORDS - b;
+        if (run > count) run = count;
+        word += run;
+        count -= run;
+        for (uint32_t *p = fifo + b, *e = p + run; p != e; p++) *p = value;
+    }
 }
 
 // Elapsed time picks whole FIFO laps only while the slice actually runs this instance's DMA.
 static inline __attribute__((always_inline)) uint32_t lap_corrected(const audio_pwm_instance_t *inst,
                                                                     uint32_t delta, uint32_t elapsed_us) {
+    if (elapsed_us <= PWM_LAP_FREE_US) return delta;   // no whole lap is possible yet
     if (!inst->enabled || !(pwm_hw->en & (1u << inst->slice))) return delta;
     // Runs on every stall tick of a flash window, so no division helper here.
     uint32_t expected = (uint32_t)(((uint64_t)elapsed_us * inst->pulse_per_us_q32 + (1ull << 31)) >> 32);
@@ -156,6 +167,7 @@ static bool pwm_configure(audio_pwm_instance_t *inst, uint32_t sample_freq, pwm_
     inst->freq = sample_freq;
     inst->pulse_hz = sample_freq * k;
     inst->pulse_per_us_q32 = (uint32_t)(((uint64_t)inst->pulse_hz << 32) / 1000000u);
+    inst->k_inv = pwm_fifo_kinv(k);
     inst->silence_word = pwm_mod_silence_word(top);
     inst->ramp_words = inst->pulse_hz / (1000u / AUDIO_PWM_RAMP_MS);
     return true;
@@ -197,7 +209,7 @@ static inline __attribute__((always_inline)) void consumed_advance(audio_pwm_ins
     inst->last_read_addr = addr;
     uint32_t elapsed = now - inst->last_read_time_us;
     inst->last_read_time_us = now;
-    pwm_fifo_play_advance(&inst->consumed, lap_corrected(inst, delta, elapsed), inst->cfg.k);
+    pwm_fifo_play_advance(&inst->consumed, lap_corrected(inst, delta, elapsed), inst->cfg.k, inst->k_inv);
 }
 
 uint32_t __not_in_flash_func(audio_pwm_ring_consumed_frames)(audio_pwm_instance_t *inst) {
@@ -744,7 +756,7 @@ static void __not_in_flash_func(pump_sample)(audio_pwm_instance_t *inst) {
     uint32_t elapsed = now - inst->pump_last_time_us;
     inst->pump_last_addr = addr;
     inst->pump_last_time_us = now;
-    pwm_fifo_play_advance(&inst->fs.play, lap_corrected(inst, delta, elapsed), inst->cfg.k);
+    pwm_fifo_play_advance(&inst->fs.play, lap_corrected(inst, delta, elapsed), inst->cfg.k, inst->k_inv);
 }
 
 static inline __attribute__((always_inline)) void pump_check_stopped(audio_pwm_instance_t *inst) {

@@ -19,7 +19,7 @@ FS24 = 8388607
 I32 = (-2**31, 2**31 - 1)
 PRE_IN_MAX = 262143
 PRE_H = [1.7255390, -0.4623569, 0.1238882, -0.0331957, 0.0088948]
-HIGH_K_MIN, HIGH_TOP_MIN, HIGH_TOP_MAX, TOP_MAX, K_MAX = 4, 16, 900, 1024, 16   # as in pwm_mod.h
+HIGH_K_MIN, HIGH_TOP_MIN, HIGH_TOP_MAX, TOP_MAX, K_MAX = 1, 16, 1000, 1024, 16   # as in pwm_mod.h
 
 
 def coeffs(level, k, top, mod=0.97):
@@ -41,6 +41,12 @@ def coeffs(level, k, top, mod=0.97):
 def high_d0(top):
     """High's low-fraction origin: 1/2, plus the half count an odd TOP idles low, rounded to 2^10."""
     return (1 << 29) + ((((1 << 19) + top // 2) // top) << 10 if top & 1 else 0)
+
+
+def cube(d):
+    """pwm_cube: a Q30 low fraction clamped to [0, 1) on 15 bits, cubed in Q30."""
+    w = np.clip(np.asarray(d) >> 15, 0, 32767)
+    return ((w * w) >> 15) * w
 
 
 class Watch:
@@ -69,6 +75,7 @@ def shadow(level, k, top, x):
     z = np.zeros((4, m), np.int64)
     i1 = np.zeros(m, np.int64); i2 = i1.copy(); i3 = i1.copy(); i4 = i1.copy()
     e1 = i1.copy(); e2 = i1.copy(); e3 = i1.copy()
+    c1 = np.full(m, cube(high_d0(top)), np.int64); c2 = c1.copy()   # a zeroed state is the idle history
     half = (top >> 1) << 20                       # centre: the hold word floor(TOP/2), Q20
     d0 = high_d0(top)
     out = np.zeros((n * k, m), np.int64)
@@ -105,18 +112,16 @@ def shadow(level, k, top, x):
             w("comb", t)
         i1 = w("i1", i1 + t)
         for j in range(k):
-            p, sp = i4, i3
+            p = i4
             i2 = w("i2", i2 + i1); i3 = w("i3", i3 + i2); i4 = w("i4", i4 + i3)
             if level == fw.MEDIUM:
                 v = w("v", half + p)
             else:
                 d = w("d", d0 - p)
-                dq = d >> 15
-                a = w("a", (i3 >> 1) + (sp >> 1)) >> 14
-                b = i2 >> 14
-                s = w("sum", w("a*a", a * a) >> 14) - (w("dq*b", dq * b) >> 14)
-                w("sum", s)
-                x20 = w("x", (d >> 10) - (w("corr product", (dq >> 3) * s) >> 12))
+                cn = w("cube", cube(w("d", d0 - i4)))
+                t2 = w("t2", cn - 2 * c1 + c2)
+                c2, c1 = c1, cn
+                x20 = w("x", (d >> 10) - (w("corr product", (t2 >> 10) * 683) >> 14))
                 v = w("v", w("centre", half + (d0 >> 10) * top) - w("x*top", x20 * top))
             out[f * k + j] = quant(shape3(v))
     return np.clip(out, 0, top), w
@@ -228,20 +233,16 @@ def worst_case(level, k, top):
 
         p, i3, i2, i1 = lin(p_r), lin(i3_r), lin(i2_r), lin(i1_r)
         note("i4", p)
-        if level == fw.HIGH:   # Medium reads only i4; its combs and i1..i3 are exact mod 2^32 by design
-            note("comb", Iv(-16 * um, 16 * um))
-            for name, iv in (("i3", i3), ("i2", i2), ("i1", i1)):
-                note(name, iv)
+        # Both read only i4 (p); the combs and i1..i3 are exact mod 2^32 by design.
         if level == fw.MEDIUM:
             v = note("v", half + p)
         else:
             d0 = high_d0(top)
             d = note("d", Iv(d0, d0) - p)
-            dq = d >> 15
-            a = note("a", lin(a_r, 2)) >> 14
-            b = i2 >> 14
-            s = note("sum", (note("a*a", a.sq()) >> 14) - (note("dq*b", dq * b) >> 14))
-            x20 = note("x", (d >> 10) - (note("corr product", (dq >> 3) * s) >> 12))
+            # Each cube lies in [0, 2^30), so the second difference does too, from any history.
+            c = note("cube", Iv(0, (((32767 * 32767) >> 15) * 32767)))
+            t2 = note("t2", c - c * 2 + c)
+            x20 = note("x", (d >> 10) - (note("corr product", (t2 >> 10) * 683) >> 14))
             centre = note("centre", half + Iv((d0 >> 10) * top, (d0 >> 10) * top))
             v = note("v", centre - note("x*top", x20 * top))
         sv = note("shaped v", v + fb3)
@@ -289,7 +290,7 @@ def main():
                         worst, where = mag / 2**31, (k, top, name)
         ok = worst < 1.0
         fails += not ok
-        print(f"  {fw.LEVEL_NAMES[level]:<6} K {ks[0]}..{ks[-1]}, TOP <= {tops[-1]}: {worst:.3f} "
+        print(f"  {fw.LEVEL_NAMES[level]:<6} K {ks[0]}..{ks[-1]}, TOP <= {tops[-1]}: {worst:.4f} "
               f"(K={where[0]} TOP={where[1]} {where[2]})  {'PASS' if ok else 'FAIL'}")
     for k, top in ((4, 400), (8, 400), (9, 387)):
         r = worst_case(fw.HIGH, k, top)

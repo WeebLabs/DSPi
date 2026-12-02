@@ -71,6 +71,7 @@ typedef struct audio_pwm_instance {
     uint8_t chunk_frames;       // run segment size, pwm_fifo_chunk_frames(K)
     uint32_t pulse_hz;          // words played per second (freq * K)
     uint32_t pulse_per_us_q32;  // pulse_hz / 1e6 in Q32: lap math without a 64-bit divide
+    uint32_t k_inv;             // pwm_fifo_kinv(K): play position update without a divide
     uint32_t silence_word;
     uint32_t ramp_words;
     uint32_t *fifo;

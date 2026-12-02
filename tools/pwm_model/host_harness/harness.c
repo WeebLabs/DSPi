@@ -1178,12 +1178,19 @@ static void pass_window(int *a, int *b) {
     *b = g_npass;
 }
 
+// Kernel cost multiplier at which one full chunk at K takes 95 % of PWM_PUMP_SEG_MAX_US: the heaviest
+// load whose segments stay inside the bound the guard is sized for. With every slot it overloads a pass.
+static double chunk_mult(uint32_t k) {
+    double us = (g_cost_frame_cyc + g_cost_pulse_cyc * k) * pwm_fifo_chunk_frames(k) / (FAKE_SYS_HZ / 1e6);
+    return 0.95 * (PWM_PUMP_SEG_MAX_US - g_cost_sample_us) / us;
+}
+
 // Every slot at High and over budget: no admission gate exists, so the pump alone must keep thread mode fed.
 static bool t_pump_timebox_rr(void) {
     int n = MAXI;
     if (!start_running(n, g_rate, PWM_LEVEL_HIGH)) return false;
     for (int i = 0; i < n; i++) S[i].gen = GEN_TONE;   // rewrites must change memory for the write check
-    g_cost_mult = n >= 4 ? 3.0 : 4.0;
+    g_cost_mult = chunk_mult(S[0].inst.cfg.k);
     g_rec = true;
     g_npass = 0;
     run_ms(20);
@@ -1200,6 +1207,7 @@ static bool t_pump_timebox_rr(void) {
         double busy = p->end_us - p->start_us;
         if (busy > max_busy) max_busy = busy;
         CHECK(busy <= PWM_PUMP_BUDGET_US + 1.0 + g_max_run_cost_us + 3.0 * g_cost_sample_us + 1.0, "pass %d busy %.1f us", j, busy);
+        CHECK(g_max_run_cost_us + g_cost_sample_us <= PWM_PUMP_SEG_MAX_US, "segment %.1f us past the bound", g_max_run_cost_us);
         bool cut = busy >= PWM_PUMP_BUDGET_US;
         cuts += cut;
         if (cut && j + 1 < b) CHECK(g_pass[j + 1].first_slot == (int)p->rr_after, "pass %d cut at slot %u, next pass started with %d", j,
@@ -1231,8 +1239,8 @@ static bool t_pump_timebox_rr(void) {
 }
 
 static bool t_pump_period_and_min_gap(void) {
-    if (!start_running(2, 48000, PWM_LEVEL_HIGH)) return false;
-    S[0].gen = S[1].gen = GEN_TONE;
+    if (!start_running(MAXI, 48000, PWM_LEVEL_HIGH)) return false;
+    for (int i = 0; i < MAXI; i++) S[i].gen = GEN_TONE;
     g_rec = true;
     g_npass = 0;
     run_ms(10);
@@ -1243,7 +1251,7 @@ static bool t_pump_period_and_min_gap(void) {
         CHECK((uint32_t)g_pass[j + 1].start_us == p->target_after, "pass %d fired at %.2f, armed %u", j + 1, g_pass[j + 1].start_us,
               p->target_after);
     }
-    g_cost_mult = 5.0;
+    g_cost_mult = chunk_mult(S[0].inst.cfg.k);
     g_npass = 0;
     run_ms(10);
     int gapped = 0;
@@ -1307,13 +1315,14 @@ static bool t_pump_behind_stall(void) {
 static bool t_checker_selftest(void) {
     if (!start_running(1, 96000, PWM_LEVEL_HIGH)) return false;
     S[0].gen = GEN_TONE;
-    g_seg_extra_us = 150;
+    // A normal pass starts writing about a lead minus one period ahead of play (about 320 us).
+    g_seg_extra_us = 400;
     run_ms(5);
     bool caught = g_viol > 0;
     g_viol = 0;
     g_seg_late = 0;
     g_seg_extra_us = 0;
-    CHECK(caught, "a 150 us segment (past the guard) was not flagged");
+    CHECK(caught, "a 400 us segment (past the frontier's slack) was not flagged");
     g_abort_enabled = 0;
     ring_dma_stop(&S[0].inst);   // enabled still true: the abort-order probe must see it
     CHECK(g_abort_enabled == 1, "abort-order probe missed an abort while enabled");

@@ -32,12 +32,18 @@ extern "C" {
 // Pump targets: written frontier this many words past play (0.58 ms, 28 frames at 48 kHz). With
 // the reader bound below it must keep pwm_fifo_reader_lead_frames() <= the sample ring erase-ahead.
 #define PWM_PUMP_LEAD_WORDS 224u
-// Most words one run segment modulates; each segment re-reads the play position first.
-#define PWM_PUMP_CHUNK_WORDS 32u
-// Longest segment, play sample to its last write, at 307.2 MHz (one chunk at High, RP2040, 96 kHz,
-// about 35 us). Cost model and derivation: tools/pwm_model/test_fifo_model.py.
+// Most words one run segment modulates; each segment re-reads the play position first. A normal
+// 250 us pass needs 96 to 100 words, so it is one segment (12 frames at K = 9, 13 at 8, 27 at 4).
+#define PWM_PUMP_CHUNK_WORDS 108u
+// Longest segment, play sample to its last write, at 307.2 MHz: one chunk at High, 96 kHz, estimated
+// 47 us on RP2350 and 92 us on RP2040. RP2040 sits above half the budget so its two slots can still
+// overload with in-bound segments. Cost model and derivation: tools/pwm_model/test_fifo_model.py.
 #ifndef PWM_PUMP_SEG_MAX_US
-#define PWM_PUMP_SEG_MAX_US 50u
+#if PICO_RP2350
+#define PWM_PUMP_SEG_MAX_US 75u
+#else
+#define PWM_PUMP_SEG_MAX_US 120u
+#endif
 #endif
 // Fastest pulse rate any rate split may use (44.1 kHz: K = 9, TOP = 387 at 307.2 MHz).
 #define PWM_PULSE_HZ_MAX 396900u
@@ -107,6 +113,10 @@ static inline uint32_t pwm_fifo_chunk_frames(uint32_t k) {
     return f ? f : 1u;
 }
 
+// Up to this many microseconds no pulse rate up to PWM_PULSE_HZ_MAX can reach the half-FIFO lap
+// threshold, so the lap estimate is skipped (bound in pwm_output_plan.md, "Kernel and pump speed pass").
+#define PWM_LAP_FREE_US 643u
+
 // Whole FIFO laps elapsed time adds to the in-FIFO delta (same selector as the S/PDIF ring).
 static inline uint32_t pwm_fifo_lap_words(uint32_t delta_words, uint64_t expected_words) {
     if (expected_words > delta_words) {
@@ -124,11 +134,15 @@ typedef struct {
     uint32_t rem;
 } pwm_fifo_play_t;
 
-static inline void pwm_fifo_play_advance(pwm_fifo_play_t *p, uint32_t delta_words, uint32_t k) {
+// Reciprocal for pwm_fifo_play_advance: (t * kinv) >> 16 is floor(t / k) exactly for t < 4096, k <= 16.
+static inline uint32_t pwm_fifo_kinv(uint32_t k) { return (65536u + k - 1u) / k; }
+
+static inline void pwm_fifo_play_advance(pwm_fifo_play_t *p, uint32_t delta_words, uint32_t k, uint32_t kinv) {
     uint32_t t = p->rem + delta_words;
+    uint32_t q = t < 4096u ? (t * kinv) >> 16 : t / k;
     p->words += delta_words;
-    p->frames += t / k;
-    p->rem = t % k;
+    p->frames += q;
+    p->rem = t - q * k;
 }
 
 // Pump state for one slot.

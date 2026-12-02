@@ -24,8 +24,8 @@
 // Correction offset: an odd TOP idles half a count low; rounded to 2^10 so silence stays exact.
 #define PWM_D0 ((1 << 29) + ((PWM_TOP & 1) ? ((((1 << 19) + PWM_TOP / 2) / PWM_TOP) << 10) : 0))
 #define PWM_CENTRE (PWM_HALF + (PWM_D0 >> 10) * PWM_TOP)
-#if PWM_CORRECT && PWM_INTERP == 3 && (PWM_K < 4 || PWM_TOP < 16 || PWM_TOP > 900)
-#error "pulse-shape correction is proven overflow-free only for K >= 4 and 16 <= TOP <= 900"
+#if PWM_CORRECT && PWM_INTERP == 3 && (PWM_TOP < 16 || PWM_TOP > 1000)
+#error "pulse-shape correction is proven overflow-free only for 16 <= TOP <= 1000"
 #endif
 #define PWM_GAIN (PWM_INTERP == 3 ? PWM_K * PWM_K * PWM_K : PWM_INTERP == 1 ? PWM_K : 1)
 
@@ -34,6 +34,7 @@ typedef struct {
     uint32_t z[4];              // comb delays (wrapping arithmetic is intended)
     uint32_t i1, i2, i3, i4;    // integrators; i4 is the AC part of the output
     int32_t e1, e2, e3;         // shaped quantiser error, Q20 counts
+    int32_t c1, c2;             // High: cubes of the next and last pulse's low fraction, minus the idle cube
 } pwm_ch_t;
 
 // Cardinal cubic B-spline prefilter, sqrt(3) * (sqrt(3) - 2)^|k|, DC-normalised.
@@ -51,6 +52,15 @@ void pwm_coeffs(double mod, int32_t *c) {
         c[i] = (int32_t)(h + (h < 0 ? -0.5 : 0.5));
     }
     c[5] = sh;
+}
+
+// Cube of a Q30 low fraction, Q30. The fraction is clamped to [0, 1) on 15 bits, so the cube stays
+// below 2^30 and any second difference of three of them fits int32.
+static inline int32_t pwm_cube(int32_t d) {
+    int32_t w = d >> 15;
+    if (w < 0) w = 0;
+    if (w > 32767) w = 32767;
+    return (int32_t)((((uint32_t)w * (uint32_t)w) >> 15) * (uint32_t)w);
 }
 
 static inline int32_t pwm_prefilter(pwm_ch_t *s, const int32_t *c, int32_t x) {
@@ -85,7 +95,7 @@ static inline void pwm_pulses(pwm_ch_t *s, int32_t u, uint16_t *cc) {
     n = t - s->z[3]; s->z[3] = t; t = n;
 #endif
     uint32_t i1 = s->i1, i2 = s->i2, i3 = s->i3, i4 = s->i4;
-    int32_t e1 = s->e1, e2 = s->e2, e3 = s->e3;
+    int32_t e1 = s->e1, e2 = s->e2, e3 = s->e3, c1 = s->c1, c2 = s->c2;
 #if PWM_INTERP == 3
     i1 += t;
 #elif PWM_INTERP == 1
@@ -103,8 +113,8 @@ static inline void pwm_pulses(pwm_ch_t *s, int32_t u, uint16_t *cc) {
 #else
     for (int j = 0; j < PWM_K; j++) {
 #if PWM_INTERP == 3
-        // The integrators run one pulse ahead so the slope and curvature are central differences.
-        int32_t p = (int32_t)i4, s_prev = (int32_t)i3;
+        // The integrators run one pulse ahead, so High has the next pulse's value for its correction.
+        int32_t p = (int32_t)i4;
         i2 += i1; i3 += i2; i4 += i3;
 #elif PWM_INTERP == 1
         int32_t p = (int32_t)i4;
@@ -115,12 +125,12 @@ static inline void pwm_pulses(pwm_ch_t *s, int32_t u, uint16_t *cc) {
 #if PWM_CORRECT && PWM_INTERP == 3
         // Phase-correct PWM centres the LOW part of the period, so the maths runs on the low fraction.
         int32_t d = PWM_D0 - p;                         // Q30
-        // Pulse-shape correction d*(d'^2/4 + d*d''/8); see the plan doc for the derivation and the
-        // overflow bound.
-        int32_t dq = d >> 15;
-        int32_t a = (((int32_t)i3 >> 1) + (s_prev >> 1)) >> 14;
-        int32_t sum = ((a * a) >> 14) - ((dq * ((int32_t)i2 >> 14)) >> 14);   // Q20
-        int32_t x = (d >> 10) - (((dq >> 3) * sum) >> 12);                     // Q20
+        // A centred pulse of low fraction u plays u + (u^3)''/24 per period, so subtract the second
+        // difference of cubes over 24 (683 / 2^14). Derivation and bound in the plan doc.
+        int32_t cn = pwm_cube(PWM_D0 - (int32_t)i4) - pwm_cube(PWM_D0);
+        int32_t t2 = cn - 2 * c1 + c2;                  // Q30, exact: |t2| < 2^31
+        c2 = c1; c1 = cn;
+        int32_t x = (d >> 10) - (((t2 >> 10) * 683) >> 14);                    // Q20
         int32_t v = PWM_CENTRE - x * PWM_TOP;           // compare value, Q20 counts
 #else
         int32_t v = PWM_HALF + p;
@@ -139,7 +149,7 @@ static inline void pwm_pulses(pwm_ch_t *s, int32_t u, uint16_t *cc) {
     }
 #endif
     s->i1 = i1; s->i2 = i2; s->i3 = i3; s->i4 = i4;
-    s->e1 = e1; s->e2 = e2; s->e3 = e3;
+    s->e1 = e1; s->e2 = e2; s->e3 = e3; s->c1 = c1; s->c2 = c2;
 }
 
 // Stereo block: n S24 frames in, n*PWM_K ring words out (A compare low half, B compare high half).

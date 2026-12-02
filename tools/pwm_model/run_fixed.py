@@ -21,7 +21,7 @@ TESTS = [("1k -1", [1000], -1), ("1k -60", [1000], -60), ("100 -1", [100], -1), 
 
 class Ch(ctypes.Structure):
     _fields_ = [("hist", ctypes.c_int32 * 9), ("z", ctypes.c_uint32 * 4), ("i", ctypes.c_uint32 * 4),
-                ("e", ctypes.c_int32 * 3)]
+                ("e", ctypes.c_int32 * 3), ("c", ctypes.c_int32 * 2)]
 
 
 def build(k, top, interp=3, correct=1, order=3):

@@ -17,9 +17,9 @@ extern "C" {
 #define PWM_MOD_TOP_MAX 1024u   // compare values are Q20 inside int32, with 2x headroom
 #define PWM_MOD_DEPTH 0.97      // full-scale duty swing; the rest is room for the shaped error
 // High's correction is proven free of int32 overflow only inside these (tools/pwm_model/test_overflow.py).
-#define PWM_MOD_HIGH_K_MIN 4u
+#define PWM_MOD_HIGH_K_MIN 1u
 #define PWM_MOD_HIGH_TOP_MIN 16u
-#define PWM_MOD_HIGH_TOP_MAX 900u
+#define PWM_MOD_HIGH_TOP_MAX 1000u
 
 typedef enum { PWM_LEVEL_LOW = 0, PWM_LEVEL_MEDIUM = 1, PWM_LEVEL_HIGH = 2 } pwm_level_t;
 
@@ -29,6 +29,7 @@ typedef struct {
     uint32_t z[4];
     uint32_t i1, i2, i3, i4;
     int32_t e1, e2, e3;
+    int32_t c1, c2;   // High: cubes of the next and last pulse's low fraction, minus the idle cube
 } pwm_mod_ch_t;
 
 // c[0..4] prefilter taps, c[5] right shift. Filled by pwm_mod_config only.
