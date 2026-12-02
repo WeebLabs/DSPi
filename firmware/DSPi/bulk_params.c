@@ -50,30 +50,38 @@ _Static_assert(sizeof(WireLgSoundSync) == sizeof(LgSoundSyncStatus),
 _Static_assert(sizeof(WireUpmixParams) == 44, "V25 upmixer section must be 44 bytes");
 // Wire ABI pins: hosts hard-code these numbers (see upmixer_spec.md).  A
 // mid-struct edit that shifts them must bump WIRE_FORMAT_VERSION instead.
-_Static_assert(offsetof(WireBulkParams, upmix) == 5900,
-               "V25 upmixer section must sit at wire offset 5900");
+_Static_assert(offsetof(WireBulkParams, upmix) == 5540,
+               "V25 upmixer section must sit at wire offset 5540");
 _Static_assert(sizeof(WireSubharmParams) == 36, "V30 subharm section must be 36 bytes");
-_Static_assert(offsetof(WireBulkParams, subharm) == 5944,
-               "V29 subharm section must sit at wire offset 5944");
+_Static_assert(offsetof(WireBulkParams, subharm) == 5584,
+               "V29 subharm section must sit at wire offset 5584");
 _Static_assert(sizeof(WireTubeParams) == 48, "V31 tube section must be 48 bytes");
-_Static_assert(offsetof(WireBulkParams, tube) == 5980,
-               "V31 tube section must sit at wire offset 5980");
-_Static_assert(sizeof(WireLimiterParams) == 108, "V32 limiter section must be 108 bytes");
-_Static_assert(offsetof(WireBulkParams, limiter) == 6028,
-               "V32 limiter section must sit at wire offset 6028");
+_Static_assert(offsetof(WireBulkParams, tube) == 5620,
+               "V31 tube section must sit at wire offset 5620");
+_Static_assert(sizeof(WireLimiterParams) == 96, "limiter section must be 96 bytes");
+_Static_assert(offsetof(WireBulkParams, limiter) == 5668,
+               "V32 limiter section must sit at wire offset 5668");
 _Static_assert(sizeof(WireUpmixV2Params) == 116, "V35 upmixer v2 section must be 116 bytes");
-_Static_assert(offsetof(WireBulkParams, upmix2) == 6136,
-               "V35 upmixer v2 section must sit at wire offset 6136");
+_Static_assert(offsetof(WireBulkParams, upmix2) == 5764,
+               "V35 upmixer v2 section must sit at wire offset 5764");
 _Static_assert(sizeof(WireSpatialParams) == 32 && sizeof(WireSpatialParams) == sizeof(SpatialConfigPacket),
                "V36 spatializer section must be 32 bytes, layout-identical to SpatialConfigPacket");
-_Static_assert(offsetof(WireBulkParams, spatial) == 6252,
-               "V36 spatializer section must sit at wire offset 6252");
+_Static_assert(offsetof(WireBulkParams, spatial) == 5880,
+               "V36 spatializer section must sit at wire offset 5880");
 _Static_assert(sizeof(WireAc3Params) == 8, "V37 AC-3 section must be 8 bytes");
-_Static_assert(offsetof(WireBulkParams, ac3) == 6284,
-               "V37 AC-3 section must sit at wire offset 6284");
-_Static_assert(sizeof(WireBulkParams) == 6292,
-               "V37 wire total must be 6292 bytes");
-_Static_assert(NUM_OUTPUT_CHANNELS <= WIRE_MAX_OUTPUT_CHANNELS, "limiter wire records");
+_Static_assert(offsetof(WireBulkParams, ac3) == 5912,
+               "V37 AC-3 section must sit at wire offset 5912");
+_Static_assert(sizeof(WirePinConfig) == 16, "V38 pin section must be 16 bytes");
+_Static_assert(sizeof(WireBulkParams) == 5920, "V38 wire total must be 5920 bytes");
+_Static_assert(NUM_OUTPUT_CHANNELS <= WIRE_MAX_OUTPUT_CHANNELS &&
+               NUM_CHANNELS <= WIRE_MAX_CHANNELS &&
+               NUM_INPUT_CHANNELS <= WIRE_MAX_INPUT_CHANNELS &&
+               NUM_PIN_OUTPUTS <= WIRE_MAX_PIN_OUTPUTS,
+               "live counts must fit the wire maxima");
+#if PICO_RP2350
+_Static_assert(NUM_OUTPUT_CHANNELS == WIRE_MAX_OUTPUT_CHANNELS && NUM_CHANNELS == WIRE_MAX_CHANNELS &&
+               NUM_PIN_OUTPUTS == WIRE_MAX_PIN_OUTPUTS, "RP2350 fills the wire arrays: no dead entries");
+#endif
 #if PICO_RP2350
 // upmix_notify_config() and collect/apply map packet offsets onto these sections.
 _Static_assert(sizeof(WireUpmixParams) == UPMIX_PACKET_V1_SIZE &&
@@ -174,6 +182,8 @@ void bulk_params_collect(WireBulkParams *out) {
     out->pins.num_pin_outputs = NUM_PIN_OUTPUTS;
     for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
         out->pins.pins[i] = output_pins[i];
+        out->pins.pins_r[i] = output_pins_r[i];
+        out->pins.pwm_levels[i] = output_pwm_level_eventual((uint8_t)i);
     }
 
     // EQ bands
@@ -479,9 +489,15 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
     pin_config_capture(&pc);
     if (input_source_change_pending) pc.input_source = pending_input_source;
     if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
-    memcpy(pc.output_types, in->i2s_config.output_types, NUM_SPDIF_INSTANCES);
+    uint8_t old_types[NUM_SPDIF_INSTANCES];
+    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint8_t t = in->i2s_config.output_types[i];
+        pc.output_types[i] = (t < OUTPUT_TYPE_COUNT) ? t : OUTPUT_TYPE_SPDIF;
+    }
     if (apply_pins) {
         memcpy(pc.output_pins, in->pins.pins, NUM_PIN_OUTPUTS);
+        memcpy(pc.output_pins_r, in->pins.pins_r, NUM_PIN_OUTPUTS);
         if (in->input_config.spdif_rx_pin != 0) pc.spdif_rx_pin[0] = in->input_config.spdif_rx_pin;
         for (int i = 0; i < SPDIF_RX_NUM_INPUTS - 1; i++)
             if (in->input_config.spdif_rx_pin_ext[i] != 0)
@@ -542,6 +558,7 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
 
     PinValidateResult pin_res;
     pin_restore_apply(&pc, 0, &pin_res);
+    output_pwm_levels_restore(in->pins.pwm_levels, old_types, false);
     i2s_mck_multiplier = (in->i2s_config.mck_multiplier == 1) ? 256 : 128;
     if (pc.has_dac_mute) {
         dac.enabled = pc.dac_mute_enabled;

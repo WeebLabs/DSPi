@@ -17,7 +17,7 @@ from gen_rta_bass import design
 WRAPPER = r'''
 #include "rta_bass.c"
 static RtaBassCoeffs coeff;
-static RtaBassChannel state[9];
+static RtaBassChannel state[8];
 void reset(unsigned rate) { memset(state,0,sizeof(state)); rta_bass_configure(&coeff,rate,0); }
 void feed(unsigned ch, const void *x, unsigned n) { rta_bass_push(&coeff,&state[ch],x,n); }
 float power(unsigned ch,unsigned b) { return rta_bass_power(&coeff,&state[ch],b); }

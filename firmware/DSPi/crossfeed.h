@@ -30,7 +30,7 @@ typedef struct {
     uint8_t preset;         // 0-3 (CROSSFEED_PRESET_*)
     float custom_fc;        // Custom cutoff frequency (500-2000 Hz)
     float custom_feed_db;   // Custom feed level (0-15 dB)
-    uint8_t output_pair_mask; // bit p runs crossfeed on output pair p (outputs 2p/2p+1); mono PDM sub is not a pair and is excluded
+    uint8_t output_pair_mask; // bit p runs crossfeed on output pair p (outputs 2p/2p+1)
 } CrossfeedConfig;
 
 // Filter coefficients and per-pair state (runtime only, not persisted)

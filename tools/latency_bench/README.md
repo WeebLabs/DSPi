@@ -29,8 +29,7 @@ starts the moment the change applies, so the post-reset transient counts:
   and the largest spread between playing slots (an alignment proxy: slots that share a write
   index and a synchronized start should read the same fill)
 - USB ring overruns (`SYS.USB_AUDIO_STATUS`), USB packet gaps over 2 ms (`SYS.SPDIF_TX_STATS`,
-  whose first field counts them), PDM underruns (`SYS.PDM_STATS`) and the CPU meters
-  (`SYS.SYSTEM_STATUS`)
+  whose first field counts them) and the CPU meters (`SYS.SYSTEM_STATUS`)
 
 The window starts with `SYS.STATS_RESET` (bit 0), which clears the watermarks and
 worst-gap fields. The option is set with `OUTPUT.LATENCY` and the script waits on

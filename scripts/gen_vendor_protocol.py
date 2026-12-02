@@ -603,17 +603,17 @@ def render_index_table(pages, anchors):
 # Reply-length rules for VC_LEN_VAR GETs, which the registry cannot express.
 VAR_RULES = {
     "SYS.PAGE_LIST": "2 x pages (`SYS.PROTOCOL_INFO` byte 6). 24 on a release build",
-    "STORE.ALL_PARAMS_CHUNK": "min(wLength, 6292 - offset). wLength 0 is `VC_ERR_LENGTH`",
+    "STORE.ALL_PARAMS_CHUNK": "min(wLength, 5920 - offset). wLength 0 is `VC_ERR_LENGTH`",
     "OUTPUT.LATENCY_OPTIONS": "8 x options (`OUTPUT.LATENCY_STATUS` byte 9). 56 today",
-    "DYN.LIMITER_METERS": "2 x outputs. 10 on RP2040, 18 on RP2350",
-    "FX.SUBHARM_METER": "2 x outputs. 10 on RP2040, 18 on RP2350",
-    "MEAS.LEVELS": "2 x channels + 7. 21 on RP2040, 41 on RP2350",
+    "DYN.LIMITER_METERS": "2 x outputs. 8 on RP2040, 16 on RP2350",
+    "FX.SUBHARM_METER": "2 x outputs. 8 on RP2040, 16 on RP2350",
+    "MEAS.LEVELS": "2 x channels + 7. 19 on RP2040, 39 on RP2350",
     "MEAS.RTA_BAND_CENTRES": "2 x min(32, bands - 32n) for chunk n. 64, then 10 with 37 bands",
     "MEAS.RTA_BINS": "min(256, frame - offset). The frame is 145, 273 or 529 bytes for FFT order 8, 9 or 10",
     "MEAS.RTA_BANDS_ALL": "82 x live channels at the tap, 0 when none",
     "DIAG.CLOCK_DIAG": "`ClockDiagPacket`. 226 on RP2040, 248 on RP2350",
     "DIAG.WIRECAP_READ": "min(256, captured bytes - 256 x wValue)",
-    "SYS.PIN_CLAIMS": "8 + 4 x claims (`SYS.PIN_STATE` byte 5). At most 208 on RP2040, 236 on RP2350",
+    "SYS.PIN_CLAIMS": "8 + 4 x claims (`SYS.PIN_STATE` byte 5). At most 212 on RP2040, 248 on RP2350",
 }
 
 # What each GET_STATUS (0x50) selector meant in 1.1.6. legacy_map.json holds where it lives now.

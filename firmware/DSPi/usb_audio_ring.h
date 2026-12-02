@@ -7,8 +7,8 @@
  * Producer: uac1_driver_xfer_cb, dispatched by tud_task() on the Core 0 main loop
  * Consumer: main loop (usb_audio_drain_ring) on Core 0
  *
- * Design follows the PDM ring pattern in pdm_generator.c.  Fixed-slot
- * layout avoids wrap-boundary splits and variable-length allocation.
+ * SPSC ring with a fixed-slot layout, which avoids wrap-boundary splits and
+ * variable-length allocation.
  *
  * Memory barriers:
  *   RP2040 (Cortex-M0+): volatile alone is sufficient (in-order single-bus).

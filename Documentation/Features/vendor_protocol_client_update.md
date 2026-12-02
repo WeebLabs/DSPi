@@ -30,7 +30,7 @@ Every 1.1.6 request has page 0, and page 0 has no commands. A 1.1.6 client there
 
 These are unchanged: the VID and PID, the interface numbers, the USB audio class, the Microsoft OS 2.0 descriptor, the notification endpoint and packets, and the UART and I2C frame format and CRC. Most GET replies are also byte-for-byte the same. Section 7 lists the ones that changed.
 
-The bulk parameter blob grew. `WireBulkParams` was version 32 and 6136 bytes in 1.1.6. In 1.1.7 it is version 36 and 6284 bytes on both platforms, with a 116-byte upmixer section appended at offset 6136. The earlier sections keep their offsets. A bulk SET must match the device's version and length exactly, so regenerate your struct.
+The bulk parameter blob changed. `WireBulkParams` was version 32 and 6136 bytes in 1.1.6. In 1.1.7 it is version 38 and 5920 bytes on both platforms. The removed PDM sub output shrank every channel-, output- and pin-sized array by one entry, so most offsets moved (the `PARAM_CHANGED` offsets with them), and new sections were appended. A bulk SET must match the device's version and length exactly, so regenerate your struct. *Updated 2026-12-02.*
 
 ---
 
@@ -260,7 +260,7 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x4D | [`UPMIX_GET_PARAM`](vendor_protocol_migration_guide.md#upmix_set_param-and-upmix_get_param-0x4c-0x4d) | R | 13 | split | `FX.UPMIX_PRESENCE` (RP2350 only) | `0x089D` | G | `0` | - | 4 |
 | 0x4D | [`UPMIX_GET_PARAM`](vendor_protocol_migration_guide.md#upmix_set_param-and-upmix_get_param-0x4c-0x4d) | R | any other | split | none | - | - | - | 1.1.6 STALLed it | - |
 | 0x4E | `UPMIX_GET_STATUS` | R | any | same | `FX.UPMIX_STATUS` (RP2350 only) | `0x0881` | G | `0` | - | 32 |
-| 0x50 | [`GET_STATUS`](#get_status-0x50) | R | any | custom | `MEAS.LEVELS` G, `SYS.SYSTEM_STATUS` G, `SYS.PDM_STATS` G, `SYS.SPDIF_TX_STATS` G, `SYS.USB_AUDIO_STATUS` G, `SYS.PIPELINE_STATS` G, `INPUT.STATUS` G, `DIAG.LOOPBACK_STATS` (DSPI_LOOPBACK) G | `0x0910`, `0x0140`, `0x0144`, `0x0145`, `0x0141`, `0x0143`, `0x0311`, `0xF020` | - | see recipe | [see recipe](#get_status-0x50) | see recipe |
+| 0x50 | [`GET_STATUS`](#get_status-0x50) | R | any | custom | `MEAS.LEVELS` G, `SYS.SYSTEM_STATUS` G, `SYS.SPDIF_TX_STATS` G, `SYS.USB_AUDIO_STATUS` G, `SYS.PIPELINE_STATS` G, `INPUT.STATUS` G, `DIAG.LOOPBACK_STATS` (DSPI_LOOPBACK) G | `0x0910`, `0x0140`, `0x0145`, `0x0141`, `0x0143`, `0x0311`, `0xF020` | - | see recipe | [see recipe](#get_status-0x50) | see recipe |
 | 0x51 | `SAVE_PARAMS` | W-as-R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
 | 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | any | action | `STORE.OUTPUT_CONFIG_SAVE` | `0x0221` | S0 | `0` | none | 0 |
 | 0x53 | `FACTORY_RESET` | W-as-R | any | action | `STORE.FACTORY_RESET` | `0x0230` | S0 | `0` | none | 0 |
@@ -353,7 +353,7 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x9C | `GET_CHANNEL_NAME` | R | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | G | `old` | - | 32 |
 | 0x9D | `CS_SAVE` | W-as-R | any | action | `CS.SAVE` | `0x0A18` | S0 | `0` | none | 0 |
 | 0x9E | `CS_REVERT` | W-as-R | any | action | `CS.REVERT` | `0x0A19` | S0 | `0` | none | 0 |
-| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6292 |
+| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 5920 |
 | 0xA1 | [`SET_ALL_PARAMS`](#set_all_params-0xa1) | W | any | custom | `STORE.ALL_PARAMS` S | `0x0240` | - | see recipe | [see recipe](#set_all_params-0xa1) | see recipe |
 | 0xA2 | `GET_ALL_PARAMS_CHUNK` | R | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | G | `old` | - | var |
 | 0xA3 | `SET_ALL_PARAMS_CHUNK` | W | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | S | `old` | unchanged | chunk |
@@ -469,10 +469,10 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0 | Peaks of channels 0 and 1 | `MEAS.LEVELS` | 0, 2 | u16, u16 | bits 0-15 = u16 at 0, bits 16-31 = u16 at 2 |
 | 1 | Peaks of channels 2 and 3 | `MEAS.LEVELS` | 4, 6 | u16, u16 | bits 0-15 = u16 at 4, bits 16-31 = u16 at 6 |
 | 2 | Peak of channel 4, CPU loads | `MEAS.LEVELS`, `SYS.SYSTEM_STATUS` | 8, then 12 and 13 | u16, then u8, u8 | bits 0-15 = peak, 16-23 = byte 12, 24-31 = byte 13 |
-| 3 | PDM ring overruns | `SYS.PDM_STATS` | 0 | u32 | as is |
-| 4 | PDM ring underruns | `SYS.PDM_STATS` | 4 | u32 | as is |
-| 5 | PDM DMA overruns | `SYS.PDM_STATS` | 8 | u32 | as is |
-| 6 | PDM DMA underruns | `SYS.PDM_STATS` | 12 | u32 | as is |
+| 3 | PDM ring overruns | none | - | - | always 0 |
+| 4 | PDM ring underruns | none | - | - | always 0 |
+| 5 | PDM DMA overruns | none | - | - | always 0 |
+| 6 | PDM DMA underruns | none | - | - | always 0 |
 | 7 | Retired, always 0 | none | - | - | always 0 |
 | 8 | USB audio packet gaps of 2 to 50 ms (`spdif_underruns`) | `SYS.SPDIF_TX_STATS` | 0 | u32 | as is |
 | 9 | Combined meter packet | `MEAS.LEVELS` | whole reply | var | same bytes as the old reply |
@@ -552,7 +552,7 @@ The old 16-byte reply is split. Bytes 0 to 3 are `CS.DISPLAY_CAPS` (`0x0A71`, 4 
 
 ### `SET_ALL_PARAMS` (0xA1)
 
-The blob grew to version 36, 6284 bytes (section 1). Send exactly 6284 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. Any other length, or a header with any other version, is refused. On Windows, move the blob with `STORE.ALL_PARAMS_CHUNK` (`0x0241`, `wValue` = byte offset) in pieces of at most 4096 bytes.
+The blob changed to version 38, 5920 bytes (section 1). Send exactly 5920 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. Any other length, or a header with any other version, is refused. On Windows, move the blob with `STORE.ALL_PARAMS_CHUNK` (`0x0241`, `wValue` = byte offset) in pieces of at most 4096 bytes.
 
 ### Retired opcodes
 
@@ -567,6 +567,10 @@ These 1.1.6 requests have no command in 1.1.7.
 | 0x50 | `GET_STATUS` `wValue` 0 | R | `MEAS.LEVELS`, u16 at offsets 0 and 2 |
 | 0x50 | `GET_STATUS` `wValue` 1 | R | `MEAS.LEVELS`, u16 at offsets 4 and 6 |
 | 0x50 | `GET_STATUS` `wValue` 2 | R | `MEAS.LEVELS`, u16 at offset 8, then `SYS.SYSTEM_STATUS` bytes 12 and 13 |
+| 0x50 | `GET_STATUS` `wValue` 3 | R | None. It always read 0 |
+| 0x50 | `GET_STATUS` `wValue` 4 | R | None. It always read 0 |
+| 0x50 | `GET_STATUS` `wValue` 5 | R | None. It always read 0 |
+| 0x50 | `GET_STATUS` `wValue` 6 | R | None. It always read 0 |
 | 0x50 | `GET_STATUS` `wValue` 7 | R | None. It always read 0 |
 | 0x51 | `SAVE_PARAMS` | W-as-R | Read `STORE.PRESET_ACTIVE` (`0x0214`), then send `STORE.PRESET_SAVE` (`0x0210`) with `wValue` = that slot |
 | 0xB2 | `GET_USB_ERROR_STATS` | R | None. Its six counters always read 0. Live USB health is in `SYS.USB_AUDIO_STATUS` and `SYS.PIPELINE_STATS` |
@@ -588,6 +592,20 @@ Every other GET reply has the same length, layout and values as in 1.1.6, so its
 - `CS.DISPLAY_CONFIG` is 12 bytes where `GET_CS_DISPLAY_CFG` was 16.
 - `GET_STATUS` is replaced by the struct reads in section 6.
 - `MEAS.RTA_BINS` returns the same frame, but at most 256 bytes per request. Read at offsets 0, 256 and 512, and compare byte 2 with the frame's last byte to check the frame did not change between reads.
+
+Some values are new even where the length is not. A client that checks values strictly must accept them. *Added 2026-12-02.*
+
+- `OUTPUT.TYPE` can read 2, a PWM output, on any slot. `SET_OUTPUT_TYPE` accepted only 0 and 1 in 1.1.6.
+- `OUTPUT.LATENCY_OPTIONS` flag bit 1 (`0x02`, `NOT_PWM`) is set on options 1, 2 and 3 (0.67, 1 and 2 ms). While a slot is PWM, `OUTPUT.LATENCY` refuses them with `VC_ERR_STATE`. *Updated 2026-12-02.*
+- A restore (preset load, factory reset, boot, bulk SET) that leaves a slot PWM never rewrites the stored option. The device runs option 4 (3 ms) instead, so `OUTPUT.LATENCY_STATUS` reports effective ID 4 for a request of 1, 2 or 3 while a slot is PWM. *Updated 2026-12-02.*
+- `OUTPUT.TYPE` SET to 2 is refused with `VC_ERR_STATE` while option 1, 2 or 3 is selected, or when the slot's pins have no rate split. It is refused with `VC_ERR_PIN_IN_USE` on a pin conflict. A refused request leaves the slot's type unchanged. *Added 2026-12-02.*
+- `OUTPUT.PWM_LEVEL` SET is not refused for load. Any slot may run any level, and a slot that overloads Core 1 plays silence gaps. A SET with the level already in effect returns OK and changes nothing. *Updated 2026-12-02.*
+- `OUTPUT.PIN_R` with `0xFF` always resets to the default on a slot that is not PWM. `OUTPUT.PWM_PIN_AVAIL` reports a pin free only when its slice partner is also free. *Added 2026-12-02.*
+- `SYS.PIN_STATE` and `SYS.PIN_CLAIMS` can carry pin function 13 (`PIN_FN_PWM_OUT`), a PWM output's pins. The index is the output slot and the role is 0 for left, 1 for right. *Updated 2026-12-02.*
+- `SYS.CORE1_MODE` no longer reports 1. That value meant the removed PDM sub output. The remaining values are 0 (idle) and 2 (EQ worker). *Added 2026-12-02.*
+- `SYS.PIPELINE_STATS` bytes 20 to 23 are a u32 count of PWM late writes, cumulative over all slots. It counts frames Core 0 wrote after the PWM pump had already read them. `SYS.STATS_RESET` does not clear it. These bytes read 0 in 1.1.6. *Added 2026-12-02.*
+- `DIAG.CLOCK_DIAG` slot type bytes (`slot_is_i2s`) now carry the output type: 0 S/PDIF, 1 I2S, 2 PWM. *Added 2026-12-02.*
+- The device can send `PARAM_CHANGED` for values it changed itself. That covers a type it reverted to S/PDIF after a PWM request or restore failed, and pins it restored after a refused PWM pin move. A restore installs stored PWM levels unchanged. *Updated 2026-12-02.*
 
 Refusals also differ. A request that 1.1.6 answered with zeros, such as a bad index on a pin read or an ADAT command on RP2040, now STALLs. A non-zero `wValue` on a command that addresses nothing now STALLs.
 

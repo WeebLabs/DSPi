@@ -21,7 +21,7 @@
 #include "spatial.h"
 #include "leveller.h"
 #include "flash_storage.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"
 #include "siggen.h"
 #include "rta.h"
 #include "upmix.h"
@@ -34,6 +34,7 @@
 #include "output_latency.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
 #include "hardware/timer.h"
 #include "hardware/irq.h"
 #include "hardware/sync.h"
@@ -100,10 +101,6 @@ static uint32_t cpu0_load_q8 = 0;         // EMA in Q8 fixed point (0-25600 = 0-
 uint16_t buffer_stats_sequence = 0;
 uint8_t spdif_consumer_min_fill_pct[NUM_SPDIF_INSTANCES];
 uint8_t spdif_consumer_max_fill_pct[NUM_SPDIF_INSTANCES];
-uint8_t pdm_dma_min_fill_pct = 100;
-uint8_t pdm_dma_max_fill_pct = 0;
-uint8_t pdm_ring_min_fill_pct = 100;
-uint8_t pdm_ring_max_fill_pct = 0;
 
 // Forward declarations for internal helpers
 static void update_buffer_watermarks(void);
@@ -349,11 +346,10 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 
     update_slot0_fill_fast();
 
-    // Admission gate, hoisted ABOVE every output side effect (PDM pushes
-    // mid-function, slot ring writes and the ADAT push at the end): a rejected
-    // block must vanish from EVERY output together, PDM included, or the
-    // outputs acquire a permanent content offset. Space only grows between
-    // here and the writes, so early admission stays valid.
+    // Admission gate, hoisted ABOVE every output side effect (slot ring writes
+    // and the ADAT push at the end): a rejected block must vanish from EVERY
+    // output together, or the outputs acquire a permanent content offset.
+    // Space only grows between here and the writes, so early admission stays valid.
     bool rings_admit = output_rings_pre_give(sample_count);
     // Slots that play silence this packet (both outputs disabled). RP2040 zeroes
     // those rows instead and never sets a bit.
@@ -464,9 +460,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // drifts between slots when an output re-enters processing.
     uint8_t  sh_phase = subharm_packet_phase(sh_coeffs, sh_sample_ctr);
     sh_sample_ctr += sample_count;
-
-    // PDM input shares the RP2040 sample scale (full scale 2^29).
-    const float pdm_scale = (float)SAMPLE_FULL_SCALE_Q28;
 
     // ========== PASS 2: Per-Input EQ + Metering ==========
     // Each active input channel gets its own PEQ (the generalized "master EQ"),
@@ -693,20 +686,9 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
         }
 
-        // PDM is inactive in EQ_WORKER mode and owned by neither core's
-        // output loop; keep its loudness/psybass/subharm state cleared so the
-        // first packet after a switch back to single-core starts clean.
-        loudness_reset_output_state(&loudness_output_state[NUM_OUTPUT_CHANNELS - 1]);
-        psybass_reset_output_state(&psybass_output_state[NUM_OUTPUT_CHANNELS - 1]);
-        tube_reset_output_state(&tube_output_state[NUM_OUTPUT_CHANNELS - 1]);
-        subharm_park_output_state(&subharm_output_state[NUM_OUTPUT_CHANNELS - 1]);
-
         // Output limiter for Core 0's outputs; meets Core 1 inside when a
         // link group spans both cores (limiter.h).
         limiter_process_outputs(0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count, 0);
-
-        // PDM is inactive in EQ_WORKER mode
-        global_status.peaks[CH_OUT_SUB] = 0;
 
         // Core 0: meter + finalize + delay S/PDIF pair 0 (outputs 0-1).
         slot_silent = output_pairs_meter_finalize(0, 1, finalize_s24, sample_count,
@@ -813,38 +795,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         slot_silent = output_pairs_meter_finalize(0, NUM_SPDIF_INSTANCES,
                                     finalize_s24, sample_count, widx);
 
-#if ENABLE_SUB
-        int sub = NUM_OUTPUT_CHANNELS - 1;
-        if (matrix_mixer.outputs[sub].enabled) {
-            float peak_sub = block_peak_abs(buf_out[sub], sample_count);
-            global_status.peaks[CH_OUT_SUB] = (uint16_t)(fminf(1.0f, peak_sub) * 32767.0f);
-            if (peak_sub > CLIP_THRESH_F) global_status.clip_flags |= (1u << CH_OUT_SUB);
-            rta_tap(RTA_TAP_OUTPUT, (uint8_t)sub, buf_out[sub], sample_count);
-            if (any_delay_active && channel_delay_samples[sub] > 0) {
-                // Delay the Q14 value PDM uses (q28 >> 14), so its input stays bit-exact.
-                delay_s24_t *q = (delay_s24_t *)buf_out[sub];
-                for (uint32_t i = 0; i < sample_count; i++) {
-                    float x = fmaxf(-1.0f, fminf(1.0f, buf_out[sub][i]));
-                    q[i] = (int32_t)(x * pdm_scale) >> 14;
-                }
-                delay24_run(sub, q, widx, sample_count, true);
-                if (rings_admit) {
-                    for (uint32_t i = 0; i < sample_count; i++)
-                        pdm_push_sample(q[i] * 16384, false);
-                }
-            } else if (rings_admit) {
-                for (uint32_t i = 0; i < sample_count; i++) {
-                    float x = fmaxf(-1.0f, fminf(1.0f, buf_out[sub][i]));
-                    int32_t pdm_sample_q28 = (int32_t)(x * pdm_scale);
-                    pdm_push_sample(pdm_sample_q28, false);
-                }
-            }
-        } else {
-            global_status.peaks[CH_OUT_SUB] = 0;
-            if (any_delay_active)
-                delay24_run(sub, (delay_s24_t *)buf_out[sub], widx, sample_count, false);
-        }
-#endif
         if (any_delay_active)
             delay_write_idx = (widx + sample_count) & MAX_DELAY_MASK;
     }
@@ -855,7 +805,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 #else
     // ------------------------------------------------------------------------
     // RP2040 BLOCK-BASED FIXED-POINT PIPELINE WITH MATRIX MIXER
-    // 2 SPDIF stereo pairs + PDM sub, dual-core EQ worker
+    // 2 SPDIF stereo pairs, dual-core EQ worker
     // ------------------------------------------------------------------------
     // Composite output gain target for THIS packet (host vol × preset_mute ×
     // master vol, Q15).  See RP2350 branch above for the ramp rationale; on
@@ -974,9 +924,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         siggen_render(buf_out, sample_count, sample_rate_hz);
 
     // ========== PASS 5-7: Per-Output EQ + Gain + Delay + Output ==========
-    // PDM output index
-    int pdm_out = NUM_OUTPUT_CHANNELS - 1;
-
     // One mode snapshot for the limiter and the branch below, so both agree.
     bool dual_core = (core1_mode == CORE1_MODE_EQ_WORKER);
     // Output limiter packet setup: must precede the Core 1 dispatch.  An
@@ -1096,14 +1043,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
         }
 
-        // PDM is inactive in EQ_WORKER mode and owned by neither core's
-        // output loop; keep its loudness/psybass/subharm state cleared so the
-        // first packet after a switch back to single-core starts clean.
-        loudness_reset_output_state(&loudness_output_state[NUM_OUTPUT_CHANNELS - 1]);
-        psybass_reset_output_state(&psybass_output_state[NUM_OUTPUT_CHANNELS - 1]);
-        tube_reset_output_state(&tube_output_state[NUM_OUTPUT_CHANNELS - 1]);
-        subharm_park_output_state(&subharm_output_state[NUM_OUTPUT_CHANNELS - 1]);
-
         // Output limiter for Core 0's outputs; meets Core 1 inside when a
         // link group spans both cores (limiter.h).
         limiter_process_outputs(0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count, 0);
@@ -1119,8 +1058,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             if (peak > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
             rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
-        // PDM is inactive in EQ_WORKER mode
-        global_status.peaks[CH_OUT_SUB] = 0;
 
         // Core 0: S24 finalize + delay for pair 1 (outputs 0-1)
         output_pair_finalize_q28(0, sample_count, delay_write_idx);
@@ -1236,39 +1173,6 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (int pair = 0; pair < NUM_SPDIF_INSTANCES; pair++)
             output_pair_finalize_q28(pair, sample_count, saved_delay_write_idx);
 
-#if ENABLE_SUB
-        // PDM sub output
-        if (matrix_mixer.outputs[pdm_out].enabled) {
-            int32_t peak_sub = 0;
-            for (uint32_t i = 0; i < sample_count; i++) {
-                int32_t abs_sub = abs(buf_out[pdm_out][i]);
-                if (abs_sub > peak_sub) peak_sub = abs_sub;
-            }
-            global_status.peaks[CH_OUT_SUB] = peak_to_meter_q28(peak_sub);
-            if (peak_sub > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << CH_OUT_SUB);
-            rta_tap(RTA_TAP_OUTPUT, (uint8_t)pdm_out, buf_out[pdm_out], sample_count);
-            if (any_delay_active && channel_delay_samples[pdm_out] > 0) {
-                // Delay the Q14 value PDM uses (sample >> 14), so its input stays bit-exact.
-                int32_t *q = buf_out[pdm_out];
-                for (uint32_t i = 0; i < sample_count; i++)
-                    q[i] >>= 14;
-                delay24_run(pdm_out, q, saved_delay_write_idx, sample_count, true);
-                if (rings_admit) {
-                    for (uint32_t i = 0; i < sample_count; i++)
-                        pdm_push_sample(q[i] * 16384, false);
-                }
-            } else if (rings_admit) {
-                for (uint32_t i = 0; i < sample_count; i++) {
-                    pdm_push_sample(buf_out[pdm_out][i], false);
-                }
-            }
-        } else {
-            global_status.peaks[CH_OUT_SUB] = 0;
-            if (any_delay_active)
-                delay24_run(pdm_out, buf_out[pdm_out], saved_delay_write_idx, sample_count,
-                            false);
-        }
-#endif
         if (any_delay_active)
             delay_write_idx = (saved_delay_write_idx + sample_count) & MAX_DELAY_MASK;
     }
@@ -1290,8 +1194,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     }
 #endif
 
-    // rings_admit was decided at the top of this function, before the PDM
-    // pushes; monotone space keeps it valid here.
+    // rings_admit was decided at the top of this function; monotone space
+    // keeps it valid here.
     if (rings_admit) output_rings_write_block(sample_count, slot_silent);
 
 #if PICO_RP2350
@@ -1350,17 +1254,28 @@ DSP_TIME_CRITICAL
 static bool output_rings_pre_give(uint32_t frames) {
     uint32_t max_deficit = 0;
     uint32_t ref_fill = UINT32_MAX;
+    uint32_t ref_lead = 0;   // reader lead of the slot that set max_deficit (PWM only)
     // One position read per slot serves recovery and admission. The reader only
     // advances meanwhile, so the reused value can only overstate fill (conservative).
     uint32_t consumed[NUM_SPDIF_INSTANCES];
     for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         int32_t deficit = 0;
         uint32_t prewrite_fill = UINT32_MAX;
+        uint32_t lead = 0;
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (!inst || !inst->ring || !inst->enabled) continue;
             consumed[i] = audio_i2s_ring_consumed_frames(inst);
             deficit = (int32_t)(consumed[i] - inst->wr_frames);
+            prewrite_fill = inst->recovery_prewrite_fill_frames;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            // Deficit against the pump's reader, which runs a lead ahead of play;
+            // its prewrite fill is reader-based too, so the skip stays exact.
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            consumed[i] = audio_pwm_ring_consumed_frames(inst);
+            lead = inst->reader_lead_frames;
+            deficit = (int32_t)(consumed[i] + lead - inst->wr_frames);
             prewrite_fill = inst->recovery_prewrite_fill_frames;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
@@ -1372,26 +1287,25 @@ static bool output_rings_pre_give(uint32_t frames) {
         if (deficit > 0 && (uint32_t)deficit > max_deficit) {
             max_deficit = (uint32_t)deficit;
             ref_fill = prewrite_fill;
+            ref_lead = lead;
         }
     }
     // No successful content since reset (or corrupt snapshot): there is no
-    // established PDM/content mapping to preserve. The idle pump (frames == 0)
+    // established slot/content mapping to preserve. The idle pump (frames == 0)
     // then leaves the anchor to the first real block, which can place it
     // exactly, unless the deficit nears the signed fill range.
     bool fresh = (ref_fill == UINT32_MAX || ref_fill > PICO_AUDIO_SPDIF_RING_FRAMES);
     bool recover = max_deficit != 0 && !(frames == 0 && fresh && max_deficit < (1u << 24));
     if (recover) {
-        // Sample-exact PDM/slot recovery. PDM plays the final successful
-        // block as real audio before it starts inserting zeros. Each ring
-        // writer therefore snapshots its fill BEFORE that block; deficit +
-        // pre-write fill is exactly the missing-source interval. Using the
-        // servo's post-write snapshot here would include the final real block
-        // and shift PDM against every slot by that block's frame count.
-        // No bucket rounding: recovery is exact for every input block size.
+        // Sample-exact recovery. Each ring writer snapshots its fill BEFORE
+        // its final successful block; deficit + pre-write fill is exactly the
+        // missing-source interval. The servo's post-write snapshot would also
+        // count that block and misplace the content by its frame count.
         if (fresh) {
-            // Land the post-write fill (what the servos regulate) on the target.
+            // Land the post-write play fill (what the servos regulate) on the
+            // target; a PWM deficit is reader-based, so its lead comes off.
             uint32_t t = output_ring_target_frames;
-            ref_fill = t > frames ? t - frames : 0;
+            ref_fill = t > frames + ref_lead ? t - frames - ref_lead : 0;
         }
         uint32_t skip = max_deficit + ref_fill;
         for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
@@ -1399,6 +1313,10 @@ static bool output_rings_pre_give(uint32_t frames) {
                 audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
                 if (inst && inst->ring && inst->enabled)
                     audio_i2s_ring_skip(inst, skip);
+            } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+                audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+                if (inst && inst->ring && inst->enabled)
+                    audio_pwm_ring_skip(inst, skip);
             } else {
                 audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
                 if (inst && inst->ring && inst->enabled)
@@ -1423,15 +1341,7 @@ static bool output_rings_pre_give(uint32_t frames) {
         output_rings_dry = RINGS_DRY_NONE;
     }
 
-    // Group admission. PDM first: while Core 1 drains its push queue, the
-    // queue must also fit the whole block, or pdm_push_sample would
-    // part-fill and offset PDM against the slots. An undrained queue (PDM
-    // held, stopped or in another core mode) is not an admission input.
-#if ENABLE_SUB
-    if (frames > 0 && matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled &&
-        pdm_queue_is_draining() && pdm_ring_free_slots() < frames)
-        return false;
-#endif
+    // Group admission: every enabled slot ring must fit the whole block.
     for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         int32_t fill;
         if (output_types[i] == OUTPUT_TYPE_I2S) {
@@ -1441,6 +1351,15 @@ static bool output_rings_pre_give(uint32_t frames) {
             if (fill < 0) fill = 0;
             if ((uint32_t)fill + frames >
                 PICO_AUDIO_I2S_RING_FRAMES - PICO_AUDIO_I2S_ERASE_AHEAD)
+                return false;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            // Play-based fill, the same cap the PWM ring writer admits against.
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            fill = (int32_t)(inst->wr_frames - consumed[i]);
+            if (fill < 0) fill = 0;
+            if ((uint32_t)fill + frames >
+                PICO_AUDIO_PWM_RING_FRAMES - PICO_AUDIO_PWM_ERASE_AHEAD)
                 return false;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
@@ -1477,6 +1396,13 @@ static void output_rings_write_block(uint32_t frames, uint8_t silent_slots) {
             else audio_i2s_ring_write_s32(inst, l, r, frames);
             if (inst->enabled && inst->recovery_prewrite_fill_frames < low)
                 low = inst->recovery_prewrite_fill_frames;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (!inst || !inst->ring) continue;
+            if (silent) audio_pwm_ring_write_silence(inst, frames);
+            else audio_pwm_ring_write_s32(inst, l, r, frames);
+            if (inst->enabled && inst->recovery_prewrite_fill_frames < low)
+                low = inst->recovery_prewrite_fill_frames;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (!inst || !inst->ring) continue;
@@ -1508,6 +1434,12 @@ void output_rings_idle_pump(void) {
             if (inst && inst->ring && inst->enabled &&
                 (int32_t)(inst->wr_frames - audio_i2s_ring_consumed_frames(inst)) < 0)
                 audio_i2s_ring_silence_pump(inst, 192u);
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            // Gate on the pump's reader: it reads a lead ahead of play.
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled &&
+                (int32_t)(inst->wr_frames - audio_pwm_ring_reader_frames(inst)) < 0)
+                audio_pwm_ring_silence_pump(inst, 192u);
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring && inst->enabled &&
@@ -1527,6 +1459,10 @@ void output_rings_stamp_silence_ahead(void) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (inst && inst->ring && inst->enabled)
                 audio_i2s_ring_silence_pump(inst, PICO_AUDIO_I2S_RING_FRAMES);
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled)
+                audio_pwm_ring_silence_pump(inst, PICO_AUDIO_PWM_RING_FRAMES);
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring && inst->enabled)
@@ -1607,6 +1543,9 @@ void output_rings_silence_mark_arm(uint32_t extra_frames) {
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (inst && inst->ring) wr = inst->wr_frames;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst && inst->ring) wr = inst->wr_frames;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring) wr = inst->wr_frames;
@@ -1624,6 +1563,11 @@ bool output_rings_silence_mark_reached(void) {
             if (!inst || !inst->ring || !inst->enabled) continue;
             wr = inst->wr_frames;
             consumed = audio_i2s_ring_consumed_frames(inst);
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            wr = inst->wr_frames;
+            consumed = audio_pwm_ring_consumed_frames(inst);
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (!inst || !inst->ring || !inst->enabled) continue;
@@ -1646,6 +1590,11 @@ int32_t output_ring_fill_signed(uint slot) {
         if (!inst || !inst->ring || !inst->enabled) return 0;
         return (int32_t)(inst->wr_frames - audio_i2s_ring_consumed_frames(inst));
     }
+    if (output_types[slot] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[slot];
+        if (!inst || !inst->ring || !inst->enabled) return 0;
+        return (int32_t)(inst->wr_frames - audio_pwm_ring_consumed_frames(inst));
+    }
     audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
     if (!inst || !inst->ring || !inst->enabled) return 0;
     return (int32_t)(inst->wr_frames - audio_spdif_ring_consumed_frames(inst));
@@ -1667,13 +1616,19 @@ void input_delivery_mark(void) {
 }
 
 // Live ring fill in frames for a slot; returns false when no valid reading
-// exists (type switch in progress, slot not set up).
+// exists (type switch in progress, slot not set up). RAM-pinned: the per-packet
+// fill update calls it, and three types are too large for GCC to inline.
+DSP_TIME_CRITICAL
 static bool slot_ring_fill(uint slot, uint32_t *fill_frames) {
     if (output_type_switch_in_progress) return false;
     if (output_types[slot] == OUTPUT_TYPE_I2S) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[slot];
         if (!inst || !inst->ring) return false;
         *fill_frames = audio_i2s_ring_fill_frames(inst);
+    } else if (output_types[slot] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[slot];
+        if (!inst || !inst->ring) return false;
+        *fill_frames = audio_pwm_ring_fill_frames(inst);
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
         if (!inst || !inst->ring) return false;
@@ -1700,6 +1655,8 @@ void get_slot_consumer_stats(uint slot, uint *cons_free, uint *cons_prepared, ui
     *cons_free = SLOT_FILL_MAX_BUCKETS - buckets;
     if (output_types[slot] == OUTPUT_TYPE_I2S) {
         *playing = (i2s_instance_ptrs[slot] && i2s_instance_ptrs[slot]->enabled) ? 1 : 0;
+    } else if (output_types[slot] == OUTPUT_TYPE_PWM) {
+        *playing = (pwm_instance_ptrs[slot] && pwm_instance_ptrs[slot]->enabled) ? 1 : 0;
     } else {
         *playing = (spdif_instance_ptrs[slot] && spdif_instance_ptrs[slot]->enabled) ? 1 : 0;
     }
@@ -1733,12 +1690,28 @@ bool output_rings_any_enabled(void) {
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (inst && inst->ring && inst->enabled) return true;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled) return true;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring && inst->enabled) return true;
         }
     }
     return false;
+}
+
+// Ramps every running PWM slot to 0 % duty so its coupling capacitor does not
+// pop. Needs the Core 1 pump; false on timeout.
+bool output_pwm_ramp_down(uint8_t slot_mask, uint32_t timeout_ms) {
+    audio_pwm_instance_t *list[NUM_SPDIF_INSTANCES];
+    uint n = 0;
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        if (!((slot_mask >> i) & 1u) || output_types[i] != OUTPUT_TYPE_PWM) continue;
+        if (inst && inst->ring && inst->enabled) list[n++] = inst;
+    }
+    return n == 0 || audio_pwm_ramp_down_wait(list, n, timeout_ms);
 }
 
 // True while any I2S slot is disabled by a slip stop (not a teardown).
@@ -1758,12 +1731,15 @@ uint32_t producer_block_bounds(uint32_t *min_frames) {
     if (output_types[0] == OUTPUT_TYPE_I2S) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[0];
         running = !inst || inst->enabled;
+    } else if (output_types[0] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[0];
+        running = !inst || inst->enabled;
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
         running = !inst || inst->enabled;
     }
     // The prefill cap belongs to a real prefill. A slip-stopped slot 0 must not
-    // starve the slots, PDM and ADAT still playing, which need a normal fade.
+    // starve the slots and ADAT still playing, which need a normal fade.
     if (!running && output_types[0] == OUTPUT_TYPE_I2S && i2s_instance_ptrs[0] &&
         i2s_instance_ptrs[0]->slip_stopped)
         running = true;
@@ -1791,6 +1767,11 @@ float get_slot_consumer_fill_frac(uint slot) {
         if (!inst || !inst->ring) return -1.0f;
         produced = inst->snap_produced_frames;
         consumed = inst->snap_consumed_frames;
+    } else if (output_types[slot] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[slot];
+        if (!inst || !inst->ring) return -1.0f;
+        produced = inst->snap_produced_frames;
+        consumed = inst->snap_consumed_frames;
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
         if (!inst || !inst->ring) return -1.0f;
@@ -1815,10 +1796,6 @@ void reset_buffer_watermarks(void) {
         spdif_consumer_min_fill_pct[i] = 100;
         spdif_consumer_max_fill_pct[i] = 0;
     }
-    pdm_dma_min_fill_pct = 100;
-    pdm_dma_max_fill_pct = 0;
-    pdm_ring_min_fill_pct = 100;
-    pdm_ring_max_fill_pct = 0;
 }
 
 DSP_TIME_CRITICAL
@@ -1831,16 +1808,6 @@ static void update_buffer_watermarks(void) {
         if (cons_pct < spdif_consumer_min_fill_pct[i]) spdif_consumer_min_fill_pct[i] = cons_pct;
         if (cons_pct > spdif_consumer_max_fill_pct[i]) spdif_consumer_max_fill_pct[i] = cons_pct;
         if (i == 0) spdif0_consumer_fill = (uint8_t)fill;
-    }
-
-    if (pdm_enabled) {
-        uint8_t dma_pct = pdm_get_dma_fill_pct();
-        if (dma_pct < pdm_dma_min_fill_pct) pdm_dma_min_fill_pct = dma_pct;
-        if (dma_pct > pdm_dma_max_fill_pct) pdm_dma_max_fill_pct = dma_pct;
-
-        uint8_t ring_pct = pdm_get_ring_fill_pct();
-        if (ring_pct < pdm_ring_min_fill_pct) pdm_ring_min_fill_pct = ring_pct;
-        if (ring_pct > pdm_ring_max_fill_pct) pdm_ring_max_fill_pct = ring_pct;
     }
 }
 

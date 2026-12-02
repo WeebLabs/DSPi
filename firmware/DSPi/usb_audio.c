@@ -17,6 +17,7 @@
 #include "pico/stdlib.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
 #include "hardware/sync.h"
 #include "pico/bootrom.h"
 #include "hardware/irq.h"
@@ -39,7 +40,7 @@
 #include "usb_descriptors.h"
 #include "dsp_pipeline.h"
 #include "dcp_inline.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"
 #include "flash_storage.h"
 #include "loudness.h"
 #include "crossfeed.h"
@@ -307,17 +308,13 @@ void get_default_channel_name(int ch, uint8_t input_source,
         return;
     }
 
-    if (ch == NUM_CHANNELS - 1) {   // PDM sub (last output)
-        strncpy(buf, "PDM", PRESET_NAME_LEN - 1);
-        return;
-    }
-
     int slot_idx = (ch - NUM_INPUT_CHANNELS) / 2;
     int side     = (ch - NUM_INPUT_CHANNELS) % 2;
     uint8_t type = (output_types && slot_idx < NUM_SPDIF_INSTANCES)
                        ? output_types[slot_idx]
                        : OUTPUT_TYPE_SPDIF;
-    const char *prefix = (type == OUTPUT_TYPE_I2S) ? "I2S" : "SPDIF";
+    const char *prefix = (type == OUTPUT_TYPE_I2S) ? "I2S"
+                       : (type == OUTPUT_TYPE_PWM) ? "PWM" : "SPDIF";
     snprintf(buf, PRESET_NAME_LEN, "%s %d %c",
              prefix, slot_idx + 1, (side == 0) ? 'L' : 'R');
 }
@@ -796,8 +793,6 @@ uint32_t usb_audio_ring_overrun_count(void) {
 // Derive Core 1 mode from current output enable state.
 // Used by main.c and flash_storage.c for preset-load Core 1 transitions.
 Core1Mode derive_core1_mode(void) {
-    if (matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled)
-        return CORE1_MODE_PDM;
     for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
         if (matrix_mixer.outputs[out].enabled)
             return CORE1_MODE_EQ_WORKER;
@@ -1550,6 +1545,12 @@ static void __not_in_flash_func(uac1_driver_sof)(uint8_t rhport, uint32_t frame_
     const uint32_t rate_shift = 13;
     if (output_types[0] == OUTPUT_TYPE_I2S) {
         current_total = audio_i2s_ring_consumed_words(i2s_instance_ptrs[0]);
+    } else if (output_types[0] == OUTPUT_TYPE_PWM) {
+        // A PWM slot that is not playing (setup failed, no rate split, stopped) has
+        // no clock to measure; hold the last feedback.
+        audio_pwm_instance_t *pinst = pwm_instance_ptrs[0];
+        if (!pinst || !pinst->ring || !pinst->freq || !pinst->enabled) return;
+        current_total = audio_pwm_ring_consumed_words(pinst);
     } else {
         current_total = audio_spdif_ring_consumed_words(spdif_instance_ptrs[0]);
     }
@@ -1565,6 +1566,9 @@ static void __not_in_flash_func(uac1_driver_sof)(uint8_t rhport, uint32_t frame_
         fill_frames = (inst && inst->ring)
             ? inst->snap_produced_frames - inst->snap_consumed_frames
             : (uint32_t)spdif0_consumer_fill * SLOT_FILL_FRAMES_PER_BUCKET;
+    } else if (output_types[0] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[0];
+        fill_frames = inst->snap_produced_frames - inst->snap_consumed_frames;
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
         fill_frames = (inst && inst->ring)
@@ -1594,11 +1598,11 @@ static void __not_in_flash_func(uac1_driver_sof)(uint8_t rhport, uint32_t frame_
 #if PICO_RP2350
 uint8_t output_pins[NUM_PIN_OUTPUTS] = {
     PICO_AUDIO_SPDIF_PIN, PICO_SPDIF_PIN_2,
-    PICO_SPDIF_PIN_3, PICO_SPDIF_PIN_4, PICO_PDM_PIN
+    PICO_SPDIF_PIN_3, PICO_SPDIF_PIN_4
 };
 #else
 uint8_t output_pins[NUM_PIN_OUTPUTS] = {
-    PICO_AUDIO_SPDIF_PIN, PICO_SPDIF_PIN_2, PICO_PDM_PIN
+    PICO_AUDIO_SPDIF_PIN, PICO_SPDIF_PIN_2
 };
 #endif
 
@@ -1608,7 +1612,7 @@ audio_spdif_instance_t *spdif_instance_ptrs[NUM_SPDIF_INSTANCES];
 // OutputSlot — per-slot output type management (S/PDIF or I2S)
 // ---------------------------------------------------------------------------
 
-// Per-slot output type: OUTPUT_TYPE_SPDIF (0) or OUTPUT_TYPE_I2S (1)
+// Per-slot output type: OUTPUT_TYPE_SPDIF (0), OUTPUT_TYPE_I2S (1) or OUTPUT_TYPE_PWM (2)
 uint8_t output_types[NUM_SPDIF_INSTANCES] = {0};  // All S/PDIF by default
 
 // I2S instances — statically allocated, activated when a slot switches to I2S
@@ -1621,6 +1625,30 @@ static audio_i2s_instance_t i2s_instance_4 = {0};
 
 // Indexed arrays for both instance types (populated in usb_sound_card_init)
 audio_i2s_instance_t *i2s_instance_ptrs[NUM_SPDIF_INSTANCES];
+
+// PWM instances, dormant (ring NULL) until a slot switches to PWM.
+static audio_pwm_instance_t pwm_instances[NUM_SPDIF_INSTANCES];
+audio_pwm_instance_t *pwm_instance_ptrs[NUM_SPDIF_INSTANCES];
+_Static_assert(NUM_SPDIF_INSTANCES <= PICO_AUDIO_PWM_MAX_INSTANCES, "one PWM instance per slot");
+_Static_assert(PICO_AUDIO_PWM_RING_BYTES <= PICO_AUDIO_SPDIF_RING_BYTES &&
+               PICO_AUDIO_PWM_RING_FRAMES == PICO_AUDIO_SPDIF_RING_FRAMES &&
+               PICO_AUDIO_PWM_ERASE_AHEAD == PICO_AUDIO_SPDIF_ERASE_AHEAD,
+               "the PWM ring must share the slot ring store and its fill semantics");
+
+// Right pin defaults to the slice partner of the slot's default left pin.
+#if PICO_RP2350
+uint8_t output_pins_r[NUM_SPDIF_INSTANCES] = {
+    PICO_AUDIO_SPDIF_PIN ^ 1u, PICO_SPDIF_PIN_2 ^ 1u, PICO_SPDIF_PIN_3 ^ 1u, PICO_SPDIF_PIN_4 ^ 1u
+};
+uint8_t output_pwm_levels[NUM_SPDIF_INSTANCES] = {
+    OUTPUT_PWM_LEVEL_DEFAULT, OUTPUT_PWM_LEVEL_DEFAULT, OUTPUT_PWM_LEVEL_DEFAULT, OUTPUT_PWM_LEVEL_DEFAULT
+};
+#else
+uint8_t output_pins_r[NUM_SPDIF_INSTANCES] = { PICO_AUDIO_SPDIF_PIN ^ 1u, PICO_SPDIF_PIN_2 ^ 1u };
+uint8_t output_pwm_levels[NUM_SPDIF_INSTANCES] = { OUTPUT_PWM_LEVEL_DEFAULT, OUTPUT_PWM_LEVEL_DEFAULT };
+#endif
+volatile uint8_t pwm_level_change_mask = 0;
+volatile uint8_t pending_pwm_levels[NUM_SPDIF_INSTANCES];
 
 // One encoded output ring per slot, shared by its S/PDIF and I2S instances
 // (both 2 words per frame, same size). Placed at the top of RAM by the
@@ -1764,6 +1792,7 @@ void usb_sound_card_init(void) {
     i2s_instance_ptrs[2] = &i2s_instance_3;
     i2s_instance_ptrs[3] = &i2s_instance_4;
 #endif
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) pwm_instance_ptrs[i] = &pwm_instances[i];
 
     // MCK generator setup — uses hardware CLK_GPOUTn, not a PIO state machine.
     // Default pin is GPIO 13 on RP2350 (clk_gpout0) and GPIO 21 on RP2040

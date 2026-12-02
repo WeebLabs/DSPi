@@ -1,7 +1,7 @@
 {
   "protocol": {"major": 1, "minor": 0},
   "pages": [
-    {"page": 1, "mnemonic": "SYS", "revision": 1, "doc": "Discovery, identity, device name, last result, bootloader, system and stream telemetry",
+    {"page": 1, "mnemonic": "SYS", "revision": 2, "doc": "Discovery, identity, device name, last result, bootloader, system and stream telemetry",
      "commands": [
        {"cmd": 16, "name": "PROTOCOL_INFO", "id": 272, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Protocol magic, version, page count and transfer limits"},
        {"cmd": 17, "name": "PAGE_LIST", "id": 273, "get": true, "set": false, "addr": "NONE", "get_len": "var", "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Page number and revision of every implemented page"},
@@ -11,20 +11,21 @@
        {"cmd": 32, "name": "PLATFORM", "id": 288, "get": true, "set": false, "addr": "NONE", "get_len": 7, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Platform ID, packed version, output count, then minor, patch and beta numbers"},
        {"cmd": 33, "name": "SERIAL", "id": 289, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "USB serial number string"},
        {"cmd": 34, "name": "BUILD_INFO", "id": 290, "get": true, "set": false, "addr": "NONE", "get_len": 64, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Git describe and build date"},
-       {"cmd": 35, "name": "CORE1_MODE", "id": 291, "get": true, "set": false, "addr": "NONE", "get_len": 1, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Current core 1 mode"},
+       {"cmd": 35, "name": "CORE1_MODE", "id": 291, "get": true, "set": false, "addr": "NONE", "get_len": 1, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Current core 1 mode: 0 idle, 2 EQ worker (1 is retired)"},
        {"cmd": 36, "name": "DEVICE_NAME", "id": 292, "get": true, "set": true, "addr": "NONE", "get_len": 32, "set_min": 1, "set_max": 32, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Board name, NUL padded; a SET keeps at most 31 bytes"},
        {"cmd": 48, "name": "ENTER_BOOTLOADER", "id": 304, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["RESTART"], "arg": "0", "build": null, "doc": "Reboot into the USB bootloader after the reply has gone out"},
        {"cmd": 64, "name": "SYSTEM_STATUS", "id": 320, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads"},
        {"cmd": 65, "name": "USB_AUDIO_STATUS", "id": 321, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "USB audio packets, ring overruns, worst packet gap us, alt, mounted"},
        {"cmd": 66, "name": "BUFFER_STATS", "id": 322, "get": true, "set": false, "addr": "NONE", "get_len": 44, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "BufferStatsPacket; each read advances its sequence counter"},
-       {"cmd": 67, "name": "PIPELINE_STATS", "id": 323, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Output ring underruns, drops, min prewrite, input gap us, background over budget"},
-       {"cmd": 68, "name": "PDM_STATS", "id": 324, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "PDM ring overruns, ring underruns, DMA overruns, DMA underruns"},
+       {"cmd": 67, "name": "PIPELINE_STATS", "id": 323, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes"},
        {"cmd": 69, "name": "SPDIF_TX_STATS", "id": 325, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3"},
        {"cmd": 79, "name": "STATS_RESET", "id": 335, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Bitmask; bit 0 resets buffer watermarks and worst-gap fields"},
        {"cmd": 80, "name": "PIN_STATE", "id": 336, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask"},
        {"cmd": 81, "name": "PIN_CLAIMS", "id": 337, "get": true, "set": false, "addr": "NONE", "get_len": "var", "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Generation, entry count, then one 4-byte claim per pin use, sorted by GPIO"}
      ],
-     "reserved": []},
+     "reserved": [
+       {"cmd": 68, "note": "retired: PDM_STATS"}
+     ]},
     {"page": 2, "mnemonic": "STORE", "revision": 1, "doc": "Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters",
      "commands": [
        {"cmd": 16, "name": "PRESET_SAVE", "id": 528, "get": false, "set": true, "addr": "PRESET", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Save the live state to a slot and make it active"},
@@ -37,7 +38,7 @@
        {"cmd": 32, "name": "OUTPUT_CONFIG_MODE", "id": 544, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "IO config persistence: 0 independent, 1 with preset; other values store 0"},
        {"cmd": 33, "name": "OUTPUT_CONFIG_SAVE", "id": 545, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Persist the live IO config to the device-wide block"},
        {"cmd": 48, "name": "FACTORY_RESET", "id": 560, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Reset the live state to factory defaults; stored presets are kept and no flash is written"},
-       {"cmd": 64, "name": "ALL_PARAMS", "id": 576, "get": true, "set": true, "addr": "NONE", "get_len": 6292, "set_min": 0, "set_max": 0, "flags": ["BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams V37; a SET must be the whole struct"},
+       {"cmd": 64, "name": "ALL_PARAMS", "id": 576, "get": true, "set": true, "addr": "NONE", "get_len": 5920, "set_min": 0, "set_max": 0, "flags": ["BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams V38; a SET must be the whole struct"},
        {"cmd": 65, "name": "ALL_PARAMS_CHUNK", "id": 577, "get": true, "set": true, "addr": "OFFSET", "get_len": "var", "set_min": 0, "set_max": 0, "flags": ["USB_ONLY", "BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order"}
      ],
      "reserved": []},
@@ -69,12 +70,15 @@
        {"cmd": 96, "name": "DECODE_CONFIG", "id": 864, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0"}
      ],
      "reserved": []},
-    {"page": 4, "mnemonic": "OUTPUT", "revision": 1, "doc": "Output type and pins, output latency, ADAT TX, DAC hardware mute",
+    {"page": 4, "mnemonic": "OUTPUT", "revision": 1, "doc": "Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute",
      "commands": [
-       {"cmd": 16, "name": "TYPE", "id": 1040, "get": true, "set": true, "addr": "SLOT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Type of one output slot, 0 S/PDIF or 1 I2S"},
-       {"cmd": 17, "name": "PIN", "id": 1041, "get": true, "set": true, "addr": "PIN_OUTPUT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "GPIO of one pin output; 0xFF restores its default"},
+       {"cmd": 16, "name": "TYPE", "id": 1040, "get": true, "set": true, "addr": "SLOT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM"},
+       {"cmd": 17, "name": "PIN", "id": 1041, "get": true, "set": true, "addr": "PIN_OUTPUT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks"},
        {"cmd": 18, "name": "PIN_AVAIL", "id": 1042, "get": true, "set": false, "addr": "PIN_OUTPUT", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pins one pin output could take: status, flags, generation, valid and free masks"},
-       {"cmd": 32, "name": "LATENCY", "id": 1056, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Requested output latency option ID"},
+       {"cmd": 19, "name": "PIN_R", "id": 1043, "get": true, "set": true, "addr": "PIN_OUTPUT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner"},
+       {"cmd": 20, "name": "PWM_PIN_AVAIL", "id": 1044, "get": true, "set": false, "addr": "PIN_OUTPUT", "get_len": 40, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pins one PWM output could take, roles left and right: status, flags, generation, valid and free masks"},
+       {"cmd": 21, "name": "PWM_LEVEL", "id": 1045, "get": true, "set": true, "addr": "SLOT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "PWM quality level of one slot, 0 Low, 1 Medium, 2 High; stored for every type"},
+       {"cmd": 32, "name": "LATENCY", "id": 1056, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Requested output latency option ID; NOT_PWM options are refused while a slot is PWM"},
        {"cmd": 33, "name": "LATENCY_STATUS", "id": 1057, "get": true, "set": false, "addr": "NONE", "get_len": 12, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Requested and effective latency, ring target, batch, pending flag, option count"},
        {"cmd": 34, "name": "LATENCY_OPTIONS", "id": 1058, "get": true, "set": false, "addr": "NONE", "get_len": "var", "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Every latency option, 8 bytes each, with its effective latency now"},
        {"cmd": 48, "name": "ADAT_TX_ENABLE", "id": 1072, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": "PICO_RP2350", "doc": "ADAT output enable"},
@@ -89,11 +93,11 @@
     {"page": 5, "mnemonic": "ROUTE", "revision": 1, "doc": "Matrix, per-output controls, delays, channel names, preamp, master and user volume",
      "commands": [
        {"cmd": 16, "name": "MATRIX_ROUTE", "id": 1296, "get": true, "set": true, "addr": "IN_OUT", "get_len": 8, "set_min": 8, "set_max": 8, "flags": [], "arg": "0", "build": null, "doc": "One crosspoint: u8 enabled, u8 phase invert, u16 reserved, f32 gain dB"},
-       {"cmd": 32, "name": "OUTPUT_ENABLE", "id": 1312, "get": true, "set": true, "addr": "OUTPUT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Output enable; an enable that collides with the core 1 mode is VC_ERR_STATE"},
+       {"cmd": 32, "name": "OUTPUT_ENABLE", "id": 1312, "get": true, "set": true, "addr": "OUTPUT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Output enable, non-zero enables"},
        {"cmd": 33, "name": "OUTPUT_GAIN", "id": 1313, "get": true, "set": true, "addr": "OUTPUT", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Output gain, f32 dB"},
        {"cmd": 34, "name": "OUTPUT_MUTE", "id": 1314, "get": true, "set": true, "addr": "OUTPUT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Output mute, byte stored as sent"},
        {"cmd": 35, "name": "OUTPUT_DELAY", "id": 1315, "get": true, "set": true, "addr": "OUTPUT", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Output delay, f32 ms, negative clamps to 0"},
-       {"cmd": 36, "name": "OUTPUT_ENABLE_CONFLICT", "id": 1316, "get": true, "set": false, "addr": "OUTPUT", "get_len": 1, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "1 when enabling this output would collide with the core 1 mode"},
+       {"cmd": 36, "name": "OUTPUT_ENABLE_CONFLICT", "id": 1316, "get": true, "set": false, "addr": "OUTPUT", "get_len": 1, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "1 when enabling this output would collide with the core 1 mode; no output does, so always 0"},
        {"cmd": 48, "name": "CHANNEL_DELAY", "id": 1328, "get": true, "set": true, "addr": "CHANNEL", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Channel delay, f32 ms, negative clamps to 0"},
        {"cmd": 49, "name": "CHANNEL_NAME", "id": 1329, "get": true, "set": true, "addr": "CHANNEL", "get_len": 32, "set_min": 1, "set_max": 32, "flags": [], "arg": "0", "build": null, "doc": "Channel name, 32 bytes NUL padded; SET stores at most 31"},
        {"cmd": 64, "name": "PREAMP", "id": 1344, "get": true, "set": true, "addr": "INPUT", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Input channel preamp, f32 dB, non-finite is VC_ERR_VALUE"},

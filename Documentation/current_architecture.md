@@ -12,38 +12,39 @@
 6. [DSP Processing Engine](#dsp-processing-engine)
 7. [Matrix Mixer](#matrix-mixer)
 8. [SPDIF Output System](#spdif-output-system)
-9. [PDM Subsystem](#pdm-subsystem)
-10. [Crossfeed](#crossfeed)
-11. [Volume Leveller](#volume-leveller)
-12. [Loudness Compensation](#loudness-compensation)
-13. [Flash Storage](#flash-storage)
-14. [Transient Region](#transient-region)
-15. [Pin Configuration](#pin-configuration)
-16. [Core 1 Architecture](#core-1-architecture)
-17. [RP2040 vs RP2350 Comparison](#rp2040-vs-rp2350-comparison)
-18. [Per-Channel Input Preamp](#per-channel-input-preamp)
-19. [Master Volume](#master-volume)
-20. [LG Sound Sync](#lg-sound-sync)
-21. [Memory Layout](#memory-layout)
-22. [Performance Characteristics](#performance-characteristics)
-23. [External Control Interfaces (UART / I2C Target)](#external-control-interfaces-uart--i2c-target)
-24. [Control Surfaces (User-Wired Physical Controls)](#control-surfaces-user-wired-physical-controls)
-25. [Test Signal Generator](#test-signal-generator)
-26. [Spectrum Analyser (RTA / FFT)](#spectrum-analyser-rta--fft)
+9. [PDM Subsystem (removed)](#pdm-subsystem-removed)
+10. [PWM Output](#pwm-output)
+11. [Crossfeed](#crossfeed)
+12. [Volume Leveller](#volume-leveller)
+13. [Loudness Compensation](#loudness-compensation)
+14. [Flash Storage](#flash-storage)
+15. [Transient Region](#transient-region)
+16. [Pin Configuration](#pin-configuration)
+17. [Core 1 Architecture](#core-1-architecture)
+18. [RP2040 vs RP2350 Comparison](#rp2040-vs-rp2350-comparison)
+19. [Per-Channel Input Preamp](#per-channel-input-preamp)
+20. [Master Volume](#master-volume)
+21. [LG Sound Sync](#lg-sound-sync)
+22. [Memory Layout](#memory-layout)
+23. [Performance Characteristics](#performance-characteristics)
+24. [External Control Interfaces (UART / I2C Target)](#external-control-interfaces-uart--i2c-target)
+25. [Control Surfaces (User-Wired Physical Controls)](#control-surfaces-user-wired-physical-controls)
+26. [Test Signal Generator](#test-signal-generator)
+27. [Spectrum Analyser (RTA / FFT)](#spectrum-analyser-rta--fft)
 
 ---
 
 ## System Overview
-*Last updated: 2026-11-15 (unified channel model: 17/7 EQ channels, input sources, any slot S/PDIF or I2S). Previously 2026-07-05.*
+*Last updated: 2026-12-02 (any slot can be PWM). Previously 2026-12-02 (PDM sub removed: 8/4 outputs, 16/6 EQ channels). Previously 2026-11-15 (unified channel model: 17/7 EQ channels, input sources, any slot S/PDIF or I2S). Previously 2026-07-05.*
 
-DSPi is a USB Audio Class 1 (UAC1) digital signal processor built on the Raspberry Pi Pico (RP2040) and Pico 2 (RP2350). It takes PCM audio from USB (stereo on RP2040, 2/4/6/8 channels on RP2350), S/PDIF, or I2S (plus ADAT on RP2350) and routes it through a configurable DSP pipeline to multiple output channels. Each output slot is a PIO-driven S/PDIF or I2S stereo pair, and one more output drives a PDM sub.
+DSPi is a USB Audio Class 1 (UAC1) digital signal processor built on the Raspberry Pi Pico (RP2040) and Pico 2 (RP2350). It takes PCM audio from USB (stereo on RP2040, 2/4/6/8 channels on RP2350), S/PDIF, or I2S (plus ADAT on RP2350) and routes it through a configurable DSP pipeline to multiple output channels. Each output slot is a stereo pair, set per slot to PIO-driven S/PDIF or I2S, or to PWM on the two pins of one hardware PWM slice (see "PWM Output").
 
-- **RP2350:** 9 output channels. 4 S/PDIF or I2S stereo slots (8 channels) + 1 PDM sub, plus an optional ADAT mirror of outputs 1-8
-- **RP2040:** 5 output channels. 2 S/PDIF or I2S stereo slots (4 channels) + 1 PDM sub
+- **RP2350:** 8 output channels. 4 S/PDIF, I2S or PWM stereo slots, plus an optional ADAT mirror of outputs 1-8
+- **RP2040:** 4 output channels. 2 S/PDIF, I2S or PWM stereo slots
 
 **Key capabilities:**
 - Per-channel input preamp (independent gain per input channel)
-- Parametric EQ on every channel: 17 channels on RP2350 (8 inputs + 9 outputs), 7 channels on RP2040 (2 inputs + 5 outputs). Inputs are channels in their own right; there is no "master" channel (see "Channel Layout")
+- Parametric EQ on every channel: 16 channels on RP2350 (8 inputs + 8 outputs), 6 channels on RP2040 (2 inputs + 4 outputs). Inputs are channels in their own right; there is no "master" channel (see "Channel Layout")
 - Matrix mixer with per-output gain, mute, phase invert, and delay
 - Master volume: device-side attenuation-only ceiling on all outputs (post-output-gain)
 - BS2B crossfeed for headphone listening (per output pair, selectable output-pair mask)
@@ -58,7 +59,7 @@ DSPi is a USB Audio Class 1 (UAC1) digital signal processor built on the Raspber
 ---
 
 ## Source File Map
-*Last updated: 2026-12-01 (`transient_region.h` also holds the analyser capture buffer). Previously 2026-12-01 (`transient_region.h` added: the RAM region shared by the bulk buffer and the flash stage). Previously 2026-11-30 (`dts_prof.h/.c` added, bench builds only). Previously 2026-11-30 (`decode_floor.h` added; `output_latency.c` resolves the decode floor). Previously 2026-11-30 (ac3-dts-decode merged onto 1.1.7: `ac3/`, `dts/`, `codec_stream.c/.h`, `decode_block.h`, `iec61937.h`, `ac3_config.c/.h` and the bench `ac3_bench.c/.h`; the commands live in `vendor/vc_page_input.c` and `vc_page_diag.c`). Previously 2026-11-22 (`matrix_mix.c/h` added; loudness and psybass kernels out of line in their `.c` files). Previously 2026-11-16 (phase 5: bg_job counter read through `SYS.PIPELINE_STATS`). Previously 2026-11-16 (vendor protocol flip: `vendor_commands.c/.h` deleted, `vendor/` is the whole vendor protocol); 2026-11-16 (loop profiler read through the DIAG page; vendor/ paged dispatcher directory; pin helpers moved out of vendor_commands.c); 2026-11-01 (input_source_names.c also stages the board name); 2026-10-31 (input source names module added); 2026-09-20 (tube preamp output stage is a damping-factor bell plus shelf; 2026-09-18: tube preamp module added). Previously, on the ac3-dts-decode branch, 2026-11-29 (DTS core decoding: `dts/`, `decode_block.h` and `codec_stream.c/.h`, which replaces the deleted `ac3_stream.c/.h`. `iec61937.h` also detects raw DTS CD, and the bench times both codecs). Previously 2026-11-29 (`ac3_stream.c/.h`: two in-place block buffers replace the decoded ring).*
+*Last updated: 2026-12-02 (the PWM cost-model file is gone; `pwm_slot_check.c` checks pins and the rate split only). Previously 2026-12-02 (`pwm_slot_check.c`). Previously 2026-12-02 (PWM output library `pico_audio_pwm_multi`; `core1_worker.c` starts the PWM pump). Previously 2026-12-02 (`pdm_generator.c/.h` deleted; `core1_worker.c/.h` hold the Core 1 dispatcher and EQ worker). Previously 2026-12-01 (`transient_region.h` also holds the analyser capture buffer). Previously 2026-12-01 (`transient_region.h` added: the RAM region shared by the bulk buffer and the flash stage). Previously 2026-11-30 (`dts_prof.h/.c` added, bench builds only). Previously 2026-11-30 (`decode_floor.h` added; `output_latency.c` resolves the decode floor). Previously 2026-11-30 (ac3-dts-decode merged onto 1.1.7: `ac3/`, `dts/`, `codec_stream.c/.h`, `decode_block.h`, `iec61937.h`, `ac3_config.c/.h` and the bench `ac3_bench.c/.h`; the commands live in `vendor/vc_page_input.c` and `vc_page_diag.c`). Previously 2026-11-22 (`matrix_mix.c/h` added; loudness and psybass kernels out of line in their `.c` files). Previously 2026-11-16 (phase 5: bg_job counter read through `SYS.PIPELINE_STATS`). Previously 2026-11-16 (vendor protocol flip: `vendor_commands.c/.h` deleted, `vendor/` is the whole vendor protocol); 2026-11-16 (loop profiler read through the DIAG page; vendor/ paged dispatcher directory; pin helpers moved out of vendor_commands.c); 2026-11-01 (input_source_names.c also stages the board name); 2026-10-31 (input source names module added); 2026-09-20 (tube preamp output stage is a damping-factor bell plus shelf; 2026-09-18: tube preamp module added). Previously, on the ac3-dts-decode branch, 2026-11-29 (DTS core decoding: `dts/`, `decode_block.h` and `codec_stream.c/.h`, which replaces the deleted `ac3_stream.c/.h`. `iec61937.h` also detects raw DTS CD, and the bench times both codecs). Previously 2026-11-29 (`ac3_stream.c/.h`: two in-place block buffers replace the decoded ring).*
 
 ### Core Firmware (`firmware/DSPi/`)
 
@@ -77,8 +78,8 @@ DSPi is a USB Audio Class 1 (UAC1) digital signal processor built on the Raspber
 | `dsp_pair_runs.c` | RP2350 out-of-line EQ pair runs (SVF peak, SVF shelf, generic biquad) called by `dsp_cascade_block()`. See "EQ kernel tuning" |
 | `dsp_pipeline.h` | Filter storage declarations, delay line API |
 | `dsp_process_rp2040.S` | RP2040-only: hand-optimized ARM assembly biquad (per-sample + block-based) |
-| `pdm_generator.c` | 2nd-order sigma-delta PDM modulator, Core 1 PDM mode |
-| `pdm_generator.h` | PDM API, ring buffer communication |
+| `core1_worker.c` | Core 1 launch (`core1_worker_launch`: lockout victim init and the PWM pump start, flash-resident), entry (`core1_worker_entry`), mode dispatcher (IDLE or EQ_WORKER), both platforms' EQ worker loops and the Core 1 load meter, which adds the PWM pump's time |
+| `core1_worker.h` | `core1_mode`, `core1_eq_work` handshake, the launch target and the entry point |
 | `crossfeed.c` | BS2B crossfeed filter (lowpass + allpass for ILD/ITD), per-output-pair dispatch + shared double-buffered coeffs |
 | `crossfeed.h` | Crossfeed API, presets, `CrossfeedConfig`/`CrossfeedCoeffs`/`CrossfeedPairState` structs |
 | `loudness.c` | ISO 226:2003 loudness curve computation, current volume step only, live pair + spare (2026-11-20); RP2350 shelf kernel `loudness_process_output_block()` (2026-11-22) |
@@ -110,7 +111,8 @@ DSPi is a USB Audio Class 1 (UAC1) digital signal processor built on the Raspber
 | `input_servo.h` | Input servo API (`input_servo_apply` / `input_servo_reset`) |
 | `input_source_names.c` | User names per input source and for the board: per-entry staging from vendor dispatch, one coalesced directory write on the main loop, `NOTIFY_EVT_INPUT_SOURCE_NAME` / `NOTIFY_EVT_DEVICE_NAME` |
 | `input_source_names.h` | Input source name API and table geometry (`INPUT_SOURCE_NAME_LEN` 32, `INPUT_SOURCE_NAME_SLOTS` 8) |
-| `output_latency.c` | Output latency option table, the resolve rule (stream-only options on USB, and the AC-3 / DTS decode floor on S/PDIF) and the live target / input batch / block cap state (see "Output Latency") |
+| `output_latency.c` | Output latency option table, the resolve rule (stream-only options on USB, NOT_PWM options while a slot is PWM, and the AC-3 / DTS decode floor on S/PDIF) and the live target / input batch / block cap state (see "Output Latency") |
+| `pwm_slot_check.c` / `pwm_slot_check.h` | The one PWM slot rule set (pins, slice, rate split) used by the vendor checks and the main-loop backstop |
 | `output_latency.h` | Option IDs, flags and the live-state API (`output_latency_apply`) |
 | `loop_prof.c` / `loop_prof.h` | Bench-only (`DSPI_LOOP_PROF`) main-loop profiler: named sections (`LOOP_PROF(id)`), background steps and paged command handlers, each a worst time since boot or `DIAG.LOOP_PROF_RESET`, read through `DIAG.LOOP_PROF_SECTION`, `_JOB` and `_COMMAND` (see "Vendor Protocol"). The header's X-macro lists are also parsed by `tools/latency_bench/loop_prof.py` |
 | `bg_job.c` / `bg_job.h` | Background jobs: long main-loop work run in budgeted steps between deliveries (`bg_run_one()`), the step budget and the over-budget counter (read through `SYS.PIPELINE_STATS`); see Output Latency "Step budget and background jobs" |
@@ -145,6 +147,18 @@ DSPi is a USB Audio Class 1 (UAC1) digital signal processor built on the Raspber
 ### SPDIF Library (`firmware/pico-extras/src/rp2_common/pico_audio_spdif_multi/`)
 
 Multi-instance S/PDIF output library (PIO-based, converted from pico-extras singleton).
+
+### PWM Library (`firmware/pico-extras/src/rp2_common/pico_audio_pwm_multi/`)
+*Last updated: 2026-12-02 (fifo math row). Previously 2026-12-02 (new)*
+
+| File | Purpose |
+|------|---------|
+| `audio_pwm_multi.c` | Instances, ring and consumed paths, synchronized start, ramps, the Core 1 pump interrupt and the flash hooks |
+| `include/pico/audio_pwm_multi.h` | Instance contract, the API truth (same shape as the S/PDIF and I2S libraries) |
+| `pwm_mod.c`, `include/pico/pwm_mod.h` | The modulator: Low, Medium and High kernels (`run_low`, `run_med`, `run_high`), per-level delay |
+| `include/pico/pwm_fifo_math.h` | SDK-free pulse FIFO index math, rate split, start preload, lead, guard, time box and pump planning, shared with `tools/pwm_model/test_fifo_model.py` |
+
+See "PWM Output".
 
 ---
 
@@ -213,7 +227,7 @@ The bulk parameter header carries `fw_version_major` / `fw_version_minor` separa
 ---
 
 ## Initialization Flow
-*Last updated: 2026-11-20 (step 6 and main loop: loudness computed on demand). Previously 2026-07-22*
+*Last updated: 2026-12-02 (step 8: Core 1 launches through `core1_worker_launch`, which starts the PWM pump). Previously 2026-12-02 (steps 7 and 8: Core 1 mode derived from the enables, `core1_worker_entry`). Previously 2026-11-20 (step 6 and main loop: loudness computed on demand). Previously 2026-07-22*
 
 Defined in `main.c`, function `core0_init()`:
 
@@ -223,12 +237,12 @@ Defined in `main.c`, function `core0_init()`:
    - RP2040: `set_sys_clock_pll(1536000000, 5, 1)`, VREG 1.15V
    *Last updated: 2026-03-31*
 3. **Bus priority** — DMA gets highest system bus priority
-4. **USB + SPDIF init** — Must happen BEFORE PDM (SPDIF requires DMA channel 0)
+4. **USB + SPDIF init.** Must happen before any dynamic DMA claim (SPDIF requires DMA channel 0)
 5. **Preset boot load** — `preset_boot_load()` always selects a preset. Reads preset directory, loads appropriate slot based on startup policy (specified default or last active). If the target slot is empty, applies factory defaults while keeping the slot selected. On first boot after upgrade, migrates legacy single-sector data into preset slot 0. A preset is always active — there is no "no preset" state.
    *Last updated: 2026-03-07*
 6. **Loudness coefficients** (2026-11-20). `loudness_update_now()` computes and publishes the current volume step's two shelves if loudness is enabled (NULL otherwise), before audio starts
-7. **PDM setup** — Configure PIO1 hardware, determine Core 1 mode
-8. **Core 1 launch** — `multicore_launch_core1(pdm_core1_entry)`
+7. **Core 1 mode** (2026-12-02). `core1_mode = derive_core1_mode()`: EQ_WORKER if any output from `CORE1_EQ_FIRST_OUTPUT` to `CORE1_EQ_LAST_OUTPUT` is enabled, else IDLE
+8. **Core 1 launch.** `multicore_launch_core1(core1_worker_launch)`. The flash-resident launch registers Core 1 as the lockout victim, starts the PWM pump (`audio_pwm_pump_start()`, see "PWM Output") and enters the RAM dispatcher `core1_worker_entry()`
 9. **Soft VCXO init**: `soft_vcxo_init()` claims its DMA channels / DMA timer / PWM pacer and (RP2350) grants the DMA master PLL_SYS access; inert unless `clock_get_hz(clk_sys) == 307.2 MHz`. See "Soft VCXO".
 
 ### Main Loop
@@ -309,20 +323,20 @@ Any host-driven format change (SET_INTERFACE between AS alts for a bit-depth swi
 **Output dividers at rate changes (`apply_nominal_output_rate()`, main.c):** output dividers are never trimmed. Input clock tracking pulls `sys_clk` in ppm through the soft VCXO, which moves every output together (see "Soft VCXO" and "Clock Servo"). `perform_rate_change()` therefore only programs the nominal divider for the new rate on each set-up S/PDIF slot and MCK, while `audio_i2s_update_all_frequencies()` retunes the I2S slots. Leaving a tracked input (SPDIF, ADAT slave, I2S slave) needs no divider work at all: its stop path calls `input_servo_reset()`, which parks the VCXO at nominal. `input_servo_reset()` must never run on the pipeline-reset path, because it would park a locked VCXO mid-lock. *Last updated: 2026-10-10*
 
 ### Clock Diagnostics (bench instrument)
-*Last updated: 2026-11-23 (the `CLKDIAG` printf dump is compiled out unless `DSPI_DEBUG_PRINTF` is ON). Previously 2026-11-17 (`DIAG.CLOCK_DIAG` served on UART and I2C too). Previously 2026-11-16 (read through `DIAG.CLOCK_DIAG`; config.h default corrected); 2026-10-16 (packet version 2: USB feedback controller block and `usbfb:` line)*
+*Last updated: 2026-12-02 (PWM slots: type 2 and the `pwm` tag in `slots:`). Previously 2026-12-02 (the 12 PDM bytes are reserved zero, packet version stays 2, no `pdm:` line). Previously 2026-11-23 (the `CLKDIAG` printf dump is compiled out unless `DSPI_DEBUG_PRINTF` is ON). Previously 2026-11-17 (`DIAG.CLOCK_DIAG` served on UART and I2C too). Previously 2026-11-16 (read through `DIAG.CLOCK_DIAG`; config.h default corrected); 2026-10-16 (packet version 2: USB feedback controller block and `usbfb:` line)*
 
 **Building it.** Diagnostics are compiled in only with `-DDSPI_CLOCK_DIAG=ON` at configure time (a CMake option, OFF by default, like `DSPI_LOOPBACK`). `DIAG.CLOCK_DIAG` exists only in such a build. A release build has no such command, so a request STALLs with `VC_ERR_UNKNOWN`. It is served on every transport. The `ClockDiagPacket` is 226 bytes on RP2040 and 248 on RP2350, static-asserted to fit the 256-byte reply buffer that UART and I2C also use. Read it over USB with `tools/clkdiag_poll.py`.
 
 `clock_diag.c` is a serial-console instrument for isolating DAC-cutout failure classes while the soft VCXO tracks an input (sys_clk excursion, servo oscillation, transient consumer starvation, TX/main-loop stall, wedged VCXO DMA loop). It exposes the same once-per-second values two ways: the `CLKDIAG` console `printf` dump, and the read-only `DIAG.CLOCK_DIAG` GET that returns the latched `ClockDiagPacket` snapshot (used when no console backend is enabled; this firmware ships with USB CDC and UART stdio both off, so the printf calls are compiled out unless the build sets `-DDSPI_DEBUG_PRINTF=ON` and links a stdio driver). Gated entirely by `DSPI_CLOCK_DIAG`. `config.h` defaults it to 0, which compiles everything to no-op inlines and leaves `DIAG.CLOCK_DIAG` out of the table; the CMake option sets it to 1. `clock_diag_sample()` runs once per main-loop pass (services a non-blocking fc0 frequency counter, tracks the max loop gap, per-slot min consumer fill, and PWM-pacer counter movement); `clock_diag_poll()` prints once per second and resets the windowed aggregates.
 
-The dump is seven-to-nine lines, each prefixed `CLKDIAG ` for grepping:
+The dump is seven or eight lines, each prefixed `CLKDIAG ` for grepping:
 
 - `sysclk:` fc0-measured sys_clk `hz`/`min`/`max`, derived `ppm` offset vs the nominal `clock_get_hz(clk_sys)` `[min..max]`, sample count `n`, PLL `lock` bit. (fc0 is otherwise unused in the tree.)
 - `vcxo:` last commanded `ppm[min..max]`, `park` state, commanded `fbdiv0` (127/128/129), effective `pulseHz`, PWM `div`/`wrap`, cumulative `set`/`clamp`/`sflip` (sign-flip) counts, live `fbdivLive` (pll_sys `fbdiv_int`), PLL `cs` lock.
 - `vcxoloop:` PULSE and PACE DMA channel `busy`/`en`/`tcr` (transfer count remaining, from the debug registers)/PULSE `rd` addr/PACE `ctdreq` (DREQ counter), plus the PWM pacer `pwmctr` and its `moves` count since last dump (loop-alive evidence).
 - `servo:` measured input `in` Hz, `ff` feed-forward ppm, total `tot[min..max]` ppm, integrator `int` ppm, `ferr` fill error, `slot` used, `ticks`.
-- `slots:` per output slot: type (spd/i2s), current `fill`/`min` since dump, `starv` (per-instance underrun count, now in **frames** of silence exposed to the wire, from the ring's always-on underrun accounting), `dwc` (delta words consumed = TX DMA throughput, derived from the unwrapped ring read pointer; drops to 0 on a stalled channel).
-- `pdm:` (when PDM enabled) ring/dma fill, `ringur` (ring-empty silence insertions) / `dmaur` (write-behind-read) underruns.
+- `slots:` per output slot: type (spd/i2s/pwm; the packet's `slot_is_i2s[]` byte carries `OUTPUT_TYPE_*`, so 2 is PWM, since 2026-12-02), current `fill`/`min` since dump, `starv` (per-instance underrun count, now in **frames** of silence exposed to the wire, from the ring's always-on underrun accounting), `dwc` (delta words consumed = TX DMA throughput, derived from the unwrapped ring read pointer; drops to 0 on a stalled channel).
+- The 12 bytes after the slot arrays, once the PDM block, are reserved and read zero. The layout and lengths are unchanged.
 - `input:` SPDIF RX `st` state, `rate`, `lk`/`ls` lock/loss counts, `par` parity errors, `fifo` fill %, long-window estimator `hzL`, `use` (`L` once a long-window rate exists, `-` before), long-window `span`. The IIR bridge field `hzS` was removed on 2026-11-05 with the bridge.
 - `loop:` worst main-loop `gapmax` since last dump.
 - `usbfb:` USB feedback controller: output `fb[min..max]` (samples/frame, windowed), short-window `iir` and `long` rate (0 while the long window is not valid), long-window `span`, `servo` term, filtered fill error `ferr` (buffers), and cumulative `upd`/`merged`/`rej`/`reanch` counts (controller updates, merged-SOF windows, implausible short samples, long-window restarts). It reports the controller output, which is what goes on the wire only while USB is the input source. The host decoder adds ppm against the nearest standard rate and shows `ferr` in frames.
@@ -332,9 +346,9 @@ Starvation counters are the authoritative instantaneous-empty signal (H3). With 
 The `DIAG.CLOCK_DIAG` snapshot is a packed little-endian `ClockDiagPacket` (`clock_diag.h`, version byte = 2; version 2 appended the twelve `fb_*` words, and the decoder still parses version 1) carrying every dump field: ppm values are centi-ppm (ppm times 100), frequencies flagged `_mhz` are milli-Hz, per-slot arrays are sized `NUM_SPDIF_INSTANCES` with a `num_slots` count. `clock_diag_poll()` latches it each second next to the printf; `clock_diag_get_snapshot()` copies it for the handler. Tearing is acceptable (both the poll and the control transfer run on the core 0 main loop). Host decoder: `tools`-adjacent `clkdiag_poll.py` polls it at 1 Hz. *Last updated: 2026-10-16 (version 2).*
 
 ### Multichannel USB Input + Per-Input EQ/Metering (RP2350)
-*Last updated: 2026-11-16 (input EQ, meters and active count named by paged command). Previously 2026-10-17 (alt 6 = 4ch/24-bit; shared 24-bit unpack); 2026-07-10 (crossfeed moved to per-output-pair stage; no longer bypassed in multichannel)*
+*Last updated: 2026-12-02 (16/6 channels after the PDM sub's removal). Previously 2026-11-16 (input EQ, meters and active count named by paged command). Previously 2026-10-17 (alt 6 = 4ch/24-bit; shared 24-bit unpack); 2026-07-10 (crossfeed moved to per-output-pair stage; no longer bypassed in multichannel)*
 
-**Unified channel model (no "master").** Channels are now `[inputs 0..NUM_INPUT_CHANNELS-1][outputs NUM_INPUT_CHANNELS..]`; `NUM_CHANNELS = NUM_INPUT_CHANNELS + NUM_OUTPUT_CHANNELS` (17 on RP2350, 7 on RP2040). The former "master EQ" was always the EQ on the 2 stereo inputs. It is generalized so **every input channel is a first-class channel with its own 10-band PEQ + peak/clip metering** (no crossover). Output channels keep PEQ + crossover + gain/delay/mute. `CH_OUT_1 = NUM_INPUT_CHANNELS`; the output-slot→channel-index mapping (`CH_OUT_1 + slot`) shifts automatically, so the slot-aligned output path is structurally unchanged. **Input EQ and metering use the same commands as outputs. `FILTER.BAND` takes the input index as its channel, and `MEAS.LEVELS` carries `peaks[]` and `clip_flags` for every channel.** `clip_flags` is `uint32_t` (17 channels > 16 bits).
+**Unified channel model (no "master").** Channels are now `[inputs 0..NUM_INPUT_CHANNELS-1][outputs NUM_INPUT_CHANNELS..]`; `NUM_CHANNELS = NUM_INPUT_CHANNELS + NUM_OUTPUT_CHANNELS` (16 on RP2350, 6 on RP2040). The former "master EQ" was always the EQ on the 2 stereo inputs. It is generalized so **every input channel is a first-class channel with its own 10-band PEQ + peak/clip metering** (no crossover). Output channels keep PEQ + crossover + gain/delay/mute. `CH_OUT_1 = NUM_INPUT_CHANNELS`; the output-slot→channel-index mapping (`CH_OUT_1 + slot`) shifts automatically, so the slot-aligned output path is structurally unchanged. **Input EQ and metering use the same commands as outputs. `FILTER.BAND` takes the input index as its channel, and `MEAS.LEVELS` carries `peaks[]` and `clip_flags` for every channel.** `clip_flags` is `uint32_t` (wider than the 16 channels it carries today).
 
 **USB formats.** RP2350 advertises AudioStreaming alts **1 = 2ch/16, 2 = 2ch/24** (44.1/48/96 kHz), and **3 = 4ch/16, 4 = 6ch/16, 5 = 8ch/16, 6 = 4ch/24** (all 48 kHz fixed). No 6ch or 8ch 24-bit format exists. Alt 6 is packed 3-byte PCM (`S24_3LE` on ALSA) and needs at most 49 × 12 = 588 B per packet, so it fits the shared 788 B endpoint and ring slots. The host picks the format; the firmware sets the active input count (`usb_input_channels` = 2/4/6/8) and bit depth (`usb_input_bit_depth`, 24 for alts 2 and 6) in `uac1_apply_alt()`, which forces 48 kHz for multichannel alts (SET_CUR rejects non-48k), flushes the ring, and resyncs. Alt 3 ↔ alt 6 changes only the bit depth, which still counts as a format change. RP2040 is stereo-only (2 SPDIF = 4 output channels). The multichannel alt blocks are emitted by a parameterized `AS_MULTICH_ALT(alt,nch,bits)` macro; descriptor offsets/`CONFIG_TOTAL_LEN` (421 on RP2350: FU +6, four 52-byte alt blocks) are arithmetic + `_Static_assert`-verified. `USB_BCD_DEVICE` is 0x0204 so Windows re-reads the changed descriptors. The single Input Terminal/Feature Unit declare the 8-channel superset (`wChannelConfig=0x063F`); iso OUT max-packet `AUDIO_EP_MAX_PKT=788`.
 
@@ -418,7 +432,7 @@ The pipeline ORs them: `muted = (audio_state.mute && host_active) || user_mute`.
 **Scope of click-free guarantee:** This ramp covers the output gain stage only. With loudness compensation enabled, every host volume step publishes a newly computed `current_loudness_coeffs` pair a few main-loop passes later, and the SVF/biquad filter state continues from the previous coefficients, producing a small frequency-response transient at each step. With loudness disabled (or when the user does not change volume), the path is fully click-free; with loudness enabled, the broadband gain click is gone but a faint per-step zipper artifact can remain on signal-rich content.
 
 ### Asynchronous Feedback Endpoint
-*Last updated: 2026-10-16 (clean-window gate limits; missed-SOF paragraph scoped to the IIR bridge). Previously 2026-10-15 (long-window rate as the primary Loop A term; dual-slope fill servo; diagnostics; earlier the same day frame-number decimation and merged-SOF normalization)*
+*Last updated: 2026-12-02 (slot 0 on PWM: consumed words from the PWM play position; feedback held while that slot cannot play). Previously 2026-10-16 (clean-window gate limits; missed-SOF paragraph scoped to the IIR bridge). Previously 2026-10-15 (long-window rate as the primary Loop A term; dual-slope fill servo; diagnostics; earlier the same day frame-number decimation and merged-SOF normalization)*
 
 The device declares itself as a USB asynchronous sink, meaning it drives the audio clock from its own crystal oscillator rather than locking to the host's SOF timing. The feedback endpoint is re-armed from the `xfer_cb` completion in the custom UAC1 class driver (`uac1_driver_xfer_cb` on EP 0x82 in `usb_audio.c`) with the current `feedback_10_14` value, reporting the actual device sample rate to the host in 10.14 fixed-point format (samples per USB frame).
 
@@ -440,7 +454,7 @@ The device declares itself as a USB asynchronous sink, meaning it drives the aud
 | `feedback_10_14` | `volatile uint32_t` | `main.c` | Serialized endpoint value (written by SOF handler) |
 | `nominal_feedback_10_14` | `volatile uint32_t` | `main.c` | Pre-computed nominal for current rate |
 
-**Ring consumed-words used by feedback (2026-07-23):** with the free-running rings there is no `words_consumed` DMA-IRQ counter. At SOF the feedback loop reads `audio_spdif_ring_consumed_words()` (mirror `audio_i2s_*`), which unwraps the DMA read pointer to a monotonic total DMA words consumed since the last ring reset; this is sample-exact and needs no in-flight-transfer size term. The unwrap must be sampled at least once per ring period (~21 ms), which the main loop's fill checks and the per-SOF read both guarantee.
+**Ring consumed-words used by feedback (2026-07-23):** with the free-running rings there is no `words_consumed` DMA-IRQ counter. At SOF the feedback loop reads `audio_spdif_ring_consumed_words()` (mirror `audio_i2s_*`), which unwraps the DMA read pointer to a monotonic total DMA words consumed since the last ring reset; this is sample-exact and needs no in-flight-transfer size term. The unwrap must be sampled at least once per ring period (~21 ms), which the main loop's fill checks and the per-SOF read both guarantee. With slot 0 on PWM (2026-12-02) the SOF reads `audio_pwm_ring_consumed_words()`, the play position in the same 2-words-per-frame units, and returns without updating the controller while that slot has no ring, `freq` 0 or is disabled, so the last feedback value holds.
 
 **Missed-SOF handling (2026-10-15):** if the USB IRQ is held off past 1 ms, the controller hardware merges two SOFs into one callback. The controller previously decimated by counting callbacks, so a merged SOF stretched its "4 ms" window to 5 ms and read the rate 25% high. After the 1/16 IIR the estimate jumped about +0.75 sample/frame, and the host over-delivered one full packet of audio (48 frames at 48 kHz) per missed SOF, which the fill servo then took about 0.8 s to remove. The controller now latches the frame number with the word total at every anchor and divides each window by its true frame span (11-bit, wrap-masked). A late anchor inflates one window and shortens the next by the same number of words, so the error cancels exactly as long as neither window is dropped. That is why the plausibility band is relative and wide. A genuine anchor up to 1 ms late moves one half-window by at most 25% of nominal, and the band is 50% for margin (an SOF can land between the frame-number read and the word read). A fixed ±4 samples/frame band rejected only the short half of a pair at 96 kHz for anchors about 0.2 ms late, leaving roughly 6 to 14 samples uncancelled per event in a host-side simulation. With the 50% band, simulated merged SOFs at 44.1, 48 and 96 kHz on both output types net zero over-delivery wherever the one-update rate spike stays inside the ±1.0 sample/frame total clamp. The spike reaches about 1.4 sample/frame at 96 kHz for a ~1 ms late anchor, so there the clamp clips its positive half and a residual of roughly 2 to 7 frames of under-delivery remains per event (the following window still cancels the unclipped part). Since the long-window rate became the primary Loop A term (next paragraph), this mechanism reaches the feedback only while the IIR bridges, that is the first second after a reset or after a long-window drop. With the long rate in use a merged SOF only fails the clean-window gate and moves nothing. During a bridge the residual sits inside the fill servo's inner slope, so it clears with the 12 s time constant rather than in a few hundred milliseconds. The baseline anchor is now latched on the first SOF after a reset instead of the fourth. HW-untested.
 
@@ -491,7 +505,7 @@ The DSP pipeline is decoupled from USB audio transfer completion via a lock-free
 The `process_input_block()` function reads from `buf_l[]`/`buf_r[]` arrays (extern, defined in `audio_pipeline.c`, filled by the input decode stage). This separation enables future alternative input sources (S/PDIF, I2S) to fill the same buffers and call `process_input_block()` directly. Buffer statistics helpers (`get_slot_consumer_fill()`, `get_slot_consumer_stats()`, `reset_buffer_watermarks()`) also live in `audio_pipeline.c`.
 
 ### RP2350 Float Pipeline
-*Last updated: 2026-12-01 (S24 finalization and SPDIF output rows: in-place rows feed the slots). Previously 2026-11-23 (spatializer row). Previously 2026-11-22 (upmixer claim snapshot and render/injection rows replace PASS 3). Previously 2026-11-22 (matrix mixing row: fused per-output kernel). Previously 2026-11-21 (output metering row: peaks taken inside the finalize pass; peak loops use VMAXNM). Previously 2026-10-10 (delay row: ring size and cap; 2026-09-22: output limiter row; 2026-08-01: upmixer centre engine gains an OFF mode)*
+*Last updated: 2026-12-02 (PDM sub removed: 8 output rows, PDM output row gone). Previously 2026-12-01 (S24 finalization and SPDIF output rows: in-place rows feed the slots). Previously 2026-11-23 (spatializer row). Previously 2026-11-22 (upmixer claim snapshot and render/injection rows replace PASS 3). Previously 2026-11-22 (matrix mixing row: fused per-output kernel). Previously 2026-11-21 (output metering row: peaks taken inside the finalize pass; peak loops use VMAXNM). Previously 2026-10-10 (delay row: ring size and cap; 2026-09-22: output limiter row; 2026-08-01: upmixer centre engine gains an OFF mode)*
 
 All processing in IEEE 754 single-precision float. Hybrid SVF/biquad EQ filtering (SVF for bands below Fs/7.5, TDF2 biquad above).
 
@@ -501,7 +515,7 @@ All processing in IEEE 754 single-precision float. Hybrid SVF/biquad EQ filterin
 | Per-Input EQ + metering | Per active input: block-based `dsp_process_channel_block()`, 10 bands, hybrid SVF/biquad; then peak/clip into `peaks[k]`/`clip_flags` via `block_peak_abs()` |
 | Volume Leveller | Upward RMS compressor over active inputs (2 to 8), mask-driven detector/apply link, smoothed peak limiter on the boost, 5 ms per-channel lookahead (float throughout) |
 | Upmixer claim snapshot | `upmix_claim()` picks or holds the running profile and marks the outputs its routes claim; the matrix then leaves that profile's source rows off those outputs and records them in a side list (2026-11-22, see "Stereo Upmixer") |
-| Matrix mixing | Block-based: 2 inputs × 9 outputs (8 inputs in 8-channel USB mode) with gain/phase, one fused pass per output in `matrix_mix_output()` (2026-11-22, see "Matrix Mixer") (loudness now per-output post-gain; leveller still runs) |
+| Matrix mixing | Block-based: 2 inputs × 8 outputs (8 inputs in 8-channel USB mode) with gain/phase, one fused pass per output in `matrix_mix_output()` (2026-11-22, see "Matrix Mixer") (loudness now per-output post-gain; leveller still runs) |
 | Upmixer render and injection | `upmix_run()`: renders the source pair in 32-sample chunks into A', B', C, SA and SB and adds each to the outputs it is routed to, restoring the omitted rows by `1 - w` while a claim fades. Same sample index on every output, no added latency. Then the signal generator (see "Stereo Upmixer") |
 | Spatializer | Width (M/S shelf) or crosstalk cancellation (M/S shuffler RACE) per output pair, PASS 4.5 immediately before crossfeed; `pair_mask`-selected (up to 4 pairs); zero latency (2026-11-23, see "Stereo Spatializer") |
 | Crossfeed | BS2B lowpass + allpass (ILD + ITD) per output pair, post-matrix (PASS 4.5), pre-output-EQ; `output_pair_mask`-selected (up to 4 pairs); works in every input mode |
@@ -511,10 +525,9 @@ All processing in IEEE 754 single-precision float. Hybrid SVF/biquad EQ filterin
 | Output limiter | Per output, post-loudness, pre-delay: brickwall lookahead peak limiter (16-sample blocks, 32-sample lookahead, float). The lookahead delay is on every output while any limiter is enabled and absent otherwise (see "Output Limiter") |
 | Delay | Float circular buffers, 2048-sample ring, 2047 samples max (42 ms at 48kHz) |
 | Output metering | Done inside `output_pairs_meter_finalize()` (`audio_pipeline.c`), see "Output metering and finalization" below. Each output's peak comes out of the finalize pass that already reads the row, so there is no separate metering pass |
-| S24 finalization | After the last float consumer, each output row of `buf_out` (rows 0-7) is converted to a clamped 24-bit sample **in place** via `output_block_to_s24_inplace()` (`output_s24.h`, `out_s24_t` = `may_alias` int32), once per sample per channel, then delayed in place. The only exception is a fully disabled pair while ADAT is inactive: nothing reads its rows, so they stay float. The ADAT-active snapshot (`adat_output_is_active()`, shared with Core 1 via `core1_eq_work.finalize_s24`) decides that case and the ADAT push. Row 8 (PDM sub) stays float always. *Updated 2026-12-01* |
+| S24 finalization | After the last float consumer, each output row of `buf_out` (rows 0-7) is converted to a clamped 24-bit sample **in place** via `output_block_to_s24_inplace()` (`output_s24.h`, `out_s24_t` = `may_alias` int32), once per sample per channel, then delayed in place. The only exception is a fully disabled pair while ADAT is inactive: nothing reads its rows, so they stay float. The ADAT-active snapshot (`adat_output_is_active()`, shared with Core 1 via `core1_eq_work.finalize_s24`) decides that case and the ADAT push. *Updated 2026-12-01* |
 | SPDIF output | The slot ring writers read the finalized S24 rows directly as two planar pointers (left row, right row); there is no staging copy. *Updated 2026-12-01* |
 | ADAT output | Encodes the same finalized S24 rows 0-7 directly; the push is gated on the same per-packet snapshot (see "ADAT Bulk Output") |
-| PDM output | Float → Q28 for sigma-delta modulation |
 
 #### Output metering and finalization
 *Last updated: 2026-12-01 (conversion kernel takes two samples per step). Previously 2026-12-01 (rows finalized in place on every path; slot staging removed)*
@@ -527,14 +540,14 @@ The silent mask reaches `output_rings_write_block()` as `slot_silent`. Core 1 ha
 
 On RP2040 the Q28 rows of each pair go through `output_pair_finalize_q28()` (`audio_pipeline.c`), called by Core 0 for its pairs and by Core 1 for pair 1. It runs after the pair's peaks and RTA taps, converts both rows in place with `q28_to_s24()` (or zeroes them when both outputs are disabled, since the slot must play silence) and delays them with stride 1. RP2040 never sets a silent bit, so its I2S slots keep taking the audio writer for silence, as before. *Added 2026-12-01*
 
-Peaks are then published to `global_status.peaks` / `clip_flags` exactly as before. That means `fminf(1, pk) * 32767` and clip when `pk > CLIP_THRESH_F`. Every peak reduction, including the input, upmix-row and PDM-sub meters, is written as `pk = fmaxf(pk, fabsf(x))`. On the M33 this compiles to `VMAXNM`. The previous `if (a > pk) pk = a` form compiled to `VCMPE` + `VMRS` + `VSELGT`, and the `VMRS` flag transfer stalls once per sample. Both forms ignore NaN samples, so the meter values are unchanged. Slot bytes are unchanged too, because the conversion arithmetic is untouched.
+Peaks are then published to `global_status.peaks` / `clip_flags` exactly as before. That means `fminf(1, pk) * 32767` and clip when `pk > CLIP_THRESH_F`. Every peak reduction, including the input and upmix-row meters, is written as `pk = fmaxf(pk, fabsf(x))`. On the M33 this compiles to `VMAXNM`. The previous `if (a > pk) pk = a` form compiled to `VCMPE` + `VMRS` + `VSELGT`, and the `VMRS` flag transfer stalls once per sample. Both forms ignore NaN samples, so the meter values are unchanged. Slot bytes are unchanged too, because the conversion arithmetic is untouched.
 
 Measured on hardware (2026-11-21, 307.2 MHz, 48 kHz stereo USB input): see `bench_results/meter_fuse_2026-11-21/results.md`.
 
 ### RP2040 Fixed-Point Pipeline
-*Last updated: 2026-11-23 (spatializer row). Previously 2026-10-10 (delay row: 1024-sample ring, cap is ring size minus one; 2026-09-22: output limiter row; 2026-07-10: crossfeed now per-output-pair, post-matrix)*
+*Last updated: 2026-12-02 (PDM sub removed: 4 outputs, no PDM row, no Core 1 exclusion). Previously 2026-11-23 (spatializer row). Previously 2026-10-10 (delay row: 1024-sample ring, cap is ring size minus one; 2026-09-22: output limiter row; 2026-07-10: crossfeed now per-output-pair, post-matrix)*
 
-Block-based two-phase architecture with dual-core EQ processing, all in Q28 fixed-point (28 fractional bits). 2 S/PDIF stereo pairs + 1 PDM sub (5 output channels).
+Block-based two-phase architecture with dual-core EQ processing, all in Q28 fixed-point (28 fractional bits). 2 S/PDIF or I2S stereo pairs (4 output channels).
 
 **Phase 1 (Core 0, block-based where possible):**
 
@@ -543,7 +556,7 @@ Block-based two-phase architecture with dual-core EQ processing, all in Q28 fixe
 | Input conversion | USB int16 → Q28 (`<< 14`), USB/SPDIF RX 24-bit → Q28 (`sample << 6`), per-channel preamp via `fast_mul_q28()` (`global_preamp_mul[ch]`) — block loop to `buf_l[192]`, `buf_r[192]` |
 | Per-Input EQ + metering | Per active input: **block-based** `dsp_process_channel_block()`, 10 bands; then peak/clip into `peaks[k]`/`clip_flags` |
 | Volume Leveller | Upward RMS compressor on the 2 inputs, mask-driven detector/apply link, smoothed peak limiter on the boost (Q28 gains), 5 ms per-channel lookahead (Q28 envelope + float gain) |
-| Matrix mixing | Q15 gains via `fast_mul_q15()` (16-bit partial products), 2 inputs × 5 outputs → `buf_out[5][192]` |
+| Matrix mixing | Q15 gains via `fast_mul_q15()` (16-bit partial products), 2 inputs × 4 outputs → `buf_out[4][192]` |
 | Spatializer | Same two modes in Q28 with clamped intermediates (spec 7.3), PASS 4.5 before crossfeed; up to 2 pairs (2026-11-23) |
 | Crossfeed | BS2B block via `fast_mul_q28()` (Q28 coefficients) per output pair, post-matrix (PASS 4.5), pre-output-EQ; `output_pair_mask`-selected (up to 2 pairs) |
 
@@ -557,9 +570,8 @@ Block-based two-phase architecture with dual-core EQ processing, all in Q28 fixe
 | Output limiter | Per output, post-loudness, pre-delay: same algorithm as RP2350 with Q30 gains, one hardware divide per 16-sample block and a two-multiply Q15 gain apply (see "Output Limiter") |
 | Delay | int32 circular buffers, 1024-sample ring, 1023 samples max (21 ms at 48kHz) |
 | SPDIF output | Q28 → int24 (`>> 6` with rounding), 2 stereo pairs |
-| PDM output | Q28 direct to sigma-delta modulator (single-core fallback only) |
 
-**Dual-core mode:** Core 0 handles input pipeline + matrix mix + SPDIF pair 1 (outputs 0-1), Core 1 handles SPDIF pair 2 (outputs 2-3) — both cores process per-output EQ, gain, delay, and S/PDIF conversion in parallel. PDM sub (output 4) runs on Core 1 in PDM mode; PDM and EQ worker outputs (2-3) are mutually exclusive.
+**Dual-core mode:** Core 0 handles input pipeline + matrix mix + SPDIF pair 1 (outputs 0-1), Core 1 handles SPDIF pair 2 (outputs 2-3). Both cores process per-output EQ, gain, delay, and S/PDIF conversion in parallel.
 
 **Performance advantage of block-based processing:** Biquad coefficients are loaded once per biquad per block instead of once per sample. For a 2-band output channel with 192-sample blocks, this reduces coefficient loads from 384 to 2. On RP2350 adjacent second-order biquad sections are additionally fused into one buffer sweep; see "Fused two-section cascade kernels" under Hybrid SVF/Biquad Filtering.
 
@@ -737,14 +749,14 @@ Channels 13 and 14 are ADAT TX's fixed channels. Never enable ADAT output while 
 *Last updated: 2026-06-17*
 
 ### Channel Layout
-*Last updated: 2026-06-25*
+*Last updated: 2026-12-02 (PDM sub channel removed: 16/6 channels). Previously 2026-06-25*
 
 Channels are **inputs first, then outputs** (no "master"): indices `0..NUM_INPUT_CHANNELS-1`
 are input channels (each PEQ + metering, no crossover); `CH_OUT_1 = NUM_INPUT_CHANNELS` begins
 the output channels (PEQ + crossover + gain/delay/mute). Inputs 0/1 are the stereo bus used by
 every source; inputs ≥2 carry audio only in a multichannel USB alt.
 
-**RP2350 (17 channels = 8 inputs + 9 outputs):**
+**RP2350 (16 channels = 8 inputs + 8 outputs):**
 
 | Channel | Index | Description |
 |---------|-------|-------------|
@@ -753,9 +765,8 @@ every source; inputs ≥2 carry audio only in a multichannel USB alt.
 | Input 2..7 | 2..7 | Multichannel USB inputs (FC/LFE/BL/BR/SL/SR) |
 | CH_OUT_1 | 8 | S/PDIF 1 Left |
 | CH_OUT_2..CH_OUT_8 | 9..15 | S/PDIF 1R … S/PDIF 4R |
-| CH_OUT_9_PDM | 16 | PDM Subwoofer |
 
-**RP2040 (7 channels = 2 inputs + 5 outputs):**
+**RP2040 (6 channels = 2 inputs + 4 outputs):**
 
 | Channel | Index | Description |
 |---------|-------|-------------|
@@ -763,7 +774,6 @@ every source; inputs ≥2 carry audio only in a multichannel USB alt.
 | Input 1 | 1 | USB R |
 | CH_OUT_1 | 2 | S/PDIF 1 Left |
 | CH_OUT_2..CH_OUT_4 | 3..5 | S/PDIF 1R, S/PDIF 2 L/R |
-| CH_OUT_5_PDM | 6 | PDM Subwoofer |
 
 ### Biquad Filter
 *Last updated: 2026-11-19 (RP2350 struct: unused `sva3` removed, 72 to 68 bytes). Previously 2026-11-16 (Linkwitz `Qp` carried by `FILTER.BAND`); 2026-08-04 (first-order low/high pass, types 12-13)*
@@ -918,44 +928,46 @@ Both SETs are deferred to the main loop through one pending slot, and a second b
 Spec: [`Documentation/Features/band_bypass_spec.md`](Features/band_bypass_spec.md).
 
 ### Band Counts
+*Last updated: 2026-12-02 (8/4 outputs)*
 
-| Platform | Master (ch 0-1) | Outputs | Max total biquads |
-|----------|-----------------|---------|-------------------|
-| RP2350 | 10 bands | 10 bands × 9 outputs | 110 |
-| RP2040 | 10 bands | 10 bands × 5 outputs | 70 |
+| Platform | Inputs | Outputs | Max total PEQ bands |
+|----------|--------|---------|---------------------|
+| RP2350 | 10 bands × 8 inputs | 10 bands × 8 outputs | 160 |
+| RP2040 | 10 bands × 2 inputs | 10 bands × 4 outputs | 60 |
+
+`channel_band_counts[]` (`dsp_pipeline.c`) sets 10 PEQ bands on every channel. Crossover bands (indices 20-23) on the outputs are counted separately.
 
 ### Delay Lines
-*Last updated: 2026-12-01 (every caller delays a planar row, stride 1). Previously 2026-12-01 (packed 24-bit storage, delay runs after S24 conversion). Previously 2026-11-21 (disabled outputs park their line), 2026-10-10*
+*Last updated: 2026-12-02 (PDM sub line, its alignment offset and the sub-cap limitation removed; 8/4 lines). Previously 2026-12-01 (every caller delays a planar row, stride 1). Previously 2026-12-01 (packed 24-bit storage, delay runs after S24 conversion). Previously 2026-11-21 (disabled outputs park their line), 2026-10-10*
 
 NUM_DELAY_CHANNELS = NUM_OUTPUT_CHANNELS (platform-dependent).
 
 | Platform | Channels | Type | Ring size | Max delay (48kHz) | RAM usage |
 |----------|----------|------|-----------|--------------------|-----------|
-| RP2350 | 9 | packed signed 24-bit (`int16_t` + `uint8_t` planes) | 2048 | 42.6 ms (2047 samples) | 54 KB |
-| RP2040 | 5 | packed signed 24-bit (`int16_t` + `uint8_t` planes) | 1024 | 21.3 ms (1023 samples) | 15 KB |
+| RP2350 | 8 | packed signed 24-bit (`int16_t` + `uint8_t` planes) | 2048 | 42.6 ms (2047 samples) | 48 KB |
+| RP2040 | 4 | packed signed 24-bit (`int16_t` + `uint8_t` planes) | 1024 | 21.3 ms (1023 samples) | 12 KB |
 
 Circular buffer: `delay_hi[ch][i]` holds bits 23..8 and `delay_lo[ch][i]` bits 7..0 of the sample at `i = (write_idx - delay_samples) & MAX_DELAY_MASK`.
 
-**Packed storage after conversion (2026-12-01).** Every output leaves the device as signed 24-bit, so the delay runs on the converted integers and stores 3 bytes per sample. Before this the lines held native samples (`float` on RP2350, Q28 `int32_t` on RP2040) at 4 bytes each: 72 KB and 20 KB. A pure delay commutes with the memoryless S24 conversion, so the slot, ADAT and PDM streams are bit-identical to the old order. This was checked on the host against the old path over random blocks, delays, delay changes, enable toggles and over-range input. The write index, mask, ring size and per-block sample count are unchanged, so inter-slot alignment is untouched.
+**Packed storage after conversion (2026-12-01).** Every output leaves the device as signed 24-bit, so the delay runs on the converted integers and stores 3 bytes per sample. Before this the lines held native samples (`float` on RP2350, Q28 `int32_t` on RP2040) at 4 bytes each: 72 KB and 20 KB. A pure delay commutes with the memoryless S24 conversion, so the slot and ADAT streams (and, at the time, PDM) were bit-identical to the old order. This was checked on the host against the old path over random blocks, delays, delay changes, enable toggles and over-range input. The write index, mask, ring size and per-block sample count are unchanged, so inter-slot alignment is untouched.
 
 - **Where it runs.** `delay24_run()` (`dsp_pipeline.h`) tests for a zero delay inline and calls the single RAM body `delay24_apply()` (`dsp_pipeline.c`). Since 2026-12-01 every caller passes stride 1: each output row is delayed in place right after its S24 conversion, in `output_pair_finalize_q28()` on RP2040 and `output_pairs_meter_finalize()` on RP2350, so the slots and ADAT read delayed samples from the same rows. The interleaved (stride 2) form is gone, so `delay24_run()` and `delay24_apply()` no longer take a stride.
 - **Two aligned planes.** The M0+ cannot load unaligned words, so the 24 bits are split across an `int16_t` plane and a `uint8_t` plane. `delay24_apply()` walks the packet in segments in which neither index wraps, so the inner loop carries no mask.
-- **PDM sub.** The sub does not pass through S24. Its line stores the Q14 value the modulator consumes (`sample >> 14`, at most 18 bits) and the delayed value is pushed as `v << 14`, which reproduces the modulator input exactly. A true S24 round trip differed by one LSB on about 0.2 % of samples.
 - **Meters lead the audio.** Peak, clip and the output RTA tap read the native rows before conversion, so they now see the pre-delay signal. A delayed output's meter leads its audio by the delay time.
-- **Cost.** Measured on RP2350 hardware at 48 kHz with 8 outputs at 40 ms: about +0.2 % of core 1 against the old lines, no resolvable change on core 0, nothing with delays at zero. RP2040 by cycle count from the disassembly: 21 cycles per delayed sample against 18 (core 0) or 22 (core 1), at most about 0.6 % of a core with every output and the sub delayed. RP2040 has not been measured on hardware.
+- **Cost.** Measured on RP2350 hardware at 48 kHz with 8 outputs at 40 ms: about +0.2 % of core 1 against the old lines, no resolvable change on core 0, nothing with delays at zero. RP2040 by cycle count from the disassembly: 21 cycles per delayed sample against 18 (core 0) or 22 (core 1), at most about 0.6 % of a core with every output (and the since-removed PDM sub) delayed. RP2040 has not been measured on hardware.
 
 `dsp_update_delay_samples()` caps every channel at `MAX_DELAY_SAMPLES - 1`. A delay of exactly `MAX_DELAY_SAMPLES` would read back the sample written in the same step, which is zero delay. Before 2026-10-10 the cap was `MAX_DELAY_SAMPLES`, so any over-range request (which the vendor handlers accept unbounded) silently played undelayed. The cap is applied in samples at recompute time, so a stored millisecond value that fits at 48 kHz is capped, not rejected, after a switch to 96 kHz. GET returns the stored, uncapped value.
 
-PDM sub gets automatic alignment compensation: the ring fill target minus `PDM_BUFFER_SAMPLES` (256), added before the cap. It follows the selectable output latency (see "Output Latency"): +128 samples at 8 ms and 48 kHz, but negative below 256 frames (for example -64 at the 4 ms default at 48 kHz), which shortens the sub's delay. *Updated 2026-10-23*
+No output carries an automatic alignment offset (2026-12-02). Until then the PDM sub added the ring fill target minus 256 samples before the cap. At latency options above 256 frames that offset kept `any_delay_active` true and inflated `pipeline_max_active_delay_samples()`, so with no user delays the settle and drain waits are now shorter.
 
-**Disabled outputs park their line.** All six delay call sites (single-core and dual-core Core 0 on both platforms, and both Core 1 EQ workers in `pdm_generator.c`) go through `delay24_run()` in `dsp_pipeline.h` (`delay_run_output()` before 2026-12-01). A matrix-disabled output with a positive delay zeroes its whole line once, sets `delay_parked[out]`, and is then skipped, leaving its zeroed `buf_out` undelayed. Writing zeros every packet is not equivalent. The shared `delay_write_idx` keeps advancing, so a later, longer delay would read slots written before the disable. Re-enabling clears the flag and the line reads back silence. Each output's flag is a separate byte owned by the core that runs that output. Because the PDM sub alignment keeps `any_delay_active` permanently true, the disabled sub used to be delayed every packet. On RP2350 stereo the limiter + delay stage went from 866 to 217 cycles per packet. One visible difference: an output that is disabled no longer plays out the delay tail it held at that moment. *Last updated: 2026-11-21*
+**Disabled outputs park their line.** All six delay call sites (single-core and dual-core Core 0 on both platforms, and both Core 1 EQ workers in `core1_worker.c`) go through `delay24_run()` in `dsp_pipeline.h` (`delay_run_output()` before 2026-12-01). A matrix-disabled output with a positive delay zeroes its whole line once, sets `delay_parked[out]`, and is then skipped, leaving its zeroed `buf_out` undelayed. Writing zeros every packet is not equivalent. The shared `delay_write_idx` keeps advancing, so a later, longer delay would read slots written before the disable. Re-enabling clears the flag and the line reads back silence. Each output's flag is a separate byte owned by the core that runs that output. When parking landed (2026-11-21) the since-removed PDM sub's alignment offset kept `any_delay_active` permanently true, and parking took the RP2350 stereo limiter + delay stage from 866 to 217 cycles per packet. One visible difference: an output that is disabled no longer plays out the delay tail it held at that moment. *Last updated: 2026-12-02*
 
-**Known limitation (temporary, until PDM becomes an assignable slot type without hardcoded alignment):** because a positive sub offset is added before the cap, the sub reaches the cap that many samples of user delay earlier than the other outputs (128 at an 8 ms target at 48 kHz). With a user delay within that band of the ring size, the sub plays up to the offset (2.7 ms at 48 kHz) earlier than other outputs set to the same delay. Below that band all outputs align exactly. A sub-aware cap (`MAX_DELAY_SAMPLES - 1 - SUB_ALIGN_SAMPLES` applied to the user delay, offset added after) was considered and deferred to the PDM overhaul, which removes the offset entirely. The Console delay sliders (42 ms RP2040, 85 ms RP2350) also exceed the ring and should be bounded by a firmware-reported maximum.
+**Delay ceiling.** The Console delay sliders (42 ms RP2040, 85 ms RP2350) exceed the ring and should be bounded by a firmware-reported maximum.
 
 ---
 
 ## Crossover Filters
-*Last updated: 2026-11-16 (band addressing named by paged command). Previously 2026-09-22*
+*Last updated: 2026-12-02 (Core 1 insertion sites now in `core1_worker.c`). Previously 2026-11-16 (band addressing named by paged command). Previously 2026-09-22*
 
 ### Purpose
 
@@ -992,7 +1004,7 @@ matrix mixer → CROSSOVER → per-output PEQ → gain → delay → output enco
 
 Implemented as `xover_process_channel_block()` calls in:
 - `audio_pipeline.c` single-core and dual-core branches on both platforms (4 sites)
-- `pdm_generator.c` Core 1 EQ worker on both platforms (2 sites)
+- `core1_worker.c` Core 1 EQ worker on both platforms (2 sites)
 
 Kernel reuses the existing per-section TDF2 (RP2040) and SVF/TDF2 (RP2350) inner loops. RP2040 calls a new assembly entry point `dsp_process_band_cascade_block` that shares the inner-loop body with `dsp_process_channel_block` via local labels — only the band-loop terminator differs (parameter-supplied `num_sections` vs `channel_band_counts[channel]` lookup). Since 2026-08-05 the RP2350 side calls the shared `dsp_cascade_block()` per band, so a crossover cascade of second-order biquad-path sections pairs into fused two-section sweeps (SVF sections stay single; see "Fused two-section cascade kernels").
 
@@ -1009,14 +1021,14 @@ Kernel reuses the existing per-section TDF2 (RP2040) and SVF/TDF2 (RP2350) inner
 `xover_design_filter()` snapshots each section's filter state (`s1`/`s2`, `svic1eq`/`svic2eq`) before the passthrough reset and restores it for sections that survive the redesign, so live edits (dragging fc, changing order) do not zero the cascade's memory and click. State is reset only when a section's SVF/TDF2 path changes, when the section drops out of the new cascade, or when the band toggles bypass; this matches the PEQ convention in `dsp_compute_coefficients()`.
 
 ### Interaction with global EQ bypass
-*Last updated: 2026-11-16 (`FILTER.EQ_BYPASS`). Previously 2026-06-26*
+*Last updated: 2026-12-02 (Core 1 EQ worker now in `core1_worker.c`). Previously 2026-11-16 (`FILTER.EQ_BYPASS`). Previously 2026-06-26*
 
 `FILTER.EQ_BYPASS` (`bypass_master_eq`) scopes to the **input/master PEQ only**. In the unified channel model the input channels carry the "master EQ" (the pre-matrix per-channel PEQ), so the global bypass gates the input-EQ pass (`!is_bypassed && !channel_bypassed[k]`) and nothing else. It does NOT bypass per-output PEQ and does NOT bypass crossover.
 
 - Per-output PEQ is gated by its own `channel_bypassed[eq_ch]` fast-path flag only, independent of `bypass_master_eq`, on both platforms.
 - Crossover is never gated by the global bypass on either platform: crossover filters are speaker-protection critical (a tweeter high-pass must survive a global "EQ off" toggle). Only per-band bypass and the channel-level fast path disable crossover processing.
 
-Previously the RP2040 path also folded `is_bypassed` into its per-output PEQ gates (Core 0 dual/single-core output loops in `audio_pipeline.c` and the Core 1 EQ-worker output loop in `pdm_generator.c`), so a global bypass silently dropped output EQ on RP2040 but not RP2350. That gate was removed so both platforms now match: global bypass affects input/master EQ only.
+Previously the RP2040 path also folded `is_bypassed` into its per-output PEQ gates (Core 0 dual/single-core output loops in `audio_pipeline.c` and the Core 1 EQ-worker output loop, then in `pdm_generator.c` and now in `core1_worker.c`), so a global bypass silently dropped output EQ on RP2040 but not RP2350. That gate was removed so both platforms now match: global bypass affects input/master EQ only.
 
 ### Band-field normalization (critical correctness invariant)
 
@@ -1030,7 +1042,7 @@ Every default band: `type=FILTER_FLAT, freq=1000.0, Q=0.707, gain_db=0, bypass=0
 
 - `firmware/DSPi/crossover.h` / `.c` — coefficient design + per-platform processing kernels
 - `firmware/DSPi/dsp_process_rp2040.S` — adds `dsp_process_band_cascade_block` entry sharing inner loop with PEQ kernel
-- Pipeline insertion in `audio_pipeline.c` and `pdm_generator.c`
+- Pipeline insertion in `audio_pipeline.c` and `core1_worker.c`
 - Persistence in `flash_storage.c` (PresetSlot V16)
 - Wire format in `bulk_params.h` / `.c` (WireBulkParams V11, new WireCrossoverConfig section)
 - Live-edit dispatch in `main.c::eq_update_pending`
@@ -1041,11 +1053,11 @@ Spec: `Documentation/Features/crossover_filters_spec.md`.
 ---
 
 ## Matrix Mixer
-*Last updated: 2026-11-22 (loop bound is n_active_inputs; upmixer claims omit source rows; row sharing removed). Previously 2026-11-22 (RP2350 kernel moved to `matrix_mix.c`: one fused pass per output). Previously 2026-11-16 (vendor commands table on the ROUTE page). Previously 2026-07-18 (loop bound generalized to n_matrix_sources; rows 2..4 shared by multichannel inputs 3..5 and the stereo upmixer's C/Ls/Rs)*
+*Last updated: 2026-12-02 (8/4 outputs, no PDM output). Previously 2026-11-22 (loop bound is n_active_inputs; upmixer claims omit source rows; row sharing removed). Previously 2026-11-22 (RP2350 kernel moved to `matrix_mix.c`: one fused pass per output). Previously 2026-11-16 (vendor commands table on the ROUTE page). Previously 2026-07-18 (loop bound generalized to n_matrix_sources; rows 2..4 shared by multichannel inputs 3..5 and the stereo upmixer's C/Ls/Rs)*
 
 ### Architecture
 
-NUM_INPUT_CHANNELS inputs × NUM_OUTPUT_CHANNELS outputs with per-crosspoint control. `NUM_INPUT_CHANNELS` is **2 on RP2040** (USB L/R) and **8 on RP2350** (inputs 0/1 are the USB L/R bus shared by every input source; inputs 2-7 carry the extra channels only in 8-channel USB mode — see "8-Channel USB Input"). Outputs: 5 on RP2040, 9 on RP2350.
+NUM_INPUT_CHANNELS inputs × NUM_OUTPUT_CHANNELS outputs with per-crosspoint control. `NUM_INPUT_CHANNELS` is **2 on RP2040** (USB L/R) and **8 on RP2350** (inputs 0/1 are the USB L/R bus shared by every input source; inputs 2-7 carry the extra channels only in 8-channel USB mode; see "8-Channel USB Input"). Outputs: 4 on RP2040, 8 on RP2350.
 
 ```c
 typedef struct {
@@ -1069,8 +1081,7 @@ USB L ──┐                    ┌── Output 1 (SPDIF 1L)
         ├── Matrix Mixer ────┤── Output 2 (SPDIF 1R)
 USB R ──┘    (gain/phase)    ├── Output 3 (SPDIF 2L)
                              ├── ...
-                             ├── Output 8 (SPDIF 4R)
-                             └── Output 9 (PDM Sub)
+                             └── Output 8 (SPDIF 4R)
 ```
 
 Each output: `sample = L * gain_L + R * gain_R` (with phase invert option)
@@ -1091,14 +1102,14 @@ The old loop ran one pass per crosspoint at about 10.8 cycles per crosspoint-sam
 The unroll factors are sized against the `.data` budget. 2x on n = 3 and on the n = 4 to 6 passes measured 1 to 3 % faster on dense and downmix routing for about 640 B more RAM text.
 
 ### Vendor Commands
-*Last updated: 2026-11-16 (paged commands)*
+*Last updated: 2026-12-02 (`ROUTE.OUTPUT_ENABLE` has no Core 1 refusal). Previously 2026-11-16 (paged commands)*
 
 All on the `ROUTE` page. Each GET reply is a valid SET payload.
 
 | Command | Address (`wValue`) | Payload |
 |---------|------|-------------|
 | `ROUTE.MATRIX_ROUTE` | `(input << 8) \| output` | 8 B: u8 enabled, u8 phase invert, u16 reserved, f32 gain dB |
-| `ROUTE.OUTPUT_ENABLE` | output | 1 B. An enable that collides with the core 1 mode is `VC_ERR_STATE` |
+| `ROUTE.OUTPUT_ENABLE` | output | 1 B. Never refused for a Core 1 reason since the PDM sub went (2026-12-02). `ROUTE.OUTPUT_ENABLE_CONFLICT` always answers 0 |
 | `ROUTE.OUTPUT_GAIN` | output | f32 dB |
 | `ROUTE.OUTPUT_MUTE` | output | 1 B |
 | `ROUTE.OUTPUT_DELAY` | output | f32 ms, negative clamps to 0 |
@@ -1162,7 +1173,7 @@ typedef struct audio_spdif_instance {
 ```
 
 ### Buffer Configuration
-*Last updated: 2026-12-01 (writers read the finalized rows as planar L/R; staging buffer removed). Previously 2026-11-20 (one word per S/PDIF subframe: 4 KB rings, segmented stampers). Previously 2026-11-16 (buffer stats read through `SYS.BUFFER_STATS`). Previously 2026-10-26 (idle pump runs after every producer service, blocking spins included; stale-lap exposure thresholds). Previously 2026-10-23 (rings halved to 512 frames, erase-ahead 64, runtime fill target; see "Output Latency"). Previously 2026-10-22 (ring writers accept reader-ahead writes; per-slot drop deadlock). Previously 2026-10-16 (ring fill target unified into one constant). Previously 2026-10-12 (producer pools removed: per-slot staging, direct ring writes). Previously 2026-10-11 (dedicated S/PDIF silence stamper; consumed-count reader: whole-lap selector moved to a slow path). Previously 2026-07-23 (PDM/slot recovery made block-size exact)*
+*Last updated: 2026-12-02 (PWM slots in the underrun recovery). Previously 2026-12-02 (group admission is slot rings only; the PDM queue input is gone; recovery text no longer measured against PDM). Previously 2026-12-01 (writers read the finalized rows as planar L/R; staging buffer removed). Previously 2026-11-20 (one word per S/PDIF subframe: 4 KB rings, segmented stampers). Previously 2026-11-16 (buffer stats read through `SYS.BUFFER_STATS`). Previously 2026-10-26 (idle pump runs after every producer service, blocking spins included; stale-lap exposure thresholds). Previously 2026-10-23 (rings halved to 512 frames, erase-ahead 64, runtime fill target; see "Output Latency"). Previously 2026-10-22 (ring writers accept reader-ahead writes; per-slot drop deadlock). Previously 2026-10-16 (ring fill target unified into one constant). Previously 2026-10-12 (producer pools removed: per-slot staging, direct ring writes). Previously 2026-10-11 (dedicated S/PDIF silence stamper; consumed-count reader: whole-lap selector moved to a slow path). Previously 2026-07-23 (recovery made block-size exact)*
 
 The consumer buffer pool is gone. Each slot now drains a single **encoded ring** filled by the writer and read by a free-running DMA with **zero output IRQs**:
 
@@ -1172,19 +1183,19 @@ The consumer buffer pool is gone. Each slot now drains a single **encoded ring**
 - Erase-ahead silence margin: the writer keeps `PICO_AUDIO_SPDIF_ERASE_AHEAD` = 64 frames (192 before 2026-10-23) of valid silence stamped ahead of real audio, so a stalled producer plays silence rather than a loop of stale ring content. The margin only has to last until `output_rings_idle_pump()` extends the silence to a full ring. The pump acts only once a reader has passed its writer (a stalled producer; gated on the signed fill below zero since 2026-10-23, previously below 240 frames and then half the target, which put the gate inside the fill sawtooth at small targets). An unpumped stretch that begins with the ring at its fill target replays the previous lap once it outlasts the fill plus the erase-ahead (target + 64 frames): 5.3 ms at the 4 ms default at 48 kHz, 2 ms at the 0.67 ms option and 4.7 ms at 4 ms and 96 kHz (12 ms with the old 384-frame target and 192-frame margin). Once a reader has passed its writer only the 64 frames remain, so the pump must run at least every 64 frames, 1.3 ms at 48 kHz and 0.67 ms at 96 kHz. Since 2026-10-26 it runs at the end of every `pipeline_service_producer()` call (`main.c`): the four main-loop delivery points, so the interval is one segment of the pass rather than a whole pass, and the blocking spins that service the producer (`pipeline_settle_to_silence()` and the `prepare_flash_write_operation()` settle loop). Before that the spins did not pump. A producer that stalled inside one replayed the previous lap for the rest of the spin; a USB host stall does this, because `sync_started` stays set without packets and the settle then runs to its 200 ms cap (`PIPELINE_FADE_CAP_US`). The pump writes identical silence to every enabled slot and re-anchors through the group skip, so alignment is unaffected. Every frame of it is subtracted from the writable span, so it bounds the latency ceiling (see "Output Latency"). It still divides the 192-frame IEC block.
 - Since 2026-11-20 the stamping loops are `spdif_stamp_audio()` / `spdif_stamp_silence()` in `pico_audio_spdif_multi/include/pico/audio_spdif/ring_stamp.h` (plain C, host-tested by `tools/spdif_ring_stamp_test/`), wrapped by `stamp_audio_run()` / `stamp_silence_run()`. Each run is split at the ring wrap and at IEC phases 0, 40 and 192. Phases 40 to 191 (152 of 192 frames) carry C = 0 and the constant X/Y preamble, so audio is a shift/mask/or per sample and silence is two constant stores per frame. Phases below 40 read the channel-status bit per frame. Everything is forced inline into the RAM-resident writer, skip and pump, since the silence path runs during flash blackout. Ring positions, frame counts, silence margin and group alignment behaviour are unchanged.
 - Free-running DMA: **ENDLESS** transfer count with hardware read-address wrap on RP2350 (power-of-two ring, no reload channel); on RP2040 a data + reload channel pair (`dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + slot`, base 6) rewrites the read address at the ring end. No DMA completes, so there is no output DMA IRQ on either platform.
-- Fill, consumed-words, and underrun accounting are pointer arithmetic (always on). `wr_frames − consumed` gives fill. The DMA address supplies the exact position modulo the 512-frame ring; for calls separated by more than one lap, elapsed microseconds and the configured sample rate select the nearest whole-lap count, so the ~45 ms flash blackout cannot disappear from recovery accounting. Time is only the lap selector; the hardware pointer remains the sample-granular remainder. Since 2026-10-11 the selector is a slow path: a read less than half a ring after the previous one cannot have missed a lap (the rounded lap count is provably zero there, checked exhaustively for every rate and in-ring delta), so the reader decides that with one 64-bit multiply and compare and runs the 64-bit divide only after a genuinely late read. On the hot path that is about 13 reads per block saved. A coherent produced/consumed **snapshot pair** (`snap_produced_frames` / `snap_consumed_frames`) is latched at the end of each block write, giving the clock servo a constant-production-phase observation free of the block-arrival sawtooth; the fractional fill getter returns that snapshot difference (cumulative-count differencing). A separate `recovery_prewrite_fill_frames` snapshot captures fill immediately **before** each successful write (`UINT32_MAX` until the first write after reset). The separation is load-bearing: the servo wants post-write fill, while underrun recovery must exclude the final real block that PDM consumes before inserting zeros. The USB feedback loop consumes the same unwrapped ring read pointer at SOF (`audio_spdif_ring_consumed_words()`), which is sample-exact (see "Asynchronous Feedback Endpoint"). `SYS.BUFFER_STATS` keeps the 1.1.6 byte layout via a 48-frames-per-bucket mapping (`SLOT_FILL_FRAMES_PER_BUCKET`; a ring fill of N frames maps to N/48 legacy "buffers"). The bucket is only a unit. Both clock servos read the frame-exact snapshot fill and express it as a fractional bucket count, and their gains are per bucket.
+- Fill, consumed-words, and underrun accounting are pointer arithmetic (always on). `wr_frames − consumed` gives fill. The DMA address supplies the exact position modulo the 512-frame ring; for calls separated by more than one lap, elapsed microseconds and the configured sample rate select the nearest whole-lap count, so the ~45 ms flash blackout cannot disappear from recovery accounting. Time is only the lap selector; the hardware pointer remains the sample-granular remainder. Since 2026-10-11 the selector is a slow path: a read less than half a ring after the previous one cannot have missed a lap (the rounded lap count is provably zero there, checked exhaustively for every rate and in-ring delta), so the reader decides that with one 64-bit multiply and compare and runs the 64-bit divide only after a genuinely late read. On the hot path that is about 13 reads per block saved. A coherent produced/consumed **snapshot pair** (`snap_produced_frames` / `snap_consumed_frames`) is latched at the end of each block write, giving the clock servo a constant-production-phase observation free of the block-arrival sawtooth; the fractional fill getter returns that snapshot difference (cumulative-count differencing). A separate `recovery_prewrite_fill_frames` snapshot captures fill immediately **before** each successful write (`UINT32_MAX` until the first write after reset). The separation is load-bearing: the servo wants post-write fill, while underrun recovery must count the missing interval from before the final real block was written. The USB feedback loop consumes the same unwrapped ring read pointer at SOF (`audio_spdif_ring_consumed_words()`), which is sample-exact (see "Asynchronous Feedback Endpoint"). `SYS.BUFFER_STATS` keeps the 1.1.6 byte layout via a 48-frames-per-bucket mapping (`SLOT_FILL_FRAMES_PER_BUCKET`; a ring fill of N frames maps to N/48 legacy "buffers"). The bucket is only a unit. Both clock servos read the frame-exact snapshot fill and express it as a fractional bucket count, and their gains are per bucket.
 
 **Fill target.** Since 2026-10-23 the steady-state ring fill is a runtime value, `output_ring_target_frames`, derived from the selectable output latency. Its derivation, users and limits are in "Output Latency" below. Before that it was the constant `OUTPUT_RING_TARGET_FILL_FRAMES` (384 frames).
-- **Underrun recovery** is a group re-anchor: `output_rings_pre_give()` (audio_pipeline.c) selects the worst enabled slot and applies one identical `*_ring_skip()` to every enabled slot, so inter-slot sample alignment is preserved exactly. Its skip is `deficit + recovery_prewrite_fill_frames`, with no bucket rounding. Algebraically this is the missing-source interval after the final successfully written block; it therefore equals the number of zeros PDM inserts after draining that same real block, preserving PDM-to-slot content alignment for arbitrary block sizes. A valid zero pre-write fill remains distinguishable from the reset sentinel. The starvation counters (`audio_spdif_get_dma_starvations_instance()` / I2S mirror) return frames of silence exposed to the wire, not silence-buffer DMA starts.
+- **Underrun recovery** is a group re-anchor: `output_rings_pre_give()` (audio_pipeline.c) selects the worst enabled slot and applies one identical `*_ring_skip()` to every enabled slot (PWM slots measure deficit and pre-write fill against their pump's reader since 2026-12-02, see "PWM Output"), so inter-slot sample alignment is preserved exactly. Its skip is `deficit + recovery_prewrite_fill_frames`, with no bucket rounding. Algebraically this is the missing-source interval after the final successfully written block, exact for arbitrary block sizes. A valid zero pre-write fill remains distinguishable from the reset sentinel. The starvation counters (`audio_spdif_get_dma_starvations_instance()` / I2S mirror) return frames of silence exposed to the wire, not silence-buffer DMA starts.
 - **One position read per slot** (2026-11-21): `output_rings_pre_give()` reads each enabled slot's consumed count once and reuses it for both the deficit and the admission check, with the updated `wr_frames` after a recovery skip. The reader only advances between the two uses, so the reused value can only overstate fill, which makes admission conservative. The ring writers keep their own read, because `snap_produced/snap_consumed` are the clock servo's observable. `audio_i2s_ring_consumed_frames()` and its S/PDIF twin now advance the counters and read `consumed_frames` in one interrupts-off section instead of two. On RP2350 stereo I2S, pre_give went from 960 to 574 cycles per packet.
 - **First anchor after a reset** (2026-10-23): a ring with no content since its reset (`recovery_prewrite_fill_frames == UINT32_MAX`) is anchored by its first real block, with the skip chosen so the post-write fill (what the servos regulate) lands on the target: `deficit + target - frames`. The idle pump (`output_rings_pre_give(0)`) no longer re-anchors such a ring unless the deficit passes 2^24 frames (about 5.8 minutes at 48 kHz, inside the signed fill range); its silence pump keeps the reader on fresh framed silence meanwhile, and ADAT's keepalive covers the dry spell as before. Previously the idle pump anchored first, at the full target with no block in hand, so the first block landed the fill anywhere up to a block above target and the slow USB fill servo took 10 to 20 s to bleed it off. Measured on RP2350 with USB at 48 kHz over 8 changes each: the largest overshoot after a change fell from 45-84 frames to 4-35. The anchor is one identical skip on every enabled slot, so alignment is unaffected.
 - **Atomic re-anchor** (2026-10-11): `*_ring_reset()` and the ring arm set the software read anchor and reprogram the DMA read address inside one interrupt-disabled section. The USB SOF ISR reads slot 0's consumed position, and landing between those two writes would count the stale address as a full ring lap: slot 0's accounting would sit a full ring ahead of its physically aligned DMA, and admission and the underrun skip would fight over the phantom deficit until the next reset.
-- **Group admission** (same function): a block is admitted only if every enabled slot ring can take all of it, and while Core 1 drains PDM's push queue, that queue must fit it too. A refused block reaches no output (slots, PDM, ADAT, loopback). PDM's queue is an admission input only while `pdm_queue_is_draining()` holds (PDM mode, enabled, not held, hardware running). An undrained queue fills up and would otherwise refuse every block for every output, for example while a PDM pin move holds Core 1's hardware. *Last updated: 2026-10-11*
-- **Reader-ahead writes** (2026-10-22): the ring writers (`audio_spdif_ring_write_s32()` / `audio_i2s_ring_write_s32()`) treat a reader that has overtaken the writer as zero fill and write the block. Admission runs before the block's DSP, so a reader can overtake its writer in the few hundred microseconds before the write. The I2S reader runs about three frames ahead of the S/PDIF readers (deeper FIFO prefetch), so on a low-margin resume it is the first to cross. The writers used to compute fill unsigned, read "reader ahead" as "ring full" and drop the block for that slot alone. Every peer's `wr_frames` advanced and that slot's did not, so the slots split by one block per event. Once the split exceeded the writable headroom, admission refused every block forever while identical skips kept firing (the S/PDIF slots read 100% fill and the I2S slot read empty). Audio stayed silent until a full pipeline reset. Reproduced on a mixed S/PDIF + I2S layout by stopping USB packets for ~70 ms with the alt setting unchanged, as a host pause does. The pre-write recovery snapshot is clamped to 0 in this case: the frames the reader already passed are lost to that slot whatever the skip, so the PDM-to-slot offset can move by those few frames, and only during an underrun that is already audible. Every enabled slot must keep an identical `wr_frames`. Any per-slot write reject breaks that and deadlocks the group.
+- **Group admission** (same function): a block is admitted only if every enabled slot ring can take all of it. A refused block reaches no output (slots, ADAT, loopback). Until 2026-12-02 the PDM push queue was a second admission input while Core 1 drained it. *Last updated: 2026-12-02*
+- **Reader-ahead writes** (2026-10-22): the ring writers (`audio_spdif_ring_write_s32()` / `audio_i2s_ring_write_s32()`) treat a reader that has overtaken the writer as zero fill and write the block. Admission runs before the block's DSP, so a reader can overtake its writer in the few hundred microseconds before the write. The I2S reader runs about three frames ahead of the S/PDIF readers (deeper FIFO prefetch), so on a low-margin resume it is the first to cross. The writers used to compute fill unsigned, read "reader ahead" as "ring full" and drop the block for that slot alone. Every peer's `wr_frames` advanced and that slot's did not, so the slots split by one block per event. Once the split exceeded the writable headroom, admission refused every block forever while identical skips kept firing (the S/PDIF slots read 100% fill and the I2S slot read empty). Audio stayed silent until a full pipeline reset. Reproduced on a mixed S/PDIF + I2S layout by stopping USB packets for ~70 ms with the alt setting unchanged, as a host pause does. The pre-write recovery snapshot is clamped to 0 in this case: the frames the reader already passed are lost to that slot whatever the skip, so the re-anchor can land those few frames off (one identical skip on every slot, so slot alignment holds), and only during an underrun that is already audible. Every enabled slot must keep an identical `wr_frames`. Any per-slot write reject breaks that and deadlocks the group.
 Since 2026-07-23 each per-slot record also carries `fill_centi_pct` (uint16, formerly the two pad bytes): sample-granular fill in 0.01% units of the same 16-bucket scale (5000 = 50.00%; values above 10000 are legal, the ring holds more than the legacy capacity). Older firmware reports 0 in this field; the coarse bucket fields are unchanged, so existing Console builds keep working.
 
 ### Output Latency
-*Last updated: 2026-11-30 (decode floor: options below 4 ms run as 4 ms while AC-3 or DTS decodes, in Live state and Delivery points). Previously 2026-11-30 (Delivery points: the bitstream service and its delivery, and decode slices against the low options, unmeasured). Previously 2026-11-16 (latency and ring health read through `OUTPUT.LATENCY*`, `SYS.PIPELINE_STATS`, `SYS.USB_AUDIO_STATUS` and `INPUT.STATUS`). Previously 2026-11-16 (profiler reads moved to the DIAG page); 2026-10-26 (idle pump in every producer service; clock servos tick on time). Previously 2026-10-24 (underrun episodes, USB packet gap readout, host stall root cause). Previously 2026-10-23 (option table and low-latency option; module `output_latency.c`; two input delivery points per main-loop pass)*
+*Last updated: 2026-12-02 (NOT_PWM flag also on 2 ms, PWM floor 3 ms, stored request never rewritten for PWM; `SYS.PIPELINE_STATS` offset 20 PWM late writes). Previously 2026-12-02 (NOT_PWM flag on the 0.67 and 1 ms options; PDM sub offset gone from the users of the target). Previously 2026-11-30 (decode floor: options below 4 ms run as 4 ms while AC-3 or DTS decodes, in Live state and Delivery points). Previously 2026-11-30 (Delivery points: the bitstream service and its delivery, and decode slices against the low options, unmeasured). Previously 2026-11-16 (latency and ring health read through `OUTPUT.LATENCY*`, `SYS.PIPELINE_STATS`, `SYS.USB_AUDIO_STATUS` and `INPUT.STATUS`). Previously 2026-11-16 (profiler reads moved to the DIAG page); 2026-10-26 (idle pump in every producer service; clock servos tick on time). Previously 2026-10-24 (underrun episodes, USB packet gap readout, host stall root cause). Previously 2026-10-23 (option table and low-latency option; module `output_latency.c`; two input delivery points per main-loop pass)*
 
 The output latency setting is how full the slot rings are kept. Every slot shares one write index and one target, so the setting moves every ring output by the same amount and never moves one against another. The host picks it from a fixed table of options (`output_latency.c`), set and read with `OUTPUT.LATENCY`. The choice is stored device-globally (directory V23, never in a preset; a factory reset keeps it). The default is 4 ms.
 
@@ -1192,9 +1203,9 @@ The output latency setting is how full the slot rings are kept. Every slot share
 
 | ID | Option | Target | Input batch | Sources |
 |---|---|---|---|---|
-| 1 | Low latency, 0.67 ms | 0.667 ms (29 / 32 / 64 frames at 44.1 / 48 / 96 kHz) | 0.333 ms (15 / 16 / 32 frames) | S/PDIF, I2S, ADAT (`OUTPUT_LATENCY_FLAG_STREAM_ONLY`) |
-| 2 | Low latency, 1 ms | 1 ms (44 / 48 / 96 frames) | 0.333 ms | S/PDIF, I2S, ADAT |
-| 3 | 2 ms | 2 ms | 1 ms | all |
+| 1 | Low latency, 0.67 ms | 0.667 ms (29 / 32 / 64 frames at 44.1 / 48 / 96 kHz) | 0.333 ms (15 / 16 / 32 frames) | S/PDIF, I2S, ADAT (`OUTPUT_LATENCY_FLAG_STREAM_ONLY`), never with a PWM slot (`OUTPUT_LATENCY_FLAG_NOT_PWM`) |
+| 2 | Low latency, 1 ms | 1 ms (44 / 48 / 96 frames) | 0.333 ms | S/PDIF, I2S, ADAT, never with a PWM slot |
+| 3 | 2 ms | 2 ms | 1 ms | all, never with a PWM slot |
 | 4 | 3 ms | 3 ms | 1 ms | all |
 | 5 | 4 ms (default) | 4 ms | 1 ms | all |
 | 6 | 6 ms | 6 ms | 1 ms | all |
@@ -1203,6 +1214,8 @@ The output latency setting is how full the slot rings are kept. Every slot share
 The two low-latency options share the 0.33 ms batch and differ only in margin: about 16 frames before scheduling jitter at 0.67 ms against 32 at 1 ms (see "Main-loop budget" below).
 
 **Why low latency is stream-only.** USB delivers one packet per millisecond, so the ring must ride out a whole packet interval between arrivals, and a target under one packet runs dry every packet. Splitting packets into smaller pipeline calls does not help, because they all land together when the packet arrives. Sample-stream inputs arrive continuously, so their batch, and with it the target, can shrink. `output_latency_resolve()` runs a stream-only request on USB as the first table entry without the flag (2 ms) and keeps the request stored, so switching back to a stream input restores it.
+
+**Not with PWM (2026-12-02).** A PWM slot's pump reads the ring a reader lead (27 to 64 frames) ahead of play, so options 1, 2 and 3 carry `OUTPUT_LATENCY_FLAG_NOT_PWM` (0x02). The PWM floor is 3 ms. `OUTPUT.LATENCY` refuses them with `VC_ERR_STATE` while any slot is PWM or queued to be, and `OUTPUT.TYPE` to PWM is refused while one is selected. A restore that brings both never rewrites the stored request. `output_latency_resolve()` alone runs it as the first option with none of the barring flags (3 ms with PWM), so removing the last PWM slot restores the request. With PWM on an S/PDIF source and the decode floor set, the effective option is 4 ms. See "PWM Output", Latency limit.
 
 **Live state.** `output_latency_apply(fs, source)` resolves the stored request for the active source (and, on S/PDIF, the AC-3 / DTS decode floor, which runs options below 4 ms as 4 ms while a bitstream decodes; see "AC-3 Decoding") and publishes three values together, which every user reads:
 - `output_ring_target_frames`, the ring fill target: the option's latency in frames, clamped to the ring ceiling.
@@ -1223,11 +1236,11 @@ A device at 96 kHz runs the 4, 6 and 8 ms options at the ceiling and returns to 
 
 **Protocol.** `OUTPUT.LATENCY` SET takes a 1-byte option ID and its GET returns the requested ID (a pending one included). An unknown ID is refused with `VC_ERR_VALUE`, which STALLs on USB and is the status byte on UART and I2C. Re-sending the stored option is a no-op. `OUTPUT.LATENCY_STATUS` returns the 12-byte `OutputLatencyStatus` (requested and effective ID, effective microseconds at the current rate, target frames, batch frames, pending flag, option count). `OUTPUT.LATENCY_OPTIONS` returns the option table as 8-byte `OutputLatencyOptionWire` entries (ID, flags with `OUTPUT_LATENCY_WIRE_AVAILABLE` set when the option runs as itself on the active source, nominal latency and batch, and what selecting it gives now). A host builds its menu from the table, so a firmware can change the options without a host release.
 
-**Users of the target.** The USB feedback servo (passed into `fb_ctrl_sof_update()` per SOF), the input servo (`servo_fill_target()`, read live; its smoother reseeds when the target changes, since the rings re-anchor at the new one), the prefill handshakes (`slot_fill_at_target()` and `producer_block_bounds()`) and the test-signal pump (`slot_fill_at_target()`), the underrun re-anchor fallback, the post-restart dwell and the PDM sub offset (`dsp_update_delay_samples()`).
+**Users of the target.** The USB feedback servo (passed into `fb_ctrl_sof_update()` per SOF), the input servo (`servo_fill_target()`, read live; its smoother reseeds when the target changes, since the rings re-anchor at the new one), the prefill handshakes (`slot_fill_at_target()` and `producer_block_bounds()`) and the test-signal pump (`slot_fill_at_target()`), the underrun re-anchor fallback and the post-restart dwell. The PDM sub offset was a user until 2026-12-02.
 
-**Applying a change.** The SET handler only records the request (`flash_set_output_latency_pending`). The flag, which the GET reports as `pending`, stays set until the restart below has completed, and a newer request that arrives meanwhile keeps it set for the next pass. The main loop runs it inside the standard flash bracket: `prepare_flash_write_operation()`, the directory write, `output_latency_request()` and `output_latency_apply()`, the sub-delay recompute, then `complete_flash_write_operation_full()`. That completion is the full synchronized restart (or, for S/PDIF input, the lock handshake's drain and prefill), so slot alignment is preserved by construction. The cost is one short mute per change. The servos are never used to move the fill: they work in ppm and would take minutes, and nothing per-slot is touched.
+**Applying a change.** The SET handler only records the request (`flash_set_output_latency_pending`). The flag, which the GET reports as `pending`, stays set until the restart below has completed, and a newer request that arrives meanwhile keeps it set for the next pass. The main loop runs it inside the standard flash bracket: `prepare_flash_write_operation()`, the directory write, `output_latency_request()` and `output_latency_apply()`, a `dsp_update_delay_samples()` call left over from the removed sub offset, then `complete_flash_write_operation_full()`. That completion is the full synchronized restart (or, for S/PDIF input, the lock handshake's drain and prefill), so slot alignment is preserved by construction. The cost is one short mute per change. The servos are never used to move the fill: they work in ppm and would take minutes, and nothing per-slot is touched.
 
-**Ring health readouts.** `SYS.PIPELINE_STATS` carries them as u32 fields. Offset 0 is underrun episodes (see "Underrun episodes" below), offset 4 blocks refused by group admission, and offset 8 the lowest enabled-slot fill seen just before a write, in frames, since `SYS.STATS_RESET` bit 0 (`0xFFFFFFFF` when there has been no write). Offset 12 is the worst gap between input deliveries in microseconds since the same reset (`input_delivery_mark()`, called by every `pipeline_service_producer()`): how long a stream input can go unread, which is what bounds the usable margin at small targets. Until the second delivery point (below) this was the worst main-loop pass. Offset 16 is the background over-budget count (see "Step budget and background jobs"). The worst gap between audio-carrying USB packets since the same reset (`usb_audio_worst_packet_gap_us`) is offset 8 of `SYS.USB_AUDIO_STATUS`, with no upper cap, unlike the 2 to 50 ms gap count (`spdif_underruns`, offset 0 of `SYS.SPDIF_TX_STATS`). Underruns and refused blocks are cumulative. `INPUT.STATUS` carries the S/PDIF input's long-window measured rate in mHz at offset 4 (0 until a window is valid or when not locked), and the soft VCXO's commanded trim in ppm × 100 as a signed int32 at offset 8. Together they show an off-rate source directly.
+**Ring health readouts.** `SYS.PIPELINE_STATS` carries them as u32 fields. Offset 0 is underrun episodes (see "Underrun episodes" below), offset 4 blocks refused by group admission, and offset 8 the lowest enabled-slot fill seen just before a write, in frames, since `SYS.STATS_RESET` bit 0 (`0xFFFFFFFF` when there has been no write). Offset 12 is the worst gap between input deliveries in microseconds since the same reset (`input_delivery_mark()`, called by every `pipeline_service_producer()`): how long a stream input can go unread, which is what bounds the usable margin at small targets. Until the second delivery point (below) this was the worst main-loop pass. Offset 16 is the background over-budget count (see "Step budget and background jobs"). Offset 20 (2026-12-02) is PWM late writes, cumulative over all PWM slots: events where Core 0 wrote frames the pump had already read (`audio_pwm_get_late_writes()`). `SYS.STATS_RESET` does not clear it. The worst gap between audio-carrying USB packets since the same reset (`usb_audio_worst_packet_gap_us`) is offset 8 of `SYS.USB_AUDIO_STATUS`, with no upper cap, unlike the 2 to 50 ms gap count (`spdif_underruns`, offset 0 of `SYS.SPDIF_TX_STATS`). Underruns and refused blocks are cumulative. `INPUT.STATUS` carries the S/PDIF input's long-window measured rate in mHz at offset 4 (0 until a window is valid or when not locked), and the soft VCXO's commanded trim in ppm × 100 as a signed int32 at offset 8. Together they show an off-rate source directly.
 
 **Underrun episodes (2026-10-24).** A dry episode runs from the first recovery to the next block that finds no ring dry. While a producer is stalled the idle pump re-anchors the rings on every main-loop pass, and each of those used to count, so one 100 ms host stall read as about 1000 underruns. `output_rings_pre_give()` now judges an episode when it ends. It counts once if a producer owed audio throughout, and not at all if any part of it fell in a mute window (`preset_loading`) or a closed USB stream (alt 0, with no generator running). The closure rule matters because a host stops sending a few milliseconds before it selects alt 0, so every deliberate stream stop would otherwise count. Recovery itself (the skip and the alignment it preserves) is unchanged.
 
@@ -1284,7 +1297,7 @@ The 0.67 ms option no longer underran, but its lowest pre-write fill touched zer
 
 **USB host stalls (resolved 2026-10-24).** The two USB bursts (88 and 90 recoveries, ten seconds apart), and an earlier 69-recovery window, were the Mac's doing. A diagnostic build logged every recovery: each burst was the idle pump re-anchoring on every pass for about 100 ms with no block arriving, on an open stream. The macOS log matches each burst to the second. `coreaudiod` reports `HALS_IOA1Engine::EndWriting: got an error from the kernel trap, Error: 0xE00002D7` (`kIOReturnOffline`), then `IO Stopped Context ... after 512 frames`, and the kernel stops sending isochronous data until the IO context restarts about 100 ms later, without a SET_INTERFACE. The HAL logs "skipping cycle due to overload" alongside, and the same `EndWriting` error appears all night on another audio engine on the same Mac, so it is a host IO-thread overload, not a DSPi fault. Firmware cannot fill audio the host never sends. What it did wrong was the reporting: the stall read as hundreds of underruns and was invisible to the 2 to 50 ms gap count. Both are fixed (underrun episodes above, and the worst USB packet gap in `SYS.USB_AUDIO_STATUS`), and `soak.py` logs any second with a packet gap over 5 ms as a host stall. Verified on RP2350: a bench hook that discarded USB audio for 100 ms on an open stream counted exactly one underrun per stall (five of five), deliberate host stream stops of 0.15 to 8 s (the longer ones closing to alt 0) counted none, and steady streaming counted none.
 
-**Low-latency option: what it depends on.** The margin is the target minus one batch minus scheduling jitter: 32 - 16 frames before jitter at 48 kHz, against 96 - 48 at 2 ms. Jitter does not shrink with the batch (USB control requests, the I2C display, the spectrum analyser and flash brackets all run on the same main loop), so heavy configurations are the risk. The CPU cost is the fixed per-call cost three times as often; `Documentation/Features/low_latency_overhead_plan.md` measures it and describes the overhead reductions (on the unmerged `bench/input-batch` work) that would recover most of it. The USB feedback servo's fixed ±1 bucket inner zone (48 frames, `FB_FILL_KNEE_Q16`) would be larger than the whole target, which is a further reason USB never runs this option. The PDM sub offset (target minus 256) clamps the sub's delay at zero below 256 frames; see PDM "Known alignment defect".
+**Low-latency option: what it depends on.** The margin is the target minus one batch minus scheduling jitter: 32 - 16 frames before jitter at 48 kHz, against 96 - 48 at 2 ms. Jitter does not shrink with the batch (USB control requests, the I2C display, the spectrum analyser and flash brackets all run on the same main loop), so heavy configurations are the risk. The CPU cost is the fixed per-call cost three times as often; `Documentation/Features/low_latency_overhead_plan.md` measures it and describes the overhead reductions (on the unmerged `bench/input-batch` work) that would recover most of it. The USB feedback servo's fixed ±1 bucket inner zone (48 frames, `FB_FILL_KNEE_Q16`) would be larger than the whole target, which is a further reason USB never runs this option. Neither low option, nor 2 ms, is available while a slot is PWM (see "Not with PWM" above).
 
 ### IEC 60958-1 Block Phase
 *Last updated: 2026-11-20*
@@ -1328,7 +1341,7 @@ Byte 3 is updated dynamically in `update_pio_frequency()` when sample rate chang
 Output S/PDIF and I2S generate **no DMA IRQs** at all: the rings are drained by free-running DMA (ENDLESS on RP2350, data+reload pair on RP2040). Since 2026-10-11 the libraries carry no IRQ plumbing either: the `dma_irq` config and instance fields, the shared enable refcount, the no-op `*_set_starvation_monitoring()` calls, the output IRQ priority setup and the type-switch IRQ mask are gone. S/PDIF RX is the only DMA IRQ user. It owns `DMA_IRQ_1` outright: `pico_spdif_rx` enables the line at start and disables it in teardown (the upstream behaviour, restored now that nothing shares the line), and `spdif_input_init()` sets it to the highest priority so the capture IRQ preempts the receiver's own decode-timeout alarm.
 
 ### Output Ring Stall Bracket
-*Last updated: 2026-11-21 (the no-ring-touch rule also guards the I2S pad count). Previously 2026-10-23 (lap times for the 512-frame ring)*
+*Last updated: 2026-12-02 (PDM brackets and the PDM note removed). Previously 2026-11-21 (the no-ring-touch rule also guards the I2S pad count). Previously 2026-10-23 (lap times for the 512-frame ring)*
 
 A slot ring is 512 frames, so it laps every 10.7 ms at 48 kHz and every 5.3 ms at 96 kHz (1024 frames before 2026-10-23). While the producer runs, the writer keeps an erase-ahead margin of silence in front of the reader, and the main loop's `output_rings_idle_pump()` keeps the ring silent when no producer runs. Neither happens while the main loop is stalled. If the reader laps during a stall, it replays whatever the ring held one lap earlier. Even when that content is silence, its S/PDIF framing is wrong: every frame carries its IEC 60958 block position from its absolute frame number (`frames mod 192`), and 512 is not a multiple of 192, so replayed frames sit 128 frames out of block step on every lap. Receivers that check preamble spacing can unlock.
 
@@ -1337,91 +1350,169 @@ The stall bracket (`output_rings_stall_begin()` / `output_rings_stall_end()`, `a
 Rules for using it:
 
 - **Open a bracket only where no ring is written, reset or torn down.** The alarm pumps without any lock, so the main loop must not touch a ring while the bracket is open. That is why the flash bracket cannot span the whole prepare-to-complete window: several handlers run `apply_restored_outputs()` in between. Since 2026-11-21 the I2S silent writer also relies on this. A pump interleaved with a write could otherwise make `pad_tail_frames` claim pad the ring does not hold, and the silent fast path would then leave stale audio in place. The writer computes the tail from values it read on entry, which keeps it a lower bound even then, but the rule is what makes the case unreachable.
-- **Current brackets.** `flash_program_staged()` and `preset_delete()` open one around Core 1 lockout, `pdm_flash_silence()` and the erase/program window. `process_type_switches()` opens one around its DAC hardware-mute hold spin, and `pdm_hold_for_pin_move()` (main.c) around the PDM hold handshake (up to `PDM_HOLD_TIMEOUT_US`). Any new main-loop wait that can exceed a few milliseconds while slots run needs one too.
+- **Current brackets.** `flash_program_staged()` and `preset_delete()` open one around Core 1 lockout and the erase/program window. `process_type_switches()` opens one around its DAC hardware-mute hold spin. Any new main-loop wait that can exceed a few milliseconds while slots run needs one too.
 - **Nesting.** Brackets nest through a depth counter. `begin` stamps once immediately, so the first lap is covered before the alarm's first tick.
 - **Flash windows.** `flash_irq_blackout_begin()` keeps exactly this alarm's NVIC line live (`output_rings_stall_nvic_mask()`). The handler and everything it calls are RAM-resident, enforced by `scripts/check_ram_placement.py`: the handler is the single `FLASH_WINDOW_ROOTS` entry and is also in the Check A/B hot list.
 - **Flash prepare.** `prepare_flash_write_operation()` ends with one `output_rings_stamp_silence_ahead()` call, which covers the short main-loop stretch before the first flash primitive opens its bracket.
 
-PDM is outside the alarm. It keeps its own producer on Core 1 except in a flash window, where `pdm_flash_silence()` covers it. ADAT output's handling across stalls is described under "ADAT Bulk Output".
+ADAT output's handling across stalls is described under "ADAT Bulk Output".
 
 ### Synchronized Start
 
 Every output-slot start in the firmware goes through one shared helper, `start_output_slots_in_sync()` in `main.c` (used by both `complete_pipeline_reset()` Phase 2 and `enable_outputs_in_sync()`; there is deliberately no other start path). It runs the prepare-only halves of both output libraries (`audio_spdif_enable_sync_prepare()` / `audio_i2s_enable_sync_prepare()`), then starts every slot of BOTH output types in a single `pio_enable_sm_mask_in_sync()` write (valid because both types share `PICO_AUDIO_SPDIF_PIO`). The single mask write starts all SM clocks in the same sys_clk cycle and resets their fractional clkdiv accumulators together, so mixed-type configs get the same cycle-exact start alignment single-type configs always had. Before 2026-07-21 the non-slave path issued two group starts (`audio_spdif_enable_sync()` then `audio_i2s_enable_sync()`) with the I2S DMA priming between them, leaving a fixed few-microsecond inter-type start skew and unsynchronized divider phase at fractional rates; unifying the paths also eliminated a persistent 1-2 buffer slot-0 consumer-fill deficit observed on hardware after every reset. Callers hold interrupts disabled across the helper so nothing can complete a primed DMA transfer for one type before the other type's clocks run.
 
 In I2S clock-slave mode the same helper additionally gates on an external LRCLK falling edge between priming and the mask write (bounded ~35 us, only when an extclk I2S slot exists). Together with the external-clock I2S slots' one-frame discard (done by the C-side OSR priming, see "Framing-slip watchdog") this makes the SPDIF-vs-I2S inter-slot offset reset-invariant. Both prepare halves first rewind every SM to its program entry with empty FIFOs (`pio_sm_clear_fifos` + `pio_sm_restart` + jump to the entry point), because a stopped SM keeps a partial OSR while a re-initialised one (pin move, type switch) starts empty. On the S/PDIF side the rewind runs before the ring arm, since the arm's FIFO prefill is already counted as consumed. *Last updated: 2026-10-10*
-## PDM Subsystem
-*Last updated: 2026-02-14*
 
-### Purpose
+**PWM slots (2026-12-02).** The helper also takes the PWM slots. `audio_pwm_enable_sync_prepare()` runs before interrupts are disabled. It fills the FIFO with the hold word and writes the hold duty to CC while the slice keeps running, so a slice never driven sits at 0 % (pins driven low) and a slice already holding keeps its duty, with no step on a restart. It does not trigger DMA or set `enabled`. `audio_pwm_enable_sync_start()` runs in the interrupts-off section right after `pio_enable_sm_mask_in_sync()`: one store clears EN for the mask, the counter preload `TOP - 1` and the DMA DREQ-counter clear are written per slot from a fixed-length table (so the time is the same for any slot count), one store sets EN, DMA is triggered before the first wrap, the pump's time anchors are re-stamped and `enabled` is set. A gap of any length between prepare and start is therefore safe. The PIO slot order is unchanged. *Last updated: 2026-12-02* The PIO-to-PWM offset is a fixed handful of RAM-resident register writes, independent of slot count, and still needs measuring on hardware (see "PWM Output").
 
-Generate 1-bit PDM (Pulse Density Modulation) for subwoofer output via sigma-delta modulation.
+---
 
-### Hardware
+## PDM Subsystem (removed)
+*Last updated: 2026-12-02 (replaced by the PWM output type, see "PWM Output"). Previously 2026-12-02 (removed). Previously 2026-02-14*
 
-- **PIO:** PIO1 SM0
-- **DMA:** Dynamically claimed channel (typically 4+)
-- **Pin:** GPIO 10 (default, reconfigurable)
-- **Oversample:** 256x (12.288 MHz bitstream at 48 kHz audio)
+The Core 1 PDM subwoofer output (the last output channel, GPIO 10 by default) was removed on 2026-12-02. Its sigma-delta modulator reversed the bit order within each 32-bit word, which folded shaped noise into the audio band. Its offset to the slots was also miscalibrated. It needed its own Core 1 mode, which excluded the EQ worker.
 
-### PIO Program
+Outputs are 8 on RP2350 and 4 on RP2040, all on stereo slots. Any slot can now be S/PDIF, I2S or PWM, so a sub can run from a PWM slot that is sample-aligned with the others (see "PWM Output").
 
-Single instruction: `out pins, 1` — shifts 1 bit from OSR to GPIO pin.
+The Core 1 dispatcher, `core1_mode`, `core1_eq_work` and both EQ worker loops now live in `core1_worker.c/.h` (see "Core 1 Architecture"). The removal freed the PDM DMA ring and its Core 0 to Core 1 sample queue, the one-instruction PIO1 program and its state machine, a dynamically claimed DMA channel and the PDM pin. Old presets and directories are converted on load (see "Flash Storage").
 
-### Sigma-Delta Modulator
+---
 
-2nd-order error-feedback topology:
-- Accumulator 1: `err1 += (target - output)`
-- Accumulator 2: `err2 += (err1 - output)`
-- Comparator: `output = (err2 >= 0) ? 65535 : 0`
+## PWM Output
+*Last updated: 2026-12-02 (Core 1 load is not enforced: any slot may be PWM at any level). Previously 2026-12-02 (fix phase: shared validator, time-boxed pump at priority 0xC0 with a 21-word guard, one top-of-count preload, level-change resync removed, High overflow fix, 3 ms floor, restore fallbacks). Previously 2026-12-02 (new section: PWM is output type 2 on every slot of both platforms)*
 
-**Noise shaping:** 2nd-order IIR highpass (Butterworth, fc=8 kHz at 384 kHz effective rate)
+Any output slot can be PWM (`OUTPUT_TYPE_PWM` = 2), beside S/PDIF (0) and I2S (1). A PWM slot plays its stereo pair on the A and B pins of one hardware PWM slice in phase-correct mode at about 384 kHz. It uses no PIO state machine and no PIO program space. The library is `pico_audio_pwm_multi` (`firmware/pico-extras/src/rp2_common/pico_audio_pwm_multi/`), with the same instance contract as the S/PDIF and I2S libraries. The design, the quality levels and the simulation results are in `Documentation/Features/pwm_output_plan.md`. Everything here builds on both platforms. None of it has run on hardware yet.
 
-**Dither:** TPDF via PRNG, mask 0x1FF
+### Pins and slice
+*Last updated: 2026-12-02 (validator checks pins and the rate split only; shared validator, refusals and fallbacks, `PIN_R` reset, partner-aware availability)*
 
-**Leakage:** Both accumulators decay with shift 16 (~1.4s time constant at 48 kHz) to prevent DC offset buildup
+- **A/B pairs.** `output_pins[i]` is the left pin and `output_pins_r[i]` the right pin. They must be the A and B outputs of one slice (GPIO 2n and 2n+1, or the same slice through its alias 16 GPIOs up), in either order. When the left pin is the odd one, the library sets `swap` and plays left on channel B. `audio_pwm_pin_pair_slice()` is the test.
+- **Default right pin.** The slice partner of the slot's default pin (`DEFAULT_OUTPUT_PIN_R(i)`, the default XOR 1). The factory data pins are GPIO 6 to 9, so each default partner is another slot's data pin. Switching slot 0 to PWM on factory pins is therefore refused with `VC_ERR_PIN_IN_USE` while slot 1 drives GPIO 7. One of the two has to move first.
+- **Stored for every type.** The right pin and the quality level are kept for every slot, and a right pin blocks nothing while its slot is not PWM. `OUTPUT.PIN` moves the left pin. If the new left pin no longer pairs with the stored right pin, the right pin moves to `pin_pwm_partner()` and a `pins.pins_r` notification follows. `OUTPUT.PIN_R` 0xFF always resets to the partner on a slot not running PWM, unchecked. `OUTPUT.PWM_PIN_AVAIL` reports a pin free only when its slice partner is free too.
+- **Slice ownership.** Pin function `PIN_FN_PWM_OUT` (13) claims both pins, and a PWM slot owns its whole slice. A pair on `SOFT_VCXO_PWM_SLICE` (slice 8 on RP2350, 7 on RP2040) is invalid. A Control Surfaces `LED_PWM` or `AUX_PWM` binding on a slice a PWM slot owns is refused with `CS_STATUS_PWM_CONFLICT`, and a PWM slot on a slice such a binding uses is refused as a pin conflict.
+- **Shared validator.** `pwm_slot_check.c` holds one rule set. `pwm_slot_pins_valid()` checks the A/B pair, the soft VCXO slice, a Control Surfaces PWM binding on the slice, other slots' pins and PWM targets, and an exact rate split. The vendor checks and the `main.c` backstop before a type switch both call it. `OUTPUT.TYPE` to PWM refuses a rate with no split as `VC_ERR_STATE` and failed pins as `VC_ERR_PIN_IN_USE`.
+- **Refusals and fallbacks.** A refused live PWM request keeps its current type, is dequeued (its `output_type_change_mask` bit cleared at the refusal) and is notified. A restore (preset load, factory reset, boot, bulk SET) whose PWM slot has invalid pins, or whose setup or attach fails, falls back to S/PDIF and notifies `OUTPUT.TYPE`. A setup or attach failure on the live path also falls back to S/PDIF. A refused PWM pin move restores `output_pins` and `output_pins_r` and notifies both.
+- **DMA.** The slot's own channel (channel `i`, plus reload channel `OUTPUT_SLOT_RELOAD_DMA_BASE + i` on RP2040), exactly as for S/PDIF. A PWM slot needs no extra channel.
 
-### Communication (Core 0 → Core 1)
+### Sample ring and pulse FIFO
+*Last updated: 2026-12-02 (pulse-rate limit in the K search; one start preload)*
 
-Ring buffer of 256 entries:
-```c
-typedef struct { int32_t sample; bool reset; } pdm_msg_t;
-volatile pdm_msg_t pdm_ring[256];
-```
+The slot ring is unchanged: S24 left and right, 2 words per frame, 512 frames, 64 frames of erase-ahead, in the slot's own `slot_ring_store[i]` (static-asserted against the S/PDIF geometry). The ring write is a plain copy. A timer interrupt on Core 1 (the pump) reads the ring shortly before each sample is due, runs the modulator and writes pulses into a 512-word pulse FIFO (`pwm_fifo_store`, 2 KB per slot, aligned for DMA ring mode). The slot's DMA channel plays the FIFO into the slice's CC register, one word per pulse, paced by the slice's wrap DREQ. Each word carries both channels' compare values. The silence word is 50 % duty.
 
-Core 0 pushes Q28 samples; Core 1 pops, runs sigma-delta, writes DMA buffer. `__sev()` wakeups for low-latency handoff.
+**Rate lock.** A frame is `K * 2 * TOP` sys cycles, chosen equal to `audio_base_divider_16_8(fs)`, so a PWM slot plays at exactly the PIO slots' rate by construction. At 307.2 MHz K and TOP are 9 and 387 at 44.1 kHz, 8 and 400 at 48 kHz, and 4 and 400 at 96 kHz. `pwm_fifo_derive_rate()` applies the pulse-rate limit `PWM_PULSE_HZ_MAX` (396,900 Hz) inside the K search, so a split that would exceed it tries a smaller K. A rate with no exact split under the limit is refused, so a faster sys clock refuses PWM rather than outrunning the guard. Such a slot keeps `freq` 0 and stays silent until a valid rate.
 
-### DMA Ring Buffer
+**Fixed index mapping.** Words count from the ring reset and wrap at 2^32. Frame `f`, pulse `j` always lives at word `f * K + j - n`, taken modulo 512 in the FIFO. The play time of every sample is therefore fixed by arithmetic. Nothing is consumed eagerly and nothing can ratchet, which was the PDM path's alignment defect. The math lives in `pwm_fifo_math.h`, SDK-free so `tools/pwm_model/test_fifo_model.py` runs the same code.
 
-- Size: 2048 words (8192 bytes)
-- Pre-filled with 50% duty cycle silence (0xAAAAAAAA)
-- Core 1 keeps its write position `TARGET_LEAD` = 256 **words** (32 samples, 8 words per sample) ahead of the DMA read pointer. The DMA ring itself holds 256 samples. *Corrected 2026-10-11: this line previously said 256 samples.*
+**Modulator delay.** Each level has a fixed delay, which the pump cancels three ways. It reads the ring `d` frames ahead of the frame it writes, places frames `n` words early (`pwm_fifo_offset()`), and every start preloads the counter at `TOP - 1` (`PWM_START_PRELOAD_CTR`), the turning point at the top of the count, which starts the slice half a pulse early whatever the count direction (to within one sys cycle). `n` includes `PWM_PIPELINE_PULSES` (2), the slice periods from enable to word 0 on the pin. The preload is the same for every level, so the residual is exact when the delay leaves an odd number of half pulses. Low at 48 and 96 kHz leaves an even one, so a Low slot there plays a fixed half pulse (about 1.3 µs) early relative to the other slots (`pwm_fifo_offset_error_halfpulses()`). 44.1 kHz Low and every Medium and High slot are exact.
 
-**Known alignment defect (found 2026-10-11 by code reading, open, not measured).** Two properties of the PDM path make its offset to the slots both wrong and non-deterministic. This predates the output rings.
+| Level | Delay | `d` | `n` at 44.1 / 48 / 96 kHz | Offset to the other slots at 44.1 / 48 / 96 kHz | Reader lead (frames) at 44.1 / 48 / 96 kHz |
+|---|---|---|---|---|---|
+| Low | K/2 pulses (10.4 µs at 48 kHz) | 0 | 6 / 6 / 4 | 0 / -1.3 µs / -1.3 µs | 27 / 30 / 58 |
+| Medium, High | 6K - 1/2 pulses (123.7 µs at 48 kHz) | 5 | 10 / 9 / 5 | 0 / 0 / 0 | 32 / 36 / 64 |
 
-- **Calibration.** The sub offset is the ring fill target minus `PDM_BUFFER_SAMPLES` (256), which assumes PDM latency equals its whole 256-sample DMA ring. Core 1 actually consumes the push queue eagerly and writes each sample about 32 samples (`TARGET_LEAD`) plus up to one block ahead of the reader. At an 8 ms target slots play a sample about 384 frames after it is written, while PDM plays it after about 32 + 128 samples of delay line, so the sub plays roughly 200 samples (about 4 ms at 48 kHz) ahead of the mains. Below a 256-frame target the offset clamps the sub's delay at zero, so the error shrinks to about the target minus 32 to 80 samples (about 2.3 ms at the 4 ms default). *Updated 2026-10-23 for the selectable target.*
-- **Ratchet.** When a block arrives late and the lead falls below `TARGET_LEAD`, Core 1 inserts zero samples. They shift PDM permanently later against the slots, which absorb the same jitter in their ring fill without shifting. A lead above half the ring (a burst) is treated as an underrun and re-seats the lead, shifting PDM earlier. The offset therefore wanders with producer jitter until the next reset.
+The reader lead is `ceil((224 + n) / K) + d + 1`, the frames past play the pump may already have read. `pwm_configure()` refuses a level whose lead exceeds the 64-frame erase-ahead, and Medium or High at 96 kHz sits exactly on it.
 
-Every reset re-establishes the same starting point. The slots re-anchor to the fill target at the first block, and PDM sits at `TARGET_LEAD`, both after a pipeline reset and after `pdm_flash_silence()`'s forced re-anchor. The underrun skip's `deficit + recovery_prewrite_fill_frames` term preserves whatever offset exists. The fix is to give PDM the slots' accounting (a paced, slot-sized cushion and group-skip participation instead of eager consumption and local zero insertion), which belongs with the planned move of PDM to an assignable slot type.
+### Core 1 pump
+*Last updated: 2026-12-02 (overloaded slots are not refused; time box, priority, 21-word guard, pins driven low, quiesce ramps, dwell, start re-stamp)*
 
-### Input Limiting
-*Last updated: 2026-10-23*
+- **Timer.** `audio_pwm_pump_start()` claims a free timer alarm and enables its IRQ in Core 1's NVIC. `core1_worker_launch()` calls it once at Core 1 start, so the pump runs in every Core 1 mode, IDLE and EQ_WORKER alike. The period is 250 µs (`AUDIO_PWM_PUMP_PERIOD_US`). `audio_pwm_pump_irq` and the kernels are RAM-resident, and `check_ram_placement.py` treats the IRQ as a Core 1 root (its `PWM_EXTRA` table is checked only when the image links `audio_pwm_*`).
+- **Priority.** The pump IRQ runs at `AUDIO_PWM_PUMP_IRQ_PRIORITY` (0xC0), below the multicore lockout's SIO FIFO IRQ (default 0x80), and a static assert holds the order. The lockout can therefore park Core 1 mid-pass. That is safe because both lockout sites call `audio_pwm_flash_silence()` first.
+- **Re-arm.** The alarm re-arm re-reads the timer after writing the target. If the target has already passed, it disarms, clears the interrupt and the NVIC pending bit, retargets now plus the gap and loops, as the SDK's `hardware_alarm_set_target` does.
+- **Time box.** No new segment starts once a pass has run `PWM_PUMP_BUDGET_US` (200 µs), and the next pass starts at least `PWM_PUMP_MIN_GAP_US` (50 µs) after one ends, so thread-mode code on Core 1 always runs. Each pass first stamps hold words one FIFO ahead for every live slot, then serves the slots round-robin in segments of at most `PWM_PUMP_CHUNK_WORDS` (32) words. A pass cut by the budget resumes with the cut slot.
+- **Lead.** Each segment re-reads its slot's play position from the DMA read address and modulates up to `PWM_PUMP_LEAD_WORDS` (224) words past play. That is 28 frames (0.58 ms) at 48 kHz, 24.9 frames at 44.1 kHz and 56 frames at 96 kHz.
+- **Guard.** A written frontier closer to play than `PWM_PUMP_GUARD_WORDS` (21) counts as behind. Because every segment re-reads play, the guard only has to cover one segment: the words DMA can fetch in `PWM_PUMP_SEG_MAX_US` (50 µs) plus the word in flight, `ceil(396,900 Hz * 50 µs) + 1`. The behind path re-places the frontier past the guard, keeps frame `f` at word `f * K - n`, never writes a fetched word, resets the modulator and counts a `pump_jumps`.
+- **Margins.** `test_fifo_model.py` models the time-boxed pump against the header code. The longest segment is 34.4 µs (RP2040, 96 kHz), the longest pass 234.9 µs, the minimum thread-mode gap 50 µs and the minimum live-write slack 7 words. On loads that fit, a clean run keeps at least 68 words above the guard. Loads that do not fit (RP2040 two High slots at 96 kHz, RP2350 four High slots) play silence gaps but stay safe. They are accepted (see "Core 1 load").
+- **Clamp.** Every pulse goes through `clamp_cc()` (0 to TOP) before it is packed.
+- **Ramps.** From setup until the start ramp the pins are driven low by the running slice at 0 % duty, never high-Z. A mid-ramp hold (disable, flash silence, prepare) restarts from the duty the pin is playing (CC), not from the FIFO frontier. After a start the slot ramps from 0 % to 50 % duty over 20 ms (`AUDIO_PWM_RAMP_MS`) once the pump runs, and before teardown, a type switch away, a pin move or a reboot it ramps to 0 % (`audio_pwm_request_stop()`, `output_pwm_ramp_down()` with a 50 ms timeout). The ramp down also covers slots that are disabled but still driving their pins. Teardown, `attach_pins` and `change_pins` of a driven slice ramp to 0 % themselves first (`audio_pwm_quiesce()`, a 20 ms direct compare ramp in 50 µs steps). Disabled slots park at the hold duty. A ramp writes duty words only, so the slot is muted for its length. The ramps keep the coupling capacitor from popping.
+- **Post-restart dwell.** When a PWM slot cold-starts, the post-restart dwell grows by `AUDIO_PWM_RAMP_MS`, so every slot unmutes together. The prefill handshakes (`enable_outputs_in_sync()`) do not add it, since their audio is already rendered unmuted.
+- **Disable.** `audio_pwm_set_enabled(false)` clears the volatile `enabled` flag behind a barrier before it stops DMA. At the synchronized start, with the slice stopped, the channel's DREQ counter is cleared (`dma_debug_hw->ch[n].dbg_ctdreq`) before the slice is enabled. That relies on the datasheet and on the slice being stopped. Whether the PWM DREQ is a pulse or a level is unverified on hardware.
+- **Core 0 access.** Core 0 changes pump-side state only under `pump_lock()`, a Dekker handshake that waits out a running pass.
+- **Load.** `audio_pwm_pump_busy_us()` is a wrapping count of microseconds Core 1 has spent in the pump, timed in sys cycles with Core 1's SysTick (enabled by `audio_pwm_pump_start()`, no interrupt; 0.065 % error). See "CPU Load Tracking".
 
-Both platforms hand the modulator samples with 0 dBFS at 2^29. The modulator clamps at 0 dBFS, then scales full scale onto `PDM_FULL_SCALE` = 29500 (about 90% modulation), the stable ceiling of the sigma-delta loop. The modulator therefore clamps only what the sub clip flag already reports. Before 2026-10-23 the RP2350 put 0 dBFS at 50% modulation and the RP2040 clamped from -0.9 dBFS. The new mapping moved the RP2350 sub up 5.1 dB and the RP2040 sub down 0.9 dB.
+### Accounting and alignment
+*Last updated: 2026-12-02 (prepare outside the interrupts-off section, start sequence, pins driven low)*
 
-### Soft Start
+- **Consumed and reader.** A PWM slot's consumed position is its play position, FIFO words played divided by K, kept coherent with `wr_frames` across the 2^32 word wrap. `audio_pwm_ring_consumed_words()` reports it as 2 words per frame for the USB feedback loop and clock diagnostics. Whole FIFO laps after a late read are selected by elapsed time through a Q32 `pulse_per_us_q32`, with no 64-bit divide, because it runs on every stall tick of a flash window. The reader is consumed plus `reader_lead_frames`.
+- **Group skip.** A PWM slot's underrun deficit is measured against its reader, and its `recovery_prewrite_fill_frames` is reader-based too, so `deficit + recovery_prewrite_fill_frames` stays exact and `output_rings_pre_give()` still applies one identical skip to every slot. When no content has landed yet and the slot with the largest deficit is PWM, the first-block landing subtracts that slot's reader lead, so the play-based fill lands on the target. It is still one skip for all slots. Group admission uses the play-based fill against the same writable cap as the other types.
+- **Synchronized start.** `start_output_slots_in_sync()` prepares the PWM slices before it disables interrupts. Each slice keeps running at its hold duty (0 % if never driven) with its FIFO filled with the hold word. `audio_pwm_enable_sync_start()`, the only PWM step in the interrupts-off section, then stops the masked slices with one EN store, preloads `TOP - 1` and clears each DMA DREQ counter, restarts them with one EN store right after `pio_enable_sm_mask_in_sync()`, triggers DMA and re-stamps the pump's time anchors. A slot that cannot start is left out of the mask.
+- **Clock users.** With slot 0 on PWM, the USB feedback loop reads its consumed words and holds the last feedback while that slot has no ring, `freq` 0 or is disabled. The I2S slave servo's fill reference is the first S/PDIF or PWM slot, skipping PWM slots with no ring or `freq` 0.
+- **Setup failure.** A slot whose setup fails stays silent with `ring` NULL, every dispatch site skips it, and the other slots stay aligned. A later pin change retries the setup.
 
-*Last updated: 2026-02-17*
+### Operations
+*Last updated: 2026-12-02 (no load check on rate changes or transitions; staged preset loads)*
 
-Linear fade-in/fade-out ramp applied to `pcm_val` after hard limiting, before the sigma-delta modulator. Eliminates pops on both turn-on and turn-off.
+| Operation | PWM handling |
+|---|---|
+| Boot | Slots are set up from the restored types and start in the common synchronized start, then ramp up from 0 % once the pump runs |
+| Rate change | Each PWM slot is stopped first (held at 50 % duty), `audio_pwm_apply_frequency()` retunes K and TOP, the level is re-applied, and the slot restarts in sync. A rate with no split leaves it silent |
+| Type switch, preset load | A slot leaving PWM or moving pins ramps to 0 % first. Then teardown and setup, `output_latency_apply()` while the slots are stopped, `complete_pipeline_reset()` and a synchronized restart. The type-change mask stays set until `output_types` holds the new map. A preset load that needs the flash stage (`preset_load_needs_stage()`, an older slot layout) takes the transient region first and waits unmuted while the region is busy |
+| Pin change | Ramp down, `audio_pwm_change_pins()`, then the existing pin-change reset path |
+| Level change | See "Quality levels" below |
+| Flash write | See "Flash writes" below |
+| Underrun skip | Reader-based deficit and prewrite fill, one identical skip on every slot |
+| Input source switch | The generic drain, prefill and synchronized enable |
+| Reboot to bootloader | `output_pwm_ramp_down()` on every path before `reset_usb_boot()` (USB, `SYS.ENTER_BOOTLOADER`, UART, I2C) |
 
-- **Fade-in:** Ramps from 0 to full scale over 1024 samples (~21 ms at 48 kHz) on every fresh entry to `pdm_processing_loop()`. Tracks effective `pcm_val` in `fade_base_pcm` for potential fade-out.
-- **Fade-out:** When `pdm_enabled` goes false, the loop continues for 1024 more samples, ramping the held `fade_base_pcm` to zero. Sample acquisition is bypassed — the sigma-delta is fed a synthesized ramp so it smoothly converges to 50% duty cycle (silence) before PIO+DMA are stopped. The loop condition (`core1_mode == CORE1_MODE_PDM || fade_out_pos > 0`) keeps the loop alive during fade-out even if the mode has already changed.
-- **Arithmetic safety:** pcm_val max 29500 × 1024 = 30 M, well within int32_t on M0+.
+### Quality levels
+*Last updated: 2026-12-02 (a raise is never refused; every change is a live swap; High overflow fix)*
+
+Each slot has a level, Low (0), Medium (1) or High (2), default High, set with `OUTPUT.PWM_LEVEL` and stored for every slot type. Low holds each sample with a 2nd-order noise shaper. Medium adds cubic B-spline interpolation and a 3rd-order shaper. High adds pulse-shape correction. Quality and cost figures are in the plan.
+
+**Applying a change.** The vendor SET writes `pending_pwm_levels[i]` and sets the slot's bit in `pwm_level_change_mask`. A SET whose eventual level is unchanged returns OK and queues nothing. No level is refused, raises included. `process_pwm_level_changes()` (`main.c`) takes the queued levels, waits for the soft fade to reach silence, swaps the modulator in place with `audio_pwm_set_level()` (no slot stopped, FIFO never re-anchored) and fades back up. Every level change is this live swap. The start preload is the same for every level, so no level change needs a synchronized restart. The mask and levels are taken in one interrupts-off snapshot, so a SET that lands during the fade is kept for the next pass.
+
+**Modulator range (2026-12-02).** The High correction is rescaled so no intermediate overflows int32 (the old kernel overflowed at 96 kHz High). `pwm_mod_config()` enforces the High limits `PWM_MOD_HIGH_K_MIN` (4), `PWM_MOD_HIGH_TOP_MIN` (16) and `PWM_MOD_HIGH_TOP_MAX` (900). Medium and Low are safe for K 1 to 16 and TOP up to 1024. At the worst case, K = 4 and TOP = 400, the largest intermediate reaches 0.974 of 2^31. The bound derivation and the quality tables are in the plan. Idle output is `floor(TOP / 2)` at every level and rate, equal to the hold word `pwm_mod_silence_word(TOP)`. `tools/pwm_model/test_overflow.py` checks the bound with a wide-integer shadow.
+
+### Flash writes
+*Last updated: 2026-12-02 (resume re-anchors from the consumed position)*
+
+`audio_pwm_flash_silence()` runs after `output_rings_stall_begin()` and before the Core 1 lockout. It turns every enabled FIFO into hold words, waiting out a pump pass in progress, which a parked Core 1 would never finish. `audio_pwm_flash_resume()` runs after `multicore_lockout_end_blocking()`. It resets the modulator state and re-anchors the pump's play position from Core 0's consumed position, which the stall alarm's 1 ms silence pump keeps tracked through the window. It does not estimate from elapsed time at the nominal rate, and the frame-to-word mapping is unchanged. Both hooks sit in `flash_program_staged()` (slot saves and every directory write, light metadata writes included) and `preset_delete()`, and run whether or not Core 1 was locked out.
+
+### Latency limit
+*Last updated: 2026-12-02 (2 ms barred, floor 3 ms, stored request never rewritten)*
+
+The pump needs each sample in the ring a reader lead ahead of play, which the 0.67 ms, 1 ms and 2 ms options cannot guarantee. All three carry `OUTPUT_LATENCY_FLAG_NOT_PWM` (0x02, reported in `OUTPUT.LATENCY_OPTIONS`), so the PWM floor is 3 ms.
+
+- `OUTPUT.LATENCY` refuses them with `VC_ERR_STATE` while any slot is PWM or queued to become PWM (`output_latency_pwm_blocked()`).
+- `OUTPUT.TYPE` to PWM is refused with `VC_ERR_STATE` while the selected option has the flag.
+- **PWM wins on a restore.** A preset load, factory reset, boot or bulk SET can install PWM slots and a barred option together. The stored request is never rewritten. `output_latency_resolve()` alone runs it as the first option with none of the barring flags (3 ms) while a slot is PWM, so `OUTPUT.LATENCY_STATUS` reports effective ID 4 for requests 1 to 3. With the S/PDIF decode floor set the effective option is 4 ms.
+
+The margin at 3 ms (144 frames at 48 kHz, against a reader lead of 30 to 36 frames plus one pump period) still needs a hardware run under load.
+
+### Core 1 load
+*Last updated: 2026-12-02 (new)*
+
+Core 1 load is not enforced. Any slot may be PWM at any level, and restores install stored levels unchanged. When the configured PWM slots cost more Core 1 time than there is, the pump stays time-boxed (200 µs per pass, at least 50 µs of thread-mode time between passes, IRQ priority below the multicore lockout), so the EQ worker and the flash lockout still run. An overloaded slot falls behind and plays silence gaps (hold words). It never writes a word DMA already fetched and never moves where any frame plays. Enforcement is deferred to the planned general CPU and RAM resource budgeting.
+
+### RAM
+*Measured 2026-12-02 from the Phase 2b ELFs*
+
+| | RP2040 (2 slots) | RP2350 (4 slots) |
+|---|---|---|
+| Pulse FIFOs (`pwm_fifo_store`) | 4,096 B | 8,192 B |
+| Instances (`pwm_instances` in `usb_audio.c`, 376 B each) | 752 B | 1,504 B |
+| RAM-resident code (pump IRQ, `run_low` / `run_med` / `run_high`, ring and consumed paths) | 4,788 B | 4,324 B |
+| `arm-none-eabi-size` text / bss, Phase 2b as a whole | 289,840 / 90,036 to 306,104 / 94,364 B | 463,660 / 252,472 to 479,872 / 261,968 B |
+| `.data` | 57,220 to 63,024 B | 94,016 to 100,048 B |
+| Free heap (`__HeapLimit - end`) | 116,908 to 106,532 B | 179,832 to 162,496 B |
+
+The FIFOs are static whether or not any slot is PWM. The sample rings are the slots' existing ones.
+
+### Calibration status
+*Last updated: 2026-12-02 (cost-model constants dropped; top-of-count preload, segment time)*
+
+Derived and fixed by construction: the rate lock, K and TOP, the per-level delay in frames and half pulses (from the kernel structure, bit-exact against the model), the lead, the guard and the reader lead. These still need hardware calibration (plan Phase 3):
+
+- `PWM_PIPELINE_PULSES` (2), the slice periods from enable to word 0 on the pin.
+- The start preload `PWM_START_PRELOAD_CTR(top)` = TOP - 1, the top turning point, direction-independent to within one sys cycle (3.3 ns).
+- The start offset between the PIO mask write and the PWM enable store.
+- Real segment and pass times against `PWM_PUMP_SEG_MAX_US` (50 µs).
+- Whether the PWM DREQ is a pulse or a level (the DREQ counter clear assumes the datasheet).
+- The latency margin at 3 ms under full load, PLL edge jitter and the analog output stage.
 
 ---
 
 ## Crossfeed
-*Last updated: 2026-11-16 (vendor commands on the FX page). Previously 2026-07-10 (per-output-pair stage; output-pair mask; dual-core split)*
+*Last updated: 2026-12-02 (pairs are the stereo slots; PDM note removed). Previously 2026-11-16 (vendor commands on the FX page). Previously 2026-07-10 (per-output-pair stage; output-pair mask; dual-core split)*
 
 ### Purpose
 
@@ -1454,7 +1545,7 @@ output  = direct + ap_opposite     // Mix with opposite channel's crossfeed
 
 Crossfeed runs as a **per-output-pair** stage (PASS 4.5) rather than a stereo-only input-bus stage. It sits **post-matrix and post test-signal injection**, immediately before the per-output crossover/EQ/gain/loudness/delay chain. This keeps its position relative to output EQ identical to before (a headphone EQ still shapes the post-crossfeed signal), while making it work in **every input mode** (2/4/6/8-channel USB, S/PDIF, I2S): it processes whatever stereo program the matrix routed to each pair, so the old multichannel bypass is gone.
 
-- **Pairs are stereo output slots:** outputs `2p`/`2p+1`, `NUM_SPDIF_INSTANCES` pairs (4 on RP2350, 2 on RP2040). The mono PDM sub is not a pair and is excluded.
+- **Pairs are stereo output slots:** outputs `2p`/`2p+1`, `NUM_SPDIF_INSTANCES` pairs (4 on RP2350, 2 on RP2040).
 - **Output-pair mask:** `CrossfeedConfig.output_pair_mask` (bit `p` = run crossfeed on pair `p`). Default `0x01` (pair 1 only) at factory reset and when loading pre-V27 presets. The filter settings (preset / fc / feed / ITD) stay **global** and are shared by every selected pair; only the mask picks which pairs run.
 - **Per-pair state, shared coefficients:** `crossfeed.c` publishes one shared `CrossfeedCoeffs` (lp_a0, lp_b1, ap_a) via `volatile const CrossfeedCoeffs *current_crossfeed_coeffs` (NULL = disabled; this replaces the old `crossfeed_bypassed` flag). Coefficients are double-buffered: `crossfeed_apply_config()` computes into the inactive buffer, then atomically publishes the pointer, so it never mutates the buffer the pipeline is reading (the `main.c` `crossfeed_update_pending` handler calls it). Each pair owns an independent `CrossfeedPairState crossfeed_pair_state[NUM_SPDIF_INSTANCES]` (4 filter states each: lp L/R, ap L/R) so pairs run in isolation.
 - **Skip / reset predicate:** a pair runs when coeffs are published AND its mask bit is set AND neither channel of the pair carries a RAW test signal (`siggen_raw_mask`) AND both channels are matrix-enabled (crossfeed writes both buffers; a half-enabled pair would leak bleed into the disabled channel's zeroed, never re-zeroed buffer). Skipped pairs have their filter state reset each packet (`crossfeed_reset_pair_state`) so re-enabling starts clean; selected-off pairs cost zero DSP cycles.
@@ -1477,7 +1568,7 @@ Double-buffered coeffs plus 4 (RP2350) / 2 (RP2040) pair states; net a few dozen
 ---
 
 ## Psychoacoustic Bass
-*Last updated: 2026-11-22 (RP2350 kernel out of line in `psybass.c`, half-state SVF arms, `lp_g`/`hp_g` replace `lp_a3`/`hp_a3`). Previously 2026-11-16 (vendor commands on the FX page). Previously 2026-07-13*
+*Last updated: 2026-12-02 (Core 1 sites in `core1_worker.c`; idle PDM state clearing removed). Previously 2026-11-22 (RP2350 kernel out of line in `psybass.c`, half-state SVF arms, `lp_g`/`hp_g` replace `lp_a3`/`hp_a3`). Previously 2026-11-16 (vendor commands on the FX page). Previously 2026-07-13*
 
 ### Purpose
 
@@ -1540,7 +1631,7 @@ Follows the loudness/crossfeed module pattern:
 
 - **Double-buffered publish.** `psybass.c` computes one shared `PsybassCoeffs` into the inactive buffer (`pb_coeff_bufs[2]`) and atomically publishes the pointer via `volatile const PsybassCoeffs *current_psybass_coeffs` (**NULL = disabled**, replacing a bypass flag), never mutating the buffer the pipeline is reading. Vendor SET handlers write `psybass_config` and raise `psybass_update_pending`; the main loop consumes the flag and calls `psybass_apply_config()`. Coefficients are also recomputed on rate change (`perform_rate_change()` raises the flag). Initial setup runs once in `core0_init()`.
 - **Per-output state ownership.** `PsybassOutputState psybass_output_state[NUM_OUTPUT_CHANNELS]` lives in `psybass.c`; each output is only ever touched by the core that owns it in the current pipeline mode.
-- **Skip-and-reset predicate.** An output runs psybass when coeffs are published AND its mask bit is set AND it is matrix-enabled AND not muted AND not carrying a siggen RAW test signal; otherwise its state is reset each packet (`psybass_reset_output_state()`) so re-entry starts clean. This reset-on-skip is wired at all six pipeline call sites: the single-core and dual-core output loops on both the RP2350 and RP2040 branches of `audio_pipeline.c`, and the two Core 1 EQ-worker output loops in `pdm_generator.c`. Psybass runs **pre-crossover** (it must see the low band before any highpass crossover removes it) and the disabled PDM output's state is also kept cleared in EQ_WORKER mode.
+- **Skip-and-reset predicate.** An output runs psybass when coeffs are published AND its mask bit is set AND it is matrix-enabled AND not muted AND not carrying a siggen RAW test signal; otherwise its state is reset each packet (`psybass_reset_output_state()`) so re-entry starts clean. This reset-on-skip is wired at all six pipeline call sites: the single-core and dual-core output loops on both the RP2350 and RP2040 branches of `audio_pipeline.c`, and the two Core 1 EQ-worker output loops in `core1_worker.c`. Psybass runs **pre-crossover** (it must see the low band before any highpass crossover removes it).
 - **Two-core coherence.** Core 0 snapshots the coefficient pointer + `output_mask` once per packet and hands them to Core 1 through new `Core1EqWork` fields `psybass_coeffs`/`psybass_mask`, so both cores apply one consistent view for the whole packet (same single-view rationale as the loudness/crossfeed fields).
 - **RAM cost.** Double-buffered coeffs plus one `PsybassOutputState` per output; a few hundred bytes.
 
@@ -1553,7 +1644,7 @@ Follows the loudness/crossfeed module pattern:
 ---
 
 ## Subharmonic Synthesizer
-*Last updated: 2026-11-21 (idle outputs reset only an active state). Previously 2026-11-16 (vendor commands on the FX page). Previously 2026-09-04*
+*Last updated: 2026-12-02 (Core 1 sites in `core1_worker.c`; no PDM idle output; sub meter 16 / 8 bytes). Previously 2026-11-21 (idle outputs reset only an active state). Previously 2026-11-16 (vendor commands on the FX page). Previously 2026-09-04*
 
 ### Purpose
 
@@ -1617,8 +1708,8 @@ The kernel behaviour behind the third band, the selectivity gate, the ceiling an
 Follows the psybass module pattern:
 
 - **Double-buffered publish.** `subharm.c` computes one shared `SubharmCoeffs` into the inactive buffer and atomically publishes the pointer via `volatile const SubharmCoeffs *current_subharm_coeffs` (**NULL = disabled**). Vendor SET handlers write `subharm_config` and raise `subharm_update_pending`; the main loop consumes the flag and calls `subharm_apply_config()`. Coefficients are also recomputed on rate change (`perform_rate_change()` raises the flag). Initial setup runs once in `core0_init()`.
-- **Per-output state ownership.** `SubharmOutputState subharm_output_state[NUM_OUTPUT_CHANNELS]` (160 bytes each) lives in `subharm.c`; each output is only ever touched by the core that owns it in the current pipeline mode. `subharm_reset_output_state()` zeroes everything except the ceiling gain, which idles at unity so a fresh output is not faded in over the limiter's release; an `active` flag marks a state as fresh until its first block, when the partner seeding above applies. Since 2026-11-21 an idle output (ineligible this packet, or the PDM sub in the dual-core paths) goes through `subharm_park_output_state()`, which resets only an `active` state. Every writer that dirties the state also sets `active`: process entry, the linked-partner mirror and the seed copy. Process entry resets an inactive state anyway, so a clean one is left alone. This removed nine 160-byte clears per packet while subharm is off (1,478 to 381 cycles for the crossfeed + subharm stage on RP2350 stereo). *Last updated: 2026-11-21*
-- **Per-packet pass.** `subharm_process_outputs(coeffs, mask, flags, first, last, buf_out, n)` replaced the per-output snippets at all six pipeline call sites (single-core and dual-core loops on both platform branches of `audio_pipeline.c`, and both Core 1 EQ-worker loops in `pdm_generator.c`). It runs once per packet over that core's output range, right after crossfeed and before the per-output loop, so it still precedes psybass. Eligibility per output is the psybass predicate: coeffs published AND mask bit set AND matrix-enabled AND not muted AND not carrying a siggen RAW signal. With the link flag, an even output and its partner that are both eligible and both inside the range run as a linked pair (never across the core boundary: pair 0 is core 0's, pairs 1+ are core 1's, and the PDM output is never paired); the partner's state keeps only its bell and meter. Everything else runs singly or is reset. The disabled PDM output's state is kept cleared in EQ_WORKER mode.
+- **Per-output state ownership.** `SubharmOutputState subharm_output_state[NUM_OUTPUT_CHANNELS]` (160 bytes each) lives in `subharm.c`; each output is only ever touched by the core that owns it in the current pipeline mode. `subharm_reset_output_state()` zeroes everything except the ceiling gain, which idles at unity so a fresh output is not faded in over the limiter's release; an `active` flag marks a state as fresh until its first block, when the partner seeding above applies. Since 2026-11-21 an idle output (ineligible this packet) goes through `subharm_park_output_state()`, which resets only an `active` state. Every writer that dirties the state also sets `active`: process entry, the linked-partner mirror and the seed copy. Process entry resets an inactive state anyway, so a clean one is left alone. This removed nine 160-byte clears per packet while subharm is off (1,478 to 381 cycles for the crossfeed + subharm stage on RP2350 stereo). *Last updated: 2026-11-21*
+- **Per-packet pass.** `subharm_process_outputs(coeffs, mask, flags, first, last, buf_out, n)` replaced the per-output snippets at all six pipeline call sites (single-core and dual-core loops on both platform branches of `audio_pipeline.c`, and both Core 1 EQ-worker loops in `core1_worker.c`). It runs once per packet over that core's output range, right after crossfeed and before the per-output loop, so it still precedes psybass. Eligibility per output is the psybass predicate: coeffs published AND mask bit set AND matrix-enabled AND not muted AND not carrying a siggen RAW signal. With the link flag, an even output and its partner that are both eligible and both inside the range run as a linked pair (never across the core boundary: pair 0 is core 0's, pairs 1+ are core 1's); the partner's state keeps only its bell and meter. Everything else runs singly or is reset.
 - **Two-core coherence.** Core 0 snapshots the coefficient pointer, `output_mask`, the link/solo flags (`subharm_flags_snapshot()`) and the packet's decimation phase (`subharm_packet_phase()`) once per packet into the `Core1EqWork` fields `subharm_coeffs`/`subharm_mask`/`subharm_flags`/`subharm_phase`. Link and solo, like the mask, are read live and need no coefficient recompute.
 - **RAM cost.** About 1.2 KB on RP2040 and 1.9 KB of `.bss` on RP2350 (state array plus two coefficient buffers), plus about 3 KB of RAM-resident code.
 - **CPU cost.** Per processed output about 12 multiplies per sample with the default two bands and about 16 with three bands, selectivity and ceiling on, against 25 for the original full-rate kernel: one SVF, the interpolator and the bell at full rate, everything else at one sixth of the rate. A linked pair costs one kernel plus one bell. Skipped outputs, bands, gate, ceiling and bell cost nothing beyond a state clear.
@@ -1630,13 +1721,13 @@ Follows the psybass module pattern:
 - **Preset slot V36:** the config is tail-appended to `PresetSlot` (struct grows 16 bytes; `SLOT_DATA_SIZE_V36`), gated on `slot->version >= 36` in `apply_slot_to_live()`. Older slots load the disabled/all-outputs defaults; V21..V35 slots still validate via `slot_data_size_for_version()`. Factory defaults set it disabled with `SUBHARM_DEFAULT_*` values.
 - **Preset slot V37:** the V30 fields are tail-appended in turn (struct grows a further 20 bytes; `SLOT_DATA_SIZE_V37`), gated on `slot->version >= 37`. V36 slots load the `SUBHARM_DEFAULT_*` values for them. `solo` is not stored.
 - **Vendor commands:** FX 0x20-0x2B are `FX.SUBHARM_ENABLE`, `_LOW`, `_HIGH`, `_TOP`, `_BOOST`, `_MASK`, `_SELECT`, `_DEPTH`, `_HOLD`, `_CEILING`, `_LINK` and `_SOLO` (each GET and SET), and `FX.SUBHARM_HEADROOM` and `FX.SUBHARM_METER` are GET only. Each SET clamps to the parameter range, writes `subharm_config`, and emits a `notify_param_write`. A non-finite float is refused with `VC_ERR_VALUE`. The mask, link and solo SETs do **not** raise `subharm_update_pending` (the pipeline reads them live each packet); every other SET does. Solo has no wire offset, so it emits no notification.
-- **Sub meter:** `FX.SUBHARM_METER` returns `NUM_OUTPUT_CHANNELS` uint16 LE values from `subharm_meter_u16()`, a decaying peak of the synthesized sub per output on the same 0..32767 scale as the `MEAS.LEVELS` peaks. 18 bytes on RP2350, 10 on RP2040.
+- **Sub meter:** `FX.SUBHARM_METER` returns `NUM_OUTPUT_CHANNELS` uint16 LE values from `subharm_meter_u16()`, a decaying peak of the synthesized sub per output on the same 0..32767 scale as the `MEAS.LEVELS` peaks. 16 bytes on RP2350, 8 on RP2040.
 - **Control Surfaces:** caps v14 nouns 57-60 (`SUBHARM`, `SUBHARM_LOW`, `SUBHARM_HIGH`, `SUBHARM_BOOST`) and caps v15 nouns 61-67 (`SUBHARM_TOP`, `SUBHARM_SELECT`, `SUBHARM_DEPTH`, `SUBHARM_HOLD`, `SUBHARM_CEILING`, `SUBHARM_LINK`, `SUBHARM_SOLO`). Caps v16 (2026-09-05) widens the band-level nouns to -30..+12 dB.
 
 ---
 
 ## Tube Preamp Emulation
-*Last updated: 2026-11-16 (fourteen FX.TUBE_* commands replace the indexed pair). Previously 2026-09-28 (output stage on by default at 95 Hz; default drive -12 dB; drive floor lowered to -30 dB; RP2040 drive and shaper-output terms now in per-coefficient-set shifted domains `t_shift` / `s_shift`; kernel 1,196 B; 2026-09-20: transformer split/saturation/HF rolloff replaced by a damping-factor output stage: bell at the speaker resonance plus a fixed top shelf, parameters 10 and 11 now xfmr_damping and xfmr_res_hz, 14 parameters in all; per-output saturation meter and its 0x81 command removed; 2026-09-19: drive range -6..24 dB with automatic makeup gain, level-neutral defaults, rescaled tube rows, RP2040 shaper-output clamp; RP2350 kernel rewritten branch-free, 660 B; 2026-09-18: RP2040 headroom rules and kernel size corrected; multiply counts; host-model result; indexed-SET coercion and notification rules)*
+*Last updated: 2026-12-02 (Core 1 sites in `core1_worker.c`; idle PDM state clearing removed). Previously 2026-11-16 (fourteen FX.TUBE_* commands replace the indexed pair). Previously 2026-09-28 (output stage on by default at 95 Hz; default drive -12 dB; drive floor lowered to -30 dB; RP2040 drive and shaper-output terms now in per-coefficient-set shifted domains `t_shift` / `s_shift`; kernel 1,196 B; 2026-09-20: transformer split/saturation/HF rolloff replaced by a damping-factor output stage: bell at the speaker resonance plus a fixed top shelf, parameters 10 and 11 now xfmr_damping and xfmr_res_hz, 14 parameters in all; per-output saturation meter and its 0x81 command removed; 2026-09-19: drive range -6..24 dB with automatic makeup gain, level-neutral defaults, rescaled tube rows, RP2040 shaper-output clamp; RP2350 kernel rewritten branch-free, 660 B; 2026-09-18: RP2040 headroom rules and kernel size corrected; multiply counts; host-model result; indexed-SET coercion and notification rules)*
 
 ### Purpose
 
@@ -1753,7 +1844,7 @@ Follows the psybass module pattern:
 
 - **Double-buffered publish.** `tube.c` computes one shared `TubeCoeffs` (about 21 values) into the inactive buffer and atomically publishes the pointer via `volatile const TubeCoeffs *current_tube_coeffs` (**NULL = disabled**). Vendor SET handlers go through `tube_set_param()`, which clamps, writes `tube_config` and raises `tube_update_pending`; the main loop consumes the flag and calls `tube_apply_config()`. Coefficients are also recomputed on rate change (`perform_rate_change()` raises the flag). Initial setup runs once in `core0_init()`.
 - **Per-output state ownership.** `TubeOutputState tube_output_state[NUM_OUTPUT_CHANNELS]` lives in `tube.c` and is 24 bytes per output, holding the sag envelope (`env`), the DC-blocker input and output (`dc_x1`, `dc_y1`), the bell SVF integrators (`bl_ic1`, `bl_ic2`) and the top-shelf one-pole state (`sh_lp`). Each output is only ever touched by the core that owns it in the current pipeline mode.
-- **Skip-and-reset predicate.** An output runs tube when coeffs are published AND its mask bit is set AND it is matrix-enabled AND not muted AND not carrying a siggen RAW test signal. Otherwise its state is reset each packet (`tube_reset_output_state()`) so re-entry starts clean. The predicate is wired at all six pipeline call sites, the single-core and dual-core output loops on both platform branches of `audio_pipeline.c` and the two Core 1 EQ-worker output loops in `pdm_generator.c`, and the disabled PDM output's state is kept cleared in EQ_WORKER mode.
+- **Skip-and-reset predicate.** An output runs tube when coeffs are published AND its mask bit is set AND it is matrix-enabled AND not muted AND not carrying a siggen RAW test signal. Otherwise its state is reset each packet (`tube_reset_output_state()`) so re-entry starts clean. The predicate is wired at all six pipeline call sites, the single-core and dual-core output loops on both platform branches of `audio_pipeline.c` and the two Core 1 EQ-worker output loops in `core1_worker.c`.
 - **Two-core coherence.** Core 0 snapshots the coefficient pointer and `output_mask` once per packet and hands them to Core 1 through the `Core1EqWork` fields `tube_coeffs` and `tube_mask`, so both cores apply one consistent view for the whole packet (the same single-view rationale as the psybass and subharm fields).
 - **Chain position.** Tube runs per output, post-matrix, after crossfeed, after the subharmonic synthesizer and after psybass, and before the crossover, per-output PEQ, gain, loudness and delay. Running after the two bass modules is deliberate, so the stage saturates the enhanced bass rather than the other way round. Pre-crossover placement puts the saturator where a real preamp sits ahead of an active crossover, so a subwoofer output saturates the full-band program and then low-passes the result while a tweeter output keeps the harmonics the bass generated. Because tube runs pre-gain, its character does not change with volume.
 - **RAM cost.** 552 B of `.bss` on RP2350 (216 B of per-output state, two `TubeCoeffs` buffers and the config) and 452 B on RP2040 (120 B of state), plus the shared kernel's 660 B and 1,196 B of RAM text. See "Memory Layout".
@@ -1776,7 +1867,7 @@ Follows the psybass module pattern:
 ---
 
 ## Stereo Spatializer
-*Last updated: 2026-11-23 (new section)*
+*Last updated: 2026-12-02 (RP2040 cost note marked as estimated while PDM still existed). Previously 2026-11-23 (new section)*
 
 ### Purpose
 
@@ -1804,7 +1895,7 @@ PASS 4.5, per output pair, immediately before crossfeed, on the core that owns t
 
 ### Cost
 
-- **CPU.** RP2350: XTC on one pair metered +1.9 points of core 0 at 48 kHz; XTC on all four pairs ran without ring underruns (loopback bench). RP2040: 12 `fast_mul_q28` per sample per pair in XTC (15 with trim); a static estimate from the disassembly puts both pairs at 96 kHz near 15 % of each core in dual-core mode and 30 % of core 0 in single-core mode (core 1 on PDM). That is unmeasured and a lower bound, and the spec 7.3 gate (limit XTC to one pair if it does not fit) still needs an RP2040 run.
+- **CPU.** RP2350: XTC on one pair metered +1.9 points of core 0 at 48 kHz; XTC on all four pairs ran without ring underruns (loopback bench). RP2040: 12 `fast_mul_q28` per sample per pair in XTC (15 with trim); a static estimate from the disassembly puts both pairs at 96 kHz near 15 % of each core in dual-core mode and 30 % of core 0 in single-core mode (estimated when core 1 could still run PDM). That is unmeasured and a lower bound, and the spec 7.3 gate (limit XTC to one pair if it does not fit) still needs an RP2040 run.
 - **RAM.** See "Memory Layout".
 
 ### Verification
@@ -1831,7 +1922,7 @@ PASS 4.5, per output pair, immediately before crossfeed, on the core that owns t
 ---
 
 ## Output Limiter
-*Last updated: 2026-11-16 (limiter device tests passed on hardware). Previously 2026-11-16 (DYN.LIMITER_* commands replace the single multiplexed opcode); 2026-09-28 (Control Surfaces nouns 74-78; 2026-09-26: link groups gang their settings; earlier: RAW test signals are limited, persistence follows `output_config_mode`, directory V22)*
+*Last updated: 2026-12-02 (Core 1 limiter in `core1_worker.c`; no PDM skip). Previously 2026-11-16 (limiter device tests passed on hardware). Previously 2026-11-16 (DYN.LIMITER_* commands replace the single multiplexed opcode); 2026-09-28 (Control Surfaces nouns 74-78; 2026-09-26: link groups gang their settings; earlier: RAW test signals are limited, persistence follows `output_config_mode`, directory V22)*
 
 ### Purpose
 
@@ -1847,9 +1938,9 @@ A brickwall peak limiter on every output, for protecting amplifiers, drivers and
 ### Pipeline Placement and Cores
 
 - **Chain position.** Per output, after gain and loudness and before the per-output delay lines, so the threshold is the absolute level leaving the device and user time-alignment delays are untouched.
-- **Hooks.** `limiter_packet_begin()` runs on Core 0 before the Core 1 dispatch. It takes the per-packet snapshot (published coefficients, the processed and limited output masks, the block phase, the boundary count and whether a link group spans both cores) and resets the state and ring of any output sitting the packet out, which is safe because Core 1 is idle at that point. `limiter_process_outputs(first, last, ...)` runs on each core for the outputs it owns: Core 0 for outputs 0-1 in dual-core mode and every output in single-core mode, Core 1 (in `pdm_generator.c`) for outputs 2-7 on RP2350 and 2-3 on RP2040. `limiter_packet_end()` advances the block phase after both cores finish.
+- **Hooks.** `limiter_packet_begin()` runs on Core 0 before the Core 1 dispatch. It takes the per-packet snapshot (published coefficients, the processed and limited output masks, the block phase, the boundary count and whether a link group spans both cores) and resets the state and ring of any output sitting the packet out, which is safe because Core 1 is idle at that point. `limiter_process_outputs(first, last, ...)` runs on each core for the outputs it owns: Core 0 for outputs 0-1 in dual-core mode and every output in single-core mode, Core 1 (in `core1_worker.c`) for outputs 2-7 on RP2350 and 2-3 on RP2040. `limiter_packet_end()` advances the block phase after both cores finish.
 - **Cross-core link groups.** Each core first measures its own limited outputs into a shared envelope table (`lm_env`, one row per output, up to 12 boundaries per 192-sample packet). When a live group has members on both cores, the cores meet (`lm_meet`: `__dmb`, set own flag, `__sev`, wait for the other flag with `__wfe`). Then each core takes the group minimum per boundary and applies it to its own outputs. The meeting only happens in packets that need it, and both cores take the same decision from the same snapshot, so neither can wait forever. Core 1's CPU meter counts its wait as busy time. A host test runs the real kernel on two threads and gets output bit-identical to the single-core run.
-- **Which outputs are delayed.** While the delay is engaged, every processed, matrix-enabled output passes through its 32-sample ring. Outputs with their own limiter off pass through the ring with no gain (an exact delay), so inter-slot alignment holds. Signal-generator RAW outputs are limited like any other signal, because RAW skips the crossover and a full-range sweep can reach a tweeter; switch the output's limiter off for an unaltered full-scale measurement. Matrix-disabled outputs, and the PDM output while Core 1 runs the EQ worker, are skipped and their rings cleared, so they re-enter at the same latency with silence.
+- **Which outputs are delayed.** While the delay is engaged, every processed, matrix-enabled output passes through its 32-sample ring. Outputs with their own limiter off pass through the ring with no gain (an exact delay), so inter-slot alignment holds. Signal-generator RAW outputs are limited like any other signal, because RAW skips the crossover and a full-range sweep can reach a tweeter; switch the output's limiter off for an unaltered full-scale measurement. Matrix-disabled outputs are skipped and their rings cleared, so they re-enter at the same latency with silence.
 - **Joining and leaving.** An output entering the limited set scans its ring once (`lm_join`, in `limiter_packet_begin`) and holds the gain the ring's peak needs, because those 32 samples were never measured. An output leaving it while `gain_active` goes into `drain_mask`: it keeps its own envelope, measured with no threshold and its cached release (`st->rel`, since the coefficients may already be NULL), and returns to plain delay once the envelope, ramp target and step are exactly unity. Neither transition can overshoot, and leaving never steps the gain.
 
 ### Engaging the Lookahead Delay
@@ -2077,7 +2168,7 @@ Each command is one GET and SET pair, and the GET reply is a valid SET payload. 
 ---
 
 ## Loudness Compensation
-*Last updated: 2026-11-22 (RP2350 kernel out of line in `loudness.c`, fused half-state shelves, `g` replaces `sva3`, bypassed shelves stored as identity). Previously 2026-11-20 (table replaced by on-demand compute of the current volume step into a live pair + spare; see "Coefficient Computation"). Previously 2026-11-16 (output mask set with `DYN.LOUDNESS_MASK`). Previously 2026-10-24 (table rebuild is a background job: `loudness_recompute_begin()` starts it, it builds volume steps into the inactive table until each step's deadline and swaps when complete, and `loudness_recompute_take_done()` triggers the re-key; boot keeps the one-call `loudness_recompute_table()`). Previously 2026-10-23 (rebuild sliced at 8 steps per pass), 2026-07-09 (per-output processing + output mask)*
+*Last updated: 2026-12-02 (Core 1 caller is `core1_worker.c`). Previously 2026-11-22 (RP2350 kernel out of line in `loudness.c`, fused half-state shelves, `g` replaces `sva3`, bypassed shelves stored as identity). Previously 2026-11-20 (table replaced by on-demand compute of the current volume step into a live pair + spare; see "Coefficient Computation"). Previously 2026-11-16 (output mask set with `DYN.LOUDNESS_MASK`). Previously 2026-10-24 (table rebuild is a background job: `loudness_recompute_begin()` starts it, it builds volume steps into the inactive table until each step's deadline and swaps when complete, and `loudness_recompute_take_done()` triggers the re-key; boot keeps the one-call `loudness_recompute_table()`). Previously 2026-10-23 (rebuild sliced at 8 steps per pass), 2026-07-09 (per-output processing + output mask)*
 
 ### Purpose
 
@@ -2101,7 +2192,7 @@ Loudness now runs **per output channel**, inside the per-output chain (PASS 5-7)
 
 **Per-output state.** `LoudnessOutputState loudness_output_state[NUM_OUTPUT_CHANNELS]` lives in `loudness.c` (RP2350: 2 SVF states = 16 B/output, 144 B total; RP2040: 2 DF2 states = 16 B/output, 80 B total). The coefficient generation (ISO 226 math, recompute triggers) was UNCHANGED by that work; only the filter state moved out of the shelves and into this per-output array.
 
-**Block helper.** *(Last updated: 2026-11-22.)* On RP2350 `loudness_process_output_block()` is one out-of-line `DSP_TIME_CRITICAL` function in `loudness.c`, called by Core 0 (`audio_pipeline.c`) and the Core 1 EQ worker (`pdm_generator.c`); `loudness.c` builds `-O3 -ffp-contract=off` on RP2350. It runs both shelves fused per sample with the half-state SVF arm `SVF_SHELF` from `dsp_svf.h` (13 FP ops per shelf-sample instead of 17), so a cascade of the two is bit-identical to two sequential sweeps. A bypassed shelf (0 dB at this volume step) has its state cleared; with both bypassed the call returns at once, and with one bypassed its identity coefficients pass the signal through exactly. On RP2040 it stays a `static inline` in `loudness.h`, filter-major over the two Q28 biquads. Hardware figures are under "FP contraction".
+**Block helper.** *(Last updated: 2026-11-22.)* On RP2350 `loudness_process_output_block()` is one out-of-line `DSP_TIME_CRITICAL` function in `loudness.c`, called by Core 0 (`audio_pipeline.c`) and the Core 1 EQ worker (`core1_worker.c`); `loudness.c` builds `-O3 -ffp-contract=off` on RP2350. It runs both shelves fused per sample with the half-state SVF arm `SVF_SHELF` from `dsp_svf.h` (13 FP ops per shelf-sample instead of 17), so a cascade of the two is bit-identical to two sequential sweeps. A bypassed shelf (0 dB at this volume step) has its state cleared; with both bypassed the call returns at once, and with one bypassed its identity coefficients pass the signal through exactly. On RP2040 it stays a `static inline` in `loudness.h`, filter-major over the two Q28 biquads. Hardware figures are under "FP contraction".
 
 **Two-core coherence.** Core 0 snapshots the coefficient pointer (`current_loudness_coeffs`, or NULL when loudness is disabled) and the mask once per packet and passes them to Core 1 through new `Core1EqWork` fields (`loud_coeffs`, `loud_mask`), so both cores apply one consistent view for the whole packet.
 
@@ -2184,12 +2275,13 @@ Flash erase/program requires quiescing XIP (execute-in-place): only the erase/pr
 - **Guard condition:** `multicore_lockout_victim_is_initialized(1) && (__get_current_exception() == 0)`. The SDK function handles first-boot (Core 1 not launched) and launch-to-init race windows. The exception check skips lockout from IRQ context, where SDK lock internals are unsafe. This is a fallback only. No flash write runs from an IRQ today: vendor requests on every transport dispatch from the Core 0 main loop (USB callbacks run in `tud_task()`, and `pico_stdio_usb`, which would call `tud_task()` from an IRQ, is not linked). An IRQ-context save that skipped the lockout would still be safe because everything Core 1 can execute is RAM-resident (enforced by `scripts/check_ram_placement.py` Check B / B2), so a parked-or-not Core 1 never fetches from flash during the erase/program window. The audio consequence of a flash write is unchanged (muted window, feedback re-seed).
 - **Staging buffer:** every record is written from the first `TRANSIENT_STAGE_BYTES` of the transient region (see "Transient Region"), 0xFF-padded past the record. Since 2026-12-01 that is round_up(max(sizeof(PresetSlot), sizeof(PresetDirectory)), 256), 3,584 B on RP2040 and 6,656 B on RP2350, instead of `SLOT_BYTES` (4,096 / 8,192 B). The programmed length is the record rounded up to a page, so the bytes that reach flash are unchanged. The erase still covers whole sectors, and `preset_delete()` still erases all of `SLOT_BYTES` without touching the stage. `flash_write_sector()` copies a caller's record in. `preset_save()` instead 0xFF-fills the stage and calls `collect_live_state()` straight into it, through `PresetSlot`, which is declared `may_alias` for that. The directory write that follows reuses the stage only after the slot write has finished. The verify compares the first word of flash with the first word of the stage, read with `memcpy`.
 - **Region ownership (2026-12-01):** every runtime flash write first takes the region with `transient_region_flash_acquire()` in its main-loop handler, before `prepare_flash_write_operation()`, and releases it after the record (and, for a save, the directory) is programmed and verified. When the acquire fails the handler leaves its pending flag set and retries on a later pass, so a write is delayed, never dropped, and the audio path never waits on it. A preset load or delete still runs at once. Without the region its directory write is deferred (`dir_flush_or_defer()`, see "Deferred directory writes"), which keeps its order against a bulk SET queued behind it. The boot path takes the region around `preset_boot_load()`, before any transport is up. On RP2350 the stage overlaps the analyser's capture buffer, so the acquire also evicts the analyser until the release (see "Transient Region"). `flash_program_staged()`, `flash_write_sector()` and `preset_save()` refuse (return an error and print `flash: write refused`) when the caller does not hold the region, so a missed path fails visibly instead of writing into a bulk payload.
-- **Core 1 victim init:** `multicore_lockout_victim_init()` called at the start of `pdm_core1_entry()`.
+- **Core 1 victim init:** `multicore_lockout_victim_init()` called in `core1_worker_launch()`, before the PWM pump starts and `core1_worker_entry()` runs. *Updated 2026-12-02*
+- **PWM FIFO hold (2026-12-02):** `flash_program_staged()` and `preset_delete()` call `audio_pwm_flash_silence()` after `output_rings_stall_begin()` and before the lockout, and `audio_pwm_flash_resume()` after `multicore_lockout_end_blocking()`, whether or not Core 1 was locked out (see "PWM Output"). The silence call comes first because the pump runs below the lockout IRQ and can be parked mid-pass. Resume re-anchors play from Core 0's consumed position. *Updated 2026-12-02*
 - **Deferred directory writes (2026-12-01):** a restore that must not write flash at the moment it changes the directory cache sets `dir_flush_deferred` instead. `preset_dir_flush_pending()` reports it, and `preset_dir_flush_service()` makes one attempt at the write, like the synchronous setters. Any successful `dir_flush()` clears the flag, because it persists the whole cache. The bulk SET handler services it inline after its apply. A main-loop handler in the deferred flash block catches any write that did not land there, inside its own `prepare_flash_write_operation()` / `complete_flash_write_operation_full()` bracket.
 - **Interrupt blackout:** ~45 ms for sector erase + program. Since 2026-07-25 this is a *selective* blackout, not PRIMASK (see below). The existing mute strategy (`preset_loading` + `preset_mute_counter`) and feedback reseed still cover the audio gap.
 
 #### Selective NVIC blackout — outputs keep clocking through the window
-*Last updated: 2026-10-10 (output rings: the kept line is now the output-ring stall alarm, since the outputs no longer use DMA IRQs). Previously, 2026-07-25 (RP2350: NVIC word 1 now masked too — flash-resident UART/I2C control ISRs could fire mid-window; restore ordering word 0 then word 1)*
+*Last updated: 2026-12-02 (PDM paragraph replaced: Core 1 drives no output). Previously 2026-10-10 (output rings: the kept line is now the output-ring stall alarm, since the outputs no longer use DMA IRQs). Previously, 2026-07-25 (RP2350: NVIC word 1 now masked too, since flash-resident UART/I2C control ISRs could fire mid-window; restore ordering word 0 then word 1)*
 
 Historically the erase/program window ran under `save_and_disable_interrupts()`. With every IRQ masked the output DMA completion handlers could not re-arm: each slot's DMA finished its in-flight 48-sample transfer, the PIO TX FIFO drained within tens of microseconds, and the output pin then held a DC level for the rest of the window. AC-coupled outputs turned that step into a pop, SPDIF receivers saw a dead line and unlocked, and BCK-PLL DACs (PCM5102 with SCK grounded) could exit the halt mis-locked.
 
@@ -2207,7 +2299,7 @@ Why the alarm is safe while flash is unavailable: the vector table is the SDK's 
 
 What stays masked: every other timer alarm (so `pico_spdif_rx`'s decode-timeout alarm, which uses the default alarm pool's own alarm and IRQ, cannot fire on the blackout edge, which historically crashed the core), USB (the host just NAKs; the ring is drained and the feedback controller re-seeded afterwards), the RP2350 word-1 peripherals (UART/I2C control interfaces, ADC, SPI1, see above), and everything else. SPDIF RX and I2S RX are stopped by the caller's flash bracket anyway.
 
-**PDM through the window.** PDM's ring DMA is IRQ-less and free-running, so it keeps clocking regardless, but Core 1 (its producer) is parked, so it would loop the last ~45 ms of modulator output. `pdm_flash_silence()` fills the ring with the modulator's `0xAAAAAAAA` 50 % duty silence pattern and sets `pdm_force_reanchor`; content only, so the DMA, PIO and every pointer are untouched and PDM phase stays continuous. On resume the processing loop unconditionally re-seats its write lead to `read + TARGET_LEAD`: the ring lapped an unknown number of times while Core 1 was parked, and the loop's modulo write-read delta cannot distinguish a multi-lap underrun from a valid lead (the `delta > half-ring` test misses roughly half the outcomes), so without this PDM could resume with an arbitrary wrong lead. It is called only when the lockout actually parked Core 1 — a still-running Core 1 keeps filling the ring itself, and a forced re-anchor would then be a gratuitous phase jump.
+**Core 1 through the window.** Core 1 drives no output hardware, so parking it in the lockout leaves nothing to silence. Until 2026-12-02 the PDM ring needed `pdm_flash_silence()` here.
 
 **ADAT bulk output through the window (RP2350).** Its data/control DMA chain is IRQ-less and free-running, so the lightpipe stays framed. Since 2026-10-11 the output-ring stall alarm also runs `adat_output_keepalive()`, which keeps the ADAT ring topped up with level-neutral silence for the whole window, and the skip mirror keeps ADAT's offset to the slots exact when the slots re-anchor afterwards (see "ADAT Bulk Output", Alignment). The pool-era starvation rebaseline (`adat_output_rebaseline_starvations()`) is gone.
 
@@ -2228,10 +2320,10 @@ Last 12 sectors (48 KB) of flash:
 | 1-10 | -44 KB to -8 KB | `0x44535033` ("DSP3") | Preset Slots 0-9 (full DSP state) |
 | 11 | -4 KB | `0x44535031` ("DSP1") | Legacy sector (migration source) |
 
-### Preset Directory Fields (Version 27)
-*Last updated: 2026-11-30 (V27 appends the 4-byte AC-3 decode block `FlashAc3Config` after the board name; on the pre-merge ac3-dts-decode branch the same block was V23). Previously 2026-11-19 (V26 reinterprets the `FlashOutputConfig` S/PDIF enable byte as `input_blocks`; same layout). Previously 2026-11-16 (CS names, CS save and limiter write named by paged command). Previously 2026-11-01 (V25 appends the 32-byte board name). Previously 2026-10-31 (V24 appends the 256-byte input source name table). Previously 2026-10-23 (V23 appends the 4-byte output latency block). Previously 2026-09-22 (V22 appends the 112-byte output limiter block; 2026-09-07: V21 drops the V20 auxiliary output table and restores the V19 layout; 2026-09-05: V20 appended that table; 2026-08-12: V19 appends the display config and page table)*
+### Preset Directory Fields (Version 28)
+*Last updated: 2026-12-02 (V27 to V28 migration also clears Control Surfaces entries on the removed output). Previously 2026-12-02 (V28 appends the 12-byte PWM output block). Previously 2026-12-02 (V28: same layout, every migration flush drops the removed PDM output). Previously 2026-11-30 (V27 appends the 4-byte AC-3 decode block `FlashAc3Config` after the board name; on the pre-merge ac3-dts-decode branch the same block was V23). Previously 2026-11-19 (V26 reinterprets the `FlashOutputConfig` S/PDIF enable byte as `input_blocks`; same layout). Previously 2026-11-16 (CS names, CS save and limiter write named by paged command). Previously 2026-11-01 (V25 appends the 32-byte board name). Previously 2026-10-31 (V24 appends the 256-byte input source name table). Previously 2026-10-23 (V23 appends the 4-byte output latency block). Previously 2026-09-22 (V22 appends the 112-byte output limiter block; 2026-09-07: V21 drops the V20 auxiliary output table and restores the V19 layout; 2026-09-05: V20 appended that table; 2026-08-12: V19 appends the display config and page table)*
 
-`DIR_VERSION_CURRENT` = 27. V27 appends the 4-byte `FlashAc3Config ac3` block (version, enabled, DRC mode, dialnorm mode) after `device_name`, the independent-mode store for the AC-3 and DTS decode settings (see "AC-3 Decoding"). V26 and V25 share one layout, so both migrate by a whole-block copy of `PRESET_DIRECTORY_V26_SIZE` bytes (V25 also runs `dir_upgrade_input_blocks()`), and the zeroed block reads as never saved. `dir_sanitize_ac3()` runs on every load and migration path and in `dir_ensure()`: a block that is not version 1 is seeded with the defaults (enable 1, DRC full, dialnorm apply), and a stored one is clamped by `ac3_config_sanitize()`. `_Static_assert`s pin the block at 4 bytes and at the offset where the V26 layout ends. *(2026-11-30. The pre-merge ac3-dts-decode branch numbered this block V23 directly after the limiter; that number belongs to the output latency block, and no build that wrote it was released.)* V26 changes no layout. The `FlashOutputConfig` byte that held the S/PDIF 2/3/4 enable mask (V12..V25) becomes `input_blocks`, and every migration that carries an old IO config converts it with `dir_upgrade_input_blocks()` before its flush (see "Input Blocks"). V4 renamed the former `include_pins` byte to
+`DIR_VERSION_CURRENT` = 28. V28 appends the 12-byte `FlashPwmOutputConfig pwm_output` block (version, `output_pins_r[4]`, `output_pwm_levels[4]`, reserved) after the AC-3 block, the INDEPENDENT-mode store of the PWM right pins and quality levels beside `output_config`. `_Static_assert`s pin it directly after the V27 layout. Version 0 means never saved, and `dir_sanitize_pwm_output()` then seeds each right pin with the left pin's partner and each level with High, and turns any stored type that is not valid, or PWM in data from before the block existed, into S/PDIF. *(2026-12-02, PWM output; added inside the unreleased V28.)* Every migration flush runs `dir_drop_removed_output()`, which clears `output_pins[NUM_PIN_OUTPUTS]` (the old PDM pin), resets `limiter.out[NUM_OUTPUT_CHANNELS]` to disabled and clears the old sub bit in Control Surfaces groups (a sub-only group is emptied). It also zeroes the Control Surfaces bindings, IR commands, macro steps and display pages that target the removed output, directly or through a group it emptied. A macro left with no executed steps is emptied. *(2026-12-02)* V27 appends the 4-byte `FlashAc3Config ac3` block (version, enabled, DRC mode, dialnorm mode) after `device_name`, the independent-mode store for the AC-3 and DTS decode settings (see "AC-3 Decoding"). V26 and V25 share one layout, so both migrate by a whole-block copy of `PRESET_DIRECTORY_V26_SIZE` bytes (V25 also runs `dir_upgrade_input_blocks()`), and the zeroed block reads as never saved. `dir_sanitize_ac3()` runs on every load and migration path and in `dir_ensure()`: a block that is not version 1 is seeded with the defaults (enable 1, DRC full, dialnorm apply), and a stored one is clamped by `ac3_config_sanitize()`. `_Static_assert`s pin the block at 4 bytes and at the offset where the V26 layout ends. *(2026-11-30. The pre-merge ac3-dts-decode branch numbered this block V23 directly after the limiter; that number belongs to the output latency block, and no build that wrote it was released.)* V26 changes no layout. The `FlashOutputConfig` byte that held the S/PDIF 2/3/4 enable mask (V12..V25) becomes `input_blocks`, and every migration that carries an old IO config converts it with `dir_upgrade_input_blocks()` before its flush (see "Input Blocks"). V4 renamed the former `include_pins` byte to
 `output_config_mode` (same offset, 1:1 value mapping) and appended the
 device-global `FlashOutputConfig` block. V5 grew that block by 3 bytes for the
 I2S multichannel input pins (`i2s_rx_pin_ext[3]`). V6 appends the device-level
@@ -2409,7 +2501,7 @@ through `cs_names` like any other slot. (Historical: V20 alone carried a
 292-byte `cs_aux` table here, dropped at V21.)
 
 ### Preset Slot Data (Version 12)
-*Last updated: 2026-11-30 (AC-3 decode config, slot V44: 3 bytes tail-appended after the spatializer; V40, the number the ac3-dts-decode branch used before the merge, stays rejected). Previously 2026-11-22 (slot V42: upmixer v2 section appended, older upmixer presets migrated). Previously 2026-11-19 (input blocks, slot V41: the V24 S/PDIF enable byte becomes `input_blocks`, size unchanged; V40 was the pre-merge ac3-dts-decode branch's number and is rejected). Previously 2026-09-22 (output limiter, slot V39; `SLOT_DATA_VERSION` then 39; 2026-09-20: tube slot tail revised in place: `tube_xfmr_damping` / `tube_xfmr_res_hz` plus a reserved float, still 48 bytes at V38; 2026-09-18: tube preamp, slot V38; `SLOT_DATA_VERSION` now 38; 2026-09-04: subharm third band / selectivity / ceiling / link, slot V37). Previously, on the ac3-dts-decode branch, 2026-10-22 (AC-3 decode config, then numbered slot V40).*
+*Last updated: 2026-12-02 (slot V45: the PDM channel is gone; older slots convert through the frozen `PresetSlot_v44` layout). Previously 2026-11-30 (AC-3 decode config, slot V44: 3 bytes tail-appended after the spatializer; V40, the number the ac3-dts-decode branch used before the merge, stays rejected). Previously 2026-11-22 (slot V42: upmixer v2 section appended, older upmixer presets migrated). Previously 2026-11-19 (input blocks, slot V41: the V24 S/PDIF enable byte becomes `input_blocks`, size unchanged; V40 was the pre-merge ac3-dts-decode branch's number and is rejected). Previously 2026-09-22 (output limiter, slot V39; `SLOT_DATA_VERSION` then 39; 2026-09-20: tube slot tail revised in place: `tube_xfmr_damping` / `tube_xfmr_res_hz` plus a reserved float, still 48 bytes at V38; 2026-09-18: tube preamp, slot V38; `SLOT_DATA_VERSION` now 38; 2026-09-04: subharm third band / selectivity / ceiling / link, slot V37). Previously, on the ac3-dts-decode branch, 2026-10-22 (AC-3 decode config, then numbered slot V40).*
 
 | Field | Description |
 |-------|-------------|
@@ -2436,6 +2528,8 @@ through `cs_names` like any other slot. (Historical: V20 alone carried a
 | Pin config | NUM_PIN_OUTPUTS pin assignments (always stored, conditionally loaded) |
 | Channel names | NUM_CHANNELS × 32-byte NUL-terminated names (V8, default names for V<8) |
 
+**Slot V45 and the old-layout conversion (2026-12-02).** `SLOT_DATA_VERSION` = 45 drops the PDM channel: 16 channels, 8 inputs, 8 outputs and 4 pins on RP2350, and 6, 2, 4 and 2 on RP2040. `PresetSlot_v44` is the frozen previous layout (17/8/9/5 and 7/2/5/3). The CRC ranges of V21 to V39 and V41 to V44 slots come from it. `slot_from_v44()` converts field by field into the flash stage, so it needs no new BSS. It drops the last channel row, matrix column, output entry, PDM pin and limiter entry, and clears the old sub bit in the 14 upmixer v2 route masks. The loudness, psybass, subharm and tube masks become `(old & live) | (0xFFFF & ~live)`, where `live` holds the existing outputs, so an old all-outputs mask equals a fresh preset's (default 0xFFFF). Upmix route masks only lose the removed bit (fresh default 0). Old slots are never rewritten in flash. A preset load that needs the flash stage (`preset_load_needs_stage()`) takes the transient region in the main loop before its gate and holds it until the load. While the region is busy the load waits unmuted, with no mute bracket. If `preset_load()` still cannot take the region it returns `PRESET_ERR_BUSY` (0x05) before touching any state. *Updated 2026-12-02 (region taken before the gate; mask migration matches a fresh preset).* V45 also appends `output_pins_r[NUM_PIN_OUTPUTS]` and `output_pwm_levels[NUM_PIN_OUTPUTS]` (+8 B on RP2350, +4 B on RP2040), stored for every slot type. A slot older than V45 loads with partner right pins and level High, and never as PWM (a stored type 2 or higher there becomes S/PDIF), in `io_pwm_from_slot()`. A host check of the extracted structs confirmed `PresetSlot_v44` matches the previous `PresetSlot` on all 126 fields on both platforms, and the conversion round trip.
+
 ### Boot Sequence
 
 1. Read Preset Directory from flash
@@ -2455,9 +2549,9 @@ On first boot after firmware upgrade, if the old `0x44535031` ("DSP1") magic is 
 Firmware 1.1.7 has no single-sector save or load request. To save to the active slot, a host reads `STORE.PRESET_ACTIVE` and sends `STORE.PRESET_SAVE` addressed to that slot. Loading is `STORE.PRESET_LOAD`, which is deferred and SPDIF-safe. `STORE.FACTORY_RESET` resets live state to defaults and leaves the active slot unchanged. History: until 2026-06-01 the 1.1.x protocol also had a synchronous "revert to saved" that crashed on SPDIF input, and its number then carried the output-config save that is now `STORE.OUTPUT_CONFIG_SAVE`.
 
 ### Preset-Switch Mute & Pipeline Reset
-*Last updated: 2026-11-16 (deferral described from the vendor handler; delete flag name; bulk and factory reset commands named by paged command). Previously 2026-07-25 (pipeline reset now fades fully out before the teardown and fades back up after the restart)*
+*Last updated: 2026-12-02 (settle text: no PDM). Previously 2026-11-16 (deferral described from the vendor handler; delete flag name; bulk and factory reset commands named by paged command). Previously 2026-07-25 (pipeline reset now fades fully out before the teardown and fades back up after the restart)*
 
-**Observed fade-out before any disruptive work (2026-07-25).** Arming the mute envelope does not make the wire silent. The envelope (`update_preset_mute_envelope()`, `audio_pipeline.c`) only advances when a packet is processed, its gain is applied *ahead* of the per-output delay lines, and the resulting samples still have to cross the consumer queues before the DMA plays them. The bracket used to arm the mute and tear down in the same main-loop iteration, so everything in flight was discarded and the clocks stopped on a full-level sample — the click the bracket exists to prevent. `main.c` now runs a shared, restartable settle state machine, `pipeline_fade_to_silence_poll()`, which reports complete only once (1) a processed packet has rendered the envelope down to zero and (2) every enabled slot ring has actually played those zeros. When the envelope first reads zero, `output_rings_silence_mark_arm()` latches each slot's write position, and the poll then waits until `output_rings_silence_mark_reached()` sees every reader past that position plus the longest active output delay line (`pipeline_max_active_delay_samples()`, which includes the limiter lookahead). The wait is measured from the ring pointers, so it is exact at every rate. A ring reset after the mark was latched counts as silent, since a reset ring restarts from stamped silence. PDM and ADAT need no separate check, because both stay sample-aligned to the slots. *Updated 2026-10-10: the measured mark replaced a wall-clock dwell sized from the old consumer-pool depth.*
+**Observed fade-out before any disruptive work (2026-07-25).** Arming the mute envelope does not make the wire silent. The envelope (`update_preset_mute_envelope()`, `audio_pipeline.c`) only advances when a packet is processed, its gain is applied *ahead* of the per-output delay lines, and the resulting samples still have to cross the consumer queues before the DMA plays them. The bracket used to arm the mute and tear down in the same main-loop iteration, so everything in flight was discarded and the clocks stopped on a full-level sample, which is the click the bracket exists to prevent. `main.c` now runs a shared, restartable settle state machine, `pipeline_fade_to_silence_poll()`, which reports complete only once (1) a processed packet has rendered the envelope down to zero and (2) every enabled slot ring has actually played those zeros. When the envelope first reads zero, `output_rings_silence_mark_arm()` latches each slot's write position, and the poll then waits until `output_rings_silence_mark_reached()` sees every reader past that position plus the longest active output delay line (`pipeline_max_active_delay_samples()`, which includes the limiter lookahead). The wait is measured from the ring pointers, so it is exact at every rate. A ring reset after the mark was latched counts as silent, since a reset ring restarts from stamped silence. ADAT needs no separate check, because it stays sample-aligned to the slots. *Updated 2026-10-10: the measured mark replaced a wall-clock dwell sized from the old consumer-pool depth.*
 
 The machine drives the envelope through a second, independent countdown (`pipeline_request_soft_mute()`), never through `preset_loading`: that flag doubles as the SPDIF/I2S/ADAT prefill handshake, and setting it early would make the main-loop lock blocks tear the outputs down at the wrong moment. The request is refreshed by the waiter each iteration and expires on its own (`PIPELINE_FADE_REQUEST_MS`, 40 ms of audio), so a fade that is armed and then abandoned unmutes instead of sticking. Two call paths use it:
 
@@ -2466,7 +2560,7 @@ The machine drives the envelope through a second, independent countdown (`pipeli
 
 **Fade back up.** `complete_pipeline_reset()` Phase 3.5 holds the envelope at zero for `output_ring_target_frames` samples (the rings' steady-state fill, which the first admitted block re-anchors to; runtime since 2026-10-23) plus any configured `dac_hw_mute_release_ms()` after the synchronized restart, then the normal 8 ms ramp runs. Without the dwell the ramp could complete while the analog mute is still asserted (a step when it releases). *Updated 2026-10-10: this was a fixed 24 ms sized for consumer-pool refill.* It is a floor, never a shortening: the SPDIF/I2S/ADAT prefill handshakes clear the counter when they enable outputs and fade up through the audio they prefilled instead. `prepare_pipeline_reset()` floors its own mute counter at `PIPELINE_OP_MUTE_FLOOR_MS` (24 ms) so a 5 ms `PRESET_MUTE_SAMPLES` cannot expire mid-operation and start fading up into the disruptive window. A zero-length packet no longer snaps the envelope to its target. It renders nothing, so it must not skip the ramp.
 
-Alignment is unaffected: the settle only adds ordinary shared-pipeline packets (every slot, PDM, delay index and DSP state advances by the same sample count), the envelope is one gain shared by both cores, and the teardown/synchronized-restart sequence is unchanged.
+Alignment is unaffected: the settle only adds ordinary shared-pipeline packets (every slot, delay index and DSP state advances by the same sample count), the envelope is one gain shared by both cores, and the teardown/synchronized-restart sequence is unchanged.
 
 All preset operations (load, save, delete) are **deferred from the vendor handler to the main loop's deferred-work path** via pending flags (`preset_load_pending`, `preset_save_pending`, and the per-slot `preset_delete_mask` in `usb_audio.c`). The handler returns `VC_OK` before any flash work, so the ~45ms interrupt blackout never runs inside a control request, and the operation gets proper pipeline reset bracketing.
 
@@ -2493,7 +2587,7 @@ The main loop handler for each operation follows the pattern:
 **Delete:** Engage mute → erase slot sector (feedback reset + re-mute) → update directory (feedback reset + re-mute) → if active slot: apply factory defaults + recalculate filters/delays + transition Core 1 mode (active slot selection unchanged)
 
 ### Channel Names — Type/Source-Aware Defaults
-*Last updated: 2026-04-29*
+*Last updated: 2026-12-02 (`"PWM N L/R"` for PWM slots). Previously 2026-12-02 (no PDM channel; every output is a slot channel). Previously 2026-04-29*
 
 Default channel names are derived from current device state, not hard-coded:
 
@@ -2503,10 +2597,9 @@ Default channel names are derived from current device state, not hard-coded:
   - **S/PDIF** - a single stereo pair `"SPDIF L"` / `"SPDIF R"`.
 
   On an input-source switch the default-name regeneration in `main.c` covers all `NUM_INPUT_CHANNELS`, so multichannel inputs relabel; custom names are preserved by string-inequality. Future per-channel sources fall through to the USB-style branch.
-- **Output slot channels:** labelled by `output_types[slot]` — `"SPDIF N L/R"` for `OUTPUT_TYPE_SPDIF`, `"I2S N L/R"` for `OUTPUT_TYPE_I2S`, where N is 1-based slot index.
-- **PDM (last channel):** always `"PDM"`.
+- **Output slot channels:** labelled by `output_types[slot]`. `"SPDIF N L/R"` for `OUTPUT_TYPE_SPDIF`, `"I2S N L/R"` for `OUTPUT_TYPE_I2S`, `"PWM N L/R"` for `OUTPUT_TYPE_PWM` (2026-12-02), where N is 1-based slot index.
 
-`get_default_channel_name(int ch, uint8_t input_source, const uint8_t *output_types, char *buf)` (`usb_audio.c`) computes a default given a snapshot. `output_types` may be NULL (treated as all-SPDIF) for input/PDM channels or for fallback callers.
+`get_default_channel_name(int ch, uint8_t input_source, const uint8_t *output_types, char *buf)` (`usb_audio.c`) computes a default given a snapshot. `output_types` may be NULL (treated as all-SPDIF) for input channels or for fallback callers.
 
 **Auto-regen on retype/source change:** `process_type_switches` (`main.c`) and the input-source deferred handler (`main.c`) regenerate the affected channel names *only if the live name still matches the would-be old default*. User customisations like `"Living Room Sub"` are preserved by string-inequality. Regeneration emits `notify_param_write` so the host UI updates live. RAM-only on event; persistence is via `REQ_PRESET_SAVE`. State is consistent on power loss because both the type/source and the name live in the same slot.
 
@@ -2519,12 +2612,12 @@ Default channel names are derived from current device state, not hard-coded:
 ---
 
 ## Transient Region
-*Last updated: 2026-12-01 (the analyser capture buffer moved into the region's tail, with eviction). Previously 2026-12-01 (new: `bulk_param_buf` and the flash stage share one region)*
+*Last updated: 2026-12-02 (size: 6,144 B on RP2040 and 6,400 B on RP2350 after wire V38). Previously 2026-12-01 (the analyser capture buffer moved into the region's tail, with eviction). Previously 2026-12-01 (new: `bulk_param_buf` and the flash stage share one region)*
 
 Two buffers are idle almost all the time and are never needed together, so since 2026-12-01 they share one block of RAM, `transient_region` (`transient_region.h`, defined in `vendor/vc_bulk.c`). The spectrum analyser's capture buffer lives in the same block's tail and gives way to them (see "Analyser tail" below).
 
 - **Views.** `bulk_param_buf` (a macro for `transient_region.bytes`) holds a `STORE.ALL_PARAMS` payload or reply and the other `VC_F_BULK` replies. The flash stage is the first `TRANSIENT_STAGE_BYTES` of the same block. Both start at offset 0. The union also has a `WireBulkParams` member, so the apply and collect paths use a typed view.
-- **Size.** max(`WIRE_BULK_BUF_SIZE`, `TRANSIENT_STAGE_BYTES`) rounded up to 256 B, which is 6,400 B on RP2040 (the 6,292 B wire struct wins) and 6,656 B on RP2350 (the preset slot wins). It is 256-byte aligned for the flash program and sits in `.bss_aligned` (section `.bss.aligned.transient_region`), where the alignment costs no padding and `bss_aligned_clear()` zeroes it before `main()`. `TRANSIENT_STAGE_BYTES` is a per-platform constant because `PresetSlot` is private to `flash_storage.c`. A static assert there checks it against the real record sizes, so a slot or directory layout change fails the build until the constant follows.
+- **Size.** max(`WIRE_BULK_BUF_SIZE`, `TRANSIENT_STAGE_BYTES`) rounded up to 256 B, which is 6,144 B on RP2040 (the 5,920 B wire struct wins) and 6,400 B on RP2350 (the preset slot wins). It was 6,400 and 6,656 B before 2026-12-02, when the PDM channel went and wire V38 shrank the struct. It is 256-byte aligned for the flash program and sits in `.bss_aligned` (section `.bss.aligned.transient_region`), where the alignment costs no padding and `bss_aligned_clear()` zeroes it before `main()`. `TRANSIENT_STAGE_BYTES` is a per-platform constant because `PresetSlot` is private to `flash_storage.c`. A static assert there checks it against the real record sizes, so a slot or directory layout change fails the build until the constant follows.
 - **One lock.** The existing bulk lock in `vc_bulk.c` decides who owns the region. A flash write is one more owner, `BULK_OWNER_FLASH`. Its acquire (`transient_region_flash_acquire()`) is the same interrupt-free test-and-set the transports use, so it is atomic against the I2C target ISR. It refuses while another owner holds the region or `bulk_params_pending` is set, and it still reclaims a stale USB, UART or I2C owner. The FLASH owner itself never goes stale, because flash preparation can spin for a long time while the audio fades. While FLASH holds the region every transport's bulk acquire fails exactly as it does for any busy lock: USB STALLs with `VC_ERR_BUSY`, UART and I2C answer `CTRL_STATUS_BULK_LOCKED`.
 - **Streamed bytes.** UART and the I2C ISR store each payload byte through `vendor_bulk_store()`, which checks ownership and stores with interrupts off. A transport whose lock was reclaimed as stale (by a flash write, for example) can therefore never land a late byte in the new owner's data. It drops the rest of the frame and answers `CTRL_STATUS_BULK_LOCKED`. Before 2026-12-01 such a late byte would have been written. USB data stages are copied by TinyUSB and cannot be checked per byte. Their lock is held from SETUP to the status stage, and the 3 s stale window is far longer than any real data stage.
 - **Analyser tail.** `rta_buf` (`transient_region.rta.samples`, `RTA_MAX_POINTS` samples) ends the region: 2,048 B at offset 4,352 on RP2040 and 4,096 B at offset 2,560 on RP2350 (`TRANSIENT_RTA_OFFSET`). An owner whose extent reaches the offset evicts the analyser before it writes. That is `STORE.ALL_PARAMS` on every transport (USB, USB chunk sessions, UART, I2C) on both platforms, and a flash write only where the stage overlaps the tail (`TRANSIENT_FLASH_EVICTS_RTA`, derived from the sizes: RP2350 yes, RP2040 no). Every other `VC_F_BULK` reply gets a window capped at the offset (`vc_bulk_usb_window()`) and does not evict. Today that is only `MEAS.RTA_BANDS_ALL`, at most `RTA_MAX_TRACKED` x 82 B (410 B RP2040, 738 B RP2350), asserted in `vc_page_meas.c`. A Console spectrum poll therefore never disturbs the frame being captured.
@@ -2535,7 +2628,7 @@ Two buffers are idle almost all the time and are never needed together, so since
 - **What a user sees.** A flash write that finds the region busy waits for the holder. That is normally one USB transfer (milliseconds), a UART or I2C frame in flight (up to about 0.5 s at 115200 baud), or a received SET until the main loop has applied it. A holder that stops making progress is reclaimed after 500 ms (UART, I2C) or 3 s (USB). Nothing guarantees fairness, so a host that keeps the bulk lock busy back to back can delay a save for as long as it does so. A bulk request that arrives during a flash write (about 100 to 250 ms with the fades) gets the transport's normal busy answer, where it used to wait for the main loop. The spectrum pauses while `STORE.ALL_PARAMS` holds the region (a USB transfer, a chunk session, or up to about 0.5 s for a UART frame at 115200 baud), until a received SET has been applied, and on RP2350 for each flash write. It resumes with a fresh frame for the current channel. Published frames simply age meanwhile (`age_ms` grows) and no stale or partial frame is ever published.
 
 ## Pin Configuration
-*Last updated: 2026-11-18 (every pin decision goes through vendor/vc_pins.c; see "Pin Ownership and Availability"). Previously 2026-07-06*
+*Last updated: 2026-12-02 (default assignments: GPIO 10 no longer the PDM pin). Previously 2026-11-18 (every pin decision goes through vendor/vc_pins.c; see "Pin Ownership and Availability"). Previously 2026-07-06*
 
 The debug UART was removed entirely (stdio_uart off), freeing GPIO 16/17; they
 are no longer reserved and are now the default pins for the UART control
@@ -2544,16 +2637,16 @@ control-interface pins are claimed against every other pin assignment while the
 interface is live; see the External Control Interfaces section.
 
 ### Pin Ownership and Availability
-*Last updated: 2026-11-19 (input blocks: every input holds its pins while its block is on, selected or not). Previously 2026-11-18 (new)*
+*Last updated: 2026-12-02 (PWM output pair, function 13). Previously 2026-12-02 (PDM function row, start check and pin paragraph removed; function 2 retired). Previously 2026-11-19 (input blocks: every input holds its pins while its block is on, selected or not). Previously 2026-11-18 (new)*
 
 Every pin decision in the firmware is made in vendor/vc_pins.c. The SET handlers, the deferred applies of the UART, I2C and DAC mute configs, Control Surfaces, the restore paths and the host availability queries all call the same checks, so a host query cannot disagree with a SET. The design and the wire formats are in `Documentation/Features/pin_availability_query_spec.md`.
 
-**The rule.** A function holds its pins only while it is in use. A function that is switched off keeps its pin as a stored preference that blocks nothing. A pin SET on a function not in use checks validity alone (range, mux, GPOUT, ADC and pairing rules) and accepts a GPIO another function holds. The ownership check runs where the function starts. That is an enable SET (including the input block switches), `OUTPUT.TYPE` to I2S, an `INPUT.SPDIF_RX_COUNT` or `INPUT.I2S_RX_CHANNELS` rise, a clock-mode or clock-pin-mode change that adopts the other pair, and `ROUTE.OUTPUT_ENABLE` on the PDM output. A conflict there answers `VC_ERR_PIN_IN_USE` in the handler, before anything is queued or restarted.
+**The rule.** A function holds its pins only while it is in use. A function that is switched off keeps its pin as a stored preference that blocks nothing. A pin SET on a function not in use checks validity alone (range, mux, GPOUT, ADC and pairing rules) and accepts a GPIO another function holds. The ownership check runs where the function starts. That is an enable SET (including the input block switches), `OUTPUT.TYPE` to I2S or PWM, an `INPUT.SPDIF_RX_COUNT` or `INPUT.I2S_RX_CHANNELS` rise, and a clock-mode or clock-pin-mode change that adopts the other pair. A conflict there answers `VC_ERR_PIN_IN_USE` in the handler, before anything is queued or restarted.
 
 | Function | In use when |
 |---|---|
-| Output slot | Always |
-| PDM | Its matrix output is enabled, or its hardware is still fading out |
+| Output slot (data pin) | Always, while the slot is S/PDIF or I2S |
+| PWM output pair (`PIN_FN_PWM_OUT`, 13) | The slot is PWM or queued to become PWM (left and right pin). Otherwise the right pin is a stored claim that blocks nothing |
 | I2S clock pair | Any slot is I2S or the I2S input block is on, and the clock mode selects this pair |
 | MCK, ADAT TX, ADAT RX, DAC mute | Enabled |
 | S/PDIF input n | The S/PDIF block is on and n is within its count |
@@ -2563,11 +2656,13 @@ Every pin decision in the firmware is made in vendor/vc_pins.c. The SET handlers
 | UART, I2C control | Live |
 | CS binding | Active |
 
-**The claim list.** `pin_state_live()` builds every claim from the live config. Queued output-type, input-source and clock-mode switches count as in use, so nothing can take a pin between a start check and its apply. Hardware still driving or listening on a pin its config has let go of (a dormant clock-mode flip, an ADAT reroute, a PDM fade-out) adds claims of its own. `pin_check()` validates a whole function request and, in claim mode, refuses a pin another function's active claim holds. The two I2S clock pairs are one function, because only one is ever driven and a pair swap releases the old pair first. The ADAT receiver may share the transmitter's pin. Control Surfaces resolves its own family (button sharing, PWM slices) in `cs_pin_status()`.
+**The claim list.** `pin_state_live()` builds every claim from the live config. Queued output-type, input-source and clock-mode switches count as in use, so nothing can take a pin between a start check and its apply. Hardware still driving or listening on a pin its config has let go of (a dormant clock-mode flip, an ADAT reroute) adds claims of its own. `pin_check()` validates a whole function request and, in claim mode, refuses a pin another function's active claim holds. The two I2S clock pairs are one function, because only one is ever driven and a pair swap releases the old pair first. The ADAT receiver may share the transmitter's pin. Control Surfaces resolves its own family (button sharing, PWM slices) in `cs_pin_status()`.
 
 **Host queries.** Each pin SET has an `_AVAIL` GET beside it returning a valid mask (pins the function could ever use) and a free mask (the subset no other function holds now), a function status, flags and the generation counter. `SYS.PIN_CLAIMS` lists every claim, active or stored, sorted by GPIO. `SYS.PIN_STATE` carries the generation, the counts, the GPIO mask and the substitution mask of the last restore. The main loop recomputes a hash of the claim list and the live function statuses at most every 50 ms and raises `NOTIFY_EVT_PIN_MAP_CHANGED` (0x11) when it changes. A GET recomputes it too, so a reply always carries the generation it was computed from.
 
-**PDM pin.** The PDM GPIO is muxed to PIO1, and its PIO direction set to output, only while the modulator runs. The Core 1 start path sets both with the SM stopped, and both stop paths clear them after stopping the SM (RAM-resident register writes in pdm_generator.c). This matters because PDM shares PIO1 with the S/PDIF and I2S receivers on RP2040 and with ADAT on RP2350: a stale PDM output direction on a pin another PIO1 SM listens on would drive it. Boot no longer starts the PDM SM or DMA; the first PDM enable does.
+Pin function 2 (PDM) is retired as a gap in `vc_pins.h` and is never reused. `SYS.PIN_STATE` counts one fewer claim and `SYS.PIN_CLAIMS` is one entry shorter than before 2026-12-02.
+
+**PWM pairs (2026-12-02).** `PIN_FN_PWM_OUT` (13) is indexed by output slot, role 0 the left pin and role 1 the right. The slot's data pin and its PWM pair belong to the one slot, so they never conflict with each other, and while a switch between them is queued the slot holds both. Validity requires an A/B pair of one slice (`audio_pwm_pin_pair_slice()`) that is not `SOFT_VCXO_PWM_SLICE`. A PWM slot owns its whole slice: `pin_pwm_slice_conflicts()` refuses another PWM slot or a Control Surfaces `LED_PWM` / `AUX_PWM` binding on it, and Control Surfaces calls the same check for its PWM types (`CS_STATUS_PWM_CONFLICT`). `OUTPUT.PWM_PIN_AVAIL` returns the two-role availability reply (40 bytes). Every slot now lists two claims (its data pin or PWM pair, and its stored right pin), and a queued PWM switch one more, so `PIN_CLAIMS_STEADY_MAX` is 51 on RP2040 and 60 on RP2350 and `PIN_STATE_MAX_CLAIMS` 85 and 96.
 
 ### Default Assignments
 
@@ -2579,7 +2674,6 @@ Every pin decision in the firmware is made in vendor/vc_pins.c. The SET handlers
 | 7 | S/PDIF 2 | Outputs 3-4 |
 | 8 | S/PDIF 3 | Outputs 5-6 |
 | 9 | S/PDIF 4 | Outputs 7-8 |
-| 10 | PDM Sub | Output 9 |
 | 12 | ADAT bulk output (when enabled) | Outputs 1-8 mirror |
 | 16 | UART control TX (default; disabled until enabled over USB) | Control |
 | 17 | UART control RX (default) | Control |
@@ -2593,7 +2687,6 @@ Every pin decision in the firmware is made in vendor/vc_pins.c. The SET handlers
 |------|----------|--------|
 | 6 | S/PDIF 1 | Outputs 1-2 |
 | 7 | S/PDIF 2 | Outputs 3-4 |
-| 10 | PDM Sub | Output 5 |
 | 16 | UART control TX (default; disabled until enabled over USB) | Control |
 | 17 | UART control RX (default) | Control |
 | 18 | I2C control SDA (default; disabled until enabled over USB) | Control |
@@ -2601,70 +2694,70 @@ Every pin decision in the firmware is made in vendor/vc_pins.c. The SET handlers
 | 25 | LED | Heartbeat |
 
 ### Runtime Reconfiguration
-*Last updated: 2026-11-16 (pin commands named by paged command, results as `VC_*` codes). Previously 2026-10-10 (slot re-inits align every output clock to the locked servo's divider before the synchronized restart; restores and boot move pins through one coordinated output transition; PDM hold handshake; PDM pin change keeps the live rate; 2026-07-15: universal PIN_RESET_TO_DEFAULT 0xFF escape hatch across every single-pin SET command)*
+*Last updated: 2026-12-02 (PWM slots: refused moves restore and notify both pins; `PIN_R` 0xFF). Previously 2026-12-02 (PWM slots: right pin, ramp before a move, pins compared in restores). Previously 2026-12-02 (PDM pin path, hold handshake and transition steps removed). Previously 2026-11-16 (pin commands named by paged command, results as `VC_*` codes). Previously 2026-10-10 (slot re-inits align every output clock to the locked servo's divider before the synchronized restart; restores and boot move pins through one coordinated output transition; PDM hold handshake; PDM pin change keeps the live rate; 2026-07-15: universal PIN_RESET_TO_DEFAULT 0xFF escape hatch across every single-pin SET command)*
 
 Vendor command `OUTPUT.PIN`, addressed by pin output in `wValue`, with the GPIO as the 1-byte payload. A refused pin STALLs on USB, and the reason (`VC_ERR_PIN_INVALID`, `VC_ERR_PIN_IN_USE`, `VC_ERR_STATE`) is in `SYS.LAST_RESULT`.
 
-**Constraints:** Valid GPIO range, not reserved (23-25 power/LED; GPIO 16/17 are no longer reserved now that the debug UART is gone), and not claimed by any other function in use (see "Pin Ownership and Availability"). A stopped PDM accepts any valid GPIO.
+**Constraints:** Valid GPIO range, not reserved (23-25 power/LED; GPIO 16/17 are no longer reserved now that the debug UART is gone), and not claimed by any other function in use (see "Pin Ownership and Availability").
 
-**Reset-to-default escape hatch (`PIN_RESET_TO_DEFAULT`, 0xFF):** every single-pin SET command maps a pin byte of 0xFF to the platform default for the addressed target before running its normal validation chain, so a reset can still fail (e.g. `VC_ERR_PIN_IN_USE` if the default has been claimed). The commands are `OUTPUT.PIN`, `CLOCK.I2S_BCK_PIN` (per role), `CLOCK.MCK_PIN`, `OUTPUT.ADAT_TX_PIN`, `INPUT.SPDIF_RX_PIN` (per index), `INPUT.ADAT_RX_PIN` and `INPUT.I2S_RX_PIN` (per pair). 0xFF is not a valid GPIO on either platform, so pin byte 0 always means GPIO 0. The ADAT output pin once treated 0 as "reset to default 12"; that is gone. ADAT input has no free default GPIO, so its "default" is unset: 0xFF clears the pin (only while the input is disabled, since an enabled input with no pin would be unselectable). The persistence layers are unchanged: flash/bulk zero-fill "0 = default/absent" decoding is a migration artifact of zero-filled struct tails, not a wire semantic of the SET commands.
+**Reset-to-default escape hatch (`PIN_RESET_TO_DEFAULT`, 0xFF):** every single-pin SET command maps a pin byte of 0xFF to the platform default for the addressed target before running its normal validation chain, so a reset can still fail (e.g. `VC_ERR_PIN_IN_USE` if the default has been claimed). The commands are `OUTPUT.PIN`, `OUTPUT.PIN_R` (0xFF restores the left pin's slice partner), `CLOCK.I2S_BCK_PIN` (per role), `CLOCK.MCK_PIN`, `OUTPUT.ADAT_TX_PIN`, `INPUT.SPDIF_RX_PIN` (per index), `INPUT.ADAT_RX_PIN` and `INPUT.I2S_RX_PIN` (per pair). 0xFF is not a valid GPIO on either platform, so pin byte 0 always means GPIO 0. The ADAT output pin once treated 0 as "reset to default 12"; that is gone. ADAT input has no free default GPIO, so its "default" is unset: 0xFF clears the pin (only while the input is disabled, since an enabled input with no pin would be unselectable). The persistence layers are unchanged: flash/bulk zero-fill "0 = default/absent" decoding is a migration artifact of zero-filled struct tails, not a wire semantic of the SET commands.
 
 **S/PDIF and I2S slots:** Deferred to the main loop, not applied in the vendor handler. `OUTPUT.PIN` writes the target into `output_pins[out_idx]` (RAM-only, like `spdif_rx_pin`) and sets a bit in `output_pin_change_mask`; the main-loop gate (shared `pipeline_reset_ready()` hold) then runs `process_pin_changes(mask)`. That helper mirrors `process_type_switches`: `prepare_pipeline_reset()` (soft mute + Core 1 fence + DAC hardware-mute assert) → suspend SPDIF RX if running → `drain_and_disable_outputs()` → `audio_spdif_change_pin()` / `audio_i2s_change_data_pin()` on each flagged slot while disabled → `complete_pipeline_reset()` for the **synchronized** restart of all slots → restart RX. The synchronized restart is the point: a moved slot re-enters in phase with the others, preserving the inviolable inter-slot sample alignment. (The prior implementation restarted only the changed slot live in the ISR, which clicked and left that slot phase-misaligned until the next full reset.) `change_pin` masks the channel's DMA IRQ before aborting the DMA so the handler can't start a conflicting transfer during PIO SM reinit, and clears any stale completion flag before unmasking. Back-to-back requests accumulate in the mask and apply in one batch. Persistence follows `output_config_mode`: in with-preset mode the pin travels with the preset (`STORE.PRESET_SAVE` captures it, applied on load); in independent mode it is device-global (`STORE.OUTPUT_CONFIG_SAVE` persists it, applied at boot).
 
-**PDM:** Applied inline (must be disabled first; rebuilds PIO config without muxing the new pin, which Core 1 claims when PDM starts). PDM has no running audio to realign at change time, so it needs no deferral or synchronized restart. The vendor path also refuses while `pdm_hw_is_active()`, i.e. while Core 1 is still fading the sub out after a disable. `pdm_change_pin()` restores the PIO clock at `audio_state.freq` (it hard-coded 48 kHz before 2026-10-10, which left the sub at the wrong rate after a pin change at 44.1 or 96 kHz).
+**PWM slots (2026-12-02):** `OUTPUT.PIN` sets the left pin and `OUTPUT.PIN_R` the right pin, both through `output_pin_change_mask`. The right pin must pair with the left pin whatever the slot's type, and a left pin that breaks the pair drags the right pin to its partner. A right-pin change on a slot not running PWM restarts nothing, and `OUTPUT.PIN_R` 0xFF there always resets to the partner. A PWM pin move refused at apply restores `output_pins` and `output_pins_r` and notifies both. In `process_pin_changes()` a PWM slot whose pins move ramps to 0 % duty first (`pwm_ramp_down_serviced()`), then `audio_pwm_change_pins()` runs while it is disabled and the same `complete_pipeline_reset()` restarts every slot in sync. A PWM slot whose setup had failed retries it there. In restores `process_type_switches()` also compares each PWM slot's two pins, and a PWM slot that leaves PWM or moves ramps down before Pass 1 releases its pins.
 
-**Restores and boot: one coordinated output transition.** Preset load, deleting the active preset, factory reset and bulk SET install a whole output config (`io_config_apply()` / `bulk_params_apply()` only write globals). Each handler ends in `apply_restored_outputs(old_types)`, which runs `process_type_switches()` over every slot. Boot uses the same call after `usb_sound_card_init()` creates every slot as SPDIF on the default pins. `process_type_switches()` compares the live hardware with the config (slot types, I2S clocking, each slot's data pin, the MCK pin and the PDM pin) and returns false without disruption if nothing differs; `apply_restored_outputs()` then moves a stopped PDM's pin, applies the MCK policy (which also re-pins a stopped MCK), and the handler runs its usual completion. A running MCK or sub whose pin moves forces the transition; a stopped one is bookkeeping. When preset delete runs a transition it still calls `complete_flash_write_resume_inputs()`, the input/ADAT half of the flash completion. Otherwise it performs one muted transition, in this order.
+**Restores and boot: one coordinated output transition.** Preset load, deleting the active preset, factory reset and bulk SET install a whole output config (`io_config_apply()` / `bulk_params_apply()` only write globals). Each handler ends in `apply_restored_outputs(old_types)`, which runs `process_type_switches()` over every slot. Boot uses the same call after `usb_sound_card_init()` creates every slot as SPDIF on the default pins. `process_type_switches()` compares the live hardware with the config (slot types, I2S clocking, each slot's data pin and the MCK pin) and returns false without disruption if nothing differs; `apply_restored_outputs()` then applies the MCK policy (which also re-pins a stopped MCK), and the handler runs its usual completion. A running MCK whose pin moves forces the transition; a stopped one is bookkeeping. When preset delete runs a transition it still calls `complete_flash_write_resume_inputs()`, the input/ADAT half of the flash completion. Otherwise it performs one muted transition, in this order.
 
-1. Settle to silence. If the PDM pin moves, `pdm_hold_hw()` raises a hold and waits for Core 1 to acknowledge that the PDM SM/DMA are stopped (its normal fade-out, bounded by `PDM_HOLD_TIMEOUT_US`). This happens before the USB IRQ is masked.
+1. Settle to silence, before the USB IRQ is masked.
 2. Mask the USB and output DMA IRQs, suspend SPDIF RX and I2S input, quiesce every slot.
 3. Release every outgoing pin: ADAT output's pin if the config moves or disables it, each slot's old data pin if it moves, and the BCK/LRCLK pair of an I2S clock master unless the new master keeps the same pair.
 4. Tear down every instance that will be rebuilt: same-type I2S slots whose clocking changes, then slots whose type changes (Pass 1). The library teardowns release their own data pin (and, for the last I2S instance, the clock pair), so they belong to the release stage too.
-5. Move the single-owner pins: MCK (`audio_i2s_mck_apply_state(pin, false, ...)` releases the old pin and records the new) and PDM (`pdm_change_pin()` while held).
+5. Move the single-owner pin: MCK (`audio_i2s_mck_apply_state(pin, false, ...)` releases the old pin and records the new).
 6. Claim: set up new types and rebuilt I2S clocking on `output_pins[]` (Pass 2); same-type slots whose pin moved use `audio_spdif_attach_pin()` / `audio_i2s_attach_data_pin()`, which claim the new pin without releasing the old.
-7. MCK policy through `apply_mck_policy()` (on only when not slave-clocked, any I2S output or input is in use and MCK is enabled; the no-transition path applies the same rule), then `complete_pipeline_reset()` puts every slot on one divider (a locked input servo's trim, else nominal; see "Output Clock Restore") and restarts every slot in sync (ADAT resyncs onto its configured pin), release the PDM hold, restore IRQs, restart the inputs.
+7. MCK policy through `apply_mck_policy()` (on only when not slave-clocked, any I2S output or input is in use and MCK is enabled; the no-transition path applies the same rule), then `complete_pipeline_reset()` puts every slot on one divider (a locked input servo's trim, else nominal; see "Output Clock Restore") and restarts every slot in sync (ADAT resyncs onto its configured pin), restore IRQs, restart the inputs.
 
-Releasing every outgoing pin before claiming any incoming one is what makes pin swaps safe. That covers two outputs exchanging pins, an output moving onto a pin MCK, PDM or ADAT leaves, and the reverse. Every release also checks that the pad is still muxed to the releasing owner (`release_slot_gpio()`, the library's `spdif_release_pin()` / `i2s_release_pin()`, MCK disable, `pdm_change_pin()`, and ADAT's existing `adat_release_pin()`), so a claim made before the transition by something outside it is never taken back. The bulk SET's DAC hardware-mute claim inside `bulk_params_apply()` is one example. Boot runs its transition before `dac_hw_mute_init()` for the same reason. The previous handler tails moved only slots whose type changed, so a same-type slot stayed on its old GPIO until reboot, and boot moved SPDIF pins one at a time with `audio_spdif_change_pin()`, whose release of each old pin could disconnect a slot that had just moved onto it. The vendor single-pin command keeps its own `process_pin_changes()` path; its validation forbids pins another output owns, so it cannot produce a swap.
+Releasing every outgoing pin before claiming any incoming one is what makes pin swaps safe. That covers two outputs exchanging pins, an output moving onto a pin MCK or ADAT leaves, and the reverse. Every release also checks that the pad is still muxed to the releasing owner (`release_slot_gpio()`, the library's `spdif_release_pin()` / `i2s_release_pin()`, MCK disable, and ADAT's existing `adat_release_pin()`), so a claim made before the transition by something outside it is never taken back. The bulk SET's DAC hardware-mute claim inside `bulk_params_apply()` is one example. Boot runs its transition before `dac_hw_mute_init()` for the same reason. The previous handler tails moved only slots whose type changed, so a same-type slot stayed on its old GPIO until reboot, and boot moved SPDIF pins one at a time with `audio_spdif_change_pin()`, whose release of each old pin could disconnect a slot that had just moved onto it. The vendor single-pin command keeps its own `process_pin_changes()` path; its validation forbids pins another output owns, so it cannot produce a swap.
 
-**PDM hold handshake.** `pdm_hold_hw()` stores `pdm_hold`, issues a barrier and waits for `pdm_hw_active` to clear. Core 1 runs the PDM hardware only while `pdm_enabled && !pdm_hold`; before restarting the hardware it stores `pdm_hw_active`, barriers, and backs off if `pdm_hold` is set, so the two cores can never both believe they own the SM/DMA. Core 1 clears `pdm_hw_active` after stopping the SM and aborting DMA. `pdm_release_hw()` drops the hold, and Core 1 restarts through its normal re-anchored enable path if PDM is still enabled.
 
 ### Restore Order in `io_config_apply()` and `bulk_params_apply()`
-*Last updated: 2026-11-19 (input blocks: the selected and live sources are admitted before validation; S/PDIF clashes cut the count; I2S switches off as one unit). Previously 2026-11-18 (one proposed pin config validated as a unit; the install order no longer matters for validation)*
+*Last updated: 2026-12-02 (PDM no longer an enable-flag function). Previously 2026-11-19 (input blocks: the selected and live sources are admitted before validation; S/PDIF clashes cut the count; I2S switches off as one unit). Previously 2026-11-18 (one proposed pin config validated as a unit; the install order no longer matters for validation)*
 
 `io_config_apply()` (flash_storage.c) installs a stored `FlashOutputConfig` at boot and on preset loads. `bulk_params_apply()` (bulk_params.c) does the same for a pushed `WireBulkParams`. Both build one proposed `PinConfig` from the incoming fields, with absent fields (0, or a +1 encoding of 0) taken from the live config, and hand it to `pin_restore_apply()` (vendor/vc_pins.c). That call validates the whole proposal with `pin_config_validate()`, installs it with `pin_config_install()`, and only then do the callers apply the non-pin fields (MCK multiplier, I2S rate, clock modes). Nothing is judged against a half-installed state, so the old ordering hazards are gone. Before this, each check compared a pin against whatever happened to be live at that moment, which at boot was the compile-time default.
 
-The validator walks the functions in a fixed priority order (spec section 7.4). Each one in use claims its pins against the claims already accepted. A function that is not in use is judged on validity alone and never conflicts. On a failure, a function with an enable flag (PDM, MCK, ADAT TX and RX, the DAC mute) keeps its pin as a stored preference and is switched off. A function with no off state (output slots, the I2S clock pair while the outputs use it) tries the platform default, then the base value. If neither claims, the whole pin section falls back to the base, which is the live config at run time and the factory set at boot.
+The validator walks the functions in a fixed priority order (spec section 7.4). Each one in use claims its pins against the claims already accepted. A function that is not in use is judged on validity alone and never conflicts. On a failure, a function with an enable flag (MCK, ADAT TX and RX, the DAC mute) keeps its pin as a stored preference and is switched off. A function with no off state (output slots, the I2S clock pair while the outputs use it) tries the platform default, then the base value. If neither claims, the whole pin section falls back to the base, which is the live config at run time and the factory set at boot.
 
 The input blocks follow the same rule. Before validation the callers turn on the block of the selected source and of the live source (`pin_config_admit_source()`), so a restored config never selects an input whose block is off. S/PDIF inputs claim in ascending order, and the first one that cannot claim cuts the count below it. Input 1 failing switches the block off. The I2S block claims its clock pair and counted data pins as one unit and switches off whole if any fails, keeping its channel count. An input the device is listening to (at boot, the one it is about to start) cannot be cut or switched off. For S/PDIF that covers every input up to it, and those inputs claim before the I2S block. A kept input's pins try their default and then the base pin, and only a failure after that abandons the restore to the base. A proposed source whose block a clash removed reverts to the base source and sets `source_reverted`.
 
 Claims the restore does not carry come first. At run time those are the live UART and I2C control interfaces (the self-lockout guard), live Control Surfaces bindings, and the DAC mute on the flash path. At boot nothing else is up yet, so the stored audio pins win. The DAC mute boot init and the control interfaces are then judged against them, and a clash leaves that function off.
 
-In INDEPENDENT output-config mode a runtime preset load carries no IO pins. It still runs the validator with `PIN_VALIDATE_FIXED_PINS`, so the preset's PDM enable and input source must claim their pins, and no pin is moved.
+In INDEPENDENT output-config mode a runtime preset load carries no IO pins. It still runs the validator with `PIN_VALIDATE_FIXED_PINS`, so the preset's input source must claim its pins, and no pin is moved.
 
 `pin_config_install()` writes only globals and the deferred hot-swap and restart flags. The audio hardware is rebuilt later in the normal pipeline-reset bracket, which releases every outgoing pin before it claims any, so the install order has no effect on slot timing. An unchanged ADAT config is not rewritten, so a no-op restore never restarts ADAT. `SYS.PIN_STATE` reports which functions the last restore substituted or switched off.
 
 ---
 
 ## Core 1 Architecture
-*Last updated: 2026-11-16 (mutual exclusion enforced by `ROUTE.OUTPUT_ENABLE`). Previously 2026-02-15*
+*Last updated: 2026-12-02 (PWM load no longer enforced). Previously 2026-12-02 (pump time box, priority 0xC0). Previously 2026-12-02 (the PWM pump interrupt runs on Core 1 in every mode; `core1_worker_launch`). Previously 2026-12-02 (PDM mode removed: Core 1 is IDLE or EQ_WORKER, code in `core1_worker.c`, no enable exclusion). Previously 2026-11-16 (mutual exclusion enforced by `ROUTE.OUTPUT_ENABLE`). Previously 2026-02-15*
 
 ### Operating Modes
 
 ```c
 typedef enum {
     CORE1_MODE_IDLE      = 0,
-    CORE1_MODE_PDM       = 1,
+    // 1 is retired (the removed PDM mode)
     CORE1_MODE_EQ_WORKER = 2,
 } Core1Mode;
 ```
 
+`core1_worker.c` / `core1_worker.h` hold `core1_mode`, the `core1_eq_work` handshake, the Core 1 load meter, both platforms' `eq_worker_loop` (RAM-resident), `core1_worker_launch()` and `core1_worker_entry()`. The launch (flash-resident, runs once) registers Core 1 as the flash lockout victim and starts the PWM pump, then calls the entry. The entry sets FPSCR FZ/DN on RP2350 and dispatches: the EQ worker in EQ_WORKER mode, `__wfe()` otherwise. `SYS.CORE1_MODE` never reports 1.
+
+**PWM pump in every mode (2026-12-02).** The PWM output pump is a 250 µs timer interrupt on Core 1 (see "PWM Output"). It runs in IDLE and EQ_WORKER alike and preempts the EQ worker, so PWM slots and the Core 1 EQ outputs share the core. Each pass is time-boxed (200 µs per pass, at least 50 µs of thread-mode time between passes). PWM load is not enforced, so an overloaded set plays silence gaps while the EQ worker keeps running (see "PWM Output", Core 1 load). The pump interrupt is RAM-resident and runs at priority 0xC0, below the lockout's SIO FIFO IRQ. The flash lockout can therefore park Core 1 mid-pass, and the FIFOs hold silence meanwhile. *Last updated: 2026-12-02*
+
 ### Mode Selection
 
-Determined at boot and runtime based on output enables:
-- **PDM mode:** PDM sub output (last output) enabled
-- **EQ_WORKER mode:** Any SPDIF output in Core 1 range enabled AND PDM disabled (RP2040: outputs 2-3, RP2350: outputs 2-7)
-- **IDLE:** Neither condition met
+`derive_core1_mode()` sets the mode at boot and after every enable change. It is EQ_WORKER if any output from `CORE1_EQ_FIRST_OUTPUT` to `CORE1_EQ_LAST_OUTPUT` is enabled (outputs 2-7 on RP2350, 2-3 on RP2040), else IDLE.
 
-**Mutual exclusion:** PDM sub and EQ worker outputs cannot coexist on either platform, enforced in the `ROUTE.OUTPUT_ENABLE` SET, which refuses a conflicting enable with `VC_ERR_STATE`. RP2040: outputs 2-3 conflict with PDM. RP2350: outputs 2-7 conflict with PDM.
+**No exclusion.** `ROUTE.OUTPUT_ENABLE` is never refused for a Core 1 reason. `ROUTE.OUTPUT_ENABLE_CONFLICT` is kept for host compatibility and always answers 0. Until 2026-12-02 the PDM sub and the EQ-worker outputs excluded each other.
 
 ### EQ Worker (Both Platforms)
 *Last updated: 2026-12-01 (rows finalized in place on both platforms; `spdif_out[]` removed). Previously 2026-11-21 (RP2350 metering + finalization through the shared output_pairs_meter_finalize()). Previously 2026-07-13 (RP2350 slot finalization mode selected per packet via core1_eq_work.finalize_s24)*
@@ -2708,24 +2801,20 @@ Uses `__dmb()` memory barriers + `__sev()` / `__wfe()` for low-latency synchroni
 - RP2350: float pipeline, block-based hybrid SVF/biquad EQ via `dsp_process_channel_block()` (single-precision)
 - RP2040: int32_t Q28 pipeline, **block-based** EQ via `dsp_process_channel_block()` (assembly in `dsp_process_rp2040.S`)
 
-### PDM Mode (Both Platforms)
-
-Core 1 runs sigma-delta modulation loop, popping samples from ring buffer and writing PDM bitstream to DMA buffer.
-
 ### CPU Load Tracking
-*Last updated: 2026-11-30 (core 0 adds the AC-3 / DTS decode share). Previously 2026-04-12*
+*Last updated: 2026-12-02 (Core 1 load includes the PWM pump). Previously 2026-12-02 (Core 1 meter in `core1_worker.c`; PDM meter gone). Previously 2026-11-30 (core 0 adds the AC-3 / DTS decode share). Previously 2026-04-12*
 
 - Budget-based metering: `load = busy_us / (sample_count / sample_rate)`, reported as EMA (7/8 retention) via `global_status.cpu0_load` / `cpu1_load`
 - Immune to bursty calling patterns (SPDIF RX DMA delivers 192-sample blocks every ~4ms; previous idle-time approach clamped inter-block gaps to zero → permanent 100%)
 - Core 0: measured in `process_input_block()` (`audio_pipeline.c`). On RP2350 the published `cpu0_load` is that EMA plus `spdif_decode_cpu_pct`, the AC-3 / DTS decode busy percent of the last 1 s window, clamped to 100 (2026-11-30). The decode runs on the main loop outside the packet meter, so without the sum a decoding unit read about 5 % while the decode cost about 12 %. Every reader (`SYS.SYSTEM_STATUS`, `MEAS.LEVELS`, the Control Surfaces `CPU_LOAD` noun) gets the sum, because it is added where `cpu0_load` is written. The share is 0 whenever nothing decodes, and `bs_reset()` also zeroes the published value when it drops a non-zero share, so a stopped or unlocked receiver with no packets left to republish cannot keep it. RP2040 is unchanged. Nothing in the firmware takes a decision from `cpu0_load`: it is only reported, and the `CPU_LOAD` noun is read-only (a user binding may display it or light an indicator from it, and now sees the sum)
-- Core 1 EQ worker: same budget approach using `audio_state.freq` (`pdm_generator.c`)
-- Core 1 PDM: accumulates active_us over 48-sample windows (already budget-based)
+- Core 1 EQ worker: same budget approach using `audio_state.freq` (`core1_worker.c`). Busy time is the packet's wall time plus the PWM pump time spent while Core 1 waited for the packet (pump time inside the packet is already in its wall time), from `audio_pwm_pump_busy_us()` deltas (2026-12-02)
+- Core 1 IDLE: `cpu1_load` is the PWM pump's share of wall time over 100 ms windows (`CORE1_IDLE_METER_US`), 0 with no PWM slot running (2026-12-02)
 - Metering reset (`pipeline_reset_cpu_metering()`) called on: USB audio gap detection, input source switch away from SPDIF, and SPDIF lock loss
 
 ---
 
 ## RP2040 vs RP2350 Comparison
-*Last updated: 2026-12-01 (Hardware table: `.data` and free-heap rows after the USB packet ring slots moved into the input capture arena). Previously 2026-12-01 (Hardware table: free-heap row notes the dropped `.heap` reservation). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the input servo tick path moved to flash). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after `notify.c` moved to flash). Previously 2026-12-01 (Hardware table: slot staging, silent slot, `.data` and free-heap rows after slot staging was removed). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the double library moved to flash). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the analyser buffer moved into the transient region). Previously 2026-12-01 (Hardware table: free-heap row after the transient region; `.data` unchanged by it). Previously 2026-12-01 (Delay Lines table: packed 24-bit storage; Hardware table: `.data` and free-heap rows after it). Previously 2026-11-30 (Hardware table: RP2350 free heap after the decode floor). Previously 2026-11-30 (ac3-dts-decode merge: Hardware table `.data`, budget and free-heap rows re-measured, RP2350 `DATA_BUDGET` 111,616 B, wire/slot row V37/V44, vendor command count, AC-3 and DTS rows renamed to paged commands). Previously 2026-11-27 (EQ cascade structure row: out-of-line pair runs; Hardware table: RP2350 `.data` after the EQ pair runs). Previously 2026-11-23 (spatializer: DSP Processing row; Hardware table: `.data` budgets raised, vendor command counts brought to the page map's totals). Previously 2026-11-22 (Hardware table: vendor command count after upmixer v2). Previously 2026-11-22 (Hardware table: RP2350 `.data` and vendor command count after upmixer routing; DSP Processing table: upmixer row). Previously 2026-11-22 (Hardware table: RP2350 `.data` after the matrix and FX kernel work; DSP Processing table: RP2350 loudness and psybass kernels). Previously 2026-11-21 (Hardware table: silent I2S slot fast path row; RP2350 `.data` after output metering moved into `output_pairs_meter_finalize()`). Previously 2026-11-20 (Hardware table: RP2350 `.data` and free heap after the upmixer surround rework; spectrum analyser row: float kernel unscaled; Hardware table: free-heap row after the loudness table removal; slot rings 4 KB each). Previously 2026-11-19 (Hardware table: `.data` rows after the EQ kernel rewrite). Previously 2026-11-18 (Hardware table: pin claims row). Previously 2026-11-16 (Hardware table: `.data` and free-heap rows at the 1.1.7 beta 1 figures, vendor command count row). Previously 2026-11-15 (Hardware table: VREG is 1.15 V on both, output latency row adds the 1 ms option; DSP Processing table: EQ channels 7/17, input EQ row renamed from master). Previously 2026-11-02 (Control Surfaces nouns row: caps v22, 81 nouns). Previously 2026-10-26 (Control Surfaces nouns row: caps v21, 80 nouns). Previously 2026-10-23 (DSP Processing table: sample full scale and metering row; Hardware table: slot rings halved to 8 KB, output latency row). Previously 2026-10-17 (Hardware table: USB input bit depth and AS alt rows add alt 6 = 4ch/24-bit). Previously, 2026-10-11 (Hardware table: RAM rows re-measured after the SPDIF RX overhaul merge, slot ring row). Previously, 2026-10-10 (Volume leveller row: safety limiter; Delay Lines table: RP2040 ring is 1024 samples, cap is ring size minus one; 2026-09-28: Control Surfaces nouns row: caps v20, 79 nouns; tube preamp row: drive -30..+24 dB, RP2040 shifted domains, kernel 1,196 B; 2026-09-22: output limiter row; wire/slot row V32/V39; 2026-09-20: tube preamp row: damping-factor output stage replaces the transformer stage, RP2040 bell clamps and multiply count; 2026-09-19: tube preamp row: RP2040 shaper-output clamp and kernel size 1,212 B; current .data and free-RAM figures; 2026-09-18: tube preamp row: RP2040 operand-sum headroom rule, multiply count and kernel size; wire/slot row V31/V38; 2026-09-12: 6th-order bass bands and RAM cost; continuous bass bank, V3 and RAM costs; spectrum analyser row: FFT ceiling lowered to 1024 points, RAM cost revised; 2026-09-07: LF FFT replaced by continuous bank, protocol V2 and RAM cost; 2026-09-04: subharm row: new parameters and per-output sub meter; wire/slot row V30/V37). Previously, on the ac3-dts-decode branch, 2026-11-29 (Hardware table: DTS core row, RP2040 detects and mutes raw DTS CD; union and RAM kernel sizes re-measured after the audit round). Previously 2026-11-29 (Hardware table: AC-3 row, decoder BSS 11.7 KB and RAM kernels 3.3 KB after the in-place block decode and the 256-point IMDCT moving to flash).*
+*Last updated: 2026-12-02 (PWM output and Core 1 Usage pump rows: load no longer enforced). Previously 2026-12-02 (PWM fix phase: 3 ms floor in the PWM output row; pump priority, time box and kernel costs in the Core 1 Usage row). Previously 2026-12-02 (PWM output: Hardware table PWM slot, pin claims, `.data`, free heap and vendor command rows; DSP Processing output-slot row; Core 1 Usage pump row; DMA slot row). Previously 2026-12-02 (PDM sub removed: output, channel, delay-line and meter counts, Core 1 Usage, DMA, wire/slot/directory row V38/V45/V28, `.data`, free heap and vendor command count). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the USB packet ring slots moved into the input capture arena). Previously 2026-12-01 (Hardware table: free-heap row notes the dropped `.heap` reservation). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the input servo tick path moved to flash). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after `notify.c` moved to flash). Previously 2026-12-01 (Hardware table: slot staging, silent slot, `.data` and free-heap rows after slot staging was removed). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the double library moved to flash). Previously 2026-12-01 (Hardware table: `.data` and free-heap rows after the analyser buffer moved into the transient region). Previously 2026-12-01 (Hardware table: free-heap row after the transient region; `.data` unchanged by it). Previously 2026-12-01 (Delay Lines table: packed 24-bit storage; Hardware table: `.data` and free-heap rows after it). Previously 2026-11-30 (Hardware table: RP2350 free heap after the decode floor). Previously 2026-11-30 (ac3-dts-decode merge: Hardware table `.data`, budget and free-heap rows re-measured, RP2350 `DATA_BUDGET` 111,616 B, wire/slot row V37/V44, vendor command count, AC-3 and DTS rows renamed to paged commands). Previously 2026-11-27 (EQ cascade structure row: out-of-line pair runs; Hardware table: RP2350 `.data` after the EQ pair runs). Previously 2026-11-23 (spatializer: DSP Processing row; Hardware table: `.data` budgets raised, vendor command counts brought to the page map's totals). Previously 2026-11-22 (Hardware table: vendor command count after upmixer v2). Previously 2026-11-22 (Hardware table: RP2350 `.data` and vendor command count after upmixer routing; DSP Processing table: upmixer row). Previously 2026-11-22 (Hardware table: RP2350 `.data` after the matrix and FX kernel work; DSP Processing table: RP2350 loudness and psybass kernels). Previously 2026-11-21 (Hardware table: silent I2S slot fast path row; RP2350 `.data` after output metering moved into `output_pairs_meter_finalize()`). Previously 2026-11-20 (Hardware table: RP2350 `.data` and free heap after the upmixer surround rework; spectrum analyser row: float kernel unscaled; Hardware table: free-heap row after the loudness table removal; slot rings 4 KB each). Previously 2026-11-19 (Hardware table: `.data` rows after the EQ kernel rewrite). Previously 2026-11-18 (Hardware table: pin claims row). Previously 2026-11-16 (Hardware table: `.data` and free-heap rows at the 1.1.7 beta 1 figures, vendor command count row). Previously 2026-11-15 (Hardware table: VREG is 1.15 V on both, output latency row adds the 1 ms option; DSP Processing table: EQ channels 7/17, input EQ row renamed from master). Previously 2026-11-02 (Control Surfaces nouns row: caps v22, 81 nouns). Previously 2026-10-26 (Control Surfaces nouns row: caps v21, 80 nouns). Previously 2026-10-23 (DSP Processing table: sample full scale and metering row; Hardware table: slot rings halved to 8 KB, output latency row). Previously 2026-10-17 (Hardware table: USB input bit depth and AS alt rows add alt 6 = 4ch/24-bit). Previously, 2026-10-11 (Hardware table: RAM rows re-measured after the SPDIF RX overhaul merge, slot ring row). Previously, 2026-10-10 (Volume leveller row: safety limiter; Delay Lines table: RP2040 ring is 1024 samples, cap is ring size minus one; 2026-09-28: Control Surfaces nouns row: caps v20, 79 nouns; tube preamp row: drive -30..+24 dB, RP2040 shifted domains, kernel 1,196 B; 2026-09-22: output limiter row; wire/slot row V32/V39; 2026-09-20: tube preamp row: damping-factor output stage replaces the transformer stage, RP2040 bell clamps and multiply count; 2026-09-19: tube preamp row: RP2040 shaper-output clamp and kernel size 1,212 B; current .data and free-RAM figures; 2026-09-18: tube preamp row: RP2040 operand-sum headroom rule, multiply count and kernel size; wire/slot row V31/V38; 2026-09-12: 6th-order bass bands and RAM cost; continuous bass bank, V3 and RAM costs; spectrum analyser row: FFT ceiling lowered to 1024 points, RAM cost revised; 2026-09-07: LF FFT replaced by continuous bank, protocol V2 and RAM cost; 2026-09-04: subharm row: new parameters and per-output sub meter; wire/slot row V30/V37). Previously, on the ac3-dts-decode branch, 2026-11-29 (Hardware table: DTS core row, RP2040 detects and mutes raw DTS CD; union and RAM kernel sizes re-measured after the audit round). Previously 2026-11-29 (Hardware table: AC-3 row, decoder BSS 11.7 KB and RAM kernels 3.3 KB after the in-place block decode and the 256-point IMDCT moving to flash).*
 
 ### Hardware
 
@@ -2737,14 +2826,15 @@ Core 1 runs sigma-delta modulation loop, popping samples from ring buffer and wr
 | DCP | N/A | Double-precision coprocessor |
 | VREG | 1.15 V (`main.c`, set before the 307.2 MHz clock) | 1.15 V (identical) |
 | UART + I2C external control | Yes (identical) | Yes (identical) |
-| Pin claims, worst case (`SYS.PIN_CLAIMS`) | 50 claims, 208 B reply | 57 claims, 236 B reply (ADAT and three more I2S RX pairs) |
+| Pin claims, worst case (`SYS.PIN_CLAIMS`) | 51 claims, 212 B reply (2026-12-02: each slot lists its data pin or PWM pair and its stored right pin; 49 before, 50 with PDM) | 60 claims, 248 B reply (ADAT and three more I2S RX pairs; 56 before 2026-12-02) |
+| PWM output (2026-12-02) | Either slot; 2 KB pulse FIFO each (4 KB static), slice 7 excluded (soft VCXO) | Any of the 4 slots; 2 KB pulse FIFO each (8 KB static), slice 8 excluded (soft VCXO). Both platforms: any level on any PWM slot, Core 1 load not enforced (an overloaded set plays silence gaps, see "Core 1 load"), phase-correct slice at K x 2 x TOP = the base divider, Core 1 pump every 250 µs, Low / Medium / High per slot, latency floor 3 ms, not hardware-tested (see "PWM Output") |
 | Control Surfaces nouns (caps v22) | 81 in table, `ADAT_ACTIVE` + the 6 upmixer nouns unusable (empty action mask) | 81, all usable |
 | Control Surfaces IR sub-slots | 16 (`CS_MAX_IR_COMMANDS`) | 16 (identical) |
 | Binary type | `default` (XIP) | `default` (XIP) |
 | Cold code location (control paths, storage, coeff design, init) | Flash XIP | Flash XIP |
-| RAM code+rodata+data (.data) | 60,196 B of the 77,312 B budget (2026-12-01, USB ring slots moved into the input capture arena: -2,384 B; previously 62,580 B on 2026-12-01, input servo tick path moved to flash: -2,944 B; previously 65,524 B on 2026-12-01, `notify.c` moved to flash: -2,912 B; previously 68,436 B on 2026-12-01, slot staging removed: -192 B; previously 68,628 B on 2026-12-01, double library and `powf` moved to flash: -3,808 B; previously 72,436 B on 2026-12-01, analyser eviction handshake in `rta_tap()` and `rta_packet_begin()`: +64 B; previously 72,372 B on 2026-12-01, packed delay lines: +288 B for `delay24_apply()`; previously 72,084 B on 2026-11-30, ac3-dts-decode merge: +816 B for the IEC 61937 detector in the RAM poll; previously 71,268 B; 75,268 B on 2026-11-23, spatializer, budget raised 4.5 KB from 72,704 B) | 96,816 B of the 111,616 B budget (2026-12-01, USB ring slots moved into the input capture arena: -3,160 B; previously 99,976 B on 2026-12-01, input servo tick path moved to flash: -3,072 B; previously 103,048 B on 2026-12-01, `notify.c` moved to flash: -3,152 B; previously 106,200 B on 2026-12-01, slot staging removed: -104 B; previously 106,304 B on 2026-12-01, double library and `powf` moved to flash: -4,464 B; previously 110,768 B on 2026-12-01, analyser eviction handshake: +40 B; previously 110,728 B on 2026-12-01, packed delay lines: -584 B, the cloned copy of `output_pairs_meter_finalize()` is gone; 111,312 B after the decoder hot-path work on 2026-11-30; previously 109,080 B on 2026-11-30, ac3-dts-decode merge: +9,336 B of AC-3 and DTS RAM kernels, capture paths and detector; budget raised 6,144 B from 105,472 B; previously 99,744 B on 2026-11-27, EQ pair runs; 103,976 B on 2026-11-23, spatializer, budget raised 3 KB from 102,400 B) |
-| Free heap (`__HeapLimit - end`; nothing allocates at runtime and no `.heap` is reserved since 2026-12-01) | 97,260 B (2026-12-01, USB ring slots in the input capture arena; previously 94,888 B on 2026-12-01, input servo tick path moved to flash; previously 91,944 B on 2026-12-01, `notify.c` moved to flash; previously 89,032 B on 2026-12-01, slot staging removed; previously 85,764 B on 2026-12-01, double library and `powf` moved to flash; previously 81,964 B on 2026-12-01, analyser capture buffer in the transient region's tail; previously 79,988 B on 2026-12-01, transient region: `bulk_param_buf` and the flash stage share 6,400 B; previously 75,872 B on 2026-12-01, packed delay lines: 5,120 B less `.bss`; previously 71,008 B on 2026-11-30, ac3-dts-decode merge; 71,840 B before it; 70,948 B on 2026-11-20) | 156,000 B (2026-12-01, USB ring slots in the input capture arena; previously 152,832 B on 2026-12-01, input servo tick path moved to flash; previously 149,760 B on 2026-12-01, `notify.c` moved to flash; previously 146,592 B on 2026-12-01, slot staging removed; previously 140,340 B on 2026-12-01, double library and `powf` moved to flash; previously 135,960 B on 2026-12-01, analyser capture buffer in the transient region's tail; previously 131,900 B on 2026-12-01, transient region: `bulk_param_buf` and the flash stage share 6,656 B; previously 123,976 B on 2026-12-01, packed delay lines: 18,432 B less `.bss`; previously 113,400 B on 2026-11-30, decode floor: 4 B of `.bss`; 113,404 B after the ac3-dts-decode merge: the 12,656 B `CodecDecoder` union and the RAM kernels; 136,752 B before it; 136,332 B on 2026-11-20, after the upmixer surround rework, where most of the 8 KB drop was `.bss` alignment padding after `.data` crossed a boundary) |
-| Vendor commands (release build) | 207 in 12 pages (2026-11-30, after the ac3-dts-decode merge added `INPUT.SPDIF_RX_BITSTREAM_STATUS` and `INPUT.DECODE_CONFIG`; the page map's totals, 258 with `DIAG` in the registry since the DTS profiler on 2026-11-30). The 31 RP2350-only commands (ADAT RX and TX, upmixer) are not built and answer `VC_ERR_UNKNOWN`. Previously 203 (2026-11-23) | 238 in 12 pages (2026-11-30; previously 234 on 2026-11-23). Both platforms: the 20 `DIAG` commands exist only in bench builds that set their flag (6 of them `DSPI_WIRECAP`, whose capture buffer is 96 KB on RP2350 and 16 KB on RP2040; 5 of them `DSPI_AC3_BENCH`, RP2350, the DTS stage profiler added 2026-11-30) |
+| RAM code+rodata+data (.data) | 63,024 B of the 77,312 B budget (2026-12-02, PWM output: +5,804 B; previously 57,220 B on 2026-12-02, PDM removed: -2,976 B; previously 60,196 B on 2026-12-01, USB ring slots moved into the input capture arena: -2,384 B; previously 62,580 B on 2026-12-01, input servo tick path moved to flash: -2,944 B; previously 65,524 B on 2026-12-01, `notify.c` moved to flash: -2,912 B; previously 68,436 B on 2026-12-01, slot staging removed: -192 B; previously 68,628 B on 2026-12-01, double library and `powf` moved to flash: -3,808 B; previously 72,436 B on 2026-12-01, analyser eviction handshake in `rta_tap()` and `rta_packet_begin()`: +64 B; previously 72,372 B on 2026-12-01, packed delay lines: +288 B for `delay24_apply()`; previously 72,084 B on 2026-11-30, ac3-dts-decode merge: +816 B for the IEC 61937 detector in the RAM poll; previously 71,268 B; 75,268 B on 2026-11-23, spatializer, budget raised 4.5 KB from 72,704 B) | 100,048 B of the 111,616 B budget (2026-12-02, PWM output: +6,032 B; previously 94,016 B on 2026-12-02, PDM removed: -2,800 B; previously 96,816 B on 2026-12-01, USB ring slots moved into the input capture arena: -3,160 B; previously 99,976 B on 2026-12-01, input servo tick path moved to flash: -3,072 B; previously 103,048 B on 2026-12-01, `notify.c` moved to flash: -3,152 B; previously 106,200 B on 2026-12-01, slot staging removed: -104 B; previously 106,304 B on 2026-12-01, double library and `powf` moved to flash: -4,464 B; previously 110,768 B on 2026-12-01, analyser eviction handshake: +40 B; previously 110,728 B on 2026-12-01, packed delay lines: -584 B, the cloned copy of `output_pairs_meter_finalize()` is gone; 111,312 B after the decoder hot-path work on 2026-11-30; previously 109,080 B on 2026-11-30, ac3-dts-decode merge: +9,336 B of AC-3 and DTS RAM kernels, capture paths and detector; budget raised 6,144 B from 105,472 B; previously 99,744 B on 2026-11-27, EQ pair runs; 103,976 B on 2026-11-23, spatializer, budget raised 3 KB from 102,400 B) |
+| Free heap (`__HeapLimit - end`; nothing allocates at runtime and no `.heap` is reserved since 2026-12-01) | 106,532 B (2026-12-02, PWM output: pulse FIFOs, instances, RAM kernels; previously 116,908 B on 2026-12-02, PDM removed: DMA ring, push queue, one delay line; previously 97,260 B on 2026-12-01, USB ring slots in the input capture arena; previously 94,888 B on 2026-12-01, input servo tick path moved to flash; previously 91,944 B on 2026-12-01, `notify.c` moved to flash; previously 89,032 B on 2026-12-01, slot staging removed; previously 85,764 B on 2026-12-01, double library and `powf` moved to flash; previously 81,964 B on 2026-12-01, analyser capture buffer in the transient region's tail; previously 79,988 B on 2026-12-01, transient region: `bulk_param_buf` and the flash stage share 6,400 B; previously 75,872 B on 2026-12-01, packed delay lines: 5,120 B less `.bss`; previously 71,008 B on 2026-11-30, ac3-dts-decode merge; 71,840 B before it; 70,948 B on 2026-11-20) | 162,496 B (2026-12-02, PWM output; previously 179,832 B on 2026-12-02, PDM removed; previously 156,000 B on 2026-12-01, USB ring slots in the input capture arena; previously 152,832 B on 2026-12-01, input servo tick path moved to flash; previously 149,760 B on 2026-12-01, `notify.c` moved to flash; previously 146,592 B on 2026-12-01, slot staging removed; previously 140,340 B on 2026-12-01, double library and `powf` moved to flash; previously 135,960 B on 2026-12-01, analyser capture buffer in the transient region's tail; previously 131,900 B on 2026-12-01, transient region: `bulk_param_buf` and the flash stage share 6,656 B; previously 123,976 B on 2026-12-01, packed delay lines: 18,432 B less `.bss`; previously 113,400 B on 2026-11-30, decode floor: 4 B of `.bss`; 113,404 B after the ac3-dts-decode merge: the 12,656 B `CodecDecoder` union and the RAM kernels; 136,752 B before it; 136,332 B on 2026-11-20, after the upmixer surround rework, where most of the 8 KB drop was `.bss` alignment padding after `.data` crossed a boundary) |
+| Vendor commands (release build) | 209 in 12 pages (2026-12-02, `OUTPUT.PIN_R`, `OUTPUT.PWM_PIN_AVAIL` and `OUTPUT.PWM_LEVEL` added; previously 206 on 2026-12-02, `SYS.PDM_STATS` retired; previously 207 on 2026-11-30, after the ac3-dts-decode merge added `INPUT.SPDIF_RX_BITSTREAM_STATUS` and `INPUT.DECODE_CONFIG`; the page map's totals, 258 with `DIAG` in the registry since the DTS profiler on 2026-11-30). The 31 RP2350-only commands (ADAT RX and TX, upmixer) are not built and answer `VC_ERR_UNKNOWN`. Previously 203 (2026-11-23) | 240 in 12 pages (2026-12-02, the three PWM commands; previously 237 on 2026-12-02, `SYS.PDM_STATS` retired; previously 238 on 2026-11-30, 234 on 2026-11-23). Both platforms: the 20 `DIAG` commands exist only in bench builds that set their flag (6 of them `DSPI_WIRECAP`, whose capture buffer is 96 KB on RP2350 and 16 KB on RP2040; 5 of them `DSPI_AC3_BENCH`, RP2350, the DTS stage profiler added 2026-11-30) |
 | Output slot staging | None since 2026-12-01: slots read the finalized `buf_out` rows (was `slot_stage`, 2 × 1.5 KB) | None since 2026-12-01 (was 4 × 1.5 KB) |
 | Output slot rings | 2 × 4 KB `.slot_rings` at the top of RAM (512 frames, 2026-11-20) | 4 × 4 KB `.slot_rings` at the top of RAM (512 frames, 2026-11-20) |
 | Silent I2S slot fast path | Library support only; the pipeline never flags a slot silent (a disabled pair's rows are zeroed and written as audio) | Disabled pairs on I2S slots skip their ring stores once the ring is all pad (2026-11-21); S/PDIF slots take `audio_spdif_ring_write_silence()` (2026-12-01) |
@@ -2766,12 +2856,12 @@ Core 1 runs sigma-delta modulation loop, popping samples from ring buffer and wr
 | EQ bands (output) | 10 | 10 |
 | Crossover bands (per output) | 4 | 4 |
 | Max crossover sections per band | 4 | 4 |
-| Max biquads (PEQ + crossover worst case) | 70 + 80 = 150 | 110 + 144 = 254 |
+| Max biquads (PEQ + crossover worst case) | 60 + 64 = 124 | 160 + 128 = 288 (corrected 2026-12-02: 10 PEQ bands on each of 16 channels) |
 | Input channels (NUM_INPUT_CHANNELS) | 2 | 8 (active 2/4/6/8 by alt) |
-| NUM_CHANNELS (inputs + outputs) | 7 | 17 |
+| NUM_CHANNELS (inputs + outputs) | 6 | 16 |
 | Per-input EQ + metering | 2 inputs | up to 8 inputs (active count) |
-| Matrix outputs | 5 | 9 |
-| S/PDIF outputs | 2 pairs | 4 pairs |
+| Matrix outputs | 4 | 8 |
+| Output slots (S/PDIF, I2S or PWM each) | 2 pairs | 4 pairs |
 | ADAT bulk output | No | Yes (8 ch mirror of outputs 1-8; 44.1/48 kHz, auto-suspends above) |
 | USB input channels | 2 (stereo) | 2 / 4 / 6 / 8 |
 | I2S input channels | 2 (stereo) | 2 / 4 / 6 / 8 (configurable) |
@@ -2781,57 +2871,56 @@ Core 1 runs sigma-delta modulation loop, popping samples from ring buffer and wr
 | DTS core on the S/PDIF input (IEC 61937 type I, raw DTS CD) | Detected and muted only (raw DTS CD detection added 2026-11-29, so a DTS CD no longer plays as noise) | Decoded to inputs 0-5 with a 768-frame delay. Decoder state shares the AC-3 union (12,656 B, +2,080 B), plus 3.0 KB RAM kernels. CPU unmeasured on hardware (host-scaled estimate 17 to 24 % of core 0). Types 12 and 13 muted |
 | USB input bit depth | 16-bit or 24-bit (alt) | 16/24-bit (stereo and 4ch) or 16-bit (6ch/8ch) |
 | AS alt settings | 0, 1 (16-bit), 2 (24-bit) | 0, 1, 2, 3 (4ch/16), 4 (6ch/16), 5 (8ch/16), 6 (4ch/24) |
-| Wire / slot version | V37 / V44 (directory V27) | V37 / V44 (directory V27) |
+| Wire / slot version | V38 / V45 (directory V28) | V38 / V45 (directory V28) |
 | S/PDIF bit depth | 24-bit | 24-bit |
 | S/PDIF input conversion | 24-bit sign-extended full-scale → Q28 via `>> 2` (equivalent to `sample << 6`) | 24-bit sign-extended full-scale → float via `÷ 2147483648.0f` |
 | S/PDIF output conversion | Q28 >> 6 → int24 | float × 8388607 → int24 |
 | Volume leveller | Q28 envelope + float gain; 2 channels, 2 lookahead rings; max boost clamped to 18 dB (Q28 gain range); safety limiter in Q28 gains, floored steps, float divide only in `lim_cap_of` | Float throughout; 2 to 8 active channels, mask-driven, 8 lookahead rings; full 35 dB max boost; safety limiter in float. Both platforms: same block caps, hold and release (see "Safety Limiter") |
-| Loudness | Per output, post-gain: 2 Q28 shelf biquads; `loudness_output_mask` (5 outputs) | Per output, post-gain: 2 SVF shelves fused per sample in half-state form, one out-of-line kernel for both cores; `loudness_output_mask` (9 outputs). Both platforms: volume-keyed, works in stereo and multichannel input modes |
+| Loudness | Per output, post-gain: 2 Q28 shelf biquads; `loudness_output_mask` (4 outputs) | Per output, post-gain: 2 SVF shelves fused per sample in half-state form, one out-of-line kernel for both cores; `loudness_output_mask` (8 outputs). Both platforms: volume-keyed, works in stereo and multichannel input modes |
 | Spatializer | Per output pair before crossfeed; 2 pairs; Q28, 12 multiplies per sample per pair in XTC (15 with trim); both pairs at 96 kHz estimated at about 15 % of each core (30 % of core 0 in single-core mode), unmeasured lower bound | Per output pair before crossfeed; 4 pairs; float; XTC on one pair metered +1.9 points of core 0 at 48 kHz (2026-11-23) |
 | Crossfeed | Per output pair, post-matrix (PASS 4.5); 2 pairs; `output_pair_mask` (default pair 1) | Per output pair, post-matrix (PASS 4.5); 4 pairs; `output_pair_mask` (default pair 1). Both platforms: shared coeffs, per-pair state, works in every input mode |
 | Psychoacoustic bass | Per output, pre-crossover; RBJ Q28 biquads (with pre-drive low-band clamp) | Per output, pre-crossover; TPT SVF float, half-state form, one out-of-line kernel for both cores. Both platforms: missing-fundamental NLD, `output_mask`, zero added latency |
-| Subharmonic synthesizer | Per output, pre-crossover, ahead of psybass; same kernel in Q28 through `fast_mul_q28` (band clamp before the divider); 10-byte sub meter (5 outputs) | Per output, pre-crossover, ahead of psybass; same kernel in float; 18-byte sub meter (9 outputs). Both platforms: TPT SVF band split, hysteresis octave dividers, phase-aligned sum, LF bell, `output_mask`, selectivity, sub ceiling, pair link, runtime solo, headroom reading, zero added latency |
+| Subharmonic synthesizer | Per output, pre-crossover, ahead of psybass; same kernel in Q28 through `fast_mul_q28` (band clamp before the divider); 8-byte sub meter (4 outputs) | Per output, pre-crossover, ahead of psybass; same kernel in float; 16-byte sub meter (8 outputs). Both platforms: TPT SVF band split, hysteresis octave dividers, phase-aligned sum, LF bell, `output_mask`, selectivity, sub ceiling, pair link, runtime solo, headroom reading, zero added latency |
 | Tube preamp | Per output, pre-crossover, after psybass; same kernel in Q28 through `fast_mul_q28`, whose operand magnitudes must sum below 8.0 (drive and shaper-output terms in shifted domains chosen per coefficient set, clamps on the shaper input, driven value, shaper output, DC-blocker output, bell input and bell output, and the wet signal); 11 multiplies per sample base, 12 to 19 typical; 1,196 B of shared RAM text | Per output, pre-crossover, after psybass; same kernel in float, with no headroom clamps at all; 660 B of shared RAM text. Both platforms: biased asymmetric waveshaper with a blended knee hardness, supply sag, DC blocker, optional damping-factor output stage (bell at the speaker resonance plus a 2.5 kHz top shelf), 16 tube-type rows, drive -30..+24 dB with automatic makeup gain, `output_mask`, zero added latency |
-| Output limiter | Per output, post-loudness, pre-delay; Q30 gains on raw Q28 levels (full scale 2^29), one hardware divide per 16-sample block, two-multiply Q15 apply; 5 outputs; 2,444 B RAM text, 1,238 B BSS | Per output, post-loudness, pre-delay; float; 9 outputs; 2,200 B RAM text, 2,126 B BSS. Both platforms: 32-sample lookahead engaged on every output only while any limiter is on (switched in silence), no overshoot, link groups with a per-packet cross-core meeting when a group spans both cores |
-| Spectrum analyser (RTA) | Q15 `int16_t` kernel; default order 9 (512 points), max 10 (1024); measured per-bin dynamic range 78 dB (`RtaCaps.dynamic_range_db` = 78); 5 tracked channels; Q27 continuous 10–200 Hz bass bank (6th-order bands) with 64-bit power; ~6.9 KB analyser BSS | Float kernel, unscaled butterflies (1/n applied in the finish); default order 10 (1024 points), max 10 (1024); dynamic range 120 dB, limited by the wire level byte rather than arithmetic; 9 tracked channels; float continuous 10–200 Hz bass bank (6th-order bands); ~11.2 KB analyser BSS |
+| Output limiter | Per output, post-loudness, pre-delay; Q30 gains on raw Q28 levels (full scale 2^29), one hardware divide per 16-sample block, two-multiply Q15 apply; 4 outputs; 2,444 B RAM text, 1,238 B BSS | Per output, post-loudness, pre-delay; float; 8 outputs; 2,200 B RAM text, 2,126 B BSS. Both platforms: 32-sample lookahead engaged on every output only while any limiter is on (switched in silence), no overshoot, link groups with a per-packet cross-core meeting when a group spans both cores |
+| Spectrum analyser (RTA) | Q15 `int16_t` kernel; default order 9 (512 points), max 10 (1024); measured per-bin dynamic range 78 dB (`RtaCaps.dynamic_range_db` = 78); 4 tracked channels; Q27 continuous 10–200 Hz bass bank (6th-order bands) with 64-bit power; ~6.9 KB analyser BSS | Float kernel, unscaled butterflies (1/n applied in the finish); default order 10 (1024 points), max 10 (1024); dynamic range 120 dB, limited by the wire level byte rather than arithmetic; 8 tracked channels; float continuous 10–200 Hz bass bank (6th-order bands); ~11.2 KB analyser BSS |
 | Stereo upmixer | Not available (compiled out; matrix untouched) | Pair engine on any two inputs, two profiles chosen by input count; A', B', C, SA, SB and the back pair BA/BB routed per channel to outputs in place of the pair's rows there (passive/adaptive/off centre; off/passive/adaptive surround). Zero-latency steering; deliberate identical surround Haas delay (2026-11-22) |
-| EQ channels | 7 (NUM_CHANNELS) | 17 (NUM_CHANNELS) |
+| EQ channels | 6 (NUM_CHANNELS) | 16 (NUM_CHANNELS) |
 
 ### Delay Lines
 
 | Feature | RP2040 | RP2350 |
 |---------|--------|--------|
-| Channels | 5 | 9 |
+| Channels | 4 | 8 |
 | Type | Packed signed 24-bit, applied after S24 conversion (2026-12-01; Q28 `int32_t` before) | Packed signed 24-bit, applied after S24 conversion (2026-12-01; `float` before) |
 | Ring size | 1024 | 2048 |
 | Max delay (48kHz) | 21.3 ms (1023 samples) | 42.6 ms (2047 samples) |
-| RAM usage | 15 KB (20 KB before 2026-12-01) | 54 KB (72 KB before 2026-12-01) |
+| RAM usage | 12 KB (15 KB with the PDM line before 2026-12-02, 20 KB before 2026-12-01) | 48 KB (54 KB with the PDM line before 2026-12-02, 72 KB before 2026-12-01) |
 
 ### Core 1 Usage
 
 | Feature | RP2040 | RP2350 |
 |---------|--------|--------|
-| PDM mode | Yes | Yes |
+| PDM mode | Removed 2026-12-02 | Removed 2026-12-02 |
+| PWM pump (2026-12-02) | Timer IRQ every 250 µs in every mode at priority 0xC0, preempts the EQ worker; passes time-boxed at 200 µs with a 50 µs gap; PWM load not enforced. High 491 cycles per frame + 166 per pulse (static count) | Same; High 339 + 108 (static M33 count), Medium and Low scaled by qemu ratios |
 | EQ worker mode | Yes (outputs 2-3) | Yes (outputs 2-7) |
 | Parallel EQ | Core 0: input + 0-1, Core 1: 2-3 | Core 0: input + 0-1, Core 1: 2-7 |
 | Parallel crossover (V11+) | Same dispatch as PEQ — Core 1 owns its output range | Same dispatch as PEQ |
 | EQ worker data type | int32_t Q28, block-based | float, block-based, hybrid SVF/biquad |
 | EQ cascade structure | Band-major: one buffer sweep per band (assembly) | Paired: adjacent 2nd-order bands on the same path (biquad or SVF) fused into one sweep with per-type specialized arms (`dsp_cascade_block`); SVF peak, SVF shelf and generic biquad pairs run out of line in `dsp_pair_runs.c`, built `-mtune=cortex-m4` |
-| Crossover-stage availability when PDM enabled | Single-core (Core 0 only) | Single-core (Core 0 only) |
 
 ### DMA
-*Last updated: 2026-11-22 (upmixer v2 wire and slot sections: `.bss` +232 B both platforms). Previously 2026-07-23 (output rings free-running: zero output DMA IRQs; RP2040 adds reload channels 6-7)*
+*Last updated: 2026-12-02 (PDM channel gone; its dynamic channel is free). Previously 2026-11-22 (upmixer v2 wire and slot sections: `.bss` +232 B both platforms). Previously 2026-07-23 (output rings free-running: zero output DMA IRQs; RP2040 adds reload channels 6-7)*
 
 | Feature | RP2040 | RP2350 |
 |---------|--------|--------|
 | Priority | Global bus priority bits | Per-channel high-priority flag |
-| Output TX channels (SPDIF **or** I2S, per slot) | 0-1 data + 6-7 reload (`OUTPUT_SLOT_RELOAD_DMA_BASE` 6 + slot) | 0-3 (ENDLESS, no reload) |
-| Output TX IRQ (SPDIF + I2S) | None (free-running ring) | None (free-running ring) |
+| Output TX channels (SPDIF, I2S **or** PWM, per slot; PWM since 2026-12-02) | 0-1 data + 6-7 reload (`OUTPUT_SLOT_RELOAD_DMA_BASE` 6 + slot) | 0-3 (ENDLESS, no reload) |
+| Output TX IRQ (SPDIF + I2S + PWM) | None (free-running ring; a PWM slot's DMA plays its pulse FIFO, paced by the slice wrap DREQ) | None (free-running ring) |
 | SPDIF RX channels | CH4, CH5 | CH5, CH6 |
 | SPDIF RX IRQ | DMA_IRQ_1, highest priority, the only DMA IRQ user | DMA_IRQ_1, highest priority, the only DMA IRQ user |
 | I2S RX channels | CH4, CH5 (1 pair, data+reload; shared with SPDIF RX) | CH5 + CH6 + CH7 + CH8 (up to 4 pairs; one ENDLESS-mode channel each, no reload; pair 0's CH5 shared with SPDIF RX) |
 | I2S RX IRQ | IRQ-less (chained ring) | IRQ-less (ENDLESS rings) |
-| PDM channel | Dynamic (`dma_claim_unused_channel`) | Dynamic (`dma_claim_unused_channel`) |
 | Soft VCXO channels | CH10 (PULSE) + CH11 (PACE), DMA timer 0, IRQ-less | CH11 (PULSE) + CH12 (PACE), DMA timer 0, IRQ-less |
 | ADAT output channels | N/A | CH13 (data) + CH14 (control), IRQ-less chained ring |
 | ADAT input channel | N/A | CH15 (RX ring, ENDLESS mode, no IRQ, no reload channel) |
@@ -2842,16 +2931,18 @@ currently active on that slot. The S/PDIF and I2S libraries each claim that
 channel on setup and release it on teardown (`audio_spdif_teardown` /
 `audio_i2s_teardown`), so an output-type switch hands the same channel from one
 library to the other; the slot's PIO SM (index == slot index, both on
-`PICO_AUDIO_SPDIF_PIO`) is handed over the same way. Previously S/PDIF TX held
+`PICO_AUDIO_SPDIF_PIO`) is handed over the same way. Since 2026-12-02 the PWM
+library claims the same channel (and, on RP2040, the same reload channel) for a
+PWM slot, which leaves the slot's PIO SM unused. Previously S/PDIF TX held
 channels 0-3 permanently (claimed at boot, never released) while I2S TX used a
 disjoint, hardcoded range (8-11); the I2S range is now gone, freeing the high
 DMA channels for input and clock use. On RP2040 each output slot also owns a
 free-running reload channel (`OUTPUT_SLOT_RELOAD_DMA_BASE` 6 + slot) that
 rewrites the ring read address at wrap; RP2350 uses ENDLESS mode and needs no
 reload channel. Current RP2350 occupancy: outputs 0-3,
-PDM 4, SPDIF RX 5-6 (or I2S RX 5-8 when the multichannel input runs), spare
+spare 4 (PDM's until 2026-12-02), SPDIF RX 5-6 (or I2S RX 5-8 when the multichannel input runs), spare
 9-10, soft VCXO 11-12, ADAT out 13-14, ADAT in 15. RP2040: outputs 0-1 (+ reload
-pair 6-7), PDM 2, spare 3, RX 4-5, spare 8-9, soft VCXO 10-11. The RP2350 I2S RX rings were
+pair 6-7), spare 2-3 (2 was PDM's), RX 4-5, spare 8-9, soft VCXO 10-11. The RP2350 I2S RX rings were
 converted from data+reload channel pairs (which spanned 5-12) to a single
 ENDLESS-mode channel per pair (5-8, the same write-address-wrap pattern the ADAT
 RX ring uses) to free 9-12; RP2040 has no ENDLESS mode and keeps its data+reload
@@ -2859,7 +2950,7 @@ pair (4/5), stereo-only. `_Static_assert`s in `i2s_input.c` pin the I2S RX
 range below `SOFT_VCXO_DMA_PULSE` on both platforms. S/PDIF TX and I2S TX
 share a slot's channel safely because neither enables a DMA IRQ, and a retype
 runs synchronously on the main loop, so the brief window in which the channel
-is unclaimed cannot race a `dma_claim_unused_channel` consumer (PDM).
+is unclaimed cannot race a `dma_claim_unused_channel` consumer. No firmware code calls it since 2026-12-02.
 
 ### Clock Configuration
 
@@ -2876,6 +2967,39 @@ is unclaimed cannot race a `dma_claim_unused_channel` consumer (PDM).
 ---
 
 ## Memory Layout
+*Last updated: 2026-12-02 (PWM output: pulse FIFOs, instances and RAM kernels; transient region 6,144 B on RP2040). Previously 2026-12-02 (PDM removed: DMA ring, push queue and one delay line gone; transient stage 6,400 B on RP2350)*
+
+> **PWM output (2026-12-02).** Both platforms. `pwm_fifo_store` holds one
+> 512-word (2 KB) pulse FIFO per slot, aligned to 2 KB for DMA ring mode: 8 KB
+> on RP2350 and 4 KB on RP2040, static whether or not a slot is PWM. The 376 B
+> `audio_pwm_instance_t` per slot (`pwm_instances`, `usb_audio.c`) adds 1,504 /
+> 752 B. A PWM slot reuses its slot ring, so the sample rings are unchanged.
+> RAM-resident PWM code (pump IRQ, the three kernels, ring and consumed paths)
+> is 4,324 B on RP2350 and 4,788 B on RP2040. `PresetSlot` grows by
+> `output_pins_r[]` and `output_pwm_levels[]` (+8 / +4 B) and the directory by a
+> 12-byte block. `WireBulkParams` shrinks from 6,292 to 5,920 B (wire V38), so
+> the transient region drops from 6,400 to 6,144 B on RP2040 and stays 6,400 B
+> on RP2350 (the preset slot wins there). `arm-none-eabi-size` text / bss:
+> RP2040 289,840 / 90,036 to 306,104 / 94,364 B, RP2350 463,660 / 252,472 to
+> 479,872 / 261,968 B. `.data` 57,220 to 63,024 B and 94,016 to 100,048 B.
+> Free heap 116,908 to 106,532 B and 179,832 to 162,496 B.
+> `check_ram_placement.py` roots Core 1 at `audio_pwm_pump_irq` too and checks
+> its `PWM_EXTRA` table once the image links `audio_pwm_*`.
+
+> **PDM removed (2026-12-02).** Both platforms. The 2048-word PDM DMA ring
+> (8 KB, the other member of `.bss_aligned`), its 256-entry push queue and the
+> PDM state are gone, and so is one channel of every per-output array. The
+> delay lines lose a channel: -6,144 B on RP2350 (2048 x 3 B) and -3,072 B on
+> RP2040. `buf_out` loses a 768 B row on each. `TRANSIENT_STAGE_BYTES` drops
+> from 6,656 to 6,400 B on RP2350 (`PresetSlot` 6,604 to 6,202 B) and stays
+> 3,584 B on RP2040 (`PresetSlot` 2,836 to 2,482 B). The old-slot conversion
+> runs field by field in the flash stage, so it adds no BSS.
+> `arm-none-eabi-size` text / bss: RP2040 293,820 / 106,708 to 289,840 /
+> 90,036 B, RP2350 471,244 / 273,520 to 463,660 / 252,472 B. `.data` 60,196 to
+> 57,220 B and 96,816 to 94,016 B. Free heap 97,260 to 116,908 B and 156,000
+> to 179,832 B. `.bss_aligned` now holds only `input_capture_arena`.
+> `check_ram_placement.py` roots Core 1 at `core1_worker_entry` and
+> `eq_worker_loop`.
 
 > **USB ring slots in the input capture arena (2026-12-01).** Both platforms.
 > The four packet slots of the USB audio ring are now the `usb_slots` member of
@@ -3168,7 +3292,7 @@ is unclaimed cannot race a `dma_claim_unused_channel` consumer (PDM).
 > was lost to the heap. At `ORIGIN(RAM)` no padding is spent: the block is
 > sorted by alignment and each size is a multiple of its alignment (RP2040:
 > PDM 8 KB at 0x20000000, arena 12 KB at 0x20002000; RP2350: arena 32 KB at
-> 0x20000000, PDM 8 KB at 0x20008000). The block is outside crt0's `.bss`
+> 0x20000000, PDM 8 KB at 0x20008000; the PDM buffer was removed 2026-12-02). The block is outside crt0's `.bss`
 > clear, so a constructor in `audio_input.c` (`bss_aligned_clear`) zeroes it
 > before `main()`. Free heap (`__HeapLimit - end`) 61,592 to 67,992 B on RP2040
 > (+6,400 B) and 130,344 to 132,392 B on RP2350 (+2,048 B); the gain was the
@@ -3232,8 +3356,10 @@ is unclaimed cannot race a `dma_claim_unused_channel` consumer (PDM).
 > (`s_live_state`), the start-check state and the restore validator's context.
 > They take 330 / 330 / 348 B on RP2040 and 358 / 358 / 376 B on RP2350, plus
 > 16 B of generation state, about 1.0 KB / 1.1 KB of BSS in all. Each list holds
-> `PIN_STATE_MAX_CLAIMS` 4-byte claims (82 on RP2040, 89 on RP2350). The PDM pin
-> attach and detach helpers are RAM-resident for Core 1. Measured after the
+> `PIN_STATE_MAX_CLAIMS` 4-byte claims (82 on RP2040, 89 on RP2350; 81 and 88
+> since the PDM pin went on 2026-12-02; 85 and 96 since each slot also lists its
+> PWM right pin and a queued PWM switch one more claim, later on 2026-12-02). The PDM pin attach and detach helpers
+> were RAM-resident for Core 1 until then. Measured after the
 > change (RP2040 / RP2350): `arm-none-eabi-size` text 290,060 / 325,612 B, bss
 > 134,704 / 309,236 B; `check_ram_placement.py` `.data` 70,376 / 98,256 B, free
 > RAM 57,064 / 116,796 B.
@@ -3533,9 +3659,8 @@ is unclaimed cannot race a `dma_claim_unused_channel` consumer (PDM).
 > `fb_ctrl_get_10_14` (per-SOF ISR), `spdif_input_update_clock_servo` and the
 > SPDIF RX stable/lost callbacks, the shared clock-servo core (`input_servo_apply`)
 > and its actuator (`soft_vcxo_set_ppm`, RAM-resident so the fbdiv-dither sources
-> and the command path survive flash blackout windows), the full PDM Core-1 set (`pdm_core1_entry`,
-> `pdm_processing_loop`, `pdm_push_sample`, `pdm_get_dma_fill_pct`,
-> `pdm_get_ring_fill_pct`), `usb_audio_drain_ring` / `usb_audio_flush_ring`,
+> and the command path survive flash blackout windows), the Core 1 set (`core1_worker_entry` and `eq_worker_loop`
+> since 2026-12-02; the PDM functions before that), `usb_audio_drain_ring` / `usb_audio_flush_ring`,
 > `update_buffer_watermarks` / `get_slot_consumer_fill`, and the pico-extras
 > spdif_rx DMA-ISR callees (`_check_block`, `_dma_done_and_restart`,
 > `spdif_rx_callback_func`). The pico-extras `pico_audio` `AUDIO_TIME_CRITICAL`,
@@ -3705,7 +3830,7 @@ and warns on flash reached through linker long-call veneers (cold paths); Check
 ---
 
 ## Performance Characteristics
-*Last updated: 2026-03-18*
+*Last updated: 2026-12-02 (Core 1 PWM pump row, estimates). Previously 2026-12-02 (PDM buffer, alignment and Core 1 rows removed). Previously 2026-03-18*
 
 ### Buffer Sizes
 
@@ -3715,8 +3840,6 @@ and warns on flash reached through linker long-call veneers (cold paths); Check
 | S/PDIF IEC block | 192 samples (IEC 60958-1 standard) |
 | S/PDIF DMA transfer | Free-running (whole ring; no fixed transfer quantum) |
 | S/PDIF slot ring | 512 frames per slot (10.7 ms at 48 kHz); target fill `output_ring_target_frames`, set by the output latency (192 at the 4 ms default; 25% of the 768-frame stats scale) |
-| PDM DMA ring | 2048 words |
-| PDM sample ring | 256 entries (Core 0 → Core 1) |
 
 ### Latency (at 48 kHz)
 
@@ -3724,17 +3847,16 @@ and warns on flash reached through linker long-call veneers (cold paths); Check
 |------|---------|
 | USB → S/PDIF | The output latency setting (default 4 ms) plus about half a 1 ms block; see "Output Latency" |
 | S/PDIF latency jitter | ±1 ms (±1 buffer of 48 samples) |
-| S/PDIF → PDM alignment | Ring target minus 256 samples (+2.67 ms at 8 ms; clamps the sub's delay below 256 frames); see PDM "Known alignment defect" |
 | Total end-to-end | ~10-15 ms |
 
 ### CPU Utilization
 
 | Metric | RP2040 | RP2350 |
 |--------|--------|--------|
-| Core 0 (single-core, all outputs) | ~40% (5 outputs, block-based) | ~30-40% |
+| Core 0 (single-core, all outputs) | ~40% (5 outputs incl. the former PDM sub, block-based) | ~30-40% |
 | Core 0 (EQ worker mode) | ~15% (input pipeline only) | ~30% |
-| Core 1 (PDM) | ~15% | ~15% |
 | Core 1 (EQ worker) | ~25% (4 SPDIF outputs, block-based) | ~20% |
+| Core 1 PWM pump, per channel at 48 kHz (Low / Medium / High; qemu-trace estimates, not measured) | 5.0 / 9.8 / 13.6 % | 3.0 / 5.9 / 8.4 % |
 
 ### Supported Sample Rates
 
@@ -3743,7 +3865,7 @@ and warns on flash reached through linker long-call veneers (cold paths); Check
 ---
 
 ## RP2040 Sample Scale
-*Last updated: 2026-10-23*
+*Last updated: 2026-12-02 (PDM sub row removed). Previously 2026-10-23*
 
 RP2040 pipeline samples are int32 with 0 dBFS at 2^29 (`SAMPLE_FULL_SCALE_Q28` in `config.h`, Q28 value 2.0). Filter coefficients and gains are Q28 with 1.0 = 2^28. A Q28 multiply leaves a sample's scale unchanged, so the "Q28" name describes the arithmetic, not where full scale sits. Input conversion shifts 16-bit samples left by 14 and 24-bit samples left by 6, and the output conversion shifts right by 6, so a flat pass-through is bit-exact. The RP2350 float path puts 0 dBFS at 1.0.
 
@@ -3754,7 +3876,6 @@ Any RP2040 code that compares a sample-derived level with an absolute dBFS value
 | Peak meters, clip flags | `peak_to_meter_q28()` (`>> 14`, clamped to 32767); `CLIP_THRESH_Q28` = 2^29 + 0.1% |
 | Spectrum analyser | FFT tap `>> 14` to Q15; bass bank input `>> (2 + cic_shift)` |
 | Signal generator | Amplitude is `lin * SAMPLE_FULL_SCALE_Q28` |
-| PDM sub | Both platforms hand the modulator 2^29 full scale; 0 dBFS maps onto `PDM_FULL_SCALE` (see "PDM Subsystem", Input Limiting) |
 | Volume leveller | Limiter peaks (`lim_abs`) and detector squares (`det_sq`) are halved into 1.0-based units; the detector clamps at +6 dBFS |
 | Subharmonic synth | The sub path runs 1.0-based: `sh_from_pipe()` halves its input and `sh_to_pipe()` doubles the sub; dry + sub sums saturate (`sh_add_sat()`) |
 | Tube preamp | Kernel input halved, output doubled with saturation |
@@ -3762,10 +3883,10 @@ Any RP2040 code that compares a sample-derived level with an absolute dBFS value
 | Output limiter | Uses 2^29 directly (`LM_FS_RAW`) |
 | 24-bit output conversion | `q28_to_s24()` rounds like `(x + 32) >> 6` but cannot wrap: a sample saturated at `INT32_MAX` (+12 dBFS) clips to +full scale |
 
-Until 2026-10-23 every row except the output limiter assumed 2^28, so each was 6 dB off on RP2040. The meters read hot, clip flags tripped at -6 dBFS and the signal generator played 6 dB low. The leveller, subharm ceiling, tube drive and psybass clip point all acted 6 dB away from their set levels. The RP2350 was the reference and is unchanged, except for the PDM sub.
+Until 2026-10-23 every row except the output limiter assumed 2^28, so each was 6 dB off on RP2040. The meters read hot, clip flags tripped at -6 dBFS and the signal generator played 6 dB low. The leveller, subharm ceiling, tube drive and psybass clip point all acted 6 dB away from their set levels. The RP2350 was the reference and was unchanged, except for the since-removed PDM sub.
 
 ## Channel Metering
-*Last updated: 2026-11-22 (upmixer generated channels metered in `FX.UPMIX_STATUS`, not input indices 2 to 4). Previously 2026-11-16 (status and clip commands on the MEAS page). Previously 2026-11-15 (peak array table follows the unified channel model); 2026-10-23.*
+*Last updated: 2026-12-02 (peak layout 16/6 channels, no PDM peak). Previously 2026-11-22 (upmixer generated channels metered in `FX.UPMIX_STATUS`, not input indices 2 to 4). Previously 2026-11-16 (status and clip commands on the MEAS page). Previously 2026-11-15 (peak array table follows the unified channel model); 2026-10-23.*
 
 Full peak metering for all input and output channels. Peak values are `uint16_t` in Q15 format (0–32767 maps to 0.0–1.0 full scale). Per-channel clip detection via sticky `clip_flags` bitmask.
 
@@ -3773,11 +3894,11 @@ Full peak metering for all input and output channels. Peak values are `uint16_t`
 
 ### Peak Array Layout (`global_status.peaks[NUM_CHANNELS]`)
 
-| Index | RP2350 (17 channels) | RP2040 (7 channels) |
+| Index | RP2350 (16 channels) | RP2040 (6 channels) |
 |-------|----------------------|---------------------|
 | 0 | Input 1 (L) | Input 1 (L) |
 | 1 | Input 2 (R) | Input 2 (R) |
-| 2 to 7 | Inputs 3 to 8 | SPDIF 1 L, SPDIF 1 R, SPDIF 2 L, SPDIF 2 R, PDM Sub (2 to 6) |
+| 2 to 7 | Inputs 3 to 8 | SPDIF 1 L, SPDIF 1 R, SPDIF 2 L, SPDIF 2 R (2 to 5) |
 | 8 | SPDIF 1 L | |
 | 9 | SPDIF 1 R | |
 | 10 | SPDIF 2 L | |
@@ -3786,7 +3907,6 @@ Full peak metering for all input and output channels. Peak values are `uint16_t`
 | 13 | SPDIF 3 R | |
 | 14 | SPDIF 4 L | |
 | 15 | SPDIF 4 R | |
-| 16 | PDM Sub | |
 
 Indices follow the channel index (see "Channel Layout"): inputs first, then outputs from `CH_OUT_1`. On RP2350 the input peaks beyond the active input count read zero. The upmixer's generated channels are metered in `FX.UPMIX_STATUS` instead (since 2026-11-22).
 
@@ -3794,10 +3914,10 @@ Indices follow the channel index (see "Channel Layout"): inputs first, then outp
 
 In EQ_WORKER mode, each core meters only the outputs it processes:
 
-- **Core 0:** Input L/R peaks (always), SPDIF outputs 0 to `CORE1_EQ_FIRST_OUTPUT-1`, PDM peak zeroed (PDM inactive in this mode)
+- **Core 0:** Input L/R peaks (always), SPDIF outputs 0 to `CORE1_EQ_FIRST_OUTPUT-1`
 - **Core 1:** SPDIF outputs `CORE1_EQ_FIRST_OUTPUT` to `CORE1_EQ_LAST_OUTPUT`, written before `work_done` handshake
 
-In single-core mode, Core 0 meters all outputs including PDM.
+In single-core mode, Core 0 meters all outputs.
 
 **Thread safety:** No race — Core 1 writes its channel peaks before `work_done`; Core 0 writes its channel peaks after `work_done`. The `__dmb()` + handshake guarantees memory visibility. Each core only OR's its own non-overlapping channel bits in `clip_flags`, so no torn-write risk.
 
@@ -3811,12 +3931,12 @@ This matches the industry-standard sticky OVER indicator pattern (IEC 60268-18).
 **Detection cost:** One compare + conditional OR per channel per block on the already-computed peak value. Zero measurable overhead.
 
 ### Status Protocol (`MEAS.LEVELS`)
-*Last updated: 2026-11-16 (`MEAS.LEVELS` layout; the old 2-byte clip field and 11-channel sizes were stale)*
+*Last updated: 2026-12-02 (39 / 19 bytes after the PDM channel went). Previously 2026-11-16 (`MEAS.LEVELS` layout; the old 2-byte clip field and 11-channel sizes were stale)*
 
 Variable-size reply: `NUM_CHANNELS * 2 + 7` bytes.
 
-- RP2350: 41 bytes (17 peaks × 2 bytes + 2 CPU load bytes + 4 clip_flags bytes + 1 active input count byte)
-- RP2040: 21 bytes (7 peaks × 2 bytes + 2 CPU load bytes + 4 clip_flags bytes + 1 active input count byte)
+- RP2350: 39 bytes (16 peaks × 2 bytes + 2 CPU load bytes + 4 clip_flags bytes + 1 active input count byte)
+- RP2040: 19 bytes (6 peaks × 2 bytes + 2 CPU load bytes + 4 clip_flags bytes + 1 active input count byte)
 
 Format: peaks as little-endian `uint16_t` in channel index order, then `cpu0_load` and `cpu1_load` (each `uint8_t`, 0 to 100%), then `clip_flags` as little-endian `uint32_t`, then `active_input_channels` (`uint8_t`, see "Multichannel USB Input").
 
@@ -5044,7 +5164,7 @@ Hosts gate features on page revisions and command bits, never on the firmware ve
 ### Bulk and chunk sessions
 *Last updated: 2026-12-01 (`MEAS.RTA_BANDS_ALL` capped below the analyser tail; `STORE.ALL_PARAMS` and chunk sessions evict the analyser). Previously 2026-12-01 (the buffer is part of the transient region; flash writes are an owner too). Previously 2026-11-16*
 
-`bulk_param_buf` (`WIRE_BULK_BUF_SIZE`, one `WireBulkParams`, 6292 bytes at V37) has one owner at a time across USB, UART, I2C and, since 2026-12-01, flash writes, which stage their records in the same RAM (see "Transient Region"). `vendor_bulk_try_acquire()` / `vendor_bulk_release()` / `vendor_bulk_touch()` are IRQ-safe, because the I2C target ISR acquires the lock when a bulk SET header arrives. An external owner goes stale after 500 ms without a touch and a USB owner after 3 s. After a SET is handed over, `bulk_params_pending` guards the buffer until the main loop has applied it.
+`bulk_param_buf` (`WIRE_BULK_BUF_SIZE`, one `WireBulkParams`, 5920 bytes at V38) has one owner at a time across USB, UART, I2C and, since 2026-12-01, flash writes, which stage their records in the same RAM (see "Transient Region"). `vendor_bulk_try_acquire()` / `vendor_bulk_release()` / `vendor_bulk_touch()` are IRQ-safe, because the I2C target ISR acquires the lock when a bulk SET header arrives. An external owner goes stale after 500 ms without a touch and a USB owner after 3 s. After a SET is handed over, `bulk_params_pending` guards the buffer until the main loop has applied it.
 
 - **`STORE.ALL_PARAMS`.** GET collects the live state into the buffer and streams it. A USB SET must be exactly `sizeof(WireBulkParams)`. Its header (platform, channel counts, format version, payload length) is checked by `vc_bulk_params_check()` at the DATA stage, so a snapshot the main loop would refuse fails the request with `VC_ERR_VALUE`. A good SET raises `bulk_params_pending`. UART and I2C stream this command only (see "External Control Interfaces").
 - **`STORE.ALL_PARAMS_CHUNK`** (USB only). `wValue` is the byte offset into the struct, so a host can stay under the 4 KB WinUSB data-stage limit. A GET at offset 0 opens a session and snapshots the state, and later offsets read the same snapshot. A SET must start at offset 0 and continue in order, and the final chunk runs the header check and queues the apply. A later offset with no live session, or an out-of-order offset, is `VC_ERR_STATE`, and the host restarts at 0. The session keeps the USB bulk lock across transfers. Any other vendor request closes it, except that a chunk SET refused at SETUP keeps it so the host can resend the right offset.
@@ -5081,15 +5201,16 @@ The one request answered without a page lookup is the Microsoft OS 2.0 descripto
 - `vc_clampf()` is the float range clamp of the DYN and FX setters. NaN passes through it, so every caller checks `isfinite()` first.
 
 ### Page notes
-*Last updated: 2026-11-16*
+*Last updated: 2026-12-02 (OUTPUT: PWM type and level no longer refused for Core 1 load). Previously 2026-12-02 (OUTPUT: 2 ms barred with PWM, `PIN_R` reset, partner-aware availability; SYS: `PIPELINE_STATS` late writes). Previously 2026-12-02 (OUTPUT: PWM type, right pin, PWM pin availability and level; latency refusals). Previously 2026-12-02 (SYS: PDM_STATS retired). Previously 2026-11-16*
 
 - **Deferred work.** Each handler uses the same globals, setters, pending flags and main-loop paths as the 1.1.6 code it replaced. Flash writes, pipeline resets, output restarts and pin moves are therefore sequenced exactly as before, through `prepare_pipeline_reset()` and `complete_pipeline_reset()` where they always were, and output slot alignment is unaffected.
-- **SYS.** `PLATFORM`, `SERIAL`, `BUILD_INFO` and `CORE1_MODE` return the bytes 1.1.6 returned, from the same sources. `SYSTEM_STATUS`, `USB_AUDIO_STATUS`, `PIPELINE_STATS`, `PDM_STATS` and `SPDIF_TX_STATS` are fixed structs. `ENTER_BOOTLOADER` is a zero-length SET. Over USB it reboots at the ACK of its own status stage, and the next SETUP clears a pending reboot. Over UART and I2C the transport reboots once its response frame is out (`ctrl_reboot_request()`).
+- **SYS.** `PLATFORM`, `SERIAL`, `BUILD_INFO` and `CORE1_MODE` return the bytes 1.1.6 returned, from the same sources. `SYSTEM_STATUS`, `USB_AUDIO_STATUS`, `PIPELINE_STATS` and `SPDIF_TX_STATS` are fixed structs. `PDM_STATS` (0x44) is retired since 2026-12-02 and answers `VC_ERR_UNKNOWN`; `CORE1_MODE` never reports 1. `ENTER_BOOTLOADER` is a zero-length SET. Over USB it reboots at the ACK of its own status stage, and the next SETUP clears a pending reboot. Over UART and I2C the transport reboots once its response frame is out (`ctrl_reboot_request()`).
 - **FILTER.** `BAND` and `BAND_BYPASS` stage through `pending_packet`, `pending_eq_qp_x512` and `eq_update_pending`. A write while one is pending is `VC_ERR_BUSY`.
 - **MEAS.** `RTA_BANDS`, `RTA_BINS` and `RTA_BANDS_ALL` refresh the analyser keepalive. `RTA_BINS` returns at most 256 bytes per request. `CLIP_FLAGS` does not clear, and `CLIP_CLEAR` does.
 - **CS.** Preview SETs stage into the `cs_set_*_pending` handoffs and report through `cs_last_status`. Address and length refusals happen in the dispatcher and do not touch the status packet.
 - **CLOCK.** `mck_encode()` / `mck_decode()` (0 = 128x, 1 = 256x), static in `vc_page_clock.c`, are the wire and bulk encoding of the MCK multiplier.
 - **XPORT.** Config SETs are USB only. Scalar fields and GPIO range are checked before anything is queued. Ownership checks stay in the deferred apply.
+- **OUTPUT (PWM, 2026-12-02).** `OUTPUT.TYPE` (0x10) accepts 2 (PWM), and 3 or more is `VC_ERR_VALUE`. A switch to PWM is `VC_ERR_STATE` while the selected latency option carries `OUTPUT_LATENCY_FLAG_NOT_PWM` (options 1 to 3) or when the rate has no exact split. A bad pair or a claimed pin is `VC_ERR_PIN_INVALID` or `VC_ERR_PIN_IN_USE`. A refused switch is dequeued and the slot keeps its type. `OUTPUT.PIN` (0x11) is a PWM slot's left pin. `OUTPUT.PIN_R` (0x13, GET and SET, 1 byte) is the right pin, which must pair with the left pin, and 0xFF always restores the partner on a slot not running PWM. `OUTPUT.PWM_PIN_AVAIL` (0x14, GET, 40 bytes) is the two-role availability reply for `PIN_FN_PWM_OUT`, and reports a pin free only when its slice partner is free too. `OUTPUT.PWM_LEVEL` (0x15, GET and SET, 1 byte) is 0 Low, 1 Medium or 2 High, stored for every slot type and applied by the main loop. Its GET returns a queued level at once. A SET of the unchanged eventual level is OK and queues nothing, and no level is refused. `OUTPUT.LATENCY` (0x20) refuses options 1, 2 and 3 with `VC_ERR_STATE` while any slot is PWM, live or queued, and `OUTPUT.LATENCY_OPTIONS` (0x22) reports flag `OUTPUT_LATENCY_FLAG_NOT_PWM` (0x02) on them. With a PWM slot, `OUTPUT.LATENCY_STATUS` reports effective ID 4 for requests 1 to 3. `PARAM_CHANGED` notifications cover types the firmware reverted and pins it restored. `SYS.PIPELINE_STATS` bytes 20 to 23 are the u32 PWM late-write count. `DIAG.CLOCK_DIAG`'s slot type byte carries `OUTPUT_TYPE_*` (2 is PWM). See "PWM Output".
 
 ### Loop profiler hook
 *Last updated: 2026-11-16*
@@ -5117,7 +5238,7 @@ The per-command storage is one `uint32_t` per command built into the image, inde
 - **wIndex page test.** `tools/windex_page_test.py` checks that a host stack delivers the page byte intact. It sends refused requests to several pages and reads them back through `SYS.LAST_RESULT`. Procedure in `Documentation/Features/windex_page_test.md`.
 
 ## Vendor Command Reference
-*Last updated: 2026-11-16 (phase 5: the 1.1.6 opcode table is replaced by the page map; the per-command reference is generated into `Documentation/commands.md`). Previously 2026-11-16 (marked as the 1.1.6 opcode space); 2026-11-16 (`REQ_GET_STATUS` loop-profiler selectors removed); 2026-11-05 (`REQ_GET_STATUS` wValue 32-33: S/PDIF measured rate, VCXO trim); 2026-11-01 (0x56/0x57 board name); 2026-10-31 (0x54/0x55 input source names replace the retired legacy channel gain/mute; 0x56/0x57 unassigned); 2026-10-23 (0x03 `REQ_OUTPUT_LATENCY`, one opcode for both directions; `REQ_GET_STATUS` wValue 26-28 ring health readouts); 2026-10-02 (0xC4 `SET_MCK_ENABLE` now rejects an enable onto a claimed pin with PIN_IN_USE); 2026-09-22 (0x52 also saves the output limiter settings device-wide; output limiter: 0x81 `REQ_LIMITER`, one opcode for both directions; 2026-09-20: tube preamp: parameter indices now 0-13; the 0x81 saturation meter is removed and 0x81 is unallocated again; 2026-09-18: tube preamp: indexed 0x3E/0x3F; 2026-09-12: RTA V3 bass capability and 82-byte band frames; 2026-09-07: Control Surfaces auxiliary outputs are now 0x04-0x07 slot-indexed with an 8.8 level; 0x02 and 0x03 removed; spectrum analyser V2 bank/fast-only bins, 0x08-0x0F; 2026-09-04: subharmonic synthesizer widened to 0x10-0x1F, 0x2C-0x2F and 0xA9-0xAE; 2026-09-02: subharmonic synthesizer 0x10-0x1A; REQ_GET_BUILD_INFO 0x80 added 2026-09-01: 64-byte git/date build stamp)*
+*Last updated: 2026-12-02 (page map: OUTPUT 12 / 16 commands with the PWM commands; totals 209 / 240). Previously 2026-12-02 (page map: SYS revision 2, 19 commands). Previously 2026-11-16 (phase 5: the 1.1.6 opcode table is replaced by the page map; the per-command reference is generated into `Documentation/commands.md`). Previously 2026-11-16 (marked as the 1.1.6 opcode space); 2026-11-16 (`REQ_GET_STATUS` loop-profiler selectors removed); 2026-11-05 (`REQ_GET_STATUS` wValue 32-33: S/PDIF measured rate, VCXO trim); 2026-11-01 (0x56/0x57 board name); 2026-10-31 (0x54/0x55 input source names replace the retired legacy channel gain/mute; 0x56/0x57 unassigned); 2026-10-23 (0x03 `REQ_OUTPUT_LATENCY`, one opcode for both directions; `REQ_GET_STATUS` wValue 26-28 ring health readouts); 2026-10-02 (0xC4 `SET_MCK_ENABLE` now rejects an enable onto a claimed pin with PIN_IN_USE); 2026-09-22 (0x52 also saves the output limiter settings device-wide; output limiter: 0x81 `REQ_LIMITER`, one opcode for both directions; 2026-09-20: tube preamp: parameter indices now 0-13; the 0x81 saturation meter is removed and 0x81 is unallocated again; 2026-09-18: tube preamp: indexed 0x3E/0x3F; 2026-09-12: RTA V3 bass capability and 82-byte band frames; 2026-09-07: Control Surfaces auxiliary outputs are now 0x04-0x07 slot-indexed with an 8.8 level; 0x02 and 0x03 removed; spectrum analyser V2 bank/fast-only bins, 0x08-0x0F; 2026-09-04: subharmonic synthesizer widened to 0x10-0x1F, 0x2C-0x2F and 0xA9-0xAE; 2026-09-02: subharmonic synthesizer 0x10-0x1A; REQ_GET_BUILD_INFO 0x80 added 2026-09-01: 64-byte git/date build stamp)*
 
 This section is the map of the command space. The per-command reference (number, directions, address, sizes, flags, doc line for every command) is `Documentation/commands.md`, whose tables are generated from `firmware/DSPi/vendor/pages/*.def`. The same data is machine-readable in `Documentation/protocol/dspi_commands.json`. Neither is edited by hand. `Documentation/protocol/legacy_map.json` maps every 1.1.6 opcode to its 1.1.7 command.
 
@@ -5136,15 +5257,15 @@ This section is the map of the command space. The per-command reference (number,
 A command is written `PAGE.NAME` (for example `FILTER.BAND`), and its 16-bit ID is `(page << 8) | cmd`.
 
 ### Page map
-*Last updated: 2026-11-30 (INPUT: bitstream status and decode config, revision 2; DIAG: `AC3_BENCH_RUN` / `_RESULT`, bench builds only; totals recounted). Previously 2026-11-23 (FX: spatializer commands, revision 3). Previously 2026-11-22 (FX: upmixer v2 commands). Previously 2026-11-22 (FX: `UPMIX_ROUTE`, revision 2). Previously 2026-11-20 (DIAG: six `WIRECAP_*` commands, bench builds only). Previously 2026-11-19 (DIAG: `EQ_PROF`, `EQ_PROF_RESET_MIN`, bench builds only); 2026-11-18 (pin availability GETs on INPUT, OUTPUT, CS, XPORT and CLOCK; SYS.PIN_STATE and SYS.PIN_CLAIMS); 2026-11-16*
+*Last updated: 2026-12-02 (OUTPUT: `PIN_R`, `PWM_PIN_AVAIL`, `PWM_LEVEL`; totals 209 / 240). Previously 2026-12-02 (SYS: `PDM_STATS` retired, revision 2; totals 206 / 237). Previously 2026-11-30 (INPUT: bitstream status and decode config, revision 2; DIAG: `AC3_BENCH_RUN` / `_RESULT`, bench builds only; totals recounted). Previously 2026-11-23 (FX: spatializer commands, revision 3). Previously 2026-11-22 (FX: upmixer v2 commands). Previously 2026-11-22 (FX: `UPMIX_ROUTE`, revision 2). Previously 2026-11-20 (DIAG: six `WIRECAP_*` commands, bench builds only). Previously 2026-11-19 (DIAG: `EQ_PROF`, `EQ_PROF_RESET_MIN`, bench builds only); 2026-11-18 (pin availability GETs on INPUT, OUTPUT, CS, XPORT and CLOCK; SYS.PIN_STATE and SYS.PIN_CLAIMS); 2026-11-16*
 
 | Page | Mnemonic | Holds | Commands, RP2040 / RP2350 release | Source |
 |---|---|---|---|---|
 | 0x00 | (none) | Nothing. Every request is refused, apart from the MS OS 2.0 descriptor request | 0 | |
-| 0x01 | `SYS` | Discovery, identity, device name, last result, bootloader, system and stream telemetry, pin map | 20 / 20 | `pages/sys.def`, `vc_page_sys.c` |
+| 0x01 | `SYS` | Discovery, identity, device name, last result, bootloader, system and stream telemetry, pin map | 19 / 19 | `pages/sys.def`, `vc_page_sys.c` |
 | 0x02 | `STORE` | Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters | 12 / 12 | `pages/store.def`, `vc_page_store.c` |
 | 0x03 | `INPUT` | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode | 19 / 24 | `pages/input.def`, `vc_page_input.c` |
-| 0x04 | `OUTPUT` | Output type and pins, output latency, ADAT TX, DAC hardware mute | 9 / 13 | `pages/output.def`, `vc_page_output.c` |
+| 0x04 | `OUTPUT` | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute | 12 / 16 | `pages/output.def`, `vc_page_output.c` |
 | 0x05 | `ROUTE` | Matrix, per-output controls, delays, channel names, preamp, master and user volume | 15 / 15 | `pages/route.def`, `vc_page_route.c` |
 | 0x06 | `FILTER` | EQ and crossover bands, bypasses | 3 / 3 | `pages/filter.def`, `vc_page_filter.c` |
 | 0x07 | `DYN` | Limiter, leveller, loudness | 17 / 17 | `pages/dyn.def`, `vc_page_dyn.c` |
@@ -5159,7 +5280,7 @@ A command is written `PAGE.NAME` (for example `FILTER.BAND`), and its 16-bit ID 
 | 0xF0 | `DIAG` | Bench and diagnostic commands with no stability promise | 0 / 0 (17 in bench builds) | `pages/diag.def`, `vc_page_diag.c` |
 | 0xF1-0xFF | | Reserved | | |
 
-Every page is at revision 1 except INPUT, at 2 since 2026-11-30 (`INPUT.SPDIF_RX_BITSTREAM_STATUS` 0x28 and `INPUT.DECODE_CONFIG` 0x60, both platforms), and FX, at 3 since 2026-11-23 (`FX.SPATIAL_CONFIG` and `FX.SPATIAL_ENABLE` to `FX.SPATIAL_TRIM`, 0xB0 to 0xBA, both platforms) and at 2 since 2026-11-22 (upmixer v2: `FX.UPMIX_ROUTE`, `FX.UPMIX_CONFIG_EXT` and `FX.UPMIX_SOURCE_A` to `FX.UPMIX_BACK_OFFSET` added, the config commands profile-addressed, `FX.UPMIX_STATUS` grown to 32 bytes). Totals: 207 commands on RP2040 and 238 on RP2350 in release builds, 255 in the `.def` files (2026-11-30: +2 `INPUT` commands and +2 bench-only `DIAG.AC3_BENCH_*` from the ac3-dts-decode merge, and the release totals recounted from the registry, which the earlier 203 / 234 understated by 2; 2026-11-23: +11 spatializer; 2026-11-19: +2 bench-only `DIAG.EQ_PROF*`; 2026-11-20: +6 bench-only `DIAG.WIRECAP_*`, listed below; 2026-11-22: +6 RP2350-only upmixer commands). Paths are under `firmware/DSPi/vendor/`.
+Every page is at revision 1 except SYS, at 2 since 2026-12-02 (`SYS.PDM_STATS` 0x44 retired as `VC_RESERVED`), INPUT, at 2 since 2026-11-30 (`INPUT.SPDIF_RX_BITSTREAM_STATUS` 0x28 and `INPUT.DECODE_CONFIG` 0x60, both platforms), and FX, at 3 since 2026-11-23 (`FX.SPATIAL_CONFIG` and `FX.SPATIAL_ENABLE` to `FX.SPATIAL_TRIM`, 0xB0 to 0xBA, both platforms) and at 2 since 2026-11-22 (upmixer v2: `FX.UPMIX_ROUTE`, `FX.UPMIX_CONFIG_EXT` and `FX.UPMIX_SOURCE_A` to `FX.UPMIX_BACK_OFFSET` added, the config commands profile-addressed, `FX.UPMIX_STATUS` grown to 32 bytes). Totals: 209 commands on RP2040 and 240 on RP2350 in release builds, 261 in the registry with `DIAG` (2026-12-02: +3 `OUTPUT.PIN_R`, `OUTPUT.PWM_PIN_AVAIL` and `OUTPUT.PWM_LEVEL` at 0x13 to 0x15, both platforms, added inside the unreleased page revision; before that -1 `SYS.PDM_STATS`, 206 / 237 and 258; previously 207 / 238 and 255 in the `.def` files. 2026-11-30: +2 `INPUT` commands and +2 bench-only `DIAG.AC3_BENCH_*` from the ac3-dts-decode merge, and the release totals recounted from the registry, which the earlier 203 / 234 understated by 2; 2026-11-23: +11 spatializer; 2026-11-19: +2 bench-only `DIAG.EQ_PROF*`; 2026-11-20: +6 bench-only `DIAG.WIRECAP_*`, listed below; 2026-11-22: +6 RP2350-only upmixer commands). Paths are under `firmware/DSPi/vendor/`.
 
 **`DSPI_WIRECAP` DIAG commands (2026-11-20).** Payload layouts are in `Documentation/Features/wirecap_test_rig.md`.
 
@@ -5221,11 +5342,11 @@ PEQ and crossover share one band address space. `FILTER.BAND` and `FILTER.BAND_B
 Crossover bands (20..23) are refused on input channels (channel < `CH_OUT_1`). See `Documentation/Features/crossover_filters_spec.md` for the complete crossover spec.
 
 ### Bulk Parameter Transfer
-*Last updated: 2026-12-01 (buffer paragraph: the buffer is the transient region; the apply's deferred directory write needs the region, so it lands later when a transport takes it first). Previously 2026-12-01 (SET ordering: `bulk_params_pending` drops only after the apply has returned, and the apply's DAC mute directory write is deferred until then). Previously 2026-11-30 (wire V37, 6292 bytes: AC-3 decode section from the ac3-dts-decode merge). Previously 2026-11-23 (wire V36, 6284 bytes: spatializer section). Previously 2026-11-22 (wire V35, 6252 bytes). Previously 2026-11-20 (new "Gain conversion" paragraph). Previously 2026-11-16 (transport, SET and buffer paragraphs describe `STORE.ALL_PARAMS` on the paged protocol). Previously 2026-11-15 (wire-format paragraph: crossover section is 1088 bytes at 17 channels, arrays sized for 17 channels, SET accepts only V32). Previously 2026-09-22 (wire V32: output limiter section appended at 6028, total 6136; 2026-09-20: wire V31 tube section revised in place: `xfmr_damping` / `xfmr_res_hz` plus a reserved float, still 48 bytes and total 6028; 2026-09-18 wire V31: tube preamp section appended, total 6028; 2026-09-04 wire V30: subharm section grows 16 to 36 bytes, total 5980; 2026-08-02 wire V28: input-config `spdif_rx_pin_ext` grows to 3 entries for SPDIF input 4; section and total size unchanged)*
+*Last updated: 2026-12-02 (wire V38 final: maxima shrink to 16/8/4, the pin section grows to 16 bytes with PWM right pins and levels, output type 2 is PWM, total 5920 bytes). Previously 2026-12-02 (wire V38: same layout and maxima, header counts 16/8/4 and 6/4/2). Previously 2026-12-01 (buffer paragraph: the buffer is the transient region; the apply's deferred directory write needs the region, so it lands later when a transport takes it first). Previously 2026-12-01 (SET ordering: `bulk_params_pending` drops only after the apply has returned, and the apply's DAC mute directory write is deferred until then). Previously 2026-11-30 (wire V37, 6292 bytes: AC-3 decode section from the ac3-dts-decode merge). Previously 2026-11-23 (wire V36, 6284 bytes: spatializer section). Previously 2026-11-22 (wire V35, 6252 bytes). Previously 2026-11-20 (new "Gain conversion" paragraph). Previously 2026-11-16 (transport, SET and buffer paragraphs describe `STORE.ALL_PARAMS` on the paged protocol). Previously 2026-11-15 (wire-format paragraph: crossover section is 1088 bytes at 17 channels, arrays sized for 17 channels, SET accepts only V32). Previously 2026-09-22 (wire V32: output limiter section appended at 6028, total 6136; 2026-09-20: wire V31 tube section revised in place: `xfmr_damping` / `xfmr_res_hz` plus a reserved float, still 48 bytes and total 6028; 2026-09-18 wire V31: tube preamp section appended, total 6028; 2026-09-04 wire V30: subharm section grows 16 to 36 bytes, total 5980; 2026-08-02 wire V28: input-config `spdif_rx_pin_ext` grows to 3 entries for SPDIF input 4; section and total size unchanged)*
 
-`STORE.ALL_PARAMS` transfers the complete DSP state in one control transfer (6292 bytes at V37), replacing dozens of individual vendor requests. `STORE.ALL_PARAMS_CHUNK` moves the same struct in offset-addressed pieces for hosts limited to 4 KB per transfer (see "Bulk and chunk sessions").
+`STORE.ALL_PARAMS` transfers the complete DSP state in one control transfer (5920 bytes at V38), replacing dozens of individual vendor requests. `STORE.ALL_PARAMS_CHUNK` moves the same struct in offset-addressed pieces for hosts limited to 4 KB per transfer (see "Bulk and chunk sessions").
 
-**Wire format:** `WireBulkParams` (`bulk_params.h`, `WIRE_FORMAT_VERSION` 37, total 6292 bytes; V35 appended the 116-byte upmixer v2 section, V36 the 32-byte spatializer section and V37 the 8-byte AC-3 decode section `WireAc3Params` at offset 6284, each field stored plus one and applied only when the SET applies pins, like the limiter); packed struct with header, global params, crossfeed, legacy channel gains, delays, matrix crosspoints, matrix outputs, pin config, EQ bands, channel names, I2S config, leveller config, preamp config (`WirePreampConfig`, 16 bytes), master volume config (`WireMasterVolume`, 16 bytes), input source config (`WireInputConfig`, 16 bytes), LG Sound Sync (`WireLgSoundSync`, 16 bytes), user volume/mute (`WireUserVolume`, 16 bytes), DAC hardware mute (`WireDacHwMute`, 16 bytes, V10+), and **crossover bands** (`WireCrossoverConfig`, V11+; 1088 bytes = 17 × 4 × `WireBandParams` since the V16 unified channel model). V12 claims two reserved bytes inside `WireInputConfig` for `i2s_rx_pin` and `i2s_input_rate` (enum 0=44100, 1=48000, 2=96000); V12 payloads are byte-identical in size to V11. All arrays sized at platform maximums (RP2350: 17 channels, 8 inputs, 9 outputs, 5 pins, 12 PEQ bands, 4 crossover bands per channel), indexed by firmware channel index, so RP2040 uses rows 0-6. Unused entries zero-padded; for crossover, input rows (channel < `CH_OUT_1`) are zeroed on collect and skipped on apply. SET accepts only the current `format_version` at exactly 6292 bytes with matching platform and channel counts. Anything else fails the request (`VC_ERR_LENGTH` or `VC_ERR_VALUE`, a STALL on USB) and changes nothing. **V20** repurposes the `WireCrossfeedParams` reserved byte (offset 3) as `output_pair_mask` (bit p = crossfeed on output pair p); struct sizes are unchanged. **V22** carries the Linkwitz-Transform target `Q` in the EQ `WireBandParams.reserved[2]` bytes (`uint16` LE, `Q*512`; zero for non-LT types), so struct sizes stay unchanged. (V21 claimed one `WireInputConfig` reserved byte for the I2S clock master/slave mode, also size-neutral.) **V23** tail-appends the 24-byte `WirePsybassParams` (psychoacoustic bass: `enabled` + `output_mask` + five floats), bringing the total to 5900 bytes. **V24** claims three `WireInputConfig` reserved bytes for the ADAT input (`adat_input_pin`, `adat_input_enabled_p1`, `adat_clock_mode_p1`, each 0 = absent/keep-live); struct sizes and the 5900-byte total are unchanged. **V25** tail-appends the 44-byte `WireUpmixParams` (RP2350 stereo upmixer: enabled + centre/surround modes + reserved + ten floats; layout-identical to `UpmixConfigPacket`), bringing the total to 5944 bytes; the section is zeroed on collect and ignored on apply on RP2040. **V28** widens `WireInputConfig.spdif_rx_pin_ext` from 2 to 3 entries (SPDIF input 4), consuming that section's last reserved byte and shifting `spdif_rx_enabled_ext_p1`, `i2s_clock_mode` and the ADAT input fields down one byte; the section stays 16 bytes and the 5944-byte total and every later section offset are unchanged. The input-config section now has no reserved bytes left. **V29** tail-appends the 16-byte `WireSubharmParams` (subharmonic synthesizer: `enabled` + `reserved0` + `output_mask` + `low_db`/`high_db`/`boost_db`) at offset 5944, bringing the total to 5960 bytes. **V30** grows that section to 36 bytes by tail-appending `top_db`, `select_depth`, `select_hold_ms`, `ceiling_db`, `select_mode`, `link_pairs` and two reserved bytes, bringing the total to 5980 bytes; the section offset stays 5944 and `solo` is deliberately absent (runtime-only). **V31** tail-appends the 48-byte `WireTubeParams` (tube preamp: `enabled` + `tube_type` + `rectifier` + `xfmr_enabled` + `output_mask` + two reserved bytes + nine floats + one reserved float) at offset 5980, bringing the total to 6028 bytes. The two output-stage floats are `xfmr_damping` and `xfmr_res_hz`; the layout was revised in place before release, so there is only one V31. Apply clamps `tube_type` and `rectifier` and copies the character fields verbatim, never running the tube-type row lookup, which would overwrite a saved Custom voicing. **V32** tail-appends the 108-byte `WireLimiterParams` (output limiter: nine 12-byte per-output records of `enabled`, `link_group`, two reserved bytes, `threshold_db`, `release_ms`) at offset 6028, bringing the total to 6136 bytes.
+**Wire format:** `WireBulkParams` (`bulk_params.h`, `WIRE_FORMAT_VERSION` 38, total 5920 bytes. V38 (2026-12-02) drops the sub output: the maxima become `WIRE_MAX_CHANNELS` 16, `WIRE_MAX_OUTPUT_CHANNELS` 8 and `WIRE_MAX_PIN_OUTPUTS` 4, so every channel-, output- and pin-dimensioned array loses one entry (the crossover section is 1024 bytes, the limiter section 96), and the header counts are 16/8/4 channels/outputs/pins on RP2350 and 6/4/2 on RP2040. `WirePinConfig` grows from 8 to 16 bytes: `num_pin_outputs`, `pins[4]` (a PWM slot's left pin), `pins_r[4]` (PWM right pins, applied with the pins) and `pwm_levels[4]` (always applied, through `output_pwm_levels_restore()`), then 3 reserved bytes. `output_types` accepts 2 (PWM). Later sections now start at psybass 5516, upmixer 5540, subharm 5584, tube 5620, limiter 5668, upmixer v2 5764, spatializer 5880 and AC-3 5912. A V37 SET is rejected. The bulk apply ends with `output_latency_resolve_pwm()` (see "PWM Output"). The version history below gives each section's size and offset when it was added. V35 appended the 116-byte upmixer v2 section, V36 the 32-byte spatializer section and V37 the 8-byte AC-3 decode section `WireAc3Params` at offset 6284, each field stored plus one and applied only when the SET applies pins, like the limiter); packed struct with header, global params, crossfeed, legacy channel gains, delays, matrix crosspoints, matrix outputs, pin config, EQ bands, channel names, I2S config, leveller config, preamp config (`WirePreampConfig`, 16 bytes), master volume config (`WireMasterVolume`, 16 bytes), input source config (`WireInputConfig`, 16 bytes), LG Sound Sync (`WireLgSoundSync`, 16 bytes), user volume/mute (`WireUserVolume`, 16 bytes), DAC hardware mute (`WireDacHwMute`, 16 bytes, V10+), and **crossover bands** (`WireCrossoverConfig`, V11+; 1088 bytes = 17 × 4 × `WireBandParams` since the V16 unified channel model). V12 claims two reserved bytes inside `WireInputConfig` for `i2s_rx_pin` and `i2s_input_rate` (enum 0=44100, 1=48000, 2=96000); V12 payloads are byte-identical in size to V11. All arrays sized at platform maximums (RP2350 since V38: 16 channels, 8 inputs, 8 outputs, 4 pins, 12 PEQ bands, 4 crossover bands per channel; 17/9/5 before), indexed by firmware channel index, so RP2040 uses rows 0-5. Unused entries zero-padded; for crossover, input rows (channel < `CH_OUT_1`) are zeroed on collect and skipped on apply. SET accepts only the current `format_version` at exactly 5920 bytes (6292 at V37) with matching platform and channel counts. Anything else fails the request (`VC_ERR_LENGTH` or `VC_ERR_VALUE`, a STALL on USB) and changes nothing. **V20** repurposes the `WireCrossfeedParams` reserved byte (offset 3) as `output_pair_mask` (bit p = crossfeed on output pair p); struct sizes are unchanged. **V22** carries the Linkwitz-Transform target `Q` in the EQ `WireBandParams.reserved[2]` bytes (`uint16` LE, `Q*512`; zero for non-LT types), so struct sizes stay unchanged. (V21 claimed one `WireInputConfig` reserved byte for the I2S clock master/slave mode, also size-neutral.) **V23** tail-appends the 24-byte `WirePsybassParams` (psychoacoustic bass: `enabled` + `output_mask` + five floats), bringing the total to 5900 bytes. **V24** claims three `WireInputConfig` reserved bytes for the ADAT input (`adat_input_pin`, `adat_input_enabled_p1`, `adat_clock_mode_p1`, each 0 = absent/keep-live); struct sizes and the 5900-byte total are unchanged. **V25** tail-appends the 44-byte `WireUpmixParams` (RP2350 stereo upmixer: enabled + centre/surround modes + reserved + ten floats; layout-identical to `UpmixConfigPacket`), bringing the total to 5944 bytes; the section is zeroed on collect and ignored on apply on RP2040. **V28** widens `WireInputConfig.spdif_rx_pin_ext` from 2 to 3 entries (SPDIF input 4), consuming that section's last reserved byte and shifting `spdif_rx_enabled_ext_p1`, `i2s_clock_mode` and the ADAT input fields down one byte; the section stays 16 bytes and the 5944-byte total and every later section offset are unchanged. The input-config section now has no reserved bytes left. **V29** tail-appends the 16-byte `WireSubharmParams` (subharmonic synthesizer: `enabled` + `reserved0` + `output_mask` + `low_db`/`high_db`/`boost_db`) at offset 5944, bringing the total to 5960 bytes. **V30** grows that section to 36 bytes by tail-appending `top_db`, `select_depth`, `select_hold_ms`, `ceiling_db`, `select_mode`, `link_pairs` and two reserved bytes, bringing the total to 5980 bytes; the section offset stays 5944 and `solo` is deliberately absent (runtime-only). **V31** tail-appends the 48-byte `WireTubeParams` (tube preamp: `enabled` + `tube_type` + `rectifier` + `xfmr_enabled` + `output_mask` + two reserved bytes + nine floats + one reserved float) at offset 5980, bringing the total to 6028 bytes. The two output-stage floats are `xfmr_damping` and `xfmr_res_hz`; the layout was revised in place before release, so there is only one V31. Apply clamps `tube_type` and `rectifier` and copies the character fields verbatim, never running the tube-type row lookup, which would overwrite a saved Custom voicing. **V32** tail-appends the 108-byte `WireLimiterParams` (output limiter: nine 12-byte per-output records of `enabled`, `link_group`, two reserved bytes, `threshold_db`, `release_ms`) at offset 6028, bringing the total to 6136 bytes.
 
 **Per-version size anchors** live in `bulk_params.h` (`WIRE_BULK_PARAMS_V{N}_SIZE`, N=2..12). Each legacy-section apply gate inside `bulk_params_apply()` compares `payload_length` against its own version's anchor, NOT against `sizeof(WireBulkParams)`. Without this discipline, growing the struct would silently lock older payloads out of the very tail sections they own (e.g. a V10 payload would stop applying its DAC-mute section the moment V11 was added). V<11 payloads leave crossover state untouched on apply; V<12 payloads leave the I2S input pin/rate untouched.
 
@@ -5242,43 +5363,39 @@ Crossover bands (20..23) are refused on input channels (channel < `CH_OUT_1`). S
 **Buffer:** `bulk_param_buf`, the start of the transient region (`transient_region.h`, see "Transient Region"), at least `WIRE_BULK_BUF_SIZE` bytes (one `WireBulkParams`), shared between GET and SET, across transports and with the flash stage. Platform validation rejects mismatched `platform_id` or channel counts.
 
 ### Buffer Statistics
-*Last updated: 2026-11-16 (read through `SYS.BUFFER_STATS`, reset through `SYS.STATS_RESET`). Previously 2026-07-23 (consumer pool replaced by the slot ring; stats via a 48-frames-per-bucket mapping)*
+*Last updated: 2026-12-02 (PDM stats block reserved zero, flags bit 0 retired). Previously 2026-11-16 (read through `SYS.BUFFER_STATS`, reset through `SYS.STATS_RESET`). Previously 2026-07-23 (consumer pool replaced by the slot ring; stats via a 48-frames-per-bucket mapping)*
 
-Real-time buffer fill level monitoring for the SPDIF slot rings (DMA-side) and PDM buffers, accessible via USB vendor commands. Enables host applications to diagnose audio glitches, near-miss underruns, and pipeline health. There is no producer-side buffer to report: the pipeline renders into per-slot staging and copies it into the ring in the same call.
+Real-time buffer fill level monitoring for the SPDIF slot rings (DMA-side), accessible via USB vendor commands. Enables host applications to diagnose audio glitches, near-miss underruns, and pipeline health. There is no producer-side buffer to report: the pipeline renders into per-slot staging and copies it into the ring in the same call.
 
 **Ring-to-bucket mapping (2026-07-23).** The wire format and thresholds are unchanged: each slot's ring fill is mapped to legacy "buffer" buckets of 48 frames (a ring fill of N frames reports N/48 buckets, capped at `SPDIF_CONSUMER_BUFFER_COUNT` = 16), so `SYS.BUFFER_STATS` and its fill percentages keep byte- and semantics-compatibility with the old consumer-pool counts. Since 2026-10-16 the prefill thresholds compare frames against `OUTPUT_RING_TARGET_FILL_FRAMES` instead (see "Buffer Configuration").
 
-**Wire format:** `BufferStatsPacket` (44 bytes, fits in a single 64-byte USB control transfer). Contains per-instance SPDIF consumer stats (`SpdifBufferStats` x4, 8 bytes each), PDM stats (`PdmBufferStats`, 8 bytes), instance count, flags (PDM active, audio streaming), and a monotonic sequence counter.
+**Wire format:** `BufferStatsPacket` (44 bytes, fits in a single 64-byte USB control transfer). Contains per-instance SPDIF consumer stats (`SpdifBufferStats` x4, 8 bytes each), 8 reserved bytes that read zero (the PDM stats until 2026-12-02), instance count, flags (bit 1 audio streaming; bit 0, once PDM active, is retired and reads 0), and a monotonic sequence counter.
 
 **SPDIF stats per instance:** consumer free/prepared/playing counts with fill percentage and min/max watermarks (DMA-side pool).
 
-**PDM stats:** DMA circular buffer fill percentage and software ring buffer fill percentage, each with min/max watermarks.
-
 **Fill percentage formulas:**
 - SPDIF consumer: `(prepared + playing) * 100 / SPDIF_CONSUMER_BUFFER_COUNT` — healthy: 25-75%
-- PDM DMA: `((write_idx - read_idx) & (PDM_DMA_BUFFER_SIZE-1)) * 100 / PDM_DMA_BUFFER_SIZE` — healthy: ~12.5%
-- PDM ring: `((head - tail) & 0xFF) * 100 / RING_SIZE` — healthy: 0-10%
 
 **Producer fill formula:** `(capacity - free) * 100 / capacity` — measures in-flight + prepared buffers, since `prepared` alone is always near zero (DMA IRQ drains it on-demand via the connection).
 
 **Watermark tracking:** Consumer watermarks updated once per USB audio packet (~1ms) in `process_audio_packet()`. Overhead ~1-2us (ring pointer reads; consumer pool list traversals before the 2026-10-11 merge). Reset via `SYS.STATS_RESET` (1-byte mask, bit 0).
 
-**Implementation:** `audio_buffer_list_count()` inline in `pico/audio.h` for read-only list traversal. `pdm_stats_write_idx` volatile in `pdm_generator.c` exposes Core 1 write position to Core 0 (atomic on ARM). Helper functions in `usb_audio.c`: `count_pool_free()`, `count_pool_prepared()`, `update_buffer_watermarks()`, `reset_buffer_watermarks()`.
+**Implementation:** `audio_buffer_list_count()` inline in `pico/audio.h` for read-only list traversal. Helper functions in `usb_audio.c`: `count_pool_free()`, `count_pool_prepared()`, `update_buffer_watermarks()`, `reset_buffer_watermarks()`.
 
-**BSS impact:** ~18 bytes total (watermark arrays + sequence counter + pdm_stats_write_idx).
+**BSS impact:** ~14 bytes total (watermark arrays + sequence counter).
 
 ---
 
 ## I2S Output Support
-*Last updated: 2026-11-20 (PIO0 fixed program placement). Previously 2026-11-16 (vendor commands on the OUTPUT and CLOCK pages), 2026-04-09*
+*Last updated: 2026-12-02 (slots can also be PWM; `OUTPUT.TYPE` 2). Previously 2026-12-02 (PIO1/PIO2 users: PDM removed). Previously 2026-11-20 (PIO0 fixed program placement). Previously 2026-11-16 (vendor commands on the OUTPUT and CLOCK pages), 2026-04-09*
 
 ### Overview
 
-Each output slot can be independently configured as S/PDIF or I2S at runtime via vendor commands. A new `pico_audio_i2s_multi` library mirrors the proven `pico_audio_spdif_multi` patterns. The S/PDIF library is completely unchanged.
+Each output slot can be independently configured as S/PDIF or I2S at runtime via vendor commands. A new `pico_audio_i2s_multi` library mirrors the proven `pico_audio_spdif_multi` patterns. The S/PDIF library is completely unchanged. Since 2026-12-02 a slot can also be PWM (type 2), a third library with the same instance contract that uses no PIO (see "PWM Output"). Every dispatch site that switches on the slot type has a PWM arm.
 
 ### Architecture
 
-- **PIO0:** S/PDIF and I2S programs coexist in the block's 32-slot instruction memory. Since 2026-11-20 the S/PDIF encoder (14) is the only S/PDIF program: with clkout (8) and dataout (8) it uses 30 of 32 slots in internal-clock mode, and with the 17-instruction extclk program it uses 31 of 32 under an external I2S master (see "PIO Program" under SPDIF Output System). Placement is fixed by construction (since 2026-11-20): both libraries load with `pio_add_program_at_offset()`, the S/PDIF encoder at `PICO_AUDIO_SPDIF_PIO_PROGRAM_OFFSET` (0, slots 0..13) and the I2S programs in the region from `PICO_AUDIO_I2S_PIO_PROGRAM_BASE` (14): clkout 14..21 + dataout 22..29 under internal clocking, extclk 14..30 under an external master. The two regions never overlap, and the two I2S clocking modes overlay the same region and evict each other, so every load lands on free slots whatever the load/evict order. First-fit `pio_add_program()` could fragment the block: a S/PDIF encoder loaded below a resident clkout + dataout left 18 free slots but only 16 contiguous, and the 17-instruction extclk load then panicked. `usb_audio.c` static-asserts the layout, and that S/PDIF/I2S input capture (`PICO_SPDIF_RX_PIO`) is on another block; ADAT, PDM and the wirecap rig use PIO1/PIO2 and MCK uses CLK_GPOUT, so nothing else loads into PIO0. Each library releases its programs when its last instance on the block is torn down, so the lazy loads always find room. Each SM's side-set pins are independent. S/PDIF side-set is the data pin, I2S side-set is BCK/LRCLK.
+- **PIO0:** S/PDIF and I2S programs coexist in the block's 32-slot instruction memory. Since 2026-11-20 the S/PDIF encoder (14) is the only S/PDIF program: with clkout (8) and dataout (8) it uses 30 of 32 slots in internal-clock mode, and with the 17-instruction extclk program it uses 31 of 32 under an external I2S master (see "PIO Program" under SPDIF Output System). Placement is fixed by construction (since 2026-11-20): both libraries load with `pio_add_program_at_offset()`, the S/PDIF encoder at `PICO_AUDIO_SPDIF_PIO_PROGRAM_OFFSET` (0, slots 0..13) and the I2S programs in the region from `PICO_AUDIO_I2S_PIO_PROGRAM_BASE` (14): clkout 14..21 + dataout 22..29 under internal clocking, extclk 14..30 under an external master. The two regions never overlap, and the two I2S clocking modes overlay the same region and evict each other, so every load lands on free slots whatever the load/evict order. First-fit `pio_add_program()` could fragment the block: a S/PDIF encoder loaded below a resident clkout + dataout left 18 free slots but only 16 contiguous, and the 17-instruction extclk load then panicked. `usb_audio.c` static-asserts the layout, and that S/PDIF/I2S input capture (`PICO_SPDIF_RX_PIO`) is on another block; ADAT and the wirecap rig use PIO1/PIO2 and MCK uses CLK_GPOUT, so nothing else loads into PIO0. Each library releases its programs when its last instance on the block is torn down, so the lazy loads always find room. Each SM's side-set pins are independent. S/PDIF side-set is the data pin, I2S side-set is BCK/LRCLK.
 - **MCK:** Generated by hardware **CLK_GPOUTn** (clock peripheral output), not PIO. No state machine consumed — see "Master Clock (CLK_GPOUTn)" below. **PIO1 SM1 is now free** (previously the MCK toggle program); reserved for future use.
 - **OutputSlot abstraction** in `usb_audio.c` manages per-slot type, holding either a SPDIF or I2S instance.
 - **DMA IRQ:** none. Both output types play from free-running rings (see "IRQ Handling"); S/PDIF RX alone uses DMA_IRQ_1.
@@ -5317,13 +5434,13 @@ Each output slot can be independently configured as S/PDIF or I2S at runtime via
 MCK is driven directly by **CLK_GPOUTn** (hardware clock peripheral output) — `clock_gpio_init_int_frac8()` configures the 24.8 divider against `clk_sys` (AUXSRC_VALUE_CLK_SYS). The previous PIO-toggle implementation needed a `÷2` factor in the denominator (PIO clk = 2 × MCK), which halved divider precision and made every 256× combination fractional; with GPOUTn only 96 kHz × 256× remains fractional. The 96 kHz × 256× clamp that used to silently force 128× has been removed.
 
 ### Vendor Commands
-*Last updated: 2026-11-16 (OUTPUT and CLOCK page commands)*
+*Last updated: 2026-12-02 (`OUTPUT.TYPE` accepts 2, PWM). Previously 2026-11-16 (OUTPUT and CLOCK page commands)*
 
 Each is one GET and SET pair with a 1-byte payload. A refused SET STALLs on USB, and the reason is in `SYS.LAST_RESULT`.
 
 | Command | Address | Payload |
 |---------|---------|---------|
-| `OUTPUT.TYPE` | output slot | 0 = S/PDIF, 1 = I2S; anything else is `VC_ERR_VALUE`. Deferred to the main loop |
+| `OUTPUT.TYPE` | output slot | 0 = S/PDIF, 1 = I2S, 2 = PWM (2026-12-02, see "PWM Output"); anything else is `VC_ERR_VALUE`. Deferred to the main loop |
 | `CLOCK.I2S_BCK_PIN` | role (0 = master/unified pair, 1 = slave pair) | BCK GPIO, LRCLK is BCK + 1; 0xFF resets the role to its default |
 | `CLOCK.MCK_ENABLE` | none | 0 or 1 |
 | `CLOCK.MCK_PIN` | none | GPIO, 0xFF resets to the default |
@@ -5362,12 +5479,12 @@ Full specification: `Documentation/Features/i2s_output_spec.md`
 ---
 
 ## ADAT Bulk Output
-*Last updated: 2026-11-16 (config commands named `OUTPUT.ADAT_TX_*`). Previously 2026-10-23 (576-frame ring for the 512-frame slot rings); 2026-10-11 (output rings: synchronous skip mirror, keep-alive, measured resync anchor, 960-frame ring; lead bound `ADAT_MAX_LEAD_FRAMES` on the resync and skip mirror). Previously, 2026-07-13 (LUT-driven NRZI encoder; single float->S24 conversion point shared with the slots)*
+*Last updated: 2026-12-02 (concurrent with the slots only; PDM removed). Previously 2026-11-16 (config commands named `OUTPUT.ADAT_TX_*`). Previously 2026-10-23 (576-frame ring for the 512-frame slot rings); 2026-10-11 (output rings: synchronous skip mirror, keep-alive, measured resync anchor, 960-frame ring; lead bound `ADAT_MAX_LEAD_FRAMES` on the resync and skip mirror). Previously, 2026-07-13 (LUT-driven NRZI encoder; single float->S24 conversion point shared with the slots)*
 
 RP2350 only. Streams all 8 main output channels (post-matrix, post per-output
 EQ/gain/delay/mute, the same finalized samples the SPDIF/I2S slots receive) as
 one ADAT lightpipe signal on a single GPIO (default 12), fully concurrent with
-the four output slots and PDM. 44.1/48 kHz only; the stream auto-suspends at
+the four output slots. 44.1/48 kHz only; the stream auto-suspends at
 higher rates and auto-resumes when the rate returns. RP2040 compiles the
 feature out (2 output channel pairs only).
 
@@ -5594,7 +5711,7 @@ Up to `SPDIF_RX_NUM_INPUTS` (4) SPDIF inputs share the single RX PIO state machi
 - Switching to I2S applies the selected `i2s_input_rate` (via `perform_rate_change()` when it differs from the current rate), then runs the same drain/prefill-to-50%/enable-in-sync handshake as SPDIF (minus the lock wait, since the synchronous input runs as soon as it is started). See the I2S Input prefill note below
 
 ### Input Capture Arena
-*Last updated: 2026-12-01 (the USB packet ring's slots join as `usb_slots`; USB is the fourth owner and holds the arena from boot). Previously 2026-11-30 (the ac3-dts-decode merge brings the S/PDIF member struct: FIFO, then on RP2350 the codec frame slots, DTS ADPCM history and block buffers, 32,720 B). Previously 2026-11-23 (the arena now sits in the `.bss_aligned` block at the start of RAM, see "Memory Layout"). Previously 2026-08-06 (new: the three capture buffers overlay one arena; receiver exclusivity is now a checked invariant). Previously, on the ac3-dts-decode branch, 2026-11-29 (DTS: the frame slots shrink to 2 x 2,792 B and the DTS ADPCM history joins the S/PDIF member, now 32,720 B). Previously 2026-11-29 (the AC-3 decoded ring is now two planar block buffers of the same 12,288 B, so the S/PDIF member is unchanged at 32,264 B). Previously 2026-10-22 (the S/PDIF member is a struct: FIFO first, then on RP2350 the AC-3 frame slots and decoded ring, 32,264 B in all, still under the I2S member).*
+*Last updated: 2026-12-02 (`pdm_dma_buffer` gone from the not-in-arena list). Previously 2026-12-01 (the USB packet ring's slots join as `usb_slots`; USB is the fourth owner and holds the arena from boot). Previously 2026-11-30 (the ac3-dts-decode merge brings the S/PDIF member struct: FIFO, then on RP2350 the codec frame slots, DTS ADPCM history and block buffers, 32,720 B). Previously 2026-11-23 (the arena now sits in the `.bss_aligned` block at the start of RAM, see "Memory Layout"). Previously 2026-08-06 (new: the three capture buffers overlay one arena; receiver exclusivity is now a checked invariant). Previously, on the ac3-dts-decode branch, 2026-11-29 (DTS: the frame slots shrink to 2 x 2,792 B and the DTS ADPCM history joins the S/PDIF member, now 32,720 B). Previously 2026-11-29 (the AC-3 decoded ring is now two planar block buffers of the same 12,288 B, so the S/PDIF member is unchanged at 32,264 B). Previously 2026-10-22 (the S/PDIF member is a struct: FIFO first, then on RP2350 the AC-3 frame slots and decoded ring, 32,264 B in all, still under the I2S member).*
 
 The three input receivers and the USB input never run at the same time, so their capture buffers share one BSS arena (`firmware/DSPi/input_capture_arena.h`, defined in `audio_input.c`):
 
@@ -5607,7 +5724,7 @@ The three input receivers and the USB input never run at the same time, so their
 | `usb_slots` | `usb_audio.c`'s `audio_ring.slots` (4 packet slots, since 2026-12-01) | 2,352 B | 3,168 B |
 | **Arena** | union, aligned to the largest member's DMA wrap | **12,288 B / 4096-aligned** | **32,768 B / 8192-aligned** |
 
-This reclaims 4,092 B of BSS on RP2040 and 20,480 B on RP2350. Each module aliases its old symbol name onto its member with a macro, so all other references are unchanged, and each static-asserts its own ring constants against the arena geometry. The arena's alignment equals one I2S row, which is what keeps every row inside its own DMA write-address wrap region; the ADAT ring wraps on the whole 8 KB member. The SPDIF FIFO is chained ping-pong DMA (no address wrap) and needs only 4-byte alignment. Buffers deliberately **not** in the arena: `adat_ring` (ADAT *output*, runs with any input), the slot rings (`.slot_rings`) and `pdm_dma_buffer`. The USB ring's `head`, `tail` and `overrun_count` also stay outside: `usb_audio_drain_ring()` runs in every source mode and must read `head == tail` while a receiver owns the slots' bytes.
+This reclaims 4,092 B of BSS on RP2040 and 20,480 B on RP2350. Each module aliases its old symbol name onto its member with a macro, so all other references are unchanged, and each static-asserts its own ring constants against the arena geometry. The arena's alignment equals one I2S row, which is what keeps every row inside its own DMA write-address wrap region; the ADAT ring wraps on the whole 8 KB member. The SPDIF FIFO is chained ping-pong DMA (no address wrap) and needs only 4-byte alignment. Buffers deliberately **not** in the arena: `adat_ring` (ADAT *output*, runs with any input), and the slot rings (`.slot_rings`). The USB ring's `head`, `tail` and `overrun_count` also stay outside: `usb_audio_drain_ring()` runs in every source mode and must read `head == tail` while a receiver owns the slots' bytes.
 
 **Ownership invariant.** At most one receiver runs, and only the one the active source owns. `input_arena_claim()` panics if the arena is already held by a different owner; each `*_input_start()` claims and each `*_input_stop()` releases. USB (`INPUT_ARENA_USB`) owns the arena exactly while it is the active source: `arena_owner` starts at USB, matching `active_input_source`'s initialiser, so there is no boot window, and only the deferred switch handler moves it (2026-12-01, below). A receiver start while USB is the source therefore panics. Two enforcement points keep the invariant true rather than merely asserted:
 
@@ -5651,7 +5768,7 @@ This matches the user's product-level decision; it differs from the industry-sta
 - **`bulk_params_apply` integration.** `WireInputConfig.spdif_rx_pin` is applied on bulk SET when `apply_pins == true`, mirroring how `output_pins[]` is applied. If the new pin differs from the current one and SPDIF input is active, the hot-swap fires.
 
 ### SPDIF RX Implementation
-*Last updated: 2026-10-17 (per-rate decoder programs for 44.1 and 88.2 kHz)*
+*Last updated: 2026-12-02 (RP2040 PIO1 SM0 no longer PDM's). Previously 2026-10-17 (per-rate decoder programs for 44.1 and 88.2 kHz)*
 
 **Library**: Forked from `elehobica/pico_spdif_rx` v0.9.3 at `firmware/pico-extras/src/rp2_common/pico_spdif_rx/`.
 
@@ -5669,7 +5786,7 @@ This matches the user's product-level decision; it differs from the industry-sta
 
 **PIO Allocation**:
 - RP2350: PIO2 SM0 (dedicated block, no conflicts)
-- RP2040: PIO1 SM2 (SM0=PDM occupies SM0 when active; SM1 was MCK pre-GPOUTn refactor and is now free — the patched `pio_clear_instruction_memory()` removal in the SPDIF RX library is still required because PDM and the I2S libraries share PIO program memory regardless of the MCK move)
+- RP2040: PIO1 SM2 (SM0 was PDM's until 2026-12-02 and SM1 was MCK's before the GPOUT refactor; both are now free. The patched `pio_clear_instruction_memory()` removal in the SPDIF RX library is still required because the RX and I2S libraries share PIO1 program memory)
 
 **Clock and decoder programs**: sys_clk 307.2 MHz → PIO clock 122.88 MHz (divider 2.5, exact). The decoder re-synchronises on an edge, free-runs `cy` PIO cycles per symbol and latches at `lp` cycles into the next symbol, so `cy` must match the real symbol period or the latch points drift toward the following edge over the two- and three-symbol free runs. The upstream library shared one program per rate pair (44.1/48, 88.2/96, 176.4/192). Since 2026-10-17 each rate below 176.4 kHz has its own program, selected from the capture stage's detected rate (whose 6-symbol edge-interval windows separate 44.1 from 48 kHz without overlap); only one decoder program is resident at a time, so this costs no PIO instruction memory. 176.4 kHz still shares the 192 kHz program (neither is supported downstream).
 
@@ -6099,7 +6216,7 @@ The helper `i2s_effective_bck_pin()` resolves the pair the active clock mode act
 **Hardware notes.** The external master must run BCK = 64 x Fs with standard LRCLK polarity (no runtime format detection). Whenever the device is NOT in slave-clocked I2S operation it drives BCK/LRCLK itself if any I2S output or I2S input is active, so a hard-wired external master and the device can transiently both drive the pins across boots and mode/source transitions (documented user constraint; the firmware minimizes the windows). SPLIT clock-pin mode addresses this directly: because master (and every non-slave) role drives `i2s_bck_pin` while the external master feeds the separate `i2s_bck_pin_slave` pair, the two never contend on the same GPIOs; the dual-driver caveat applies only in UNIFIED mode where both share one pair.
 
 ### ADAT Input (RP2350 only)
-*Last updated: 2026-12-01 (clock servo runs from flash; see "Resources"). Previously 2026-11-19 (ADAT is an input block; its enable rides `input_enable_p1` on the wire). Previously 2026-11-16 (vendor commands on the INPUT page)*
+*Last updated: 2026-12-02 (PIO1 SM0 no longer PDM's). Previously 2026-12-01 (clock servo runs from flash; see "Resources"). Previously 2026-11-19 (ADAT is an input block; its enable rides `input_enable_p1` on the wire). Previously 2026-11-16 (vendor commands on the INPUT page)*
 
 `INPUT_SOURCE_ADAT` (3) is an 8-channel, 24-bit ADAT lightpipe input from one TOSLINK receiver, 44.1/48 kHz only (no SMUX/96k). Disabled by default; selectable only when `adat_input_enabled != 0` AND `adat_input_pin != 0xFF`, and only on RP2350 (RP2040 keeps the config state for wire/preset round-trips but has no PIO/DMA budget for the receiver). Files: `adat_input.c/h`, `adat_input.pio`.
 
@@ -6123,16 +6240,16 @@ The helper `i2s_effective_bck_pin()` resolves the pair the active clock mode act
 
 **Flash-write bracket.** `prepare_flash_write_operation()` treats a LOCKED ADAT input as a live source: it appears in the pre-mute drain, the streaming test, and the fade-settle loop (which calls `adat_input_poll()` until both the settle interval and the DAC hardware-mute hold have elapsed), matching the guarantees given to USB/SPDIF/I2S (see "DAC Hardware Mute"). Unlike SPDIF and I2S, ADAT is deliberately NOT stopped for the ~45 ms blackout: its RX is an IRQ-less free-running DMA ring with no decode-timeout alarms to race the blackout edge, and the poll re-acquires frame sync after the ring laps; `preset_loading` (still set from `prepare_pipeline_reset()`) then re-runs the drain/prefill/enable handshake once LOCKED returns.
 
-**Resources.** PIO1 SM2 (PIO1 SM0 = PDM, SM1 = ADAT TX); DMA channel 15 (RX ring, ENDLESS mode, no IRQ). The 8 KB `adat_rx_ring` lives in the shared `input_capture_arena` (see "Input Capture Arena"); the decode hot path (`adat_input_poll`, `adat_rx_header_ok`, `adat_rx_decode_frame`, `adat_rx_rate_machine`) is `DSP_TIME_CRITICAL` and RAM-resident (the acquisition probe/header scan stays cold in flash, since it runs only while muted). `adat_input_update_clock_servo()` runs from flash since 2026-12-01 with the rest of the servo tick path; the rate machine stays in RAM because the poll calls it at every delivery point. See "Memory Layout".
+**Resources.** PIO1 SM2 (SM1 = ADAT TX; SM0 was PDM's until 2026-12-02); DMA channel 15 (RX ring, ENDLESS mode, no IRQ). The 8 KB `adat_rx_ring` lives in the shared `input_capture_arena` (see "Input Capture Arena"); the decode hot path (`adat_input_poll`, `adat_rx_header_ok`, `adat_rx_decode_frame`, `adat_rx_rate_machine`) is `DSP_TIME_CRITICAL` and RAM-resident (the acquisition probe/header scan stays cold in flash, since it runs only while muted). `adat_input_update_clock_servo()` runs from flash since 2026-12-01 with the rest of the servo tick path; the rate machine stays in RAM because the poll calls it at every delivery point. See "Memory Layout".
 
 **Persistence.** ADAT input config persists like the other input blocks (disabled by default, pin `0xFF` = unset, GPIO claimed while the input is enabled; see "Input Blocks"). `WireInputConfig` (V24) gains `adat_input_pin`, an enable byte (since wire V34 the ADAT bit of `input_enable_p1`), and `adat_clock_mode_p1` (mode + 1; 0 absent, 1 master, 2 slave). The fields also ride `PresetSlot` (`SLOT_DATA_VERSION` 32) and the device-global `FlashOutputConfig` (`DIR_VERSION` 15), honoring `output_config_mode` exactly like the other physical-IO config. Vendor commands are `INPUT.ADAT_RX_ENABLE`, `INPUT.ADAT_RX_PIN`, `INPUT.ADAT_RX_CLOCK_MODE` and `INPUT.ADAT_RX_STATUS`, built on RP2350 only.
 
 ---
 
 ## Shared output divider
-*Last updated: 2026-10-11*
+*Last updated: 2026-12-02 (PDM no longer a user). Previously 2026-10-11*
 
-Every audio output clock and the input servo's feed-forward reference derive from one value, `audio_base_divider_16_8(fs)` in `audio_clock_div.h`: the 16.8 PIO divider for a 256 × Fs clock, rounded to nearest. S/PDIF TX and ADAT TX run it directly, PDM runs it (`PDM_OVERSAMPLE` is static-asserted to 256), I2S BCK (TX and the I2S RX clock master) runs exactly twice it, and MCK runs base × (256 / multiplier). `input_servo_apply()` references the same value, so its feed-forward folds the divider's rounding residual in.
+Every audio output clock and the input servo's feed-forward reference derive from one value, `audio_base_divider_16_8(fs)` in `audio_clock_div.h`: the 16.8 PIO divider for a 256 × Fs clock, rounded to nearest. S/PDIF TX and ADAT TX run it directly, I2S BCK (TX and the I2S RX clock master) runs exactly twice it, and MCK runs base × (256 / multiplier). `input_servo_apply()` references the same value, so its feed-forward folds the divider's rounding residual in.
 
 The rule a future edit must not break: never compute an output divider independently. Independent rounding gives clocks different ppm errors, and a divider ratio error is a rate offset between outputs that the soft VCXO (a common sys_clk trim) cannot correct. At 307.2 MHz the nearest-rounded base equals the earlier ceiling form at every supported rate (44.1, 48, 88.2, 96, 192 kHz), so only MCK at 44.1 kHz changed. The helper and its name match the `overclock` branch.
 
@@ -6454,7 +6571,7 @@ Phase 1 removed the vendor surface entirely (~9 KB saved). Phase 2 re-added it (
 ---
 
 ## Test Signal Generator
-*Last updated: 2026-11-16 (vendor commands on the MEAS page). Previously 2026-07-05*
+*Last updated: 2026-12-02 (Core 1 gating in `core1_worker.c`). Previously 2026-11-16 (vendor commands on the MEAS page). Previously 2026-07-05*
 
 The **test signal generator** ("siggen", `siggen.c` / `siggen.h`) synthesizes
 measurement and diagnostic signals directly into the output pipeline, without a
@@ -6491,7 +6608,7 @@ calls (and no float math on RP2040); any other pipeline rate falls back to the
 **Flags.** `SIGGEN_FLAG_RAW` bypasses only crossover + PEQ on generator channels
 (trim, master volume, mute, delay still apply) via `siggen_raw_mask`, which is read
 once per block by the per-output EQ gating on both cores (`audio_pipeline.c`,
-`pdm_generator.c`); the bypassed filter states freeze while RAW is active.
+`core1_worker.c`); the bypassed filter states freeze while RAW is active.
 `SIGGEN_FLAG_DECORR` gives noise types an independent generator per channel.
 `SIGGEN_FLAG_WALK` plays masked channels one per cycle. A channel emits only if it
 is both in `channel_mask` and enabled in the matrix mixer (enabled-intersection

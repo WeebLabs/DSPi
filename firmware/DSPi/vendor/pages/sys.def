@@ -1,5 +1,5 @@
 // Grammar: Documentation/Features/vendor_command_overhaul_plan.md section 8.3.
-VC_PAGE(SYS, 0x01, 1, "Discovery, identity, device name, last result, bootloader, system and stream telemetry")
+VC_PAGE(SYS, 0x01, 2, "Discovery, identity, device name, last result, bootloader, system and stream telemetry")
 
 VC_CMD(0x10, PROTOCOL_INFO, sys_protocol_info_get, VC_NONE,
        NONE, 16, 0, 0, 0, 0, "Protocol magic, version, page count and transfer limits")
@@ -19,7 +19,7 @@ VC_CMD(0x21, SERIAL, sys_serial_get, VC_NONE,
 VC_CMD(0x22, BUILD_INFO, sys_build_info_get, VC_NONE,
        NONE, 64, 0, 0, 0, 0, "Git describe and build date")
 VC_CMD(0x23, CORE1_MODE, sys_core1_mode_get, VC_NONE,
-       NONE, 1, 0, 0, 0, 0, "Current core 1 mode")
+       NONE, 1, 0, 0, 0, 0, "Current core 1 mode: 0 idle, 2 EQ worker (1 is retired)")
 VC_CMD(0x24, DEVICE_NAME, sys_device_name_get, sys_device_name_set,
        NONE, 32, 1, 32, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Board name, NUL padded; a SET keeps at most 31 bytes")
 
@@ -33,9 +33,8 @@ VC_CMD(0x41, USB_AUDIO_STATUS, sys_usb_audio_status_get, VC_NONE,
 VC_CMD(0x42, BUFFER_STATS, sys_buffer_stats_get, VC_NONE,
        NONE, 44, 0, 0, 0, 0, "BufferStatsPacket; each read advances its sequence counter")
 VC_CMD(0x43, PIPELINE_STATS, sys_pipeline_stats_get, VC_NONE,
-       NONE, 24, 0, 0, 0, 0, "Output ring underruns, drops, min prewrite, input gap us, background over budget")
-VC_CMD(0x44, PDM_STATS, sys_pdm_stats_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "PDM ring overruns, ring underruns, DMA overruns, DMA underruns")
+       NONE, 24, 0, 0, 0, 0, "Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes")
+VC_RESERVED(0x44, "retired: PDM_STATS")
 VC_CMD(0x45, SPDIF_TX_STATS, sys_spdif_tx_stats_get, VC_NONE,
        NONE, 24, 0, 0, 0, 0, "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3")
 VC_CMD(0x4F, STATS_RESET, VC_NONE, sys_stats_reset_set,

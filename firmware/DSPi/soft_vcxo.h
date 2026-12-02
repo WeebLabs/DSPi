@@ -3,7 +3,7 @@
  *
  * Replaces per-output PIO divider trimming for input clock tracking: a
  * ppm-level nudge of sys_clk moves every derived output clock (SPDIF TX,
- * I2S TX, ADAT TX, MCK, PDM) together, so inter-slot alignment is
+ * I2S TX, ADAT TX, MCK) together, so inter-slot alignment is
  * preserved by construction. See soft_vcxo.c for the mechanism.
  */
 

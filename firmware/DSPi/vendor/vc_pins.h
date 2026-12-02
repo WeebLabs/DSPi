@@ -24,6 +24,8 @@
 
 // Platform default GPIO of each pin output, in output_pins[] order.
 extern const uint8_t default_output_pins[NUM_PIN_OUTPUTS];
+// Default right-channel (PWM) pin of a slot: the slice partner of its default pin.
+#define DEFAULT_OUTPUT_PIN_R(i)  ((uint8_t)(default_output_pins[i] ^ 1u))
 
 bool is_valid_gpio_pin(uint8_t pin);
 
@@ -32,7 +34,7 @@ bool is_valid_gpio_pin(uint8_t pin);
 enum {
     PIN_FN_NONE      = 0,
     PIN_FN_OUTPUT    = 1,    // index = output slot
-    PIN_FN_PDM       = 2,
+    // 2 is retired (the removed PDM output): never reused.
     PIN_FN_I2S_CLK   = 3,    // index 0 master or unified pair, 1 slave pair; role 1 = LRCLK
     PIN_FN_MCK       = 4,
     PIN_FN_ADAT_TX   = 5,
@@ -43,8 +45,10 @@ enum {
     PIN_FN_UART_CTRL = 10,   // role 0 TX, 1 RX
     PIN_FN_I2C_CTRL  = 11,   // role 0 SDA, 1 SCL
     PIN_FN_CS        = 12,   // index = binding slot
+    PIN_FN_PWM_OUT   = 13,   // index = output slot; role 0 = L, 1 = R (one PWM slice)
     PIN_FN_COUNT
 };
+#define PIN_FN_UNUSED_MASK  ((1u << PIN_FN_NONE) | (1u << 2))   // values no function claims with
 
 #define PIN_CLAIM_ACTIVE  0u   // the function is in use (live or pending) and holds the pin
 #define PIN_CLAIM_STORED  1u   // a stored preference of a function not in use; blocks nothing
@@ -68,11 +72,13 @@ static inline uint8_t pin_claim_cs_type(const PinClaim *c) { return c->meta >> 4
 #define PIN_ADAT_CLAIMS 0
 #endif
 
-// Every claim a quiet device can list: SYS.PIN_CLAIMS must hold this many.
-#define PIN_CLAIMS_STEADY_MAX (NUM_PIN_OUTPUTS + PIN_ADAT_CLAIMS + SPDIF_RX_NUM_INPUTS + \
+// Every claim a quiet device can list: SYS.PIN_CLAIMS must hold this many. Each
+// output slot lists two (its data pin or PWM pair, and the stored right pin).
+#define PIN_CLAIMS_STEADY_MAX (2 * NUM_PIN_OUTPUTS + PIN_ADAT_CLAIMS + SPDIF_RX_NUM_INPUTS + \
                                I2S_RX_MAX_PAIRS + 4 + 1 + 1 + 2 + 2 + 2 * CS_MAX_BINDINGS)
-// A Control Surfaces revert can hold the outgoing and the reloading bindings at once.
-#define PIN_STATE_MAX_CLAIMS  (PIN_CLAIMS_STEADY_MAX + 2 * CS_MAX_BINDINGS)
+// A Control Surfaces revert can hold the outgoing and the reloading bindings at once,
+// and a queued type switch to or from PWM lists one more claim for its slot.
+#define PIN_STATE_MAX_CLAIMS  (PIN_CLAIMS_STEADY_MAX + 2 * CS_MAX_BINDINGS + NUM_PIN_OUTPUTS)
 
 typedef struct PinState {
     uint8_t  count;
@@ -88,9 +94,9 @@ void pin_state_add(PinState *st, uint8_t gpio, uint8_t fn, uint8_t idx,
 // UART, I2C, Control Surfaces and (outside a bulk push) the DAC mute are not
 // carried: their modules add their own live claims.
 typedef struct {
-    uint8_t output_pins[NUM_PIN_OUTPUTS];          // last entry is PDM
+    uint8_t output_pins[NUM_PIN_OUTPUTS];          // one per output slot (PWM: left)
+    uint8_t output_pins_r[NUM_PIN_OUTPUTS];        // PWM right pin, stored for every slot
     uint8_t output_types[NUM_SPDIF_INSTANCES];
-    uint8_t pdm_enabled;
     uint8_t input_source;
     uint8_t bck_pin[2];                            // [0] master or unified, [1] slave
     uint8_t clock_pin_mode;
@@ -124,8 +130,8 @@ typedef enum {
     PIN_CHECK_CLAIM = 1,    // validity plus conflicts against every active claim
 } PinCheckMode;
 
-// All of one function's pins as a unit. pin[1] is 0xFF for a one-pin function and is
-// derived (BCK + 1) for the I2S clock pair.
+// All of one function's pins as a unit. pin[1] is 0xFF for a one-pin function, is
+// derived (BCK + 1) for the I2S clock pair, and is the right pin for PWM_OUT.
 typedef struct {
     uint8_t fn;
     uint8_t idx;
@@ -137,6 +143,15 @@ uint8_t pin_check(const PinState *st, const PinRequest *rq, PinCheckMode mode);
 // True if `pin` would clash with an active claim of another function (sharing
 // exceptions applied). Used by Control Surfaces, which checks its own family itself.
 bool pin_conflicts(const PinState *st, uint8_t fn, uint8_t idx, uint8_t pin);
+
+// True if `pin`'s PWM slice is driven by another PWM user: a PWM output slot (not slot
+// `idx` itself when fn is PWM_OUT) or, for a PWM output, a Control Surfaces PWM binding.
+// Control Surfaces calls it for its PWM types; slice sharing inside CS is its own rule.
+bool pin_pwm_slice_conflicts(const PinState *st, uint8_t fn, uint8_t idx, uint8_t pin);
+
+// The right pin a slot's left pin implies: `pin_r` if the two are a valid PWM pair,
+// else the left pin's partner (pin ^ 1, or a valid alias partner when that is not a GPIO).
+uint8_t pin_pwm_partner(uint8_t pin_l, uint8_t pin_r);
 
 // Pin-pair rules shared with the CS display. pin_pair_group: the UART or I2C instance a
 // GPIO muxes to. pin_role_valid: the GPIO can be role 0 (TX, SDA) or 1 (RX, SCL).
@@ -168,7 +183,6 @@ uint8_t pin_start_check_output_type(uint8_t slot, uint8_t type);
 uint8_t pin_start_check_spdif_rx(uint8_t enabled, uint8_t count);
 uint8_t pin_start_check_i2s_rx(uint8_t enabled, uint8_t pairs);
 uint8_t pin_start_check_clock(uint8_t clock_pin_mode, uint8_t clock_mode);
-uint8_t pin_start_check_pdm(void);
 
 // ---- Restore: bulk push, preset load, factory reset, boot ----
 
@@ -178,7 +192,6 @@ uint8_t pin_start_check_pdm(void);
 typedef struct {
     uint16_t substituted;      // bit n: pin function n was replaced or forced off
     bool     source_reverted;  // the proposed input source could not start
-    bool     pdm_disabled;     // the proposed PDM enable could not claim its pin
 } PinValidateResult;
 
 // Correct `cfg` in place so every function in use can claim its pins, by the fixed
@@ -192,7 +205,7 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
 void pin_config_install(const PinConfig *cfg);
 
 // Validate against the live base (or the factory set with PIN_VALIDATE_BOOT), install,
-// switch PDM off and drop a pending input switch as the result says, and note it.
+// drop a pending input switch as the result says, and note it.
 void pin_restore_apply(PinConfig *cfg, uint8_t flags, PinValidateResult *res);
 
 // The substitution mask of the last restore, for SYS.PIN_STATE.

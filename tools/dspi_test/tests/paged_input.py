@@ -9,10 +9,11 @@ which only reserve pins, and the AC-3 / DTS decode settings) and restore them.
 
 import struct
 
+from .. import wire
 from ..framework import Skip, test
 from ..helpers import (BAD_GPIO, HIGHEST_GPIO, INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED,
                        blob_input_blocks, expect_stall, has_command, input_blocks, pin_claims, read_bulk, read_len,
-                       require_page, restore_input_blocks, spdif_rx_config, spdif_source, try_set)
+                       require_page, restore_input_blocks, spdif_rx_config, spdif_source, try_set, TYPE_I2S)
 
 INPUT = 0x03
 INPUT_USB, INPUT_I2S, INPUT_ADAT = 0, 2, 3
@@ -259,7 +260,7 @@ def i2s_rate_roundtrip(dev, profile, chk):
         chk.eq(dev.pget("INPUT.I2S_RX_RATE", length=4), orig, "rate restored")
 
 
-AC3_WIRE_OFF = 6284   # WireBulkParams.ac3 (V37): enabled, DRC and dialnorm modes, each plus one
+AC3_WIRE_OFF = wire.off("ac3")   # enabled, DRC and dialnorm modes, each plus one
 
 
 @test("paged_input")
@@ -396,7 +397,7 @@ def i2s_rx_enable_roundtrip(dev, profile, chk):
     saved = input_blocks(dev)
     nch = dev.pget_u8("INPUT.I2S_RX_CHANNELS")
     pairs = 4 if profile.platform_id == 1 else 1
-    no_i2s_out = not any(dev.pget_u8("OUTPUT.TYPE", i) for i in range(profile.num_spdif))
+    no_i2s_out = all(dev.pget_u8("OUTPUT.TYPE", i) != TYPE_I2S for i in range(profile.num_spdif))
     try:
         chk.eq(try_set(dev, "INPUT.I2S_RX_ENABLE", b"\x00"), "VC_OK", "switch the block off")
         chk.eq(_claim_states(dev, FN_I2S_RX), {p: PIN_CLAIM_STORED for p in range(pairs)}, "data pins stored while off")

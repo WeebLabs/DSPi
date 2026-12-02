@@ -44,10 +44,10 @@
 #include "audio_clock_div.h"
 #include "notify.h"
 
-#define ADAT_PIO                pio1   // PDM owns SM 0 on this block
+#define ADAT_PIO                pio1
 #define ADAT_SM                 1
 #define ADAT_DMA_DATA_CH        13     // 13/14 are unused in every config:
-#define ADAT_DMA_CTRL_CH        14     // outputs 0-3, PDM 4, input 5-12
+#define ADAT_DMA_CTRL_CH        14     // outputs 0-3, input 5-12
 #define ADAT_FRAME_WORDS        8      // 256 bits
 #define ADAT_RING_FRAMES        576    // 18 KB; must exceed cushion + slot ring fill cap
 #define ADAT_ALIGN_LEAD_FRAMES  96     // constant ADAT-vs-slot lead; underrun cushion
@@ -64,7 +64,7 @@ _Static_assert(PICO_AUDIO_I2S_RING_FRAMES - PICO_AUDIO_I2S_ERASE_AHEAD <=
                "ADAT lead bound assumes the I2S slot fill cap is no larger");
 
 // The wire data is pre-NRZI-encoded line levels, so the program is a bare
-// 1 cycle/bit shifter (same as the PDM program): out pins, 1.
+// 1 cycle/bit shifter: out pins, 1.
 static const uint16_t adat_pio_instr[] = { 0x6001 };
 static const struct pio_program adat_pio_program = {
     .instructions = adat_pio_instr, .length = 1, .origin = -1,
@@ -239,7 +239,7 @@ static void adat_stop_hw(void) {
     pio_sm_set_enabled(ADAT_PIO, ADAT_SM, false);
     pio_sm_clear_fifos(ADAT_PIO, ADAT_SM);
     // Force only OUR pin low via the SM's SET mapping; pio_sm_set_pins()
-    // would transiently drive every GPIO muxed to this PIO block (PDM).
+    // would transiently drive every GPIO muxed to this PIO block.
     if (adat_hw_pin != 0xFF)
         pio_sm_exec(ADAT_PIO, ADAT_SM, pio_encode_set(pio_pins, 0));
     adat_running = false;

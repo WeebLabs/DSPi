@@ -56,7 +56,7 @@
 // RESOURCES
 // ============================================================================
 
-#define ADAT_RX_PIO         pio1    // PDM owns SM0, ADAT TX owns SM1
+#define ADAT_RX_PIO         pio1    // ADAT TX owns SM1
 #define ADAT_RX_SM          2
 #define ADAT_RX_DMA_CH      15      // the one permanently free DMA channel
 #define ADAT_RX_RING_WORDS  2048u   // 8 KB = 256 frames = 5.3 ms at 48 kHz

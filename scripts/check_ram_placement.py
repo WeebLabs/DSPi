@@ -61,13 +61,7 @@ COMMON = [
     ("usb_audio_flush_ring", False),
     ("spdif_input_poll", False),
     ("i2s_input_poll", False),
-    ("pdm_core1_entry", False),
-    ("pdm_processing_loop", True),
-    ("pdm_push_sample", False),
-    ("pdm_ring_free_slots", False),
-    ("pdm_queue_is_draining", False),
-    ("pdm_get_dma_fill_pct", False),
-    ("pdm_get_ring_fill_pct", False),
+    ("core1_worker_entry", False),
     ("eq_worker_loop", True),
     ("spdif_rx_dma_irq_handler", True),
     ("_check_block", True),
@@ -227,8 +221,37 @@ LOOPBACK_EXTRA = [
     ("lb_driver_xfer_cb", True),
 ]
 
-# Core-1 roots for the literal-pool scan (Check B2).
-CORE1_ROOTS = ["pdm_core1_entry", "pdm_processing_loop", "eq_worker_loop"]
+# PWM output library: checked only once the image links it (any audio_pwm_* symbol), so an
+# image without PWM output reports one INFO line instead of a FAIL per entry.
+PWM_EXTRA = [
+    ("audio_pwm_pump_irq", False),
+    ("pump_run", True),
+    ("pump_instance", True),
+    ("pump_ramp", True),
+    ("pwm_mod_run", False),
+    ("run_low", False),
+    ("run_med", False),
+    ("run_high", False),
+    ("audio_pwm_pump_busy_us", False),
+    ("audio_pwm_flash_silence", False),
+    ("audio_pwm_ring_write_s32", False),
+    # Dead-stripped where a build never routes silent blocks to it (RP2040 today).
+    ("audio_pwm_ring_write_silence", True),
+    ("audio_pwm_ring_consumed_frames", False),
+    ("audio_pwm_ring_consumed_words", False),
+    ("audio_pwm_ring_reader_frames", False),
+    ("audio_pwm_ring_fill_frames", False),
+    ("audio_pwm_ring_skip", False),
+    ("audio_pwm_ring_silence_pump", False),
+    ("pwm_ring_write", True),
+    # Pulse FIFOs, read by DMA while XIP is down.
+    ("pwm_fifo_store", False),
+]
+PWM_RP2040_EXTRA = [("pwm_fifo_words_const", False)]
+PWM_MARKER = "audio_pwm_"
+
+# Core-1 roots for the literal-pool scan (Check B2). The PWM pump runs in a Core 1 interrupt.
+CORE1_ROOTS = ["core1_worker_entry", "eq_worker_loop", "audio_pwm_pump_irq"]
 
 # Flash-window roots for the literal-pool scan (Check B2): the output-ring stall
 # alarm is the only interrupt left unmasked across a flash erase/program, and
@@ -241,6 +264,7 @@ BRANCH_MNEMONICS = {"bl", "blx", "b", "b.w", "b.n"}
 # Core 1 dereferences these once at launch, never during a flash write window.
 B2_LITERAL_WHITELIST = {
     "multicore_lockout_victim_init",
+    "audio_pwm_pump_start",
     "__VECTOR_TABLE",
     "__vectors",
 }
@@ -407,9 +431,15 @@ def check_elf(elf, baseline):
     syms = load_symbols(elf)
     funcs, starts = parse_disasm(elf)
     entries = hot_list(platform, loopback)
+    if any(s["name"].startswith(PWM_MARKER) for s in syms):
+        entries += PWM_EXTRA + (PWM_RP2040_EXTRA if platform == "rp2040" else [])
+        pwm_note = "PWM library linked: %d PWM entries checked" % len(PWM_EXTRA)
+    else:
+        pwm_note = "PWM library not linked: PWM entries skipped"
 
     # --- Check A: hot symbols in RAM ---------------------------------------
     lines.append("[Check A] hot symbols must be RAM-resident")
+    lines.append("  INFO  %s" % pwm_note)
     ram_roots = []  # symbol addresses confirmed in RAM -> Check B roots
     a_fail = a_warn = 0
     for name, static_ok in entries:

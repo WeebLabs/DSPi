@@ -283,7 +283,7 @@ def run_case(m: Matrix, case: dict) -> dict:
             steps.append(f"to slave, settled={m.configure('slave', types, case['rate'])}")
             m.configure("master", types, case["rate"]); steps.append("back to master")
         elif ev == "bulk_reapply":
-            blob = m.d.pget("STORE.ALL_PARAMS", length=6292)
+            blob = m.d.pget("STORE.ALL_PARAMS")
             m.d.pset("STORE.ALL_PARAMS", blob); steps.append(f"STORE.ALL_PARAMS re-applied ({len(blob)} B)")
         settled = m.r.wait_settled(case["rate"], slave=(case["mode"] == "slave"))
         steps.append(f"settled={settled}")
@@ -334,7 +334,7 @@ def snapshot(d) -> dict:
         source=d.pget("INPUT.SOURCE")[0],
         i2s_rx_enable=d.pget("INPUT.I2S_RX_ENABLE")[0],
         i2s_rx_pin0=d.pget("INPUT.I2S_RX_PIN", 0)[0],
-        out_enable=[d.pget("ROUTE.OUTPUT_ENABLE", o)[0] for o in range(9)],
+        out_enable=[d.pget("ROUTE.OUTPUT_ENABLE", o)[0] for o in range(d.pget("SYS.PLATFORM")[3])],
         mck=d.pget("CLOCK.MCK_ENABLE")[0],
         rate=Rig(d).rate(),
     )
@@ -378,7 +378,7 @@ def restore(m: Matrix, snap: dict):
     step("I2S RX pin", lambda: d.pset("INPUT.I2S_RX_PIN", bytes([snap["i2s_rx_pin0"]]), 0))
     step("BCK pin", lambda: d.pset("CLOCK.I2S_BCK_PIN", bytes([snap["bck0"]]), 0))
     step("types", lambda: m.set_types(tuple(snap["types"])))
-    for o in range(9):
+    for o in range(len(snap["out_enable"])):
         step(f"output {o} enable", lambda o=o: d.pset("ROUTE.OUTPUT_ENABLE", bytes([snap["out_enable"][o]]), o))
     if snap["source"] == 0:
         step("rate", lambda: r.request_rate(snap["rate"]) if r.rate() != snap["rate"] else None)

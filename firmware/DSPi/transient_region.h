@@ -19,7 +19,7 @@
 // Flash staging size, round_up(max(sizeof(PresetSlot), sizeof(PresetDirectory)), 256).
 // flash_storage.c asserts the exact value, so a layout change fails the build here.
 #if PICO_RP2350
-#define TRANSIENT_STAGE_BYTES  6656u
+#define TRANSIENT_STAGE_BYTES  6400u
 #else
 #define TRANSIENT_STAGE_BYTES  3584u
 #endif

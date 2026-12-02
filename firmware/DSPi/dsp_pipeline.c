@@ -6,7 +6,6 @@
 #include "dsp_cascade.h"
 #include "dcp_inline.h"
 #include "crossover.h"
-#include "output_latency.h"   // output_ring_target_frames (sub alignment)
 #include "eq_prof.h"
 
 static inline bool is_filter_flat(const EqParamPacket *p) {
@@ -58,7 +57,7 @@ bool any_delay_active = false;
 bool delay_parked[NUM_DELAY_CHANNELS];  // per-output byte: each core owns its outputs
 
 // Every channel (inputs + outputs) has 10 active PEQ bands.  Range-designator
-// init keeps this correct as NUM_CHANNELS changes (17 on RP2350, 7 on RP2040).
+// init keeps this correct as NUM_CHANNELS changes (16 on RP2350, 6 on RP2040).
 uint8_t channel_band_counts[NUM_CHANNELS] = {[0 ... NUM_CHANNELS-1] = 10};
 
 #if !PICO_RP2350
@@ -415,25 +414,15 @@ void __noinline DSP_TIME_CRITICAL delay24_apply(int out, delay_s24_t *dst, uint3
 }
 
 void dsp_update_delay_samples(float sample_rate) {
-    // Update delay samples for all 9 output channels
-    // Delay values come from the matrix mixer OutputChannel.delay_ms
-    // This function is called when sample rate changes or delays are updated
-
+    // Delay values come from the matrix mixer OutputChannel.delay_ms.
+    // Called when the sample rate or any delay changes.
     any_delay_active = false;
     for (int out = 0; out < NUM_DELAY_CHANNELS; out++) {
         // Get delay_ms from the corresponding EQ channel (CH_OUT_1 + out)
         float delay_ms = channel_delays_ms[CH_OUT_1 + out];
 
-        // PDM sub needs alignment compensation (last delay channel); negative
-        // when the target is under the PDM buffer (see config.h PDM_BUFFER_SAMPLES).
-        if (out == NUM_DELAY_CHANNELS - 1) {
-            int align = (int)output_ring_target_frames - PDM_BUFFER_SAMPLES;
-            float align_ms = (float)align / sample_rate * 1000.0f;
-            delay_ms += align_ms;
-        }
-
         // Cap at MAX-1: a delay of exactly MAX_DELAY_SAMPLES reads the slot just
-        // written, i.e. zero delay.  Sub hits the cap early by its alignment (see doc).
+        // written, i.e. zero delay.
         int32_t samples = (int32_t)(delay_ms * sample_rate / 1000.0f);
         if (samples > MAX_DELAY_SAMPLES - 1) samples = MAX_DELAY_SAMPLES - 1;
         if (samples < 0) samples = 0;

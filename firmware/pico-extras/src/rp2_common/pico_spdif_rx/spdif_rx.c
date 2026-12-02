@@ -475,7 +475,7 @@ static void _spdif_rx_common_end()
     pio_sm_drain_tx_fifo(spdif_rx_pio, gcfg.pio_sm);
     pio_remove_program(spdif_rx_pio, current_pg->program, current_pg->offset);
     // DSPi patch: removed pio_clear_instruction_memory() — it wipes ALL programs
-    // on the PIO block, destroying PDM/MCK/SPDIF-TX programs on shared PIO blocks.
+    // on the PIO block, destroying every other program on a shared PIO block.
     if (pio_sm_is_claimed(spdif_rx_pio, gcfg.pio_sm)) {
         pio_sm_unclaim(spdif_rx_pio, gcfg.pio_sm);
     }

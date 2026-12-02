@@ -1,6 +1,8 @@
 # Pin Availability Query Specification
 
-*Last updated: 2026-11-18 (implemented; section 17 records where the code differs from or settles the design). Status: implemented, HW-untested.*
+*Last updated: 2026-12-02 (PWM output slots: function 13 `PIN_FN_PWM_OUT`, `OUTPUT.PWM_PIN_AVAIL`, two claims per slot; section 18). Also 2026-12-02 (the PDM output was removed: function 2 is retired and never reused, and PDM rows and rules below no longer apply). Previously 2026-11-18 (implemented; section 17 records where the code differs from or settles the design). Status: implemented, HW-untested.*
+
+> **PDM removed (2026-12-02).** The PDM output no longer exists. `PIN_FN_PDM` (2) is a retired gap, so no claim carries function 2. The PDM pin, start check and in-use row are gone, and `SYS.PIN_CLAIMS` is one entry shorter. Where the text below mentions PDM, it describes the design before the removal.
 
 This document specifies how a host asks the DSPi which GPIOs a function may
 use, and how the firmware guarantees that the answer matches what it will
@@ -117,7 +119,7 @@ explicit values and is append only.
 | ID | Name | Index | Roles |
 |---|---|---|---|
 | 1 | `PIN_FN_OUTPUT` | output slot | data |
-| 2 | `PIN_FN_PDM` | 0 | data |
+| 2 | (retired 2026-12-02, was `PIN_FN_PDM`) | | |
 | 3 | `PIN_FN_I2S_CLK` | 0 master or unified, 1 slave | BCK, LRCLK (BCK + 1) |
 | 4 | `PIN_FN_MCK` | 0 | clock |
 | 5 | `PIN_FN_ADAT_TX` | 0 | data |
@@ -128,6 +130,7 @@ explicit values and is append only.
 | 10 | `PIN_FN_UART_CTRL` | 0 | TX, RX |
 | 11 | `PIN_FN_I2C_CTRL` | 0 | SDA, SCL |
 | 12 | `PIN_FN_CS` | binding slot | per binding type |
+| 13 | `PIN_FN_PWM_OUT` | output slot | left, right (one PWM slice). Added 2026-12-02 |
 
 A platform build maps these to its `DSPI_PIN_FN_*` hooks in one place.
 
@@ -217,8 +220,9 @@ section 4.3.
 
 | Function | In use when |
 |---|---|
-| Output slot | Always. A slot has no off state |
-| PDM | PDM is enabled or running |
+| Output slot | Always. A slot has no off state. The data pin is held while the slot is S/PDIF or I2S |
+| PWM output pair | The slot is PWM. Its left pin is the slot's data pin. A slot not on PWM lists its right pin as stored |
+| PDM (removed 2026-12-02) | Never |
 | I2S clock pair | Any output slot is I2S, or the I2S input block is on. Only the pair the clock mode selects is in use |
 | MCK | Enabled |
 | ADAT TX, ADAT RX | Enabled |
@@ -258,8 +262,9 @@ restarted and the function stays off.
 | MCK enable, ADAT TX enable, ADAT RX enable | The function's pin |
 | DAC mute, UART and I2C configuration with enable set | The function's pins, at the deferred apply |
 | CS binding apply | The binding's pins |
-| PDM start | The PDM pin |
+| PDM start (removed 2026-12-02) | None |
 | `OUTPUT.TYPE` to I2S, when no clock runs yet | The clock pair the clock mode selects |
+| `OUTPUT.TYPE` to PWM | The slot's left and right pins as one unit, and their PWM slice |
 | `INPUT.I2S_RX_ENABLE` on | The clock pair if no clock runs yet, plus the data pins of every pair within the count |
 | `INPUT.I2S_RX_CHANNELS` rise while the I2S block is on | The data pins of the added pairs |
 | `CLOCK.I2S_CLOCK_MODE` or `CLOCK.I2S_CLOCK_PIN_MODE` change that moves running clocks to the other pair | The pair being adopted |
@@ -553,6 +558,7 @@ The opcodes below are free in the current `vendor/pages/*.def` tables.
 | Command | ID | Address | GET length | Build |
 |---|---|---|---|---|
 | `OUTPUT.PIN_AVAIL` | `0x0412` | `PIN_OUTPUT` | 24 | all |
+| `OUTPUT.PWM_PIN_AVAIL` | `0x0414` | `PIN_OUTPUT` | 40 | all |
 | `OUTPUT.ADAT_TX_PIN_AVAIL` | `0x0433` | none | 24 | `PICO_RP2350` |
 | `OUTPUT.DAC_MUTE_PIN_AVAIL` | `0x0442` | none | 24 | all |
 | `INPUT.SPDIF_RX_PIN_AVAIL` | `0x0325` | `SPDIF_RX` | 24 | all |
@@ -590,6 +596,7 @@ The order is group 0 role 0, group 0 role 1, group 1 role 0, and so on.
 
 The 24-byte replies have G = 1 and R = 1. `CLOCK.I2S_BCK_PIN_AVAIL` sets
 flag bit 1. The two `XPORT` replies have G = 2 and R = 2.
+`OUTPUT.PWM_PIN_AVAIL` has G = 1 and R = 2 (40 bytes, section 18).
 
 `CS.BINDING_PIN_AVAIL` always returns 80 bytes. Bytes 8 to 71 hold four
 mask pairs laid out for G = 2 and R = 2, with unused masks zero. The
@@ -644,13 +651,14 @@ it.
 static assert derives the worst case from the build constants.
 
 ```
-NUM_PIN_OUTPUTS + 2 (ADAT, RP2350 only) + SPDIF_RX_NUM_INPUTS
+2 * NUM_PIN_OUTPUTS + 2 (ADAT, RP2350 only) + SPDIF_RX_NUM_INPUTS
   + I2S_RX_MAX_PAIRS + 4 (two clock pairs) + 1 (MCK) + 1 (DAC mute)
   + 2 (UART) + 2 (I2C) + 2 * CS_MAX_BINDINGS
 ```
 
-That is 57 on RP2350 and 50 on RP2040. The margin on RP2350 is five
-entries. A new multi-pin function has to add paging, and the assert makes
+Each output slot lists two entries: its data pin or PWM left pin, and its
+right pin. That is 60 on RP2350 and 51 on RP2040 (*updated 2026-12-02*).
+The margin on RP2350 is two entries. A new multi-pin function has to add paging, and the assert makes
 that impossible to miss.
 
 While a Control Surfaces revert runs, the bindings it is about to reclaim are
@@ -721,10 +729,10 @@ event and still consumes a sequence number.
 | Item | RP2040 | RP2350 |
 |---|---|---|
 | Assignable GPIOs | 0 to 22, 26 to 28 | 0 to 22, 26 to 29 |
-| Pin outputs | 3 | 5 |
+| Pin outputs | 2 | 4 |
 | ADAT commands | absent | present |
 | I2S RX pairs | 1 | 4 |
-| Worst-case claims | 49 | 57 |
+| Worst-case claims | 51 | 60 |
 | Soft VCXO PWM slice | excluded from CS PWM masks | no bondable GPIO maps to it |
 
 A command a build lacks is absent from `SYS.PAGE_COMMANDS`. A platform
@@ -909,3 +917,19 @@ and `control_surfaces_add_pin_claims()`. The UART, I2C and Control Surfaces
 - **Dispatch context.** UART and I2C requests are dispatched from the main loop, like USB requests from `tud_task`, so the GETs may read the live state.
 - **Start checks see queued switches.** A start check judges the change on top of every queued output-type, input-source and clock-mode switch, so raising the I2S channel count while a switch to I2S is queued is checked too.
 - **Hardware claims.** The live claim list also holds pins the hardware still drives after its config has let go of them: the clock pair a dormant clock-mode change has not moved yet, an ADAT reroute not yet applied, and a PDM fade-out.
+
+## 18. PWM output slots
+
+*Added 2026-12-02.*
+
+An output slot of type 2 (PWM) drives two GPIOs from one PWM slice:
+the slot's data pin (`OUTPUT.PIN`) is the left channel and
+`OUTPUT.PIN_R` the right. Design: `pwm_output_plan.md`.
+
+- **One function, one slot.** `PIN_FN_PWM_OUT` uses the slot index. Role 0 is the left pin and role 1 the right. A slot's `PIN_FN_OUTPUT` and `PIN_FN_PWM_OUT` claims are one family, so neither blocks the other.
+- **Claims.** A PWM slot holds both pins. Any other slot holds its data pin and lists its stored right pin with claim state 1 (stored), which blocks nothing. A queued switch to or from PWM can list one more claim for the slot until it applies.
+- **Validity.** The two pins must be the A and B outputs of one slice, and that slice must not be the one the soft VCXO paces on. A platform build's validity hook still applies to each pin.
+- **Slice conflicts.** A PWM pair conflicts with any other active claim that drives the same slice: another PWM slot, or a Control Surfaces PWM LED or aux PWM binding. Control Surfaces keeps its own rules inside its family.
+- **Availability.** `OUTPUT.PWM_PIN_AVAIL` returns G = 1 and R = 2. Either pin of a pair may be left or right, so both roles carry the same masks. A bit is valid when that GPIO and its slice partner form a valid pair, and free when the GPIO is not otherwise claimed and its slice is not driven by another PWM user. As in 5.4, a pair is acceptable when both of its pins are free. `OUTPUT.PIN_AVAIL` keeps answering for the data pin alone, so a host showing a PWM slot uses `OUTPUT.PWM_PIN_AVAIL`.
+- **Pin SETs.** `OUTPUT.PIN` on a PWM slot (live or queued) checks the pair as one unit. If the stored right pin no longer pairs with the new left pin, the right pin moves to the new pin's slice partner in the same SET. `OUTPUT.PIN_R` must pair with the left pin whatever the slot's type, and `0xFF` restores the partner.
+- **Restore.** The validator claims each slot's data pin, then its PWM pair. For a slot not on PWM only the stored right pin's validity is checked, and a right pin that no longer pairs is replaced by the left pin's partner with substitution bit 13 set. A PWM pair that cannot claim follows the no-off-state fallback of section 7 (its own pins, the defaults, then the base).

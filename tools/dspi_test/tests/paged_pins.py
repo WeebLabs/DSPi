@@ -9,9 +9,9 @@ import struct
 import time
 
 from ..framework import Skip, test
-from ..helpers import (INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, expect_stall, has_command, input_blocks, pin_claims,
-                       push_bulk, reached, read_bulk, require_paged, restore_input_blocks, settle, spdif_rx_config,
-                       try_set)
+from ..helpers import (INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, TYPE_I2S, TYPE_PWM, expect_stall,
+                       has_command, input_blocks, pin_claims, push_bulk, reached, read_bulk, require_paged,
+                       restore_input_blocks, settle, spdif_rx_config, try_set)
 
 F_IN_USE, F_PAIR_PLUS1, F_UNASSIGNED, F_START_OK = 0x01, 0x02, 0x04, 0x08
 FN_SPDIF_RX, FN_I2S_RX = 7, 8
@@ -45,10 +45,12 @@ def _avail(dev, cmd, addr=0, cs=False):
 
 
 def _single_functions(dev, profile):
-    """(label, AVAIL command, SET command, addr) for every one-pin function this build has."""
+    """(label, AVAIL command, SET command, addr) for every one-pin function this build has. A PWM slot's
+    pin is half of a pair (OUTPUT.PWM_PIN_AVAIL), so it is left out."""
     out = []
     for i in range(profile.num_pin_outputs):
-        out.append((f"output pin {i}", "OUTPUT.PIN_AVAIL", "OUTPUT.PIN", i))
+        if dev.pget_u8("OUTPUT.TYPE", i) != TYPE_PWM:
+            out.append((f"output pin {i}", "OUTPUT.PIN_AVAIL", "OUTPUT.PIN", i))
     for i in range(spdif_rx_config(dev)["limit"]):
         out.append((f"S/PDIF input {i}", "INPUT.SPDIF_RX_PIN_AVAIL", "INPUT.SPDIF_RX_PIN", i))
     for p in range(4 if profile.platform_id == 1 else 1):
@@ -75,7 +77,8 @@ def pin_state_and_claims_shapes(dev, profile, chk):
     chk.eq(st["claims"], len(claims), "claim count matches PIN_CLAIMS")
     chk.eq([c[0] for c in claims], sorted(c[0] for c in claims), "entries sorted by GPIO")
     for g, fn, idx, state, role, cs_type in claims:
-        chk.in_range(fn, 1, 12, f"GPIO {g} function ID")
+        chk.in_range(fn, 1, PIN_FN_PWM_OUT, f"GPIO {g} function ID")
+        chk.ne(fn, 2, f"GPIO {g}: function 2 is retired")
         chk.member(state, (0, 1), f"GPIO {g} claim state")
         chk.ok(cs_type == 0 or fn == 12, f"GPIO {g}: CS type only on CS claims")
         chk.ok(role <= 1, f"GPIO {g} role")
@@ -95,6 +98,15 @@ def availability_reply_shapes(dev, profile, chk):
         chk.eq(valid & ~gmask, 0, f"{label}: valid inside the GPIO mask")
         chk.member(a["status"], (0x00, 0x17, 0x18), f"{label}: status")
         chk.eq(bool(a["flags"] & F_PAIR_PLUS1), avail_cmd == "CLOCK.I2S_BCK_PIN_AVAIL", f"{label}: pair flag")
+    if has_command(dev, "OUTPUT.PWM_PIN_AVAIL", "GET"):
+        for i in range(profile.num_pin_outputs):
+            a = _avail(dev, "OUTPUT.PWM_PIN_AVAIL", i)
+            chk.eq(len(a["raw"]), 40, f"PWM output {i}: reply length")
+            chk.eq((a["groups"], a["roles"]), (1, 2), f"PWM output {i}: one group, two roles")
+            chk.eq(a["pairs"][0], a["pairs"][1], f"PWM output {i}: left and right roles carry the same masks")
+            valid, free = a["pairs"][0]
+            chk.eq(free & ~valid, 0, f"PWM output {i}: free inside valid")
+            chk.eq(valid & ~gmask, 0, f"PWM output {i}: valid inside the GPIO mask")
     for cmd in ("XPORT.UART_PIN_AVAIL", "XPORT.I2C_PIN_AVAIL"):
         a = _avail(dev, cmd)
         chk.eq(len(a["raw"]), 72, f"{cmd}: reply length")
@@ -121,14 +133,12 @@ def free_masks_avoid_active_claims(dev, profile, chk):
              "INPUT.ADAT_RX_PIN_AVAIL": 6}
     share = {5: {6}, 6: {5}}
     for label, cmd, _s, addr in _single_functions(dev, profile):
-        fn = fn_of[cmd]
-        if cmd == "OUTPUT.PIN_AVAIL" and addr == profile.num_pin_outputs - 1:
-            fn, idx = 2, 0
-        else:
-            idx = addr
+        fn, idx = fn_of[cmd], addr
         free = _avail(dev, cmd, addr)["pairs"][0][1]
         for g, cfn, cidx, _st, _r, _t in claims:
             if cfn == fn and (cidx == idx or fn == 3):
+                continue
+            if fn == 1 and cfn == PIN_FN_PWM_OUT and cidx == idx:    # the slot's own stored right pin
                 continue
             if cfn in share.get(fn, ()):
                 continue
@@ -317,7 +327,7 @@ def _i2s_rx_idle(dev, profile):
     """Skip unless the I2S block is off and no output slot is I2S, so no I2S clock pair is in use."""
     if dev.pget_u8("INPUT.I2S_RX_ENABLE"):
         raise Skip("the I2S input block is on")
-    if any(dev.pget_u8("OUTPUT.TYPE", i) for i in range(profile.num_spdif)):
+    if any(dev.pget_u8("OUTPUT.TYPE", i) == TYPE_I2S for i in range(profile.num_spdif)):
         raise Skip("an output slot is I2S: the clocks are running")
 
 
@@ -396,7 +406,7 @@ def output_type_refused_on_held_clock_pair(dev, profile, chk):
     refused and the type is unchanged."""
     _require(dev)
     types = [dev.pget_u8("OUTPUT.TYPE", i) for i in range(profile.num_spdif)]
-    if any(types) or dev.pget_u8("INPUT.I2S_RX_ENABLE"):
+    if TYPE_I2S in types or dev.pget_u8("INPUT.I2S_RX_ENABLE"):
         raise Skip("the I2S clocks are running or the I2S input block holds a pair")
     split = dev.pget_u8("CLOCK.I2S_CLOCK_PIN_MODE") == 1
     role = 1 if (split and dev.pget_u8("CLOCK.I2S_CLOCK_MODE") == 1) else 0
@@ -409,23 +419,6 @@ def output_type_refused_on_held_clock_pair(dev, profile, chk):
                    lambda: dev.pset("OUTPUT.TYPE", b"\x01", addr=slot))
     time.sleep(0.05)
     chk.eq(dev.pget_u8("OUTPUT.TYPE", slot), 0, "slot type unchanged")
-
-
-@test("paged_pins", mutating=True)
-def pdm_enable_refused_on_held_pin(dev, profile, chk):
-    """A stopped PDM stores output 0's GPIO, and enabling the PDM output is refused with it left off."""
-    _require(dev)
-    out = profile.num_output_channels - 1
-    if dev.pget_u8("ROUTE.OUTPUT_ENABLE", out):
-        raise Skip("the PDM output is enabled")
-    if dev.pget_u8("ROUTE.OUTPUT_ENABLE_CONFLICT", out):
-        raise Skip("core 1 runs the EQ worker: the enable would be refused for that first")
-    pdm = profile.num_pin_outputs - 1
-    if _avail(dev, "OUTPUT.PIN_AVAIL", pdm)["status"] != 0:
-        raise Skip("PDM is still running or fading out")
-    _refused_start(dev, chk, "PDM enable", "OUTPUT.PIN", pdm, dev.pget_u8("OUTPUT.PIN", 0),
-                   lambda: dev.pset("ROUTE.OUTPUT_ENABLE", b"\x01", addr=out))
-    chk.eq(dev.pget_u8("ROUTE.OUTPUT_ENABLE", out), 0, "PDM output still disabled")
 
 
 @test("paged_pins", mutating=True)

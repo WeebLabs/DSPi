@@ -247,6 +247,7 @@ needs more than 60 erases. Their three groups pass on their own (41 of 41).
 | `lifecycle.py` | Snapshot and restore |
 | `framework.py` | Test registry, `Check` assertions, `Runner`, reports, catalog |
 | `helpers.py` | Shared test helpers |
+| `wire.py` | `WireBulkParams` section offsets and length, checked by the selftest against `bulk_params.c` |
 | `telemetry.py` | Readers for the telemetry structs, also used by `tools/latency_bench` |
 | `actions.py` | Live-parameter action catalogue shared by the stress test and the latency soak |
 | `audio.py`, `coreaudio.py` | Audio measurement engine and macOS sample-rate control |

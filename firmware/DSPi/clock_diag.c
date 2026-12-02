@@ -33,14 +33,15 @@
 #include "audio_input.h"
 #include "usb_audio.h"
 #include "usb_feedback_controller.h"
-#include "pdm_generator.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
 
 // Shared globals owned elsewhere.
 extern uint8_t output_types[];
 extern audio_spdif_instance_t *spdif_instance_ptrs[];
 extern audio_i2s_instance_t   *i2s_instance_ptrs[];
+extern audio_pwm_instance_t   *pwm_instance_ptrs[];
 extern volatile bool output_type_switch_in_progress;
 
 // ---------------------------------------------------------------------------
@@ -61,9 +62,6 @@ static uint32_t loop_gap_max_us = 0;
 // Per-slot min consumer fill and last-dump ring consumed-words totals.
 static uint8_t  slot_min_fill[NUM_SPDIF_INSTANCES];
 static uint32_t slot_prev_words[NUM_SPDIF_INSTANCES];
-
-// PDM min fill.
-static uint8_t  pdm_min_fill = 100;
 
 // PWM pacer counter movement evidence.
 static uint16_t pwm_prev_ctr = 0;
@@ -162,6 +160,7 @@ void clock_diag_init(void) {
     // Ring underrun accounting is always on; start the windows from zero.
     audio_spdif_reset_dma_starvations();
     audio_i2s_reset_dma_starvations();
+    audio_pwm_reset_dma_starvations();
 
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         slot_min_fill[i] = SPDIF_CONSUMER_BUFFER_COUNT;
@@ -187,10 +186,6 @@ void clock_diag_sample(void) {
         for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
             uint f = get_slot_consumer_fill((uint)i);
             if (f < slot_min_fill[i]) slot_min_fill[i] = (uint8_t)f;
-        }
-        if (pdm_enabled) {
-            uint8_t rf = pdm_get_ring_fill_pct();
-            if (rf < pdm_min_fill) pdm_min_fill = rf;
         }
     }
 
@@ -327,6 +322,11 @@ void clock_diag_poll(void) {
                 starv = audio_i2s_get_dma_starvations_instance((uint)i);
                 audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
                 words = (inst && inst->ring) ? audio_i2s_ring_consumed_words(inst) : 0;
+            } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+                ty = "pwm";
+                starv = audio_pwm_get_dma_starvations_instance((uint)i);
+                audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+                words = (inst && inst->ring) ? audio_pwm_ring_consumed_words(inst) : 0;
             } else {
                 ty = "spd";
                 starv = audio_spdif_get_dma_starvations_instance((uint)i);
@@ -338,7 +338,7 @@ void clock_diag_poll(void) {
 
             g_snapshot.slot_fill[i]     = (uint8_t)fill;
             g_snapshot.slot_min_fill[i] = slot_min_fill[i];
-            g_snapshot.slot_is_i2s[i]   = (output_types[i] == OUTPUT_TYPE_I2S) ? 1u : 0u;
+            g_snapshot.slot_is_i2s[i]   = output_types[i];   // OUTPUT_TYPE_*: 0 S/PDIF, 1 I2S, 2 PWM
             g_snapshot.slot_starv[i]    = starv;
             g_snapshot.slot_dwc[i]      = dwc;
 
@@ -349,27 +349,6 @@ void clock_diag_poll(void) {
             if (off >= (int)sizeof(line) - 1) break;
         }
         printf("%s\n", line);
-    }
-
-    // --- pdm: fill and ring/dma starvation (silence-insert underruns) ---
-    g_snapshot.pdm_enabled = pdm_enabled ? 1u : 0u;
-    if (pdm_enabled) {
-        uint8_t rf = pdm_get_ring_fill_pct();
-        uint8_t df = pdm_get_dma_fill_pct();
-        printf("CLKDIAG pdm: ringfill=%u/min%u dmafill=%u ringur=%lu dmaur=%lu\n",
-               (unsigned)rf, (unsigned)pdm_min_fill, (unsigned)df,
-               (unsigned long)pdm_ring_underruns, (unsigned long)pdm_dma_underruns);
-        g_snapshot.pdm_ring_fill = rf;
-        g_snapshot.pdm_ring_min  = pdm_min_fill;
-        g_snapshot.pdm_dma_fill  = df;
-        g_snapshot.pdm_ring_ur   = pdm_ring_underruns;
-        g_snapshot.pdm_dma_ur    = pdm_dma_underruns;
-    } else {
-        g_snapshot.pdm_ring_fill = 0;
-        g_snapshot.pdm_ring_min  = 0;
-        g_snapshot.pdm_dma_fill  = 0;
-        g_snapshot.pdm_ring_ur   = 0;
-        g_snapshot.pdm_dma_ur    = 0;
     }
 
     // --- input: SPDIF RX lock/rate/errors + estimator ---
@@ -439,7 +418,6 @@ void clock_diag_poll(void) {
     fc_count = 0;
     loop_gap_max_us = 0;
     pwm_moves = 0;
-    pdm_min_fill = 100;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
         slot_min_fill[i] = (uint8_t)(output_type_switch_in_progress
                                      ? SPDIF_CONSUMER_BUFFER_COUNT

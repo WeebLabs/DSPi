@@ -7,9 +7,9 @@
  *   Sectors 1..:         10 Preset Slots, SLOT_SECTORS each (2 sectors / 8 KB on
  *                        RP2350, 1 sector / 4 KB on RP2040) — full DSP snapshots
  *
- * Region = 1 + 10·SLOT_SECTORS sectors (21 on RP2350, 11 on RP2040).  A V21
- * slot is ~5.8 KB on RP2350 (17-channel EQ/names/crossover), which exceeds one
- * 4 KB sector — hence 2 sectors per slot there.  There is NO legacy sector:
+ * Region = 1 + 10·SLOT_SECTORS sectors (21 on RP2350, 11 on RP2040).  A slot
+ * is ~6.2 KB on RP2350 (16-channel EQ/names/crossover), which exceeds one
+ * 4 KB sector, hence 2 sectors per slot there.  There is NO legacy sector:
  * the old single-preset format and its migration were removed at V21 (compat
  * broken intentionally; pre-V21 flash loads factory defaults).
  *
@@ -36,7 +36,7 @@
 #include "flash_clkdiv.h"
 #include "usb_audio.h"
 #include "crossfeed.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"     // core1_mode
 #include "usb_feedback_controller.h"
 #include "leveller.h"
 #include "loudness.h"     // LOUDNESS_DEFAULT_OUTPUT_MASK
@@ -55,6 +55,7 @@
 #include "output_latency.h"  // option IDs for the V23 latency block sanitize
 #include "input_source_names.h"
 #include "transient_region.h"  // flash_stage is the head of the shared region
+#include "pico/audio_pwm_multi.h"  // PWM FIFO hold across the flash window
 
 #include "hardware/flash.h"
 #include "hardware/sync.h"
@@ -72,16 +73,16 @@
 // ============================================================================
 
 // Preset region: 1 directory sector + 10 slots × SLOT_SECTORS, at the end of
-// flash.  A slot spans TWO sectors (8 KB) on RP2350 — a V21 PresetSlot (unified
-// 17-channel EQ/names/crossover) is ~5.8 KB and exceeds one 4 KB sector — but
-// only ONE sector on RP2040, whose 7-channel slot stays ~2.3 KB (and whose RAM
+// flash.  A slot spans TWO sectors (8 KB) on RP2350, where a PresetSlot (unified
+// 16-channel EQ/names/crossover) is ~6.2 KB and exceeds one 4 KB sector, but
+// only ONE sector on RP2040, whose 6-channel slot stays ~2.5 KB (and whose RAM
 // is too tight for an 8 KB flash scratch buffer).  (The old single-sector
 // "legacy" migration is gone — V21 breaks compatibility intentionally; pre-V21
 // data loads factory defaults.)
 #if PICO_RP2350
-#define SLOT_SECTORS            2   // ~5.8 KB slot
+#define SLOT_SECTORS            2   // ~6.2 KB slot
 #else
-#define SLOT_SECTORS            1   // ~2.3 KB slot
+#define SLOT_SECTORS            1   // ~2.5 KB slot
 #endif
 #define PRESET_TOTAL_SECTORS    (1 + 10 * SLOT_SECTORS)   // 21 (RP2350) / 11 (RP2040)
 #define PRESET_BASE_OFFSET      (PICO_FLASH_SIZE_BYTES - (PRESET_TOTAL_SECTORS * FLASH_SECTOR_SIZE))
@@ -217,7 +218,11 @@
 //   V44: AC-3 decode config appended (enabled, DRC mode, dialnorm mode; 3
 //        bytes, both platforms).  Older slots load the defaults (apply is gated
 //        on version >= 44 in apply_output_config_from_mode()).
-#define SLOT_DATA_VERSION       44
+//   V45: The last output (the sub) is gone, leaving 8/4 outputs and 4/2 pin outputs.
+//        V21..V44 slots are rebuilt from PresetSlot_v44 by slot_from_v44() on load.
+//        PWM output type (2) with a right pin and quality level per slot appended;
+//        older slots take the left pin's partner and High, and never load as PWM.
+#define SLOT_DATA_VERSION       45
 
 // ============================================================================
 // ON-FLASH STRUCTURES
@@ -246,7 +251,7 @@ typedef struct __attribute__((packed)) {
 // independent) so the directory layout/CRC stays stable across RP2040/RP2350;
 // only the first NUM_PIN_OUTPUTS / NUM_SPDIF_INSTANCES entries are meaningful.
 typedef struct __attribute__((packed)) {
-    uint8_t output_pins[8];          // GPIO per pin-output (SPDIF/I2S/PDM)
+    uint8_t output_pins[8];          // GPIO per output slot; entries past NUM_PIN_OUTPUTS are 0
     uint8_t output_types[4];         // Per-slot: 0=S/PDIF, 1=I2S
     uint8_t i2s_bck_pin;             // BCK GPIO; LRCLK = BCK + 1
     uint8_t i2s_mck_pin;             // MCK GPIO
@@ -656,10 +661,13 @@ typedef struct __attribute__((packed)) {
 // INDEPENDENT-mode store for ac3_config.  V25/V26 migrate by a whole-block
 // prefix copy; the zeroed block reads as "never saved" and dir_sanitize_ac3()
 // seeds the defaults.
+//
+// V28 keeps the V27 layout.  The outputs lost their last entry (the sub), so
+// every older directory passes dir_drop_removed_output() before it is persisted.
 
 // Device-global output limiter settings, used when output_config_mode is
-// INDEPENDENT.  Fixed at the RP2350 output count so the layout is the same on
-// both platforms; RP2040 uses the first NUM_OUTPUT_CHANNELS records.
+// INDEPENDENT.  Fixed at 9 records so the layout is the same on both platforms;
+// the first NUM_OUTPUT_CHANNELS are used and the rest hold disabled defaults.
 #define FLASH_LIMITER_OUTPUTS 9
 typedef struct __attribute__((packed)) {
     uint8_t  enabled;
@@ -694,6 +702,15 @@ typedef struct __attribute__((packed)) {
     uint8_t  dialnorm_mode;
 } FlashAc3Config;                            // 4 bytes
 #define FLASH_AC3_CONFIG_VERSION 1
+
+// PWM right pins and quality levels for INDEPENDENT mode, beside output_config.
+typedef struct __attribute__((packed)) {
+    uint8_t  version;                        // 0 = never saved (defaults), 1 = current
+    uint8_t  output_pins_r[4];               // entries past NUM_PIN_OUTPUTS are 0
+    uint8_t  output_pwm_levels[4];           // OUTPUT_PWM_LEVEL_*
+    uint8_t  reserved[3];
+} FlashPwmOutputConfig;                      // 12 bytes
+#define FLASH_PWM_OUTPUT_CONFIG_VERSION 1
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;                          // DIR_MAGIC
@@ -775,6 +792,10 @@ typedef struct __attribute__((packed)) {
     // V27 addition: AC-3 decode config for INDEPENDENT mode (see
     // apply_output_config_from_mode()).  version 0 = never saved.
     FlashAc3Config ac3;                      // 4 bytes
+
+    // V28 addition: PWM right pins and levels for INDEPENDENT mode.  version 0 =
+    // never saved; dir_sanitize_pwm_output() seeds it.
+    FlashPwmOutputConfig pwm_output;         // 12 bytes
 } PresetDirectory;
 
 // Historical directory layout at V4, where output_config was the 20-byte
@@ -1298,6 +1319,15 @@ _Static_assert(offsetof(PresetDirectory, ac3) == PRESET_DIRECTORY_V26_SIZE,
                "V27 AC-3 block must directly follow the V26 layout");
 _Static_assert(sizeof(FlashAc3Config) == 4, "V27 AC-3 block geometry is frozen");
 
+// V28 only appends, so a V27 directory migrates by copying its whole data block.
+#define PRESET_DIRECTORY_V27_SIZE (PRESET_DIRECTORY_V26_SIZE + 4)
+_Static_assert(offsetof(PresetDirectory, pwm_output) == PRESET_DIRECTORY_V27_SIZE,
+               "V28 PWM output block must directly follow the V27 layout");
+_Static_assert(sizeof(FlashPwmOutputConfig) == 12 && NUM_PIN_OUTPUTS <= 4,
+               "V28 PWM output block geometry is frozen");
+_Static_assert(sizeof(PresetDirectory) == PRESET_DIRECTORY_V27_SIZE + 12,
+               "V28 directory ends with the PWM output block");
+
 // V20 only differs by the trailing aux table, so the V20->V21 migration is a
 // prefix copy that stops at cs_aux; everything ahead of it must match V21.
 _Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirectory, cs_display),
@@ -1306,7 +1336,7 @@ _Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirec
 _Static_assert(sizeof(PresetDirectory_v20) == 3327,
                "V20 directory geometry is frozen; snapshot any struct that grew");
 
-#define DIR_VERSION_CURRENT  27
+#define DIR_VERSION_CURRENT  28
 
 // The directory occupies exactly one flash sector; growth past it would
 // silently overrun into preset slot 0.
@@ -1588,11 +1618,183 @@ typedef struct __attribute__((packed, may_alias)) {
     uint8_t  ac3_enabled;
     uint8_t  ac3_drc_mode;
     uint8_t  ac3_dialnorm_mode;
+
+    // V45: PWM right pin and quality level per output slot, stored for every type.
+    // Gated on version >= 45 in io_config_from_slot().
+    uint8_t  output_pins_r[NUM_PIN_OUTPUTS];
+    uint8_t  output_pwm_levels[NUM_PIN_OUTPUTS];
 } PresetSlot;
 
 // The whole slot must fit its 2-sector (8 KB) flash allocation.
 _Static_assert(sizeof(PresetSlot) <= SLOT_BYTES,
                "PresetSlot must fit within its 2-sector flash allocation");
+
+// Frozen V21..V44 slot layout: one more output (the removed sub) on every
+// output-dimensioned array, plus its pin entry.  Read only by slot_from_v44().
+#if PICO_RP2350
+#define V44_NUM_INPUTS   8
+#define V44_NUM_OUTPUTS  9
+#define V44_NUM_PINS     5
+#else
+#define V44_NUM_INPUTS   2
+#define V44_NUM_OUTPUTS  5
+#define V44_NUM_PINS     3
+#endif
+#define V44_NUM_CHANNELS (V44_NUM_INPUTS + V44_NUM_OUTPUTS)
+_Static_assert(V44_NUM_INPUTS == NUM_INPUT_CHANNELS &&
+               V44_NUM_OUTPUTS == NUM_OUTPUT_CHANNELS + 1 &&
+               V44_NUM_PINS == NUM_PIN_OUTPUTS + 1,
+               "slot_from_v44() drops exactly the last output and pin");
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t slot_index;
+    uint32_t crc32;
+    EqParamPacket filter_recipes[V44_NUM_CHANNELS][MAX_BANDS];
+    float preamp_db;
+    uint8_t bypass;
+    uint8_t padding[3];
+    float delays_ms[V44_NUM_CHANNELS];
+    float channel_gain_db[3];
+    uint8_t channel_mute[3];
+    uint8_t padding2;
+    uint8_t loudness_enabled;
+    uint8_t padding3[3];
+    float loudness_ref_spl;
+    float loudness_intensity_pct;
+    uint8_t crossfeed_enabled;
+    uint8_t crossfeed_preset;
+    uint8_t crossfeed_itd_enabled;
+    uint8_t padding4;
+    float crossfeed_custom_fc;
+    float crossfeed_custom_feed_db;
+    FlashMatrixCrosspoint matrix_crosspoints[V44_NUM_INPUTS][V44_NUM_OUTPUTS];
+    FlashOutputChannel matrix_outputs[V44_NUM_OUTPUTS];
+    uint8_t output_pins[V44_NUM_PINS];
+    uint8_t pin_padding[8 - V44_NUM_PINS];
+    char channel_names[V44_NUM_CHANNELS][PRESET_NAME_LEN];
+    uint8_t output_types[4];
+    uint8_t i2s_bck_pin;
+    uint8_t i2s_mck_pin;
+    uint8_t i2s_mck_enabled;
+    uint8_t i2s_mck_multiplier;
+    uint8_t leveller_enabled;
+    uint8_t leveller_speed;
+    uint8_t leveller_lookahead;
+    uint8_t leveller_padding;
+    float   leveller_amount;
+    float   leveller_max_gain_db;
+    float   leveller_gate_threshold_db;
+    float   preamp_db_per_ch[V44_NUM_INPUTS];
+    float   master_volume_db;
+    uint8_t input_source;
+    uint8_t spdif_rx_pin;
+    uint8_t lg_sound_sync_enabled;
+    uint8_t user_vol_index;
+    EqParamPacket xover_recipes[V44_NUM_CHANNELS][MAX_XOVER_BANDS];
+    uint8_t i2s_rx_pin;
+    uint8_t i2s_input_rate;
+    uint8_t i2s_input_channels;
+    uint8_t i2s_rx_pin_ext[3];
+    uint8_t adat_enabled;
+    uint8_t adat_pin;
+    uint8_t input_blocks;
+    uint8_t spdif_rx_pin_ext[2];
+    uint8_t leveller_detector_mask;
+    uint8_t leveller_apply_mask;
+    uint16_t loudness_output_mask;
+    uint8_t crossfeed_output_pair_mask;
+    uint8_t i2s_clock_mode;
+    uint8_t i2s_clock_pin_mode;
+    uint8_t i2s_bck_pin_slave;
+    uint16_t peq_qp_x512[V44_NUM_CHANNELS][MAX_BANDS];
+    uint8_t  psybass_enabled;
+    uint8_t  psybass_reserved;
+    uint16_t psybass_output_mask;
+    float    psybass_cutoff_hz;
+    float    psybass_harmonics_db;
+    float    psybass_drive_db;
+    float    psybass_character_pct;
+    float    psybass_original_db;
+    uint8_t adat_input_pin;
+    uint8_t adat_input_enabled;
+    uint8_t adat_input_clock_mode;
+    uint8_t upmix_enabled;
+    uint8_t upmix_center_mode;
+    uint8_t upmix_surround_mode;
+    int8_t  upmix_presence_q1;
+    float   upmix_strength_pct;
+    float   upmix_center_width_pct;
+    float   upmix_corr_threshold_pct;
+    float   upmix_attack_ms;
+    float   upmix_release_ms;
+    float   upmix_detector_hpf_hz;
+    float   upmix_surround_delay_ms;
+    float   upmix_surround_hpf_hz;
+    float   upmix_surround_lpf_hz;
+    float   upmix_decorr_pct;
+    uint8_t spdif_rx_pin4;
+    uint8_t  subharm_enabled;
+    uint8_t  subharm_reserved;
+    uint16_t subharm_output_mask;
+    float    subharm_low_db;
+    float    subharm_high_db;
+    float    subharm_boost_db;
+    float    subharm_top_db;
+    float    subharm_select_depth;
+    float    subharm_select_hold_ms;
+    float    subharm_ceiling_db;
+    uint8_t  subharm_select_mode;
+    uint8_t  subharm_link_pairs;
+    uint8_t  subharm_reserved2[2];
+    uint8_t  tube_enabled;
+    uint8_t  tube_type;
+    uint8_t  tube_rectifier;
+    uint8_t  tube_xfmr_enabled;
+    uint16_t tube_output_mask;
+    uint8_t  tube_reserved[2];
+    float    tube_drive_db;
+    float    tube_bias_pct;
+    float    tube_asym_db;
+    float    tube_hardness_pct;
+    float    tube_sag_pct;
+    float    tube_xfmr_damping;
+    float    tube_xfmr_res_hz;
+    float    tube_mix_pct;
+    float    tube_trim_db;
+    float    tube_reserved_f;
+    uint8_t  limiter_enabled[V44_NUM_OUTPUTS];
+    uint8_t  limiter_link_group[V44_NUM_OUTPUTS];
+    float    limiter_threshold_db[V44_NUM_OUTPUTS];
+    float    limiter_release_ms[V44_NUM_OUTPUTS];
+    WireUpmixV2Params upmix_v2;
+    WireSpatialParams spatial;
+    uint8_t  ac3_enabled;
+    uint8_t  ac3_drc_mode;
+    uint8_t  ac3_dialnorm_mode;
+} PresetSlot_v44;
+
+// Pins the on-flash V44 geometry; a change here misreads every saved preset.
+#if PICO_RP2350
+_Static_assert(sizeof(PresetSlot_v44) == 6604, "V44 slot geometry is frozen");
+#else
+_Static_assert(sizeof(PresetSlot_v44) == 2836, "V44 slot geometry is frozen");
+#endif
+
+// slot_from_v44() copies the fixed-size fields between the dimensioned arrays
+// as runs [a, b); each run must have the same length in both layouts.
+#define SLOT_RUN_LEN(T, a, b)  (offsetof(T, b) - offsetof(T, a))
+#define SLOT_RUN_MATCHES(a, b) (SLOT_RUN_LEN(PresetSlot, a, b) == SLOT_RUN_LEN(PresetSlot_v44, a, b))
+_Static_assert(SLOT_RUN_MATCHES(magic, filter_recipes) &&
+               SLOT_RUN_MATCHES(preamp_db, delays_ms) &&
+               SLOT_RUN_MATCHES(channel_gain_db, matrix_crosspoints) &&
+               SLOT_RUN_MATCHES(output_types, xover_recipes) &&
+               SLOT_RUN_MATCHES(i2s_rx_pin, peq_qp_x512) &&
+               SLOT_RUN_MATCHES(psybass_enabled, limiter_enabled) &&
+               sizeof(PresetSlot_v44) - offsetof(PresetSlot_v44, upmix_v2) ==
+                   offsetof(PresetSlot, ac3_dialnorm_mode) + 1 - offsetof(PresetSlot, upmix_v2),
+               "V44 and current slots must agree outside the output-dimensioned arrays");
 
 // (The pre-preset single-sector "legacy" format and its migration were removed
 //  at V21 — compatibility is intentionally broken; boot loads factory defaults
@@ -1659,6 +1861,7 @@ static void dir_sanitize_limiter(void);                               // defined
 static void dir_sanitize_output_latency(void);                        // defined below
 static void dir_sanitize_ac3(void);                                   // defined below
 static void dir_sanitize_input_source_names(void);                    // defined below
+static void dir_sanitize_pwm_output(void);                            // defined below
 static void cs_config_from_v1(CsFlashConfig *dst, const CsFlashConfig_v1 *src);  // defined below
 static void cs_ir_from_v1(CsIrConfig *dst, const CsIrConfig_v1 *src);            // defined below
 // Forward declaration — defined alongside validate_slot() in the SLOT
@@ -1858,19 +2061,13 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     // internals are unsafe.  No flash write runs from an IRQ today.
     bool do_lockout = multicore_lockout_victim_is_initialized(1)
                       && (__get_current_exception() == 0);
-    // The slot rings are held silent from here: lockout, PDM silence and the
-    // erase/program window all stall the main loop's idle pump.
+    // The slot rings are held silent from here: lockout and the erase/program
+    // window both stall the main loop's idle pump.
     output_rings_stall_begin();
+    // PWM FIFOs to hold words while the pump cannot run; must precede the
+    // lockout (it waits for an in-progress pump run, which a parked Core 1 never ends).
+    audio_pwm_flash_silence();
     if (do_lockout) multicore_lockout_start_blocking();
-
-    // PDM's ring DMA free-runs through the window; with Core 1 parked nothing
-    // refills it, so it would loop whatever modulator output is left in the
-    // ring.  Fill it with true silence and force a lead re-anchor on resume
-    // (see pdm_generator.c).  Only when we actually parked Core 1: if it keeps
-    // running (its whole execution set is RAM-resident) it goes on filling the
-    // ring itself, and a forced re-anchor would then be a gratuitous PDM phase
-    // jump against the other slots.
-    if (do_lockout) pdm_flash_silence();
 
     // Selective blackout: the stall alarm stays live so every slot keeps
     // playing framed silence for the whole erase/program window.
@@ -1880,6 +2077,7 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     flash_irq_blackout_end();
 
     if (do_lockout) multicore_lockout_end_blocking();
+    audio_pwm_flash_resume();
     output_rings_stall_end();
 
     // Re-seed USB feedback controller after ~45ms interrupt blackout
@@ -1946,6 +2144,7 @@ static void dir_upgrade_input_blocks(void) {
 // master_volume_mode).  The independent master_volume_db defaults to
 // MASTER_VOL_MAX_DB so boot-time audible behavior is unchanged post-upgrade.
 static int dir_flush(void);  // forward decl — migration calls it
+static int dir_flush_migrated(void);   // every pre-V28 migration persists through it
 static void dir_flush_or_defer(void);  // restores: preset_load, preset_delete
 static bool dir_load_cache(void) {
     const PresetDirectory *flash_dir = DIR_ADDR;
@@ -1975,12 +2174,40 @@ static bool dir_load_cache(void) {
         dir_sanitize_output_latency();
         dir_sanitize_ac3();
         dir_sanitize_input_source_names();
+        dir_sanitize_pwm_output();
         dir_cache_valid = true;
         return true;
     }
 
+    if (flash_dir->version == 27) {
+        // V27 -> V28 migration.  V28 drops the removed output's entries and appends
+        // the PWM output block, seeded by dir_flush_migrated().
+        const uint8_t *v27_data_start = (const uint8_t *)&flash_dir->startup_mode;
+        size_t v27_data_len = PRESET_DIRECTORY_V27_SIZE - offsetof(PresetDirectory, startup_mode);
+        if (crc32(v27_data_start, v27_data_len) != flash_dir->crc32) {
+            dir_cache_valid = false;
+            return false;
+        }
+        memset(&dir_cache, 0, sizeof(dir_cache));
+        // Header excluded: dir_flush() restamps magic/version/crc.
+        memcpy(&dir_cache.startup_mode, v27_data_start, v27_data_len);
+        dir_sanitize_ctrl_iface();
+        dir_sanitize_cs_config();
+        dir_sanitize_cs_ir();
+        dir_sanitize_cs_groups();
+        dir_sanitize_cs_macros();
+        dir_sanitize_cs_display();
+        dir_sanitize_limiter();
+        dir_sanitize_output_latency();
+        dir_sanitize_ac3();
+        dir_sanitize_input_source_names();
+        dir_cache_valid = true;
+        (void)dir_flush_migrated();
+        return true;
+    }
+
     if (flash_dir->version == 26) {
-        // V26 -> V27 migration.  V27 only appends the AC-3 block, so the whole
+        // V26 -> V28 migration.  V27 only appends the AC-3 block, so the whole
         // V26 data block copies across and the AC-3 block reads as never saved.
         const uint8_t *v26_data_start = (const uint8_t *)&flash_dir->startup_mode;
         size_t v26_data_len = PRESET_DIRECTORY_V26_SIZE - offsetof(PresetDirectory, startup_mode);
@@ -2002,7 +2229,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_sanitize_input_source_names();
         dir_cache_valid = true;
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2030,7 +2257,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_input_source_names();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2058,7 +2285,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_input_source_names();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2085,7 +2312,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2114,7 +2341,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2145,7 +2372,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2175,7 +2402,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2205,7 +2432,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2236,7 +2463,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2270,7 +2497,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2315,7 +2542,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2362,7 +2589,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2408,7 +2635,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2455,7 +2682,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2501,7 +2728,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2547,7 +2774,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2591,7 +2818,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2630,7 +2857,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2676,7 +2903,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2713,7 +2940,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2748,7 +2975,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist at the current version
+        (void)dir_flush_migrated();   // persist at the current version
         return true;
     }
 
@@ -2785,7 +3012,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_cache_valid = true;
         dir_upgrade_input_blocks();
-        (void)dir_flush();   // persist as V5
+        (void)dir_flush_migrated();   // persist as V5
         return true;
     }
 
@@ -2824,7 +3051,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_output_latency();
         dir_sanitize_ac3();
         dir_cache_valid = true;
-        (void)dir_flush();
+        (void)dir_flush_migrated();
         return true;
     }
 
@@ -2861,7 +3088,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_output_latency();
         dir_sanitize_ac3();
         dir_cache_valid = true;
-        (void)dir_flush();
+        (void)dir_flush_migrated();
         return true;
     }
 
@@ -2896,7 +3123,7 @@ static bool dir_load_cache(void) {
         dir_sanitize_output_latency();
         dir_sanitize_ac3();
         dir_cache_valid = true;
-        (void)dir_flush();  // persist as V4; if the flush fails, cache stays valid in RAM
+        (void)dir_flush_migrated();  // persist as V4; if the flush fails, cache stays valid in RAM
         return true;
     }
 
@@ -3209,6 +3436,106 @@ static void dir_sanitize_input_source_names(void) {
     dir_cache.device_name[DEVICE_NAME_LEN - 1] = '\0';
 }
 
+// Seed the PWM block when it was never saved (fresh or migrated directory),
+// clamp a corrupt one, and keep any stored output type in range.
+static void dir_sanitize_pwm_output(void) {
+    FlashPwmOutputConfig *c = &dir_cache.pwm_output;
+    FlashOutputConfig *o = &dir_cache.output_config;
+    bool fresh = (c->version != FLASH_PWM_OUTPUT_CONFIG_VERSION);
+    for (int i = 0; i < 4; i++) {
+        if (i >= NUM_PIN_OUTPUTS) {
+            c->output_pins_r[i] = 0;
+            c->output_pwm_levels[i] = 0;
+            continue;
+        }
+        if (fresh) c->output_pins_r[i] = (uint8_t)(o->output_pins[i] ^ 1u);
+        if (fresh || c->output_pwm_levels[i] > OUTPUT_PWM_LEVEL_HIGH)
+            c->output_pwm_levels[i] = OUTPUT_PWM_LEVEL_DEFAULT;
+        // Data from before PWM existed can never select it.
+        if (o->output_types[i] >= OUTPUT_TYPE_COUNT || (fresh && o->output_types[i] == OUTPUT_TYPE_PWM))
+            o->output_types[i] = OUTPUT_TYPE_SPDIF;
+    }
+    c->version = FLASH_PWM_OUTPUT_CONFIG_VERSION;
+    memset(c->reserved, 0, sizeof(c->reserved));
+}
+
+// V28: the outputs lost their last entry (the sub).  Neutralise the pin, limiter
+// record and group bits an older directory stored for it.
+// True when a control-surface entry addresses the removed output: directly by its
+// channel index, or through a group the migration emptied.
+static bool cs_entry_removed(uint8_t noun, uint8_t target, bool grouped, uint8_t emptied) {
+    if (grouped) return target < CS_MAX_GROUPS && (emptied & (1u << target));
+    const CsNounDesc *nd = control_surfaces_noun_desc(noun);
+    if (!nd) return false;
+    if (nd->target_kind == CS_TARGET_OUTPUT_CH) return target == NUM_OUTPUT_CHANNELS;
+    if (nd->target_kind == CS_TARGET_DSP_CH || nd->target_kind == CS_TARGET_DSP_BAND)
+        return target == NUM_CHANNELS;
+    return false;
+}
+
+static void dir_drop_removed_output(void) {
+    dir_cache.output_config.output_pins[NUM_PIN_OUTPUTS] = 0;
+    FlashLimiterOutput *lim = &dir_cache.limiter.out[NUM_OUTPUT_CHANNELS];
+    memset(lim, 0, sizeof(*lim));
+    lim->threshold_db = LIMITER_DEFAULT_THRESHOLD;
+    lim->release_ms   = LIMITER_DEFAULT_RELEASE;
+    uint8_t emptied = 0;
+    for (int g = 0; g < CS_MAX_GROUPS; g++) {
+        CsGroup *grp = &dir_cache.cs_groups.groups[g];
+        uint32_t gone = 0;
+        if (grp->target_kind == CS_TARGET_OUTPUT_CH) gone = 1u << NUM_OUTPUT_CHANNELS;
+        else if (grp->target_kind == CS_TARGET_DSP_CH) gone = 1u << NUM_CHANNELS;
+        if (!(grp->member_mask & gone)) continue;
+        grp->member_mask &= ~gone;
+        // A group of the sub alone has no members left: empty the slot.
+        if (grp->member_mask == 0) {
+            memset(grp, 0, sizeof(*grp));
+            emptied |= (uint8_t)(1u << g);
+        }
+    }
+    // Entries on the removed output are freed as a delete would: all-zero records.
+    for (int s = 0; s < CS_MAX_BINDINGS; s++) {
+        CsBinding *b = &dir_cache.cs_config.bindings[s];
+        if (b->type != CS_TYPE_NONE &&
+            cs_entry_removed(b->noun, b->target, (b->flags & CS_FLAG_GROUP) != 0, emptied))
+            memset(b, 0, sizeof(*b));
+    }
+    for (int s = 0; s < CS_MAX_IR_COMMANDS; s++) {
+        IrCommand *c = &dir_cache.cs_ir.cmds[s];
+        if (c->protocol != CS_IR_PROTO_NONE &&
+            cs_entry_removed(c->noun, c->target, (c->flags & CS_FLAG_GROUP) != 0, emptied))
+            memset(c, 0, sizeof(*c));
+    }
+    static const CsMacroStep empty_step;
+    for (int m = 0; m < CS_MAX_MACROS; m++) {
+        CsMacro *mac = &dir_cache.cs_macros.macros[m];
+        bool cleared = false, any_left = false;
+        for (int k = 0; k < CS_MAX_MACRO_STEPS; k++) {
+            CsMacroStep *st = &mac->steps[k];
+            if (cs_entry_removed(st->noun, st->target, (st->flags & CS_FLAG_GROUP) != 0, emptied)) {
+                memset(st, 0, sizeof(*st));
+                cleared = true;
+            } else if (k < mac->step_count && memcmp(st, &empty_step, sizeof(*st)) != 0) {
+                any_left = true;
+            }
+        }
+        // A macro of the removed output alone has nothing left to run: empty it.
+        if (cleared && !any_left) memset(mac, 0, sizeof(*mac));
+    }
+    for (int p = 0; p < CS_MAX_DISPLAY_PAGES; p++) {
+        CsDisplayPage *pg = &dir_cache.cs_display.pages[p];
+        if ((pg->flags & CS_DPAGE_ACTIVE) &&
+            cs_entry_removed(pg->noun, pg->target, (pg->flags & CS_DPAGE_GROUP) != 0, emptied))
+            memset(pg, 0, sizeof(*pg));
+    }
+}
+
+static int dir_flush_migrated(void) {
+    dir_drop_removed_output();
+    dir_sanitize_pwm_output();
+    return dir_flush();
+}
+
 // Write the RAM-cached directory back to flash.
 // Recomputes the CRC before writing.
 static int dir_flush(void) {
@@ -3254,6 +3581,7 @@ static void dir_ensure(void) {
     dir_sanitize_limiter();                        // V22 limiter defaults
     dir_sanitize_output_latency();
     dir_sanitize_ac3();
+    dir_sanitize_pwm_output();
     dir_cache_valid = true;
     // Don't flush yet — will be flushed on first preset save
 }
@@ -3281,9 +3609,6 @@ static void io_config_defaults(FlashOutputConfig *cfg) {
 #if PICO_RP2350
     cfg->output_pins[2] = PICO_SPDIF_PIN_3;
     cfg->output_pins[3] = PICO_SPDIF_PIN_4;
-    cfg->output_pins[4] = PICO_PDM_PIN;
-#else
-    cfg->output_pins[2] = PICO_PDM_PIN;
 #endif
     // output_types[] all 0 (S/PDIF) from memset
     cfg->i2s_bck_pin        = PICO_I2S_BCK_PIN;
@@ -3487,17 +3812,83 @@ static void io_config_from_slot(const PresetSlot *slot, FlashOutputConfig *cfg) 
     }
 }
 
+// PWM right pins and levels ride beside FlashOutputConfig on every IO path.
+static void io_pwm_defaults(FlashPwmOutputConfig *p, const FlashOutputConfig *cfg) {
+    memset(p, 0, sizeof(*p));
+    p->version = FLASH_PWM_OUTPUT_CONFIG_VERSION;
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
+        p->output_pins_r[i] = pin_pwm_partner(cfg->output_pins[i], 0xFF);
+        p->output_pwm_levels[i] = OUTPUT_PWM_LEVEL_DEFAULT;
+    }
+}
+
+static void io_pwm_from_live(FlashPwmOutputConfig *p) {
+    memset(p, 0, sizeof(*p));
+    p->version = FLASH_PWM_OUTPUT_CONFIG_VERSION;
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
+        p->output_pins_r[i] = output_pins_r[i];
+        p->output_pwm_levels[i] = output_pwm_level_eventual((uint8_t)i);
+    }
+}
+
+// Pre-V45 slots predate PWM: partner pins, the default level, and never type PWM.
+static void io_pwm_from_slot(const PresetSlot *slot, FlashOutputConfig *cfg, FlashPwmOutputConfig *p) {
+    io_pwm_defaults(p, cfg);
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint8_t t = cfg->output_types[i];
+        if (t >= OUTPUT_TYPE_COUNT || (t == OUTPUT_TYPE_PWM && slot->version < 45))
+            cfg->output_types[i] = OUTPUT_TYPE_SPDIF;
+    }
+    if (slot->version < 45) return;
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
+        p->output_pins_r[i] = slot->output_pins_r[i];
+        if (slot->output_pwm_levels[i] <= OUTPUT_PWM_LEVEL_HIGH)
+            p->output_pwm_levels[i] = slot->output_pwm_levels[i];
+    }
+}
+
+uint8_t output_pwm_level_eventual(uint8_t slot) {
+    return (pwm_level_change_mask & (1u << slot)) ? pending_pwm_levels[slot] : output_pwm_levels[slot];
+}
+
+void output_pwm_levels_restore(const uint8_t levels[], const uint8_t old_types[], bool boot) {
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint8_t lv = (levels[i] <= OUTPUT_PWM_LEVEL_HIGH) ? levels[i] : OUTPUT_PWM_LEVEL_DEFAULT;
+        uint8_t bit = (uint8_t)(1u << i);
+        uint32_t f = save_and_disable_interrupts();
+        if (!boot && old_types[i] == OUTPUT_TYPE_PWM && output_types[i] == OUTPUT_TYPE_PWM) {
+            // A slot that stays PWM changes level through the main loop (it may resync).
+            if (lv != output_pwm_level_eventual(i)) {
+                pending_pwm_levels[i] = lv;
+                __dmb();
+                pwm_level_change_mask |= bit;
+            }
+        } else {
+            // Any other slot starts, or will start, with the stored level.
+            output_pwm_levels[i] = lv;
+            if (pwm_level_change_mask & bit) pending_pwm_levels[i] = lv;
+        }
+        restore_interrupts(f);
+    }
+}
+
 // Apply a FlashOutputConfig to the live IO globals: one proposed pin config, judged
 // as a unit and installed (vc_pins.h, pin_availability_query_spec.md section 7).
 // Sets output_types[]/i2s_* that the boot setup and the main loop's pipeline reset
 // consume; it does NOT itself reconfigure hardware. 0 in a pin field means unset.
-static void io_config_apply(const FlashOutputConfig *cfg, uint8_t flags) {
+static void io_config_apply(const FlashOutputConfig *cfg, const FlashPwmOutputConfig *pwm,
+                            uint8_t flags) {
     PinConfig pc;
     pin_config_capture(&pc);
+    uint8_t old_types[NUM_SPDIF_INSTANCES];
+    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
     if (input_source_change_pending) pc.input_source = pending_input_source;
     if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
     memcpy(pc.output_pins, cfg->output_pins, NUM_PIN_OUTPUTS);
-    memcpy(pc.output_types, cfg->output_types, NUM_SPDIF_INSTANCES);
+    memcpy(pc.output_pins_r, pwm->output_pins_r, NUM_PIN_OUTPUTS);
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
+        pc.output_types[i] = (cfg->output_types[i] < OUTPUT_TYPE_COUNT) ? cfg->output_types[i]
+                                                                      : OUTPUT_TYPE_SPDIF;
     if (cfg->spdif_rx_pin != 0) pc.spdif_rx_pin[0] = cfg->spdif_rx_pin;
     for (uint8_t i = 0; i < SPDIF_RX_NUM_INPUTS - 1; i++) {
         uint8_t stored = cfg_spdif_ext_pin_get(cfg, i);
@@ -3533,6 +3924,7 @@ static void io_config_apply(const FlashOutputConfig *cfg, uint8_t flags) {
 
     PinValidateResult res;
     pin_restore_apply(&pc, flags, &res);
+    output_pwm_levels_restore(pwm->output_pwm_levels, old_types, (flags & PIN_VALIDATE_BOOT) != 0);
     i2s_mck_multiplier = (cfg->i2s_mck_multiplier == 1) ? 256 : 128;
 
     // I2S input rate (+1 sentinel: 0 = unset, leave live value alone).
@@ -3645,11 +4037,17 @@ static void limiter_to_dir(void) {
 // `is_boot` is true only on the power-on restore path.
 static void apply_output_config_from_mode(const PresetSlot *slot_or_null, bool is_boot) {
     FlashOutputConfig cfg;
+    FlashPwmOutputConfig pwm;
     const uint8_t pin_flags = is_boot ? PIN_VALIDATE_BOOT : 0;
     if (dir_cache.output_config_mode == OUTPUT_CONFIG_MODE_WITH_PRESET) {
-        if (slot_or_null) io_config_from_slot(slot_or_null, &cfg);
-        else              io_config_defaults(&cfg);
-        io_config_apply(&cfg, pin_flags);
+        if (slot_or_null) {
+            io_config_from_slot(slot_or_null, &cfg);
+            io_pwm_from_slot(slot_or_null, &cfg, &pwm);
+        } else {
+            io_config_defaults(&cfg);
+            io_pwm_defaults(&pwm, &cfg);
+        }
+        io_config_apply(&cfg, &pwm, pin_flags);
         // Slots before V39 carry no limiter: every output off at the defaults.
         if (slot_or_null && slot_or_null->version >= 39) limiter_from_slot(slot_or_null);
         else                                             limiter_config_defaults();
@@ -3658,13 +4056,13 @@ static void apply_output_config_from_mode(const PresetSlot *slot_or_null, bool i
         if (slot_or_null && slot_or_null->version >= 44) ac3_from_slot(slot_or_null);
         else                                             ac3_config_defaults(&ac3_config);
     } else if (is_boot) {
-        io_config_apply(&dir_cache.output_config, pin_flags);
+        io_config_apply(&dir_cache.output_config, &dir_cache.pwm_output, pin_flags);
         limiter_from_dir();
         limiter_update_pending = true;
         ac3_from_dir();
     } else {
-        // INDEPENDENT + runtime: live IO and limiter survive, but the preset's PDM
-        // enable and input source still have to claim their pins.
+        // INDEPENDENT + runtime: live IO and limiter survive, but the preset's
+        // input source still has to claim its pins.
         PinConfig pc;
         PinValidateResult res;
         pin_config_capture(&pc);
@@ -3898,6 +4296,9 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
     memcpy(slot->output_types, output_types, NUM_SPDIF_INSTANCES);
     // Zero-pad remaining entries (RP2040 has 2 slots, array is 4)
     for (int i = NUM_SPDIF_INSTANCES; i < 4; i++) slot->output_types[i] = 0;
+    // PWM right pins and levels (V45), applied with the pins per output_config_mode.
+    memcpy(slot->output_pins_r, output_pins_r, sizeof(slot->output_pins_r));
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) slot->output_pwm_levels[i] = output_pwm_level_eventual((uint8_t)i);
     slot->i2s_bck_pin = i2s_bck_pin;
     slot->i2s_mck_pin = i2s_mck_pin;
     slot->i2s_mck_enabled = i2s_mck_enabled ? 1 : 0;
@@ -4413,58 +4814,64 @@ static void apply_slot_to_live(const PresetSlot *slot) {
 // preamp config, so each version's range stops where the next version's
 // fields begin
 // (a stored slot's CRC was computed without the fields its version predates).
+// V21..V44 offsets come from the frozen PresetSlot_v44 layout.
 #define SLOT_DATA_SIZE_V21 \
-    (offsetof(PresetSlot, i2s_input_channels) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, i2s_input_channels) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V22 \
-    (offsetof(PresetSlot, adat_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, adat_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V23 \
-    (offsetof(PresetSlot, input_blocks) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, input_blocks) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V24 \
-    (offsetof(PresetSlot, leveller_detector_mask) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, leveller_detector_mask) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V25 \
-    (offsetof(PresetSlot, loudness_output_mask) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, loudness_output_mask) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V26 \
-    (offsetof(PresetSlot, crossfeed_output_pair_mask) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, crossfeed_output_pair_mask) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V27 \
-    (offsetof(PresetSlot, i2s_clock_mode) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, i2s_clock_mode) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V28 \
-    (offsetof(PresetSlot, i2s_clock_pin_mode) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, i2s_clock_pin_mode) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V29 \
-    (offsetof(PresetSlot, peq_qp_x512) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, peq_qp_x512) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V30 \
-    (offsetof(PresetSlot, psybass_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, psybass_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V31 \
-    (offsetof(PresetSlot, adat_input_pin) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, adat_input_pin) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V32 \
-    (offsetof(PresetSlot, upmix_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, upmix_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V33 \
-    (offsetof(PresetSlot, spdif_rx_pin4) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, spdif_rx_pin4) - offsetof(PresetSlot_v44, filter_recipes))
 // V34 claims the upmix reserved byte (presence); no size change.
 #define SLOT_DATA_SIZE_V34 SLOT_DATA_SIZE_V33
 #define SLOT_DATA_SIZE_V35 \
-    (offsetof(PresetSlot, subharm_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, subharm_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V36 \
-    (offsetof(PresetSlot, subharm_top_db) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, subharm_top_db) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V37 \
-    (offsetof(PresetSlot, tube_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, tube_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V38 \
-    (offsetof(PresetSlot, limiter_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, limiter_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V39 \
-    (offsetof(PresetSlot, upmix_v2) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, upmix_v2) - offsetof(PresetSlot_v44, filter_recipes))
 // V41 only changes what the input_blocks byte means.
 #define SLOT_DATA_SIZE_V41 SLOT_DATA_SIZE_V39
 #define SLOT_DATA_SIZE_V42 \
-    (offsetof(PresetSlot, spatial) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, spatial) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V43 \
-    (offsetof(PresetSlot, ac3_enabled) - offsetof(PresetSlot, filter_recipes))
+    (offsetof(PresetSlot_v44, ac3_enabled) - offsetof(PresetSlot_v44, filter_recipes))
 #define SLOT_DATA_SIZE_V44 \
+    (sizeof(PresetSlot_v44) - offsetof(PresetSlot_v44, filter_recipes))
+// V45 is the first current-layout version.
+#define SLOT_DATA_SIZE_V45 \
     (sizeof(PresetSlot) - offsetof(PresetSlot, filter_recipes))
 
 // Stored byte range per accepted slot version; 0 rejects (older than V21, V40 of
 // the pre-merge ac3-dts-decode branch, unknown).  History: the SLOT_DATA_VERSION comment above.
 static size_t slot_data_size_for_version(uint16_t version) {
     switch (version) {
-        case SLOT_DATA_VERSION:   // 44
+        case SLOT_DATA_VERSION:   // 45
+            return SLOT_DATA_SIZE_V45;
+        case 44:
             return SLOT_DATA_SIZE_V44;
         case 43:
             return SLOT_DATA_SIZE_V43;
@@ -4515,10 +4922,57 @@ static size_t slot_data_size_for_version(uint16_t version) {
     }
 }
 
-// Read and validate a preset slot from flash.
-// Returns a pointer to the flash-mapped slot if valid, NULL otherwise.
-static const PresetSlot *validate_slot(uint8_t slot) {
-    const PresetSlot *s = SLOT_ADDR(slot);
+// Rebuild a V21..V44 slot in the current layout.  The old last output (the
+// sub) loses its channel rows, matrix column, pin entry and mask bits; every
+// other output keeps its index because inputs come first.  version is kept so
+// the apply paths' version gates still see what the slot holds.
+static void slot_from_v44(PresetSlot *d, const PresetSlot_v44 *s) {
+#define SLOT_COPY_RUN(a, b)  memcpy(&d->a, &s->a, SLOT_RUN_LEN(PresetSlot, a, b))
+#define SLOT_COPY_FIRST(f)   memcpy(&d->f, &s->f, sizeof(d->f))
+    memset(d, 0, sizeof(*d));
+    SLOT_COPY_RUN(magic, filter_recipes);
+    SLOT_COPY_FIRST(filter_recipes);
+    SLOT_COPY_RUN(preamp_db, delays_ms);
+    SLOT_COPY_FIRST(delays_ms);
+    SLOT_COPY_RUN(channel_gain_db, matrix_crosspoints);
+    for (int in = 0; in < NUM_INPUT_CHANNELS; in++)
+        SLOT_COPY_FIRST(matrix_crosspoints[in]);
+    SLOT_COPY_FIRST(matrix_outputs);
+    SLOT_COPY_FIRST(output_pins);
+    SLOT_COPY_FIRST(channel_names);
+    SLOT_COPY_RUN(output_types, xover_recipes);
+    SLOT_COPY_FIRST(xover_recipes);
+    SLOT_COPY_RUN(i2s_rx_pin, peq_qp_x512);
+    SLOT_COPY_FIRST(peq_qp_x512);
+    SLOT_COPY_RUN(psybass_enabled, limiter_enabled);
+    SLOT_COPY_FIRST(limiter_enabled);
+    SLOT_COPY_FIRST(limiter_link_group);
+    SLOT_COPY_FIRST(limiter_threshold_db);
+    SLOT_COPY_FIRST(limiter_release_ms);
+    memcpy(&d->upmix_v2, &s->upmix_v2, sizeof(*s) - offsetof(PresetSlot_v44, upmix_v2));
+#undef SLOT_COPY_RUN
+#undef SLOT_COPY_FIRST
+
+    // Existing outputs keep their bits; the rest read as the fresh default, so an
+    // old all-outputs mask equals a fresh preset's. Upmix routes default to 0.
+    const uint16_t keep = (uint16_t)~(1u << NUM_OUTPUT_CHANNELS);
+    const uint16_t live = (uint16_t)((1u << NUM_OUTPUT_CHANNELS) - 1u);
+    d->loudness_output_mask = (uint16_t)((d->loudness_output_mask & live) | (LOUDNESS_DEFAULT_OUTPUT_MASK & ~live));
+    d->psybass_output_mask  = (uint16_t)((d->psybass_output_mask  & live) | (PSYBASS_DEFAULT_OUTPUT_MASK  & ~live));
+    d->subharm_output_mask  = (uint16_t)((d->subharm_output_mask  & live) | (SUBHARM_DEFAULT_OUTPUT_MASK  & ~live));
+    d->tube_output_mask     = (uint16_t)((d->tube_output_mask     & live) | (TUBE_DEFAULT_OUTPUT_MASK     & ~live));
+    for (int g = 0; g < 7; g++) {
+        d->upmix_v2.p0_ext.routes[g].out_mask &= keep;
+        d->upmix_v2.p1_ext.routes[g].out_mask &= keep;
+    }
+}
+
+// Read and validate a preset slot from flash in the current layout.  V45 is the
+// flash copy itself; V21..V44 is rebuilt in the flash stage, valid while the
+// region is held and until the next flash write.  NULL with *err when unusable.
+static const PresetSlot *validate_slot(uint8_t slot, uint8_t *err) {
+    const PresetSlot_v44 *s = (const PresetSlot_v44 *)SLOT_ADDR(slot);
+    *err = PRESET_ERR_CRC;
     if (s->magic != SLOT_MAGIC) return NULL;
     if (s->slot_index != slot) return NULL;
 
@@ -4527,7 +4981,15 @@ static const PresetSlot *validate_slot(uint8_t slot) {
 
     const uint8_t *data_start = (const uint8_t *)&s->filter_recipes;
     if (crc32(data_start, data_len) != s->crc32) return NULL;
-    return s;
+    if (s->version == SLOT_DATA_VERSION) return SLOT_ADDR(slot);
+
+    if (!transient_region_flash_holds()) {
+        *err = PRESET_ERR_BUSY;   // stage owned by a bulk transfer; the caller retries
+        return NULL;
+    }
+    PresetSlot *conv = (PresetSlot *)flash_stage_bytes;
+    slot_from_v44(conv, s);
+    return conv;
 }
 
 // ============================================================================
@@ -4565,6 +5027,12 @@ uint8_t preset_save(uint8_t slot) {
     return PRESET_OK;
 }
 
+bool preset_load_needs_stage(uint8_t slot) {
+    if (slot >= PRESET_SLOTS) return false;
+    dir_ensure();
+    return (dir_cache.slot_occupied & (1u << slot)) && SLOT_ADDR(slot)->version != SLOT_DATA_VERSION;
+}
+
 uint8_t preset_load(uint8_t slot) {
     if (slot >= PRESET_SLOTS) return PRESET_ERR_INVALID_SLOT;
 
@@ -4577,17 +5045,29 @@ uint8_t preset_load(uint8_t slot) {
     // are suppressed; notify_end_bulk() emits a single BULK_INVALIDATED.
     // PRESET_LOADED is pushed here (ahead of the bulk) so the host sees
     // the two events in order: preset-loaded, then invalidate.
+    // A pre-V45 slot is rebuilt in the flash stage, so it needs the region even
+    // when the caller could not take it; held until the reads below are done.
+    // Without it nothing is touched or announced, so a retry starts clean.
+    bool took_region = false;
+    bool occupied = (dir_cache.slot_occupied & (1u << slot)) != 0;
+    if (occupied && SLOT_ADDR(slot)->version != SLOT_DATA_VERSION && !transient_region_flash_holds()) {
+        took_region = transient_region_flash_acquire();
+        if (!took_region) return PRESET_ERR_BUSY;
+    }
+
     notify_push_preset_loaded(slot);
     notify_begin_bulk(PARAM_SRC_PRESET);
 
     const PresetSlot *loaded_slot = NULL;
-    if (dir_cache.slot_occupied & (1u << slot)) {
+    if (occupied) {
         // Slot has user data — validate and load it
-        const PresetSlot *s = validate_slot(slot);
+        uint8_t err;
+        const PresetSlot *s = validate_slot(slot, &err);
         if (!s) {
+            if (took_region) transient_region_flash_release();
             preset_loading = false;
             notify_end_bulk();
-            return PRESET_ERR_CRC;
+            return err;
         }
         apply_slot_to_live(s);
         loaded_slot = s;
@@ -4619,15 +5099,13 @@ uint8_t preset_load(uint8_t slot) {
     Core1Mode new_mode = derive_core1_mode();
     if (new_mode != core1_mode) {
         core1_mode = new_mode;
-#if ENABLE_SUB
-        pdm_set_enabled(new_mode == CORE1_MODE_PDM);
-#endif
         __sev();  // Wake Core 1 to pick up mode change
     }
 
     // Update directory: set last active
     dir_cache.last_active_slot = slot;
     dir_flush_or_defer();  // Best-effort; preset is already loaded even if dir write fails
+    if (took_region) transient_region_flash_release();
 
     // Close the bulk bracket; emits one BULK_INVALIDATED with source=PRESET.
     notify_end_bulk();
@@ -4652,18 +5130,17 @@ uint8_t preset_delete(uint8_t slot) {
     bool do_lockout = multicore_lockout_victim_is_initialized(1)
                       && (__get_current_exception() == 0);
     output_rings_stall_begin();
+    audio_pwm_flash_silence();   // before the lockout, as in flash_program_staged()
     if (do_lockout) multicore_lockout_start_blocking();
 
-    // Same treatment as flash_program_staged(): stall bracket, PDM ring to
-    // true silence (only when Core 1 is parked), then a blackout that leaves
-    // the stall alarm alive through the erase.
-    if (do_lockout) pdm_flash_silence();
-
+    // Same treatment as flash_program_staged(): stall bracket, then a blackout
+    // that leaves the stall alarm alive through the erase.
     flash_irq_blackout_begin();
     dspi_flash_range_erase(SLOT_SECTOR_OFFSET(slot), SLOT_BYTES);
     flash_irq_blackout_end();
 
     if (do_lockout) multicore_lockout_end_blocking();
+    audio_pwm_flash_resume();
     output_rings_stall_end();
 
     // Re-seed feedback controller after interrupt blackout
@@ -4702,9 +5179,6 @@ uint8_t preset_delete(uint8_t slot) {
         Core1Mode new_mode = derive_core1_mode();
         if (new_mode != core1_mode) {
             core1_mode = new_mode;
-#if ENABLE_SUB
-            pdm_set_enabled(new_mode == CORE1_MODE_PDM);
-#endif
             __sev();
         }
     }
@@ -4968,6 +5442,7 @@ float preset_get_saved_master_volume(void) {
 uint8_t preset_save_output_config(void) {
     dir_ensure();
     io_config_from_live(&dir_cache.output_config);
+    io_pwm_from_live(&dir_cache.pwm_output);
     dir_cache.spdif_rx_pin = dir_cache.output_config.spdif_rx_pin;
     limiter_to_dir();
     ac3_to_dir();
@@ -5016,7 +5491,8 @@ int preset_boot_load(void) {
         // Load the slot: user data if occupied, factory defaults if empty
         const PresetSlot *boot_slot = NULL;
         if ((dir_cache.slot_occupied & (1u << target_slot))) {
-            const PresetSlot *s = validate_slot(target_slot);
+            uint8_t err;
+            const PresetSlot *s = validate_slot(target_slot, &err);
             if (s) {
                 apply_slot_to_live(s);
                 boot_slot = s;
@@ -5040,7 +5516,8 @@ int preset_boot_load(void) {
     // No directory — try legacy migration
     if (migrate_legacy()) {
         // Migration succeeded; slot 0 is now populated.  Load it.
-        const PresetSlot *s = validate_slot(0);
+        uint8_t err;
+        const PresetSlot *s = validate_slot(0, &err);
         if (s) {
             apply_slot_to_live(s);
         } else {

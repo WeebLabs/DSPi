@@ -52,6 +52,6 @@ descending once core 0 passes 92 %.
 ## Profiles
 
 - `minimal`: factory DSP defaults.
-- `4way`: stereo USB in, all S/PDIF outputs on, PDM off (so the core 1 EQ worker
-  runs), 10 peaking PEQ bands on both inputs and every output, an LR4 4-way
-  crossover, and 1.5 ms delay on outputs 1-2.
+- `4way`: stereo USB in, all outputs on (so the core 1 EQ worker runs), 10
+  peaking PEQ bands on both inputs and every output, an LR4 4-way crossover,
+  and 1.5 ms delay on outputs 1-2.

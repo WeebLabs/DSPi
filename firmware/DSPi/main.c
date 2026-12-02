@@ -39,10 +39,12 @@
 #include "flash_clkdiv.h"
 #include "flash_storage.h"
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
+#include "pwm_slot_check.h"
 #include "adat_output.h"
 #include "adat_input.h"
 #include "input_servo.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"
 #include "siggen.h"
 #include "rta.h"
 #include "tube.h"
@@ -94,10 +96,6 @@ volatile int overruns = 0;  // Legacy - kept for compatibility
 volatile uint32_t pio_samples_dma = 0;
 
 // Buffer monitoring counters
-volatile uint32_t pdm_ring_overruns = 0;   // Core 0 couldn't push (ring full)
-volatile uint32_t pdm_ring_underruns = 0;  // Core 1 needed sample but ring empty
-volatile uint32_t pdm_dma_overruns = 0;    // Core 1 write caught up to DMA read
-volatile uint32_t pdm_dma_underruns = 0;   // Core 1 write fell behind DMA read
 volatile uint32_t spdif_underruns = 0;     // USB packet gap > 2ms (consumer likely starved)
 volatile uint32_t usb_audio_packets = 0;   // Debug: count of USB audio packets received
 volatile uint32_t usb_audio_alt_set = 0;   // Debug: last alt setting selected
@@ -117,6 +115,7 @@ extern LevellerState leveller_state;
 static void reset_usb_feedback_loop(void);
 static void prepare_pipeline_reset(uint32_t mute_samples);
 static void complete_pipeline_reset(void);
+static void pwm_levels_take_pending(void);
 
 // Forward declaration — definition further down.  perform_rate_change() needs
 // to check this to avoid tearing down a SPDIF lock-acquisition prefill in
@@ -154,6 +153,18 @@ static void apply_nominal_output_rate(uint32_t sample_freq) {
     extern uint16_t i2s_mck_multiplier;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (output_types[i] == OUTPUT_TYPE_I2S) continue;
+        if (output_types[i] == OUTPUT_TYPE_PWM) {
+            // A rate with no exact K/TOP split leaves the slot silent until a valid rate.
+            // Stopped first: the pump must not run the old FIFO plan at the new K.
+            audio_pwm_instance_t *pinst = pwm_instance_ptrs[i];
+            if (!pinst || !pinst->ring) continue;
+            if (pinst->enabled) audio_pwm_set_enabled(pinst, false);
+            if (!audio_pwm_apply_frequency(pinst, sample_freq))
+                printf("Slot %d: PWM cannot run at %lu Hz, slot silent\n", i, (unsigned long)sample_freq);
+            else if (pinst->level != output_pwm_levels[i])
+                audio_pwm_set_level(pinst, (pwm_level_t)output_pwm_levels[i]);
+            continue;
+        }
         audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
         if (inst && inst->ring) audio_spdif_apply_pio_frequency(inst, sample_freq);
     }
@@ -227,7 +238,6 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
 #if PICO_RP2350
     upmix_update_pending = true;      // Recalculate upmixer coefficients for new sample rate
 #endif
-    pdm_update_clock(new_freq);
 
 #if PICO_RP2350
     // ADAT rate policy: suspend above 48 kHz, divider refresh otherwise.  The
@@ -243,6 +253,9 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
     // Atomically update all I2S instances and restart in sync, so master and
     // slave SMs never run at different dividers.
     audio_i2s_update_all_frequencies(new_freq);
+
+    // PWM slots restart at the new rate: queued levels are taken here and applied by the retune below.
+    pwm_levels_take_pending();
 
     // S/PDIF slot dividers and MCK at the new rate. complete_pipeline_reset()
     // (or the caller's prefill block) restarts in sync afterwards.
@@ -329,6 +342,10 @@ static void complete_pipeline_reset(void);
 static void drain_and_disable_outputs(void);
 static void enable_outputs_in_sync(void);
 static uint32_t samples_for_duration_ms(uint32_t sample_rate_hz, uint32_t duration_ms);
+static void pipeline_service_producer(bool lock_gated);
+static bool pipeline_reset_ready(void);
+static bool pipeline_fade_to_silence_poll(void);
+static void pipeline_fade_reset(void);
 
 // SPDIF input prefill: outputs disabled while the slot rings fill to the target
 static bool spdif_prefilling = false;
@@ -378,6 +395,10 @@ static uint8_t live_slot_data_pin(int i) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
         return (inst && inst->ring) ? inst->data_pin : 0xFF;
     }
+    if (output_types[i] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        return (inst && inst->ring) ? inst->pin_l : 0xFF;
+    }
     audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
     return (inst && inst->ring) ? (uint8_t)inst->pin : 0xFF;
 }
@@ -399,6 +420,114 @@ static void release_slot_gpio(uint pin) {
     gpio_set_dir(pin, GPIO_IN);
 }
 
+// PWM counterpart of release_slot_gpio().
+static void release_pwm_slot_gpio(uint pin) {
+    if (gpio_get_function(pin) != GPIO_FUNC_PWM) return;
+    gpio_set_function(pin, GPIO_FUNC_NULL);
+    gpio_set_dir(pin, GPIO_IN);
+}
+
+static bool pwm_slot_pins_moved(int i) {
+    audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+    return inst && inst->ring && (inst->pin_l != output_pins[i] || inst->pin_r != output_pins_r[i]);
+}
+
+// Backstop for the vendor checks, by the same rules (pwm_slot_check.h).
+static bool pwm_target_valid(int slot, const uint8_t target_types[]) {
+    return pwm_slot_pins_valid(slot, target_types, output_pins, output_pins_r, output_rate_hz);
+}
+
+// The effective value of a slot setting the firmware changed after the host was told another.
+static void notify_slot_type(int i, uint8_t type) {
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, i2s_config.output_types) + i), 1, &type);
+}
+static void notify_slot_pins(int i) {
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins) + i), 1, &output_pins[i]);
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins_r) + i), 1, &output_pins_r[i]);
+}
+
+// Queued PWM levels take effect at once. Only while every PWM slot is stopped for a restart.
+static void pwm_levels_take_pending(void) {
+    uint32_t f = save_and_disable_interrupts();
+    uint8_t mask = pwm_level_change_mask;
+    pwm_level_change_mask = 0;
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
+        if ((mask & (1u << i)) && pending_pwm_levels[i] <= OUTPUT_PWM_LEVEL_HIGH)
+            output_pwm_levels[i] = pending_pwm_levels[i];
+    restore_interrupts(f);
+}
+
+// Stopped PWM instances of types[] that stay set up take output_pwm_levels now, so a level
+// taken by pwm_levels_take_pending() is not lost. An enabled one must be re-levelled by its caller.
+static void pwm_levels_apply_stopped(const uint8_t types[]) {
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        if (types[i] == OUTPUT_TYPE_PWM && inst && inst->ring && !inst->enabled && inst->freq &&
+            inst->level != output_pwm_levels[i])
+            audio_pwm_set_level(inst, (pwm_level_t)output_pwm_levels[i]);
+    }
+}
+
+// S/PDIF instance for slot i on DMA channel i and SM i, both free (mirrors boot).
+static void spdif_slot_setup(int i) {
+    extern audio_spdif_instance_t *spdif_instance_ptrs[];
+    audio_spdif_config_t spdif_cfg = {
+        .pin = output_pins[i],
+        .dma_channel = i,
+#if !PICO_RP2350
+        .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + i,
+#endif
+        .pio_sm = i,
+        .pio = PICO_AUDIO_SPDIF_PIO,
+        .ring_base = slot_ring_store[i],
+    };
+    audio_spdif_setup(spdif_instance_ptrs[i], output_rate_hz, &spdif_cfg);
+}
+
+// Claims slot i's DMA channel and pins; on failure the instance stays unset
+// (ring NULL), every dispatch site skips it and the slot is silent.
+static bool pwm_slot_setup(int i) {
+    uint8_t lvl = output_pwm_levels[i];
+    audio_pwm_config_t cfg = {
+        .pin_l = output_pins[i],
+        .pin_r = output_pins_r[i],
+        .dma_channel = (uint8_t)i,
+#if !PICO_RP2350
+        .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + i,
+#endif
+        .level = lvl <= OUTPUT_PWM_LEVEL_HIGH ? lvl : OUTPUT_PWM_LEVEL_DEFAULT,
+        .ring_base = slot_ring_store[i],
+    };
+    if (audio_pwm_setup(pwm_instance_ptrs[i], output_rate_hz, &cfg)) return true;
+    printf("Slot %d: PWM setup failed, slot silent\n", i);
+    return false;
+}
+
+// Ramps the masked PWM slots to 0 % duty before their pins are released,
+// servicing the producer meanwhile so the other slots keep their rings fed.
+static void pwm_ramp_down_serviced(uint8_t mask) {
+    bool any = false;
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        if (!((mask >> i) & 1u) || output_types[i] != OUTPUT_TYPE_PWM) continue;
+        if (!inst || !inst->ring || !inst->enabled) continue;
+        audio_pwm_request_stop(inst);
+        any = true;
+    }
+    if (!any) return;
+    const uint64_t deadline = time_us_64() + OUTPUT_PWM_RAMP_TIMEOUT_MS * 1000u;
+    for (;;) {
+        bool done = true;
+        for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (!((mask >> i) & 1u) || output_types[i] != OUTPUT_TYPE_PWM) continue;
+            if (inst && inst->ring && inst->enabled && !audio_pwm_stop_complete(inst)) done = false;
+        }
+        if (done || time_us_64() > deadline) return;
+        pipeline_service_producer(false);
+    }
+}
+
 // MCK runs only when locally clocked and something uses I2S (an output slot or
 // the input); one rule for every path so a restore can't start a stray MCK.
 static void apply_mck_policy(void) {
@@ -414,30 +543,20 @@ static void apply_mck_policy(void) {
                               audio_state.freq, i2s_mck_multiplier);
 }
 
-#if ENABLE_SUB
-// Take PDM's SM/DMA from Core 1 for a pin move.  The handshake can stall the
-// main loop for up to PDM_HOLD_TIMEOUT_US, so the slot rings are held silent
-// meanwhile.
-static bool pdm_hold_for_pin_move(void) {
-    output_rings_stall_begin();
-    bool held = pdm_hold_hw(PDM_HOLD_TIMEOUT_US);
-    output_rings_stall_end();
-    return held;
-}
-#endif
-
 // ---------------------------------------------------------------------------
 // process_type_switches: the unified output transition
 //
 // Brings the live outputs to the configured state (types, I2S clocking, slot
-// data pins, MCK pin, PDM pin) in one muted transition with a synchronized
+// data pins, MCK pin) in one muted transition with a synchronized
 // restart.  Ordering and pin-ownership rules: Documentation/current_architecture.md
 // "Runtime Reconfiguration".  Returns false (no disruption) if nothing differs.
 //
 // change_mask: bitmask of slots whose type may change (bit N = slot N)
 // new_types[]: desired output type per slot (only slots in change_mask are read)
+// restore: the targets come from a restore (boot, preset load, factory reset,
+// bulk SET); a PWM slot that cannot run falls back to S/PDIF, written back to new_types[]
 // ---------------------------------------------------------------------------
-static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]) {
+static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool restore) {
     if (change_mask == 0) return false;
 
     extern uint8_t output_types[];
@@ -457,10 +576,29 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (change_mask & (1u << i)) {
             uint8_t req = new_types[i];
-            if (req <= OUTPUT_TYPE_I2S) {
+            if (req < OUTPUT_TYPE_COUNT) {
                 target_types[i] = req;
             }
         }
+    }
+    // A PWM target whose pins or rate cannot run: a request stays on its current
+    // type, a restore falls back to S/PDIF. The host hears the type that runs.
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (target_types[i] != OUTPUT_TYPE_PWM) continue;
+        if (!restore && current_types[i] == OUTPUT_TYPE_PWM) continue;
+        if (pwm_target_valid(i, target_types)) continue;
+        printf("Slot %d: PWM %s refused (pins or rate)\n", i, restore ? "restore" : "request");
+        target_types[i] = restore ? (uint8_t)OUTPUT_TYPE_SPDIF : current_types[i];
+        notify_slot_type(i, target_types[i]);
+        if (restore) {
+            new_types[i] = target_types[i];
+            continue;
+        }
+        // Dropped from the queue now, or it would floor the latency until the transition ends.
+        uint32_t f = save_and_disable_interrupts();
+        if ((output_type_change_mask & (1u << i)) && pending_output_types[i] == OUTPUT_TYPE_PWM)
+            output_type_change_mask &= (uint8_t)~(1u << i);
+        restore_interrupts(f);
     }
 
     // Deterministic master policy: lowest-index active I2S slot is master.
@@ -504,21 +642,18 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
             }
         }
     }
-    // Restores can also move a slot's data pin, the MCK pin or the PDM pin.
+    // Restores can also move a slot's data pin or the MCK pin.
     for (int i = 0; i < NUM_SPDIF_INSTANCES && !any_change; i++) {
         uint8_t live = live_slot_data_pin(i);
         if (live != 0xFF && live != output_pins[i]) any_change = true;
+        if (current_types[i] == OUTPUT_TYPE_PWM && pwm_slot_pins_moved(i)) any_change = true;
     }
-    // A stopped MCK or PDM moves as bookkeeping, so only a running one forces
-    // the transition; if it runs anyway, both still move in its middle step.
+    // A stopped MCK moves as bookkeeping, so only a running one forces the
+    // transition; if it runs anyway, it still moves in its middle step.
     const uint8_t live_mck_pin = audio_i2s_mck_get_pin();
     const bool mck_pin_moves = (live_mck_pin != 0xFF && live_mck_pin != i2s_mck_pin &&
                                 audio_i2s_mck_is_enabled());
     if (mck_pin_moves) any_change = true;
-#if ENABLE_SUB
-    const bool pdm_pin_moves = pdm_pin_needs_move(output_pins[NUM_PIN_OUTPUTS - 1]);
-    if (pdm_pin_moves && (pdm_enabled || pdm_hw_is_active())) any_change = true;
-#endif
     if (!any_change) return false;
 
     // Fade the outputs to silence BEFORE masking the USB IRQ below.  The fade
@@ -529,12 +664,16 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     // preset load has already settled, and boot has no producer.
     pipeline_settle_to_silence();
 
-#if ENABLE_SUB
-    // PDM's SM/DMA belong to Core 1 while it runs; take them with an explicit
-    // acknowledgement (its ~21 ms fade-out) before the USB IRQ is masked below.
-    // On timeout the PDM pin stays put.
-    const bool pdm_held = pdm_pin_moves && pdm_hold_for_pin_move();
-#endif
+    // PWM slots leaving PWM or moving pins ramp to 0 % duty first (no pop).
+    {
+        uint8_t ramp_mask = 0;
+        for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+            if (current_types[i] == OUTPUT_TYPE_PWM &&
+                (target_types[i] != OUTPUT_TYPE_PWM || pwm_slot_pins_moved(i)))
+                ramp_mask |= (uint8_t)(1u << i);
+        }
+        pwm_ramp_down_serviced(ramp_mask);
+    }
 
     output_type_switch_in_progress = true;
     __dmb();
@@ -583,6 +722,10 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (!inst || !inst->ring) continue;
             if (inst->enabled) audio_i2s_set_enabled(inst, false);
+        } else if (current_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (!inst || !inst->ring) continue;
+            if (inst->enabled) audio_pwm_set_enabled(inst, false);
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (!inst || !inst->ring) continue;
@@ -600,6 +743,14 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         uint8_t live = live_slot_data_pin(i);
         if (live != 0xFF && live != output_pins[i]) release_slot_gpio(live);
+        if (current_types[i] == OUTPUT_TYPE_PWM && target_types[i] == OUTPUT_TYPE_PWM &&
+            pwm_slot_pins_moved(i)) {
+            // Staying PWM on new pins: free the old ones here, Pass 2 attaches.
+            audio_pwm_instance_t *pinst = pwm_instance_ptrs[i];
+            audio_pwm_quiesce(pinst);   // a driven pin released mid-duty pops
+            if (pinst->pin_l != output_pins[i]) release_pwm_slot_gpio(pinst->pin_l);
+            if (pinst->pin_r != output_pins_r[i]) release_pwm_slot_gpio(pinst->pin_r);
+        }
         if (current_types[i] != OUTPUT_TYPE_I2S) continue;
         audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
         if (!inst || !inst->ring || !inst->clock_master) continue;
@@ -635,6 +786,11 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
             // I2S → SPDIF: teardown the I2S instance (releases DMA channel i
             // and PIO SM i; the SPDIF instance is fully re-set-up in Pass 2).
             audio_i2s_teardown(i2s_instance_ptrs[i]);
+        } else if (current_types[i] == OUTPUT_TYPE_PWM) {
+            // Releases DMA channel i (and its reload partner), the slice and both pins.
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst->ring) audio_pwm_teardown(inst);
+            memset(inst, 0, sizeof(audio_pwm_instance_t));
         } else {
             // SPDIF → I2S: fully tear down the SPDIF instance so it releases
             // DMA channel i (and PIO SM i) for this slot's I2S instance to
@@ -645,19 +801,21 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
         }
     }
 
-    // ---- Single-owner pins: MCK and PDM release their old pin and claim the
-    // new one here, after every slot release and before any slot claim. ----
+    // ---- Single-owner pins: MCK releases its old pin and claims the new one
+    // here, after every slot release and before any slot claim. ----
     if (mck_pin_moves) {
         audio_i2s_mck_apply_state(i2s_mck_pin, false, audio_state.freq, i2s_mck_multiplier);
     }
-#if ENABLE_SUB
-    if (pdm_held) pdm_change_pin(output_pins[NUM_PIN_OUTPUTS - 1]);
-#endif
+
+    // Every PWM slot is stopped here, so queued levels apply before setup.
+    pwm_levels_take_pending();
+    pwm_levels_apply_stopped(target_types);
 
     // ---- Pass 2: Setup final types and enforce deterministic master/slave roles ----
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         bool had_i2s = (current_types[i] == OUTPUT_TYPE_I2S);
         bool want_i2s = (target_types[i] == OUTPUT_TYPE_I2S);
+        bool had_pwm = (current_types[i] == OUTPUT_TYPE_PWM);
 
         if (want_i2s) {
             bool want_master = (i == target_master_slot);
@@ -689,23 +847,33 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
                     printf("Slot %d %s I2S master\n", i, want_master ? "promoted to" : "demoted to");
                 }
             }
-        } else if (had_i2s) {
-            // I2S → SPDIF (the Pass 1 I2S teardown released DMA channel i and
+        } else if (target_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            bool pwm_ok;
+            if (had_pwm && inst->ring) {
+                pwm_ok = !pwm_slot_pins_moved(i) ||
+                         audio_pwm_attach_pins(inst, output_pins[i], output_pins_r[i]);
+                if (!pwm_ok) {
+                    audio_pwm_teardown(inst);
+                    memset(inst, 0, sizeof(audio_pwm_instance_t));
+                }
+            } else {
+                pwm_ok = pwm_slot_setup(i);
+            }
+            if (had_i2s) memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
+            if (!pwm_ok) {
+                // Falls back to S/PDIF rather than sit silent holding PWM pin claims.
+                printf("Slot %d: PWM could not start, falling back to S/PDIF\n", i);
+                target_types[i] = OUTPUT_TYPE_SPDIF;
+                spdif_slot_setup(i);
+                notify_slot_type(i, OUTPUT_TYPE_SPDIF);
+            }
+        } else if (had_i2s || had_pwm) {
+            // I2S or PWM → SPDIF (the Pass 1 teardown released DMA channel i and
             // PIO SM i): fully re-set-up the S/PDIF instance on the same
             // channel/SM (mirrors boot).
-            audio_spdif_instance_t *spdif_inst = spdif_instance_ptrs[i];
-            audio_spdif_config_t spdif_cfg = {
-                .pin = output_pins[i],
-                .dma_channel = i,
-#if !PICO_RP2350
-                .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + i,
-#endif
-                .pio_sm = i,
-                .pio = PICO_AUDIO_SPDIF_PIO,
-                .ring_base = slot_ring_store[i],
-            };
-            audio_spdif_setup(spdif_inst, output_rate_hz, &spdif_cfg);
-            memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
+            spdif_slot_setup(i);
+            if (had_i2s) memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
         } else {
             // SPDIF stays SPDIF: claim a moved pin (the old one was released above).
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
@@ -740,11 +908,11 @@ static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     // asynchronous to the external BCK/LRCLK, invalid for downstream converters.
     apply_mck_policy();
 
+    // PWM presence can move the effective latency; outputs are stopped here.
+    output_latency_apply(output_rate_hz, active_input_source);
+
     // Restart all outputs in sync (handles both SPDIF and I2S instances)
     complete_pipeline_reset();
-#if ENABLE_SUB
-    if (pdm_pin_moves) pdm_release_hw();
-#endif
 
     __dmb();
     output_type_switch_in_progress = false;
@@ -783,31 +951,25 @@ static void rebuild_i2s_output_clocking(void) {
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (output_types[i] == OUTPUT_TYPE_I2S) mask |= (uint8_t)(1u << i);
     }
-    if (mask) process_type_switches(mask, output_types);
+    if (mask) process_type_switches(mask, output_types, false);
 }
 
 // Shared tail of boot and the restore handlers: old_types is the live type map
 // from before the restore wrote output_types[] and the pin globals.  Returns
 // true if it ran a transition, else false after the bookkeeping-only moves
-// (stopped MCK/PDM), leaving the caller's own completion to run.
+// (stopped MCK), leaving the caller's own completion to run.
 static bool apply_restored_outputs(const uint8_t old_types[]) {
     extern uint8_t output_types[];
-    extern uint8_t output_pins[];
 
     uint8_t new_types[NUM_SPDIF_INSTANCES];
     memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
     memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
-    if (process_type_switches((uint8_t)((1u << NUM_SPDIF_INSTANCES) - 1), new_types))
+    if (process_type_switches((uint8_t)((1u << NUM_SPDIF_INSTANCES) - 1), new_types, true))
         return true;
     memcpy(output_types, new_types, NUM_SPDIF_INSTANCES);
-#if ENABLE_SUB
-    uint8_t pdm_pin = output_pins[NUM_PIN_OUTPUTS - 1];
-    if (pdm_pin_needs_move(pdm_pin)) {
-        if (pdm_hold_for_pin_move()) pdm_change_pin(pdm_pin);
-        pdm_release_hw();
-    }
-#endif
     apply_mck_policy();
+    // The restore may have moved the latency request; the caller's completion restarts on it.
+    output_latency_apply(output_rate_hz, active_input_source);
     return false;
 }
 
@@ -830,6 +992,16 @@ static void process_pin_changes(uint8_t mask) {
     extern uint8_t output_pins[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     extern audio_i2s_instance_t *i2s_instance_ptrs[];
+
+    // PWM slots about to move ramp to 0 % duty while the wire is still fed.
+    {
+        uint8_t ramp_mask = 0;
+        for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+            if ((mask & (1u << i)) && output_types[i] == OUTPUT_TYPE_PWM && pwm_slot_pins_moved(i))
+                ramp_mask |= (uint8_t)(1u << i);
+        }
+        pwm_ramp_down_serviced(ramp_mask);
+    }
 
     usb_audio_drain_ring();
     prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
@@ -855,6 +1027,28 @@ static void process_pin_changes(uint8_t mask) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (inst && inst->ring && inst->data_pin != output_pins[i])
                 audio_i2s_change_data_pin(inst, output_pins[i]);
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            // A refused pair puts the live pins back in the globals (and so the claims)
+            // and tells the host; a slot whose setup failed retries here.
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst->ring) {
+                const uint8_t want_l = output_pins[i], want_r = output_pins_r[i];
+                if (pwm_slot_pins_moved(i) &&
+                    (!pwm_target_valid(i, output_types) ||
+                     !audio_pwm_change_pins(inst, want_l, want_r))) {
+                    printf("Slot %d: PWM pin pair refused\n", i);
+                    // A newer SET that landed meanwhile is left for its own pass.
+                    uint32_t f = save_and_disable_interrupts();
+                    if (output_pins[i] == want_l && output_pins_r[i] == want_r) {
+                        output_pins[i] = inst->pin_l;
+                        output_pins_r[i] = inst->pin_r;
+                    }
+                    restore_interrupts(f);
+                    notify_slot_pins(i);
+                }
+            } else if (pwm_target_valid(i, output_types)) {
+                pwm_slot_setup(i);
+            }
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring && inst->pin != output_pins[i])
@@ -878,6 +1072,63 @@ static void process_pin_changes(uint8_t mask) {
     }
 
     printf("Pin change complete: mask=0x%02x\n", mask);
+}
+
+// ---------------------------------------------------------------------------
+// process_pwm_level_changes: applies pending PWM quality levels.  The library
+// swaps the modulator in place after the soft fade, without moving the FIFO.
+// ---------------------------------------------------------------------------
+// True when a masked level change lands on a running slot (a live swap).
+static bool pwm_level_changes_live(uint8_t mask, const uint8_t levels[]) {
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (!(mask & (1u << i)) || levels[i] > OUTPUT_PWM_LEVEL_HIGH) continue;
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        if (output_types[i] == OUTPUT_TYPE_PWM && inst && inst->ring && inst->enabled) return true;
+    }
+    return false;
+}
+
+// Queued levels over the live ones. Returns the slots whose level changes.
+static uint8_t pwm_level_changes_plan(uint8_t mask, const uint8_t pending[], uint8_t lv[]) {
+    uint8_t change = 0;
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        bool queued = (mask & (1u << i)) && pending[i] <= OUTPUT_PWM_LEVEL_HIGH;
+        lv[i] = queued ? pending[i] : output_pwm_levels[i];
+        if (queued) change |= (uint8_t)(1u << i);
+    }
+    return change;
+}
+
+static void process_pwm_level_changes(void) {
+    uint8_t mask = pwm_level_change_mask;
+    uint8_t pending[NUM_SPDIF_INSTANCES], levels[NUM_SPDIF_INSTANCES];
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) pending[i] = pending_pwm_levels[i];
+    uint8_t change = pwm_level_changes_plan(mask, pending, levels);
+    // Retried next pass with the mask kept. A live swap waits for the soft fade
+    // only, so the modulator restarts on silence; no slot is stopped.
+    if (pwm_level_changes_live(change, levels) && !pipeline_fade_to_silence_poll()) return;
+
+    // Levels and mask are taken together, so a SET landing during the gate is kept.
+    uint32_t flags = save_and_disable_interrupts();
+    mask = pwm_level_change_mask;
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) pending[i] = pending_pwm_levels[i];
+    pwm_level_change_mask = 0;
+    restore_interrupts(flags);
+    __dmb();
+    change = pwm_level_changes_plan(mask, pending, levels);
+    bool live = pwm_level_changes_live(change, levels);
+
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (!(change & (1u << i))) continue;
+        output_pwm_levels[i] = levels[i];
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        if (output_types[i] == OUTPUT_TYPE_PWM && inst && inst->ring && inst->freq)
+            audio_pwm_set_level(inst, (pwm_level_t)levels[i]);
+    }
+    if (live) {
+        pipeline_clear_soft_mute_request();   // the envelope ramps back up
+        pipeline_fade_reset();
+    }
 }
 
 // Reset USB async feedback loop state after disruptive output pipeline events
@@ -938,7 +1189,7 @@ static uint64_t fade_last_poll_us = 0;
 static uint64_t fade_start_us = 0;
 static bool fade_drain_armed = false;
 static uint64_t fade_drain_deadline_us = 0;   // nonzero: time-based drain (no slot enabled)
-#define PDM_QUEUE_FRAMES 256u                 // Core 0 to Core 1 PDM push ring depth
+#define FADE_DRAIN_LEAD_FRAMES 256u           // covers the 96-frame ADAT output lead with margin
 // Set when a settle has run to completion and cleared as soon as the envelope
 // is seen above zero again.  Lets a nested or back-to-back prepare (a handler
 // that runs process_type_switches() and then another bracket, say) skip a
@@ -1072,12 +1323,12 @@ static bool pipeline_fade_to_silence_poll(void) {
         if (!pipeline_mute_is_silent()) return false;
         // The envelope reached zero; delay lines still hold pre-fade audio.
         output_rings_silence_mark_arm(pipeline_max_active_delay_samples());
-        // No slot left to observe (all slip-stopped): PDM/ADAT may still play,
+        // No slot left to observe (all slip-stopped): ADAT may still play,
         // so wait the time a slot would have taken to play the mark out.
         fade_drain_deadline_us = 0;
         if (!output_rings_any_enabled() && output_rings_any_slip_stopped()) {
             uint32_t frames = output_ring_target_frames + output_ring_block_cap +
-                              pipeline_max_active_delay_samples() + PDM_QUEUE_FRAMES;
+                              pipeline_max_active_delay_samples() + FADE_DRAIN_LEAD_FRAMES;
             fade_drain_deadline_us = now + (uint64_t)frames * 1000000u / fs + 1;
         }
         fade_drain_armed = true;
@@ -1251,6 +1502,12 @@ static void teardown_output_slot(int slot_idx) {
         // an already-disabled instance has no DMA running.
         if (inst->enabled) audio_i2s_set_enabled(inst, false);
         i2s_reset_consumer_pipeline(inst);
+    } else if (output_types[slot_idx] == OUTPUT_TYPE_PWM) {
+        // Stops the FIFO DMA; the slice holds its duty until the next start.
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[slot_idx];
+        if (!inst || !inst->ring) return;
+        if (inst->enabled) audio_pwm_set_enabled(inst, false);
+        audio_pwm_ring_reset(inst);
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[slot_idx];
         if (!inst || !inst->ring) return;
@@ -1283,6 +1540,18 @@ static void i2s_slave_gate_on_lrclk(void) {
     while (gpio_get(lrclk))  { if (time_us_64() > deadline) return; }
 }
 
+// Prepares the PWM slots for the synchronized start; returns the slice mask for
+// start_output_slots_in_sync. *cold: a slot starts with its duty ramp (audio follows it).
+static uint32_t pwm_prepare_for_sync_start(audio_pwm_instance_t *pwm_sync[], uint pwm_count,
+                                           bool *cold) {
+    if (cold) {
+        *cold = false;
+        for (uint i = 0; i < pwm_count; i++)
+            if (pwm_sync[i]->freq && pwm_sync[i]->mode != AUDIO_PWM_MODE_RUN) *cold = true;
+    }
+    return pwm_count ? audio_pwm_enable_sync_prepare(pwm_sync, pwm_count) : 0;
+}
+
 // Start every prepared output slot SM in ONE pio_enable_sm_mask_in_sync
 // write.  Shared by complete_pipeline_reset (Phase 2) and
 // enable_outputs_in_sync; there is deliberately no other start path for
@@ -1308,8 +1577,11 @@ static void i2s_slave_gate_on_lrclk(void) {
 // PIO TX FIFO absorbs the head of the transfer). No ISR that reads or
 // writes ring state (SOF consumed read, stall alarm) may run between prime
 // and start, or one type can start a frame off the other.
+// PWM slices are prepared by pwm_prepare_for_sync_start() before the
+// interrupts-off section and enabled by one store right after the PIO mask write.
 static void start_output_slots_in_sync(audio_spdif_instance_t *spdif_sync[], uint spdif_count,
-                                       audio_i2s_instance_t *i2s_sync[], uint i2s_count) {
+                                       audio_i2s_instance_t *i2s_sync[], uint i2s_count,
+                                       uint32_t pwm_mask) {
     uint32_t mask = 0;
     PIO out_pio = NULL;
     if (spdif_count) {
@@ -1320,9 +1592,10 @@ static void start_output_slots_in_sync(audio_spdif_instance_t *spdif_sync[], uin
         assert(!out_pio || i2s_sync[0]->pio == out_pio);
         mask |= audio_i2s_enable_sync_prepare(i2s_sync, i2s_count);
         out_pio = i2s_sync[0]->pio;
-        if (i2s_slave_mode_active()) i2s_slave_gate_on_lrclk();
     }
+    if (i2s_count && i2s_slave_mode_active()) i2s_slave_gate_on_lrclk();
     if (mask) pio_enable_sm_mask_in_sync(out_pio, mask);
+    if (pwm_mask) audio_pwm_enable_sync_start(pwm_mask);
 }
 
 // Three-phase pipeline reset.  The IRQ-disabled critical section in
@@ -1361,8 +1634,10 @@ static void complete_pipeline_reset(void) {
 
     audio_spdif_instance_t *spdif_sync[NUM_SPDIF_INSTANCES];
     audio_i2s_instance_t *i2s_sync[NUM_SPDIF_INSTANCES];
+    audio_pwm_instance_t *pwm_sync[NUM_SPDIF_INSTANCES];
     uint spdif_count = 0;
     uint i2s_count = 0;
+    uint pwm_count = 0;
 
 #if PICO_RP2350
     upmix_hard_park();   // spec 6.4: pipeline-forced parks are hard
@@ -1374,16 +1649,24 @@ static void complete_pipeline_reset(void) {
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (inst && inst->ring) i2s_sync[i2s_count++] = inst;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst && inst->ring) pwm_sync[pwm_count++] = inst;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring) spdif_sync[spdif_count++] = inst;
         }
     }
 
+    // PWM prepare spins out a pump pass and fills the pulse FIFOs, so it runs
+    // with interrupts on; the pump keeps a frozen slice's FIFO current meanwhile.
+    bool pwm_cold = false;
+    uint32_t pwm_mask = pwm_prepare_for_sync_start(pwm_sync, pwm_count, &pwm_cold);
+
     // Phase 2: tiny IRQ-disabled section; synchronized single-mask PIO
     // start for every slot of both types (see start_output_slots_in_sync).
     uint32_t flags = save_and_disable_interrupts();
-    start_output_slots_in_sync(spdif_sync, spdif_count, i2s_sync, i2s_count);
+    start_output_slots_in_sync(spdif_sync, spdif_count, i2s_sync, i2s_count, pwm_mask);
     restore_interrupts(flags);
 
     // Phase 3: USB feedback reset.  See B1 note in block comment above
@@ -1403,6 +1686,8 @@ static void complete_pipeline_reset(void) {
         uint32_t fs = audio_state.freq ? audio_state.freq : 48000u;
         uint32_t dwell = output_ring_target_frames +
             samples_for_duration_ms(fs, (uint32_t)dac_hw_mute_release_ms());
+        // A cold PWM slot plays its duty ramp first; every slot unmutes after it together.
+        if (pwm_cold) dwell += samples_for_duration_ms(fs, AUDIO_PWM_RAMP_MS);
         if (preset_loading) {
             if (preset_mute_counter < dwell) preset_mute_counter = dwell;
         } else {
@@ -1480,8 +1765,17 @@ static void enable_outputs_in_sync(void) {
 
     audio_spdif_instance_t *spdif_sync[NUM_SPDIF_INSTANCES];
     audio_i2s_instance_t *i2s_sync[NUM_SPDIF_INSTANCES];
+    audio_pwm_instance_t *pwm_sync[NUM_SPDIF_INSTANCES];
     uint spdif_count = 0;
     uint i2s_count = 0;
+    uint pwm_count = 0;
+
+    // PWM prepare runs with interrupts on (see complete_pipeline_reset).
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        if (output_types[i] == OUTPUT_TYPE_PWM && inst && inst->ring) pwm_sync[pwm_count++] = inst;
+    }
+    uint32_t pwm_mask = pwm_prepare_for_sync_start(pwm_sync, pwm_count, NULL);
 
     uint32_t flags = save_and_disable_interrupts();
 
@@ -1489,7 +1783,7 @@ static void enable_outputs_in_sync(void) {
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
             if (inst && inst->ring) i2s_sync[i2s_count++] = inst;
-        } else {
+        } else if (output_types[i] != OUTPUT_TYPE_PWM) {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
             if (inst && inst->ring) spdif_sync[spdif_count++] = inst;
         }
@@ -1497,7 +1791,7 @@ static void enable_outputs_in_sync(void) {
 
     // Synchronized single-mask start for both types; slave-mode LRCLK
     // gating is handled inside (see start_output_slots_in_sync).
-    start_output_slots_in_sync(spdif_sync, spdif_count, i2s_sync, i2s_count);
+    start_output_slots_in_sync(spdif_sync, spdif_count, i2s_sync, i2s_count, pwm_mask);
 
     restore_interrupts(flags);
 
@@ -1737,10 +2031,8 @@ void core0_init() {
     // (after preset_boot_load below); nothing streams before then.
     output_latency_apply(48000u, INPUT_SOURCE_USB);
 
-    // [CRITICAL FIX]
-    // Initialize USB/SPDIF *BEFORE* PDM.
-    // SPDIF requires DMA Channel 0 (hardcoded in config).
-    // If PDM inits first, it steals Ch 0 via dma_claim_unused_channel(), causing SPDIF to panic/crash.
+    // SPDIF claims fixed DMA channels (channel == slot index), so it must init
+    // before anything that calls dma_claim_unused_channel().
     usb_sound_card_init();
 
 #if PICO_RP2350
@@ -1827,28 +2119,9 @@ void core0_init() {
     upmix_apply_profiles(48000.0f);
 #endif
 
-#if ENABLE_SUB
-    {
-        extern uint8_t output_pins[];
-        pdm_setup_hw(output_pins[NUM_PIN_OUTPUTS - 1]);
-    }
-
-    // Determine initial Core 1 mode from output enables (may have been loaded from flash)
-    if (matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled) {
-        core1_mode = CORE1_MODE_PDM;
-        pdm_set_enabled(true);
-    } else {
-        // Check if any outputs 2-7 are enabled for EQ worker
-        bool any_eq_output = false;
-        for (int i = CORE1_EQ_FIRST_OUTPUT; i <= CORE1_EQ_LAST_OUTPUT; i++) {
-            if (matrix_mixer.outputs[i].enabled) { any_eq_output = true; break; }
-        }
-        core1_mode = any_eq_output ? CORE1_MODE_EQ_WORKER : CORE1_MODE_IDLE;
-        pdm_set_enabled(false);
-    }
-
-    multicore_launch_core1(pdm_core1_entry);
-#endif
+    // Initial Core 1 mode from output enables (may have been loaded from flash)
+    core1_mode = derive_core1_mode();
+    multicore_launch_core1(core1_worker_launch);
 
     // Initialize SPDIF RX subsystem (no PIO/DMA resources claimed yet)
     spdif_input_init();
@@ -2181,7 +2454,7 @@ static void decode_floor_service(void) {
     }
     output_latency_set_decode_floor(want);
     output_latency_apply(audio_state.freq, active_input_source);
-    dsp_update_delay_samples((float)audio_state.freq);   // sub alignment
+    dsp_update_delay_samples((float)audio_state.freq);
     if (!open) complete_flash_write_operation_full();   // nothing suspended: the plain completion
 }
 
@@ -2371,7 +2644,7 @@ int main(void) {
                 transient_region_flash_release();
                 output_latency_request(id);
                 output_latency_apply(audio_state.freq, active_input_source);
-                dsp_update_delay_samples((float)audio_state.freq);   // sub alignment
+                dsp_update_delay_samples((float)audio_state.freq);
                 complete_flash_write_operation_full();
                 uint32_t f = save_and_disable_interrupts();
                 if (flash_set_output_latency_id == id) flash_set_output_latency_pending = false;
@@ -2927,9 +3200,21 @@ int main(void) {
             extern volatile uint8_t pending_preset_load_slot;
             extern volatile uint8_t pending_preset_save_slot;
 
-            if (preset_load_pending && pipeline_reset_ready()) {
+            // A pre-current slot needs the flash stage: the region is taken before the
+            // gate and held until the load, so a busy region waits unmuted.
+            static bool preset_load_region_held = false;
+            if (!preset_load_pending && preset_load_region_held) {
+                transient_region_flash_release();
+                preset_load_region_held = false;
+            }
+            bool load_needs_region = preset_load_pending && !preset_load_region_held &&
+                                     preset_load_needs_stage(pending_preset_load_slot);
+            if (load_needs_region) preset_load_region_held = transient_region_flash_acquire();
+            if (preset_load_pending && (preset_load_region_held || !load_needs_region) &&
+                pipeline_reset_ready()) {
                 preset_load_pending = false;
                 __dmb();
+                const uint8_t load_slot = pending_preset_load_slot;
 
                 // Generator state is strictly transient: a preset load always
                 // silences it (audio is already muted here, so no fade).
@@ -2977,9 +3262,16 @@ int main(void) {
                 // transitions Core 1 mode, and writes the directory to flash.
                 // Without the region the load still runs now and its directory
                 // write is deferred, so it keeps its place against a bulk SET.
-                bool dir_held = transient_region_flash_acquire();
-                preset_load(pending_preset_load_slot);
+                bool dir_held = preset_load_region_held || transient_region_flash_acquire();
+                preset_load_region_held = false;
+                uint8_t load_status = preset_load(load_slot);
                 if (dir_held) transient_region_flash_release();
+                // Busy stage (the slot changed after the pre-check): nothing was applied
+                // or announced, so the bracket below restarts the outputs and it retries.
+                if (load_status == PRESET_ERR_BUSY) {
+                    preset_load_pending = true;
+                    printf("preset_load deferred: flash stage busy\n");
+                }
 
                 // SPDIF RX restart is deferred until after process_type_switches
                 // (or the no-type-change branch) below.  Restarting here would
@@ -3167,9 +3459,6 @@ int main(void) {
                 Core1Mode new_mode = derive_core1_mode();
                 if (new_mode != core1_mode) {
                     core1_mode = new_mode;
-#if ENABLE_SUB
-                    pdm_set_enabled(new_mode == CORE1_MODE_PDM);
-#endif
                     __sev();
                 }
 
@@ -3209,12 +3498,25 @@ int main(void) {
             // engages the soft mute + Core 1 fence and re-asserts the
             // (already-held) hardware mute; its teardown runs after the hold.
             if (output_type_change_mask && pipeline_reset_ready()) {
+                // The bits stay set until output_types holds the new map, so the
+                // vendor side and the latency rules see the eventual type throughout.
+                uint8_t types[NUM_SPDIF_INSTANCES];
+                uint32_t f = save_and_disable_interrupts();
                 uint8_t mask = output_type_change_mask;
-                output_type_change_mask = 0;
-                __dmb();
-                process_type_switches(mask, (const uint8_t *)pending_output_types);
+                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) types[i] = pending_output_types[i];
+                restore_interrupts(f);
+                process_type_switches(mask, types, false);
+                // A request that changed meanwhile keeps its bit for the next pass.
+                f = save_and_disable_interrupts();
+                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
+                    if ((mask & (1u << i)) && pending_output_types[i] == types[i])
+                        output_type_change_mask &= (uint8_t)~(1u << i);
+                restore_interrupts(f);
             }
         }
+
+        // PWM quality level changes (deferred from the vendor SET).
+        if (pwm_level_change_mask) process_pwm_level_changes();
 
 #if PICO_RP2350
         // ADAT bulk-output service: silence top-up every pass; deferred config
@@ -3317,9 +3619,6 @@ int main(void) {
                 Core1Mode new_mode = derive_core1_mode();
                 if (new_mode != core1_mode) {
                     core1_mode = new_mode;
-#if ENABLE_SUB
-                    pdm_set_enabled(new_mode == CORE1_MODE_PDM);
-#endif
                     __sev();
                 }
 

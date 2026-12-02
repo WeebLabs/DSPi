@@ -36,8 +36,11 @@ uint8_t preset_save(uint8_t slot);
 // Triggers filter recalculation and delay update internally.
 // Updates last_active_slot in the directory.
 // Sets the preset_loading mute flag for glitch-free switching.
-// Returns PRESET_OK or PRESET_ERR_*.
+// Returns PRESET_OK or PRESET_ERR_*. PRESET_ERR_BUSY: a pre-V45 slot needs the flash
+// stage and another owner holds it; nothing was applied, so the caller may retry.
 uint8_t preset_load(uint8_t slot);
+// True when the slot is a pre-current version that preset_load rebuilds in the flash stage.
+bool preset_load_needs_stage(uint8_t slot);
 
 // Delete a preset slot (0-9).  Erases the flash sector and clears the
 // occupied bit.  The active slot selection is unchanged — if the deleted
@@ -114,6 +117,14 @@ uint8_t preset_dir_flush_service(void);
 // The setter writes flash: main loop only, inside a flash write bracket.
 void preset_set_output_latency(uint8_t id);
 uint8_t preset_get_output_latency(void);
+
+// PWM level a slot runs or is queued to run (OUTPUT.PWM_LEVEL GET, saves, bulk GET).
+uint8_t output_pwm_level_eventual(uint8_t slot);
+// Restore paths: install per-slot levels. A slot PWM before and after the restore
+// goes through pending_pwm_levels/pwm_level_change_mask; any other slot is written
+// directly. `old_types` is output_types[] before the restore's pin install. Callers'
+// bulk brackets notify.
+void output_pwm_levels_restore(const uint8_t levels[], const uint8_t old_types[], bool boot);
 
 // Input source names (V24+) and the board name (V25+), device-global.  Getters
 // point into the RAM cache (valid until the next directory write).  The setter

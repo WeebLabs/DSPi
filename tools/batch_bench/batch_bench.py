@@ -99,21 +99,18 @@ def apply_profile(dev, prof, name):
     if name != "4way":
         raise SystemExit(f"unknown profile {name}")
     n_in, n_out = prof.num_input_channels, prof.num_output_channels
-    spdif_outs = n_out - 1                      # last output is PDM
-    pdm = n_out - 1
-    dev.set_bytes(OP.SET_OUTPUT_ENABLE, b"\x00", wvalue=pdm)   # PDM excludes the core 1 EQ worker
-    for o in range(spdif_outs):
+    for o in range(n_out):
         dev.set_bytes(OP.SET_OUTPUT_ENABLE, b"\x01", wvalue=o)
     for i in range(n_in):
         for o in range(n_out):
-            route(dev, i, o, i < 2 and o < spdif_outs and (o % 2) == i)
-    peq_channels = [0, 1] + [n_in + o for o in range(spdif_outs)]
+            route(dev, i, o, i < 2 and (o % 2) == i)
+    peq_channels = [0, 1] + [n_in + o for o in range(n_out)]
     for ch in peq_channels:
         for b, f in enumerate(PEQ_FREQS):
             eq(dev, ch, b, FILTER_PEAKING, float(f), 1.4, 2.0 if b % 2 == 0 else -2.0)
     # 4-way LR4: pairs (0,1) sub, (2,3) low-mid, (4,5) mid, (6,7) HF.
     edges = [(None, 80.0), (80.0, 500.0), (500.0, 3000.0), (3000.0, None)]
-    for o in range(spdif_outs):
+    for o in range(n_out):
         hp, lp = edges[min(o // 2, 3)]
         ch = n_in + o
         eq(dev, ch, XOVER_BAND_BASE + 0, FILTER_LR4_HP if hp else FILTER_FLAT, hp or 1000.0, 0.707, 0.0)
@@ -122,7 +119,7 @@ def apply_profile(dev, prof, name):
     time.sleep(0.5)
     dev.wait_ready()
     return {"profile": "4way",
-            "desc": (f"stereo USB in; outputs 1-{spdif_outs} on, PDM off; 10 peaking PEQ on both inputs "
+            "desc": (f"stereo USB in; outputs 1-{n_out} on; 10 peaking PEQ on both inputs "
                      f"and every output; LR4 4-way crossover; 1.5 ms delay on outputs 1-2; "
                      f"everything else at factory defaults")}
 

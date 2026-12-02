@@ -31,6 +31,8 @@ typedef enum {
 // Needs a sample-stream input (S/PDIF, I2S, ADAT). USB delivers whole 1 ms
 // packets, so a target under one packet would run dry between them.
 #define OUTPUT_LATENCY_FLAG_STREAM_ONLY  0x01u
+// Refused while any output slot is PWM (live or pending): the pump needs more lead.
+#define OUTPUT_LATENCY_FLAG_NOT_PWM      0x02u
 
 typedef struct {
     uint8_t  id;          // OutputLatencyId
@@ -51,9 +53,10 @@ extern volatile uint32_t output_ring_block_cap;      // no producer delivers mor
 // NULL for an unknown ID.
 const OutputLatencyOption *output_latency_find(uint8_t id);
 
-// The option a source runs for a request: a stream-only request on USB runs as
-// the lowest standard option, and while the decode floor is set an S/PDIF source
-// runs anything below 4 ms as 4 ms. An unknown request runs as the default.
+// The option a source runs for a request: a stream-only request on USB, or a NOT_PWM
+// request while a slot is PWM, runs as the lowest option with neither barring flag
+// (3 ms with PWM), and while the decode floor is set an S/PDIF source runs anything
+// below 4 ms as 4 ms. An unknown request runs as the default.
 const OutputLatencyOption *output_latency_resolve(uint8_t id, uint8_t source);
 
 // AC-3 / DTS decode floor (current_architecture.md "AC-3 Decoding"). Setting it
@@ -70,6 +73,11 @@ uint32_t output_latency_target_frames(const OutputLatencyOption *opt, uint32_t f
 void output_latency_request(uint8_t id);
 uint8_t output_latency_requested(void);
 uint8_t output_latency_effective(void);
+
+// Any output slot PWM, counting queued type switches.
+bool output_slots_any_pwm(void);
+// True when `id` cannot be selected because a slot is PWM.
+bool output_latency_pwm_blocked(uint8_t id);
 
 // Re-derive the live state for the request, rate and active source. Every slot
 // shares the result, so call it only inside a pipeline reset bracket (or before

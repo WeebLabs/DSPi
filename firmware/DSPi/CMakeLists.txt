@@ -82,6 +82,8 @@ add_executable(DSPi
     leveller.h
     lg_sound_sync.c
     lg_sound_sync.h
+    core1_worker.c
+    core1_worker.h
     loudness.c
     loudness.h
     main.c
@@ -89,8 +91,7 @@ add_executable(DSPi
     notify.h
     output_latency.c
     output_latency.h
-    pdm_generator.c
-    pdm_generator.h
+    pwm_slot_check.c
     psybass.c
     psybass.h
     subharm.c
@@ -267,7 +268,7 @@ if (NOT PICO_PLATFORM STREQUAL "rp2040")
 endif()
 
 if (PICO_PLATFORM STREQUAL "rp2040")
-    # RP2040: SPDIF RX on PIO1 SM2 (SM0=PDM; SM1 free since MCK moved to
+    # RP2040: SPDIF RX on PIO1 SM2 (SM0 and SM1 free; MCK runs on
     # CLK_GPOUT). I2S RX reuses the same SM when SPDIF RX is inactive.
     target_compile_definitions(DSPi PRIVATE PICO_SPDIF_RX_PIO=1)
     # Hardware divider aeabi shims used by the fixed-point audio path; RP2350 uses native SDIV/UDIV.
@@ -362,6 +363,7 @@ target_link_libraries(DSPi
     pico_i2c_slave
     pico_audio_spdif_multi
     pico_audio_i2s_multi
+    pico_audio_pwm_multi
     pico_spdif_rx
     tinyusb_device
 )

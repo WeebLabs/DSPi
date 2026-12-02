@@ -21,17 +21,18 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// Fixed maximums for the wire format (sized for the largest platform).
-// Channel index space: [ inputs 0..WIRE_MAX_INPUT_CHANNELS-1 ][ outputs ... ],
+// Wire layout sizes, the RP2350 output, channel and pin counts.  The header
+// counts say how many entries are live; the rest are zero (RP2040).
+// Channel index space: [ inputs 0..NUM_INPUT_CHANNELS-1 ][ outputs ... ],
 // matching the firmware NUM_CHANNELS layout.
-#define WIRE_MAX_INPUT_CHANNELS   8   // RP2350 max input channels
-#define WIRE_MAX_OUTPUT_CHANNELS  9   // RP2350 max output channels
-#define WIRE_MAX_CHANNELS        17   // inputs + outputs (RP2350 max)
+#define WIRE_MAX_INPUT_CHANNELS   8   // RP2350 input channels
+#define WIRE_MAX_OUTPUT_CHANNELS  8   // RP2350 output channels
+#define WIRE_MAX_CHANNELS        16   // RP2350 channels
 #define WIRE_MAX_BANDS           12   // Same on both
-#define WIRE_MAX_PIN_OUTPUTS      5   // RP2350 max (4 SPDIF + 1 PDM)
+#define WIRE_MAX_PIN_OUTPUTS      4   // RP2350 output slots
 #define WIRE_NAME_LEN            32   // Must match PRESET_NAME_LEN
 
-#define WIRE_FORMAT_VERSION      37   // V37: append AC-3 decode config section (8 bytes; enable, DRC mode and dialnorm mode stored PLUS ONE so an all-zero section reads as absent; both platforms). V36: append stereo spatializer section (32 bytes; both platforms). V35: append upmixer v2 section (116 bytes; profile 0's sources, active counts, back offset and routes, then profile 1 whole; RP2350, zeroed on RP2040). V34: input blocks; input-config spdif_rx_enabled_ext_p1 becomes spdif_rx_count and adat_input_enabled_p1 becomes input_enable_p1 (S/PDIF, I2S, ADAT switch mask + 1); sizes unchanged. V33 is unused: the ac3-dts-decode branch held it before landing as V37. V32: append output limiter section (108 bytes; per-output enable, link group, threshold, release; both platforms). V31: append tube preamp section (48 bytes; biased asymmetric waveshaper with sag and a damping-factor output stage, both platforms). V30: subharmonic synthesizer section grows 16 to 36 bytes (third band top_db, selectivity mode/depth/hold, sub ceiling, pair link); solo is runtime-only and stays off the wire. V29: append subharmonic synthesizer section (16 bytes; dbx-style octave divider, both platforms). V28: fourth selectable SPDIF input; input-config spdif_rx_pin_ext grows 2 to 3 entries, shifting the fields below it down one byte and consuming that section's last reserved byte (section size unchanged). V27: upmixer centre mode gains OFF (2), a surrounds-only setting that leaves L/R bit-exact; enum widening only, no struct or offset changes. V26: upmixer presence bell claims the upmix section reserved byte (int8, dB*2; struct sizes unchanged). V25: append upmixer section (44 bytes; RP2350 stereo upmixer, zeroed/ignored on RP2040). V24: ADAT input config (pin/enable/clock mode) claimed from the input-config reserved bytes (struct size unchanged). V23: append psybass section (24 bytes; psychoacoustic bass enhancement). V22: Linkwitz Transform target Q carried in the EQ WireBandParams reserved[2] bytes (uint16 LE, Q*512; zero for non-LT types; struct size unchanged). V21: I2S clock master/slave mode in the input-config section (claims one reserved byte; size unchanged). V20: crossfeed output_pair_mask replaces WireCrossfeedParams reserved byte; struct sizes unchanged. V19: loudness_output_mask replaces global reserved[2]; struct sizes unchanged. V18: leveller detector/apply channel masks (WireLevellerConfig grows 16 to 20 bytes). V17: append ADAT output config section (RP2350; zeroed/ignored on RP2040). V16: unified channel model (inputs are first-class channels with PEQ + metering; no "master"); matrix/preamp direct (8 inputs); compat-breaking, no migration.
+#define WIRE_FORMAT_VERSION      38   // V38: the sub output is gone: num_output_channels 8/4 and num_pin_outputs 4/2 (RP2350/RP2040), and every output-, channel- and pin-dimensioned array shrinks by one entry; the pin section grows 8 to 16 bytes with the PWM right pins and quality levels; output type 2 is PWM; total 5920 bytes. V37: append AC-3 decode config section (8 bytes; enable, DRC mode and dialnorm mode stored PLUS ONE so an all-zero section reads as absent; both platforms). V36: append stereo spatializer section (32 bytes; both platforms). V35: append upmixer v2 section (116 bytes; profile 0's sources, active counts, back offset and routes, then profile 1 whole; RP2350, zeroed on RP2040). V34: input blocks; input-config spdif_rx_enabled_ext_p1 becomes spdif_rx_count and adat_input_enabled_p1 becomes input_enable_p1 (S/PDIF, I2S, ADAT switch mask + 1); sizes unchanged. V33 is unused: the ac3-dts-decode branch held it before landing as V37. V32: append output limiter section (108 bytes; per-output enable, link group, threshold, release; both platforms). V31: append tube preamp section (48 bytes; biased asymmetric waveshaper with sag and a damping-factor output stage, both platforms). V30: subharmonic synthesizer section grows 16 to 36 bytes (third band top_db, selectivity mode/depth/hold, sub ceiling, pair link); solo is runtime-only and stays off the wire. V29: append subharmonic synthesizer section (16 bytes; dbx-style octave divider, both platforms). V28: fourth selectable SPDIF input; input-config spdif_rx_pin_ext grows 2 to 3 entries, shifting the fields below it down one byte and consuming that section's last reserved byte (section size unchanged). V27: upmixer centre mode gains OFF (2), a surrounds-only setting that leaves L/R bit-exact; enum widening only, no struct or offset changes. V26: upmixer presence bell claims the upmix section reserved byte (int8, dB*2; struct sizes unchanged). V25: append upmixer section (44 bytes; RP2350 stereo upmixer, zeroed/ignored on RP2040). V24: ADAT input config (pin/enable/clock mode) claimed from the input-config reserved bytes (struct size unchanged). V23: append psybass section (24 bytes; psychoacoustic bass enhancement). V22: Linkwitz Transform target Q carried in the EQ WireBandParams reserved[2] bytes (uint16 LE, Q*512; zero for non-LT types; struct size unchanged). V21: I2S clock master/slave mode in the input-config section (claims one reserved byte; size unchanged). V20: crossfeed output_pair_mask replaces WireCrossfeedParams reserved byte; struct sizes unchanged. V19: loudness_output_mask replaces global reserved[2]; struct sizes unchanged. V18: leveller detector/apply channel masks (WireLevellerConfig grows 16 to 20 bytes). V17: append ADAT output config section (RP2350; zeroed/ignored on RP2040). V16: unified channel model (inputs are first-class channels with PEQ + metering; no "master"); matrix/preamp direct (8 inputs); compat-breaking, no migration.
 #define WIRE_MAX_SPDIF_INSTANCES  4   // RP2350 max
 
 // Platform IDs
@@ -44,8 +45,8 @@
 typedef struct __attribute__((packed)) {
     uint8_t  format_version;         // WIRE_FORMAT_VERSION
     uint8_t  platform_id;            // WIRE_PLATFORM_RP2040 or _RP2350
-    uint8_t  num_channels;           // Actual channel count (7 or 17)
-    uint8_t  num_output_channels;    // Actual output count (5 or 9)
+    uint8_t  num_channels;           // Actual channel count (6 or 16)
+    uint8_t  num_output_channels;    // Actual output count (4 or 8)
     uint8_t  num_input_channels;     // Actual input count (2 or 8)
     uint8_t  max_bands;              // Bands per channel in this payload (12)
     uint16_t payload_length;         // Total packet size including header
@@ -94,11 +95,12 @@ typedef struct __attribute__((packed)) {
 // ============================================================================
 typedef struct __attribute__((packed)) {
     float    delay_ms[WIRE_MAX_CHANNELS];  // ms, zero-padded beyond num_channels
-} WireChannelDelays;                 // 68 bytes (17 channels)
+} WireChannelDelays;                 // 64 bytes (16 channels)
 
 // ============================================================================
 // Section 6: Matrix Crosspoint (8 bytes each)
-// Layout: input 0 outputs 0..8, then input 1 outputs 0..8 (row-major)
+// Layout: input 0 outputs 0..7, then input 1 outputs 0..7 (row-major);
+// columns at and past num_output_channels are zero padding
 // ============================================================================
 typedef struct __attribute__((packed)) {
     uint8_t  enabled;
@@ -119,13 +121,17 @@ typedef struct __attribute__((packed)) {
 } WireOutputChannel;                 // 12 bytes
 
 // ============================================================================
-// Section 8: Pin Configuration (8 bytes)
+// Section 8: Pin Configuration (16 bytes)
 // ============================================================================
+// Per output slot: its data pin (a PWM slot's left pin), its PWM right pin and its
+// PWM quality level.  Right pins travel with the pins (apply_pins); levels always apply.
 typedef struct __attribute__((packed)) {
-    uint8_t  num_pin_outputs;            // 3 on RP2040, 5 on RP2350
-    uint8_t  pins[WIRE_MAX_PIN_OUTPUTS]; // GPIO pin numbers, zero-padded
-    uint8_t  reserved[2];
-} WirePinConfig;                         // 8 bytes
+    uint8_t  num_pin_outputs;                  // 2 on RP2040, 4 on RP2350
+    uint8_t  pins[WIRE_MAX_PIN_OUTPUTS];       // GPIO pin numbers, zero-padded
+    uint8_t  pins_r[WIRE_MAX_PIN_OUTPUTS];     // PWM right-channel GPIOs, zero-padded
+    uint8_t  pwm_levels[WIRE_MAX_PIN_OUTPUTS]; // OUTPUT_PWM_LEVEL_*, zero-padded
+    uint8_t  reserved[3];
+} WirePinConfig;                               // 16 bytes
 
 // ============================================================================
 // Section 9: EQ Band Parameters (16 bytes each)
@@ -143,17 +149,17 @@ typedef struct __attribute__((packed)) {
 } WireBandParams;                    // 16 bytes
 
 // ============================================================================
-// Section 10: Channel Names (544 bytes)
+// Section 10: Channel Names (512 bytes)
 // ============================================================================
 typedef struct __attribute__((packed)) {
     char names[WIRE_MAX_CHANNELS][WIRE_NAME_LEN];
-} WireChannelNames;                  // 544 bytes (17 × 32)
+} WireChannelNames;                  // 512 bytes (16 × 32)
 
 // ============================================================================
 // Section 11: I2S Configuration (16 bytes) — V3+
 // ============================================================================
 typedef struct __attribute__((packed)) {
-    uint8_t  output_types[WIRE_MAX_SPDIF_INSTANCES]; // Per-slot: 0=S/PDIF, 1=I2S
+    uint8_t  output_types[WIRE_MAX_SPDIF_INSTANCES]; // Per-slot: 0=S/PDIF, 1=I2S, 2=PWM
     uint8_t  bck_pin;                // BCK GPIO (LRCLK = BCK + 1)
     uint8_t  mck_pin;                // MCK GPIO
     uint8_t  mck_enabled;            // 0 = off, 1 = on
@@ -286,7 +292,7 @@ typedef struct __attribute__((packed)) {
 } WireDacHwMute;                     // 16 bytes
 
 // ============================================================================
-// Section 19: Crossover Bands (704 bytes) — V11+
+// Section 19: Crossover Bands (1024 bytes); V11+
 // ============================================================================
 //
 // Per-channel crossover bands, layout exactly mirrors `eq[][]` but with
@@ -307,8 +313,8 @@ typedef struct __attribute__((packed)) {
 #define WIRE_MAX_XOVER_BANDS  4   // == MAX_XOVER_BANDS
 
 typedef struct __attribute__((packed)) {
-    WireBandParams bands[WIRE_MAX_CHANNELS][WIRE_MAX_XOVER_BANDS];  // 17 × 4 × 16 = 1088
-} WireCrossoverConfig;                                              // 1088 bytes (input rows unused)
+    WireBandParams bands[WIRE_MAX_CHANNELS][WIRE_MAX_XOVER_BANDS];  // 16 × 4 × 16 = 1024
+} WireCrossoverConfig;                                              // 1024 bytes (input rows unused)
 
 // ============================================================================
 // Section 20: ADAT Output Configuration (8 bytes); V17+
@@ -420,7 +426,7 @@ typedef struct __attribute__((packed)) {
 } WireTubeParams;                    // 48 bytes
 
 // ============================================================================
-// Section 25: Output Limiter (108 bytes); V32+
+// Section 25: Output Limiter (96 bytes); V32+
 // ============================================================================
 //
 // One record per output (see limiter.h and
@@ -436,7 +442,7 @@ typedef struct __attribute__((packed)) {
 
 typedef struct __attribute__((packed)) {
     WireLimiterOutput outputs[WIRE_MAX_OUTPUT_CHANNELS];
-} WireLimiterParams;                 // 108 bytes
+} WireLimiterParams;                 // 96 bytes
 
 // ============================================================================
 // Section 26: Upmixer v2 profiles (116 bytes); V35+
@@ -505,12 +511,12 @@ typedef struct __attribute__((packed)) {
     WireGlobalParams    global;          //   16
     WireCrossfeedParams crossfeed;       //   16
     WireLegacyChannels  legacy;          //   16
-    WireChannelDelays   delays;          //   68  (17 channels)
-    WireCrosspoint      crosspoints[WIRE_MAX_INPUT_CHANNELS][WIRE_MAX_OUTPUT_CHANNELS];  // 576 (8×9)
-    WireOutputChannel   outputs[WIRE_MAX_OUTPUT_CHANNELS];               //  108
-    WirePinConfig       pins;            //    8
-    WireBandParams      eq[WIRE_MAX_CHANNELS][WIRE_MAX_BANDS];           // 3264 (17×12)
-    WireChannelNames    channel_names;   //  544  (17 channels)
+    WireChannelDelays   delays;          //   64  (16 channels)
+    WireCrosspoint      crosspoints[WIRE_MAX_INPUT_CHANNELS][WIRE_MAX_OUTPUT_CHANNELS];  // 512 (8×8)
+    WireOutputChannel   outputs[WIRE_MAX_OUTPUT_CHANNELS];               //   96
+    WirePinConfig       pins;            //   16
+    WireBandParams      eq[WIRE_MAX_CHANNELS][WIRE_MAX_BANDS];           // 3072 (16×12)
+    WireChannelNames    channel_names;   //  512  (16 channels)
     WireI2SConfig       i2s_config;      //   16
     WireLevellerConfig  leveller;        //   20
     WirePreampConfig    preamp;          //   32  (8 inputs)
@@ -519,17 +525,17 @@ typedef struct __attribute__((packed)) {
     WireLgSoundSync     lg_sound_sync;   //   16
     WireUserVolume      user_volume;     //   16
     WireDacHwMute       dac_hw_mute;     //   16
-    WireCrossoverConfig crossovers;      // 1088 (17×4; input rows unused)
+    WireCrossoverConfig crossovers;      // 1024 (16×4; input rows unused)
     WireAdatConfig      adat_config;     //    8
     WirePsybassParams   psybass;         //   24  (V23+)
     WireUpmixParams     upmix;           //   44  (V25+)
     WireSubharmParams   subharm;         //   36  (V29+; 36 bytes at V30)
     WireTubeParams      tube;            //   48  (V31+)
-    WireLimiterParams   limiter;         //  108  (V32+)
+    WireLimiterParams   limiter;         //   96  (V32+)
     WireUpmixV2Params   upmix2;          //  116  (V35+)
     WireSpatialParams   spatial;         //   32  (V36+)
     WireAc3Params       ac3;             //    8  (V37+)
-} WireBulkParams;                        // Total: 6292 bytes (V37 appends the 8-byte AC-3 section)
+} WireBulkParams;                        // Total: 5920 bytes (V38)
 
 #define WIRE_BULK_PARAMS_SIZE  sizeof(WireBulkParams)
 

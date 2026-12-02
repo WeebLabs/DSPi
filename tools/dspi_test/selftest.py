@@ -202,26 +202,26 @@ class Profile:
 
 
 print("8. _route_only clears EVERY input row, not just the stereo pair")
-d = MatrixDev(n_in=8, n_out=11)
-L._route_only(d, Profile(8, 11), 0, 1)
+d = MatrixDev(n_in=8, n_out=8)
+L._route_only(d, Profile(8, 8), 0, 1)
 on = {k for k, v in d.xp.items() if v}
 check(on == {(0, 0), (1, 1)}, f"exactly the target pair is enabled (got {sorted(on)})")
-covered = {(i, o) for i in range(8) for o in range(11)}
+covered = {(i, o) for i in range(8) for o in range(8)}
 check(set(d.xp) == covered,
       f"all {len(covered)} crosspoints written (got {len(d.xp)})")
 upper_rows = [k for k in d.xp if k[0] >= 2]
-check(len(upper_rows) == 6 * 11 and not any(d.xp[k] for k in upper_rows),
+check(len(upper_rows) == 6 * 8 and not any(d.xp[k] for k in upper_rows),
       "multichannel rows 2..7 explicitly disabled")
 
 print("9. _route_only on RP2040 geometry (2 inputs)")
-d = MatrixDev(n_in=2, n_out=7)
-L._route_only(d, Profile(2, 7), 2, 3)
+d = MatrixDev(n_in=2, n_out=4)
+L._route_only(d, Profile(2, 4), 2, 3)
 on = {k for k, v in d.xp.items() if v}
 check(on == {(0, 2), (1, 3)}, f"target pair only (got {sorted(on)})")
 
 print("10. _band_ceiling probes per channel and caches")
 L._BAND_CEILING.clear()
-d = MatrixDev(n_in=8, n_out=11, band_counts={8: 10, 9: 6})
+d = MatrixDev(n_in=8, n_out=8, band_counts={8: 10, 9: 6})
 check(L._band_ceiling(d, 8) == 10, "channel 8 ceiling 10")
 check(L._band_ceiling(d, 9) == 6, "channel 9 ceiling 6 (differs from channel 8)")
 d.band_counts[9] = 99                      # would change the answer if re-probed
@@ -608,6 +608,8 @@ check(solo_writers == ["subharm_solo"],
 import usb.core as _usbcore
 from tools.dspi_test import device as D
 
+from tools.dspi_test import wire as W
+
 _VC = D.VC_CODES
 _NONE = None
 
@@ -686,13 +688,12 @@ class FakePagedFirmware:
         self.cmds[self._id("SYS.COMMAND_INFO")].glen = 8
         self.cmds[self._id("SYS.COMMAND_INFO")].addrs = "PAGE_CMD"
         self.cmds[self._id("SYS.LAST_RESULT")].glen = 8
-        self._ro("SYS.PLATFORM", bytes([1, 1, 0x16, 9, 1, 6, 0]))
+        self._ro("SYS.PLATFORM", bytes([1, 1, 0x16, 8, 1, 6, 0]))
         self._ro("SYS.SERIAL", b"0123456789ABCDEF")
         self._ro("SYS.BUILD_INFO", b"v1.1.7-fake".ljust(48, b"\0") + b"2026-11-16".ljust(16, b"\0"))
         self._ro("SYS.CORE1_MODE", b"\x02")
         self._ro("SYS.SYSTEM_STATUS", struct.pack("<IIHhBBH", 307200000, 48000, 1100, -512, 37, 12, 0))
         self._ro("SYS.USB_AUDIO_STATUS", struct.pack("<IIIBBH", 1000, 3, 1250, 1, 1, 0))
-        self._ro("SYS.PDM_STATS", struct.pack("<IIII", 11, 12, 13, 14))
         self._ro("SYS.SPDIF_TX_STATS", struct.pack("<IIIIII", 21, 22, 23, 24, 25, 26))
         self._ro("SYS.PIPELINE_STATS", struct.pack("<IIIIII", 31, 32, 33, 34, 35, 0))
         self._rw("SYS.STATS_RESET", 1, check=lambda a, d: _VC["VC_ERR_VALUE"] if d[0] & 0xFE else 0)
@@ -709,7 +710,7 @@ class FakePagedFirmware:
             self.store[(c.cid, a)] = (bytes(d[:31]) if d[0] else b"").ljust(32, b"\0")
             return 0
         self.add("SYS.DEVICE_NAME", 32, (1, 32), _NONE, None, device_name)
-        self.add("STORE.ALL_PARAMS", 6292, (1, 6292), _NONE, None,
+        self.add("STORE.ALL_PARAMS", W.BULK_LEN, (1, W.BULK_LEN), _NONE, None,
                  lambda c, a, d: self.store.__setitem__((c.cid, a), bytes(d)) or 0)
         self._act("STORE.PRESET_SAVE", range(10))
         self._ro("STORE.PRESET_ACTIVE", b"\x02")
@@ -733,13 +734,13 @@ class FakePagedFirmware:
         def out_pin(a, d):
             if d[0] in (23, 24, 25):
                 return _VC["VC_ERR_PIN_INVALID"]
-            if any(self.stored("OUTPUT.PIN", o, 1)[0] == d[0] for o in range(5) if o != a):
+            if any(self.stored("OUTPUT.PIN", o, 1)[0] == d[0] for o in range(4) if o != a):
                 return _VC["VC_ERR_PIN_IN_USE"]
             return 0
-        self._rw("OUTPUT.PIN", 1, range(5), out_pin)
-        for o in range(5):
+        self._rw("OUTPUT.PIN", 1, range(4), out_pin)
+        for o in range(4):
             self.put("OUTPUT.PIN", bytes([6 + o]), o)
-        self._rw("ROUTE.OUTPUT_GAIN", 4, range(9))
+        self._rw("ROUTE.OUTPUT_GAIN", 4, range(8))
         self._rw("ROUTE.MATRIX_ROUTE", 8, "IN_OUT")
         self._rw("ROUTE.PREAMP", 4, range(8))
 
@@ -752,7 +753,7 @@ class FakePagedFirmware:
             self._rw("DYN.LIMITER_" + n, 4, "OUTPUT_ALL")
         self._ro("DYN.LIMITER_STATUS", bytes([0, 32, 16, 9]))
         self._rw("FX.TUBE_DRIVE", 4)
-        self._ro("MEAS.LEVELS", b"".join(struct.pack("<H", 100 * (ch + 1)) for ch in range(17))
+        self._ro("MEAS.LEVELS", b"".join(struct.pack("<H", 100 * (ch + 1)) for ch in range(16))
                  + bytes([41, 7]) + struct.pack("<I", 0x05) + b"\x02")
 
         def clip_get(c, a):
@@ -781,7 +782,7 @@ class FakePagedFirmware:
         return b"DSPi" + struct.pack("<BBBBHHI", 1, 0, len(self._pages()), 0, 64, 256, 0)
 
     def _page_list(self, c, a):
-        return b"".join(bytes([p, 1]) for p in self._pages())
+        return b"".join(bytes([p, 2 if p == 1 else 1]) for p in self._pages())   # SYS is at revision 2
 
     def _page_commands(self, c, a):
         if a not in self._pages():
@@ -831,7 +832,7 @@ class FakePagedFirmware:
                          "set_min": (c.srange or (0, 0))[0], "set_max": (c.srange or (0, 0))[1],
                          "flags": [], "arg": "0", "build": None, "doc": ""})
         real = json.loads((ROOT / D.REGISTRY_REL).read_text())
-        sys_pg = {"page": 1, "mnemonic": "SYS", "revision": 1, "doc": "", "commands": cmds, "reserved": []}
+        sys_pg = {"page": 1, "mnemonic": "SYS", "revision": 2, "doc": "", "commands": cmds, "reserved": []}
         return {"protocol": {"major": 1, "minor": 0},
                 "pages": [sys_pg] + [p for p in real["pages"] if p["page"] != 1]}
 
@@ -843,7 +844,7 @@ class FakePagedFirmware:
         if isinstance(k, range):
             return a in k
         if k == "OUTPUT_ALL":
-            return a < 9 or (is_set and a == 0xFF)
+            return a < 8 or (is_set and a == 0xFF)
         return True
 
     def ctrl_transfer(self, bm, req, wvalue, windex, data_or_len, timeout=None):
@@ -898,7 +899,7 @@ check(D.paged_windex(0x06) == 0x0602, "page rides in the wIndex high byte, inter
 pi = dv.protocol_info()
 check(pi is not None and pi["magic"] == "DSPi" and pi["max_set"] == 64, f"protocol_info parsed: {pi}")
 check(dv.pget("SYS.PLATFORM")[:2] == b"\x01\x01", "pget by name uses the registry length")
-check(dv.pget(0x0120, length=4) == bytes([1, 1, 0x16, 9]), "pget by numeric ID, truncated")
+check(dv.pget(0x0120, length=4) == bytes([1, 1, 0x16, 8]), "pget by numeric ID, truncated")
 try:
     dv.pset("SYS.PLATFORM")
     check(False, "SET to a GET-only command must STALL")
@@ -1057,10 +1058,10 @@ check((cfg["limit"], cfg["enabled"], cfg["count"], cfg["pins"]) == (4, 1, 2, [5,
 want_blocks = dict(spdif=0, count=3, i2s=1, adat=0)
 H.restore_input_blocks(dv, want_blocks)
 check(H.input_blocks(dv) == want_blocks, "restore_input_blocks then input_blocks round-trips (no ADAT built)")
-blob = bytearray(6292)
+blob = bytearray(W.BULK_LEN)
 blob[H.INPUT_CONFIG_OFF + 11], blob[H.INPUT_CONFIG_OFF + 14] = 3, 0b110 + 1
 check(H.blob_input_blocks(bytes(blob)) == dict(spdif=0, count=3, i2s=1, adat=1)
-      and H.blob_input_blocks(bytes(6292)) is None,
+      and H.blob_input_blocks(bytes(W.BULK_LEN)) is None,
       "blob_input_blocks decodes spdif_rx_count and input_enable_p1; 0 is absent")
 check(H.spdif_source(0) == 1 and [H.spdif_source(i) for i in (1, 2, 3)] == [4, 5, 6],
       "spdif_source maps S/PDIF inputs 1 to 4 onto sources 1, 4, 5, 6")
@@ -1075,7 +1076,7 @@ fw, dv = _paged_dev()
 st = TM.system_status(dv)
 check((st["sample_rate_hz"], st["temperature_cdeg"], st["cpu1_load"]) == (48000, -512, 12) and TM.sample_rate(dv) == 48000,
       "system_status decodes SYS.SYSTEM_STATUS")
-lv = TM.levels(dv, 17)
+lv = TM.levels(dv, 16)
 check(lv["peaks"][:3] == [100, 200, 300] and (lv["cpu0_load"], lv["cpu1_load"], lv["clip_flags"],
       lv["active_input_channels"]) == (41, 7, 5, 2), "levels decodes MEAS.LEVELS")
 
@@ -1087,25 +1088,25 @@ for name, n in (("STORE.OUTPUT_CONFIG_MODE", 1), ("ROUTE.MASTER_VOLUME_MODE", 1)
 fw._ro("ROUTE.MASTER_VOLUME_SAVED", struct.pack("<f", -20.0))
 fw._rw("CLOCK.I2S_BCK_PIN", 1, range(2))
 fw._rw("OUTPUT.TYPE", 1, range(4))
-fw._rw("ROUTE.CHANNEL_NAME", 32, range(17))
+fw._rw("ROUTE.CHANNEL_NAME", 32, range(16))
 fw.put("ROUTE.USER_VOLUME", struct.pack("<f", -12.0))
 fw.put("INPUT.SPDIF_RX_PIN", b"\x05", 0)
 fw.put("OUTPUT.TYPE", b"\x01", 2)
-fw.put("ROUTE.CHANNEL_NAME", b"Sub".ljust(32, b"\0"), 16)
-fw.put("STORE.ALL_PARAMS", bytes(range(256)) * 24 + bytes(148))
-prof = _NS(bulk_payload_len=6292, num_pin_outputs=5, num_spdif=4, num_channels=17)
+fw.put("ROUTE.CHANNEL_NAME", b"Out 8".ljust(32, b"\0"), 15)
+fw.put("STORE.ALL_PARAMS", (bytes(range(256)) * 24)[:W.BULK_LEN])
+prof = _NS(bulk_payload_len=W.BULK_LEN, num_pin_outputs=4, num_spdif=4, num_channels=16)
 snap = LC.capture(dv, prof)
-check(len(snap.bulk) == 6292 and snap.bulk[:4] == bytes([0, 1, 2, 3]), "capture reads STORE.ALL_PARAMS")
+check(len(snap.bulk) == W.BULK_LEN and snap.bulk[:4] == bytes([0, 1, 2, 3]), "capture reads STORE.ALL_PARAMS")
 check((snap.directory, snap.startup, snap.active_slot, snap.occupied_mask)
       == (bytes([5, 0, 1, 3, 2, 1, 0]), bytes([1, 3, 2]), 2, 5), "capture: directory, 3-byte startup, active slot")
 check((snap.user_vol, snap.saved_mv, snap.spdif_rx_pin, snap.output_pins, snap.output_types, snap.sample_rate)
-      == (-12.0, -20.0, 5, [6, 7, 8, 9, 10], [0, 0, 1, 0], 48000), "capture: scalars, pins, types, sample rate")
-check(snap.channel_names[16][:3] == b"Sub" and len(snap.channel_names) == 17, "capture: channel names")
-fw.put("STORE.ALL_PARAMS", bytes(6292))
+      == (-12.0, -20.0, 5, [6, 7, 8, 9], [0, 0, 1, 0], 48000), "capture: scalars, pins, types, sample rate")
+check(snap.channel_names[15][:5] == b"Out 8" and len(snap.channel_names) == 16, "capture: channel names")
+fw.put("STORE.ALL_PARAMS", bytes(W.BULK_LEN))
 left = _busy_first(fw, "STORE.ALL_PARAMS", 2)
 LC.restore_live(dv, snap, settle_s=0)
 check(left[0] == 0 and LC.diff_bulk(dv, snap, prof) == [], "restore_live retries VC_ERR_BUSY; diff_bulk is empty after")
-fw.put("STORE.ALL_PARAMS", bytes(6292))
+fw.put("STORE.ALL_PARAMS", bytes(W.BULK_LEN))
 check(len(LC.diff_bulk(dv, snap, prof)) == sum(1 for x in snap.bulk if x), "diff_bulk lists every changed byte")
 c = fw.cmds[fw._id("STORE.ALL_PARAMS")]
 c.set = lambda cm, a, d: _VC["VC_ERR_VALUE"]
@@ -1116,7 +1117,7 @@ except D.PagedStall as s:
     check(s.result_name == "VC_ERR_VALUE", "restore_live raises a refused bulk SET")
 
 fw, dv = _paged_dev()
-prof = _NS(num_input_channels=8, num_output_channels=9, num_channels=17, band_ceiling=10)
+prof = _NS(num_input_channels=8, num_output_channels=8, num_channels=16, band_ceiling=10)
 eq_act = dict(ACT.live_param_actions(dv, prof, __import__("random").Random(5)))["eq"]
 _busy_first(fw, "FILTER.BAND", 1)
 eq_act()
@@ -1129,6 +1130,30 @@ try:
     check(False, "eq action must raise a refusal other than VC_ERR_BUSY")
 except D.PagedStall:
     check(True, "eq action raises a refusal other than VC_ERR_BUSY")
+
+# --- WireBulkParams layout against the firmware's static asserts ---------------------------------
+_bp = (ROOT / "firmware" / "DSPi" / "bulk_params.c").read_text()
+_asserted = {m.group(1): int(m.group(2)) for m in
+             re.finditer(r"offsetof\(WireBulkParams,\s*(\w+)\)\s*==\s*(\d+)", _bp)}
+_bad = {k: (v, W.off(k)) for k, v in _asserted.items() if W.off(k) != v}
+check(_asserted and not _bad, f"wire.py offsets match bulk_params.c offsetof asserts ({_bad or len(_asserted)})")
+_tot = re.search(r"sizeof\(WireBulkParams\)\s*==\s*(\d+)", _bp)
+_pins = re.search(r"sizeof\(WirePinConfig\)\s*==\s*(\d+)", _bp)
+check(_tot and int(_tot.group(1)) == W.BULK_LEN and _pins and int(_pins.group(1)) == W.SECTIONS["pins"][1],
+      "wire.py total and pin section size match bulk_params.c")
+_ver = re.search(r"#define WIRE_FORMAT_VERSION\s+(\d+)",
+                 (ROOT / "firmware" / "DSPi" / "bulk_params.h").read_text())
+check(_ver and int(_ver.group(1)) == W.FORMAT_VERSION, "wire.py format version matches bulk_params.h")
+_reg = json.loads((ROOT / "Documentation" / "protocol" / "dspi_commands.json").read_text())
+_allp = [c for pg in _reg["pages"] for c in pg["commands"]
+         if pg["mnemonic"] == "STORE" and c["name"] == "ALL_PARAMS"]
+check(_allp and _allp[0]["get_len"] == W.BULK_LEN, "registry STORE.ALL_PARAMS length is wire.BULK_LEN")
+check((W.PINS_OFF, W.PINS_R_OFF, W.PWM_LEVELS_OFF) == (737, 741, 745) and H.INPUT_CONFIG_OFF == 4420,
+      "pin arrays and input config at their V38 offsets")
+check(H.PIN_FN_NAMES[H.PIN_FN_PWM_OUT] == "pwm_out" and 2 not in H.PIN_FN_NAMES,
+      "pin function 13 is the PWM output and 2 stays retired")
+check(H._owner_name(H.PIN_FN_PWM_OUT, 1, None) == H._owner_name(1, 1, None) == "output1",
+      "a PWM pair claim names its output slot as the owner")
 
 print("34. envelope alignment finds a burst at a frequency the reference lacks")
 if A.np is None:

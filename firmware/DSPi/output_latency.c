@@ -7,6 +7,7 @@
 #include "output_latency.h"
 #include "audio_input.h"
 #include "config.h"
+#include "usb_audio.h"   // output_types, pending type switches
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 
@@ -16,11 +17,11 @@
 #define STD_BATCH_US   1000u    // one USB packet
 
 // Ascending latency: output_latency_resolve() falls back to the first entry
-// without OUTPUT_LATENCY_FLAG_STREAM_ONLY.
+// without the flags that bar the request. The last entry must carry neither.
 const OutputLatencyOption output_latency_options[] = {
-    { OUTPUT_LATENCY_0P67MS, OUTPUT_LATENCY_FLAG_STREAM_ONLY,  667u, LOW_BATCH_US },
-    { OUTPUT_LATENCY_1MS,    OUTPUT_LATENCY_FLAG_STREAM_ONLY, 1000u, LOW_BATCH_US },
-    { OUTPUT_LATENCY_2MS,    0,                               2000u, STD_BATCH_US },
+    { OUTPUT_LATENCY_0P67MS, OUTPUT_LATENCY_FLAG_STREAM_ONLY | OUTPUT_LATENCY_FLAG_NOT_PWM,  667u, LOW_BATCH_US },
+    { OUTPUT_LATENCY_1MS,    OUTPUT_LATENCY_FLAG_STREAM_ONLY | OUTPUT_LATENCY_FLAG_NOT_PWM, 1000u, LOW_BATCH_US },
+    { OUTPUT_LATENCY_2MS,    OUTPUT_LATENCY_FLAG_NOT_PWM,     2000u, STD_BATCH_US },
     { OUTPUT_LATENCY_3MS,    0,                               3000u, STD_BATCH_US },
     { OUTPUT_LATENCY_4MS,    0,                               4000u, STD_BATCH_US },
     { OUTPUT_LATENCY_6MS,    0,                               6000u, STD_BATCH_US },
@@ -70,13 +71,30 @@ const OutputLatencyOption *output_latency_find(uint8_t id) {
     return NULL;
 }
 
+bool output_slots_any_pwm(void) {
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_types[i] == OUTPUT_TYPE_PWM) return true;
+        if ((output_type_change_mask & (1u << i)) && pending_output_types[i] == OUTPUT_TYPE_PWM) return true;
+    }
+    return false;
+}
+
+bool output_latency_pwm_blocked(uint8_t id) {
+    const OutputLatencyOption *opt = output_latency_find(id);
+    return opt && (opt->flags & OUTPUT_LATENCY_FLAG_NOT_PWM) && output_slots_any_pwm();
+}
+
 static const OutputLatencyOption *resolve_floor(uint8_t id, uint8_t source, bool floor) {
     const OutputLatencyOption *opt = output_latency_find(id);
     if (!opt) opt = output_latency_find(OUTPUT_LATENCY_DEFAULT);
-    if ((opt->flags & OUTPUT_LATENCY_FLAG_STREAM_ONLY) && source == INPUT_SOURCE_USB) {
+    uint8_t barred = (source == INPUT_SOURCE_USB) ? OUTPUT_LATENCY_FLAG_STREAM_ONLY : 0;
+    if (output_slots_any_pwm()) barred |= OUTPUT_LATENCY_FLAG_NOT_PWM;
+    if (opt->flags & barred) {
         for (uint8_t i = 0; i < output_latency_option_count; i++)
-            if (!(output_latency_options[i].flags & OUTPUT_LATENCY_FLAG_STREAM_ONLY))
-                return &output_latency_options[i];
+            if (!(output_latency_options[i].flags & barred)) {
+                opt = &output_latency_options[i];
+                break;
+            }
     }
     // A decode slice outlasts the input gap a smaller target can absorb.
     const OutputLatencyOption *min = output_latency_find(OUTPUT_LATENCY_4MS);

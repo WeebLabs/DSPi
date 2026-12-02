@@ -11,8 +11,7 @@
 // What a pin is for, so a platform can apply that function's rule.
 enum {
     DSPI_PIN_FN_ANY,            // no function-specific rule: is_valid_gpio_pin()
-    DSPI_PIN_FN_OUTPUT,         // an S/PDIF or I2S output slot's data pin
-    DSPI_PIN_FN_PDM,
+    DSPI_PIN_FN_OUTPUT,         // an output slot's data pin, or either pin of a PWM slot
     DSPI_PIN_FN_I2S_CLK,        // BCK or LRCLK of the master (or unified) clock pair
     DSPI_PIN_FN_I2S_CLK_SLAVE,  // BCK or LRCLK of the SPLIT-mode slave clock pair
     DSPI_PIN_FN_MCK,

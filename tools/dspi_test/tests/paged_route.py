@@ -6,8 +6,8 @@ and name, preamp, master and user volume. Flash-writing tests need --allow-flash
 import math
 import struct
 
-from ..framework import test
-from ..helpers import INF, NAN, expect_stall, finite_rule, nonfinite_refused, require_page, wait_for
+from ..framework import Skip, test
+from ..helpers import INF, NAN, expect_stall, finite_rule, has_command, nonfinite_refused, require_page, wait_for
 
 ROUTE = 0x05
 
@@ -18,6 +18,13 @@ def _f32(b):
 
 def _finite(b):
     return math.isfinite(_f32(b))
+
+
+def _present(dev, name):
+    try:
+        return has_command(dev, f"ROUTE.{name}", "GET")
+    except KeyError:
+        return False
 
 
 @test("paged_route")
@@ -87,6 +94,8 @@ def output_gets_all(dev, profile, chk):
     require_page(dev, ROUTE)
     no, n_in = profile.num_output_channels, profile.num_input_channels
     for name, n in OUT_CMDS:
+        if not _present(dev, name):
+            continue
         for o in range(no):
             r = dev.pget(f"ROUTE.{name}", o)
             if not chk.eq(len(r), n, f"{name} output {o} length"):
@@ -132,10 +141,10 @@ def output_gain_mute_delay_roundtrip(dev, profile, chk):
 
 @test("paged_route", mutating=True)
 def output_enable_roundtrip_and_conflict(dev, profile, chk):
-    """OUTPUT_ENABLE round-trips; enabling PDM while an EQ-worker output runs is VC_ERR_STATE and changes nothing."""
+    """OUTPUT_ENABLE round-trips; the last output enables alongside an EQ-worker output and nothing conflicts."""
     require_page(dev, ROUTE)
     no = profile.num_output_channels
-    pdm, eq_out = no - 1, 2
+    last, eq_out = no - 1, 2
     saved = [dev.pget("ROUTE.OUTPUT_ENABLE", o) for o in range(no)]
     try:
         for v, want in ((b"\x00", b"\x00"), (b"\x07", b"\x01")):
@@ -144,21 +153,17 @@ def output_enable_roundtrip_and_conflict(dev, profile, chk):
         dev.pset("ROUTE.OUTPUT_ENABLE", b"\x00", 0)
         chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE", 0), b"\x00", "disable again")
 
-        dev.pset("ROUTE.OUTPUT_ENABLE", b"\x00", pdm)
+        dev.pset("ROUTE.OUTPUT_ENABLE", b"\x00", last)
         dev.pset("ROUTE.OUTPUT_ENABLE", b"\x01", eq_out)
-        chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE_CONFLICT", pdm), b"\x01", "PDM predicted to conflict")
-        expect_stall(chk, lambda: dev.pset("ROUTE.OUTPUT_ENABLE", b"\x01", pdm), "VC_ERR_STATE", "enable PDM")
-        chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE", pdm), b"\x00", "PDM still disabled")
-        dev.pset("ROUTE.OUTPUT_ENABLE", b"\x00", pdm)   # disabling is always allowed
-        chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE", pdm), b"\x00", "disable PDM accepted")
+        if _present(dev, "OUTPUT_ENABLE_CONFLICT"):
+            chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE_CONFLICT", last), b"\x00", "last output predicted not to conflict")
+        dev.pset("ROUTE.OUTPUT_ENABLE", b"\x01", last)
+        chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE", last), b"\x01", "last output enabled beside an EQ-worker output")
+        dev.pset("ROUTE.OUTPUT_ENABLE", b"\x00", last)
+        chk.eq(dev.pget("ROUTE.OUTPUT_ENABLE", last), b"\x00", "disable last output accepted")
     finally:
-        # Disable first so no restore step collides with the core 1 interlock.
         for o, raw in enumerate(saved):
-            if raw == b"\x00":
-                dev.pset("ROUTE.OUTPUT_ENABLE", raw, o)
-        for o, raw in enumerate(saved):
-            if raw != b"\x00":
-                dev.pset("ROUTE.OUTPUT_ENABLE", raw, o)
+            dev.pset("ROUTE.OUTPUT_ENABLE", raw, o)
 
 
 # ---- Channel delay and name ----
@@ -357,5 +362,7 @@ def nonfinite_floats_refused(dev, profile, chk):
 def wrong_direction(dev, profile, chk):
     """A SET to OUTPUT_ENABLE_CONFLICT is VC_ERR_DIRECTION."""
     require_page(dev, ROUTE)
+    if not _present(dev, "OUTPUT_ENABLE_CONFLICT"):
+        raise Skip("firmware has no ROUTE.OUTPUT_ENABLE_CONFLICT")
     expect_stall(chk, lambda: dev.pset("ROUTE.OUTPUT_ENABLE_CONFLICT", b"\x01", 0), "VC_ERR_DIRECTION",
                  "SET to a GET-only command")

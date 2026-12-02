@@ -190,7 +190,7 @@ const SiggenCapsHeader *siggen_caps_header(void);
 const SiggenTypeDesc  *siggen_caps_type(uint8_t index);   // NULL if out of range
 
 // ---------------------------------------------------------------------------
-// Pipeline integration (audio_pipeline.c / pdm_generator.c / main.c)
+// Pipeline integration (audio_pipeline.c / core1_worker.c / main.c)
 // ---------------------------------------------------------------------------
 
 // Fast pipeline gate: true while the generator contributes samples

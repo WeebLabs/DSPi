@@ -5,6 +5,7 @@ build that enables it; on a standard build every one answers VC_ERR_UNKNOWN.
 
 import struct
 
+from .. import wire
 from ..framework import Skip, test
 from ..helpers import expect_stall, require_paged
 
@@ -12,7 +13,7 @@ DIAG = 0xF0
 CLOCK_DIAG, LOOPBACK_STATS = 0x10, 0x20
 LOOP_PROF = (0x30, 0x31, 0x32, 0x33, 0x34)
 LP_SECTION, LP_JOB, LP_COMMAND, LP_BG_PACE, LP_RESET = (0xF000 | c for c in LOOP_PROF)
-SLOW_GET = ("STORE.ALL_PARAMS", 6292)   # a handler that always takes measurable time
+SLOW_GET = ("STORE.ALL_PARAMS", wire.BULK_LEN)   # a handler that always takes measurable time
 
 
 def _diag_cmds(dev):

@@ -133,7 +133,7 @@ void spdif_consumed_advance(audio_spdif_instance_t *inst) {
     // Forward-unwrap the DMA read pointer. The address gives the exact
     // remainder modulo one ring. Elapsed time is used only to select how many
     // complete laps occurred, so a flash blackout can span multiple rings
-    // without losing whole laps from the PDM/slot recovery interval.
+    // without losing whole laps from the slot recovery interval.
     uint32_t now = time_us_32();
     uint32_t addr = dma_channel_hw_addr(inst->dma_channel)->read_addr;
     uint32_t delta = (addr - inst->last_read_addr) & (RING_BYTES - 1u);
@@ -308,7 +308,7 @@ void spdif_ring_write(audio_spdif_instance_t *inst, const int32_t *l, const int3
 
     // Recovery needs the fill before THIS block, not the post-write servo
     // snapshot below. If the producer stalls, these `frames` remain real
-    // audio ahead of PDM's first inserted zero; counting them as silence
+    // audio ahead of the first inserted zero; counting them as silence
     // would move the slot timeline by one block. Clamped at 0: frames the
     // reader already passed are lost to this slot whatever the skip.
     inst->recovery_prewrite_fill_frames = fill;

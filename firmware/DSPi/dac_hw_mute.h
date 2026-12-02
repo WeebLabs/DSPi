@@ -71,7 +71,7 @@
 
 /* Default GPIO assigned to a fresh / factory-reset directory.  GPIO 11
  * sits inside the contiguous output-pin neighborhood (SPDIF outs on
- * 6-9, PDM on 10, I²S BCK/LRCLK on 14-15, MCK on 13) but is itself
+ * 6-9, I²S BCK/LRCLK on 14-15, MCK on 13) but is itself
  * unused by any output, so users who route DAC mute through a header
  * pin near the output bus get a sensible default.  The pin only takes
  * effect when the user explicitly sets `enabled=1` via vendor command;

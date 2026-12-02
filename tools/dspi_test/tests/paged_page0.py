@@ -7,6 +7,7 @@ The walk sends raw requests with no retries, so a STALL costs one SETUP and the 
 import usb.core
 
 from ..device import VENDOR_IFACE, ProtocolError
+from .. import wire
 from ..framework import Skip, test
 
 BM_IN_IFACE, BM_OUT_IFACE, BM_IN_DEV, BM_OUT_DEV = 0xC1, 0x41, 0xC0, 0x40
@@ -58,7 +59,7 @@ def _plan():
 
 
 def _state(dev):
-    return dev.pget("STORE.ALL_PARAMS", length=6292), dev.pget("STORE.DIRECTORY", length=7)
+    return dev.pget("STORE.ALL_PARAMS", length=wire.BULK_LEN), dev.pget("STORE.DIRECTORY", length=7)
 
 
 def _label(bm, req, windex, dl):

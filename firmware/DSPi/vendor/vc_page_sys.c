@@ -8,7 +8,7 @@
 #include "config.h"
 #include "build_info.h"
 #include "usb_descriptors.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"
 #include "pico/bootrom.h"
 #include "usb_audio.h"
 #include "audio_pipeline.h"
@@ -17,6 +17,7 @@
 #include "notify.h"
 #include "vc_pins.h"
 #include "pico/audio_spdif.h"
+#include "pico/audio_pwm_multi.h"
 #include "hardware/clocks.h"
 #include "hardware/vreg.h"
 #include "hardware/adc.h"
@@ -254,7 +255,7 @@ static VcResult sys_buffer_stats_get(VcCtx *c) {
     BufferStatsPacket pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.num_spdif = NUM_SPDIF_INSTANCES;
-    pkt.flags = (pdm_enabled ? 0x01 : 0) | (sync_started ? 0x02 : 0);
+    pkt.flags = sync_started ? 0x02 : 0;   // bit 0 retired, always 0
     pkt.sequence = buffer_stats_sequence++;
 
     uint consumer_capacity = SPDIF_CONSUMER_BUFFER_COUNT;
@@ -276,15 +277,6 @@ static VcResult sys_buffer_stats_get(VcCtx *c) {
             pkt.spdif[i].fill_centi_pct = (centi > 65535u) ? 65535u : (uint16_t)centi;
         }
     }
-
-    if (pdm_enabled) {
-        pkt.pdm.dma_fill_pct = pdm_get_dma_fill_pct();
-        pkt.pdm.dma_min_fill_pct = pdm_dma_min_fill_pct;
-        pkt.pdm.dma_max_fill_pct = pdm_dma_max_fill_pct;
-        pkt.pdm.ring_fill_pct = pdm_get_ring_fill_pct();
-        pkt.pdm.ring_min_fill_pct = pdm_ring_min_fill_pct;
-        pkt.pdm.ring_max_fill_pct = pdm_ring_max_fill_pct;
-    }
     vc_reply(c, &pkt, sizeof(pkt));
     return VC_OK;
 }
@@ -296,14 +288,7 @@ static VcResult sys_pipeline_stats_get(VcCtx *c) {
     vc_out_u32(c, 8, output_ring_min_prewrite);
     vc_out_u32(c, 12, input_delivery_worst_gap_us);
     vc_out_u32(c, 16, bg_over_budget_count);
-    return VC_OK;
-}
-
-static VcResult sys_pdm_stats_get(VcCtx *c) {
-    vc_out_u32(c, 0, pdm_ring_overruns);
-    vc_out_u32(c, 4, pdm_ring_underruns);
-    vc_out_u32(c, 8, pdm_dma_overruns);
-    vc_out_u32(c, 12, pdm_dma_underruns);
+    vc_out_u32(c, 20, audio_pwm_get_late_writes());   // cumulative, all PWM slots
     return VC_OK;
 }
 
@@ -332,6 +317,7 @@ static VcResult sys_enter_bootloader_set(VcCtx *c) {
     } else if (c->src == CTRL_SOURCE_UART || c->src == CTRL_SOURCE_I2C) {
         ctrl_reboot_request(c->src);
     } else {
+        output_pwm_ramp_down(0xFF, OUTPUT_PWM_RAMP_TIMEOUT_MS);   // no pop on the PWM outputs
         reset_usb_boot(0, 0);
     }
     return VC_OK;

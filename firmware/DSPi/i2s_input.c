@@ -64,6 +64,7 @@
 #include "pico/stdlib.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
 
 #include "i2s_input.pio.h"
 
@@ -77,7 +78,7 @@
 #define i2s_rx_pio __CONCAT(pio, PICO_SPDIF_RX_PIO)
 
 // First state machine used.  RP2350 has a dedicated PIO block (SMs 0..3 all
-// available); RP2040 shares PIO1 where SM0 is PDM, so the input starts at SM2.
+// available); RP2040 shares PIO1, where the input starts at SM2.
 #if PICO_RP2350
 #define I2S_RX_SM_BASE      0
 #else
@@ -1055,8 +1056,8 @@ void i2s_slave_update_clock_servo(void) {
 
     float actual = long_valid ? meas_hz_long : meas_hz_smooth;
 
-    // Fill reference: first SPDIF-type slot (see section comment). All
-    // SPDIF slots consume in lockstep, so one slot's fill represents them
+    // Fill reference: first SPDIF or PWM slot (see section comment). Both
+    // run on sys_clk in lockstep, so one slot's fill represents them
     // all.  With no SPDIF slot (-1) the long-window rate term alone holds
     // the sys_clk-domain outputs (~0.1 ppm).  Edge-locked I2S output slots
     // follow the external clock directly and need no servo at all.
@@ -1064,7 +1065,9 @@ void i2s_slave_update_clock_servo(void) {
     extern struct audio_spdif_instance *spdif_instance_ptrs[];
     int fill_slot = -1;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (output_types[i] == OUTPUT_TYPE_SPDIF && spdif_instance_ptrs[i]) {
+        if ((output_types[i] == OUTPUT_TYPE_SPDIF && spdif_instance_ptrs[i]) ||
+            (output_types[i] == OUTPUT_TYPE_PWM && pwm_instance_ptrs[i] &&
+             pwm_instance_ptrs[i]->ring && pwm_instance_ptrs[i]->freq)) {
             fill_slot = i;
             break;
         }

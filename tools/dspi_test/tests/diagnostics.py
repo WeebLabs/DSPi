@@ -11,7 +11,7 @@ from ..helpers import buffer_stats, expect_stall
 
 @test("diagnostics")
 def buffer_stats_shape(dev, profile, chk):
-    """SYS.BUFFER_STATS: num_spdif matches the platform; every slot and PDM field is inside its range."""
+    """SYS.BUFFER_STATS: num_spdif matches the platform; every slot field is inside its range, the tail is zero."""
     st = buffer_stats(dev)
     chk.eq(st["num_spdif"], profile.num_spdif, "num_spdif header")
     for i, s in enumerate(st["spdif"]):
@@ -21,8 +21,8 @@ def buffer_stats_shape(dev, profile, chk):
         chk.in_range(s["consumer_fill_pct"], 0, 100, f"spdif[{i}] fill_pct")
         chk.in_range(s["consumer_min_fill_pct"], 0, 100, f"spdif[{i}] min_fill_pct")
         chk.in_range(s["consumer_max_fill_pct"], 0, 100, f"spdif[{i}] max_fill_pct")
-    for name, v in st["pdm"].items():
-        chk.in_range(v, 0, 100, f"pdm {name}")
+    chk.eq(st["flags"] & 1, 0, "flags bit 0 retired")
+    chk.eq(st["reserved"], bytes(8), "reserved tail zero")
 
 
 # --- Volume leveller --------------------------------------------------------

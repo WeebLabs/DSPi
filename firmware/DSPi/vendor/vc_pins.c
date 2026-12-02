@@ -16,21 +16,22 @@
 #include "uart_control.h"
 #include "i2c_control.h"
 #include "control_surfaces.h"
-#include "pdm_generator.h"
 #include "notify.h"
 #include "vc_ctrl.h"            // VcResult codes for the availability status
 #include "config.h"
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
+#include "hardware/pwm.h"
+#include "pico/audio_pwm_multi.h"   // audio_pwm_pin_pair_slice
 
 // Platform defaults for each pin output, in output_pins[] order (same values
 // as the initializer in usb_audio.c). OUTPUT pin SETs map PIN_RESET_TO_DEFAULT through it.
 const uint8_t default_output_pins[NUM_PIN_OUTPUTS] = {
 #if PICO_RP2350
     PICO_AUDIO_SPDIF_PIN, PICO_SPDIF_PIN_2,
-    PICO_SPDIF_PIN_3, PICO_SPDIF_PIN_4, PICO_PDM_PIN
+    PICO_SPDIF_PIN_3, PICO_SPDIF_PIN_4
 #else
-    PICO_AUDIO_SPDIF_PIN, PICO_SPDIF_PIN_2, PICO_PDM_PIN
+    PICO_AUDIO_SPDIF_PIN, PICO_SPDIF_PIN_2
 #endif
 };
 
@@ -95,8 +96,8 @@ bool pin_fn_in_use(const PinState *st, uint8_t fn, uint8_t idx) {
 void pin_config_capture(PinConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     memcpy(cfg->output_pins, output_pins, NUM_PIN_OUTPUTS);
+    memcpy(cfg->output_pins_r, output_pins_r, NUM_PIN_OUTPUTS);
     memcpy(cfg->output_types, output_types, NUM_SPDIF_INSTANCES);
-    cfg->pdm_enabled = matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled ? 1 : 0;
     cfg->input_source = active_input_source;
     cfg->bck_pin[0] = i2s_bck_pin;
     cfg->bck_pin[1] = i2s_bck_pin_slave;
@@ -127,6 +128,7 @@ void pin_config_capture(PinConfig *cfg) {
 void pin_config_defaults(PinConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     memcpy(cfg->output_pins, default_output_pins, NUM_PIN_OUTPUTS);
+    for (uint8_t i = 0; i < NUM_PIN_OUTPUTS; i++) cfg->output_pins_r[i] = DEFAULT_OUTPUT_PIN_R(i);
     cfg->input_source = INPUT_SOURCE_USB;
     cfg->bck_pin[0] = PICO_I2S_BCK_PIN;
     cfg->bck_pin[1] = PICO_I2S_BCK_PIN_SLAVE;
@@ -182,14 +184,12 @@ static uint8_t cfg_clock_pair(const PinConfig *c) {
 
 // The single definition of "in use" for every function a PinConfig carries.
 static bool cfg_in_use(const PinConfig *c, uint8_t fn, uint8_t idx) {
-    // PDM, MCK and the ADAT pair have one instance. Without this, check_started()'s
-    // walk over every index sees them as new at idx 1..3 and clashes them with their
-    // own idx 0 claim, so every enable was refused as PIN_IN_USE.
-    if (idx != 0 && (fn == PIN_FN_PDM || fn == PIN_FN_MCK ||
-                     fn == PIN_FN_ADAT_TX || fn == PIN_FN_ADAT_RX)) return false;
+    // MCK and the ADAT pair have one instance. Without this, check_started()'s walk
+    // over every index sees them as new at idx 1..3 and clashes them with their own idx 0 claim.
+    if (idx != 0 && (fn == PIN_FN_MCK || fn == PIN_FN_ADAT_TX || fn == PIN_FN_ADAT_RX)) return false;
     switch (fn) {
-        case PIN_FN_OUTPUT:   return true;
-        case PIN_FN_PDM:      return c->pdm_enabled != 0;
+        case PIN_FN_OUTPUT:   return idx < NUM_SPDIF_INSTANCES && c->output_types[idx] != OUTPUT_TYPE_PWM;
+        case PIN_FN_PWM_OUT:  return idx < NUM_SPDIF_INSTANCES && c->output_types[idx] == OUTPUT_TYPE_PWM;
         case PIN_FN_I2S_CLK:  return cfg_clocks_run(c) && cfg_clock_pair(c) == idx;
         case PIN_FN_MCK:      return c->mck_enabled != 0;
         case PIN_FN_ADAT_TX:  return c->adat_tx_enabled != 0;
@@ -224,9 +224,18 @@ static void add_fn(PinState *st, const CfgViews *cv,
 // Claims of every function a PinConfig carries, pins from the first view.
 static void add_config_claims(PinState *st, const CfgViews *cv) {
     const PinConfig *a = cv->v[0];
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
-        add_fn(st, cv, PIN_FN_OUTPUT, i, a->output_pins[i], 0xFF);
-    add_fn(st, cv, PIN_FN_PDM, 0, a->output_pins[NUM_PIN_OUTPUTS - 1], 0xFF);
+    // A slot holds its data pin, its PWM pair, or both while a switch between them is
+    // queued; the right pin of a slot not on PWM is a stored preference.
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        bool out_on = in_use_any(cv, PIN_FN_OUTPUT, i);
+        bool pwm_on = in_use_any(cv, PIN_FN_PWM_OUT, i);
+        if (out_on || !pwm_on)
+            pin_state_add(st, a->output_pins[i], PIN_FN_OUTPUT, i, 0,
+                          out_on ? PIN_CLAIM_ACTIVE : PIN_CLAIM_STORED, 0);
+        if (pwm_on) pin_state_add(st, a->output_pins[i], PIN_FN_PWM_OUT, i, 0, PIN_CLAIM_ACTIVE, 0);
+        pin_state_add(st, a->output_pins_r[i], PIN_FN_PWM_OUT, i, 1,
+                      pwm_on ? PIN_CLAIM_ACTIVE : PIN_CLAIM_STORED, 0);
+    }
     for (uint8_t r = 0; r < 2; r++)
         add_fn(st, cv, PIN_FN_I2S_CLK, r, a->bck_pin[r], (uint8_t)(a->bck_pin[r] + 1));
     add_fn(st, cv, PIN_FN_MCK, 0, a->mck_pin, 0xFF);
@@ -262,7 +271,7 @@ static void add_dac_mute_claim(PinState *st) {
 }
 
 // Hardware still driving or listening on a pin its config has let go of: a dormant
-// clock-mode change, an ADAT reroute or a PDM fade-out not yet applied.
+// clock-mode change or an ADAT reroute not yet applied.
 static void add_hw_claims(PinState *st, const PinConfig *live) {
     uint8_t bases[2] = { i2s_outputs_live_bck_pin(), i2s_input_live_bck_pin() };
     for (int k = 0; k < 2; k++) {
@@ -272,8 +281,6 @@ static void add_hw_claims(PinState *st, const PinConfig *live) {
         pin_state_add(st, b, PIN_FN_I2S_CLK, idx, 0, PIN_CLAIM_ACTIVE, 0);
         pin_state_add(st, (uint8_t)(b + 1), PIN_FN_I2S_CLK, idx, 1, PIN_CLAIM_ACTIVE, 0);
     }
-    if (pdm_hw_is_active() && !claim_active_on(st, PIN_FN_PDM, pdm_get_pin()))
-        pin_state_add(st, pdm_get_pin(), PIN_FN_PDM, 0, 0, PIN_CLAIM_ACTIVE, 0);
 #if PICO_RP2350
     uint8_t ah = adat_output_hw_pin();
     if (ah != 0xFF && !claim_active_on(st, PIN_FN_ADAT_TX, ah))
@@ -318,7 +325,7 @@ static uint8_t platform_fn(uint8_t fn, uint8_t idx) {
 #ifdef DSPI_PLATFORM_PINS
     switch (fn) {
         case PIN_FN_OUTPUT:    return DSPI_PIN_FN_OUTPUT;
-        case PIN_FN_PDM:       return DSPI_PIN_FN_PDM;
+        case PIN_FN_PWM_OUT:   return DSPI_PIN_FN_OUTPUT;
         case PIN_FN_I2S_CLK:   return idx ? DSPI_PIN_FN_I2S_CLK_SLAVE : DSPI_PIN_FN_I2S_CLK;
         case PIN_FN_MCK:       return DSPI_PIN_FN_MCK;
         case PIN_FN_ADAT_TX:   return DSPI_PIN_FN_ADAT_OUT;
@@ -388,6 +395,13 @@ static bool request_valid(const PinRequest *rq) {
         case PIN_FN_UART_CTRL:
         case PIN_FN_I2C_CTRL:
             return pair_valid(rq->fn, rq->pin[0], rq->pin[1]);
+        case PIN_FN_PWM_OUT: {
+            // The soft VCXO paces on its slice's wrap; an audio slice there would retune it.
+            if (!single_valid(rq->fn, rq->idx, rq->pin[0]) || !single_valid(rq->fn, rq->idx, rq->pin[1]))
+                return false;
+            int slice = audio_pwm_pin_pair_slice(rq->pin[0], rq->pin[1]);
+            return slice >= 0 && slice != SOFT_VCXO_PWM_SLICE;
+        }
         default:
             return single_valid(rq->fn, rq->idx, rq->pin[0]);
     }
@@ -412,6 +426,9 @@ static bool may_share(uint8_t fn, uint8_t idx, const PinClaim *c) {
 // only one is ever driven, and a pair swap releases the old pair first. Control
 // Surfaces resolves conflicts inside its own family (button sharing, PWM slices).
 static bool same_family(uint8_t fn, uint8_t idx, const PinClaim *c) {
+    // An output slot's data pin and its PWM pair belong to the one slot.
+    bool slot_fn = (fn == PIN_FN_OUTPUT || fn == PIN_FN_PWM_OUT);
+    if (slot_fn && (c->fn == PIN_FN_OUTPUT || c->fn == PIN_FN_PWM_OUT)) return c->idx == idx;
     if (c->fn != fn) return false;
     return fn == PIN_FN_I2S_CLK || fn == PIN_FN_CS || c->idx == idx;
 }
@@ -434,7 +451,38 @@ bool pin_conflicts(const PinState *st, uint8_t fn, uint8_t idx, uint8_t pin) {
         if (same_family(fn, idx, c) || may_share(fn, idx, c)) continue;
         return true;
     }
+    return fn == PIN_FN_PWM_OUT && pin_pwm_slice_conflicts(st, fn, idx, pin);
+}
+
+static bool claim_drives_slice(const PinClaim *c) {
+    if (c->fn == PIN_FN_PWM_OUT) return true;
+    return c->fn == PIN_FN_CS &&
+           (pin_claim_cs_type(c) == CS_TYPE_LED_PWM || pin_claim_cs_type(c) == CS_TYPE_AUX_PWM);
+}
+
+bool pin_pwm_slice_conflicts(const PinState *st, uint8_t fn, uint8_t idx, uint8_t pin) {
+    if (st->overflow) return true;
+    if (pin >= NUM_BANK0_GPIOS) return false;
+    uint slice = pwm_gpio_to_slice_num(pin);
+    for (uint8_t i = 0; i < st->count; i++) {
+        const PinClaim *c = &st->claims[i];
+        if (pin_claim_state(c) != PIN_CLAIM_ACTIVE || !claim_drives_slice(c)) continue;
+        if (c->gpio >= NUM_BANK0_GPIOS || pwm_gpio_to_slice_num(c->gpio) != slice) continue;
+        if (fn == PIN_FN_CS && c->fn == PIN_FN_CS) continue;
+        if (fn == PIN_FN_PWM_OUT && c->fn == PIN_FN_PWM_OUT && c->idx == idx) continue;
+        return true;
+    }
     return false;
+}
+
+uint8_t pin_pwm_partner(uint8_t pin_l, uint8_t pin_r) {
+    if (pin_r != 0xFF && is_valid_gpio_pin(pin_r) && audio_pwm_pin_pair_slice(pin_l, pin_r) >= 0)
+        return pin_r;
+    uint8_t p = (uint8_t)(pin_l ^ 1u);
+    if (is_valid_gpio_pin(p) || pin_l >= pin_gpio_count()) return p;
+    for (uint8_t g = 0; g < pin_gpio_count(); g++)
+        if (is_valid_gpio_pin(g) && audio_pwm_pin_pair_slice(pin_l, g) >= 0) return g;
+    return p;
 }
 
 // The I2C target and the CS display are both I2C blocks: one instance each, even on
@@ -463,10 +511,6 @@ uint8_t pin_check(const PinState *st, const PinRequest *rq, PinCheckMode mode) {
 // Live function status and SET helpers
 // ---------------------------------------------------------------------------
 
-static bool pdm_running(void) {
-    return pdm_enabled || core1_mode == CORE1_MODE_PDM || pdm_hw_is_active();
-}
-
 // The pair the I2S outputs run on now (live or pending type), or 0xFF.
 static uint8_t outputs_clock_pair(void) {
     bool any = false;
@@ -481,7 +525,6 @@ static uint8_t outputs_clock_pair(void) {
 
 uint8_t pin_fn_status(uint8_t fn, uint8_t idx) {
     switch (fn) {
-        case PIN_FN_PDM:     return pdm_running() ? PIN_CONFIG_OUTPUT_ACTIVE : PIN_CONFIG_SUCCESS;
         case PIN_FN_MCK:     return i2s_mck_enabled ? PIN_CONFIG_OUTPUT_ACTIVE : PIN_CONFIG_SUCCESS;
         case PIN_FN_I2S_CLK: return outputs_clock_pair() == idx ? PIN_CONFIG_OUTPUT_ACTIVE
                                                                  : PIN_CONFIG_SUCCESS;
@@ -511,7 +554,7 @@ static PinRequest cfg_request(const PinConfig *c, uint8_t fn, uint8_t idx) {
     PinRequest r = { fn, idx, { 0xFF, 0xFF } };
     switch (fn) {
         case PIN_FN_OUTPUT:   r.pin[0] = c->output_pins[idx]; break;
-        case PIN_FN_PDM:      r.pin[0] = c->output_pins[NUM_PIN_OUTPUTS - 1]; break;
+        case PIN_FN_PWM_OUT:  r.pin[0] = c->output_pins[idx]; r.pin[1] = c->output_pins_r[idx]; break;
         case PIN_FN_I2S_CLK:  r.pin[0] = c->bck_pin[idx]; break;
         case PIN_FN_MCK:      r.pin[0] = c->mck_pin; break;
         case PIN_FN_ADAT_TX:  r.pin[0] = c->adat_tx_pin; break;
@@ -531,8 +574,8 @@ static uint8_t check_started(const PinConfig *before, const PinConfig *pending,
     static PinState st;
     CfgViews cv = { { before, pending, after } };
     build_live_state(&st, &cv);
-    static const uint8_t fns[] = { PIN_FN_PDM, PIN_FN_I2S_CLK, PIN_FN_MCK, PIN_FN_ADAT_TX,
-                                   PIN_FN_ADAT_RX, PIN_FN_SPDIF_RX, PIN_FN_I2S_RX };
+    static const uint8_t fns[] = { PIN_FN_OUTPUT, PIN_FN_PWM_OUT, PIN_FN_I2S_CLK, PIN_FN_MCK,
+                                   PIN_FN_ADAT_TX, PIN_FN_ADAT_RX, PIN_FN_SPDIF_RX, PIN_FN_I2S_RX };
     for (unsigned f = 0; f < sizeof(fns); f++) {
         for (uint8_t idx = 0; idx < PIN_FN_MAX_INDEX; idx++) {
             if (!cfg_in_use(after, fns[f], idx)) continue;
@@ -557,7 +600,6 @@ static uint8_t start_with(void (*edit)(PinConfig *, uint8_t, uint8_t), uint8_t a
 
 static void edit_enable(PinConfig *c, uint8_t fn, uint8_t idx) {
     switch (fn) {
-        case PIN_FN_PDM:      c->pdm_enabled = 1; break;
         case PIN_FN_MCK:      c->mck_enabled = 1; break;
         case PIN_FN_ADAT_TX:  c->adat_tx_enabled = 1; break;
         case PIN_FN_ADAT_RX:  c->adat_rx_enabled = 1; break;
@@ -597,7 +639,6 @@ uint8_t pin_start_check_spdif_rx(uint8_t enabled, uint8_t count) {
 uint8_t pin_start_check_i2s_rx(uint8_t enabled, uint8_t pairs) {
     return start_with(edit_i2s_rx, enabled, pairs);
 }
-uint8_t pin_start_check_pdm(void) { return pin_start_check(PIN_FN_PDM, 0); }
 
 uint8_t pin_start_check_clock(uint8_t clock_pin_mode, uint8_t clock_mode) {
     return start_with(edit_clock, clock_pin_mode, clock_mode);
@@ -618,8 +659,8 @@ typedef struct {
 
 static void set_pin(PinConfig *c, uint8_t fn, uint8_t idx, uint8_t pin) {
     switch (fn) {
+        case PIN_FN_PWM_OUT:  c->output_pins_r[idx] = pin; break;   // the left pin is OUTPUT's
         case PIN_FN_OUTPUT:   c->output_pins[idx] = pin; break;
-        case PIN_FN_PDM:      c->output_pins[NUM_PIN_OUTPUTS - 1] = pin; break;
         case PIN_FN_I2S_CLK:  c->bck_pin[idx] = pin; break;
         case PIN_FN_MCK:      c->mck_pin = pin; break;
         case PIN_FN_ADAT_TX:  c->adat_tx_pin = pin; break;
@@ -634,7 +675,6 @@ static void set_pin(PinConfig *c, uint8_t fn, uint8_t idx, uint8_t pin) {
 static uint8_t default_pin(uint8_t fn, uint8_t idx) {
     switch (fn) {
         case PIN_FN_OUTPUT:   return default_output_pins[idx];
-        case PIN_FN_PDM:      return default_output_pins[NUM_PIN_OUTPUTS - 1];
         case PIN_FN_I2S_CLK:  return idx ? PICO_I2S_BCK_PIN_SLAVE : PICO_I2S_BCK_PIN;
         case PIN_FN_MCK:      return PICO_I2S_MCK_PIN;
 #if PICO_RP2350
@@ -646,9 +686,27 @@ static uint8_t default_pin(uint8_t fn, uint8_t idx) {
     }
 }
 
+// Both pins of a request; a PWM pair moves its left pin too.
+static void set_request(PinConfig *c, const PinRequest *r) {
+    if (r->fn == PIN_FN_PWM_OUT) {
+        c->output_pins[r->idx] = r->pin[0];
+        c->output_pins_r[r->idx] = r->pin[1];
+        return;
+    }
+    set_pin(c, r->fn, r->idx, r->pin[0]);
+}
+
+static PinRequest default_request(uint8_t fn, uint8_t idx) {
+    PinRequest r = { fn, idx, { default_pin(fn, idx), 0xFF } };
+    if (fn == PIN_FN_PWM_OUT) {
+        r.pin[0] = default_output_pins[idx];
+        r.pin[1] = DEFAULT_OUTPUT_PIN_R(idx);
+    }
+    return r;
+}
+
 static void force_off(PinConfig *c, uint8_t fn, uint8_t idx) {
     switch (fn) {
-        case PIN_FN_PDM:      c->pdm_enabled = 0; break;
         case PIN_FN_MCK:      c->mck_enabled = 0; break;
         case PIN_FN_ADAT_TX:  c->adat_tx_enabled = 0; break;
         case PIN_FN_ADAT_RX:  c->adat_rx_enabled = 0; break;
@@ -681,6 +739,15 @@ static void store_only(Vctx *v, uint8_t fn, uint8_t idx) {
     PinRequest r = cfg_request(v->cfg, fn, idx);
     if (r.pin[0] == 0xFF && (fn == PIN_FN_ADAT_RX || fn == PIN_FN_DAC_MUTE)) return;   // unset
     if (pin_check(&v->st, &r, PIN_CHECK_STORE) == PIN_CONFIG_SUCCESS) return;
+    if (fn == PIN_FN_PWM_OUT) {
+        // The slot's data pin stays; only its stored right pin follows it.
+        uint8_t p = pin_pwm_partner(r.pin[0], r.pin[1]);
+        if (p != r.pin[1]) {
+            v->cfg->output_pins_r[idx] = p;
+            note(v, fn);
+        }
+        return;
+    }
     set_pin(v->cfg, fn, idx, default_pin(fn, idx));
     note(v, fn);
 }
@@ -690,11 +757,10 @@ static void store_only(Vctx *v, uint8_t fn, uint8_t idx) {
 static bool claim_no_off(Vctx *v, uint8_t fn, uint8_t idx) {
     if (try_claim(v, fn, idx) == PIN_CONFIG_SUCCESS) { accept(v, fn, idx); return true; }
     if (!(v->flags & PIN_VALIDATE_FIXED_PINS)) {
-        PinRequest base = cfg_request(v->base, fn, idx);
-        uint8_t cands[2] = { default_pin(fn, idx), base.pin[0] };
+        PinRequest cands[2] = { default_request(fn, idx), cfg_request(v->base, fn, idx) };
         for (int k = 0; k < 2; k++) {
-            if (cands[k] == 0xFF) continue;
-            set_pin(v->cfg, fn, idx, cands[k]);
+            if (cands[k].pin[0] == 0xFF) continue;
+            set_request(v->cfg, &cands[k]);
             if (try_claim(v, fn, idx) == PIN_CONFIG_SUCCESS) {
                 note(v, fn);
                 accept(v, fn, idx);
@@ -819,8 +885,10 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
         note(&v, PIN_FN_ADAT_RX);
     }
 
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) unit(&v, PIN_FN_OUTPUT, i, false);
-    unit(&v, PIN_FN_PDM, 0, true);
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        unit(&v, PIN_FN_OUTPUT, i, false);
+        unit(&v, PIN_FN_PWM_OUT, i, false);
+    }
     unit(&v, PIN_FN_SPDIF_RX, 0, !input_kept(&v, PIN_FN_SPDIF_RX, 0));
     unit(&v, PIN_FN_MCK, 0, true);
     // Kept S/PDIF inputs are a prefix and claim before I2S, which can switch off; the rest
@@ -839,12 +907,10 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
 
     if (v.abandon) {
         // The base is consistent by construction: the live config, or the factory set.
-        // PDM's enable is a routing setting, so it only ever drops to the base state.
         PinConfig proposed = *cfg;
         *cfg = *base;
         cfg->has_dac_mute = proposed.has_dac_mute;
-        cfg->pdm_enabled = proposed.pdm_enabled && base->pdm_enabled;
-        res->substituted = (uint16_t)(((1u << PIN_FN_COUNT) - 1u) & ~1u);
+        res->substituted = (uint16_t)(((1u << PIN_FN_COUNT) - 1u) & ~PIN_FN_UNUSED_MASK);
         // The factory pin set serves any source, so a boot keeps the stored one.
         if (flags & PIN_VALIDATE_BOOT) {
             cfg->input_source = proposed.input_source;
@@ -852,7 +918,6 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
             if (!pin_config_source_ok(cfg)) cfg->input_source = INPUT_SOURCE_USB;
         }
         res->source_reverted = (proposed.input_source != cfg->input_source);
-        res->pdm_disabled = (proposed.pdm_enabled && !cfg->pdm_enabled);
         return;
     }
     // A proposed source whose block a clash switched off or cut reverts to the base one.
@@ -860,7 +925,6 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
         cfg->input_source = (flags & PIN_VALIDATE_BOOT) ? INPUT_SOURCE_USB : base->input_source;
         res->source_reverted = true;
     }
-    res->pdm_disabled = (res->substituted & (1u << PIN_FN_PDM)) && cfg->pdm_enabled == 0;
 }
 
 // Globals and deferred flags only: the hardware follows in the caller's pipeline-reset
@@ -871,6 +935,7 @@ void pin_config_install(const PinConfig *c) {
     const uint8_t old_eff_bck = i2s_effective_bck_pin();
 
     memcpy(output_pins, c->output_pins, NUM_PIN_OUTPUTS);
+    memcpy(output_pins_r, c->output_pins_r, NUM_PIN_OUTPUTS);
     memcpy(output_types, c->output_types, NUM_SPDIF_INSTANCES);
 
     for (uint8_t i = 0; i < SPDIF_RX_NUM_INPUTS; i++) {
@@ -915,13 +980,9 @@ void pin_restore_apply(PinConfig *cfg, uint8_t flags, PinValidateResult *res) {
     PinConfig base;
     if (flags & PIN_VALIDATE_BOOT) pin_config_defaults(&base);
     else                           pin_config_capture(&base);
-    // The caller has already written the restored matrix, so the base PDM state comes
-    // from the running device instead.
-    if (!(flags & PIN_VALIDATE_BOOT)) base.pdm_enabled = pdm_running() ? 1 : 0;
     base.has_dac_mute = cfg->has_dac_mute;
     pin_config_validate(cfg, &base, flags, res);
     pin_config_install(cfg);
-    if (res->pdm_disabled) matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled = 0;
     if (res->source_reverted) input_source_change_pending = false;
     // A queued switch to an input this restore switched off is dropped here, not later.
     if (input_source_change_pending && !input_source_selectable(pending_input_source))
@@ -1013,6 +1074,24 @@ void pin_avail(uint8_t fn, uint8_t idx, PinAvail *a) {
         }
         return;
     }
+    if (fn == PIN_FN_PWM_OUT) {
+        // Either pin of a pair may be left or right, so both roles carry the same masks.
+        a->groups = 1;
+        a->roles = 2;
+        for (uint8_t g = 0; g < n; g++) {
+            PinRequest rq = { fn, idx, { g, pin_pwm_partner(g, 0xFF) } };
+            if (!request_valid(&rq)) continue;
+            uint64_t bit = (uint64_t)1 << g;
+            a->valid[0][0] |= bit;
+            a->valid[0][1] |= bit;
+            // Free only when the implied partner is free too: the pair claims both.
+            if (pin_check(st, &rq, PIN_CHECK_CLAIM) == PIN_CONFIG_SUCCESS) {
+                a->free[0][0] |= bit;
+                a->free[0][1] |= bit;
+            }
+        }
+        return;
+    }
     a->groups = 1;
     a->roles = 1;
     for (uint8_t g = 0; g < n; g++) {
@@ -1067,9 +1146,9 @@ static uint32_t state_hash(const PinState *st) {
     for (uint16_t i = 0; i < (uint16_t)st->count * sizeof(PinClaim); i++) h = (h ^ p[i]) * 16777619u;
     h = (h ^ st->count) * 16777619u;
     h = (h ^ (st->overflow ? 1u : 0u)) * 16777619u;
-    uint8_t status[4] = { pin_fn_status(PIN_FN_PDM, 0), pin_fn_status(PIN_FN_MCK, 0),
+    uint8_t status[3] = { pin_fn_status(PIN_FN_MCK, 0),
                           pin_fn_status(PIN_FN_I2S_CLK, 0), pin_fn_status(PIN_FN_I2S_CLK, 1) };
-    for (int i = 0; i < 4; i++) h = (h ^ status[i]) * 16777619u;
+    for (int i = 0; i < 3; i++) h = (h ^ status[i]) * 16777619u;
     return h;
 }
 

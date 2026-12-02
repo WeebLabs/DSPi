@@ -16,8 +16,8 @@ PLATFORM_NAMES = {0: "RP2040", 1: "RP2350"}
 # Documented factory pin defaults per platform (used ONLY to verify a
 # factory-reset; live tests always read current pins via OUTPUT.PIN).
 DEFAULT_OUTPUT_PINS = {
-    1: [6, 7, 8, 9, 10],   # RP2350: SPDIF1-4 + PDM
-    0: [6, 7, 8],          # RP2040: SPDIF1-2 + PDM
+    1: [6, 7, 8, 9],       # RP2350: SPDIF1-4
+    0: [6, 7],             # RP2040: SPDIF1-2
 }
 DEFAULT_SPDIF_RX_PIN = 5
 DEFAULT_I2S_BCK_PIN = 14
@@ -107,7 +107,7 @@ def build_profile(dev: DspiDevice) -> PlatformProfile:
     try:
         num_spdif = dev.pget("SYS.BUFFER_STATS", length=44)[0]
     except Stall:
-        num_spdif = 4 if num_output_channels >= 9 else 2
+        num_spdif = 4 if num_output_channels >= 8 else 2
 
     band_ceiling = _probe_band_ceiling(dev, 0)
     chan_ceiling = _probe_channel_ceiling(dev)
@@ -124,7 +124,7 @@ def build_profile(dev: DspiDevice) -> PlatformProfile:
         num_channels=num_channels,
         num_input_channels=num_input_channels,
         num_spdif=num_spdif,
-        num_pin_outputs=num_spdif + 1,
+        num_pin_outputs=num_spdif,
         max_bands=max_bands,
         band_ceiling=band_ceiling,
         wire_format_version=fmt_ver,

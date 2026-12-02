@@ -159,7 +159,7 @@ int main(void) {
         for (float fc = 40; fc <= 160; fc += 40)
             for (float drive = 0; drive <= 18; drive += 9)
                 for (float ch = 0; ch <= 100; ch += 50) {
-                    PsybassConfig cfg = { true, fc, 0.0f, drive, ch, -6.0f, 0x1FF };
+                    PsybassConfig cfg = { true, fc, 0.0f, drive, ch, -6.0f, 0xFF };
                     PsybassCoeffs c; psybass_compute_coefficients(&c, &cfg, rates[ri]);
                     snprintf(tag, sizeof tag, "rate %.0f fc %.0f drive %.0f char %.0f", rates[ri], fc, drive, ch);
                     test_psybass(&c, tag);

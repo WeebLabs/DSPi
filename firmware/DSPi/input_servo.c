@@ -2,11 +2,11 @@
  * input_servo.c; shared clock servo for externally clocked inputs
  *
  * Actuates the soft VCXO (system PLL trim, soft_vcxo.c) instead of output
- * PIO dividers: every output clock (SPDIF/I2S/ADAT TX, MCK, PDM) derives
+ * PIO dividers: every output clock (SPDIF/I2S/ADAT TX, MCK) derives
  * from sys_clk, so one ppm command tracks them all and inter-slot
- * alignment is preserved by construction. The old divider servo could not
- * touch PDM at all and had a ~156 ppm control quantum (one 16.8 divider
- * LSB at 48 kHz); the VCXO quantum is a single ~3.8 ns phase nudge.
+ * alignment is preserved by construction. A divider servo has a ~156 ppm
+ * control quantum (one 16.8 divider LSB at 48 kHz); the VCXO quantum is a
+ * single ~3.8 ns phase nudge.
  *
  * Two control terms, mirroring the USB feedback servo:
  *   Loop A: ppm feed-forward from the measured input rate, computed

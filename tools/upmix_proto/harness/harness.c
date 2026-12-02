@@ -153,7 +153,7 @@ static int runs(uint8_t n) {
 static int reason_of(uint8_t n) {
     UpmixStatus st;
 #ifdef UPMIX_TRIM_MIN_Q1
-    upmix_get_status(&st, n, 0x1FF);   /* routing builds also take the output enables */
+    upmix_get_status(&st, n, 0xFF);   /* routing builds also take the output enables */
 #else
     upmix_get_status(&st, n);
 #endif
@@ -750,13 +750,13 @@ int h_migrate_check(void) {
               upmix_profiles[1].back_offset_ms == UPMIX_DEFAULT_BACK_OFFSET, "codec: non-finite floats decode to the defaults");
     upmix_profile_defaults(&upmix_profiles[1]);
 
-    /* Order independence, the PDM output (index 8), NaN gains, 0.5 dB rounding. */
+    /* Order independence, the last output (index 7), NaN gains, 0.5 dB rounding. */
     memset(xp, 0, sizeof(xp));
-    mg_xp(xp, 2, 1, -9.0f, 0); mg_xp(xp, 2, 0, -2.0f, 1); mg_xp(xp, 2, 8, -5.0f, 0);
+    mg_xp(xp, 2, 1, -9.0f, 0); mg_xp(xp, 2, 0, -2.0f, 1); mg_xp(xp, 2, 7, -5.0f, 0);
     mg_xp(xp, 3, 2, NAN, 0); mg_xp(xp, 4, 3, 0.75f, 0); mg_xp(xp, 0, 4, 0.25f, 0);
-    upmix_routes_from_v1(rt, xp, 0x1FF);
-    mg_expect(rt[2].out_mask == 0x103 && rt[2].trim_q1 == -4 && rt[2].flags == UPMIX_ROUTE_INVERT,
-              "largest gain wins wherever it sits; the PDM output is routed");
+    upmix_routes_from_v1(rt, xp, 0xFF);
+    mg_expect(rt[2].out_mask == 0x83 && rt[2].trim_q1 == -4 && rt[2].flags == UPMIX_ROUTE_INVERT,
+              "largest gain wins wherever it sits; the last output is routed");
     mg_expect(!rt[3].out_mask, "a NaN gain counts as absent");
     mg_expect(rt[4].trim_q1 == 2 && rt[0].trim_q1 == 0, "0.75 dB rounds to 1 dB, 0.25 dB to 0 dB");
     return mg_fail;

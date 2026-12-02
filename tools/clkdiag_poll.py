@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Poll DIAG.CLOCK_DIAG at 1 Hz, print CLKDIAG lines and append raw hex plus decoded lines to
 ./clkdiag.log. Needs a -DDSPI_CLOCK_DIAG=ON build and pyusb. Decodes ClockDiagPacket versions 1
-and 2 from firmware/DSPi/clock_diag.h. Usage: python3 clkdiag_poll.py [seconds] (default 130)
+to 3 from firmware/DSPi/clock_diag.h. Usage: python3 clkdiag_poll.py [seconds] (default 130)
 """
 import os, sys, time, struct
 import usb.core
@@ -11,7 +11,8 @@ BM_VENDOR_IN = 0xC1          # device -> host, vendor, interface
 SYS_PAGE, DIAG_PAGE = 0x01, 0xF0
 CMD_PROTOCOL_INFO, CMD_PAGE_COMMANDS, CMD_LAST_RESULT = 0x10, 0x12, 0x14
 CMD_CLOCK_DIAG = 0x10        # DIAG.CLOCK_DIAG, absent unless built with DSPI_CLOCK_DIAG
-DECODER_VERSION = 2          # newest ClockDiagPacket.version decoded here
+DECODER_VERSION = 3          # newest ClockDiagPacket.version decoded here
+OLD_SUB_BLOCK = 12           # retired 12-byte block after the slot arrays, reserved or absent
 NOM_SYS_HZ = 307_200_000     # soft-VCXO nominal sys_clk, both platforms
 VC_NAMES = {0x10: "VC_ERR_UNKNOWN", 0x11: "VC_ERR_DIRECTION", 0x13: "VC_ERR_ADDRESS",
             0x16: "VC_ERR_BLOCKED", 0x17: "VC_ERR_BUSY"}
@@ -91,11 +92,13 @@ def decode(buf):
     (d["servo_ticks"],) = u("I")
     d["slot_fill"]     = list(u(f"{N}B"))
     d["slot_min_fill"] = list(u(f"{N}B"))
-    d["slot_is_i2s"]   = list(u(f"{N}B"))
+    d["slot_type"]     = list(u(f"{N}B"))   # OUTPUT_TYPE_*
     d["slot_starv"]    = list(u(f"{N}I"))
     d["slot_dwc"]      = list(u(f"{N}I"))
-    (d["pdm_enabled"], d["pdm_ring_fill"], d["pdm_ring_min"], d["pdm_dma_fill"]) = u("BBBB")
-    (d["pdm_ring_ur"], d["pdm_dma_ur"]) = u("II")
+    # The block is skipped when the packet still carries it, judged by the bytes left.
+    tail = 28 + (48 if d["version"] >= 2 else 0)
+    if len(b) - o == tail + OLD_SUB_BLOCK or (len(b) - o != tail and d["version"] <= 2):
+        o += OLD_SUB_BLOCK
     (d["in_src"], d["in_state"], d["in_lock"], d["in_loss"]) = u("BBBB")
     (d["in_rate"], d["in_parity"]) = u("II")
     (d["in_fifo_pct"],) = u("H")
@@ -113,6 +116,7 @@ def decode(buf):
 def hz_ppm(hz):
     return (hz - NOM_SYS_HZ) / (NOM_SYS_HZ / 1e6)
 
+SLOT_TYPE = {0: "spd", 1: "i2s", 2: "pwm"}
 STATE = {0: "INACTIVE", 1: "ACQUIRING", 2: "LOCKED", 3: "RELOCKING"}
 
 def fmt_block(t, d):
@@ -132,14 +136,9 @@ def fmt_block(t, d):
              f"tot={d['servo_tot']/100:+.2f}[{d['servo_min']/100:+.2f}..{d['servo_max']/100:+.2f}] "
              f"int={d['servo_int']/100:+.2f} ferr={d['servo_ferr']} slot={d['servo_slot']} ticks={d['servo_ticks']}")
     slots = " ".join(
-        f"s{i}={'i2s' if d['slot_is_i2s'][i] else 'spd'} {d['slot_fill'][i]}/min{d['slot_min_fill'][i]} "
+        f"s{i}={SLOT_TYPE.get(d['slot_type'][i], '?')} {d['slot_fill'][i]}/min{d['slot_min_fill'][i]} "
         f"starv={d['slot_starv'][i]} dwc={d['slot_dwc'][i]}" for i in range(N))
     L.append(f"CLKDIAG slots: {slots}")
-    if d["pdm_enabled"]:
-        L.append(f"CLKDIAG pdm: ringfill={d['pdm_ring_fill']}/min{d['pdm_ring_min']} "
-                 f"dmafill={d['pdm_dma_fill']} ringur={d['pdm_ring_ur']} dmaur={d['pdm_dma_ur']}")
-    else:
-        L.append("CLKDIAG pdm: (disabled)")
     L.append(f"CLKDIAG input: src={d['in_src']} st={d['in_state']}({STATE.get(d['in_state'],'?')}) "
              f"rate={d['in_rate']} lk={d['in_lock']} ls={d['in_loss']} par={d['in_parity']} "
              f"fifo={d['in_fifo_pct']}% hzL={d['in_hz_long_mhz']/1000:.3f} "

@@ -5,7 +5,7 @@
 #include "hardware/clocks.h"
 
 // 16.8 divider for a 256*Fs PIO clock, rounded to nearest.  Every audio
-// output clock (SPDIF, ADAT, I2S BCK, MCK, PDM) and the input servo's
+// output clock (SPDIF, ADAT, I2S BCK, MCK) and the input servo's
 // feed-forward reference must derive from this value by exact power-of-two
 // scaling: independent rounding gives clocks different ppm errors, and a
 // common sys_clk trim (soft VCXO) cannot correct a divider ratio error.

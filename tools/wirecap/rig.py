@@ -153,6 +153,6 @@ def snapshot(d: DspiDevice) -> dict:
     s = {n: d.pget(n).hex() for n in SNAPSHOT_SCALARS}
     s["types"] = [d.pget("OUTPUT.TYPE", i)[0] for i in range(4)]
     s["bck0"] = d.pget("CLOCK.I2S_BCK_PIN", 0)[0]
-    s["out_enable"] = [d.pget("ROUTE.OUTPUT_ENABLE", o)[0] for o in range(9)]
+    s["out_enable"] = [d.pget("ROUTE.OUTPUT_ENABLE", o)[0] for o in range(d.pget("SYS.PLATFORM")[3])]
     s["rate"] = telemetry.sample_rate(d)
     return s

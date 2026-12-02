@@ -9,11 +9,13 @@ import struct
 import time
 
 from ..framework import test
-from ..helpers import (TYPE_I2S, TYPE_SPDIF, busy_gpios, expect_result, expect_stall, free_gpio, gpio_owners,
-                       held_by_others, invalid_gpios, poll_type, sample_rate, set_type, settle, wait_for)
+from ..helpers import (LAT_FLAG_AVAILABLE, LAT_FLAG_NOT_PWM, LAT_FLAG_STREAM_ONLY, TYPE_I2S, TYPE_PWM, TYPE_SPDIF,
+                       any_slot_pwm, pwm_capable, busy_gpios, expect_result, expect_stall, free_gpio, gpio_owners,
+                       has_command, held_by_others, invalid_gpios, poll_type, sample_rate, set_type, settle, try_set,
+                       wait_for)
 from ..profile import MAX_GPIO
 
-CORE1_IDLE, CORE1_PDM, CORE1_EQ_WORKER = 0, 1, 2
+CORE1_IDLE, CORE1_EQ_WORKER = 0, 2   # 1 is retired
 
 
 def _enables(dev, n):
@@ -21,7 +23,6 @@ def _enables(dev, n):
 
 
 def _set_enables(dev, states):
-    # Disable first: an enable that meets the other core 1 mode is VC_ERR_STATE.
     for i, v in enumerate(states):
         if not v:
             dev.pset_u8("ROUTE.OUTPUT_ENABLE", 0, i)
@@ -50,36 +51,26 @@ def output_enable_roundtrip(dev, profile, chk):
 
 
 @test("outputs", mutating=True)
-def core1_mode_and_conflict_interlock(dev, profile, chk):
-    """SYS.CORE1_MODE follows the enables; PDM (last output) and the EQ-worker outputs (from 2) exclude each other."""
+def core1_mode_follows_enables(dev, profile, chk):
+    """SYS.CORE1_MODE is IDLE with only outputs 0/1 on, EQ_WORKER once any output from 2 is on; no enable is refused."""
     n = profile.num_output_channels
-    pdm, eq_out = n - 1, 2
     saved = _enables(dev, n)
     mode = lambda: dev.pget_u8("SYS.CORE1_MODE")  # noqa: E731
-    conflict = lambda o: dev.pget_u8("ROUTE.OUTPUT_ENABLE_CONFLICT", o)  # noqa: E731
     try:
         for i in range(2, n):
             dev.pset_u8("ROUTE.OUTPUT_ENABLE", 0, i)
         chk.eq(mode(), CORE1_IDLE, "mode IDLE when only 0/1 active")
-
-        dev.pset_u8("ROUTE.OUTPUT_ENABLE", 1, eq_out)
-        chk.eq(mode(), CORE1_EQ_WORKER, "mode EQ_WORKER after enabling out2")
-        chk.eq(conflict(pdm), 1, "OUTPUT_ENABLE_CONFLICT predicts the PDM conflict")
-        chk.eq(conflict(3), 0, "no conflict between EQ-worker outputs")
-        expect_stall(chk, lambda: dev.pset_u8("ROUTE.OUTPUT_ENABLE", 1, pdm), "VC_ERR_STATE",
-                     "PDM enable refused by the interlock")
-        chk.eq(dev.pget_u8("ROUTE.OUTPUT_ENABLE", pdm), 0, "PDM still disabled")
-
         for i in range(2, n):
-            dev.pset_u8("ROUTE.OUTPUT_ENABLE", 0, i)
-        dev.pset_u8("ROUTE.OUTPUT_ENABLE", 1, pdm)
-        chk.eq(mode(), CORE1_PDM, "mode PDM after enabling PDM")
-        chk.eq(conflict(eq_out), 1, "OUTPUT_ENABLE_CONFLICT predicts the EQ conflict while PDM is on")
-        expect_stall(chk, lambda: dev.pset_u8("ROUTE.OUTPUT_ENABLE", 1, eq_out), "VC_ERR_STATE",
-                     "EQ-worker enable refused by the interlock")
-        chk.eq(dev.pget_u8("ROUTE.OUTPUT_ENABLE", eq_out), 0, "EQ-worker output still disabled")
-        expect_stall(chk, lambda: dev.pget("ROUTE.OUTPUT_ENABLE_CONFLICT", n, 1), "VC_ERR_ADDRESS",
-                     "conflict query past the last output")
+            expect_result(chk, lambda: dev.pset_u8("ROUTE.OUTPUT_ENABLE", 1, i), "VC_OK", f"enable out{i}")
+            chk.eq(dev.pget_u8("ROUTE.OUTPUT_ENABLE", i), 1, f"out{i} enabled")
+            chk.eq(mode(), CORE1_EQ_WORKER, f"mode EQ_WORKER with out2..out{i} on")
+        try:
+            has_conflict = has_command(dev, "ROUTE.OUTPUT_ENABLE_CONFLICT", "GET")
+        except KeyError:
+            has_conflict = False
+        if has_conflict:
+            chk.eq([dev.pget_u8("ROUTE.OUTPUT_ENABLE_CONFLICT", o) for o in range(n)], [0] * n,
+                   "OUTPUT_ENABLE_CONFLICT predicts no conflict on any output")
     finally:
         _set_enables(dev, saved)
 
@@ -152,6 +143,43 @@ def output_type_switch_roundtrip(dev, profile, chk):
         chk.ok(set_type(dev, 0, orig), "slot0 type restored")
 
 
+@test("outputs", mutating=True)
+def output_pwm_switch_and_level(dev, profile, chk):
+    """OUTPUT.TYPE 2: slot 0 to PWM and back with its stored right pin, and a PWM_LEVEL round trip.
+    Skipped while a NOT_PWM latency is selected (the switch is refused) or the pair is held elsewhere."""
+    if not pwm_capable(dev):
+        chk.note("no PWM output on this build")
+        return
+    orig_type, orig_level = dev.pget_u8("OUTPUT.TYPE", 0), dev.pget_u8("OUTPUT.PWM_LEVEL", 0)
+    pins = (dev.pget_u8("OUTPUT.PIN", 0), dev.pget_u8("OUTPUT.PIN_R", 0))
+    level = lambda: dev.pget_u8("OUTPUT.PWM_LEVEL", 0)  # noqa: E731
+    try:
+        nxt = (orig_level + 1) % 3
+        chk.eq(try_set(dev, "OUTPUT.PWM_LEVEL", bytes([nxt]), 0), "VC_OK", f"level -> {nxt}")
+        chk.eq(level(), nxt, "a queued level reads back at once")
+        settle(dev)
+        if orig_type == TYPE_PWM:
+            return
+        if dev.pget("OUTPUT.LATENCY_STATUS", length=12)[0] in (1, 2, 3):
+            chk.note("a NOT_PWM latency option is selected; type switch not tried")
+            return
+        if held_by_others(gpio_owners(dev, profile), pins, "output0"):
+            chk.note(f"PWM pair {pins} held by another function; type switch not tried")
+            return
+        expect_result(chk, lambda: dev.pset_u8("OUTPUT.TYPE", TYPE_PWM, 0), "VC_OK", "switch slot0 -> PWM")
+        chk.ok(poll_type(dev, 0, TYPE_PWM), "slot0 type became PWM (deferred)")
+        chk.ok(dev.is_alive(), "device responsive after the PWM switch")
+        for opt in (1, 2, 3):
+            expect_stall(chk, lambda: dev.pset_u8("OUTPUT.LATENCY", opt), "VC_ERR_STATE",
+                         f"latency option {opt} refused while slot0 is PWM")
+    finally:
+        if dev.pget_u8("OUTPUT.TYPE", 0) != orig_type:
+            chk.ok(set_type(dev, 0, orig_type), "slot0 type restored")
+        dev.pset_u8("OUTPUT.PWM_LEVEL", orig_level, 0)
+        settle(dev)
+        chk.eq(level(), orig_level, "PWM level restored")
+
+
 # --- I2S BCK / MCK ----------------------------------------------------------
 
 @test("outputs", mutating=True)
@@ -217,8 +245,8 @@ def mck_enable_and_multiplier(dev, profile, chk):
 
 # --- Output latency ---------------------------------------------------------
 
-LAT_LOW, LAT_2MS, LAT_4MS = 1, 3, 5
-LAT_STREAM_ONLY, LAT_AVAILABLE = 0x01, 0x80
+LAT_LOW, LAT_2MS, LAT_3MS, LAT_4MS = 1, 3, 4, 5
+LAT_STREAM_ONLY, LAT_NOT_PWM, LAT_AVAILABLE = LAT_FLAG_STREAM_ONLY, LAT_FLAG_NOT_PWM, LAT_FLAG_AVAILABLE
 
 
 def _latency(dev):
@@ -260,16 +288,25 @@ def output_latency_get(dev, profile, chk):
         for o in opts:
             if o["flags"] & LAT_STREAM_ONLY:
                 chk.ok(not o["flags"] & LAT_AVAILABLE, f"option {o['id']} unavailable on USB")
+    if pwm_capable(dev) and any_slot_pwm(dev, profile):   # a PWM slot runs NOT_PWM options as 3 ms
+        for o in opts:
+            if o["flags"] & LAT_NOT_PWM:
+                chk.ok(not o["flags"] & LAT_AVAILABLE, f"option {o['id']} unavailable while a slot is PWM")
 
 
 @test("outputs", mutating=True, flash=3)
 def output_latency_roundtrip(dev, profile, chk):
     """OUTPUT.LATENCY applies options, falls back on USB, and refuses unknown IDs with VC_ERR_VALUE (flash)."""
     orig = _latency(dev)["requested"]
+    pwm_live = pwm_capable(dev) and any_slot_pwm(dev, profile)
+    base = LAT_3MS if pwm_live else LAT_2MS   # 2 ms is NOT_PWM, refused while a slot is PWM
     try:
-        st = _set_latency(dev, LAT_2MS)
-        chk.eq((st["requested"], st["effective"]), (LAT_2MS, LAT_2MS), "2 ms applied")
-        if dev.pget_u8("INPUT.SOURCE") == 0:
+        st = _set_latency(dev, base)
+        chk.eq((st["requested"], st["effective"]), (base, base), f"option {base} applied")
+        if pwm_live:
+            expect_stall(chk, lambda: dev.pset_u8("OUTPUT.LATENCY", LAT_LOW), "VC_ERR_STATE",
+                         "low latency refused while a slot is PWM")
+        elif dev.pget_u8("INPUT.SOURCE") == 0:
             st = _set_latency(dev, LAT_LOW)
             chk.eq((st["requested"], st["effective"]), (LAT_LOW, LAT_2MS),
                    "low latency on USB stores the request and runs 2 ms")

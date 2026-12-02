@@ -24,7 +24,7 @@ Porting a host comes down to seven changes.
 4. **Turn write-as-reads into writes.** 34 old commands changed state through an IN transfer and answered a status byte. They are now ordinary SETs, and an action with no value is a SET with no payload.
 5. **Treat a STALL as a refusal.** A rejected request now fails explicitly. On USB it STALLs, and `SYS.LAST_RESULT` says why. On UART and I2C the status byte carries the reason.
 6. **Re-check every reply length.** Most replies kept their 1.1.6 bytes exactly. A few changed or split. Section 7 lists every reply length and says which ones changed.
-7. **Regenerate the bulk struct.** `WireBulkParams` grew from version 32 and 6136 bytes to version 36 and 6284 bytes. A bulk SET must match the version and length exactly (section 9).
+7. **Regenerate the bulk struct.** `WireBulkParams` changed from version 32 and 6136 bytes to version 38 and 5920 bytes, and most section offsets moved. A bulk SET must match the version and length exactly (section 9).
 
 What did not change is just as important. The notification packets and endpoint, the USB audio class, the descriptors, the VID and PID, the interface numbers and the UART and I2C frame formats are all the same as in 1.1.6.
 
@@ -58,7 +58,7 @@ The host appendices in section 13 cover the ESP32 front panel, DSPi Console for 
 - **Actions are zero-length SETs.** A request that does something, such as loading a preset or clearing clip flags, is a SET with `wLength` 0. Reads never change anything.
 - **Failure is explicit.** A refused request STALLs on USB and returns a result code on UART and I2C. 1.1.6 accepted most bad writes silently and changed nothing. 1.1.7 tells you.
 - **Discovery.** The device reports its pages, page revisions and the commands each page implements. A host decides whether a feature exists by asking the device, not by comparing firmware versions.
-- **The bulk blob grew.** `WireBulkParams` is format version 36, 6284 bytes, the same on both platforms. The 1.1.6 sections keep their offsets; a 116-byte upmixer section and a 32-byte spatializer section are appended. A bulk SET must match the version and length exactly, so regenerate the struct (section 9).
+- **The bulk blob changed.** `WireBulkParams` is format version 38, 5920 bytes, the same on both platforms. The removed PDM sub output shrank every channel-, output- and pin-sized array by one entry, so most offsets moved, and new sections were appended. A bulk SET must match the version and length exactly, so regenerate the struct (section 9).
 
 ### 2.2 What did not change
 
@@ -265,7 +265,7 @@ On UART and I2C the same procedure applies. Old firmware answers the probe with 
 | 0 | u8 | Platform: 0 RP2040, 1 RP2350 |
 | 1 | u8 | Firmware major |
 | 2 | u8 | `(minor << 4) \| patch`, a legacy packed form |
-| 3 | u8 | Number of outputs: 5 on RP2040, 9 on RP2350 |
+| 3 | u8 | Number of outputs: 4 on RP2040, 8 on RP2350 (5 and 9 in 1.1.6, which had a PDM sub output) |
 | 4 | u8 | Firmware minor |
 | 5 | u8 | Firmware patch |
 | 6 | u8 | Beta number, 0 for a final release |
@@ -411,7 +411,7 @@ So read it straight after the STALL you want to explain, and check that the comm
 | `0x15` | `VC_ERR_UNSUPPORTED` | The value is valid but this platform cannot do it | ADAT source or 4 I2S pairs on RP2040 |
 | `0x16` | `VC_ERR_BLOCKED` | Not allowed on this transport | A USB-only command sent over UART or I2C |
 | `0x17` | `VC_ERR_BUSY` | Try again shortly | A previous band write or Control Surfaces edit still queued, the bulk buffer held (USB only, UART and I2C answer status `0x04`) |
-| `0x18` | `VC_ERR_STATE` | Not allowed in the current state | Disabling the active input, a PDM pin move while PDM runs, an output enable that collides with the core 1 mode |
+| `0x18` | `VC_ERR_STATE` | Not allowed in the current state | Disabling the active input |
 | `0x19` | `VC_ERR_PIN_INVALID` | The GPIO cannot be used for this function | GPIO 23 to 25, a non-clock pin for MCK |
 | `0x1A` | `VC_ERR_PIN_IN_USE` | The GPIO is already claimed | Another output, input, interface or binding holds it |
 
@@ -448,6 +448,7 @@ Some commands used the old bytes differently, so their old byte maps to a differ
 | `0x01` | `PRESET_ERR_INVALID_SLOT` | `VC_ERR_ADDRESS` |
 | `0x02` | `PRESET_ERR_SLOT_EMPTY` | `VC_ERR_STATE`. Loading an empty slot is not an error. It loads factory defaults, as in 1.1.6 |
 | `0x03`, `0x04` | `PRESET_ERR_CRC`, `PRESET_ERR_FLASH_WRITE` | None. 1.1.6 never returned them from the command, because the work happens later in the main loop |
+| `0x05` | `PRESET_ERR_BUSY` (new in 1.1.7) | None. A preset load that must wait for the flash stage is retried by the main loop; the code never reaches a host |
 
 `FLASH_OK` (`0x51` `SAVE_PARAMS`, `0x53` `FACTORY_RESET`). Always `0x00` in 1.1.6. `STORE.FACTORY_RESET` succeeds with `VC_OK`. `SAVE_PARAMS` is retired (6.7).
 
@@ -664,7 +665,7 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x4D | [`UPMIX_GET_PARAM`](#upmix_set_param-and-upmix_get_param-0x4c-0x4d) | R | 13 | split | `FX.UPMIX_PRESENCE` (RP2350 only) | `0x089D` | G | `0` | - | 4 |
 | 0x4D | [`UPMIX_GET_PARAM`](#upmix_set_param-and-upmix_get_param-0x4c-0x4d) | R | any other | split | none | - | - | - | 1.1.6 STALLed it | - |
 | 0x4E | `UPMIX_GET_STATUS` | R | any | same | `FX.UPMIX_STATUS` (RP2350 only) | `0x0881` | G | `0` | - | 32 |
-| 0x50 | [`GET_STATUS`](#63-get_status-0x50) | R | any | custom | `MEAS.LEVELS` G, `SYS.SYSTEM_STATUS` G, `SYS.PDM_STATS` G, `SYS.SPDIF_TX_STATS` G, `SYS.USB_AUDIO_STATUS` G, `SYS.PIPELINE_STATS` G, `INPUT.STATUS` G, `DIAG.LOOPBACK_STATS` (DSPI_LOOPBACK) G | `0x0910`, `0x0140`, `0x0144`, `0x0145`, `0x0141`, `0x0143`, `0x0311`, `0xF020` | - | see recipe | [see recipe](#63-get_status-0x50) | see recipe |
+| 0x50 | [`GET_STATUS`](#63-get_status-0x50) | R | any | custom | `MEAS.LEVELS` G, `SYS.SYSTEM_STATUS` G, `SYS.SPDIF_TX_STATS` G, `SYS.USB_AUDIO_STATUS` G, `SYS.PIPELINE_STATS` G, `INPUT.STATUS` G, `DIAG.LOOPBACK_STATS` (DSPI_LOOPBACK) G | `0x0910`, `0x0140`, `0x0145`, `0x0141`, `0x0143`, `0x0311`, `0xF020` | - | see recipe | [see recipe](#63-get_status-0x50) | see recipe |
 | 0x51 | `SAVE_PARAMS` | W-as-R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
 | 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | any | action | `STORE.OUTPUT_CONFIG_SAVE` | `0x0221` | S0 | `0` | none | 0 |
 | 0x53 | `FACTORY_RESET` | W-as-R | any | action | `STORE.FACTORY_RESET` | `0x0230` | S0 | `0` | none | 0 |
@@ -757,7 +758,7 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x9C | `GET_CHANNEL_NAME` | R | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | G | `old` | - | 32 |
 | 0x9D | `CS_SAVE` | W-as-R | any | action | `CS.SAVE` | `0x0A18` | S0 | `0` | none | 0 |
 | 0x9E | `CS_REVERT` | W-as-R | any | action | `CS.REVERT` | `0x0A19` | S0 | `0` | none | 0 |
-| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6292 |
+| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 5920 |
 | 0xA1 | [`SET_ALL_PARAMS`](#set_all_params-0xa1) | W | any | custom | `STORE.ALL_PARAMS` S | `0x0240` | - | see recipe | [see recipe](#set_all_params-0xa1) | see recipe |
 | 0xA2 | `GET_ALL_PARAMS_CHUNK` | R | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | G | `old` | - | var |
 | 0xA3 | `SET_ALL_PARAMS_CHUNK` | W | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | S | `old` | unchanged | chunk |
@@ -871,10 +872,10 @@ In 1.1.6, `GET_STATUS` returned one 4-byte value chosen by `wValue`, except sele
 | 0 | Peaks of channels 0 and 1 | `MEAS.LEVELS` | 0, 2 | u16, u16 | bits 0-15 = u16 at 0, bits 16-31 = u16 at 2 |
 | 1 | Peaks of channels 2 and 3 | `MEAS.LEVELS` | 4, 6 | u16, u16 | bits 0-15 = u16 at 4, bits 16-31 = u16 at 6 |
 | 2 | Peak of channel 4, CPU loads | `MEAS.LEVELS`, `SYS.SYSTEM_STATUS` | 8, then 12 and 13 | u16, then u8, u8 | bits 0-15 = peak, 16-23 = byte 12, 24-31 = byte 13 |
-| 3 | PDM ring overruns | `SYS.PDM_STATS` | 0 | u32 | as is |
-| 4 | PDM ring underruns | `SYS.PDM_STATS` | 4 | u32 | as is |
-| 5 | PDM DMA overruns | `SYS.PDM_STATS` | 8 | u32 | as is |
-| 6 | PDM DMA underruns | `SYS.PDM_STATS` | 12 | u32 | as is |
+| 3 | PDM ring overruns | none | - | - | always 0 |
+| 4 | PDM ring underruns | none | - | - | always 0 |
+| 5 | PDM DMA overruns | none | - | - | always 0 |
+| 6 | PDM DMA underruns | none | - | - | always 0 |
 | 7 | Retired, always 0 | none | - | - | always 0 |
 | 8 | USB audio packet gaps of 2 to 50 ms (`spdif_underruns`) | `SYS.SPDIF_TX_STATS` | 0 | u32 | as is |
 | 9 | Combined meter packet | `MEAS.LEVELS` | whole reply | var | same bytes as the old reply |
@@ -942,9 +943,10 @@ The structures, in full.
 | 8 | u32 | Lowest ring fill seen before a write, frames. `0xFFFFFFFF` until the first sample. Reset by `SYS.STATS_RESET` |
 | 12 | u32 | Worst gap between input deliveries, us. Reset by `SYS.STATS_RESET` |
 | 16 | u32 | Background steps that ran over their time budget |
+| 20 | u32 | PWM late writes, all slots: frames Core 0 wrote after the PWM pump had read them. Not reset by `SYS.STATS_RESET`. Added 2026-12-02 |
 | 20 | u32 | Reserved, 0 |
 
-`SYS.PDM_STATS` (`0x0144`, 16 bytes) is four u32 counters. They are PDM ring overruns at offset 0, PDM ring underruns at 4, PDM DMA overruns at 8 and PDM DMA underruns at 12.
+`0x0144` is retired (`SYS` page revision 2). The PDM output it reported no longer exists, so 1.1.6 selectors 3 to 6 have no replacement and read as 0.
 
 `SYS.SPDIF_TX_STATS` (`0x0145`, 24 bytes) is six u32 counters. Offset 0 is `spdif_underruns`. Despite its name it counts USB audio packet gaps longer than 2 ms and shorter than 50 ms (none are counted during a preset load), the gaps that would starve the outputs. It does not measure the S/PDIF transmitters, although 1.1.6 described it as S/PDIF underruns. Offset 4 is the total of output DMA starvations, and offsets 8, 12, 16 and 20 are the starvations of output slots 0, 1, 2 and 3. Slots 2 and 3 read 0 on RP2040.
 
@@ -982,7 +984,7 @@ Each of these 1.1.6 opcodes picked an operation or a parameter with `wValue`. In
 
 | Old index (`wValue` low byte) | New command | ID | New `wValue` | Bytes |
 |---|---|---|---|---|
-| 0 | `DYN.LIMITER_ENABLE` | `0x0710` | Output 0 to 4 (RP2040) or 0 to 8 (RP2350). `0xFF` writes every output, on a SET only | 4, f32, non-zero enables |
+| 0 | `DYN.LIMITER_ENABLE` | `0x0710` | Output 0 to 3 (RP2040) or 0 to 7 (RP2350). `0xFF` writes every output, on a SET only | 4, f32, non-zero enables |
 | 1 | `DYN.LIMITER_THRESHOLD` | `0x0711` | Same | 4, f32 dB, clamped to -30..0 |
 | 2 | `DYN.LIMITER_RELEASE` | `0x0712` | Same | 4, f32 ms, clamped to 10..1000 |
 | 3 | `DYN.LIMITER_LINK_GROUP` | `0x0713` | Same | 4, f32, rounded and clamped to 0..4 |
@@ -1215,7 +1217,7 @@ A clip that lands between the two requests is cleared without being seen. The fl
 
 #### `SET_ALL_PARAMS` (0xA1)
 
-The blob grew to format version 36 and 6284 bytes (section 9.1), and the length rule is now strict. Send exactly 6284 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. 1.1.6 ACKed and ignored a payload of 64 bytes or fewer and STALLed other wrong lengths at SETUP. 1.1.7 STALLs every length other than 6284 at SETUP with `VC_ERR_LENGTH`, and a header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` instead of being dropped after the ACK. Section 9 has the details.
+The blob changed to format version 38 and 5920 bytes (section 9.1), and the length rule is now strict. Send exactly 5920 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. 1.1.6 ACKed and ignored a payload of 64 bytes or fewer and STALLed other wrong lengths at SETUP. 1.1.7 STALLs every length other than 5920 at SETUP with `VC_ERR_LENGTH`, and a header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` instead of being dropped after the ACK. Section 9 has the details.
 
 ### 6.6 Former write-as-reads
 
@@ -1321,6 +1323,10 @@ These 1.1.6 requests have no command in 1.1.7. Each row gives the replacement.
 | 0x50 | `GET_STATUS` `wValue` 0 | R | `MEAS.LEVELS`, u16 at offsets 0 and 2 |
 | 0x50 | `GET_STATUS` `wValue` 1 | R | `MEAS.LEVELS`, u16 at offsets 4 and 6 |
 | 0x50 | `GET_STATUS` `wValue` 2 | R | `MEAS.LEVELS`, u16 at offset 8, then `SYS.SYSTEM_STATUS` bytes 12 and 13 |
+| 0x50 | `GET_STATUS` `wValue` 3 | R | None. It always read 0 |
+| 0x50 | `GET_STATUS` `wValue` 4 | R | None. It always read 0 |
+| 0x50 | `GET_STATUS` `wValue` 5 | R | None. It always read 0 |
+| 0x50 | `GET_STATUS` `wValue` 6 | R | None. It always read 0 |
 | 0x50 | `GET_STATUS` `wValue` 7 | R | None. It always read 0 |
 | 0x51 | `SAVE_PARAMS` | W-as-R | Read `STORE.PRESET_ACTIVE` (`0x0214`), then send `STORE.PRESET_SAVE` (`0x0210`) with `wValue` = that slot |
 | 0xB2 | `GET_USB_ERROR_STATS` | R | None. Its six counters always read 0. Live USB health is in `SYS.USB_AUDIO_STATUS` and `SYS.PIPELINE_STATS` |
@@ -1363,17 +1369,16 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `SYS.USB_AUDIO_STATUS` | 0x01 | 0x41 | none | 16 |  |  |
 | `SYS.BUFFER_STATS` | 0x01 | 0x42 | none | 44 |  |  |
 | `SYS.PIPELINE_STATS` | 0x01 | 0x43 | none | 24 |  |  |
-| `SYS.PDM_STATS` | 0x01 | 0x44 | none | 16 |  |  |
 | `SYS.SPDIF_TX_STATS` | 0x01 | 0x45 | none | 24 |  |  |
 | `SYS.PIN_STATE` | 0x01 | 0x50 | none | 24 |  |  |
-| `SYS.PIN_CLAIMS` | 0x01 | 0x51 | none | var |  | 8 + 4 x claims (`SYS.PIN_STATE` byte 5). At most 208 on RP2040, 236 on RP2350 |
+| `SYS.PIN_CLAIMS` | 0x01 | 0x51 | none | var |  | 8 + 4 x claims (`SYS.PIN_STATE` byte 5). At most 212 on RP2040, 248 on RP2350 |
 | `STORE.PRESET_NAME` | 0x02 | 0x13 | preset slot | 32 |  |  |
 | `STORE.PRESET_ACTIVE` | 0x02 | 0x14 | none | 1 |  |  |
 | `STORE.DIRECTORY` | 0x02 | 0x15 | none | 7 |  |  |
 | `STORE.STARTUP` | 0x02 | 0x16 | none | 2 |  |  |
 | `STORE.OUTPUT_CONFIG_MODE` | 0x02 | 0x20 | none | 1 |  |  |
-| `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 6292 |  | Bulk buffer, `min(wLength, 6292)` |
-| `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | byte offset | var | USB only | min(wLength, 6292 - offset). wLength 0 is `VC_ERR_LENGTH` |
+| `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 5920 |  | Bulk buffer, `min(wLength, 5920)` |
+| `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | byte offset | var | USB only | min(wLength, 5920 - offset). wLength 0 is `VC_ERR_LENGTH` |
 | `INPUT.SOURCE` | 0x03 | 0x10 | none | 1 |  |  |
 | `INPUT.STATUS` | 0x03 | 0x11 | none | 12 |  |  |
 | `INPUT.SOURCE_NAME` | 0x03 | 0x12 | source ID | 32 |  |  |
@@ -1401,6 +1406,9 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `OUTPUT.TYPE` | 0x04 | 0x10 | output slot | 1 |  |  |
 | `OUTPUT.PIN` | 0x04 | 0x11 | pin output | 1 |  |  |
 | `OUTPUT.PIN_AVAIL` | 0x04 | 0x12 | pin output | 24 |  |  |
+| `OUTPUT.PIN_R` | 0x04 | 0x13 | pin output | 1 |  |  |
+| `OUTPUT.PWM_PIN_AVAIL` | 0x04 | 0x14 | pin output | 40 |  |  |
+| `OUTPUT.PWM_LEVEL` | 0x04 | 0x15 | output slot | 1 |  |  |
 | `OUTPUT.LATENCY` | 0x04 | 0x20 | none | 1 |  |  |
 | `OUTPUT.LATENCY_STATUS` | 0x04 | 0x21 | none | 12 |  |  |
 | `OUTPUT.LATENCY_OPTIONS` | 0x04 | 0x22 | none | var |  | 8 x options (`OUTPUT.LATENCY_STATUS` byte 9). 56 today |
@@ -1431,7 +1439,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DYN.LIMITER_THRESHOLD` | 0x07 | 0x11 | output, 0xFF = all (SET) | 4 |  |  |
 | `DYN.LIMITER_RELEASE` | 0x07 | 0x12 | output, 0xFF = all (SET) | 4 |  |  |
 | `DYN.LIMITER_LINK_GROUP` | 0x07 | 0x13 | output, 0xFF = all (SET) | 4 |  |  |
-| `DYN.LIMITER_METERS` | 0x07 | 0x18 | none | var |  | 2 x outputs. 10 on RP2040, 18 on RP2350 |
+| `DYN.LIMITER_METERS` | 0x07 | 0x18 | none | var |  | 2 x outputs. 8 on RP2040, 16 on RP2350 |
 | `DYN.LIMITER_STATUS` | 0x07 | 0x19 | none | 4 |  |  |
 | `DYN.LEVELLER_ENABLE` | 0x07 | 0x20 | none | 1 |  |  |
 | `DYN.LEVELLER_AMOUNT` | 0x07 | 0x21 | none | 4 |  |  |
@@ -1463,7 +1471,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `FX.SUBHARM_LINK` | 0x08 | 0x2A | none | 1 |  |  |
 | `FX.SUBHARM_SOLO` | 0x08 | 0x2B | none | 1 |  |  |
 | `FX.SUBHARM_HEADROOM` | 0x08 | 0x2E | none | 4 |  |  |
-| `FX.SUBHARM_METER` | 0x08 | 0x2F | none | var |  | 2 x outputs. 10 on RP2040, 18 on RP2350 |
+| `FX.SUBHARM_METER` | 0x08 | 0x2F | none | var |  | 2 x outputs. 8 on RP2040, 16 on RP2350 |
 | `FX.PSYBASS_ENABLE` | 0x08 | 0x40 | none | 1 |  |  |
 | `FX.PSYBASS_CUTOFF` | 0x08 | 0x41 | none | 4 |  |  |
 | `FX.PSYBASS_HARMONICS` | 0x08 | 0x42 | none | 4 |  |  |
@@ -1518,7 +1526,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `FX.SPATIAL_ATTEN` | 0x08 | 0xB8 | none | 4 |  |  |
 | `FX.SPATIAL_MID` | 0x08 | 0xB9 | none | 4 |  |  |
 | `FX.SPATIAL_TRIM` | 0x08 | 0xBA | none | 4 |  |  |
-| `MEAS.LEVELS` | 0x09 | 0x10 | none | var |  | 2 x channels + 7. 21 on RP2040, 41 on RP2350 |
+| `MEAS.LEVELS` | 0x09 | 0x10 | none | var |  | 2 x channels + 7. 19 on RP2040, 39 on RP2350 |
 | `MEAS.CLIP_FLAGS` | 0x09 | 0x11 | none | 4 |  |  |
 | `MEAS.RTA_CONFIG` | 0x09 | 0x20 | none | 12 |  |  |
 | `MEAS.RTA_CAPS` | 0x09 | 0x21 | none | 16 |  |  |
@@ -1590,10 +1598,10 @@ For each page, "identical" means the 1.1.7 reply has the same length, layout and
 
 | Page | Identical to 1.1.6 | Changed | New |
 |---|---|---|---|
-| `SYS` | `PLATFORM` (7), `SERIAL` (16), `BUILD_INFO` (64), `CORE1_MODE` (1), `DEVICE_NAME` (32), `BUFFER_STATS` (44) | None | `PROTOCOL_INFO` (4.2), `PAGE_LIST`, `PAGE_COMMANDS`, `COMMAND_INFO` (4.7), `LAST_RESULT` (5.2), `SYSTEM_STATUS`, `USB_AUDIO_STATUS`, `PIPELINE_STATS`, `PDM_STATS`, `SPDIF_TX_STATS` (6.3, replacing `GET_STATUS`) |
-| `STORE` | `PRESET_NAME` (32), `PRESET_ACTIVE` (1), `DIRECTORY` (7), `OUTPUT_CONFIG_MODE` (1) | `STARTUP`, 2 bytes where `PRESET_GET_STARTUP` was 3 (6.5). `ALL_PARAMS` and `ALL_PARAMS_CHUNK`, 6284 bytes where 1.1.6 had 6136 (9.1) | None |
+| `SYS` | `PLATFORM` (7), `SERIAL` (16), `BUILD_INFO` (64), `CORE1_MODE` (1), `DEVICE_NAME` (32), `BUFFER_STATS` (44) | None | `PROTOCOL_INFO` (4.2), `PAGE_LIST`, `PAGE_COMMANDS`, `COMMAND_INFO` (4.7), `LAST_RESULT` (5.2), `SYSTEM_STATUS`, `USB_AUDIO_STATUS`, `PIPELINE_STATS`, `SPDIF_TX_STATS` (6.3, replacing `GET_STATUS`) |
+| `STORE` | `PRESET_NAME` (32), `PRESET_ACTIVE` (1), `DIRECTORY` (7), `OUTPUT_CONFIG_MODE` (1) | `STARTUP`, 2 bytes where `PRESET_GET_STARTUP` was 3 (6.5). `ALL_PARAMS` and `ALL_PARAMS_CHUNK`, 5920 bytes where 1.1.6 had 6136 (9.1) | None |
 | `INPUT` | `SOURCE` (1), `SOURCE_NAME` (32), `SPDIF_RX_STATUS` (16), `SPDIF_RX_CH_STATUS` (24), `SPDIF_RX_PIN` (1), `SPDIF_RX_CONFIG` (6), `I2S_RX_PIN` (1), `I2S_RX_CHANNELS` (1), `ADAT_RX_ENABLE` (1), `ADAT_RX_PIN` (1), `ADAT_RX_CLOCK_MODE` (1), `ADAT_RX_STATUS` (20), `LG_SOUND_SYNC_ENABLE` (1), `LG_SOUND_SYNC_STATUS` (16) | `I2S_RX_RATE`, 4 bytes where `GET_INPUT_RATE` was 8 (6.5) | `STATUS` (6.3), `SPDIF_RX_ENABLE` GET (7.3) |
-| `OUTPUT` | `TYPE` (1), `PIN` (1), `LATENCY_STATUS` (12), `LATENCY_OPTIONS` (8 per option, 56 today), `ADAT_TX_ENABLE` (1), `ADAT_TX_PIN` (1), `ADAT_TX_STATUS` (8), `DAC_MUTE_CONFIG` (16) | None | `LATENCY` GET (7.3) |
+| `OUTPUT` | `TYPE` (1), `PIN` (1), `LATENCY_STATUS` (12), `LATENCY_OPTIONS` (8 per option, 56 today), `ADAT_TX_ENABLE` (1), `ADAT_TX_PIN` (1), `ADAT_TX_STATUS` (8), `DAC_MUTE_CONFIG` (16). `TYPE` can also read 2 (PWM) and `LATENCY_OPTIONS` sets flag `0x02` (`NOT_PWM`) on options 1, 2 and 3 | None | `LATENCY` GET (7.3), `PIN_R`, `PWM_PIN_AVAIL`, `PWM_LEVEL` (`Documentation/commands.md` 9.1) |
 | `ROUTE` | `OUTPUT_ENABLE` (1), `OUTPUT_GAIN` (4), `OUTPUT_MUTE` (1), `OUTPUT_DELAY` (4), `OUTPUT_ENABLE_CONFLICT` (1), `CHANNEL_DELAY` (4), `CHANNEL_NAME` (32), `PREAMP` (4), `MASTER_VOLUME` (4), `MASTER_VOLUME_MODE` (1), `MASTER_VOLUME_SAVED` (4), `USER_VOLUME` (4), `USER_MUTE` (1) | `MATRIX_ROUTE`, same length, new layout (6.5) | None |
 | `FILTER` | `BAND_BYPASS` (1), `EQ_BYPASS` (1) | `BAND`, 16 bytes replacing the 4-byte `GET_EQ_PARAM` reads (6.5) | None |
 | `DYN` | Every reply. The four limiter parameters (4 each) are the 1.1.6 `LIMITER` index 0 to 3 replies, `LIMITER_METERS` and `LIMITER_STATUS` the index `0x80` and `0x81` replies | None | None |
@@ -1684,15 +1692,15 @@ The new and changed replies not already written out above.
 
 ### 7.4 Constants a strict client checks
 
-These values have not changed since 1.1.6. They are what a client that checks ranges and counts is likely to assert.
+These are the 1.1.7 values. The channel, output and pin output counts each dropped by one from 1.1.6, which counted a PDM sub output. They are what a client that checks ranges and counts is likely to assert.
 
 | Quantity | RP2040 | RP2350 |
 |---|---|---|
-| Channels (`NUM_CHANNELS`) | 7 | 17 |
+| Channels (`NUM_CHANNELS`) | 6 | 16 |
 | Input channels | 2 | 8 |
-| Outputs (`SYS.PLATFORM` byte 3) | 5 | 9 |
+| Outputs (`SYS.PLATFORM` byte 3) | 4 | 8 |
 | Output slots | 2 | 4 |
-| Pin outputs | 3 | 5 |
+| Pin outputs | 2 | 4 |
 | EQ bands per channel in use | 10 (bands 0 to 9) | 10 |
 | Crossover bands | 20 to 23, output channels only | same |
 | Input source IDs (`INPUT.SOURCE`) | 0 to 6, with 3 (ADAT) refused | 0 to 6 |
@@ -1705,7 +1713,12 @@ These values have not changed since 1.1.6. They are what a client that checks ra
 | `CS.CAPS` capability version, type count, noun count | 22, 11, 81 | same |
 | Spectrum analyser version, bands, bass bands | 3, 37, 14 | same |
 | Signal generator version, signal types | 1, 15 | same |
-| `WireBulkParams` format version, length | 32, 6136 | 35, 6284 |
+| `WireBulkParams` format version, length | 38, 5920 | 38, 5920 |
+| Output types (`OUTPUT.TYPE`) | 0 S/PDIF, 1 I2S, 2 PWM on every slot | same |
+| Pin functions (`SYS.PIN_CLAIMS` byte 1) | 1, 3 to 13 (2 retired, 13 PWM output pair) | same |
+| Core 1 modes (`SYS.CORE1_MODE`) | 0 idle, 2 EQ worker (1, the PDM sub, retired) | same |
+| Latency options flagged `NOT_PWM` (`0x02`) | 1, 2, 3 | 1, 2, 3 |
+| `DIAG.CLOCK_DIAG` slot type byte | 0 S/PDIF, 1 I2S, 2 PWM | same |
 | `XPORT.STATUS` byte 4, transport framing version | 1 | 1 |
 
 New constants. The protocol major is 1 and the minor 0. A release build implements 12 pages, every page at revision 1. The largest SET payload is 64 bytes and the largest non-bulk reply 256 bytes.
@@ -1751,7 +1764,7 @@ Every request with a zero `wIndex` high byte is refused. USB STALLs at SETUP, UA
 | `0x98` | `STORE.OUTPUT_CONFIG_MODE` SET | Exactly 1 byte. A value above 1 stores 0 |
 | `0x52`, `0x53` | `STORE.OUTPUT_CONFIG_SAVE`, `STORE.FACTORY_RESET` | Zero-length SETs, no status byte |
 | `0x51` | None | Retired. Read `STORE.PRESET_ACTIVE`, then `STORE.PRESET_SAVE` to that slot |
-| `0xA1` | `STORE.ALL_PARAMS` SET | Any length other than 6284 STALLs at SETUP with `VC_ERR_LENGTH` (1.1.6 ACKed and ignored 64 bytes or fewer). A header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` (1.1.6 ACKed and dropped it) |
+| `0xA1` | `STORE.ALL_PARAMS` SET | Any length other than 5920 STALLs at SETUP with `VC_ERR_LENGTH` (1.1.6 ACKed and ignored 64 bytes or fewer). A header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` (1.1.6 ACKed and dropped it) |
 | `0xA2`, `0xA3` | `STORE.ALL_PARAMS_CHUNK` | Same semantics, USB only, chunk size 1 to the rest of the blob. Refusals now carry a reason (section 9.3) |
 
 `STORE.FACTORY_RESET` behaves exactly as `FACTORY_RESET` did, and its flags now state it (`DEFERRED`, `RESTART`, no `FLASH`). It resets the live state to factory defaults under a muted, synchronized output restart and switches the input to USB. It writes no flash. It keeps every stored preset, slot name and device-wide setting, keeps the active slot selected and keeps the master volume. In IO config mode 1 the IO configuration returns to firmware defaults, and in mode 0 the stored device-wide IO configuration is applied again. The host receives one `BULK_INVALIDATED` notification with source 4. To make the reset state permanent, save it to a preset afterwards.
@@ -1778,7 +1791,8 @@ Every request with a zero `wIndex` high byte is refused. USB STALLs at SETUP, UA
 
 | Old | New | Difference |
 |---|---|---|
-| `0xC0` | `OUTPUT.TYPE` SET | Slot in `wValue`, type in a 1-byte payload. A bad type is `VC_ERR_VALUE` (old `0x01`) |
+| `0xC0` | `OUTPUT.TYPE` SET | Slot in `wValue`, type in a 1-byte payload. A bad type is `VC_ERR_VALUE` (old `0x01`). Type 2 (PWM) is new. It is `VC_ERR_STATE` while latency option 1, 2 or 3 is selected, or without a rate split, and `VC_ERR_PIN_IN_USE` on a pin conflict (2026-12-02) |
+| `0x03` OUT | `OUTPUT.LATENCY` SET, with a PWM slot | Options 1, 2 and 3 are `VC_ERR_STATE`. A restore never rewrites the stored option. The device runs option 4 (3 ms) and `OUTPUT.LATENCY_STATUS` reports effective ID 4 (2026-12-02) |
 | `0x7C` | `OUTPUT.PIN` SET | Pin output in `wValue`, GPIO in a 1-byte payload |
 | `0x03` OUT | `OUTPUT.LATENCY` SET | An unknown option ID is `VC_ERR_VALUE` (it was ignored on USB) |
 | `0x03` IN | `OUTPUT.LATENCY_STATUS`, `OUTPUT.LATENCY_OPTIONS`, and a new 1-byte `OUTPUT.LATENCY` GET | The new GET returns the queued ID while a change is pending, otherwise the stored one |
@@ -1894,7 +1908,7 @@ The preview, Save and Revert model of Control Surfaces is unchanged. Preview SET
 
 ### 9.1 The blob grew
 
-`WireBulkParams` is format version 36 and 6284 bytes on both platforms. 1.1.6 shipped format version 32 at 6136 bytes. Version 35 appends a 116-byte `upmix2` section at offset 6136 for the upmixer profiles, zero on RP2040. Version 36 appends a 32-byte `spatial` section at offset 6252 for the stereo spatializer, on both platforms. Version 34 reused two input-config bytes as `spdif_rx_count` and `input_enable_p1` without changing any size. Every 1.1.6 section keeps its offset, the 16-byte header keeps its layout, and the `PARAM_CHANGED` offsets that refer to them are unchanged. The layout is in `Documentation/commands.md` sections 19.3 to 19.5.
+*Updated 2026-12-02.* `WireBulkParams` is format version 38 and 5920 bytes on both platforms. 1.1.6 shipped format version 32 at 6136 bytes. Version 35 appends a 116-byte `upmix2` section for the upmixer profiles, zero on RP2040. Version 36 appends a 32-byte `spatial` section and version 37 an 8-byte `ac3` section, both platforms. Version 34 reused two input-config bytes as `spdif_rx_count` and `input_enable_p1` without changing any size. Version 38 removes the PDM sub output. The header's channel count drops to 6 or 16 and its output count to 4 or 8, every array sized by channel, output or pin output loses one entry, and every section after `delays` moves. The pin section grows from 8 to 16 bytes to carry each slot's PWM right pin and PWM level, and output type 2 (PWM) joins the I2S section. The 16-byte header keeps its layout. Because the offsets moved, so do the `PARAM_CHANGED` offsets that name them. The layout is in `Documentation/commands.md` sections 19.3 to 19.5.
 
 A bulk SET must match the device's version and length exactly, so a host must regenerate its `WireBulkParams` struct, its length constant and its version check. A blob saved from 1.1.6 cannot be sent to 1.1.7 as it is.
 
@@ -1902,18 +1916,18 @@ A bulk SET must match the device's version and length exactly, so a host must re
 
 `STORE.ALL_PARAMS` (page `0x02`, command `0x40`, ID `0x0240`) replaces both `GET_ALL_PARAMS` (`0xA0`) and `SET_ALL_PARAMS` (`0xA1`).
 
-- **GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6284)` bytes. Over USB the reply goes out in 64-byte packets, so the host USB layer must accept a multi-packet control read, as before.
-- **SET.** `wValue` 0 and exactly 6284 bytes. The device checks the request in two steps.
+- **GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 5920)` bytes. Over USB the reply goes out in 64-byte packets, so the host USB layer must accept a multi-packet control read, as before.
+- **SET.** `wValue` 0 and exactly 5920 bytes. The device checks the request in two steps.
 
 | When | Check | Result |
 |---|---|---|
-| SETUP | Length is not 6284 | `VC_ERR_LENGTH`. On UART and I2C a payload the transport cannot buffer is status `0x06` |
+| SETUP | Length is not 5920 | `VC_ERR_LENGTH`. On UART and I2C a payload the transport cannot buffer is status `0x06` |
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is pending | `VC_ERR_BUSY`. UART and I2C answer status `0x04` |
-| After the data | `format_version` is not 36, `payload_length` is not 6284, or `platform_id` or a channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
+| After the data | `format_version` is not 38, `payload_length` is not 5920, or `platform_id` or a channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
 The main loop then applies the blob under a muted, synchronized restart of every output and sends one `BULK_INVALIDATED` notification with source 2. As in 1.1.6, the bulk SET writes no flash, does not validate floats, and applies the physical IO configuration and the limiter only when `STORE.OUTPUT_CONFIG_MODE` is 1. There is no version tolerance. Send the version the device reports in the header of its own GET. Confirm the apply by reading `STORE.ALL_PARAMS` again after the busy window.
 
-A bridge or transport that recognised the bulk SET by `bRequest` `0xA1` must now recognise page `0x02`, command `0x40` instead, and its buffer must hold all 6284 bytes. Keyed on `0xA1`, it never recognises the 1.1.7 bulk SET and handles a 6284-byte payload as an ordinary request.
+A bridge or transport that recognised the bulk SET by `bRequest` `0xA1` must now recognise page `0x02`, command `0x40` instead, and its buffer must hold all 5920 bytes. Keyed on `0xA1`, it never recognises the 1.1.7 bulk SET and handles a 5920-byte payload as an ordinary request.
 
 What is new is the strictness. 1.1.6 ACKed and ignored a SET of 64 bytes or fewer, and ACKed a blob with a bad header and then dropped it silently. 1.1.7 refuses both and says why. A non-zero `wValue` is `VC_ERR_ADDRESS`.
 
@@ -1922,11 +1936,11 @@ What is new is the strictness. 1.1.6 ACKed and ignored a SET of 64 bytes or fewe
 WinUSB limits a control transfer to 4096 bytes, so USB hosts on Windows move the blob in pieces with `STORE.ALL_PARAMS_CHUNK` (page `0x02`, command `0x41`, ID `0x0241`). It replaces `GET_ALL_PARAMS_CHUNK` and `SET_ALL_PARAMS_CHUNK` (`0xA2`, `0xA3`) with the same semantics. `wValue` is the byte offset and `wLength` the chunk size, from 1 to the rest of the blob. It is USB only.
 
 - **Reading.** A GET at offset 0 takes the bulk buffer and snapshots the whole state. Later GETs read that snapshot at any offset. A GET with `wLength` 0 is `VC_ERR_LENGTH`. The session ends when a chunk that reaches the end of the blob completes, or when any other USB vendor request arrives.
-- **Writing.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When 6284 bytes have arrived, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
+- **Writing.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When 5920 bytes have arrived, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
 
 | Refusal | Result |
 |---|---|
-| Offset at or past 6284 | `VC_ERR_ADDRESS` |
+| Offset at or past 5920 | `VC_ERR_ADDRESS` |
 | A SET chunk that runs past the end, or a zero-length chunk | `VC_ERR_LENGTH` |
 | A chunk with no open session, or a SET chunk at the wrong offset | `VC_ERR_STATE`. Restart at offset 0. A SET refused for its offset keeps the session, so the right offset can be resent |
 | The bulk buffer is held elsewhere when offset 0 arrives | `VC_ERR_BUSY` |
@@ -1936,7 +1950,7 @@ In 1.1.6 these failures were STALLs with no reason. Now each carries a result co
 
 ### 9.4 UART and I2C
 
-Over UART and I2C, `STORE.ALL_PARAMS` streams through the same bulk buffer under the same lock, in one GET response or one SET request, exactly as in 1.1.6. `STORE.ALL_PARAMS_CHUNK` is refused there with `VC_ERR_BLOCKED`. Over I2C a 6284-byte reply is read out in pieces, and a parked reply that is not read for 1 s is dropped. See `Documentation/Features/control_interfaces_spec.md` sections 3.7 and 4.7 for wire times.
+Over UART and I2C, `STORE.ALL_PARAMS` streams through the same bulk buffer under the same lock, in one GET response or one SET request, exactly as in 1.1.6. `STORE.ALL_PARAMS_CHUNK` is refused there with `VC_ERR_BLOCKED`. Over I2C a 5920-byte reply is read out in pieces, and a parked reply that is not read for 1 s is dropped. See `Documentation/Features/control_interfaces_spec.md` sections 3.7 and 4.7 for wire times.
 
 ---
 
@@ -1946,7 +1960,7 @@ Notifications did not change.
 
 - They arrive on bulk IN endpoint `0x83` of interface 2, in packets of up to 64 bytes. With nothing queued, a 1-byte idle packet `00` goes out after 100 ms of quiet.
 - Every packet except the idle packet and the legacy master volume packet starts `[0x02, event, flags, seq]`. The events, their numbers and their layouts are the same as in 1.1.6 (`Documentation/commands.md` section 21).
-- `PARAM_CHANGED` names the changed field by its byte offset in `WireBulkParams`, which is unchanged (9.1). Notifications never name a command, so a host that dispatches on the offset needs no change. A SET through a 1.1.7 command produces the same notifications as the 1.1.6 opcode it replaces.
+- `PARAM_CHANGED` names the changed field by its byte offset in `WireBulkParams`. Those offsets follow the version 38 layout (9.1), so a host that dispatches on the offset must take them from its regenerated struct. Notifications never name a command. A SET through a 1.1.7 command produces the same notifications as the 1.1.6 opcode it replaces.
 - The source byte still says where a change came from. It is 1 for a USB vendor SET, 2 for a bulk SET, 3 for a preset load, 4 for a factory reset, 5 for Control Surfaces, 6 for the firmware itself, 7 for the host's UAC1 volume or mute, 8 for the UART transport and 9 for the I2C transport.
 - On `BULK_INVALIDATED` or `PRESET_LOADED`, or on a gap in `seq`, re-read `STORE.ALL_PARAMS`, as before.
 - The same v2 packets are delivered over UART as type `0x40` frames when `XPORT.UART_CONFIG` enables them (11.5). The legacy master volume packet is USB only, and I2C has no notification channel.
@@ -1967,7 +1981,7 @@ The `wIndex` page check (`tools/windex_page_test.py`) passes on macOS with firmw
 
 - **Binding.** The Microsoft OS 2.0 descriptor still binds WinUSB to interface 2 with no driver install. Its request (IN, `bRequest` `0x01`, `wIndex` 7) is not part of the protocol and is answered as before.
 - **The page byte.** For an interface-recipient request, WinUSB overwrites the **low** byte of `wIndex` with the interface number of the handle you send on, and leaves the high byte alone. The page rides in the high byte, so it should reach the device unchanged. Send `wIndex = (page << 8) | 2` on the interface 2 handle.
-- **Transfer size.** WinUSB limits a control transfer to 4096 bytes. Use `STORE.ALL_PARAMS_CHUNK` (9.3) for the 6284-byte blob, with chunks of at most 4096 bytes. Every other reply is at most 256 bytes, except `MEAS.RTA_BANDS_ALL` at 82 bytes per live channel, which stays well under 4096.
+- **Transfer size.** WinUSB limits a control transfer to 4096 bytes. Use `STORE.ALL_PARAMS_CHUNK` (9.3) for the 5920-byte blob, with chunks of at most 4096 bytes. Every other reply is at most 256 bytes, except `MEAS.RTA_BANDS_ALL` at 82 bytes per live channel, which stays well under 4096.
 - **Confirming the page byte on your setup.** The repository does not yet record a Windows run of the page check. `tools/windex_page_test.py` sends harmless refused requests to several pages and reads `SYS.LAST_RESULT` after each one to confirm the device saw the page byte intact, for interface and device recipients. It needs Python and a DSPi on 1.1.7. Run it once on your Windows setup before relying on the page byte, following `Documentation/Features/windex_page_test.md`. If it fails for interface recipients and passes for device recipients, send device-recipient requests (`0xC0` and `0x40`), which the firmware also accepts.
 
 ### 11.3 USB on Linux (libusb, usbfs)
@@ -2069,7 +2083,7 @@ Device -> host   A5 82 13 00 00 A3 AE
 
 A 1.1.6-era client that leaves the `wIndex` high byte at 0 gets status `0x10` for everything. For the probe with page 0 the answer is `A5 82 10 00 00 F3 F7`. A USB-only SET such as `XPORT.UART_CONFIG` sent over the UART is answered `A5 81 16 00 00 8F DE`.
 
-**Sizes.** SET payloads are at most 64 bytes. GET replies are at most 256 bytes and arrive whole, except `STORE.ALL_PARAMS`, which streams 6284 bytes. 1.1.6 limited UART and I2C replies to 132 bytes, so a receive buffer sized for 132 must grow to 256. The largest fixed-length reply is still `CS.MACRO` at 132 bytes. `MEAS.RTA_BINS` returns up to 256 bytes per read. `wLength` caps the reply as on USB, and `wLength` 0 means "the whole reply".
+**Sizes.** SET payloads are at most 64 bytes. GET replies are at most 256 bytes and arrive whole, except `STORE.ALL_PARAMS`, which streams 5920 bytes. 1.1.6 limited UART and I2C replies to 132 bytes, so a receive buffer sized for 132 must grow to 256. The largest fixed-length reply is still `CS.MACRO` at 132 bytes. `MEAS.RTA_BINS` returns up to 256 bytes per read. `wLength` caps the reply as on USB, and `wLength` 0 means "the whole reply".
 
 **USB-only commands** answer `VC_ERR_BLOCKED` (`0x16`) over UART. They are the `XPORT.UART_CONFIG` and `XPORT.I2C_CONFIG` SETs, both directions of `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. `SYS.COMMAND_INFO` flag bits 0 and 1 mark them.
 
@@ -2649,7 +2663,7 @@ Layout F. These replies are identical to 1.1.6. They are written out because the
 
 | Where | Request after the port | Check today | Check after the port |
 |---|---|---|---|
-| `syncCurrentState`, step 1 | `SYS.PLATFORM`, `wLength` 7 | Length exactly 4. Byte 0 at most 1, byte 3 not 0 | Length exactly 7. Byte 0 at most 1. Byte 3 is 5 or 9. Version from bytes 1, 4, 5 and 6 |
+| `syncCurrentState`, step 1 | `SYS.PLATFORM`, `wLength` 7 | Length exactly 4. Byte 0 at most 1, byte 3 not 0 | Length exactly 7. Byte 0 at most 1. Byte 3 is 4 or 8. Version from bytes 1, 4, 5 and 6 |
 | `syncCurrentState`, S/PDIF inventory | `INPUT.SPDIF_RX_CONFIG`, `wLength` 6 | Byte 0 from 1 to 8, length at least 2 plus the inputs used, mask and pin checks | Unchanged. 1.1.7 answers exactly 6 bytes with byte 0 = 4 |
 | `syncCurrentState`, ADAT | `INPUT.ADAT_RX_ENABLE`, `INPUT.ADAT_RX_PIN`, `wLength` 1 | Length 1, enable at most 1, pin sane | Unchanged on RP2350. On RP2040 do not send them (13.1.10). Use enable 0 and pin `0xFF`, what an RP2040 on 1.1.6 normally answered |
 | `syncCurrentState` and `setInputSource` | `INPUT.SOURCE` | Length 1, at most 6 (`SRC_MAX`), equal after a SET | Unchanged |
@@ -2982,7 +2996,7 @@ With today's sync order, an unprobed sync against 1.1.6 stops at its first reque
 - Port from `release/v1.1.6`. The branches `room-correction`, `room_correction_poles`, `room_correction_scheduled_fit` and `zero2w` add protocol reads of their own and need the same port when they are rebased. The `overclock` branch sends 0x40 and 0x41 for the system clock, which have no command in 1.1.7 beta 1, so it cannot be ported yet.
 - Vendor a copy of `Documentation/protocol/dspi_commands.json` from the firmware tag you pair with, and generate the command constants from it (13.2.5). Never hand-copy numbers again.
 - Coordinate the Link changes (13.2.8) with the DSPi Link appendix (13.3). The Console embeds the same `commands.json` policy table and frame format as the other hubs and clients.
-- The bulk blob parser (`fetchAllParams`, `WireBulkParams`) must move from version 32 and 6136 bytes to version 36 and 6284 bytes (section 9.1).
+- The bulk blob parser (`fetchAllParams`, `WireBulkParams`) must move from version 32 and 6136 bytes to version 38 and 5920 bytes (section 9.1).
 - These stay exactly as they are. The hub's `SnapshotCache`, the notification path (`USBNotificationReader`, `applyNotifiedParamChange`, `InterruptMonitor`), `FirmwareVersion.fromPlatformReply` (`SYS.PLATFORM` has the same 7 bytes), CoreAudio streaming, and the Link frame wire format, which already carries a 16-bit `wIndex` (`Link/LinkFrames.swift`).
 - The "USB Protocol" section of the Console's own `CLAUDE.md` still describes 1.1.6 opcodes. Rewrite it from this guide once the port lands.
 
@@ -3147,7 +3161,7 @@ OUT    type bypass qp(u16) freq(f32) Q(f32) gain(f32)
 | `fetchPresetStartup` (dead) | `count >= 3`, last active slot at byte 2 | `STORE.STARTUP`, 2 bytes | Delete. The last active slot is byte 4 of `STORE.DIRECTORY` (7 bytes) |
 | `SpectrumAnalyser.fetchCaps` centre loop | stops on a short chunk or a STALL | `MEAS.RTA_BAND_CENTRES`, 0-based index | A chunk past the table is `VC_ERR_ADDRESS`, which the loop already treats as the end |
 
-These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE_NAME` (`USBHubDevice.readInfo`, `fetchDeviceName`) and `INPUT.SOURCE_NAME`, `MEAS.LEVELS` at `2N + 7` (21 on RP2040, 41 on RP2350), byte 0 equal to 3 in the analyser's config, status and bin frames, `CS.STATUS` at 41, `CS.CAPS` at 52 (the Console asks for 64 and parses by type count), `SYS.BUFFER_STATS` at 44, `OUTPUT.LATENCY_STATUS` at 12 and `INPUT.SPDIF_RX_CONFIG` at 6. `MEAS.RTA_BINS` answers at most 256 bytes per request, which `readBinFrame` already handles by reading on from the returned offset. The `STORE.ALL_PARAMS` check of `count >= 6136` with byte 0 equal to 32 must change. The blob is now 6284 bytes with byte 0 equal to 35 (section 9.1).
+These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE_NAME` (`USBHubDevice.readInfo`, `fetchDeviceName`) and `INPUT.SOURCE_NAME`, `MEAS.LEVELS` at `2N + 7` (19 on RP2040, 39 on RP2350), byte 0 equal to 3 in the analyser's config, status and bin frames, `CS.STATUS` at 41, `CS.CAPS` at 52 (the Console asks for 64 and parses by type count), `SYS.BUFFER_STATS` at 44, `OUTPUT.LATENCY_STATUS` at 12 and `INPUT.SPDIF_RX_CONFIG` at 6. `MEAS.RTA_BINS` answers at most 256 bytes per request, which `readBinFrame` already handles by reading on from the returned offset. The `STORE.ALL_PARAMS` check of `count >= 6136` with byte 0 equal to 32 must change. The blob is now 5920 bytes with byte 0 equal to 38 (section 9.1).
 
 **Status polling moves to the struct commands.** The view model reads selector 9 every 60 ms while connected, and selector 15 every 16th tick (about 1 s). Once the System Statistics window has been opened, `StatsViewModel` keeps polling for the rest of the session, with the rows below every 2 s and `SYS.BUFFER_STATS` every 60 ms.
 
@@ -3158,7 +3172,7 @@ These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE
 | 13 | `systemClockHz` | `SYS.SYSTEM_STATUS` | 0 (u32) |
 | 14 | `coreVoltageMillivolts` | `SYS.SYSTEM_STATUS` | 8 (u16) |
 | 16 | `systemTempCentiC` | `SYS.SYSTEM_STATUS` | 10 (i16) |
-| 3, 4, 5, 6 | PDM ring and DMA counters | `SYS.PDM_STATS` | 0, 4, 8, 12 |
+| 3, 4, 5, 6 | PDM ring and DMA counters | Retired, no PDM output | Drop the rows |
 | 7 | `spdifOverruns` | Retired, always 0 | Drop the row |
 | 8 | `spdifUnderruns` (USB packet gaps of 2 to 50 ms) | `SYS.SPDIF_TX_STATS` | 0 |
 | 17 | starvation total, `fetchStarvationStats` | `SYS.SPDIF_TX_STATS` | 4 |
@@ -3167,13 +3181,13 @@ These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE
 | 26, 27, 28, 29, 31 | ring health, `fetchRingHealth` | `SYS.PIPELINE_STATS` | 0, 4, 8, 12, 16 (`0xFFFFFFFF` at 8 still means no sample) |
 | 30 | worst USB packet gap | `SYS.USB_AUDIO_STATUS` | 8 |
 
-The 2 s block shrinks from about 15 GETs to five struct reads (`SYS.SYSTEM_STATUS` 16 bytes, `SYS.PDM_STATS` 16, `SYS.SPDIF_TX_STATS` 24, `SYS.USB_AUDIO_STATUS` 16, `SYS.PIPELINE_STATS` 24). Check each length before decoding. Today none of the `readStats` reads checks one, so an empty reply would trap.
+The 2 s block shrinks from about 15 GETs to four struct reads (`SYS.SYSTEM_STATUS` 16 bytes, `SYS.SPDIF_TX_STATS` 24, `SYS.USB_AUDIO_STATUS` 16, `SYS.PIPELINE_STATS` 24). Check each length before decoding. Today none of the `readStats` reads checks one, so an empty reply would trap.
 
 #### 13.2.7 Errors, status and busy handling
 
 **Write-as-read status bytes.** 36 call sites send a state change as an IN transfer and read a status byte. With the SET path of 13.2.3 they become SETs that ACK or STALL with a result code.
 
-- The 17 pin-family setters return a `PIN_CONFIG_*` byte that about 60 references in `DSPi_ConsoleApp.swift` (Settings) and 8 in `PresetDocumentTransfer.swift` turn into messages. The least disruptive port keeps their `UInt8` return and maps the result code back through `status_families.pin` in `legacy_map.json`, including its per-command overrides (5.4, 6.6). Move the UI to result codes later. `assignOutputPin` retries after disabling PDM when the status is `PIN_CONFIG_OUTPUT_ACTIVE` (0x04), which is now `VC_ERR_STATE`.
+- The 17 pin-family setters return a `PIN_CONFIG_*` byte that about 60 references in `DSPi_ConsoleApp.swift` (Settings) and 8 in `PresetDocumentTransfer.swift` turn into messages. The least disruptive port keeps their `UInt8` return and maps the result code back through `status_families.pin` in `legacy_map.json`, including its per-command overrides (5.4, 6.6). Move the UI to result codes later. `assignOutputPin` retries after disabling PDM when the status is `PIN_CONFIG_OUTPUT_ACTIVE` (0x04). 1.1.7 has no PDM output, so drop the retry and the PDM pin row.
 - `savePresetUnlocked`, `loadPreset` and `deletePreset` compare with `PRESET_OK`. An ACK is success, `VC_ERR_ADDRESS` replaces 0x01 and `VC_ERR_STATE` replaces 0x02. Loading an empty slot is not an error. `saveOutputConfigResult`, `saveMasterVolume` and `factoryReset` treat byte 0 as success, and an ACK replaces it.
 - `siggenControl` checks `d.first == 1`. `csMacroFire` returns the byte as a CS status, so return `VC_ERR_ADDRESS` (bad macro) and `VC_ERR_BUSY` (revert running) instead. `csIrLearnArm` treats any reply as armed. Now `VC_ERR_STATE` means no receiver and `VC_ERR_BUSY` means a revert is running, which both read as `nil` today.
 
@@ -3262,7 +3276,7 @@ Inputs for the regenerated policy are `Documentation/protocol/dspi_commands.json
 
 These stay exactly as they are. The binary frame header and every frame layout, including the unused reserved byte at CMD offset 7. The JSON control plane apart from the fields above. The UART framing, CRC, resync, quarantine and timeout code in `bridge/esp32/components/dspi_frame` and `dspi_uart/dspi_link.c`. Notification relay and origin attribution, because v2 packets did not change (section 10). The platform decoders, because `SYS.PLATFORM` kept the 1.1.6 layout (4.6).
 
-The bulk header parsing in `hub_device.c` and the TypeScript bulk decoders must change. The blob is now format 36 and 6284 bytes, where 1.1.6 had format 32 and 6136 bytes (9.1).
+The bulk header parsing in `hub_device.c` and the TypeScript bulk decoders must change. The blob is now format 38 and 5920 bytes, where 1.1.6 had format 32 and 6136 bytes (9.1).
 
 #### 13.3.3 Transport and choke points
 
@@ -3314,7 +3328,7 @@ A Console hub runs the same probe in its own attach path (13.2). The spec must a
 |---|---|---|
 | Bridge identity and heartbeat (`dspi_link.c`) | 0xF9 `GET_CTRL_IFACE_STATUS`, 0x7E `GET_SERIAL`, 0x7F `GET_PLATFORM`, 0xF6 `GET_UART_CONFIG`, 0x57 `GET_DEVICE_NAME` | `XPORT.STATUS`, `SYS.SERIAL`, `SYS.PLATFORM`, `XPORT.UART_CONFIG` GET, `SYS.DEVICE_NAME` GET |
 | Bridge rename and adoption (`hub_device.c`) | 0x56 `SET_DEVICE_NAME` | `SYS.DEVICE_NAME` SET, 1 to 32 bytes. The 32-byte zero-padded payload is still valid |
-| Bridge snapshot (`hub_device.c`), web bulk read (`page.ts`), `link_conformance.mjs` | 0xA0 `GET_ALL_PARAMS` | `STORE.ALL_PARAMS` GET, 6284 bytes |
+| Bridge snapshot (`hub_device.c`), web bulk read (`page.ts`), `link_conformance.mjs` | 0xA0 `GET_ALL_PARAMS` | `STORE.ALL_PARAMS` GET, 5920 bytes |
 | Web volume (`volume.ts`), `link_smoke.mjs` | 0xD2 `SET_MASTER_VOLUME`, 0xD3 `GET_MASTER_VOLUME` | `ROUTE.MASTER_VOLUME`, 4 bytes both ways, one command number for both directions |
 | Analyser reads the bridge recognises (`hub_commands.c`) | 0x0B `RTA_GET_BANDS`, 0x0C `RTA_GET_BINS`, 0x0F `RTA_GET_BANDS_ALL` | `MEAS.RTA_BANDS`, `MEAS.RTA_BINS`, `MEAS.RTA_BANDS_ALL` (USB only) |
 
@@ -3322,7 +3336,7 @@ A Console hub runs the same probe in its own attach path (13.2). The spec must a
 
 1. **Meter frame.** 0x50 `GET_STATUS` with `wValue` 9 becomes `MEAS.LEVELS` (`0x0910`) with `wValue` **0**. A non-zero `wValue` on a command that addresses nothing is `VC_ERR_ADDRESS` (5.5). The reply is the same `2N + 7` bytes. Change the bridge's `submit_status_read` (`STATUS_COMBINED_FRAME`), the web poll in `page.ts` (`STATUS_WVALUE_COMBINED`), `link_smoke.mjs` and `link_conformance.mjs`. A poll becomes `{"req": 16, "val": 0, "idx": 2306, "len": 41}`.
 2. **Analyser control.** 0x0E `RTA_CONTROL` was a GET with the action in `wValue`. It is now three zero-length SETs, `MEAS.RTA_STOP` (`0x0929`), `MEAS.RTA_START` (`0x0928`) and `MEAS.RTA_RESET` (`0x092A`), with `wValue` 0 (6.4). `rta_stop_swallowed` and `is_rta_read` in `hub_commands.c` must key on these IDs and on the `KEEPALIVE` reads, `MEAS.RTA_BANDS`, `MEAS.RTA_BINS` and `MEAS.RTA_BANDS_ALL`. The swallowed STOP must be answered `OK` with **no payload**, because a SET response carries none. Today `answer_swallowed_stop` and `release_deferred_acks` send the byte `01`.
-3. **Bulk SET.** 0xA1 `SET_ALL_PARAMS` becomes the `STORE.ALL_PARAMS` SET (`0x0240`), exactly 6284 bytes, else `VC_ERR_LENGTH` (9.2). `admission_status` and `enqueue_command` exempt 0xA1 from the 64-byte cap and route it to `bulk_set_buffer` (8192 bytes, so the blob fits). Key both on ID `0x0240` and change them together (13.3.8). Do not key them on the registry `BULK` flag. That would also admit `STORE.ALL_PARAMS_CHUNK` SETs of up to 8192 bytes, which the device refuses on UART with `0x16` only after the bridge has spent about 80 ms of the link sending them.
+3. **Bulk SET.** 0xA1 `SET_ALL_PARAMS` becomes the `STORE.ALL_PARAMS` SET (`0x0240`), exactly 5920 bytes, else `VC_ERR_LENGTH` (9.2). `admission_status` and `enqueue_command` exempt 0xA1 from the 64-byte cap and route it to `bulk_set_buffer` (8192 bytes, so the blob fits). Key both on ID `0x0240` and change them together (13.3.8). Do not key them on the registry `BULK` flag. That would also admit `STORE.ALL_PARAMS_CHUNK` SETs of up to 8192 bytes, which the device refuses on UART with `0x16` only after the bridge has spent about 80 ms of the link sending them.
 4. **Write tracking and retries.** `enqueue_command` sets `writes = !is_get || class_ != LINK_CLASS_READ` and `may_retry = is_get && class_ == LINK_CLASS_READ`. With no write-as-reads left these become `writes = !is_get` and `may_retry = is_get`. Under the old table, 111 paged GETs class as non-read, so they would claim other sessions' notification origins, mark the snapshot stale and lose their retry.
 5. **The policy table.** All 246 rows of `policy/commands.json` are keyed by 1.1.6 opcode. Regenerate it with the rule below, rewrite `bridge/esp32/tools/gen_policy.py` to emit it, and change `link_policy_class` to take the page.
 6. **The enabling command** the user runs in Console (spec 9.2, bridge spec 5) is now the `XPORT.UART_CONFIG` SET. It is still refused on UART, now with `0x16 VC_ERR_BLOCKED`.
@@ -3375,7 +3389,7 @@ Three SETs cannot be derived and need a human decision.
 | UART config | `dspi_link_read_identity` | Exactly 8 bytes | `XPORT.UART_CONFIG`, 8 bytes, same layout |
 | Board name | `dspi_link_read_identity` | Exactly 32 bytes, else old firmware | `SYS.DEVICE_NAME`, 32 bytes on every build |
 | Meter frame | `hub.h` snapshot buffer, `decodeStatusFrame` | `2N + 7`, at most 132 | `MEAS.LEVELS`, 21 bytes on RP2040, 41 on RP2350 |
-| Bulk blob | snapshot, web `isSupportedBulkVersion` | 6136 bytes, format 30 to 32 | 6284 bytes, format 36 (9.1) |
+| Bulk blob | snapshot, web `isSupportedBulkVersion` | 6136 bytes, format 30 to 32 | 5920 bytes, format 38 (9.1) |
 | Volume read | `readDeviceVolume` in `volume.ts` | At least 4 bytes | `ROUTE.MASTER_VOLUME`, 4 bytes |
 | Largest non-bulk reply | `DSPI_UART_MAX_GET_REPLY_BYTES` 132, event pool small buffers | 132 bytes | 256 bytes. `MEAS.RTA_BINS` returns up to 256 per request (7.3) |
 | Swallowed analyser STOP | `answer_swallowed_stop`, `release_deferred_acks` | `OK` + `01` | `OK`, length 0 |
@@ -3424,7 +3438,7 @@ The same carry-over is wrong in the other direction for 187 pairs, and those bre
 
 **A full ID table does not fit the ESP32.** A table indexed by every 16-bit ID is 128 KB. Emit a sorted array of `{id, SET class, GET class}` (211 rows) and search it, with a missing ID answering `config`.
 
-**The bulk cap and the bulk buffer must move together.** `hub_pending_t.payload` in `hub/include/hub.h` is 64 bytes. If `admission_status` lets a 6284-byte SET past the 64-byte cap but `enqueue_command` does not route it to `bulk_set_buffer`, the `memcpy` overflows the pending entry.
+**The bulk cap and the bulk buffer must move together.** `hub_pending_t.payload` in `hub/include/hub.h` is 64 bytes. If `admission_status` lets a 5920-byte SET past the 64-byte cap but `enqueue_command` does not route it to `bulk_set_buffer`, the `memcpy` overflows the pending entry.
 
 **A paged request must never reach a 1.1.6 device.** A hub that keeps a 1.1.6 device attached, as a Console hub does to offer a firmware update, must refuse every CMD whose `wIndex` high byte is not 0 for that handle. Otherwise a paged read such as `ROUTE.MASTER_VOLUME_SAVED` runs 0x53 `FACTORY_RESET` there (4.1).
 
@@ -3451,7 +3465,7 @@ Tests to change.
 - `test_dspi_frame.c` checks the 1.1.6 worked frame with CRC `CF 6D`. Use the 1.1.7 example `A5 01 50 00 00 00 05 04 00 00 00 A0 C1 71 3D` from `Documentation/Features/control_interfaces_spec.md`.
 - `test_link_policy.c` and `js/packages/dspi-link/test/policy.test.ts` assert codes 0 to 255, spec version `"1.1"` and the 0x81 row. Assert unique IDs instead, and add one test per escalation row that it is `config`.
 - Fixtures `cmd_request_set_master_volume.bin`, `cmd_request_get_platform.bin`, `poll_subscribe.json`, `auth_ok.json` and the `spec_version` in `frames.json` take the bytes of 13.3.5. `bulk_v32.bin`, `status_wvalue9.bin` and `platform.bin` stay valid as payloads.
-- On hardware, check that the bridge attaches a 1.1.7 RP2040 and RP2350, that it refuses a 1.1.6 board with the update message, and that a `control` session gets `0x81 DENIED` for `SYS.ENTER_BOOTLOADER` and `STORE.FACTORY_RESET`. Check too that two sessions share the analyser and that a 6284-byte `STORE.ALL_PARAMS` SET round-trips through the bridge.
+- On hardware, check that the bridge attaches a 1.1.7 RP2040 and RP2350, that it refuses a 1.1.6 board with the update message, and that a `control` session gets `0x81 DENIED` for `SYS.ENTER_BOOTLOADER` and `STORE.FACTORY_RESET`. Check too that two sessions share the analyser and that a 5920-byte `STORE.ALL_PARAMS` SET round-trips through the bridge.
 
 ### 13.4 DSPi Terminal
 
@@ -3475,7 +3489,7 @@ Tests to change.
 - Add `serde_json` to `[build-dependencies]` of `crates/dspi-proto`. It is already a workspace dependency. The current note in that `Cargo.toml`, saying the build script is dependency free, has to go.
 - Keep two devices to hand, one on 1.1.6 and one on 1.1.7, and both platforms if you can.
 
-The bulk blob codec (`crates/dspi-proto/src/wire.rs`, generated section offsets) must be regenerated from version 32 and 6136 bytes to version 36 and 6284 bytes (section 9.1). These stay exactly as they are. The notification parser (`crates/dspi-session/src/notify.rs`), the USB identity constants, `bmRequestType`, the 1024-byte chunking of the blob, the `.dspipreset` and filter-file formats, and the command grammar. Users keep typing `vol.user` and `eq.freq`. The undo journal, the write gate and the dry-run log are keyed by parameter path, so they survive unchanged.
+The bulk blob codec (`crates/dspi-proto/src/wire.rs`, generated section offsets) must be regenerated from version 32 and 6136 bytes to version 38 and 5920 bytes (section 9.1). These stay exactly as they are. The notification parser (`crates/dspi-session/src/notify.rs`), the USB identity constants, `bmRequestType`, the 1024-byte chunking of the blob, the `.dspipreset` and filter-file formats, and the command grammar. Users keep typing `vol.user` and `eq.freq`. The undo journal, the write gate and the dry-run log are keyed by parameter path, so they survive unchanged.
 
 #### 13.4.3 Transport and choke points
 
@@ -3596,7 +3610,7 @@ These are the non-mechanical items, exhaustively.
 | `CsDisplayCfgReply::SIZE` (`crates/dspi-proto/src/packets.rs`), `probe_cs_caps`, `crates/dspi-session/src/surfaces.rs`, readout `Exact(16)` for `cs.display` | 16 bytes | `CS.DISPLAY_CAPS` answers 4 and `CS.DISPLAY_CONFIG` answers 12. A 16-byte read of either is a `ShortRead` |
 | `read_band` (`crates/dspi-session/src/write.rs`), `decode_read` for `EqScalar` | Five or six 4-byte reads per band | One 16-byte `FILTER.BAND` read `{type, bypass, u16 qp_x512, f32 freq, f32 Q, f32 gain}` |
 | Crosspoint readback in `Session::read`, `MatrixRoutePacket` | 8 bytes, enabled at byte 2 and invert at byte 3 | 8 bytes, enabled at byte 0, invert at byte 1, bytes 2 and 3 reserved |
-| `status_word` in `crates/dspi-tui/src/actions.rs`, `read_sample_rate` in `crates/dspi-tui/src/settings/mod.rs` | One 4-byte u32 per `GET_STATUS` selector | `SYS.SYSTEM_STATUS` (16), `SYS.PDM_STATS` (16), `SYS.SPDIF_TX_STATS` (24), `SYS.USB_AUDIO_STATUS` (16) at the offsets in 6.3. Core voltage is a u16 at offset 8 and temperature an i16 at offset 10, so sign-extend it instead of casting a u32 `as i32` |
+| `status_word` in `crates/dspi-tui/src/actions.rs`, `read_sample_rate` in `crates/dspi-tui/src/settings/mod.rs` | One 4-byte u32 per `GET_STATUS` selector | `SYS.SYSTEM_STATUS` (16), `SYS.SPDIF_TX_STATS` (24), `SYS.USB_AUDIO_STATUS` (16) at the offsets in 6.3. Core voltage is a u16 at offset 8 and temperature an i16 at offset 10, so sign-extend it instead of casting a u32 `as i32` |
 | `in.rate` readback | First u32 of the 8-byte reply, the current rate | `INPUT.I2S_RX_RATE` answers 4 bytes, the selected rate |
 | `in.spdif.enable` readback | 1 byte of the 6-byte S/PDIF config, which is the input count | `INPUT.SPDIF_RX_ENABLE` answers 1 byte for the addressed input |
 | `cs.macro.step` readback, readout `Exact(132)` at `wValue` = macro | Whole macro | Unchanged on `CS.MACRO` (132). If you move it to `CS.MACRO_STEP`, ask for 12 bytes at `(step << 8) \| macro` and change `read_wvalue_for` to match |
@@ -3606,7 +3620,7 @@ These are the non-mechanical items, exhaustively.
 
 These stay strict and correct. `SYS.PLATFORM` is 7 bytes in the same layout, and `MEAS.LEVELS` is `2 x channels + 7` bytes (41 on RP2350, 21 on RP2040) with identical bytes. `CS.STATUS` is 41, `CS.CAPS` 52, `CS.AUX_ALL` 48, `SYS.SERIAL` 16, `SYS.BUILD_INFO` 64 and `SYS.BUFFER_STATS` 44. `FX.SUBHARM_METER` and `DYN.LIMITER_METERS` are one u16 per output (18 or 10 bytes).
 
-The blob checks in `read_bulk_from` and `crates/dspi-proto/src/wire.rs` (byte 0 equal to 32, 6136 bytes) must change to byte 0 equal to 35 and 6284 bytes (9.1).
+The blob checks in `read_bulk_from` and `crates/dspi-proto/src/wire.rs` (byte 0 equal to 32, 6136 bytes) must change to byte 0 equal to 38 and 5920 bytes (9.1).
 
 #### 13.4.7 Errors, status and busy handling
 
@@ -3614,7 +3628,7 @@ The blob checks in `read_bulk_from` and `crates/dspi-proto/src/wire.rs` (byte 0 
 
 **Retry only busy.** `with_busy_retry` retries `Stalled` and `TimedOut` four more times, 150 ms apart, on the theory that a STALL may be a flash blackout. In 1.1.7 a STALL is final except `VC_ERR_BUSY` (`0x17`), and the busy window shows as a timeout (5.8). Retry timeouts as now. Retry a STALL only when its matched result is `VC_ERR_BUSY`. Otherwise every refused GET costs about 600 ms before it fails.
 
-**Status bytes become result codes.** Code that read the write-as-read byte from `Session::last_write_status()` must switch to the result code. That covers `attempt()` and the PDM pin retry in `crates/dspi-session/src/preset_file.rs`, the pin reset loop in `crates/dspi-tui/src/settings/outputs.rs`, `crates/dspi-tui/src/settings/inputs.rs`, the generic pin and clock write in `crates/dspi-tui/src/settings/mod.rs`, and `load_preset` in `crates/dspi-tui/src/live.rs`, which today requires a status byte of 0. `describe_pin_status` explains `PIN_CONFIG_*` codes. Feed it through `status_families.pin.from_vc` in `Documentation/protocol/legacy_map.json`, which maps `VC_ERR_PIN_INVALID` to 1, `VC_ERR_PIN_IN_USE` to 2, `VC_ERR_STATE` to 4 and `VC_ERR_VALUE` to 5, or rewrite the explanations against the `VC_*` codes (5.4). Many refusals that used to end as `Outcome::Rejected` after a readback now arrive as an error before any readback, so give `WriteError` a refusal variant with the result code. Decide whether `dspi` exits 3 (rejected) or 4 (transport) for it, since today a STALL exits 4.
+**Status bytes become result codes.** Code that read the write-as-read byte from `Session::last_write_status()` must switch to the result code. That covers `attempt()` and the PDM pin retry (drop it, 1.1.7 has no PDM output) in `crates/dspi-session/src/preset_file.rs`, the pin reset loop in `crates/dspi-tui/src/settings/outputs.rs`, `crates/dspi-tui/src/settings/inputs.rs`, the generic pin and clock write in `crates/dspi-tui/src/settings/mod.rs`, and `load_preset` in `crates/dspi-tui/src/live.rs`, which today requires a status byte of 0. `describe_pin_status` explains `PIN_CONFIG_*` codes. Feed it through `status_families.pin.from_vc` in `Documentation/protocol/legacy_map.json`, which maps `VC_ERR_PIN_INVALID` to 1, `VC_ERR_PIN_IN_USE` to 2, `VC_ERR_STATE` to 4 and `VC_ERR_VALUE` to 5, or rewrite the explanations against the `VC_*` codes (5.4). Many refusals that used to end as `Outcome::Rejected` after a readback now arrive as an error before any readback, so give `WriteError` a refusal variant with the result code. Decide whether `dspi` exits 3 (rejected) or 4 (transport) for it, since today a STALL exits 4.
 
 **Control Surfaces.** `Surfaces::send` writes, then polls `CS.STATUS` and re-sends once on the status packet's `BUSY` (`0x1B`). In 1.1.7 a busy edit STALLs with `VC_ERR_BUSY` and still posts `0x1B`, so `send` gets an error before it polls. A bad slot or length STALLs without touching the status packet, so the poll would only time out. Check the STALL first. On `VC_ERR_BUSY` run `wait_idle` and re-send once, as now, and report any other code at once. `aux_outcome` needs the same error path, because an aux SET on a non-aux slot STALLs with `VC_ERR_STATE` (and still posts `INVALID_AUX`). The constants in `crates/dspi-session/src/surfaces.rs` `mod status` are Control Surfaces status codes, not `VC_*` codes. There `0x16` means pending and `0x1B` busy, while in the `VC_*` space `0x16` is `VC_ERR_BLOCKED` and busy is `0x17`, so keep the two apart.
 

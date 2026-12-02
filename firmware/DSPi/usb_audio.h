@@ -114,7 +114,7 @@ extern volatile bool bulk_params_pending;
 extern volatile bool output_type_switch_in_progress;
 extern char channel_names[NUM_CHANNELS][PRESET_NAME_LEN];
 // Compute the canonical default name for a channel given input source and output slot types.
-// `output_types` may be NULL when `ch` is an input channel or PDM.
+// `output_types` may be NULL when `ch` is an input channel.
 void get_default_channel_name(int ch, uint8_t input_source,
                               const uint8_t *output_types, char *buf);
 
@@ -127,6 +127,11 @@ Core1Mode derive_core1_mode(void);
 
 extern uint8_t output_pins[];
 extern uint8_t output_types[];
+// PWM slots: right-channel GPIO (the slice partner of output_pins[i] or its alias) and
+// quality level. Kept for every slot, used only while the slot is OUTPUT_TYPE_PWM.
+extern uint8_t output_pins_r[];
+extern uint8_t output_pwm_levels[];
+extern struct audio_pwm_instance *pwm_instance_ptrs[];
 extern struct audio_spdif_instance *spdif_instance_ptrs[];
 extern struct audio_i2s_instance *i2s_instance_ptrs[];
 extern uint32_t output_rate_hz;
@@ -198,6 +203,9 @@ extern volatile uint8_t output_type_change_mask;
 uint8_t i2s_outputs_live_bck_pin(void);
 extern volatile uint8_t pending_output_types[];
 extern volatile uint8_t output_pin_change_mask;
+// PWM level change, deferred to the main loop like type switches (bit N = slot N).
+extern volatile uint8_t pwm_level_change_mask;
+extern volatile uint8_t pending_pwm_levels[];
 extern volatile bool stream_restart_resync_pending;
 
 // Sync state (used by vendor GET handler for buffer stats)

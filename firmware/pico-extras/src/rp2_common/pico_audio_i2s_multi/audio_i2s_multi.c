@@ -369,7 +369,7 @@ void i2s_ring_write(audio_i2s_instance_t *inst, const int32_t *l, const int32_t 
 
     // Recovery needs the fill before THIS block, not the post-write servo
     // snapshot below. The just-written frames remain real audio ahead of
-    // PDM's first inserted zero and must not be counted as recovery silence.
+    // the first inserted zero and must not be counted as recovery silence.
     // Clamped at 0 like the S/PDIF twin.
     inst->recovery_prewrite_fill_frames = fill;
 

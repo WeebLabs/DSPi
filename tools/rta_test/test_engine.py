@@ -20,10 +20,10 @@ HARNESS = r'''
 #define __not_in_flash_func(x) x
 #if PICO_RP2350
 #define NUM_INPUT_CHANNELS 8
-#define NUM_OUTPUT_CHANNELS 9
+#define NUM_OUTPUT_CHANNELS 8
 #else
 #define NUM_INPUT_CHANNELS 2
-#define NUM_OUTPUT_CHANNELS 5
+#define NUM_OUTPUT_CHANNELS 4
 #endif
 #define NUM_STEREO_INPUTS 2
 static struct { uint32_t freq; } audio_state = {48000};

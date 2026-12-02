@@ -1673,8 +1673,10 @@ static uint8_t cs_pin_status(uint8_t type, uint8_t role, uint8_t pin, uint8_t sl
         if (sh != PIN_CONFIG_SUCCESS) return sh;
     }
     // Two PWM outputs on different GPIOs can still share one slice output
-    // (e.g. GPIO 0 and 16 are both slice 0 channel A on RP2040).
+    // (e.g. GPIO 0 and 16 are both slice 0 channel A on RP2040). A PWM audio
+    // output owns its whole slice.
     if (cs_type_is_pwm(type)) {
+        if (pin_pwm_slice_conflicts(st, PIN_FN_CS, slot, pin)) return CS_STATUS_PWM_CONFLICT;
         uint slice = pwm_gpio_to_slice_num(pin);
         uint chan  = pwm_gpio_to_channel(pin);
         for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++) {

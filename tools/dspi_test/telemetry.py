@@ -16,10 +16,8 @@ STRUCTS = {
         ("usb_audio_alt_set", 12, "B"), ("usb_audio_mounted", 13, "B"))),
     "SYS.PIPELINE_STATS": (24, (
         ("ring_underruns", 0, "I"), ("ring_drops", 4, "I"), ("min_prewrite", 8, "I"),
-        ("input_delivery_worst_gap_us", 12, "I"), ("bg_over_budget_count", 16, "I"))),
-    "SYS.PDM_STATS": (16, (
-        ("ring_overruns", 0, "I"), ("ring_underruns", 4, "I"), ("dma_overruns", 8, "I"),
-        ("dma_underruns", 12, "I"))),
+        ("input_delivery_worst_gap_us", 12, "I"), ("bg_over_budget_count", 16, "I"),
+        ("pwm_late_writes", 20, "I"))),
     "SYS.SPDIF_TX_STATS": (24, (
         ("spdif_underruns", 0, "I"), ("dma_starvations", 4, "I"), ("dma_starvations_0", 8, "I"),
         ("dma_starvations_1", 12, "I"), ("dma_starvations_2", 16, "I"), ("dma_starvations_3", 20, "I"))),
@@ -61,10 +59,6 @@ def pipeline_stats(dev) -> dict:
     return read_struct(dev, "SYS.PIPELINE_STATS")
 
 
-def pdm_stats(dev) -> dict:
-    return read_struct(dev, "SYS.PDM_STATS")
-
-
 def spdif_tx_stats(dev) -> dict:
     """spdif_underruns counts USB packet gaps of 2 to 50 ms, not S/PDIF line events."""
     return read_struct(dev, "SYS.SPDIF_TX_STATS")
@@ -90,14 +84,12 @@ def levels(dev, num_channels: int) -> dict:
 
 _SLOT = ("consumer_free", "consumer_prepared", "consumer_playing", "consumer_fill_pct",
          "consumer_min_fill_pct", "consumer_max_fill_pct", "fill_centi_pct")
-_PDM = ("dma_fill_pct", "dma_min_fill_pct", "dma_max_fill_pct",
-        "ring_fill_pct", "ring_min_fill_pct", "ring_max_fill_pct")
 
 
 def buffer_stats(dev) -> dict:
-    """SYS.BUFFER_STATS. Each read advances `sequence`, which restarts near 0 after a reboot."""
+    """SYS.BUFFER_STATS. Each read advances `sequence`, which restarts near 0 after a reboot.
+    Bytes 36..43 are reserved and read zero."""
     b = dev.pget("SYS.BUFFER_STATS", length=44)
     n, flags, seq = struct.unpack_from("<BBH", b)
     slots = [dict(zip(_SLOT, struct.unpack_from("<BBBBBBH", b, 4 + 8 * i))) for i in range(n)]
-    pdm = dict(zip(_PDM, struct.unpack_from("<6B", b, 36)))
-    return dict(num_spdif=n, flags=flags, sequence=seq, spdif=slots, pdm=pdm)
+    return dict(num_spdif=n, flags=flags, sequence=seq, spdif=slots, reserved=bytes(b[36:44]))

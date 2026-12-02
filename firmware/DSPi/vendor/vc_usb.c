@@ -7,6 +7,7 @@
 #include "config.h"
 #include "usb_descriptors.h"
 #include "pico/bootrom.h"
+#include "audio_pipeline.h"
 
 static bool vc_usb_reboot_pending;
 static uint8_t vc_usb_rx[VC_USB_RX_MAX] __attribute__((aligned(4)));
@@ -127,6 +128,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         if (vc_usb_is_bulk(page, req->bRequest)) vc_bulk_usb_ack(id, is_get);
         if (!is_get && vc_usb_reboot_pending) {
             vc_usb_reboot_pending = false;
+            output_pwm_ramp_down(0xFF, OUTPUT_PWM_RAMP_TIMEOUT_MS);   // no pop on the PWM outputs
             reset_usb_boot(0, 0);
         }
     }

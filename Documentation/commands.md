@@ -67,7 +67,7 @@ Reading it back with `C1 21 00 00 02 05 04 00` returns `00 00 40 C0`.
 SETUP  41 12 00 00 02 09 00 00
 ```
 
-**A refused request and its reason.** Read `ROUTE.OUTPUT_GAIN` of output 9. No platform has an output 9 (RP2350 has outputs 0 to 8), so the device STALLs. The next request reads `SYS.LAST_RESULT` (page `0x01`, command `0x14`).
+**A refused request and its reason.** Read `ROUTE.OUTPUT_GAIN` of output 9. No platform has an output 9 (RP2350 has outputs 0 to 7), so the device STALLs. The next request reads `SYS.LAST_RESULT` (page `0x01`, command `0x14`).
 
 ```
 SETUP  C1 21 09 00 02 05 04 00     -> STALL
@@ -106,7 +106,7 @@ A STALL is an answer, not a fault. Retrying the same request gives the same answ
 - **GET replies** are at most 256 bytes (`SYS.PROTOCOL_INFO` bytes 10 and 11), except for the bulk commands. A fixed-length reply always has the length in the "GET bytes" column. A `var` reply has the length the command describes.
 - **Truncation.** The device sends at most `wLength` bytes. A shorter `wLength` gets a prefix of the same reply (for example 6 bytes of `SYS.PROTOCOL_INFO` return `44 53 50 69 01 00`). A longer `wLength` gets the whole reply and a short packet, which is how a host learns the length of a `var` reply. Ask for the length you know.
 - **Long data** is read in pieces addressed by a byte offset in `wValue`. `MEAS.RTA_BINS` returns at most 256 bytes per request, and `STORE.ALL_PARAMS_CHUNK` moves the bulk structure in pieces.
-- **Bulk commands** (`BULK` flag) use the 6292-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
+- **Bulk commands** (`BULK` flag) use the 5920-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
 
 ### 1.5 Result codes and `SYS.LAST_RESULT`
 
@@ -266,9 +266,9 @@ Several index spaces exist. Mixing them up is the most common integration bug.
 
 ### 4.1 Channel index
 
-`NUM_CHANNELS` is 7 on RP2040 and 17 on RP2350. Inputs and outputs share one index space, inputs first. Inputs are channels in their own right, with their own EQ and meters. Channel indices address EQ bands, channel delays, channel names, meters and the analyser's band data.
+`NUM_CHANNELS` is 6 on RP2040 and 16 on RP2350. Inputs and outputs share one index space, inputs first. Inputs are channels in their own right, with their own EQ and meters. Channel indices address EQ bands, channel delays, channel names, meters and the analyser's band data.
 
-| Index | RP2040 (2 in + 5 out) | RP2350 (8 in + 9 out) |
+| Index | RP2040 (2 in + 4 out) | RP2350 (8 in + 8 out) |
 |---|---|---|
 | 0 | Input 1 (L) | Input 1 (L) |
 | 1 | Input 2 (R) | Input 2 (R) |
@@ -276,7 +276,7 @@ Several index spaces exist. Mixing them up is the most common integration bug.
 | 3 | Out 2: S/PDIF 1 R | Input 4 |
 | 4 | Out 3: S/PDIF 2 L | Input 5 |
 | 5 | Out 4: S/PDIF 2 R | Input 6 |
-| 6 | Out 5: PDM sub | Input 7 |
+| 6 | - | Input 7 |
 | 7 | - | Input 8 |
 | 8 | - | Out 1: S/PDIF 1 L |
 | 9 | - | Out 2: S/PDIF 1 R |
@@ -286,26 +286,25 @@ Several index spaces exist. Mixing them up is the most common integration bug.
 | 13 | - | Out 6: S/PDIF 3 R |
 | 14 | - | Out 7: S/PDIF 4 L |
 | 15 | - | Out 8: S/PDIF 4 R |
-| 16 | - | Out 9: PDM sub |
 
 `NUM_INPUT_CHANNELS` (2 or 8) is the platform maximum. How many inputs carry audio depends on the active source. USB follows its alt setting (2, 4, 6 or 8 channels on RP2350), I2S follows `INPUT.I2S_RX_CHANNELS`, ADAT is always 8 and S/PDIF is always 2. `INPUT.STATUS` and `MEAS.LEVELS` report the live count. Input channels have EQ and meters but no crossover. Output channels have EQ, crossover, gain, delay and mute.
 
 ### 4.2 Output index
 
-`NUM_OUTPUT_CHANNELS` is 5 on RP2040 and 9 on RP2350. Output indices address the matrix columns, the per-output controls in `ROUTE`, the limiter, and every per-output bit mask (bit k is output k). Output `k` is channel `k + NUM_INPUT_CHANNELS`, so add 2 on RP2040 and 8 on RP2350. The last output is always the PDM sub.
+`NUM_OUTPUT_CHANNELS` is 4 on RP2040 and 8 on RP2350. Output indices address the matrix columns, the per-output controls in `ROUTE`, the limiter, and every per-output bit mask (bit k is output k). Output `k` is channel `k + NUM_INPUT_CHANNELS`, so add 2 on RP2040 and 8 on RP2350. Every output belongs to an output slot.
 
 | Output | RP2040 channel | RP2350 channel | Meaning |
 |---|---|---|---|
 | 0 | 2 | 8 | S/PDIF 1 L |
 | 1 | 3 | 9 | S/PDIF 1 R |
 | ... | ... | ... | ... |
-| `NUM_OUTPUT_CHANNELS - 1` | 6 | 16 | PDM sub |
+| `NUM_OUTPUT_CHANNELS - 1` | 5 | 15 | Last slot R |
 
 ### 4.3 Output slots and pin outputs
 
-An **output slot** is one physical stereo output (`NUM_SPDIF_INSTANCES` is 2 on RP2040 and 4 on RP2350). Slot `s` carries outputs `2s` and `2s + 1`. Any slot can be S/PDIF or I2S (`OUTPUT.TYPE`), and the output index does not change when a slot changes type. Bit `s` of `FX.CROSSFEED_OUTPUTS` is slot `s`.
+An **output slot** is one physical stereo output (`NUM_SPDIF_INSTANCES` is 2 on RP2040 and 4 on RP2350). Slot `s` carries outputs `2s` and `2s + 1`. Any slot can be S/PDIF, I2S or PWM (`OUTPUT.TYPE`), and the output index does not change when a slot changes type. Bit `s` of `FX.CROSSFEED_OUTPUTS` is slot `s`.
 
-A **pin output** is one output data pin (`NUM_PIN_OUTPUTS` is 3 on RP2040 and 5 on RP2350). There is one per slot, then the PDM sub.
+A **pin output** is one output data pin (`NUM_PIN_OUTPUTS` is 2 on RP2040 and 4 on RP2350), one per slot. Pin output `s` is slot `s`.
 
 | Pin output | Output | Default GPIO |
 |---|---|---|
@@ -313,7 +312,8 @@ A **pin output** is one output data pin (`NUM_PIN_OUTPUTS` is 3 on RP2040 and 5 
 | 1 | Slot 1 (outputs 2, 3) | 7 |
 | 2 (RP2350) | Slot 2 (outputs 4, 5) | 8 |
 | 3 (RP2350) | Slot 3 (outputs 6, 7) | 9 |
-| last (2 on RP2040, 4 on RP2350) | PDM sub | 10 |
+
+A PWM slot drives two pins. The pin output's GPIO carries the left channel and `OUTPUT.PIN_R` the right. The two must be the A and B outputs of one RP2xxx PWM slice, which in practice means a GPIO pair `2n`, `2n + 1` (or any two GPIOs on the same slice). Every slot stores a right pin whatever its type. The default is the slice partner of the default left pin (`pin ^ 1`), so with factory pins a PWM slot 0 needs GPIO 7, which slot 1 holds. Move a pin first. *Updated 2026-12-02.*
 
 ### 4.4 Band index
 
@@ -334,15 +334,15 @@ Every command has one address kind. It fixes what `wValue` means and which value
 | # | Kind | `wValue` | Valid range RP2040 | Valid range RP2350 |
 |---|---|---|---|---|
 | 0 | `NONE` | Nothing | 0 only | 0 only |
-| 1 | `CHANNEL` | Channel (4.1) | 0-6 | 0-16 |
+| 1 | `CHANNEL` | Channel (4.1) | 0-5 | 0-15 |
 | 2 | `INPUT` | Input channel | 0-1 | 0-7 |
-| 3 | `OUTPUT` | Output (4.2) | 0-4 | 0-8 |
-| 4 | `OUTPUT_ALL` | Output, or `0xFF` for all outputs on a SET | 0-4, `0xFF` | 0-8, `0xFF` |
+| 3 | `OUTPUT` | Output (4.2) | 0-3 | 0-7 |
+| 4 | `OUTPUT_ALL` | Output, or `0xFF` for all outputs on a SET | 0-3, `0xFF` | 0-7, `0xFF` |
 | 5 | `SLOT` | Output slot (4.3) | 0-1 | 0-3 |
-| 6 | `PIN_OUTPUT` | Pin output (4.3) | 0-2 | 0-4 |
+| 6 | `PIN_OUTPUT` | Pin output (4.3) | 0-1 | 0-3 |
 | 7 | `PRESET` | Preset slot | 0-9 | 0-9 |
-| 8 | `CH_BAND` | `(channel << 8) \| band` (4.4) | channel 0-6 | channel 0-16 |
-| 9 | `IN_OUT` | `(input << 8) \| output` | input 0-1, output 0-4 | input 0-7, output 0-8 |
+| 8 | `CH_BAND` | `(channel << 8) \| band` (4.4) | channel 0-5 | channel 0-15 |
+| 9 | `IN_OUT` | `(input << 8) \| output` | input 0-1, output 0-3 | input 0-7, output 0-7 |
 | 10 | `SOURCE` | Input source ID (4.6) | 0-6 | 0-6 |
 | 11 | `SPDIF_RX` | S/PDIF input index | 0-3 | 0-3 |
 | 12 | `I2S_PAIR` | I2S input stereo pair | 0 | 0-3 |
@@ -414,7 +414,7 @@ Without a board-specific pin map, a GPIO is usable when it is not 23, 24 or 25 (
 
 Pin SETs refuse a GPIO that another function already claims with `VC_ERR_PIN_IN_USE`. The claim check covers these owners.
 
-- Every output data pin (S/PDIF or I2S slots, PDM).
+- Every output data pin (S/PDIF or I2S slots), and both pins of a PWM slot. A PWM slot also holds its whole PWM slice against other PWM users, a Control Surfaces PWM binding included.
 - S/PDIF input 1 always, and S/PDIF inputs 2 to 4 only while enabled.
 - The ADAT output and ADAT input pins (RP2350) while each is enabled. The ADAT input may share the ADAT output's pin for a loopback test.
 - The I2S BCK and LRCLK pair (both pairs in split clock-pin mode) while any slot is I2S or I2S is the active input.
@@ -436,10 +436,10 @@ The page map is generated from the firmware's page table. Pages `0x0D` to `0x7F`
 
 | Page | Mnemonic | Revision | Commands | Description |
 |---|---|---|---|---|
-| 0x01 | `SYS` | 1 | 20 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
+| 0x01 | `SYS` | 2 | 19 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
 | 0x02 | `STORE` | 1 | 12 | Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters |
 | 0x03 | `INPUT` | 2 | 24 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
-| 0x04 | `OUTPUT` | 1 | 13 | Output type and pins, output latency, ADAT TX, DAC hardware mute |
+| 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 1 | 15 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
 | 0x07 | `DYN` | 1 | 17 | Limiter, leveller, loudness |
@@ -472,14 +472,14 @@ Discovery, identity, the device name, the last result, the bootloader jump, and 
 | 0x20 | `PLATFORM` | G | none | 7 | - |  | Platform ID, packed version, output count, then minor, patch and beta numbers |
 | 0x21 | `SERIAL` | G | none | 16 | - |  | USB serial number string |
 | 0x22 | `BUILD_INFO` | G | none | 64 | - |  | Git describe and build date |
-| 0x23 | `CORE1_MODE` | G | none | 1 | - |  | Current core 1 mode |
+| 0x23 | `CORE1_MODE` | G | none | 1 | - |  | Current core 1 mode: 0 idle, 2 EQ worker (1 is retired) |
 | 0x24 | `DEVICE_NAME` | G, S | none | 32 | 1-32 | DEFERRED, FLASH, RESTART | Board name, NUL padded; a SET keeps at most 31 bytes |
 | 0x30 | `ENTER_BOOTLOADER` | S0 | none | - | 0 | RESTART | Reboot into the USB bootloader after the reply has gone out |
 | 0x40 | `SYSTEM_STATUS` | G | none | 16 | - |  | clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads |
 | 0x41 | `USB_AUDIO_STATUS` | G | none | 16 | - |  | USB audio packets, ring overruns, worst packet gap us, alt, mounted |
 | 0x42 | `BUFFER_STATS` | G | none | 44 | - |  | BufferStatsPacket; each read advances its sequence counter |
-| 0x43 | `PIPELINE_STATS` | G | none | 24 | - |  | Output ring underruns, drops, min prewrite, input gap us, background over budget |
-| 0x44 | `PDM_STATS` | G | none | 16 | - |  | PDM ring overruns, ring underruns, DMA overruns, DMA underruns |
+| 0x43 | `PIPELINE_STATS` | G | none | 24 | - |  | Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes |
+| 0x44 | _reserved_ | - | - | - | - | - | retired: PDM_STATS |
 | 0x45 | `SPDIF_TX_STATS` | G | none | 24 | - |  | USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3 |
 | 0x4F | `STATS_RESET` | S | none | - | 1 |  | Bitmask; bit 0 resets buffer watermarks and worst-gap fields |
 | 0x50 | `PIN_STATE` | G | none | 24 | - |  | Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask |
@@ -513,7 +513,7 @@ Discovery, identity, the device name, the last result, the bootloader jump, and 
 | 0 | u8 | Platform: 0 RP2040, 1 RP2350 |
 | 1 | u8 | Firmware major |
 | 2 | u8 | `(minor << 4) \| patch`, a legacy packed form |
-| 3 | u8 | `NUM_OUTPUT_CHANNELS` (5 or 9) |
+| 3 | u8 | `NUM_OUTPUT_CHANNELS` (4 or 8) |
 | 4 | u8 | Firmware minor |
 | 5 | u8 | Firmware patch |
 | 6 | u8 | Beta number, 0 for a final release |
@@ -522,7 +522,7 @@ Firmware 1.1.7 beta 1 on RP2350 answers `01 01 17 09 01 07 01`. The version is f
 
 `SYS.SERIAL` is the 16-character USB serial number string, ASCII, with no terminator. `SYS.BUILD_INFO` is 64 bytes of ASCII. Bytes 0 to 47 hold the `git describe` string, bytes 48 to 59 the build date `YYYY-MM-DD`, and the rest is zero. It is provenance for people and no host logic should parse it.
 
-`SYS.CORE1_MODE` is one byte, 0 idle, 1 PDM output or 2 EQ worker. Core 1 runs either the PDM sub output or the EQ of outputs 2 to 7 (RP2350) or 2 to 3 (RP2040), never both. `ROUTE.OUTPUT_ENABLE_CONFLICT` tells whether enabling an output would collide with the current mode.
+`SYS.CORE1_MODE` is one byte, 0 idle or 2 EQ worker. Value 1 is retired and never reported. Core 1 runs the EQ of outputs 2 to 7 (RP2350) or 2 to 3 (RP2040) while any of them is enabled. `ROUTE.OUTPUT_ENABLE_CONFLICT` always reads 0, because no output enable collides with the Core 1 mode.
 
 ### 6.3 Device name
 
@@ -568,7 +568,7 @@ Firmware 1.1.7 beta 1 on RP2350 answers `01 01 17 09 01 07 01`. The version is f
 | 16 | u32 | Background steps that ran over their time budget |
 | 20 | u32 | Reserved, 0 |
 
-`SYS.PDM_STATS` (16 bytes) is four u32 counters. They count PDM ring overruns, PDM ring underruns, PDM DMA overruns and PDM DMA underruns.
+`0x44` is retired and answers `VC_ERR_UNKNOWN`. Page revision 2 of `SYS` marks the change.
 
 `SYS.SPDIF_TX_STATS` (24 bytes) is six u32 counters. The first, named `spdif_underruns` in the firmware, counts USB audio packet gaps longer than 2 ms and shorter than 50 ms (not counted during a preset load), the gaps that would starve the outputs. It does not measure the S/PDIF transmitters. Then come total output DMA starvations and the starvations of slots 0, 1, 2 and 3. Slots 2 and 3 read 0 on RP2040.
 
@@ -577,10 +577,10 @@ Firmware 1.1.7 beta 1 on RP2350 answers `01 01 17 09 01 07 01`. The version is f
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u8 | `num_spdif`: output slots (2 or 4) |
-| 1 | u8 | Flags: bit 0 PDM enabled, bit 1 USB stream started |
+| 1 | u8 | Flags: bit 1 USB stream started. Bit 0 is retired and reads 0 |
 | 2 | u16 | Sequence, increments on every read |
 | 4 | 4 x 8 bytes | One record per output slot (S/PDIF or I2S). Records past `num_spdif` are zero |
-| 36 | 8 bytes | PDM record. Zero while PDM is disabled |
+| 36 | 8 bytes | Reserved, always 0 |
 
 Per-slot record (8 bytes).
 
@@ -594,9 +594,9 @@ Per-slot record (8 bytes).
 | 5 | u8 | Highest fill percent since the last reset |
 | 6 | u16 | Fill in hundredths of a percent of 768 frames, sample resolution. May exceed 10000. Saturates at 65535. 0 when there is no valid reading |
 
-During an output type switch a slot reads 16, 0, 0. The PDM record is six u8 fields followed by 2 reserved bytes. The fields are DMA fill percent, DMA minimum, DMA maximum, ring fill percent, ring minimum and ring maximum.
+During an output type switch a slot reads 16, 0, 0.
 
-`SYS.STATS_RESET` takes a 1-byte mask. Bit 0 resets the watermarks. They are the per-slot and PDM minimum and maximum fill, the lowest pre-write fill, the worst input gap and the worst USB packet gap. Counters are never reset. Spec: `Features/buffer_statistics_spec.md`. Any other bit is `VC_ERR_VALUE`.
+`SYS.STATS_RESET` takes a 1-byte mask. Bit 0 resets the watermarks. They are the per-slot minimum and maximum fill, the lowest pre-write fill, the worst input gap and the worst USB packet gap. Counters are never reset. Spec: `Features/buffer_statistics_spec.md`. Any other bit is `VC_ERR_VALUE`.
 
 ---
 
@@ -618,7 +618,7 @@ The preset store, the startup policy, IO configuration persistence, factory rese
 | 0x20 | `OUTPUT_CONFIG_MODE` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | IO config persistence: 0 independent, 1 with preset; other values store 0 |
 | 0x21 | `OUTPUT_CONFIG_SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the live IO config to the device-wide block |
 | 0x30 | `FACTORY_RESET` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live state to factory defaults; stored presets are kept and no flash is written |
-| 0x40 | `ALL_PARAMS` | G, S | none | 6292 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V37; a SET must be the whole struct |
+| 0x40 | `ALL_PARAMS` | G, S | none | 5920 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V38; a SET must be the whole struct |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
 <!-- VC:END STORE -->
@@ -844,10 +844,13 @@ The physical output bus. This page holds slot types and pins, output latency, th
 
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
-| 0x10 | `TYPE` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | Type of one output slot, 0 S/PDIF or 1 I2S |
-| 0x11 | `PIN` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | GPIO of one pin output; 0xFF restores its default |
+| 0x10 | `TYPE` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM |
+| 0x11 | `PIN` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks |
 | 0x12 | `PIN_AVAIL` | G | pin output | 24 | - |  | Pins one pin output could take: status, flags, generation, valid and free masks |
-| 0x20 | `LATENCY` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | Requested output latency option ID |
+| 0x13 | `PIN_R` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner |
+| 0x14 | `PWM_PIN_AVAIL` | G | pin output | 40 | - |  | Pins one PWM output could take, roles left and right: status, flags, generation, valid and free masks |
+| 0x15 | `PWM_LEVEL` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | PWM quality level of one slot, 0 Low, 1 Medium, 2 High; stored for every type |
+| 0x20 | `LATENCY` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | Requested output latency option ID; NOT_PWM options are refused while a slot is PWM |
 | 0x21 | `LATENCY_STATUS` | G | none | 12 | - |  | Requested and effective latency, ring target, batch, pending flag, option count |
 | 0x22 | `LATENCY_OPTIONS` | G | none | var | - |  | Every latency option, 8 bytes each, with its effective latency now |
 | 0x30 | `ADAT_TX_ENABLE` | G, S | none | 1 | 1 | DEFERRED, RESTART | ADAT output enable (build: `PICO_RP2350` only) |
@@ -862,15 +865,29 @@ The physical output bus. This page holds slot types and pins, output latency, th
 
 ### 9.1 Slot type and pins
 
-`OUTPUT.TYPE` sets one slot (address 0 to 1 on RP2040, 0 to 3 on RP2350) to 0 S/PDIF or 1 I2S. Another value is `VC_ERR_VALUE`. The main loop tears the slot's output down and builds the new one inside a synchronized restart of every slot, so all outputs stay sample-aligned. The GET reports the live type, which changes once the switch has run. I2S slots share one BCK and LRCLK pair (`CLOCK` page).
+*Updated 2026-12-02.*
 
-`OUTPUT.PIN` moves the data pin of one pin output (section 4.3). `0xFF` restores the default. A slot pin change is applied by the main loop, which mutes and restarts every slot together. The PDM sub pin moves at once, and only while the PDM output is not running (`VC_ERR_STATE` otherwise). Disable the PDM output first.
+`OUTPUT.TYPE` sets one slot (address 0 to 1 on RP2040, 0 to 3 on RP2350) to 0 S/PDIF, 1 I2S or 2 PWM. Any slot of either platform can be PWM. Another value is `VC_ERR_VALUE`. The main loop tears the slot's output down and builds the new one inside a synchronized restart of every slot, so all outputs stay sample-aligned. The GET reports the live type, which changes once the switch has run. I2S slots share one BCK and LRCLK pair (`CLOCK` page). A PWM slot drives its left and right pins directly from a PWM slice, for a filtered analog output (spec: `Features/pwm_output_plan.md`).
 
-| Refusal | Result |
+| `OUTPUT.TYPE` refusal | Result |
 |---|---|
-| GPIO not valid for the output function | `VC_ERR_PIN_INVALID` |
-| GPIO held by another function | `VC_ERR_PIN_IN_USE` |
-| PDM pin while PDM runs | `VC_ERR_STATE` |
+| Type 3 or more | `VC_ERR_VALUE` |
+| Switch to PWM while the selected latency option has the `NOT_PWM` flag (9.2), stored or queued | `VC_ERR_STATE` |
+| Switch to PWM with a left and right pin that do not form a valid PWM pair | `VC_ERR_PIN_INVALID` |
+| Switch whose pins (the PWM pair, or the I2S clock pair) another function holds | `VC_ERR_PIN_IN_USE` |
+
+`OUTPUT.PIN` moves the data pin of one pin output (section 4.3). On a PWM slot it is the left pin. `0xFF` restores the default. If the stored right pin no longer pairs with the new left pin, the device moves the right pin to the new pin's slice partner in the same SET and sends `PARAM_CHANGED` against bulk field `pins_r` as well as `pins`. On a PWM slot the pair is checked as one unit. The main loop applies the change and mutes and restarts every slot together. An address of `NUM_PIN_OUTPUTS` or more is `VC_ERR_ADDRESS`.
+
+`OUTPUT.PIN_R` reads and sets the right pin of one pin output. The pin must form a PWM pair with the slot's left pin, whatever the slot's type. `0xFF` restores the left pin's slice partner. On a slot that is not PWM the right pin is a stored preference that holds nothing and restarts nothing. On a PWM slot a move restarts every slot together, as `OUTPUT.PIN` does.
+
+| `OUTPUT.PIN`, `OUTPUT.PIN_R` refusal | Result |
+|---|---|
+| GPIO not valid for the output function, or (PWM) the two pins are not one slice's A and B outputs | `VC_ERR_PIN_INVALID` |
+| GPIO held by another function, or (PWM) its slice driven by another PWM user | `VC_ERR_PIN_IN_USE` |
+
+`OUTPUT.PIN_AVAIL` answers for the slot's data pin alone, with one group and one role (reply layout: `Features/pin_availability_query_spec.md` section 8.2). `OUTPUT.PWM_PIN_AVAIL` (40 bytes) answers for the slot as a PWM pair: one group, two roles (left, right). Either pin of a pair can be left or right, so both roles carry the same masks. A valid bit means the GPIO and its slice partner form a usable pair, and a pair is free when both of its pins are set in the free mask. A host showing a PWM slot uses `OUTPUT.PWM_PIN_AVAIL`.
+
+`OUTPUT.PWM_LEVEL` sets the PWM quality level of one slot: 0 Low, 1 Medium, 2 High (the default). 3 or more is `VC_ERR_VALUE`. Every slot stores a level whatever its type, so a slot switched to PWM later uses it. The main loop applies a change. On a PWM slot it is either applied live or through a muted, synchronized restart of every slot, whichever the level change needs. A queued level reads back at once, and the SET sends `PARAM_CHANGED` against bulk field `pwm_levels` (`OUTPUT.PIN_R` does the same for `pins_r`). Right pins and levels persist with the IO configuration, like the pins.
 
 ### 9.2 Output latency
 
@@ -878,22 +895,22 @@ The output latency sets how far ahead of the output the rings are filled. It is 
 
 | ID | Latency | Note |
 |---|---|---|
-| 1 | 0.67 ms | Stream inputs only |
-| 2 | 1 ms | Stream inputs only |
+| 1 | 0.67 ms | Stream inputs only. Not while a slot is PWM |
+| 2 | 1 ms | Stream inputs only. Not while a slot is PWM |
 | 3 | 2 ms | |
 | 4 | 3 ms | |
 | 5 | 4 ms | Default |
 | 6 | 6 ms | |
 | 7 | 8 ms | |
 
-A stream-only option requested while the source is USB runs as 2 ms. While an AC-3 or DTS stream decodes on S/PDIF input (RP2350), options 1 to 4 run as 4 ms and the request returns when the stream ends (section 8.6). `OUTPUT.LATENCY` takes an option ID (`VC_ERR_VALUE` for an unknown one). The main loop writes it to flash and restarts every output together. The GET returns the queued ID while a change is pending and the stored ID otherwise, so a SET reads back at once. Re-sending the stored ID with nothing pending is a no-op. No notification is sent.
+A stream-only option requested while the source is USB runs as 2 ms. Options 1 and 2 carry the `NOT_PWM` flag, because the PWM output needs more lead. While any slot is PWM (live or with a switch queued), `OUTPUT.LATENCY` refuses them with `VC_ERR_STATE`, and `OUTPUT.TYPE` refuses a switch to PWM while one of them is selected. PWM wins on a restore. When a preset load, bulk SET, factory reset or boot leaves any slot PWM, a stored, live or queued request for option 1 or 2 is changed to option 3 (2 ms) and the stored value rewritten. While an AC-3 or DTS stream decodes on S/PDIF input (RP2350), options 1 to 4 run as 4 ms and the request returns when the stream ends (section 8.6). `OUTPUT.LATENCY` takes an option ID (`VC_ERR_VALUE` for an unknown one). The main loop writes it to flash and restarts every output together. The GET returns the queued ID while a change is pending and the stored ID otherwise, so a SET reads back at once. Re-sending the stored ID with nothing pending is a no-op. No notification is sent.
 
 `OUTPUT.LATENCY_STATUS` (12 bytes).
 
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u8 | Requested option ID (stored) |
-| 1 | u8 | Effective option ID (in force; differs from the request for a stream-only option on USB and under the decode floor) |
+| 1 | u8 | Effective option ID (in force; differs from the request for a stream-only option on USB, under the decode floor, and for a `NOT_PWM` option while a slot is PWM) |
 | 2 | u16 | Effective latency, us (ring fill target at the current rate) |
 | 4 | u16 | Live ring fill target, frames |
 | 6 | u16 | Stream input batch at the current rate, frames |
@@ -906,7 +923,7 @@ A stream-only option requested while the source is USB runs as 2 ms. While an AC
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u8 | Option ID |
-| 1 | u8 | Flags: bit 0 stream inputs only, bit 7 (`0x80`) runs as itself on the active source now |
+| 1 | u8 | Flags: bit 0 stream inputs only, bit 1 (`0x02`, `NOT_PWM`) refused while a slot is PWM, bit 7 (`0x80`) runs as itself on the active source and output types now |
 | 2 | u16 | Nominal latency, us |
 | 4 | u16 | Nominal stream input batch, us |
 | 6 | u16 | What selecting it gives now, us, with the source and rate applied |
@@ -961,11 +978,11 @@ The matrix mixer, the per-output controls, delays, channel names, input preamps 
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
 | 0x10 | `MATRIX_ROUTE` | G, S | `(input << 8) \| output` | 8 | 8 |  | One crosspoint: u8 enabled, u8 phase invert, u16 reserved, f32 gain dB |
-| 0x20 | `OUTPUT_ENABLE` | G, S | output | 1 | 1 |  | Output enable; an enable that collides with the core 1 mode is VC_ERR_STATE |
+| 0x20 | `OUTPUT_ENABLE` | G, S | output | 1 | 1 |  | Output enable, non-zero enables |
 | 0x21 | `OUTPUT_GAIN` | G, S | output | 4 | 4 |  | Output gain, f32 dB |
 | 0x22 | `OUTPUT_MUTE` | G, S | output | 1 | 1 |  | Output mute, byte stored as sent |
 | 0x23 | `OUTPUT_DELAY` | G, S | output | 4 | 4 |  | Output delay, f32 ms, negative clamps to 0 |
-| 0x24 | `OUTPUT_ENABLE_CONFLICT` | G | output | 1 | - |  | 1 when enabling this output would collide with the core 1 mode |
+| 0x24 | `OUTPUT_ENABLE_CONFLICT` | G | output | 1 | - |  | 1 when enabling this output would collide with the core 1 mode; no output does, so always 0 |
 | 0x30 | `CHANNEL_DELAY` | G, S | channel | 4 | 4 |  | Channel delay, f32 ms, negative clamps to 0 |
 | 0x31 | `CHANNEL_NAME` | G, S | channel | 32 | 1-32 |  | Channel name, 32 bytes NUL padded; SET stores at most 31 |
 | 0x40 | `PREAMP` | G, S | input channel | 4 | 4 |  | Input channel preamp, f32 dB, non-finite is VC_ERR_VALUE |
@@ -995,14 +1012,14 @@ On RP2350, an output the upmixer routes a generated channel to no longer receive
 
 Addressed by output index.
 
-- `ROUTE.OUTPUT_ENABLE`: non-zero enables. Core 1 runs either the PDM output or the EQ of outputs 2 to 7 (RP2350) or 2 to 3 (RP2040). Enabling an output that would need both is `VC_ERR_STATE`. `ROUTE.OUTPUT_ENABLE_CONFLICT` reads 1 when that would happen. A change of Core 1 mode takes effect at once.
+- `ROUTE.OUTPUT_ENABLE`: non-zero enables. Enabling any of outputs 2 to 7 (RP2350) or 2 to 3 (RP2040) puts Core 1 in EQ worker mode, at once. No enable is refused. `ROUTE.OUTPUT_ENABLE_CONFLICT` always reads 0.
 - `ROUTE.OUTPUT_GAIN` is in dB and takes any finite value.
 - `ROUTE.OUTPUT_MUTE`: non-zero mutes. The byte is stored as sent.
 - `ROUTE.OUTPUT_DELAY` is in ms. Negative values clamp to 0.
 
 ### 10.3 Delays
 
-There is one delay per channel. `ROUTE.CHANNEL_DELAY` addresses it by channel index and `ROUTE.OUTPUT_DELAY` by output index. Only output channels are delayed. A value stored on an input channel reads back but has no effect. The delay line holds 1023 samples on RP2040 and 2047 on RP2350, about 21 ms and 42 ms at 48 kHz and half that at 96 kHz. Longer values are stored but capped when applied. The PDM sub carries a fixed alignment offset, so it reaches the cap slightly earlier.
+There is one delay per channel. `ROUTE.CHANNEL_DELAY` addresses it by channel index and `ROUTE.OUTPUT_DELAY` by output index. Only output channels are delayed. A value stored on an input channel reads back but has no effect. The delay line holds 1023 samples on RP2040 and 2047 on RP2350, about 21 ms and 42 ms at 48 kHz and half that at 96 kHz. Longer values are stored but capped when applied.
 
 `ROUTE.OUTPUT_DELAY` writes both the output's record and its channel delay. `ROUTE.CHANNEL_DELAY` on an output channel writes the channel delay only, so `ROUTE.OUTPUT_DELAY` then still reads the old value. Set output delays through `ROUTE.OUTPUT_DELAY`.
 
@@ -1100,7 +1117,7 @@ Each output has its own lookahead limiter. The four parameters are float32 value
 
 A NaN is `VC_ERR_VALUE`. An infinity clamps to the end of the range. A SET on a linked output writes every member of its group. Joining a group adopts the settings of the group's lowest-numbered member. Each SET sends `PARAM_CHANGED` for every output it wrote. The lookahead delay engages or releases only during silence.
 
-`DYN.LIMITER_METERS` returns one u16 per output (10 bytes on RP2040, 18 on RP2350). Each is the gain reduction in 0.01 dB, 0 for none and 12000 at the floor.
+`DYN.LIMITER_METERS` returns one u16 per output (8 bytes on RP2040, 16 on RP2350). Each is the gain reduction in 0.01 dB, 0 for none and 12000 at the floor.
 
 `DYN.LIMITER_STATUS` (4 bytes) is `engaged` (1 while the lookahead delay is in the signal path), the lookahead in samples (32), the block size in samples (16) and the output count.
 
@@ -1131,7 +1148,7 @@ Loudness compensation boosts low and high frequencies as the user volume falls, 
 | `DYN.LOUDNESS_ENABLE` | u8 | non-zero enables |
 | `DYN.LOUDNESS_REF` | f32 | Reference level, 40 to 100 dB SPL, clamped |
 | `DYN.LOUDNESS_INTENSITY` | f32 | 0 to 200 percent, clamped |
-| `DYN.LOUDNESS_MASK` | u16 | Bit k is output k, PDM included. Default `0xFFFF`. Bits past the output count are stored and ignored |
+| `DYN.LOUDNESS_MASK` | u16 | Bit k is output k. Default `0xFFFF`. Bits past the output count are stored and ignored |
 
 The compensation follows `ROUTE.USER_VOLUME` (or LG Sound Sync, when it drives the volume). Spec: `Features/loudness_compensation_spec.md`.
 
@@ -1148,7 +1165,7 @@ These rules apply to the whole page.
 - Every SET sends `PARAM_CHANGED` at the field's bulk offset, except `FX.SUBHARM_SOLO`.
 - Nothing here writes flash. The settings are part of the preset.
 
-Output masks are u16, bit k = output k (5 outputs on RP2040, 9 on RP2350).
+Output masks are u16, bit k = output k (4 outputs on RP2040, 8 on RP2350).
 
 <!-- VC:BEGIN FX -->
 
@@ -1242,7 +1259,7 @@ Headphone crossfeed mixes a filtered, delayed part of each channel into the othe
 | `FX.CROSSFEED_FREQ` | f32 | Custom cutoff, 500 to 2000 Hz, clamped. Used only by the custom preset |
 | `FX.CROSSFEED_FEED` | f32 | Custom feed level, 0 to 15 dB, clamped. Used only by the custom preset |
 | `FX.CROSSFEED_ITD` | u8 | Interaural time delay, non-zero enables |
-| `FX.CROSSFEED_OUTPUTS` | u8 | Output slots crossfeed applies to, bit s = slot s (outputs 2s and 2s+1). Masked to the slot count. Default `0x01`. The PDM sub is not a slot |
+| `FX.CROSSFEED_OUTPUTS` | u8 | Output slots crossfeed applies to, bit s = slot s (outputs 2s and 2s+1). Masked to the slot count. Default `0x01` |
 
 ### 13.2 Subharmonic synthesizer
 
@@ -1391,7 +1408,7 @@ Changes the width of a stereo image on selected output pairs, both platforms, wi
 | 24 | f32 | XTC mid-path amount, percent | `FX.SPATIAL_MID` | 0 to 100 | 100 |
 | 28 | f32 | Output trim, dB | `FX.SPATIAL_TRIM` | -12 to 0 | 0 |
 
-Width uses only the width fields and XTC only the XTC fields; trim applies to both. XTC lifts the side signal by up to about +10.7 dB at the default attenuation (+12 dB at 2.5 dB), so leave headroom or use the trim. If the output limiter is on for a pair running XTC, link its two outputs: independent gain reduction breaks the cancellation. The config is bulk section `spatial` at offset 6252 and part of the preset.
+Width uses only the width fields and XTC only the XTC fields; trim applies to both. XTC lifts the side signal by up to about +10.7 dB at the default attenuation (+12 dB at 2.5 dB), so leave headroom or use the trim. If the output limiter is on for a pair running XTC, link its two outputs: independent gain reduction breaks the cancellation. The config is bulk section `spatial` at offset 5880 and part of the preset.
 
 ## 14. MEAS (0x09)
 
@@ -1426,7 +1443,7 @@ Measurement. This page holds the level meters, the clip flags, the spectrum anal
 
 ### 14.1 Meters and clip flags
 
-`MEAS.LEVELS` returns `2 x NUM_CHANNELS + 7` bytes (21 on RP2040, 41 on RP2350). N is `NUM_CHANNELS`.
+`MEAS.LEVELS` returns `2 x NUM_CHANNELS + 7` bytes (19 on RP2040, 39 on RP2350). N is `NUM_CHANNELS`.
 
 | Offset | Type | Field |
 |---|---|---|
@@ -1997,7 +2014,7 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 <!-- VC:END DIAG -->
 
-- `DIAG.CLOCK_DIAG` returns the latest once-per-second `ClockDiagPacket` (sysclk, clock trim, servo, per-slot ring, PDM, input and USB feedback state). The authoritative layout is the packed struct in `firmware/DSPi/clock_diag.h`, and `tools/clkdiag_poll.py` decodes it.
+- `DIAG.CLOCK_DIAG` returns the latest once-per-second `ClockDiagPacket` (sysclk, clock trim, servo, per-slot ring, input and USB feedback state). The authoritative layout is the packed struct in `firmware/DSPi/clock_diag.h`, and `tools/clkdiag_poll.py` decodes it.
 - `DIAG.LOOPBACK_STATS` returns two u32 counts, loopback capture overflow frames then underrun frames.
 - `DIAG.LOOP_PROF_SECTION`, `DIAG.LOOP_PROF_JOB` and `DIAG.LOOP_PROF_COMMAND` return a u32 worst time in us, since boot or the last `DIAG.LOOP_PROF_RESET`, for one main-loop section, one background job or one paged command (GET and SET together). Section and job numbers follow the lists in `firmware/DSPi/loop_prof.h`. Reads never clear them. `DIAG.LOOP_PROF_BG_PACE` is a u16 pacing divider for background jobs, where 0 stores 1.
 
@@ -2005,24 +2022,27 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 ## 19. Bulk parameter transfer
 
-`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6292 bytes at wire format version 37, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
+*Updated 2026-12-02.*
+
+`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 5920 bytes at wire format version 38, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
 
 ### 19.1 `STORE.ALL_PARAMS`
 
-**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6292)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
+**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 5920)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
 
-**SET.** `wValue` 0, exactly 6292 bytes. The device checks the request in two steps.
+**SET.** `wValue` 0, exactly 5920 bytes. The device checks the request in two steps.
 
 | When | Check | Result |
 |---|---|---|
-| SETUP | Length is not 6292 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
+| SETUP | Length is not 5920 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is still pending | `VC_ERR_BUSY` (UART and I2C: status `0x04`) |
-| After the data | `format_version` is not 37, `payload_length` is not 6292, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
+| After the data | `format_version` is not 38, `payload_length` is not 5920, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
 Then the main loop applies the structure under a muted, synchronized restart of every output, and sends one `BULK_INVALIDATED` notification with source 2. The bulk SET does not check float values and stores them as sent.
 
 - **It writes no flash.** To keep a bulk-applied state across a power cycle, save it to a preset afterwards.
-- **The IO configuration follows the mode.** The physical IO configuration (pins, input pin and enable settings, ADAT) and the limiter are applied only when `STORE.OUTPUT_CONFIG_MODE` is 1. In mode 0 a bulk SET leaves the device-wide wiring alone.
+- **The IO configuration follows the mode.** The physical IO configuration (pins and PWM right pins, input pin and enable settings, ADAT) and the limiter are applied only when `STORE.OUTPUT_CONFIG_MODE` is 1. In mode 0 a bulk SET leaves the device-wide wiring alone. Output types and PWM levels apply in either mode.
+- **PWM wins over low latency.** If the applied structure leaves any slot PWM, a 0.67 ms or 1 ms latency request becomes 2 ms (section 9.2).
 - **There is no version tolerance.** A host must send exactly the version the device reports in the header of its own GET.
 - Confirm the apply by reading `STORE.ALL_PARAMS` again after the busy window.
 
@@ -2034,11 +2054,11 @@ WinUSB limits a control transfer to 4096 bytes, so USB hosts on Windows move the
 
 **Reading in chunks.** A GET at offset 0 takes the bulk buffer and snapshots the whole state. Later GETs read that snapshot at any offset. The session ends when a chunk that reaches the end of the structure completes, or when any other USB vendor request arrives.
 
-**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6292, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
+**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 5920, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
 
 | Refusal | Result |
 |---|---|
-| Offset at or past 6292 | `VC_ERR_ADDRESS` |
+| Offset at or past 5920 | `VC_ERR_ADDRESS` |
 | A SET chunk that runs past the end, or a zero-length chunk | `VC_ERR_LENGTH` |
 | A chunk with no open session, or a SET chunk at the wrong offset | `VC_ERR_STATE`. Restart at offset 0 (a SET refused for its offset keeps the session, so the right offset can be resent) |
 | The bulk buffer is held elsewhere when offset 0 arrives | `VC_ERR_BUSY` |
@@ -2048,7 +2068,7 @@ Spec: `Features/bulk_params_chunking.md`.
 
 ### 19.3 `WireBulkParams` layout
 
-Offsets are bytes from the start of the structure. Arrays are sized for RP2350 on both platforms. Rows sized `[17]` (delays, EQ, channel names, crossovers) are indexed by channel (section 4.1). On RP2040 rows 0 and 1 are inputs, rows 2 to 6 are outputs and rows 7 to 16 are zero. Crosspoints always use the `[8][9]` stride.
+Offsets are bytes from the start of the structure. Arrays are sized for RP2350 on both platforms. Rows sized `[16]` (delays, EQ, channel names, crossovers) are indexed by channel (section 4.1). On RP2040 rows 0 and 1 are inputs, rows 2 to 5 are outputs and rows 6 to 15 are zero. Crosspoints always use the `[8][8]` stride. The authoritative layout is `firmware/DSPi/bulk_params.h`, whose offsets `bulk_params.c` pins with static asserts.
 
 | Offset | Size | Section | Contents |
 |---:|---:|---|---|
@@ -2056,30 +2076,30 @@ Offsets are bytes from the start of the structure. Arrays are sized for RP2350 o
 | 16 | 16 | `global` | f32 preamp_gain_db (legacy baseline, `preamp` overrides it); u8 bypass; u8 loudness_enabled; u16 loudness_output_mask; f32 loudness_ref_spl; f32 loudness_intensity_pct |
 | 32 | 16 | `crossfeed` | u8 enabled; u8 preset; u8 itd_enabled; u8 output_pair_mask; f32 custom_fc; f32 custom_feed_db; u32 reserved |
 | 48 | 16 | `legacy` | Retired. Zero on GET, ignored on SET |
-| 64 | 68 | `delays` | f32 delay_ms[17], by channel |
-| 132 | 576 | `crosspoints` | `[8][9]`, input-major, 8 bytes each: u8 enabled; u8 phase_invert; u8[2] reserved; f32 gain_db |
-| 708 | 108 | `outputs` | `[9]`, 12 bytes each: u8 enabled; u8 mute; u8[2] reserved; f32 gain_db; f32 delay_ms |
-| 816 | 8 | `pins` | u8 num_pin_outputs (3 or 5); u8 pins[5]; u8[2] reserved |
-| 824 | 3264 | `eq` | `WireBandParams[17][12]`, channel-major (19.5) |
-| 4088 | 544 | `channel_names` | char[17][32], NUL padded |
-| 4632 | 16 | `i2s_config` | u8 output_types[4] (0 S/PDIF, 1 I2S); u8 bck_pin; u8 mck_pin; u8 mck_enabled; u8 mck_multiplier (0 128x, 1 256x); u8 clock_pin_mode_p1 (0 absent, 1 unified, 2 split); u8 bck_pin_slave (0 absent); u8[6] reserved |
-| 4648 | 20 | `leveller` | u8 enabled; u8 speed; u8 lookahead; u8 reserved; f32 amount; f32 max_gain_db; f32 gate_threshold_db; u8 detector_mask; u8 apply_mask; u8[2] reserved |
-| 4668 | 32 | `preamp` | f32 preamp_db[8], by input channel |
-| 4700 | 16 | `master_volume` | f32 master_volume_db (-128 is mute); u8[12] reserved |
-| 4716 | 16 | `input_config` | u8 input_source; u8 spdif_rx_pin; u8 i2s_rx_pin; u8 i2s_input_rate (0 44.1k, 1 48k, 2 96k); u8 i2s_input_channels (0 absent); u8 i2s_rx_pin_ext[3]; u8 spdif_rx_pin_ext[3]; u8 spdif_rx_count (1..4, 0 absent); u8 i2s_clock_mode; u8 adat_input_pin (0 absent); u8 input_enable_p1 (bit 0 S/PDIF, bit 1 I2S, bit 2 ADAT, plus one, 0 absent); u8 adat_clock_mode_p1 |
-| 4732 | 16 | `lg_sound_sync` | u8 enabled; u8 present; u8 volume; u8 muted; u8[12] reserved. A SET honours only `enabled` |
-| 4748 | 16 | `user_volume` | f32 user_volume_db; u8 user_mute; u8[11] reserved |
-| 4764 | 16 | `dac_hw_mute` | u8 enabled; u8 active_low; u8 pin; u8 reserved; u16 hold_ms; u16 release_ms; u8[8] reserved |
-| 4780 | 1088 | `crossovers` | `WireBandParams[17][4]`, channel-major. Columns are bands 20 to 23. Input rows are zero on GET and skipped on SET |
-| 5868 | 8 | `adat_config` | u8 enabled; u8 pin (0 selects the default on SET); u8[6] reserved. Zero on RP2040 |
-| 5876 | 24 | `psybass` | u8 enabled; u8 reserved; u16 output_mask; f32 cutoff_hz; f32 harmonics_db; f32 drive_db; f32 character_pct; f32 original_db |
-| 5900 | 44 | `upmix` | Profile 0, the `FX.UPMIX_CONFIG` layout. Zero on RP2040 |
-| 5944 | 36 | `subharm` | u8 enabled; u8 reserved; u16 output_mask; f32 low_db; f32 high_db; f32 boost_db; f32 top_db; f32 select_depth; f32 select_hold_ms; f32 ceiling_db; u8 select_mode; u8 link_pairs; u8[2] reserved |
-| 5980 | 48 | `tube` | u8 enabled; u8 tube_type; u8 rectifier; u8 xfmr_enabled; u16 output_mask; u8[2] reserved; f32 drive_db; f32 bias_pct; f32 asym_db; f32 hardness_pct; f32 sag_pct; f32 xfmr_damping; f32 xfmr_res_hz; f32 mix_pct; f32 trim_db; f32 reserved |
-| 6028 | 108 | `limiter` | `[9]`, 12 bytes each: u8 enabled; u8 link_group (0 unlinked, 1 to 4); u8[2] reserved; f32 threshold_db; f32 release_ms |
-| 6136 | 116 | `upmix2` | Profile 0 in the `FX.UPMIX_CONFIG_EXT` layout (36 bytes), then profile 1 in the `FX.UPMIX_CONFIG` (44) and `FX.UPMIX_CONFIG_EXT` (36) layouts. Zero on RP2040 |
-| 6252 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6). Both platforms |
-| 6284 | 8 | `ac3` | u8 enabled_p1; u8 drc_mode_p1; u8 dialnorm_mode_p1, each the `INPUT.DECODE_CONFIG` value plus one; u8[5] reserved. Applied only when the SET applies pins (with-preset mode). Both platforms |
+| 64 | 64 | `delays` | f32 delay_ms[16], by channel |
+| 128 | 512 | `crosspoints` | `[8][8]`, input-major, 8 bytes each: u8 enabled; u8 phase_invert; u8[2] reserved; f32 gain_db |
+| 640 | 96 | `outputs` | `[8]`, 12 bytes each: u8 enabled; u8 mute; u8[2] reserved; f32 gain_db; f32 delay_ms |
+| 736 | 16 | `pins` | u8 num_pin_outputs (2 or 4); u8 pins[4] (a PWM slot's left pin); u8 pins_r[4] (PWM right pins, stored for every slot); u8 pwm_levels[4] (0 Low, 1 Medium, 2 High; above 2 applies High); u8[3] reserved |
+| 752 | 3072 | `eq` | `WireBandParams[16][12]`, channel-major (19.5) |
+| 3824 | 512 | `channel_names` | char[16][32], NUL padded |
+| 4336 | 16 | `i2s_config` | u8 output_types[4] (0 S/PDIF, 1 I2S, 2 PWM; above 2 applies S/PDIF); u8 bck_pin; u8 mck_pin; u8 mck_enabled; u8 mck_multiplier (0 128x, 1 256x); u8 clock_pin_mode_p1 (0 absent, 1 unified, 2 split); u8 bck_pin_slave (0 absent); u8[6] reserved |
+| 4352 | 20 | `leveller` | u8 enabled; u8 speed; u8 lookahead; u8 reserved; f32 amount; f32 max_gain_db; f32 gate_threshold_db; u8 detector_mask; u8 apply_mask; u8[2] reserved |
+| 4372 | 32 | `preamp` | f32 preamp_db[8], by input channel |
+| 4404 | 16 | `master_volume` | f32 master_volume_db (-128 is mute); u8[12] reserved |
+| 4420 | 16 | `input_config` | u8 input_source; u8 spdif_rx_pin; u8 i2s_rx_pin; u8 i2s_input_rate (0 44.1k, 1 48k, 2 96k); u8 i2s_input_channels (0 absent); u8 i2s_rx_pin_ext[3]; u8 spdif_rx_pin_ext[3]; u8 spdif_rx_count (1..4, 0 absent); u8 i2s_clock_mode; u8 adat_input_pin (0 absent); u8 input_enable_p1 (bit 0 S/PDIF, bit 1 I2S, bit 2 ADAT, plus one, 0 absent); u8 adat_clock_mode_p1 |
+| 4436 | 16 | `lg_sound_sync` | u8 enabled; u8 present; u8 volume; u8 muted; u8[12] reserved. A SET honours only `enabled` |
+| 4452 | 16 | `user_volume` | f32 user_volume_db; u8 user_mute; u8[11] reserved |
+| 4468 | 16 | `dac_hw_mute` | u8 enabled; u8 active_low; u8 pin; u8 reserved; u16 hold_ms; u16 release_ms; u8[8] reserved |
+| 4484 | 1024 | `crossovers` | `WireBandParams[16][4]`, channel-major. Columns are bands 20 to 23. Input rows are zero on GET and skipped on SET |
+| 5508 | 8 | `adat_config` | u8 enabled; u8 pin (0 selects the default on SET); u8[6] reserved. Zero on RP2040 |
+| 5516 | 24 | `psybass` | u8 enabled; u8 reserved; u16 output_mask; f32 cutoff_hz; f32 harmonics_db; f32 drive_db; f32 character_pct; f32 original_db |
+| 5540 | 44 | `upmix` | Profile 0, the `FX.UPMIX_CONFIG` layout. Zero on RP2040 |
+| 5584 | 36 | `subharm` | u8 enabled; u8 reserved; u16 output_mask; f32 low_db; f32 high_db; f32 boost_db; f32 top_db; f32 select_depth; f32 select_hold_ms; f32 ceiling_db; u8 select_mode; u8 link_pairs; u8[2] reserved |
+| 5620 | 48 | `tube` | u8 enabled; u8 tube_type; u8 rectifier; u8 xfmr_enabled; u16 output_mask; u8[2] reserved; f32 drive_db; f32 bias_pct; f32 asym_db; f32 hardness_pct; f32 sag_pct; f32 xfmr_damping; f32 xfmr_res_hz; f32 mix_pct; f32 trim_db; f32 reserved |
+| 5668 | 96 | `limiter` | `[8]`, 12 bytes each: u8 enabled; u8 link_group (0 unlinked, 1 to 4); u8[2] reserved; f32 threshold_db; f32 release_ms |
+| 5764 | 116 | `upmix2` | Profile 0 in the `FX.UPMIX_CONFIG_EXT` layout (36 bytes), then profile 1 in the `FX.UPMIX_CONFIG` (44) and `FX.UPMIX_CONFIG_EXT` (36) layouts. Zero on RP2040 |
+| 5880 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6). Both platforms |
+| 5912 | 8 | `ac3` | u8 enabled_p1; u8 drc_mode_p1; u8 dialnorm_mode_p1, each the `INPUT.DECODE_CONFIG` value plus one; u8[5] reserved. Applied only when the SET applies pins (with-preset mode). Both platforms |
 
 Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live value" on a SET.
 
@@ -2087,13 +2107,13 @@ Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live v
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `format_version` (37). A SET must match |
+| 0 | u8 | `format_version` (38). A SET must match |
 | 1 | u8 | `platform_id`: 0 RP2040, 1 RP2350. A SET must match the device |
-| 2 | u8 | `num_channels` (7 or 17). A SET must match |
-| 3 | u8 | `num_output_channels` (5 or 9). A SET must match |
+| 2 | u8 | `num_channels` (6 or 16). A SET must match |
+| 3 | u8 | `num_output_channels` (4 or 8). A SET must match |
 | 4 | u8 | `num_input_channels` (2 or 8). A SET must match |
 | 5 | u8 | `max_bands` (12) |
-| 6 | u16 | `payload_length` (6292). A SET must match |
+| 6 | u16 | `payload_length` (5920). A SET must match |
 | 8 | u16 | Firmware major (GET only) |
 | 10 | u16 | Firmware minor (GET only) |
 | 12 | u32 | Reserved, 0 |
@@ -2125,7 +2145,7 @@ The commands below write flash, rewrite much of the live state, reconfigure phys
 
 **The flash bracket.** Flash is erased and programmed one 4 KB sector at a time. Each sector stops core 1 and masks interrupts for the erase and program, about 45 ms, so USB control transfers are not serviced. The stored region at the top of flash is one directory sector followed by 10 preset slots. A slot spans two sectors on RP2350 and one on RP2040. The directory holds the slot occupancy, the slot names, the startup policy, the last active slot, the device and source names, the Control Surfaces configuration and every device-wide setting (the independent master volume and IO configuration, the DAC mute configuration, the transport configuration, the output latency, the modes). The slots hold the per-preset DSP state.
 
-**The muted, synchronized restart.** Any change that could disturb output timing is bracketed by a soft mute of about 5 ms and ends by restarting every output slot together. This is how the device keeps all S/PDIF instances, the I2S slots and PDM sample-aligned across the change. A host must never try to reconfigure a subset of slots by some other route to avoid the mute.
+**The muted, synchronized restart.** Any change that could disturb output timing is bracketed by a soft mute of about 5 ms and ends by restarting every output slot together. This is how the device keeps all S/PDIF instances and the I2S slots sample-aligned across the change. A host must never try to reconfigure a subset of slots by some other route to avoid the mute.
 
 ### 20.2 Bulk apply
 
@@ -2144,7 +2164,7 @@ The commands below write flash, rewrite much of the live state, reconfigure phys
 
 ### 20.5 Pin moves
 
-`OUTPUT.PIN`, `INPUT.SPDIF_RX_PIN`, `INPUT.I2S_RX_PIN`, `INPUT.ADAT_RX_PIN`, `OUTPUT.ADAT_TX_PIN`, `CLOCK.I2S_BCK_PIN` and `CLOCK.MCK_PIN` write no flash. A moved pin persists when it is saved with the IO configuration (a preset save in IO config mode 1, or `STORE.OUTPUT_CONFIG_SAVE` in mode 0). An output slot pin moves inside the synchronized restart of every slot. An input pin moves by restarting that receiver, with a brief silence.
+`OUTPUT.PIN`, `OUTPUT.PIN_R`, `INPUT.SPDIF_RX_PIN`, `INPUT.I2S_RX_PIN`, `INPUT.ADAT_RX_PIN`, `OUTPUT.ADAT_TX_PIN`, `CLOCK.I2S_BCK_PIN` and `CLOCK.MCK_PIN` write no flash. A moved pin persists when it is saved with the IO configuration (a preset save in IO config mode 1, or `STORE.OUTPUT_CONFIG_SAVE` in mode 0). An output slot pin moves inside the synchronized restart of every slot. An input pin moves by restarting that receiver, with a brief silence.
 
 ### 20.6 Output configuration
 
@@ -2274,7 +2294,8 @@ These commands change physical I/O, claim GPIOs, write flash, restart the audio 
 | `STORE.PRESET_LOAD` | Replaces the live state under a restart |
 | Every other `FLASH` command | A flash blackout and an output restart |
 | `OUTPUT.TYPE` | Rebuilds an output slot, restarts every slot |
-| `OUTPUT.PIN` | Moves an output data pin, restarts every slot. The PDM pin needs the PDM output disabled |
+| `OUTPUT.PIN`, `OUTPUT.PIN_R` | Moves an output data pin (a PWM slot's pin pair), restarts every slot |
+| `OUTPUT.PWM_LEVEL` | Changes a PWM slot's level, live or with a restart of every slot |
 | `OUTPUT.LATENCY` | Flash write and a restart of every output |
 | `OUTPUT.ADAT_TX_ENABLE`, `OUTPUT.ADAT_TX_PIN` | Claims a GPIO, restarts every output |
 | `OUTPUT.DAC_MUTE_CONFIG` | Claims a GPIO. A bad config is dropped later, so it must be read back |
@@ -2434,10 +2455,10 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | OUTPUT_MUTE | [`ROUTE.OUTPUT_MUTE`](#10-route-0x05) | `0x0522` |  |
 | PAGE_COMMANDS | [`SYS.PAGE_COMMANDS`](#6-sys-0x01) | `0x0112` |  |
 | PAGE_LIST | [`SYS.PAGE_LIST`](#6-sys-0x01) | `0x0111` |  |
-| PDM_STATS | [`SYS.PDM_STATS`](#6-sys-0x01) | `0x0144` |  |
 | PIN | [`OUTPUT.PIN`](#9-output-0x04) | `0x0411` |  |
 | PIN_AVAIL | [`OUTPUT.PIN_AVAIL`](#9-output-0x04) | `0x0412` |  |
 | PIN_CLAIMS | [`SYS.PIN_CLAIMS`](#6-sys-0x01) | `0x0151` |  |
+| PIN_R | [`OUTPUT.PIN_R`](#9-output-0x04) | `0x0413` |  |
 | PIN_STATE | [`SYS.PIN_STATE`](#6-sys-0x01) | `0x0150` |  |
 | PIPELINE_STATS | [`SYS.PIPELINE_STATS`](#6-sys-0x01) | `0x0143` |  |
 | PLATFORM | [`SYS.PLATFORM`](#6-sys-0x01) | `0x0120` |  |
@@ -2455,6 +2476,8 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | PSYBASS_HARMONICS | [`FX.PSYBASS_HARMONICS`](#13-fx-0x08) | `0x0842` |  |
 | PSYBASS_MASK | [`FX.PSYBASS_MASK`](#13-fx-0x08) | `0x0846` |  |
 | PSYBASS_ORIGINAL | [`FX.PSYBASS_ORIGINAL`](#13-fx-0x08) | `0x0845` |  |
+| PWM_LEVEL | [`OUTPUT.PWM_LEVEL`](#9-output-0x04) | `0x0415` |  |
+| PWM_PIN_AVAIL | [`OUTPUT.PWM_PIN_AVAIL`](#9-output-0x04) | `0x0414` |  |
 | REVERT | [`CS.REVERT`](#15-cs-0x0a) | `0x0A19` |  |
 | RTA_BANDS | [`MEAS.RTA_BANDS`](#14-meas-0x09) | `0x0923` |  |
 | RTA_BANDS_ALL | [`MEAS.RTA_BANDS_ALL`](#14-meas-0x09) | `0x0926` |  |

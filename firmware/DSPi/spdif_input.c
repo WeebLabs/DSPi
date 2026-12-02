@@ -322,7 +322,7 @@ void spdif_input_start(void) {
     input_arena_claim(INPUT_ARENA_SPDIF);
 
     // PIO SM assignment:
-    //   RP2040: PIO1 SM2 (SM0=PDM, SM1=MCK occupied)
+    //   RP2040: PIO1 SM2
     //   RP2350: PIO2 SM0 (dedicated PIO block)
 #if PICO_RP2350
     const uint rx_pio_sm = 0;

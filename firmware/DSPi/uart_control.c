@@ -21,6 +21,7 @@
 #include "hardware/gpio.h"
 #include "hardware/irq.h"
 #include "pico/bootrom.h"
+#include "audio_pipeline.h"
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -603,8 +604,10 @@ void uart_ctrl_poll(void) {
 
     // SYS.ENTER_BOOTLOADER: reboot once its reply has left the shift register.
     if (ctrl_reboot_pending(CTRL_SOURCE_UART)) {
-        if (!tx.active && !(uart_get_hw(g_uart)->fr & UART_UARTFR_BUSY_BITS))
+        if (!tx.active && !(uart_get_hw(g_uart)->fr & UART_UARTFR_BUSY_BITS)) {
+            output_pwm_ramp_down(0xFF, OUTPUT_PWM_RAMP_TIMEOUT_MS);   // no pop on the PWM outputs
             reset_usb_boot(0, 0);
+        }
         return;
     }
 

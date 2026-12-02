@@ -110,6 +110,11 @@ bool slot_fill_at_target(uint slot);
 uint32_t producer_block_bounds(uint32_t *min_frames);
 bool output_rings_any_enabled(void);
 bool output_rings_any_slip_stopped(void);
+// Blocking ramp of the masked running PWM slots to 0 % duty (call before a
+// reboot or anything that releases their pins). False on timeout.
+bool output_pwm_ramp_down(uint8_t slot_mask, uint32_t timeout_ms);
+// Ramp wait bound: the 20 ms ramp plus pump latency.
+#define OUTPUT_PWM_RAMP_TIMEOUT_MS 50u
 
 // Ring health (SYS.PIPELINE_STATS): blocks refused by group admission
 // (cumulative), and the lowest enabled-slot fill seen just before a write, in
@@ -152,9 +157,5 @@ void reset_buffer_watermarks(void);
 extern uint16_t buffer_stats_sequence;
 extern uint8_t spdif_consumer_min_fill_pct[];
 extern uint8_t spdif_consumer_max_fill_pct[];
-extern uint8_t pdm_dma_min_fill_pct;
-extern uint8_t pdm_dma_max_fill_pct;
-extern uint8_t pdm_ring_min_fill_pct;
-extern uint8_t pdm_ring_max_fill_pct;
 
 #endif // AUDIO_PIPELINE_H

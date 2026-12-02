@@ -415,7 +415,7 @@ void subharm_process_outputs(const SubharmCoeffs *c, uint16_t mask, uint8_t flag
     for (int out = first_out; out <= last_out; out++) {
         const bool ok = sh_output_eligible(c, mask, out);
         // Linked S/PDIF pair: even output + its partner, both eligible, both
-        // inside this core's range.  The PDM output is never part of a pair.
+        // inside this core's range.
         if (link && ok && (out & 1) == 0 && out + 1 <= last_out
             && out + 1 < 2 * NUM_SPDIF_INSTANCES
             && sh_output_eligible(c, mask, out + 1)) {

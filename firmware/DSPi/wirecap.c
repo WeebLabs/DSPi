@@ -35,7 +35,7 @@
 
 typedef struct { PIO pio; uint8_t sm; } SmSlot;
 
-// Never PIO0: the output slots own it. PIO1 SM0-2 are PDM and ADAT; PIO2 SM0-3 are the receivers.
+// Never PIO0: the output slots own it. PIO1 SM1-2 are ADAT; PIO2 SM0-3 are the receivers.
 #if PICO_RP2350
 static const SmSlot k_cap_sms[] = { { pio2, 3 }, { pio1, 3 }, { pio2, 2 } };
 static const SmSlot k_gen_sms[] = { { pio1, 3 }, { pio2, 3 }, { pio2, 2 } };

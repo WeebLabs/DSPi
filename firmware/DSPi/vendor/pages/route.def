@@ -4,7 +4,7 @@ VC_CMD(0x10, MATRIX_ROUTE, route_matrix_get, route_matrix_set,
        IN_OUT, 8, 8, 8, 0, 0, "One crosspoint: u8 enabled, u8 phase invert, u16 reserved, f32 gain dB")
 
 VC_CMD(0x20, OUTPUT_ENABLE, route_out_enable_get, route_out_enable_set,
-       OUTPUT, 1, 1, 1, 0, 0, "Output enable; an enable that collides with the core 1 mode is VC_ERR_STATE")
+       OUTPUT, 1, 1, 1, 0, 0, "Output enable, non-zero enables")
 VC_CMD(0x21, OUTPUT_GAIN, route_out_gain_get, route_out_gain_set,
        OUTPUT, 4, 4, 4, 0, 0, "Output gain, f32 dB")
 VC_CMD(0x22, OUTPUT_MUTE, route_out_mute_get, route_out_mute_set,
@@ -12,7 +12,7 @@ VC_CMD(0x22, OUTPUT_MUTE, route_out_mute_get, route_out_mute_set,
 VC_CMD(0x23, OUTPUT_DELAY, route_out_delay_get, route_out_delay_set,
        OUTPUT, 4, 4, 4, 0, 0, "Output delay, f32 ms, negative clamps to 0")
 VC_CMD(0x24, OUTPUT_ENABLE_CONFLICT, route_out_conflict_get, VC_NONE,
-       OUTPUT, 1, 0, 0, 0, 0, "1 when enabling this output would collide with the core 1 mode")
+       OUTPUT, 1, 0, 0, 0, 0, "1 when enabling this output would collide with the core 1 mode; no output does, so always 0")
 
 VC_CMD(0x30, CHANNEL_DELAY, route_ch_delay_get, route_ch_delay_set,
        CHANNEL, 4, 4, 4, 0, 0, "Channel delay, f32 ms, negative clamps to 0")

@@ -21,7 +21,7 @@ from tools.dspi_test.device import DspiDevice, PagedStall  # noqa: E402
 from tools.dspi_test.profile import build_profile  # noqa: E402
 from tools.dspi_test import lifecycle  # noqa: E402
 from tools.dspi_test.telemetry import (  # noqa: E402
-    buffer_stats, pdm_stats, pipeline_stats, spdif_tx_stats, system_status, usb_audio_status)
+    buffer_stats, pipeline_stats, spdif_tx_stats, system_status, usb_audio_status)
 from tools.latency_bench.paged import stats_reset  # noqa: E402
 
 LAT_FMT = "<BBHHHBBH"             # OutputLatencyStatus in firmware/DSPi/config.h
@@ -32,10 +32,9 @@ FS_HOST = 48000
 
 
 def counters(dev):
-    p, u, t, d = pipeline_stats(dev), usb_audio_status(dev), spdif_tx_stats(dev), pdm_stats(dev)
+    p, u, t = pipeline_stats(dev), usb_audio_status(dev), spdif_tx_stats(dev)
     return {"underruns": p["ring_underruns"], "drops": p["ring_drops"],
-            "usb_ring_overruns": u["ring_overruns"], "usb_packet_gaps": t["spdif_underruns"],
-            "pdm_ring_underruns": d["ring_underruns"], "pdm_dma_underruns": d["dma_underruns"]}
+            "usb_ring_overruns": u["ring_overruns"], "usb_packet_gaps": t["spdif_underruns"]}
 
 
 def sample_rate(dev):
@@ -153,20 +152,17 @@ def route(dev, inp, out, enabled, gain_db=0.0):
 
 def apply_4way(dev, prof):
     n_in, n_out = prof.num_input_channels, prof.num_output_channels
-    spdif_outs = n_out - 1                      # last output is PDM
-    pdm = n_out - 1
-    dev.pset("ROUTE.OUTPUT_ENABLE", b"\x00", addr=pdm)   # PDM excludes the core 1 EQ worker
-    for o in range(spdif_outs):
+    for o in range(n_out):
         dev.pset("ROUTE.OUTPUT_ENABLE", b"\x01", addr=o)
     for i in range(n_in):
         for o in range(n_out):
-            route(dev, i, o, i < 2 and o < spdif_outs and (o % 2) == i)
-    for ch in [0, 1] + [n_in + o for o in range(spdif_outs)]:
+            route(dev, i, o, i < 2 and (o % 2) == i)
+    for ch in [0, 1] + [n_in + o for o in range(n_out)]:
         for b, f in enumerate(PEQ_FREQS):
             band(dev, ch, b, FILTER_PEAKING, float(f), 1.4, 2.0 if b % 2 == 0 else -2.0)
     # LR4 pairs: (0,1) sub, (2,3) low-mid, (4,5) mid, (6,7) HF.
     edges = [(None, 80.0), (80.0, 500.0), (500.0, 3000.0), (3000.0, None)]
-    for o in range(spdif_outs):
+    for o in range(n_out):
         hp, lp = edges[min(o // 2, 3)]
         ch = n_in + o
         band(dev, ch, XOVER_BAND_BASE + 0, FILTER_LR4_HP if hp else FILTER_FLAT, hp or 1000.0, 0.707, 0.0)
@@ -274,7 +270,7 @@ def fmt(r):
             f"range={r['fill_min']:5.1f}..{r['fill_max']:5.1f} "
             f"pre={r['min_prewrite_frames']} spread={r['slot_spread_max']:.1f} "
             f"ur={r['underruns']} drop={r['drops']} usbov={r['usb_ring_overruns']} "
-            f"gap={r['usb_packet_gaps']} pdm={r['pdm_ring_underruns']}/{r['pdm_dma_underruns']} "
+            f"gap={r['usb_packet_gaps']} "
             f"cpu={r['cpu0_mean']:.0f}/{r['cpu1_mean']:.0f} {'PASS' if r['pass'] else 'FAIL'}")
 
 

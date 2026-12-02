@@ -1081,7 +1081,7 @@ def output_delay(dev, profile, chk):
 # The DSPi capture taps ONE output slot (slot 0), so this verifies INTRA-slot
 # L/R sample alignment and that it survives the pipeline-reset operations the
 # firmware's "output slot alignment is inviolable" guarantee covers. Full
-# INTER-slot alignment (the 4 S/PDIF + I2S + PDM relative to each other) needs
+# INTER-slot alignment (the S/PDIF and I2S slots relative to each other) needs
 # multichannel / second-receiver capture and is out of scope for this rig.
 
 ALIGN_TOL_SAMPLES = 1

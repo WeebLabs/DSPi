@@ -531,10 +531,9 @@ slot 0 is captured whether it is configured as S/PDIF or I2S.
 
 What it **cannot** verify with this rig:
 
-- **Inter-slot alignment** between the different S/PDIF slots / I2S / PDM (the firmware's
-  full alignment guarantee) — needs a multi-channel digital capture or a second receiver.
-- **Other output slots and the PDM sub** — the capture taps only slot 0; slots 1-3 and PDM
-  are not captured.
+- **Inter-slot alignment** between the different S/PDIF and I2S slots (the firmware's
+  full alignment guarantee). This needs a multi-channel digital capture or a second receiver.
+- **Other output slots.** The capture taps only slot 0, so slots 1-3 are not captured.
 - **The S/PDIF / I2S hardware encoders themselves** — the tap is the pre-encode sample
   stream, so it validates the DSP, not the line-coding of those outputs.
 - **Sample-rate sweeps** — the suite runs at 48 kHz by design.

@@ -22,6 +22,7 @@
 #include "hardware/irq.h"
 #include "hardware/sync.h"
 #include "pico/bootrom.h"
+#include "audio_pipeline.h"
 
 // Below USB and the audio DMA IRQs; control traffic must never delay audio.
 #define I2C_CTRL_IRQ_PRIORITY  0xC0
@@ -250,8 +251,10 @@ void i2c_ctrl_poll(void) {
     // after 1 s if it never does.
     if (ctrl_reboot_pending(CTRL_SOURCE_I2C)) {
         if (!reboot_wait_start) reboot_wait_start = time_us_32() | 1u;
-        if (!resp_ready || (uint32_t)(time_us_32() - reboot_wait_start) > 1000000u)
+        if (!resp_ready || (uint32_t)(time_us_32() - reboot_wait_start) > 1000000u) {
+            output_pwm_ramp_down(0xFF, OUTPUT_PWM_RAMP_TIMEOUT_MS);   // no pop on the PWM outputs
             reset_usb_boot(0, 0);
+        }
         return;
     }
 

@@ -14,10 +14,11 @@ from .device import REGISTRY_REL, PagedStall, ProtocolError, Stall, Timeout, _fi
 from .framework import Skip
 from .profile import MAX_GPIO
 # Telemetry struct readers, re-exported so a test imports one module.
-from .telemetry import (buffer_stats, input_status, levels, pdm_stats, pipeline_stats,  # noqa: F401
+from .telemetry import (buffer_stats, input_status, levels, pipeline_stats,  # noqa: F401
                         read_field, read_struct, sample_rate, spdif_tx_stats, system_status,
                         usb_audio_status)
 from .lifecycle import push_bulk, read_bulk  # noqa: F401
+from . import wire
 
 NAN = struct.pack("<I", 0x7FC00000)     # quiet NaN as a float32 payload
 INF = struct.pack("<f", math.inf)
@@ -295,7 +296,7 @@ def write_route(dev, inp, out, enabled, gain_db=0.0, phase_invert=0):
 # --- Input blocks -----------------------------------------------------------------------------
 # Model and rules: Documentation/Features/input_enable_plan.md sections 2 and 4.
 
-INPUT_CONFIG_OFF = 4716                 # WireBulkParams.input_config
+INPUT_CONFIG_OFF = wire.off("input_config")
 SPDIF_RX_INPUTS = 4
 
 
@@ -351,8 +352,10 @@ def invalid_gpios(profile):
 
 
 # SYS.PIN_CLAIMS function IDs (vendor/vc_pins.h) and the owner names the tests use.
-PIN_FN_NAMES = {1: "output", 2: "pdm", 3: "i2s_bck", 4: "mck", 5: "adat_tx", 6: "adat_rx",
-                7: "spdif_rx", 8: "i2s_rx", 9: "dac_mute", 10: "uart", 11: "i2c", 12: "cs"}
+PIN_FN_NAMES = {1: "output", 3: "i2s_bck", 4: "mck", 5: "adat_tx", 6: "adat_rx",
+                7: "spdif_rx", 8: "i2s_rx", 9: "dac_mute", 10: "uart", 11: "i2c", 12: "cs",
+                13: "pwm_out"}
+PIN_FN_PWM_OUT = 13                     # a PWM slot's pair: role 0 left, 1 right; same owner as its slot
 PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED = 0, 1
 
 
@@ -379,10 +382,8 @@ def pin_claims(dev) -> list:
 
 
 def _owner_name(fn, idx, profile):
-    if fn == 1:
+    if fn in (1, PIN_FN_PWM_OUT):
         return f"output{idx}"
-    if fn == 2:
-        return f"output{profile.num_pin_outputs - 1}"
     if fn in (3, 7, 8, 12):
         return f"{PIN_FN_NAMES[fn]}{idx}"
     return PIN_FN_NAMES.get(fn, f"fn{fn}")
@@ -462,7 +463,19 @@ def held_by_others(owners, pins, me) -> set:
 
 # --- OUTPUT.TYPE ------------------------------------------------------------------------------
 
-TYPE_SPDIF, TYPE_I2S = 0, 1
+TYPE_SPDIF, TYPE_I2S, TYPE_PWM = 0, 1, 2
+PWM_LEVELS = (0, 1, 2)                  # OUTPUT.PWM_LEVEL: Low, Medium, High
+# OUTPUT.LATENCY_OPTIONS flags: stream inputs only, refused while a slot is PWM, runs as itself now.
+LAT_FLAG_STREAM_ONLY, LAT_FLAG_NOT_PWM, LAT_FLAG_AVAILABLE = 0x01, 0x02, 0x80
+
+
+def pwm_capable(dev) -> bool:
+    """Firmware with the PWM output type (OUTPUT.TYPE 2): it also has OUTPUT.PWM_LEVEL."""
+    return has_command(dev, "OUTPUT.PWM_LEVEL")
+
+
+def any_slot_pwm(dev, profile) -> bool:
+    return any(dev.pget_u8("OUTPUT.TYPE", s) == TYPE_PWM for s in range(profile.num_spdif))
 
 
 def poll_type(dev, slot, want, timeout_s=2.0) -> bool:

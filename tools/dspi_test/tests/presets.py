@@ -6,6 +6,7 @@ step fails, and push the pre-test live state back.
 
 import struct
 
+from .. import wire
 from ..framework import test
 from ..helpers import expect_stall, has_command, push_bulk, read_bulk, settle, wait_for
 
@@ -241,7 +242,8 @@ def spatial_persists(dev, profile, chk):
         dev.pset("FX.SPATIAL_CONFIG", want_cfg)
         want = image()
         chk.eq(want, want_cfg, "spatial config set")
-        chk.eq(read_bulk(dev, profile)[6252:6284], want, "STORE.ALL_PARAMS carries the config at offset 6252")
+        chk.eq(read_bulk(dev, profile)[slice(*wire.span("spatial"))], want,
+               "STORE.ALL_PARAMS carries the config in its spatial section")
         dev.pset("STORE.PRESET_SAVE", b"", scratch)
         saved = True
         chk.eq(wait_for(lambda: _slot_used(dev, scratch), 1), 1, "scratch preset saved")

@@ -79,12 +79,14 @@ void h_codec(const uint8_t *in, uint8_t *out) {
     spatial_config_to_packet((SpatialConfigPacket *)out);
 }
 
-/* Notify offsets for every field, against the documented wire offsets (commands.md). Returns failures. */
+/* Notify offsets for every field: the section base comes from bulk_params.h, the field offsets
+ * within it from the SPATIAL_CONFIG layout (commands.md 13.6). Returns failures. */
 int h_notify_check(void) {
     h_ntf_n = 0;
     spatial_notify_config();
-    const uint16_t want[] = { 6252, 6253, 6254, 6256, 6260, 6264, 6268, 6272, 6276, 6280 };
-    int bad = h_ntf_n != (int)(sizeof(want) / sizeof(want[0]));
-    for (int i = 0; i < h_ntf_n && !bad; i++) bad += h_ntf_off[i] != want[i];
+    const uint16_t rel[] = { 0, 1, 2, 4, 8, 12, 16, 20, 24, 28 };
+    const uint16_t base = (uint16_t)offsetof(WireBulkParams, spatial);
+    int bad = h_ntf_n != (int)(sizeof(rel) / sizeof(rel[0]));
+    for (int i = 0; i < h_ntf_n && !bad; i++) bad += h_ntf_off[i] != base + rel[i];
     return bad;
 }

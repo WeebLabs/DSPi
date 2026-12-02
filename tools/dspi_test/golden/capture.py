@@ -15,23 +15,23 @@ import sys
 import time
 from pathlib import Path
 
+from .. import wire
 from ..device import DspiDevice, Disconnected, PagedStall, ProtocolError, Stall, Timeout
 
 HERE = Path(__file__).resolve().parent
 PLATFORMS = {
-    "RP2350": dict(id=1, nout=9, nspdif=4),
-    "RP2040": dict(id=0, nout=5, nspdif=2),
+    "RP2350": dict(id=1, nout=8, nspdif=4),
+    "RP2040": dict(id=0, nout=4, nspdif=2),
 }
 PLATFORM_BY_ID = {v["id"]: k for k, v in PLATFORMS.items()}
 FORMAT = 2
 CS_PENDING = 0x16
 CS_STATUS_LEN = 41
-BULK_LEN = 6292
+BULK_LEN = wire.BULK_LEN
 BULK_BUSY_RETRIES = 10
-LIMITER_OFF = 6028       # WireBulkParams.limiter (V32)
-# Physical IO sections of WireBulkParams V32 (pins, i2s_config, input_config, dac_hw_mute,
-# adat_config). A baseline push in with-preset mode applies them.
-IO_SECTIONS = [(816, 824), (4632, 4648), (4716, 4732), (4764, 4780), (5868, 5876)]
+LIMITER_OFF = wire.off("limiter")
+# Physical IO sections of WireBulkParams; a baseline push in with-preset mode applies them.
+IO_SECTIONS = wire.IO_SECTIONS
 # 1 kHz sine at -20 dBFS on outputs 0-1, staged only: MEAS.SIGGEN_CONFIG refuses the all-zero boot config.
 SIGGEN_CANON = struct.pack("<BBHHBBfIHHffff", 1, 0, 0x0003, 0, 0, 0, -20.0, 0, 0, 0, 1000.0, 0, 0, 0)
 

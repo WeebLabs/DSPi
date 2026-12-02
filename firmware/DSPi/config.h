@@ -12,11 +12,7 @@ extern volatile int overruns;
 extern volatile uint32_t pio_samples_dma;
 
 // Buffer monitoring counters
-extern volatile uint32_t pdm_ring_overruns;   // Core 0 couldn't push (ring full)
-extern volatile uint32_t pdm_ring_underruns;  // Core 1 needed sample but ring empty
-extern volatile uint32_t pdm_dma_overruns;    // Core 1 write caught up to DMA read
-extern volatile uint32_t pdm_dma_underruns;   // Core 1 write fell behind DMA read
-extern volatile uint32_t spdif_underruns;     // USB packet gap > 2ms (consumer likely starved)
+extern volatile uint32_t spdif_underruns;    // USB packet gap > 2ms (consumer likely starved)
 extern volatile uint32_t usb_audio_packets;   // Debug: count of USB audio packets received
 extern volatile uint32_t usb_audio_alt_set;   // Debug: last alt setting selected
 extern volatile uint32_t usb_audio_mounted;   // Debug: audio mounted state
@@ -28,8 +24,6 @@ extern volatile uint32_t nominal_feedback_10_14;
 // ----------------------------------------------------------------------------
 // CONFIGURATION
 // ----------------------------------------------------------------------------
-
-#define ENABLE_SUB 1
 
 #ifdef DSPI_PLATFORM_PINS
 #include "platform_pins.h"      // the platform's default pins in place of the blocks marked below
@@ -43,19 +37,12 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define PICO_SPDIF_PIN_4       9    // S/PDIF 4 (Out 7-8) — RP2350 only
 #endif
 
-// PDM Subwoofer Output Pin (PIO1)
-#define PICO_PDM_PIN           10   // PDM sub (Out 9)
-
-// ADAT bulk output default pin (RP2350 only).  GPIO 12 is the only default-free
-// pin adjacent to the output cluster (5 = SPDIF RX, 6-9 = SPDIF TX, 10 = PDM,
-// 11 = DAC mute, 13 = MCK, 14-19 = I2S/UART/I2C).
+// ADAT bulk output default pin (RP2350 only), adjacent to the output cluster
+// (5 = SPDIF RX, 6-9 = SPDIF TX, 11 = DAC mute, 13 = MCK, 14-19 = I2S/UART/I2C).
 #if PICO_RP2350
 #define PICO_ADAT_PIN          12
 #endif
 #endif  // !DSPI_PLATFORM_PINS
-
-// Legacy aliases
-#define PICO_AUDIO_SPDIF_SUB_PIN PICO_PDM_PIN
 
 // Clip detection threshold — slightly above 1.0 to avoid false positives
 // from float precision noise when 0 dBFS signals pass through biquad filters.
@@ -67,26 +54,6 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define CLIP_THRESH_Q28 (SAMPLE_FULL_SCALE_Q28 + SAMPLE_FULL_SCALE_Q28 / 1000)
 
 #define FILTER_SHIFT 28
-
-// PDM Configuration
-#define PDM_OVERSAMPLE 256
-#define PDM_DMA_BUFFER_SIZE 2048  // Doubled for more margin (was 1024)
-#define PDM_DMA_RING_BITS 13      // log2(2048 * 4 bytes) = 13
-#define PDM_PIO pio1
-#define PDM_SM 0
-#define PDM_FULL_SCALE 29500   // 0 dBFS lands here: ~90% modulation, the stable ceiling
-
-// PDM Sigma-Delta Tuning
-// Dither mask: controls TPDF amplitude. Start small (0x1FF), increase if idle tones persist
-#define PDM_DITHER_MASK 0x1FF
-// Leakage shift: higher = less leakage. Applied once per audio sample.
-// 16 gives ~1.4s time constant at 48kHz, safe for bass
-#define PDM_LEAKAGE_SHIFT 16
-
-// PDM Soft Start/Stop
-#define PDM_FADE_IN_SHIFT   10                        // 2^10 = 1024 samples
-#define PDM_FADE_IN_SAMPLES (1u << PDM_FADE_IN_SHIFT) // ~21ms at 48kHz
-#define PDM_HOLD_TIMEOUT_US 100000u   // pdm_hold_hw: covers the fade-out at 44.1 kHz with margin
 
 // SPDIF Buffer Configuration
 // Slot ring fill scale in 48-frame buckets (16 = 768 frames): the unit of
@@ -110,11 +77,6 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define MAX_DELAY_SAMPLES 1024   // 21 ms at 48 kHz (RP2040 SRAM budget)
 #endif
 #define MAX_DELAY_MASK    (MAX_DELAY_SAMPLES - 1)
-
-// Sub alignment: the PDM sub is delayed by the ring fill target minus this.
-// Known defect: PDM's real latency is not its DMA ring size, so the offset is
-// miscalibrated; see current_architecture.md PDM "Known alignment defect".
-#define PDM_BUFFER_SAMPLES    (PDM_DMA_BUFFER_SIZE / 8)                           // 256
 
 // ----------------------------------------------------------------------------
 // VENDOR INTERFACE CONFIGURATION (WinUSB / WCID)
@@ -236,6 +198,7 @@ typedef struct __attribute__((packed)) {
 #define PRESET_ERR_SLOT_EMPTY       0x02
 #define PRESET_ERR_CRC              0x03
 #define PRESET_ERR_FLASH_WRITE      0x04
+#define PRESET_ERR_BUSY             0x05  // pre-V45 slot needs the flash stage, held elsewhere; retry
 
 // Platform IDs
 #define PLATFORM_RP2040             0
@@ -256,7 +219,7 @@ typedef struct __attribute__((packed)) {
 #define FW_VERSION_BETA             2
 
 // Universal "reset to default" escape hatch for every single-pin SET command
-// (OUTPUT.PIN, CLOCK.I2S_BCK_PIN, CLOCK.MCK_PIN, OUTPUT.ADAT_TX_PIN,
+// (OUTPUT.PIN, OUTPUT.PIN_R, CLOCK.I2S_BCK_PIN, CLOCK.MCK_PIN, OUTPUT.ADAT_TX_PIN,
 // INPUT.SPDIF_RX_PIN, INPUT.ADAT_RX_PIN, INPUT.I2S_RX_PIN).  Sending
 // this value as the pin byte restores the platform default for the addressed
 // target; the mapped default then passes through the command's normal
@@ -277,6 +240,14 @@ typedef struct __attribute__((packed)) {
 // Output type identifiers
 #define OUTPUT_TYPE_SPDIF           0
 #define OUTPUT_TYPE_I2S             1
+#define OUTPUT_TYPE_PWM             2   // two pins: A and B of one PWM slice
+#define OUTPUT_TYPE_COUNT           3
+
+// PWM quality level per slot; values match pwm_level_t in pico/pwm_mod.h.
+#define OUTPUT_PWM_LEVEL_LOW        0
+#define OUTPUT_PWM_LEVEL_MEDIUM     1
+#define OUTPUT_PWM_LEVEL_HIGH       2
+#define OUTPUT_PWM_LEVEL_DEFAULT    OUTPUT_PWM_LEVEL_HIGH
 
 #ifndef DSPI_PLATFORM_PINS
 // I2S default pins
@@ -356,13 +327,13 @@ typedef struct __attribute__((packed)) {
 #define DSPI_CLOCK_DIAG            0
 #endif
 
-// Number of configurable outputs (SPDIF + PDM)
+// Number of configurable output slots (each S/PDIF, I2S or PWM)
 #if PICO_RP2350
 #define NUM_SPDIF_INSTANCES         4
-#define NUM_PIN_OUTPUTS             5   // 4 SPDIF + 1 PDM
+#define NUM_PIN_OUTPUTS             4
 #else
 #define NUM_SPDIF_INSTANCES         2
-#define NUM_PIN_OUTPUTS             3   // 2 SPDIF + 1 PDM
+#define NUM_PIN_OUTPUTS             2
 #endif
 
 // USB Audio Feature Unit IDs
@@ -392,10 +363,10 @@ typedef struct __attribute__((packed)) {
 // ----------------------------------------------------------------------------
 #if PICO_RP2350
 #define NUM_INPUT_CHANNELS   8   // max; active = 2/4/6/8 by USB alt
-#define NUM_OUTPUT_CHANNELS  9   // 8 S/PDIF + 1 PDM
+#define NUM_OUTPUT_CHANNELS  8   // 4 output slots x 2
 #else
 #define NUM_INPUT_CHANNELS   2   // USB L/R
-#define NUM_OUTPUT_CHANNELS  5   // 4 S/PDIF + 1 PDM
+#define NUM_OUTPUT_CHANNELS  4   // 2 output slots x 2
 #endif
 
 // Active input count for non-multichannel sources (stereo USB / S/PDIF / I2S).
@@ -407,7 +378,7 @@ typedef struct __attribute__((packed)) {
 #define NUM_CHANNELS  (NUM_INPUT_CHANNELS + NUM_OUTPUT_CHANNELS)
 
 // Output channel indices begin right after the inputs.  CH_OUT_1 = first output
-// (S/PDIF 1 L); CH_OUT_SUB = last output (PDM sub).
+// (slot 1 L).
 #define CH_OUT_1     (NUM_INPUT_CHANNELS + 0)   // S/PDIF 1 L
 #define CH_OUT_2     (NUM_INPUT_CHANNELS + 1)   // S/PDIF 1 R
 #define CH_OUT_3     (NUM_INPUT_CHANNELS + 2)   // S/PDIF 2 L
@@ -417,11 +388,7 @@ typedef struct __attribute__((packed)) {
 #define CH_OUT_6     (NUM_INPUT_CHANNELS + 5)   // S/PDIF 3 R
 #define CH_OUT_7     (NUM_INPUT_CHANNELS + 6)   // S/PDIF 4 L
 #define CH_OUT_8     (NUM_INPUT_CHANNELS + 7)   // S/PDIF 4 R
-#define CH_OUT_9_PDM (NUM_INPUT_CHANNELS + 8)   // PDM sub
-#else
-#define CH_OUT_5_PDM (NUM_INPUT_CHANNELS + 4)   // PDM sub
 #endif
-#define CH_OUT_SUB   (NUM_CHANNELS - 1)         // PDM sub (last output)
 
 // Legacy aliases
 #define CH_OUT_LEFT      CH_OUT_1
@@ -451,7 +418,7 @@ typedef struct __attribute__((packed)) {
 // Core 1 Operating Mode
 typedef enum {
     CORE1_MODE_IDLE      = 0,
-    CORE1_MODE_PDM       = 1,
+    // 1 is retired: SYS.CORE1_MODE reported it for the removed PDM sub.
     CORE1_MODE_EQ_WORKER = 2,
 } Core1Mode;
 
@@ -693,21 +660,11 @@ typedef struct __attribute__((packed)) {
 } SpdifBufferStats;              // 8 bytes
 
 typedef struct __attribute__((packed)) {
-    uint8_t dma_fill_pct;        // DMA circular buffer fill %
-    uint8_t dma_min_fill_pct;
-    uint8_t dma_max_fill_pct;
-    uint8_t ring_fill_pct;       // Software ring buffer fill %
-    uint8_t ring_min_fill_pct;
-    uint8_t ring_max_fill_pct;
-    uint8_t pad[2];
-} PdmBufferStats;                // 8 bytes
-
-typedef struct __attribute__((packed)) {
     uint8_t num_spdif;           // NUM_SPDIF_INSTANCES (2 or 4)
-    uint8_t flags;               // Bit 0: PDM active, Bit 1: audio streaming
+    uint8_t flags;               // Bit 1: audio streaming. Bit 0 is retired, always 0.
     uint16_t sequence;           // Monotonic counter, wraps at 65535
     SpdifBufferStats spdif[4];   // Per-instance (unused zeroed)
-    PdmBufferStats pdm;
+    uint8_t reserved[8];         // Always zero; keeps the 44-byte reply length
 } BufferStatsPacket;             // 4 + 32 + 8 = 44 bytes
 
 // OUTPUT.LATENCY_STATUS reply.  The effective option and its target depend on

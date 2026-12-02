@@ -1,26 +1,40 @@
 """
-Native paged tests for the OUTPUT page (plan section 5.4). Output types, output pins, the ADAT output and
-the DAC mute config are never changed: only GET shapes and cross-checks, SETs of the current value and
-refused writes. DAC_MUTE_TEST is never sent zero-length.
+Native paged tests for the OUTPUT page (plan section 5.4). Output types, output pins, PWM right pins
+and levels, the ADAT output and the DAC mute config are never changed: only GET shapes and cross-checks,
+SETs of the current value and refused writes. DAC_MUTE_TEST is never sent zero-length.
 """
 
 import struct
 
 from ..framework import test
-from ..helpers import BAD_GPIO, HIGHEST_GPIO, expect_stall, has_command, read_len, require_page, try_set
+from ..helpers import (BAD_GPIO, HIGHEST_GPIO, LAT_FLAG_AVAILABLE, LAT_FLAG_NOT_PWM, LAT_FLAG_STREAM_ONLY,
+                       PWM_LEVELS, TYPE_PWM, any_slot_pwm, expect_stall, has_command, pwm_capable, read_len,
+                       require_page, try_set)
 
 OUTPUT = 0x04
 
 
 @test("paged_output")
 def type_pin_shapes(dev, profile, chk):
-    """TYPE is S/PDIF or I2S for every slot and PIN is a distinct GPIO for every pin output."""
+    """TYPE is S/PDIF, I2S or PWM for every slot, PIN is a distinct GPIO for every pin output, PIN_R a GPIO
+    and PWM_LEVEL 0 to 2."""
     require_page(dev, OUTPUT)
+    pwm = pwm_capable(dev)
     for s in range(profile.num_spdif):
-        chk.member(read_len(chk, dev, "OUTPUT.TYPE", 1, addr=s, label=f"[{s}]")[0], (0, 1), f"slot {s} type")
+        chk.member(read_len(chk, dev, "OUTPUT.TYPE", 1, addr=s, label=f"[{s}]")[0], (0, 1, 2) if pwm else (0, 1),
+                   f"slot {s} type")
     pins = [read_len(chk, dev, "OUTPUT.PIN", 1, addr=p, label=f"[{p}]")[0] for p in range(profile.num_pin_outputs)]
     chk.ok(all(p <= HIGHEST_GPIO for p in pins), f"output pins are GPIOs: {pins}")
     chk.eq(len(set(pins)), len(pins), f"output pins are distinct: {pins}")
+    if not pwm:
+        chk.note("no PWM output commands on this build")
+        return
+    for p in range(profile.num_pin_outputs):
+        r = read_len(chk, dev, "OUTPUT.PIN_R", 1, addr=p, label=f"[{p}]")[0]
+        chk.ok(r <= HIGHEST_GPIO and r != pins[p], f"output {p} right pin {r} is a GPIO other than its left pin")
+    for s in range(profile.num_spdif):
+        chk.member(read_len(chk, dev, "OUTPUT.PWM_LEVEL", 1, addr=s, label=f"[{s}]")[0], PWM_LEVELS,
+                   f"slot {s} PWM level")
 
 
 @test("paged_output")
@@ -38,9 +52,19 @@ def latency_status_and_options(dev, profile, chk):
     ids = [opts[i] for i in range(0, len(opts), 8)]
     chk.eq(sorted(ids), list(range(1, count + 1)), "option IDs are 1..option_count once each")
     chk.ok(req in ids and eff in ids, f"requested {req} and effective {eff} are listed options")
+    known = LAT_FLAG_STREAM_ONLY | LAT_FLAG_AVAILABLE | (LAT_FLAG_NOT_PWM if pwm_capable(dev) else 0)
+    pwm_live = pwm_capable(dev) and any_slot_pwm(dev, profile)
     for i in range(0, len(opts), 8):
-        oid, _flags, lat_us, _batch_us, _eff_us = struct.unpack_from("<BBHHH", opts, i)
+        oid, flags, lat_us, _batch_us, _eff_us = struct.unpack_from("<BBHHH", opts, i)
         chk.ok(lat_us > 0, f"option {oid} latency_us is set")
+        chk.eq(flags & ~known, 0, f"option {oid} flags 0x{flags:02X} are all defined")
+        if pwm_capable(dev):
+            chk.eq(bool(flags & LAT_FLAG_NOT_PWM), oid in (1, 2, 3),
+                   f"option {oid} NOT_PWM only on 0.67, 1 and 2 ms")
+        if pwm_live and flags & LAT_FLAG_NOT_PWM:
+            chk.ok(not flags & LAT_FLAG_AVAILABLE, f"option {oid} unavailable while a slot is PWM")
+    if pwm_live:
+        chk.ok(eff not in (1, 2, 3), f"effective option {eff} is not a NOT_PWM option while a slot is PWM")
     if not pending:
         chk.eq(dev.pget_u8("OUTPUT.LATENCY"), req, "LATENCY == requested_id with nothing pending")
 
@@ -69,7 +93,8 @@ def adat_dac_shapes(dev, profile, chk):
 
 @test("paged_output", mutating=True)
 def noop_sets_of_current_values(dev, profile, chk):
-    """SET of the current type, pin, latency and ADAT config is accepted and changes nothing."""
+    """SET of the current type, pin, right pin, PWM level, latency and ADAT config is accepted and changes
+    nothing."""
     require_page(dev, OUTPUT)
     types = [dev.pget_u8("OUTPUT.TYPE", s) for s in range(profile.num_spdif)]
     pins = [dev.pget_u8("OUTPUT.PIN", p) for p in range(profile.num_pin_outputs)]
@@ -77,6 +102,18 @@ def noop_sets_of_current_values(dev, profile, chk):
         chk.eq(try_set(dev, "OUTPUT.TYPE", bytes([t]), s), "VC_OK", f"TYPE[{s}] = current")
     for p, v in enumerate(pins):
         chk.eq(try_set(dev, "OUTPUT.PIN", bytes([v]), p), "VC_OK", f"PIN[{p}] = current")
+    if pwm_capable(dev):
+        rights = [dev.pget_u8("OUTPUT.PIN_R", p) for p in range(profile.num_pin_outputs)]
+        levels = [dev.pget_u8("OUTPUT.PWM_LEVEL", s) for s in range(profile.num_spdif)]
+        for p, v in enumerate(rights):
+            chk.eq(try_set(dev, "OUTPUT.PIN_R", bytes([v]), p), "VC_OK", f"PIN_R[{p}] = current")
+        for s, v in enumerate(levels):
+            chk.eq(try_set(dev, "OUTPUT.PWM_LEVEL", bytes([v]), s), "VC_OK", f"PWM_LEVEL[{s}] = current")
+        dev.wait_ready()
+        chk.eq([dev.pget_u8("OUTPUT.PIN_R", p) for p in range(profile.num_pin_outputs)], rights,
+               "right pins unchanged")
+        chk.eq([dev.pget_u8("OUTPUT.PWM_LEVEL", s) for s in range(profile.num_spdif)], levels,
+               "PWM levels unchanged")
     st = dev.pget("OUTPUT.LATENCY_STATUS", length=12)
     if not st[8]:
         chk.eq(try_set(dev, "OUTPUT.LATENCY", bytes([st[0]])), "VC_OK", "LATENCY = current")
@@ -101,7 +138,8 @@ def refused_writes(dev, profile, chk):
     ns, npin = profile.num_spdif, profile.num_pin_outputs
     E(chk, lambda: dev.pget("OUTPUT.TYPE", addr=ns, length=1), "VC_ERR_ADDRESS", f"TYPE slot {ns}")
     E(chk, lambda: dev.pset("OUTPUT.TYPE", bytes([types[0]]), addr=ns), "VC_ERR_ADDRESS", f"SET TYPE slot {ns}")
-    E(chk, lambda: dev.pset("OUTPUT.TYPE", b"\x02", addr=0), "VC_ERR_VALUE", "type 2")
+    bad_type = 3 if pwm_capable(dev) else 2
+    E(chk, lambda: dev.pset("OUTPUT.TYPE", bytes([bad_type]), addr=0), "VC_ERR_VALUE", f"type {bad_type}")
     E(chk, lambda: dev.pset("OUTPUT.TYPE", b"\x00\x00", addr=0), "VC_ERR_LENGTH", "2-byte TYPE")
     E(chk, lambda: dev.pget("OUTPUT.PIN", addr=npin, length=1), "VC_ERR_ADDRESS", f"PIN output {npin}")
     E(chk, lambda: dev.pset("OUTPUT.PIN", bytes([BAD_GPIO]), addr=0), "VC_ERR_PIN_INVALID", "pin 0xFE")
@@ -111,6 +149,24 @@ def refused_writes(dev, profile, chk):
     E(chk, lambda: dev.pset("OUTPUT.LATENCY", b"\x00"), "VC_ERR_VALUE", "latency option 0")
     E(chk, lambda: dev.pset("OUTPUT.LATENCY", b"\x63"), "VC_ERR_VALUE", "latency option 99")
     E(chk, lambda: dev.pset("OUTPUT.LATENCY", b"\x05\x00"), "VC_ERR_LENGTH", "2-byte LATENCY")
+    if pwm_capable(dev):
+        levels = [dev.pget_u8("OUTPUT.PWM_LEVEL", s) for s in range(ns)]
+        rights = [dev.pget_u8("OUTPUT.PIN_R", p) for p in range(npin)]
+        E(chk, lambda: dev.pset("OUTPUT.PWM_LEVEL", b"\x03", addr=0), "VC_ERR_VALUE", "PWM level 3")
+        E(chk, lambda: dev.pget("OUTPUT.PWM_LEVEL", addr=ns, length=1), "VC_ERR_ADDRESS", f"PWM_LEVEL slot {ns}")
+        E(chk, lambda: dev.pset("OUTPUT.PWM_LEVEL", b"\x00\x00", addr=0), "VC_ERR_LENGTH", "2-byte PWM_LEVEL")
+        E(chk, lambda: dev.pget("OUTPUT.PIN_R", addr=npin, length=1), "VC_ERR_ADDRESS", f"PIN_R output {npin}")
+        E(chk, lambda: dev.pset("OUTPUT.PIN_R", bytes([BAD_GPIO]), addr=0), "VC_ERR_PIN_INVALID", "right pin 0xFE")
+        E(chk, lambda: dev.pset("OUTPUT.PWM_PIN_AVAIL", b"\x00", addr=0), "VC_ERR_DIRECTION",
+          "SET to PWM_PIN_AVAIL")
+        # A NOT_PWM latency and a PWM slot exclude each other: whichever comes second is refused.
+        if lat[0] in (1, 2) and TYPE_PWM not in types and not lat[8]:
+            E(chk, lambda: dev.pset("OUTPUT.TYPE", bytes([TYPE_PWM]), addr=0), "VC_ERR_STATE",
+              f"PWM refused under latency option {lat[0]}")
+        if TYPE_PWM in types:
+            for opt in (1, 2):
+                E(chk, lambda: dev.pset("OUTPUT.LATENCY", bytes([opt])), "VC_ERR_STATE",
+                  f"latency option {opt} refused while a slot is PWM")
     for ro in ("LATENCY_STATUS", "LATENCY_OPTIONS"):
         E(chk, lambda: dev.pset(f"OUTPUT.{ro}", b"\x00"), "VC_ERR_DIRECTION", f"SET to {ro}")
         E(chk, lambda: dev.pget(f"OUTPUT.{ro}", addr=1, length=12), "VC_ERR_ADDRESS", f"{ro} at wValue 1")
@@ -137,4 +193,7 @@ def refused_writes(dev, profile, chk):
     chk.eq([dev.pget_u8("OUTPUT.PIN", p) for p in range(profile.num_pin_outputs)], pins, "pins unchanged")
     chk.eq(dev.pget("OUTPUT.DAC_MUTE_CONFIG", length=16), dac, "DAC mute config unchanged")
     chk.eq(dev.pget("OUTPUT.LATENCY_STATUS", length=12)[:2], lat[:2], "latency request unchanged")
+    if pwm_capable(dev):
+        chk.eq([dev.pget_u8("OUTPUT.PWM_LEVEL", s) for s in range(ns)], levels, "PWM levels unchanged")
+        chk.eq([dev.pget_u8("OUTPUT.PIN_R", p) for p in range(npin)], rights, "right pins unchanged")
 

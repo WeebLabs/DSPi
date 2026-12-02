@@ -150,7 +150,7 @@ def identity_fields(dev, profile, chk):
         chk.eq(describe.decode("ascii", "replace"), profile.build_info, "git describe matches the profile")
     core1 = dev.pget("SYS.CORE1_MODE", length=1)
     chk.eq(len(core1), 1, "SYS.CORE1_MODE length")
-    chk.in_range(core1[0], 0, 2, "core 1 mode is IDLE, PDM or EQ_WORKER")
+    chk.member(core1[0], (0, 2), "core 1 mode is IDLE or EQ_WORKER (1 is retired)")
 
 
 @test("paged_sys")
@@ -159,7 +159,10 @@ def unknown_page_and_command(dev, profile, chk):
     require_paged(dev)
     sys_cmds = {c["cmd"] for c in _sys_page(registry(dev))["commands"]}
     free = next(n for n in range(0xFE, 0x0F, -1) if n not in sys_cmds)
-    for cid, what in (((UNUSED_PAGE << 8) | 0x10, "unknown page"), ((SYS << 8) | free, "unknown SYS command")):
+    probes = [((UNUSED_PAGE << 8) | 0x10, "unknown page"), ((SYS << 8) | free, "unknown SYS command")]
+    if 0x44 not in sys_cmds:
+        probes.append(((SYS << 8) | 0x44, "retired SYS 0x44"))
+    for cid, what in probes:
         expect_stall(chk, lambda: dev.pget(cid, length=8), "VC_ERR_UNKNOWN", f"GET {what}")
         expect_stall(chk, lambda: dev.pset(cid, b"\x00"), "VC_ERR_UNKNOWN", f"SET {what}")
 
@@ -240,8 +243,6 @@ def last_result_tracks_requests(dev, profile, chk):
 # (SYS command, struct format, offset, field, how three successive reads compare).
 # "eq" must match, "up" only grows between reads, "down" only shrinks, "temp" is within 3 C.
 STATUS_FIELDS = [
-    ("SYS.PDM_STATS", "<I", 0, "ring overruns", "up"), ("SYS.PDM_STATS", "<I", 4, "ring underruns", "up"),
-    ("SYS.PDM_STATS", "<I", 8, "DMA overruns", "up"), ("SYS.PDM_STATS", "<I", 12, "DMA underruns", "up"),
     ("SYS.USB_AUDIO_STATUS", "<I", 0, "packets", "up"), ("SYS.USB_AUDIO_STATUS", "<I", 4, "ring overruns", "up"),
     ("SYS.USB_AUDIO_STATUS", "<I", 8, "worst packet gap", "up"), ("SYS.USB_AUDIO_STATUS", "<B", 12, "alt", "eq"),
     ("SYS.USB_AUDIO_STATUS", "<B", 13, "mounted", "eq"),
@@ -250,11 +251,12 @@ STATUS_FIELDS = [
     ("SYS.PIPELINE_STATS", "<I", 0, "ring underruns", "up"), ("SYS.PIPELINE_STATS", "<I", 4, "ring drops", "up"),
     ("SYS.PIPELINE_STATS", "<I", 8, "min prewrite", "down"), ("SYS.PIPELINE_STATS", "<I", 12, "input gap", "up"),
     ("SYS.PIPELINE_STATS", "<I", 16, "bg over budget", "up"),
+    ("SYS.PIPELINE_STATS", "<I", 20, "PWM late writes", "up"),
 ] + [("SYS.SPDIF_TX_STATS", "<I", 4 * i, f"starvations[{i - 2}]" if i > 1 else ("underruns", "starvations")[i],
       "up") for i in range(6)]
 TELEMETRY = {"SYS.SYSTEM_STATUS": (16, (14, 16)), "SYS.USB_AUDIO_STATUS": (16, (14, 16)),
-             "SYS.BUFFER_STATS": (44, None), "SYS.PIPELINE_STATS": (24, (20, 24)),
-             "SYS.PDM_STATS": (16, None), "SYS.SPDIF_TX_STATS": (24, None)}
+             "SYS.BUFFER_STATS": (44, (36, 44)), "SYS.PIPELINE_STATS": (24, None),
+             "SYS.SPDIF_TX_STATS": (24, None)}
 
 
 def _need(dev, *names):
@@ -324,7 +326,7 @@ def telemetry_shapes_and_errors(dev, profile, chk):
 
 @test("paged_sys")
 def buffer_stats_shape(dev, profile, chk):
-    """SYS.BUFFER_STATS: instance count, per-instance ranges, unused blocks zero, one sequence step per read."""
+    """SYS.BUFFER_STATS: instance count, slot ranges, unused and reserved bytes zero, one sequence step per read."""
     _need(dev, "SYS.BUFFER_STATS")
     seq = lambda b: struct.unpack_from("<H", b, 2)[0]  # noqa: E731
     new = dev.pget("SYS.BUFFER_STATS", length=44)
@@ -339,8 +341,8 @@ def buffer_stats_shape(dev, profile, chk):
         chk.in_range(fill, 0, 100, f"spdif[{i}] fill_pct")
         if i >= new[0]:
             chk.eq(new[base:base + 8], bytes(8), f"spdif[{i}] unused instance zero")
-    if not new[1] & 0x01:
-        chk.eq(new[36:44], bytes(8), "PDM block zero while PDM is off")
+    chk.eq(new[1] & 0x01, 0, "flags bit 0 retired")
+    chk.eq(new[36:44], bytes(8), "reserved tail zero")
     seqs = [seq(new)] + [seq(dev.pget("SYS.BUFFER_STATS", length=44)) for _ in range(3)]
     chk.ok(all(0 < (b - a) & 0xFFFF <= 3 for a, b in zip(seqs, seqs[1:])),
            f"each read advances the sequence counter: {seqs}")

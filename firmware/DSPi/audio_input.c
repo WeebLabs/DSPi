@@ -16,8 +16,8 @@
 InputCaptureArena __attribute__((section(".bss.aligned.input_capture_arena")))
     input_capture_arena;
 
-// .bss_aligned is outside crt0's .bss clear. Zero it before main() so its
-// buffers (this arena, pdm_dma_buffer) keep zero-initialised .bss semantics.
+// .bss_aligned is outside crt0's .bss clear. Zero it before main() so every
+// buffer in it keeps zero-initialised .bss semantics.
 extern uint8_t __bss_aligned_start__[], __bss_aligned_end__[];
 static void __attribute__((constructor)) bss_aligned_clear(void) {
     memset(__bss_aligned_start__, 0,

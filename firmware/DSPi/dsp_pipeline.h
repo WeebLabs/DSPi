@@ -14,7 +14,7 @@ extern float channel_delays_ms[NUM_CHANNELS];
 extern bool channel_bypassed[NUM_CHANNELS];  // true if all bands in channel are flat
 
 // Delay lines: all output channels on both platforms. Each holds the final
-// signed 24-bit integer (S24, or Q14 PDM for the sub), split into an int16
+// signed 24-bit integer (S24), split into an int16
 // high plane and a uint8 low plane so every access stays aligned on M0+.
 #define NUM_DELAY_CHANNELS NUM_OUTPUT_CHANNELS
 extern int16_t delay_hi[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];

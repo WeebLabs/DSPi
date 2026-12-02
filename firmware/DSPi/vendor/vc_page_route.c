@@ -12,7 +12,7 @@
 #include "flash_storage.h"
 #include "bulk_params.h"
 #include "notify.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"
 #include "hardware/sync.h"
 
 // ---- Matrix ----
@@ -55,19 +55,6 @@ static uint16_t route_out_wire_off(uint8_t out, size_t field) {
                       + (uint16_t)out * sizeof(WireOutputChannel) + field);
 }
 
-// Core 1 runs either the PDM output or the EQ worker outputs, never both.
-static bool route_enable_conflicts(uint8_t out) {
-    bool is_pdm = (out == NUM_OUTPUT_CHANNELS - 1);
-    bool is_core1_eq = (out >= CORE1_EQ_FIRST_OUTPUT && out <= CORE1_EQ_LAST_OUTPUT);
-    if (is_pdm) {
-        for (int i = CORE1_EQ_FIRST_OUTPUT; i <= CORE1_EQ_LAST_OUTPUT; i++)
-            if (matrix_mixer.outputs[i].enabled) return true;
-    } else if (is_core1_eq) {
-        if (matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled) return true;
-    }
-    return false;
-}
-
 static VcResult route_out_enable_get(VcCtx *c) {
     vc_out_u8(c, 0, matrix_mixer.outputs[c->addr].enabled);
     return VC_OK;
@@ -76,21 +63,11 @@ static VcResult route_out_enable_get(VcCtx *c) {
 static VcResult route_out_enable_set(VcCtx *c) {
     uint8_t out = (uint8_t)c->addr;
     bool want_enable = (vc_in_u8(c, 0) != 0);
-    if (want_enable && route_enable_conflicts(out)) return VC_ERR_STATE;
-    // A stopped PDM holds no pin, so enabling it claims its stored one.
-    if (want_enable && out == NUM_OUTPUT_CHANNELS - 1 && !matrix_mixer.outputs[out].enabled) {
-        uint8_t st = pin_start_check_pdm();
-        if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
-    }
-
     matrix_mixer.outputs[out].enabled = want_enable ? 1 : 0;
 
     Core1Mode new_mode = derive_core1_mode();
     if (new_mode != core1_mode) {
         core1_mode = new_mode;
-#if ENABLE_SUB
-        pdm_set_enabled(new_mode == CORE1_MODE_PDM);
-#endif
         __sev();
     }
 
@@ -150,8 +127,9 @@ static VcResult route_out_delay_set(VcCtx *c) {
     return VC_OK;
 }
 
+// Kept for hosts that still ask: no output enable collides with the core 1 mode.
 static VcResult route_out_conflict_get(VcCtx *c) {
-    vc_out_u8(c, 0, route_enable_conflicts((uint8_t)c->addr) ? 1 : 0);
+    vc_out_u8(c, 0, 0);
     return VC_OK;
 }
 
