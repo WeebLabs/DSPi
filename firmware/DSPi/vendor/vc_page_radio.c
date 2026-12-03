@@ -5,6 +5,7 @@
 #include "wireless.h"
 #include "notify.h"
 #include "radio/ctrl_radio.h"
+#include "radio/net_mdns.h"
 #include "hardware/timer.h"
 
 static VcResult radio_status_get(VcCtx *c) {
@@ -235,6 +236,28 @@ static VcResult radio_net_status_get(VcCtx *c) {
     bool timed = d->state != DHCP_OFF && (d->state != DHCP_BOUND || d->step < DHCP_ANNOUNCES);
     int32_t next = (int32_t)(d->t_us - now);
     vc_out_u32(c, 64, timed && next > 0 ? (uint32_t)next / 1000u : 0);
+    return VC_OK;
+}
+
+static VcResult radio_mdns_status_get(VcCtx *c) {
+    const NetMdns *m = wireless_mdns();
+    const NetIf *n = &wireless_radio()->net;
+    vc_out_u8(c, 0, m->state);
+    vc_out_u8(c, 1, (uint8_t)((m->want ? 1u : 0u) | (n->mc_on ? 2u : 0u) | ((m->mc & 0x04u) ? 4u : 0u) |
+                              (n->ip ? 8u : 0u)));
+    vc_out_u8(c, 2, m->suffix);
+    vc_out_u8(c, 3, m->igmp);
+    memset(c->out + 4, 0, MDNS_LABEL_MAX);
+    net_mdns_label(m, n->mac, (char *)c->out + 4);
+    vc_out_u16(c, 20, m->port);
+    vc_out_u8(c, 22, m->pend);
+    vc_out_u8(c, 23, m->lg_ans);
+    net_put32(c->out + 24, m->state >= MDNS_PROBE ? m->ip : 0);
+    int32_t next = (int32_t)(m->due - time_us_32());
+    bool timed = m->state == MDNS_PROBE || m->state == MDNS_ANNOUNCE || m->pend;
+    vc_out_u32(c, 28, timed && next > 0 ? (uint32_t)next / 1000u : 0);
+    _Static_assert(sizeof(MdnsStats) == 24, "MDNS_STATUS carries 12 counters");
+    memcpy(c->out + 32, &m->st, sizeof m->st);
     return VC_OK;
 }
 

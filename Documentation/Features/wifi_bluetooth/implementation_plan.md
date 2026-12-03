@@ -645,6 +645,17 @@ Bench variants add `-DDSPI_RADIO_BENCH=ON`, and `-DDSPI_LOOPBACK=ON` or `-DDSPI_
 
 **Gate.** Phase E passed. Otherwise this phase is replaced by decision D6.
 
+**Phase E verdict (2026-12-03): PASS on one iPhone.** Measured with `tools/airplay_probe/raop_stub.py` on the Mac, sender user agent `AirPlay/980.77.1`, two sessions (49 s and 12 s).
+
+- The receiver was listed and connected as a classic AirPlay 1 receiver.
+- Audio arrives at playing speed: 125.28 packets/s, max lead 27.6 ms, no gaps, no reordering, no resend requests.
+- Arrivals fell behind real time by about 0.2 s once (a 181 ms gap 2 s into the first session). The jitter buffer has to cover that.
+- Audio payloads are 44 to 1,424 B (mean 837 to 958 B). The 640 B radio packet buffer cannot hold them.
+- The key blob (`rsaaeskey`) is 256 B: the AirPort Express key is RSA-2048, not RSA-1024 as research_codecs_airplay.md 8 assumed.
+- The session ran with no timing replies from the sender, which supports "no timing exchange".
+- Pause sends FLUSH then TEARDOWN, and resume opens a new session with a new ANNOUNCE, so the key unwrap runs on every resume.
+- The first run connected over IPv6 link-local because the Mac advertises both families. A second run against an IPv4-only advertisement (`raop_stub.py --ipv4-only`, 68 s) also passed: the iPhone connected over IPv4, 125.30 packets/s, max lead 25.1 ms, no gaps, largest arrival gap 155 ms, arrivals up to 128 ms behind real time, payloads up to 1,303 B.
+
 **Scope.** Compiled only on RP2350 radio builds (`DSPI_RADIO_AIRPLAY`, unavailable on RP2040). The RP2040 radio build must still compile with it excluded. Hardware testing waits for a Pico 2 W.
 
 **Files.** New: `raop_rtsp.c`, `raop_rtp.c`, `crypto_rsa.c`, `crypto_aes.c`, `codec/alac_dec.c`. Touched: `net_mdns.c`, `net_tcp.c`, `wl_source.c`, `radio.def`.

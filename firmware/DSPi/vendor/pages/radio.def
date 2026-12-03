@@ -33,6 +33,9 @@ VC_CMD(0x28, WIFI_SCAN_RESULTS, radio_wifi_scan_results_get, VC_NONE,
 // IP (Phase 3). DHCP state numbers: radio/net_dhcp.h. Addresses in network byte order.
 VC_CMD(0x30, NET_STATUS, radio_net_status_get, VC_NONE,
        NONE, 68, 0, 0, 0, 0, "u8 DHCP state, flags (1 link up, 2 address in use), NAKs, declines; u8[4] IP, mask, router, DHCP server; u32 lease s left (0xFFFFFFFF infinite), s to renewal; u32 frames in, dropped, oversize, ARP replies, echo replies; u16 leases, renewals; u8[6] server MAC; u8 sends of the current DHCP message, 0; u32 Ethernet frames lost to a busy buffer, ms to the next DHCP step")
+// Discovery (Phase 5). States: radio/net_mdns.h. Records and counters: current_architecture.md "Discovery (Phase 5)".
+VC_CMD(0x31, MDNS_STATUS, radio_mdns_status_get, VC_NONE,
+       NONE, 56, 0, 0, 0, 0, "u8 state (0 off, 1 joining group, 2 probing, 3 announcing, 4 on, 5 goodbye), flags (1 UDP control on, 2 groups in the radio's list, 4 list change in flight, 8 address held), renames, IGMP reports owed; char[16] host label, NUL padded (.local omitted); u16 SRV port; u8 answers owed (bits), legacy answers owed; u8[4] advertised IP; u32 ms to the next timed step; u16 queries, answered, responses, legacy replies, known-answer omissions, rate-limit holds, probes, conflicts, malformed, IGMP queries, IGMP reports, sends lost")
 // Wireless control (Phase 4). Wire format, flags and counters: current_architecture.md "UDP control transport (Phase 4)".
 VC_CMD(0x40, CTRL_CONFIG, radio_ctrl_config_get, radio_ctrl_config_set,
        NONE, 8, 4, 4, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "GET u8 stored enable bits (1 UDP, 2 BLE), flags (1 token provisioned, 2 write queued, 4 UDP live); u16 stored port (0 default), port in use; u8 queued bits, 0. SET u8 enable bits, u8 0, u16 port (0 default, else 1024 or above)")

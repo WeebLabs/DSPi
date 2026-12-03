@@ -17,6 +17,7 @@
 #define NET_TTL         64u
 #define NET_PORT_DHCPS  67u
 #define NET_PORT_DHCPC  68u
+#define NET_PORT_MDNS   5353u
 
 typedef struct {
     uint32_t frames_in;      // data frames offered by the radio service
@@ -39,18 +40,23 @@ typedef struct {
 } NetUdpRx;
 // Returns true when the datagram was taken (otherwise it counts as dropped).
 typedef bool (*NetUdpFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, const NetUdpRx *u);
+// IPv4 multicast frames (destination MAC 01:00:5E), routed past net_eth_rx by radio_boot.c.
+typedef void (*NetEthFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
 
 typedef struct NetIf {
     const uint8_t *mac;      // the radio's MAC, valid once it is UP
     uint32_t ip;             // 0 until a lease is probed and bound
     uint16_t ip_id;
     bool     link;           // Wi-Fi JOINED as of the last net_poll()
+    bool     mc_on;          // multicast frames go to on_mcast; set by discovery (net_mdns.c)
     uint32_t sec;            // seconds clock for lease timers (wraps after 136 years)
     uint32_t sec_us;         // time_us of the last whole second counted
     NetStats st;
     NetDhcp  dhcp;
     NetUdpFn on_udp;         // bound addresses only, never a cut datagram
     void    *udp_ctx;
+    NetEthFn on_mcast;       // Phase 5 discovery: mDNS and IGMP
+    void    *mcast_ctx;
 } NetIf;
 
 void net_init(NetIf *n, const uint8_t mac[6]);

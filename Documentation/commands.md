@@ -449,7 +449,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0x0D | `RADIO` | 1 | 18 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0x0D | `RADIO` | 1 | 19 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
 | 0xF0 | `DIAG` | 1 | 28 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
@@ -2006,6 +2006,7 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 | 0x27 | `WIFI_SCAN` | G, S | none | 16 | 1-33 |  | GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results (build: `DSPI_RADIO` only) |
 | 0x28 | `WIFI_SCAN_RESULTS` | G | index | var | - |  | wValue first entry: u8 total, first, count (up to 5), entry size 44; then entries: u8 SSID length, SSID[32], BSSID[6], channel; i8 RSSI; u8 security flags, cipher flags, times heard (build: `DSPI_RADIO` only) |
 | 0x30 | `NET_STATUS` | G | none | 68 | - |  | u8 DHCP state, flags (1 link up, 2 address in use), NAKs, declines; u8[4] IP, mask, router, DHCP server; u32 lease s left (0xFFFFFFFF infinite), s to renewal; u32 frames in, dropped, oversize, ARP replies, echo replies; u16 leases, renewals; u8[6] server MAC; u8 sends of the current DHCP message, 0; u32 Ethernet frames lost to a busy buffer, ms to the next DHCP step (build: `DSPI_RADIO` only) |
+| 0x31 | `MDNS_STATUS` | G | none | 56 | - |  | u8 state (0 off, 1 joining group, 2 probing, 3 announcing, 4 on, 5 goodbye), flags (1 UDP control on, 2 groups in the radio's list, 4 list change in flight, 8 address held), renames, IGMP reports owed; char[16] host label, NUL padded (.local omitted); u16 SRV port; u8 answers owed (bits), legacy answers owed; u8[4] advertised IP; u32 ms to the next timed step; u16 queries, answered, responses, legacy replies, known-answer omissions, rate-limit holds, probes, conflicts, malformed, IGMP queries, IGMP reports, sends lost (build: `DSPI_RADIO` only) |
 | 0x40 | `CTRL_CONFIG` | G, S | none | 8 | 4 | SET_USB_ONLY, DEFERRED, FLASH | GET u8 stored enable bits (1 UDP, 2 BLE), flags (1 token provisioned, 2 write queued, 4 UDP live); u16 stored port (0 default), port in use; u8 queued bits, 0. SET u8 enable bits, u8 0, u16 port (0 default, else 1024 or above) (build: `DSPI_RADIO` only) |
 | 0x41 | `CTRL_TOKEN` | S | none | - | 8 | USB_ONLY, DEFERRED, FLASH | SET only: the 8-byte wireless control token; all zero removes it. Never readable (build: `DSPI_RADIO` only) |
 | 0x42 | `CTRL_STATUS` | G | none | 40 | - |  | u8 flags (1 UDP on, 2 token provisioned, 4 peer registered, 8 address bound), wire version; u16 port; u8[4] peer IP; u16 peer port, peer ms left; u16 datagrams, dispatched, malformed, bad token, rate limited, disabled, deduplicated, busy, replies lost, notifications, DISCOVER replies, worst dispatch us, its command ID, notifications dropped (build: `DSPI_RADIO` only) |
@@ -2539,6 +2540,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | MCK_MULTIPLIER | [`CLOCK.MCK_MULTIPLIER`](#17-clock-0x0c) | `0x0C22` |  |
 | MCK_PIN | [`CLOCK.MCK_PIN`](#17-clock-0x0c) | `0x0C21` |  |
 | MCK_PIN_AVAIL | [`CLOCK.MCK_PIN_AVAIL`](#17-clock-0x0c) | `0x0C23` |  |
+| MDNS_STATUS | [`RADIO.MDNS_STATUS`](#17a-radio-0x0d) | `0x0D31` | `DSPI_RADIO` |
 | NET_STATUS | [`RADIO.NET_STATUS`](#17a-radio-0x0d) | `0x0D30` | `DSPI_RADIO` |
 | NOUN_DESC | [`CS.NOUN_DESC`](#15-cs-0x0a) | `0x0A11` |  |
 | OUTPUT_CONFIG_MODE | [`STORE.OUTPUT_CONFIG_MODE`](#7-store-0x02) | `0x0220` |  |

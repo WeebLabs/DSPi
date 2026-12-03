@@ -29,6 +29,11 @@ SCAN_CIPHER = ((0x01, "TKIP"), (0x02, "AES"))
 DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF071, 0xF072, 0xF074
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
+RADIO_MDNS_STATUS = 0x0D31
+MDNS_STATES = "OFF JOIN PROBE ANNOUNCE ON BYE".split()
+MDNS_RECORDS = "A NSEC(host) PTR SRV TXT NSEC(instance) PTR(meta)".split()
+MDNS_COUNTERS = ("queries answered responses legacy known limited probes conflicts malformed igmp_queries "
+                 "igmp_reports tx_lost").split()
 DHCP_STATES = "OFF SELECTING REQUESTING PROBING BOUND RENEWING REBINDING DECLINED".split()
 DHCP_BOUND = 4
 STORE_FACTORY_RESET = 0x0230
@@ -289,6 +294,33 @@ def fmt_net(n):
         f"dhcp count leases {n['leases']}, renewals {n['renewals']}, NAKs {n['naks']}, declines {n['declines']}",
         f"frames     in {n['frames_in']}, dropped {n['dropped']}, oversize {n['oversize']}, ARP replies "
         f"{n['arp_replies']}, echo replies {n['echoes']}, lost to a busy buffer {n['eth_drops']}",
+    ])
+
+
+def get_mdns(dev):
+    """RADIO.MDNS_STATUS (radio.def): responder state, host label, port and counters."""
+    r = dev.pget(RADIO_MDNS_STATUS, length=56)
+    port, = struct.unpack_from("<H", r, 20)
+    next_ms, = struct.unpack_from("<I", r, 28)
+    d = dict(state=r[0], want=bool(r[1] & 1), group=bool(r[1] & 2), list_busy=bool(r[1] & 4),
+             bound=bool(r[1] & 8), renames=r[2], reports_owed=r[3],
+             label=r[4:20].split(b"\0")[0].decode(errors="replace"), port=port, owed=r[22], legacy_owed=r[23],
+             ip=".".join(str(b) for b in r[24:28]), next_ms=next_ms)
+    d.update(zip(MDNS_COUNTERS, struct.unpack_from("<12H", r, 32)))
+    return d
+
+
+def fmt_mdns(m):
+    owed = [n for i, n in enumerate(MDNS_RECORDS) if m["owed"] >> i & 1]
+    return "\n".join([
+        f"mdns       {name_of(MDNS_STATES, m['state'])}, UDP control {'on' if m['want'] else 'off'}, group "
+        f"{'joined' if m['group'] else 'not joined'}{' (list change in flight)' if m['list_busy'] else ''}, "
+        f"address {'held' if m['bound'] else 'none'}",
+        f"name       {m['label']}.local (instance {m['label'].replace('dspi', 'DSPi', 1)}._dspi._udp.local), "
+        f"port {m['port']}, advertised {m['ip']}, renames {m['renames']}",
+        f"owed       answers {', '.join(owed) or 'none'}, legacy {m['legacy_owed']:#04x}, IGMP reports "
+        f"{m['reports_owed']}, next step in {m['next_ms']} ms",
+        "counters   " + ", ".join(f"{k} {m[k]}" for k in MDNS_COUNTERS),
     ])
 
 
@@ -828,6 +860,7 @@ def main(argv=None):
     ap.add_argument("--poll-peaks", action="store_true", help="bench wireless poll peaks per phase")
     ap.add_argument("--net", action="store_true",
                     help="DHCP lease and IP counters; with --restart also wait for a lease after each restart")
+    ap.add_argument("--mdns", action="store_true", help="mDNS responder state, host name and counters")
     ap.add_argument("--renew", choices=["renew", "rebind", "expire"],
                     help="bench: force a DHCP renewal, rebind or expiry now and wait for the lease")
     ap.add_argument("--clear", action="store_true", help="with --poll-peaks: clear them after reading")
@@ -848,6 +881,9 @@ def main(argv=None):
             return cmd_poll_peaks(dev, a.clear)
         if a.restart:
             return cmd_restart(dev, a.restart, a.bt, a.net)
+        if a.mdns:
+            print(fmt_mdns(get_mdns(dev)))
+            return 0
         if a.net or a.renew:
             return cmd_net(dev, a.renew)
         if a.wifi:

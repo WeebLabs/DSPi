@@ -1583,6 +1583,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.WIFI_SCAN` | 0x0D | 0x27 | none | 16 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_SCAN_RESULTS` | 0x0D | 0x28 | index | var | `DSPI_RADIO` | 4 + 44 x min(5, entries - wValue), 0 entries past the end. Radio builds only |
 | `RADIO.NET_STATUS` | 0x0D | 0x30 | none | 68 | `DSPI_RADIO` |  |
+| `RADIO.MDNS_STATUS` | 0x0D | 0x31 | none | 56 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_CONFIG` | 0x0D | 0x40 | none | 8 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_STATUS` | 0x0D | 0x42 | none | 40 | `DSPI_RADIO` |  |
 | `RADIO.BT_STATUS` | 0x0D | 0x50 | none | 92 | `DSPI_RADIO` |  |

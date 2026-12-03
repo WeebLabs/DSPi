@@ -685,12 +685,22 @@ static void on_event(void *ctx, const RadioEvent *ev) {
     wifi_scan_event(&rb->scan, ev, now_us(rb));
 }
 
+// IPv4 multicast (01:00:5E) is taken only while discovery listens; the radio's list picks the groups.
 static bool eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len) {
-    return net_eth_filter(&((RadioBoot *)ctx)->net, eth, avail, len);
+    NetIf *n = &((RadioBoot *)ctx)->net;
+    if (avail && eth[0] == 0x01u) {
+        n->st.frames_in++;
+        if (n->mc_on && n->on_mcast) return true;
+        n->st.dropped++;
+        return false;
+    }
+    return net_eth_filter(n, eth, avail, len);
 }
 
 static void RADIO_UDP_RAM(on_eth)(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
-    net_eth_rx(&((RadioBoot *)ctx)->net, s, eth, have, len);
+    NetIf *n = &((RadioBoot *)ctx)->net;
+    if (eth[0] == 0x01u && n->on_mcast) n->on_mcast(n->mcast_ctx, n, s, eth, have, len);
+    else net_eth_rx(n, s, eth, have, len);
 }
 
 static void svc_fresh(RadioBoot *rb) {

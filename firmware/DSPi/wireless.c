@@ -8,10 +8,13 @@
 #include "radio/radio_port.h"
 #include "radio/radio_store.h"
 #include "radio/ctrl_radio.h"
+#include "radio/net_mdns.h"
+#include "config.h"
 #include "flash_storage.h"
 #include "notify.h"
 #include "transient_region.h"
 #include "vendor/vc_ctrl.h"
+#include "vendor/vc_core.h"
 #ifdef DSPI_RADIO_BENCH
 #include "radio/bt_snoop.h"
 #include "usb_health.h"
@@ -40,6 +43,7 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
 static RadioBoot s_radio;
+static NetMdns   s_mdns;
 uint32_t         wireless_due_us;
 #ifdef DSPI_RADIO_BENCH
 uint32_t         wireless_passes;
@@ -70,6 +74,29 @@ _Static_assert(sizeof(RadioStoreRec) <= TRANSIENT_RADIO_STAGE_BYTES, "the record
 _Static_assert(TRANSIENT_RADIO_SCAN_TAB - TRANSIENT_RADIO_SCAN_SSID >= 33u &&
                TRANSIENT_RADIO_SCAN_MAX * sizeof(WifiScanEntry) == TRANSIENT_RADIO_BYTES - TRANSIENT_RADIO_SCAN_TAB,
                "scan request and table fit the radio extent");
+
+// mDNS TXT record, public by design: no token, no SSID. Keys: current_architecture.md "Discovery (Phase 5)".
+#define MDNS_STR_(x) #x
+#define MDNS_STR(x)  MDNS_STR_(x)
+#if FW_VERSION_BETA
+#define MDNS_BETA "-beta" MDNS_STR(FW_VERSION_BETA)
+#else
+#define MDNS_BETA ""
+#endif
+#if PICO_RP2350
+#define MDNS_PLAT "rp2350"
+#else
+#define MDNS_PLAT "rp2040"
+#endif
+_Static_assert(CTRL_WIRE_VERSION == 1u, "TXT wire= follows CTRL_WIRE_VERSION");
+static const char k_mdns_txt[] = "txtvers=1\nwire=1\nvc=" MDNS_STR(VC_PROTOCOL_MAJOR) "\nplat=" MDNS_PLAT
+    "\nfw=" MDNS_STR(FW_VERSION_MAJOR) "." MDNS_STR(FW_VERSION_MINOR) "." MDNS_STR(FW_VERSION_PATCH) MDNS_BETA;
+
+// Advertise exactly while UDP control is on, on the port it listens on.
+static void mdns_config(void) {
+    const CtrlWire *w = ctrl_radio_state();
+    net_mdns_config(&s_mdns, w->enabled, w->port, time_us_32());
+}
 
 void wireless_claim_pio(void) { radio_pio_bus_claim_pio(); }
 void wireless_claim_dma(void) { radio_pio_bus_claim_dma(); }
@@ -171,6 +198,8 @@ void wireless_init(void) {
     join_apply(r, time_us_32());
     ctrl_radio_init(&s_radio);
     ctrl_radio_config(r);
+    net_mdns_init(&s_mdns, &s_radio.net, k_mdns_txt);
+    mdns_config();
     radio_boot_restart(&s_radio, false);
 }
 
@@ -180,6 +209,7 @@ void wireless_restart(bool verify) {
 #ifdef DSPI_RADIO_BENCH
     bt_snoop_clear(&s_snoop);
 #endif
+    net_mdns_radio_reset(&s_mdns);
     radio_boot_restart(&s_radio, verify);
 }
 
@@ -272,6 +302,8 @@ void wireless_poll(void) {
     }
     led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     ctrl_radio_poll(&s_radio);
+    net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
+                  s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     if (radio_boot_idle(&s_radio)) wireless_due_us = time_us_32() + IDLE_POLL_US;
     uint32_t dt = time_us_32() - t0;
     if (dt > s_poll_worst_us) s_poll_worst_us = dt;
@@ -405,6 +437,7 @@ void wireless_store_write(void) {
     const RadioStoreRec *r = wireless_store();
     if (err) printf("radio: settings write failed\n");
     ctrl_radio_config(r);
+    mdns_config();
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;
     if (memcmp(cc, s_radio.country, 2) != 0) {
@@ -436,6 +469,7 @@ uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n) {
 const WifiScanEntry *wireless_scan_table(void) { return s_scan_hold ? SCAN_TAB : NULL; }
 
 const RadioBoot *wireless_radio(void) { return &s_radio; }
+const NetMdns *wireless_mdns(void) { return &s_mdns; }
 bool wireless_led_on(void) { return s_radio.state == RADIO_STATE_UP && s_led_on; }
 uint32_t wireless_poll_worst_us(void) { return s_poll_worst_us; }
 
