@@ -1,0 +1,23 @@
+/*
+ * ctrl_radio.h: glue from ctrl_wire (UDP control framing) to the vendor dispatcher, the
+ * notification ring and the IP layer. Main loop only. Design: current_architecture.md
+ * "UDP control transport (Phase 4)".
+ */
+#ifndef CTRL_RADIO_H
+#define CTRL_RADIO_H
+
+#include "ctrl_wire.h"
+#include "radio_boot.h"
+#include "radio_store.h"
+
+void ctrl_radio_init(RadioBoot *rb);
+// From the stored record (NULL: defaults, control off). Called at boot and after every write.
+void ctrl_radio_config(const RadioStoreRec *r);
+// Each UP pass: peer expiry and one notification datagram.
+void ctrl_radio_poll(RadioBoot *rb);
+const CtrlWire *ctrl_radio_state(void);
+#ifdef DSPI_RADIO_BENCH
+void ctrl_radio_worst_clear(void);   // with the poll peaks (DIAG.RADIO_POLL_PEAKS SET)
+#endif
+
+#endif // CTRL_RADIO_H

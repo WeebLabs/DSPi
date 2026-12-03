@@ -7,6 +7,7 @@
 #include "radio/radio_pio_bus.h"
 #include "radio/radio_port.h"
 #include "radio/radio_store.h"
+#include "radio/ctrl_radio.h"
 #include "flash_storage.h"
 #include "notify.h"
 #include "transient_region.h"
@@ -29,6 +30,8 @@
 #define STAGE_TIMEOUT_US    10000000u // an uncommitted settings stage is wiped after this
 #define SCAN_HOLD_US        10000000u // finished scan results are dropped this long after the scan ends
 #define IDLE_POLL_US        1000u     // idle radio: timers are served this late at most
+#define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
+#define LED_DEFER_MAX_US    100000u   // ...but never for longer than this
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
@@ -54,9 +57,8 @@ static uint16_t  s_note;              // last NOTIFY_EVT_RADIO sent: state << 8 
 static uint32_t  s_stage_until;
 static bool      s_scan_hold;         // the scan table holds the region (with or without a stage)
 static uint32_t  s_scan_until;
-#ifdef DSPI_RADIO_BENCH
 static uint8_t   s_op_ctrl;
-#endif
+static uint16_t  s_op_port;
 #ifdef DSPI_RADIO_BENCH
 static bool      s_led_gap_long;      // double blink: the next off period is the long one
 #endif
@@ -84,6 +86,7 @@ const WirelessPollPeaks *wireless_poll_peaks(void) { return &s_peaks; }
 void wireless_poll_peaks_clear(void) {
     memset(&s_peaks, 0, sizeof s_peaks);
     wireless_passes = 0;
+    ctrl_radio_worst_clear();
 }
 
 typedef struct {
@@ -166,6 +169,8 @@ void wireless_init(void) {
     const RadioStoreRec *r = wireless_store();
     if (r && radio_country_ok(r->country)) memcpy(s_radio.country, r->country, 2);
     join_apply(r, time_us_32());
+    ctrl_radio_init(&s_radio);
+    ctrl_radio_config(r);
     radio_boot_restart(&s_radio, false);
 }
 
@@ -179,8 +184,8 @@ void wireless_restart(bool verify) {
 }
 
 // One gpioout per toggle (research_bus.md 1.2). Skipped while a bench pause run owns
-// the ioctl engine, so its response is never taken here.
-static void led_heartbeat(uint32_t now) {
+// the ioctl engine, so its response is never taken here. busy: this pass already did other work.
+static void led_heartbeat(uint32_t now, bool busy) {
     RadioSvc *s = &s_radio.svc;
     if (s_led_pending) {
         uint16_t len;
@@ -192,6 +197,8 @@ static void led_heartbeat(uint32_t now) {
     if ((int32_t)(now - s_led_next_us) < 0 || !radio_ioctl_idle(s) || radio_svc_pause_running(s) ||
         !radio_svc_spare_credit(s))
         return;
+    // A blink waits for a pass with nothing else in it, unless that has not come for LED_DEFER_MAX_US.
+    if (busy && now - s_led_next_us < LED_DEFER_MAX_US) return;
     uint32_t v[2] = { 1u << 0, s_led_on ? 0u : 1u << 0 };
     if (radio_iovar_set(s, "gpioout", v, sizeof v) >= 0) {
         s_led_on = !s_led_on;
@@ -243,6 +250,7 @@ void wireless_poll(void) {
     poll_snap(&snap);   // before t0, so the bench bookkeeping stays out of the measured time
 #endif
     uint32_t t0 = time_us_32();
+    uint32_t xfers = s_radio.bus.transfers;
     wireless_due_us = t0;   // poll again next pass unless the radio turns out idle
 #ifdef DSPI_RADIO_BENCH
     usb_health_poll(t0);
@@ -262,7 +270,8 @@ void wireless_poll(void) {
         s_led_next_us = t0 + LED_HALF_PERIOD_US;
         return;
     }
-    led_heartbeat(t0);
+    led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    ctrl_radio_poll(&s_radio);
     if (radio_boot_idle(&s_radio)) wireless_due_us = time_us_32() + IDLE_POLL_US;
     uint32_t dt = time_us_32() - t0;
     if (dt > s_poll_worst_us) s_poll_worst_us = dt;
@@ -377,9 +386,10 @@ void wireless_store_write(void) {
     if (ops & OP_FORGET) radio_store_forget(n, false);
     if (ops & OP_COUNTRY) memcpy(n->country, s_op_country, 2);
     if (ops & OP_ENABLE) n->wifi_enable = s_op_enable;
-#ifdef DSPI_RADIO_BENCH
-    if (ops & OP_CTRL) n->ctrl_enable = s_op_ctrl;
-#endif
+    if (ops & OP_CTRL) {
+        n->ctrl_enable = s_op_ctrl;
+        n->ctrl_port = s_op_port;
+    }
     if (ops & OP_FACTORY) radio_store_factory(n);
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
@@ -394,6 +404,7 @@ void wireless_store_write(void) {
     uint32_t now = time_us_32();
     const RadioStoreRec *r = wireless_store();
     if (err) printf("radio: settings write failed\n");
+    ctrl_radio_config(r);
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;
     if (memcmp(cc, s_radio.country, 2) != 0) {
@@ -428,11 +439,32 @@ const RadioBoot *wireless_radio(void) { return &s_radio; }
 bool wireless_led_on(void) { return s_radio.state == RADIO_STATE_UP && s_led_on; }
 uint32_t wireless_poll_worst_us(void) { return s_poll_worst_us; }
 
-#ifdef DSPI_RADIO_BENCH
-uint8_t wireless_ctrl_enable_set(uint8_t bits) {
+uint8_t wireless_ctrl_config_set(uint8_t bits, uint16_t port) {
+    if (bits & (uint8_t)~(RADIO_CTRL_UDP | RADIO_CTRL_BLE)) return VC_ERR_VALUE;
+    if (port && port < 1024u) return VC_ERR_VALUE;
     s_op_ctrl = bits;
+    s_op_port = port;
     s_ops &= (uint8_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_CTRL);
+}
+
+// The token rides the settings stage, so it is written with the commit path and wiped after.
+uint8_t wireless_ctrl_token_set(const uint8_t tok[8]) {
+    if (s_stage & STAGE_OPEN) return VC_ERR_BUSY;   // never mixed into half-entered credentials
+    VcResult r = stage_open();
+    if (r != VC_OK) return r;
+    memcpy(STAGE_REC->token, tok, sizeof STAGE_REC->token);
+    s_stage |= STAGE_COMMITTED;
+    s_ops |= OP_COMMIT;
+    return VC_OK;
+}
+
+uint16_t wireless_ctrl_pending(void) { return (uint16_t)((s_ops & OP_CTRL) ? 0x100u | s_op_ctrl : 0u); }
+
+#ifdef DSPI_RADIO_BENCH
+uint8_t wireless_ctrl_enable_set(uint8_t bits) {
+    const RadioStoreRec *r = wireless_store();
+    return wireless_ctrl_config_set(bits, r ? r->ctrl_port : 0);
 }
 
 void wireless_net_force(uint8_t what) { dhcp_force(&s_radio.net, what); }

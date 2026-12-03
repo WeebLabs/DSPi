@@ -31,7 +31,8 @@ typedef struct {
     uint8_t   ble_addr[6];
     uint8_t   token[8];
     uint8_t   bonds[RADIO_STORE_BONDS][RADIO_STORE_BOND_LEN];
-    uint8_t   reserved[44];
+    uint16_t  ctrl_port;     // UDP control port, 0 = CTRL_WIRE_PORT_DEFAULT (Phase 4)
+    uint8_t   reserved[42];
 } RadioStoreRec;
 
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");

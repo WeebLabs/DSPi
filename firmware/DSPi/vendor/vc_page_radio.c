@@ -3,6 +3,8 @@
  */
 #include "vc_core.h"
 #include "wireless.h"
+#include "notify.h"
+#include "radio/ctrl_radio.h"
 #include "hardware/timer.h"
 
 static VcResult radio_status_get(VcCtx *c) {
@@ -233,6 +235,43 @@ static VcResult radio_net_status_get(VcCtx *c) {
     bool timed = d->state != DHCP_OFF && (d->state != DHCP_BOUND || d->step < DHCP_ANNOUNCES);
     int32_t next = (int32_t)(d->t_us - now);
     vc_out_u32(c, 64, timed && next > 0 ? (uint32_t)next / 1000u : 0);
+    return VC_OK;
+}
+
+static VcResult radio_ctrl_config_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    const CtrlWire *w = ctrl_radio_state();
+    uint16_t q = wireless_ctrl_pending();
+    vc_out_u8(c, 0, r ? r->ctrl_enable : 0);
+    vc_out_u8(c, 1, (uint8_t)((w->token ? 1u : 0u) | (q ? 2u : 0u) | (w->enabled ? 4u : 0u)));
+    vc_out_u16(c, 2, r ? r->ctrl_port : 0);
+    vc_out_u16(c, 4, w->port);
+    vc_out_u8(c, 6, (uint8_t)q);
+    return VC_OK;
+}
+
+static VcResult radio_ctrl_config_set(VcCtx *c) {
+    if (c->in[1]) return VC_ERR_VALUE;
+    return (VcResult)wireless_ctrl_config_set(c->in[0], vc_in_u16(c, 2));
+}
+
+static VcResult radio_ctrl_token_set(VcCtx *c) { return (VcResult)wireless_ctrl_token_set(c->in); }
+
+static VcResult radio_ctrl_status_get(VcCtx *c) {
+    const CtrlWire *w = ctrl_radio_state();
+    uint32_t left = w->has_peer ? (w->peer_until - time_us_32()) / 1000u : 0;
+    vc_out_u8(c, 0, (uint8_t)((w->enabled ? 1u : 0u) | (w->token ? 2u : 0u) | (w->has_peer ? 4u : 0u) |
+                              (wireless_radio()->net.ip ? 8u : 0u)));
+    vc_out_u8(c, 1, CTRL_WIRE_VERSION);
+    vc_out_u16(c, 2, w->port);
+    if (w->has_peer) {
+        net_put32(c->out + 4, w->peer.ip);
+        vc_out_u16(c, 8, w->peer.port);
+        vc_out_u16(c, 10, (uint16_t)(left > 0xFFFFu ? 0xFFFFu : left));
+    }
+    _Static_assert(sizeof(CtrlWireStats) == 26, "CTRL_STATUS carries 13 counters");
+    memcpy(c->out + 12, &w->st, sizeof w->st);
+    vc_out_u16(c, 38, (uint16_t)notify_consumer_drops[NOTIFY_CONSUMER_UDP]);
     return VC_OK;
 }
 

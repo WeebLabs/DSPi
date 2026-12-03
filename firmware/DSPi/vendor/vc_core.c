@@ -120,6 +120,10 @@ ParamSource vc_param_src(CtrlSource src) {
         case CTRL_SOURCE_UART: return PARAM_SRC_UART;
         case CTRL_SOURCE_I2C:  return PARAM_SRC_I2C;
         case CTRL_SOURCE_GPIO: return PARAM_SRC_GPIO;
+#ifdef DSPI_RADIO
+        case CTRL_SOURCE_UDP:  return PARAM_SRC_UDP;
+        case CTRL_SOURCE_BLE:  return PARAM_SRC_BLE;
+#endif
         default:               return PARAM_SRC_HOST_SET;
     }
 }
@@ -131,7 +135,15 @@ VcResult vc_check(CtrlSource src, bool is_get, uint8_t page, uint8_t cmd,
     if (!(is_get ? e->get : e->set)) return VC_ERR_DIRECTION;
 
     if (src != CTRL_SOURCE_USB) {
+#ifdef DSPI_RADIO
+        // Over the air a USB-only bulk command is left to vc_bulk_ext_check(), which admits
+        // only STORE.ALL_PARAMS_CHUNK.
+        bool air = ctrl_source_wireless(src);
+        if ((e->flags & VC_F_USB_ONLY) && !(air && (e->flags & VC_F_BULK))) return VC_ERR_BLOCKED;
+        if (air && !is_get && (e->flags & VC_F_WIRED_ONLY)) return VC_ERR_BLOCKED;
+#else
         if (e->flags & VC_F_USB_ONLY) return VC_ERR_BLOCKED;
+#endif
         if (!is_get && (e->flags & VC_F_SET_USB_ONLY)) return VC_ERR_BLOCKED;
     }
     VcResult r = vc_bulk_ext_check(src, (uint16_t)((page << 8) | cmd), e);
@@ -260,6 +272,10 @@ uint8_t ctrl_dispatch_get(CtrlSource src, uint8_t bRequest, uint16_t wValue,
     if (vendor_usb_busy()) return CTRL_STATUS_BUSY;
 
     uint8_t page = vc_page_of(0xC1, wIndex);
+#ifdef DSPI_RADIO
+    if (ctrl_source_wireless(src) && (uint16_t)((page << 8) | bRequest) == VC_STORE_ALL_PARAMS_CHUNK)
+        return vc_bulk_ext_chunk_get(src, wValue, wLength, resp, resp_len);
+#endif
     uint8_t st = ctrl_is_bulk_get(wIndex, bRequest)
         ? vc_bulk_ext_get(src, page, bRequest, wValue, resp, resp_len)
         : (uint8_t)vc_dispatch(src, true, page, bRequest, wValue, NULL, 0, resp, resp_len);
@@ -273,6 +289,10 @@ uint8_t ctrl_dispatch_set(CtrlSource src, uint8_t bRequest, uint16_t wValue,
     if (vendor_usb_busy()) return CTRL_STATUS_BUSY;
 
     uint8_t page = vc_page_of(0x41, wIndex);
+#ifdef DSPI_RADIO
+    if (ctrl_source_wireless(src) && (uint16_t)((page << 8) | bRequest) == VC_STORE_ALL_PARAMS_CHUNK)
+        return vc_bulk_ext_chunk_set(src, wValue, payload, wLength);
+#endif
     if (vendor_is_bulk_set(wIndex, bRequest, wLength))
         return vc_bulk_ext_set(src, page, bRequest, wValue, wLength);
     // vc_check() refuses a payload above set_max before any handler reads it.

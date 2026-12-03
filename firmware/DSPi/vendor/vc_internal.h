@@ -39,6 +39,14 @@ uint8_t vc_bulk_ext_get(CtrlSource src, uint8_t page, uint8_t cmd, uint16_t addr
 uint8_t vc_bulk_ext_set(CtrlSource src, uint8_t page, uint8_t cmd, uint16_t addr,
                         uint16_t len);
 
+#ifdef DSPI_RADIO
+// vc_bulk.c: STORE.ALL_PARAMS_CHUNK over UDP and BLE, one session at a time under the
+// bulk lock with the external 500 ms stale rule. They return the wire status byte.
+uint8_t vc_bulk_ext_chunk_get(CtrlSource src, uint16_t off, uint16_t want,
+                              const uint8_t **out, uint16_t *out_len);
+uint8_t vc_bulk_ext_chunk_set(CtrlSource src, uint16_t off, const uint8_t *in, uint16_t n);
+#endif
+
 // vc_bulk.c: USB stages of a VC_F_BULK request. setup checks and takes the lock,
 // window is where the payload or reply lives, failed and ack drop it.
 VcResult vc_bulk_usb_setup(uint16_t id, bool is_get, uint16_t wValue, uint16_t wLength);

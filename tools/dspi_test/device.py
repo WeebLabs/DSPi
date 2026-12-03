@@ -433,3 +433,247 @@ class DspiDevice:
                 pass
             time.sleep(poll_s)
         return False
+
+
+# --- UDP control transport (radio builds, Documentation/current_architecture.md "UDP control transport") --
+
+UDP_PORT_DEFAULT = 43715          # firmware CTRL_WIRE_PORT_DEFAULT (provisional)
+UDP_SYNC = 0xA5
+UDP_SET, UDP_GET, UDP_DISCOVER, UDP_HELLO, UDP_NOTIFY = 0x01, 0x02, 0x10, 0x20, 0x40
+UDP_STATUS = {0x00: "OK", 0x01: "BUSY", 0x04: "BULK_LOCKED", 0x05: "CRC_ERROR", 0x06: "OVERSIZE",
+              0x07: "FRAME_ERROR", 0x08: "AUTH", 0x09: "DISABLED"}
+UDP_RETRY_S = (0.15, 0.3, 0.6, 1.2)   # resend the same sequence number after each wait
+UDP_CHUNK = 512
+STORE_ALL_PARAMS, STORE_ALL_PARAMS_CHUNK = 0x0240, 0x0241
+
+
+class UdpLink:
+    """One UDP control peer: 20-byte request header with the 8-byte token, retries on the same sequence
+    number. drop_reply is a test hook: the probability that a received reply is ignored and resent."""
+
+    def __init__(self, host: str, token: bytes, port: int = UDP_PORT_DEFAULT, drop_reply: float = 0.0,
+                 rng=None):
+        import random
+        import socket
+        self.addr = (host, port)
+        self.token = bytes(token)
+        if len(self.token) != 8:
+            raise ValueError("the token is 8 bytes")
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.seq = random.randrange(0x10000)
+        self.drop_reply = drop_reply
+        self.rng = rng or random.Random()
+        self.sent = self.resent = self.dropped = 0
+        self.sent_by = {}          # datagrams per request type
+        self.notes = []            # notification packets seen while waiting for replies
+        self.rtts = []
+
+    def close(self):
+        self.sock.close()
+
+    def _next_seq(self):
+        self.seq = (self.seq + 1) & 0xFFFF
+        return self.seq
+
+    def frame(self, kind, breq=0, wvalue=0, windex=0, wlength=0, payload=b"", seq=None, token=None):
+        seq = self._next_seq() if seq is None else seq
+        tok = self.token if token is None else token
+        return seq, struct.pack("<BBH8sBBHHH", UDP_SYNC, kind, seq, tok, breq, 0, wvalue, windex, wlength) + payload
+
+    def _recv(self, seq, deadline):
+        import socket
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            self.sock.settimeout(left)
+            try:
+                d, _ = self.sock.recvfrom(2048)
+            except socket.timeout:
+                return None
+            if len(d) >= 6 and d[0] == UDP_SYNC and d[1] == UDP_NOTIFY:
+                n = struct.unpack_from("<H", d, 4)[0]
+                self.notes.append((time.monotonic(), d[6:6 + n]))
+                continue
+            if len(d) < 8 or d[0] != UDP_SYNC or struct.unpack_from("<H", d, 2)[0] != seq:
+                continue   # a late reply to an earlier attempt
+            n = struct.unpack_from("<H", d, 6)[0]
+            return d[1], d[4], bytes(d[8:8 + n])
+
+    def request(self, kind, breq=0, wvalue=0, windex=0, wlength=0, payload=b"", token=None,
+                retries=UDP_RETRY_S):
+        """(reply type, status, payload); Timeout after the retry schedule. Retries keep the sequence."""
+        seq, d = self.frame(kind, breq, wvalue, windex, wlength, payload, token=token)
+        t0 = time.monotonic()
+        ignored = 0
+        for i, wait in enumerate(retries):
+            self.sock.sendto(d, self.addr)
+            self.sent += 1
+            self.sent_by[kind] = self.sent_by.get(kind, 0) + 1
+            if i:
+                self.resent += 1
+            r = self._recv(seq, time.monotonic() + wait)
+            if r is None:
+                continue
+            if self.drop_reply and self.rng.random() < self.drop_reply:
+                self.dropped += 1
+                ignored += 1
+                continue
+            self.rtts.append(time.monotonic() - t0)
+            return r
+        raise Timeout(f"UDP {kind:#x} 0x{breq:02X} seq {seq}: no reply after {len(retries)} sends"
+                      + (f" ({ignored} ignored by drop_reply)" if ignored else ""))
+
+    def hello(self):
+        return self.request(UDP_HELLO)[1]
+
+    def wait_notes(self, secs):
+        """Collect notifications for secs seconds."""
+        deadline = time.monotonic() + secs
+        while self._recv(-1, deadline) is not None:
+            pass
+        return self.notes
+
+
+def discover(host="255.255.255.255", port=UDP_PORT_DEFAULT, wait_s=1.0):
+    """DISCOVER (no token). [(ip, parsed reply)]; empty when nothing answers."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    seq = 0x5150
+    s.sendto(struct.pack("<BBH8sBBHHH", UDP_SYNC, UDP_DISCOVER, seq, bytes(8), 0, 0, 0, 0, 0), (host, port))
+    out = []
+    deadline = time.monotonic() + wait_s
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        s.settimeout(left)
+        try:
+            d, a = s.recvfrom(2048)
+        except socket.timeout:
+            break
+        if len(d) >= 8 + 48 and d[0] == UDP_SYNC and d[1] == 0x90:
+            p = d[8:]
+            out.append((a[0], {"wire": p[0], "platform": p[1], "version": tuple(p[2:6]), "vc_major": p[6],
+                               "flags": p[7], "mac": p[8:14].hex(":"), "port": struct.unpack_from("<H", p, 14)[0],
+                               "name": p[16:48].split(b"\0", 1)[0].decode(errors="replace"), "bytes": len(d)}))
+    s.close()
+    return out
+
+
+class UdpStall(Stall):
+    """A non-OK status over UDP. status is the wire byte: a VC_* result or a transport code."""
+
+    def __init__(self, request, direction, status):
+        self.status = status
+        name = VC_RESULTS.get(status) or UDP_STATUS.get(status, f"0x{status:02X}")
+        super().__init__(request, direction, None, f"status {name}")
+
+
+class UdpDspiDevice(DspiDevice):
+    """DspiDevice over the UDP control transport. The paged API is unchanged; refusals carry the status
+    byte directly. STORE.ALL_PARAMS, which no datagram holds, is moved with STORE.ALL_PARAMS_CHUNK."""
+
+    _BUSY_RETRY_S = 3.0
+
+    def __init__(self, host: str, token: bytes, port: int = UDP_PORT_DEFAULT, timeout_ms: int = 1500,
+                 registry=None):
+        self.link = UdpLink(host, token, port)
+        self.dev = None
+        self.timeout = timeout_ms
+        self.registry = registry
+        self.gets = self.sets = self.reenumerations = 0
+        self._paged_ok = None
+        self._paged_cmds = None
+        self.busy_retries = 0
+
+    def _reacquire(self) -> bool:
+        return False
+
+    def _xfer(self, direction, request, wvalue, windex, data_or_len):
+        page = windex >> 8
+        cid = (page << 8) | request
+        is_get = direction == "GET"
+        if cid == STORE_ALL_PARAMS:
+            return self._bulk(is_get, data_or_len)
+        size = data_or_len if is_get else len(data_or_len)
+        if cid == STORE_ALL_PARAMS_CHUNK and size > UDP_CHUNK:
+            return self._split_chunk(is_get, wvalue, windex, data_or_len)
+        kind = UDP_GET if is_get else UDP_SET
+        payload = b"" if is_get else bytes(data_or_len)
+        wlen = data_or_len if is_get else len(payload)
+        deadline = time.monotonic() + self._BUSY_RETRY_S
+        while True:
+            _t, st, data = self.link.request(kind, request, wvalue, windex & 0xFF00, wlen, payload)
+            if st in (0x01, 0x04) and time.monotonic() < deadline:   # transport busy: the command never ran
+                self.busy_retries += 1
+                time.sleep(0.02)
+                continue
+            if st != 0:
+                raise UdpStall(request, direction, st)
+            return data if is_get else len(payload)
+
+    def _split_chunk(self, is_get, off, windex, n_or_data):
+        """A USB-sized chunk (up to 2048) as consecutive 512-byte chunks: the session needs no gap."""
+        if is_get:
+            out = b""
+            while len(out) < n_or_data:
+                part = self._xfer("GET", STORE_ALL_PARAMS_CHUNK & 0xFF, off + len(out), windex,
+                                  min(UDP_CHUNK, n_or_data - len(out)))
+                out += part
+                if len(part) < UDP_CHUNK:
+                    break
+            return out
+        data = bytes(n_or_data)
+        for o in range(0, len(data), UDP_CHUNK):
+            self._xfer("SET", STORE_ALL_PARAMS_CHUNK & 0xFF, off + o, windex, data[o:o + UDP_CHUNK])
+        return len(data)
+
+    def _chunk(self, is_get, off, n_or_data):
+        deadline = time.monotonic() + self._BUSY_RETRY_S
+        while True:
+            try:
+                return self._xfer("GET" if is_get else "SET", STORE_ALL_PARAMS_CHUNK & 0xFF, off,
+                                  (STORE_ALL_PARAMS_CHUNK >> 8) << 8, n_or_data)
+            except UdpStall as e:
+                if e.status != 0x17 or time.monotonic() >= deadline:
+                    raise
+                self.busy_retries += 1
+                time.sleep(0.05)
+
+    def _bulk(self, is_get, data_or_len):
+        try:
+            if is_get:
+                out = b""
+                while len(out) < data_or_len:
+                    part = self._chunk(True, len(out), min(UDP_CHUNK, data_or_len - len(out)))
+                    if not part:
+                        break
+                    out += part
+                return out
+            data = bytes(data_or_len)
+            for off in range(0, len(data), UDP_CHUNK):
+                self._chunk(False, off, data[off:off + UDP_CHUNK])
+            return len(data)
+        except UdpStall as e:
+            raise UdpStall(STORE_ALL_PARAMS & 0xFF, "GET" if is_get else "SET", e.status) from e
+
+    def _paged_stall(self, info, direction, addr, e):
+        st = getattr(e, "status", None)
+        return PagedStall(info.id, direction, addr, None, f"{info.name} refused",
+                          st if st is not None and st >= 0x10 else None)
+
+    def raw_request(self, bm_request_type, request, wvalue, windex, data_or_len, timeout_ms=None):
+        import usb.core
+        is_get = bool(bm_request_type & 0x80)
+        if is_get:
+            self.gets += 1
+        else:
+            self.sets += 1
+        _t, st, data = self.link.request(UDP_GET if is_get else UDP_SET, request, wvalue, windex & 0xFF00,
+                                         data_or_len if is_get else len(data_or_len),
+                                         b"" if is_get else bytes(data_or_len))
+        if st != 0:
+            raise usb.core.USBError(f"UDP status 0x{st:02X}", errno=32)
+        return data if is_get else len(data_or_len)

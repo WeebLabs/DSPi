@@ -15,6 +15,8 @@ typedef enum {
     CTRL_SOURCE_UART = 1,
     CTRL_SOURCE_I2C  = 2,
     CTRL_SOURCE_GPIO = 3,   // Control Surfaces engine (main loop), not a wire transport
+    CTRL_SOURCE_UDP  = 4,   // Wi-Fi control (radio builds only, radio/ctrl_wire.c)
+    CTRL_SOURCE_BLE  = 5,   // Bluetooth LE control (radio builds, a later phase)
 } CtrlSource;
 
 // Command results (plan section 3.3). On UART and I2C a paged request's status
@@ -46,6 +48,8 @@ typedef enum {
 #define CTRL_STATUS_CRC_ERROR    0x05  // UART frame failed CRC16
 #define CTRL_STATUS_OVERSIZE     0x06  // payload larger than the transport can buffer
 #define CTRL_STATUS_FRAME_ERROR  0x07  // malformed or truncated frame
+#define CTRL_STATUS_AUTH         0x08  // wireless request with a wrong token
+#define CTRL_STATUS_DISABLED     0x09  // wireless control is switched off
 
 // Worth retrying the same request after a short wait.
 static inline bool ctrl_status_transient(uint8_t st) {
@@ -85,5 +89,14 @@ bool vendor_bulk_store(CtrlSource src, uint16_t idx, uint8_t b);
 // SYS.ENTER_BOOTLOADER over UART or I2C: the transport reboots once its reply is out.
 void ctrl_reboot_request(CtrlSource src);
 bool ctrl_reboot_pending(CtrlSource src);
+
+#ifdef DSPI_RADIO
+static inline bool ctrl_source_wireless(CtrlSource src) {
+    return src == CTRL_SOURCE_UDP || src == CTRL_SOURCE_BLE;
+}
+// A wireless transport calls this once a STORE.ALL_PARAMS_CHUNK GET reply is copied out:
+// the final chunk keeps the bulk lock until then.
+void ctrl_chunk_reply_done(CtrlSource src);
+#endif
 
 #endif // VC_CTRL_H

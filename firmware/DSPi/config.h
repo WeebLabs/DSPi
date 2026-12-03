@@ -709,6 +709,8 @@ extern volatile SystemStatusPacket global_status;
 #else
 #define RADIO_LOOP_RAM(fn) fn
 #endif
+// RADIO_UDP_RAM(fn) pins the UDP request path (tier B). Defined SDK-free for the radio driver.
+#include "radio/radio_ram.h"
 
 // ----------------------------------------------------------------------------
 // UTILS

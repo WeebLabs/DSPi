@@ -71,6 +71,11 @@ def main(argv=None):
     ap.add_argument("--json", default=None)
     ap.add_argument("--no-restore", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--transport", choices=("usb", "udp"), default="usb",
+                    help="udp: the Wi-Fi control transport of a radio build (needs --host and --token-file)")
+    ap.add_argument("--host", default=None, help="device address for --transport udp")
+    ap.add_argument("--port", type=int, default=None, help="UDP control port (default: the firmware default)")
+    ap.add_argument("--token-file", default=None, help="file holding the 8-byte token as 16 hex digits")
     args = ap.parse_args(argv)
 
     # --all is the one-flag "complete suite": run everything, no other knowledge needed.
@@ -126,7 +131,16 @@ def main(argv=None):
         return 0
 
     try:
-        dev = DspiDevice()
+        if args.transport == "udp":
+            from .device import UdpDspiDevice, UDP_PORT_DEFAULT
+            if not args.host or not args.token_file:
+                print("ERROR: --transport udp needs --host and --token-file", file=sys.stderr)
+                return 2
+            with open(args.token_file) as f:
+                token = bytes.fromhex(f.read().strip())
+            dev = UdpDspiDevice(args.host, token, args.port or UDP_PORT_DEFAULT)
+        else:
+            dev = DspiDevice()
     except Disconnected as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2

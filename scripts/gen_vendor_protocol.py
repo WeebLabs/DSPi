@@ -29,7 +29,7 @@ ADDR_KINDS = (
     "CS_NOUN", "PAGE", "PAGE_CMD", "OFFSET", "INDEX", "CS_SLOT_TYPE",
 )
 # Canonical order; JSON lists flags in this order whatever the source order was.
-FLAGS = ("USB_ONLY", "SET_USB_ONLY", "BULK", "DEFERRED", "FLASH", "RESTART", "KEEPALIVE")
+FLAGS = ("USB_ONLY", "SET_USB_ONLY", "BULK", "DEFERRED", "FLASH", "RESTART", "KEEPALIVE", "WIRED_ONLY")
 
 ADDR_DOC = {
     "NONE": "none",

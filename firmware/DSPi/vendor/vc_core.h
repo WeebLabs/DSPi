@@ -21,7 +21,11 @@
 
 #define VC_SET_MAX       64u       // largest non-bulk SET payload
 #define VC_LEN_VAR       0xFFFFu   // GET_LEN for a variable-length reply
+#ifdef DSPI_RADIO
+#define VC_NUM_SOURCES   (CTRL_SOURCE_BLE + 1)
+#else
 #define VC_NUM_SOURCES   (CTRL_SOURCE_GPIO + 1)
+#endif
 
 // The numeric values reach hosts through SYS.COMMAND_INFO: append only.
 typedef enum {
@@ -42,6 +46,12 @@ typedef enum {
 #define VC_F_FLASH         0x0010u
 #define VC_F_RESTART       0x0020u
 #define VC_F_KEEPALIVE     0x0040u
+// Enforced on radio builds: the SET is refused over UDP and BLE. 0 elsewhere, so plain tables do not change.
+#ifdef DSPI_RADIO
+#define VC_F_WIRED_ONLY    0x0080u
+#else
+#define VC_F_WIRED_ONLY    0u
+#endif
 
 typedef struct {
     CtrlSource     src;       // transport of this request

@@ -3,6 +3,7 @@
  * Rules: research_wifi.md 5.1 to 5.3. Replies are built in place over the received frame.
  */
 #include "net_ip.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -15,7 +16,7 @@
 
 static const uint8_t k_bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
-uint32_t net_sum(const uint8_t *p, uint32_t n, uint32_t acc) {
+uint32_t RADIO_UDP_RAM(net_sum)(const uint8_t *p, uint32_t n, uint32_t acc) {
     while (n >= 2) {
         acc += (uint32_t)((p[0] << 8) | p[1]);
         p += 2;
@@ -25,12 +26,12 @@ uint32_t net_sum(const uint8_t *p, uint32_t n, uint32_t acc) {
     return acc;
 }
 
-uint16_t net_csum(uint32_t acc) {
+uint16_t RADIO_UDP_RAM(net_csum)(uint32_t acc) {
     while (acc >> 16) acc = (acc & 0xFFFFu) + (acc >> 16);
     return (uint16_t)~acc;
 }
 
-static uint32_t pseudo_sum(uint32_t src, uint32_t dst, uint8_t proto, uint16_t len) {
+static uint32_t RADIO_UDP_RAM(pseudo_sum)(uint32_t src, uint32_t dst, uint8_t proto, uint16_t len) {
     return (src >> 16) + (src & 0xFFFFu) + (dst >> 16) + (dst & 0xFFFFu) + proto + len;
 }
 
@@ -62,11 +63,11 @@ void net_poll(NetIf *n, RadioSvc *s, bool link, uint32_t now) {
     if (n->link) dhcp_poll(n, s, now);
 }
 
-static bool for_us(const NetIf *n, const uint8_t *eth) {
+static bool RADIO_UDP_RAM(for_us)(const NetIf *n, const uint8_t *eth) {
     return memcmp(eth, k_bcast, 6) == 0 || memcmp(eth, n->mac, 6) == 0;
 }
 
-bool net_eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len) {
+bool RADIO_UDP_RAM(net_eth_filter)(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len) {
     NetIf *n = ctx;
     (void)len;
     n->st.frames_in++;
@@ -79,7 +80,7 @@ bool net_eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len)
     return ok;
 }
 
-static void ip_header(NetIf *n, uint8_t *ip, uint32_t src, uint32_t dst, uint8_t proto, uint16_t tot) {
+static void RADIO_UDP_RAM(ip_header)(NetIf *n, uint8_t *ip, uint32_t src, uint32_t dst, uint8_t proto, uint16_t tot) {
     ip[0] = 0x45;
     ip[1] = 0;
     net_put16(ip + 2, tot);
@@ -93,13 +94,13 @@ static void ip_header(NetIf *n, uint8_t *ip, uint32_t src, uint32_t dst, uint8_t
     net_put16(ip + 10, net_csum(net_sum(ip, NET_IP_HDR, 0)));
 }
 
-static void eth_header(const NetIf *n, uint8_t *eth, const uint8_t *dmac, uint16_t type) {
+static void RADIO_UDP_RAM(eth_header)(const NetIf *n, uint8_t *eth, const uint8_t *dmac, uint16_t type) {
     memmove(eth, dmac ? dmac : k_bcast, 6);
     memcpy(eth + 6, n->mac, 6);
     net_put16(eth + 12, type);
 }
 
-int net_udp_send(NetIf *n, RadioSvc *s, const uint8_t *dmac, uint32_t src, uint32_t dst,
+int RADIO_UDP_RAM(net_udp_send)(NetIf *n, RadioSvc *s, const uint8_t *dmac, uint32_t src, uint32_t dst,
                  uint16_t sport, uint16_t dport, uint16_t plen) {
     uint8_t *eth = radio_eth_tx_buf(s);
     if (!eth) return RADIO_ERR_BUSY;
@@ -154,7 +155,7 @@ static bool arp_rx(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have) {
     return true;
 }
 
-static bool bad_source(const NetIf *n, uint32_t src) {
+static bool RADIO_UDP_RAM(bad_source)(const NetIf *n, uint32_t src) {
     return src == 0 || src >= 0xE0000000u || (n->dhcp.mask && (src | n->dhcp.mask) == IP_BCAST);
 }
 
@@ -178,7 +179,7 @@ static bool icmp_rx(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t ihl, uint16_t 
 }
 
 // cut: the datagram runs past the packet buffer. Only a DHCP reply is used cut.
-static bool udp_rx(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t ihl, uint16_t tot, bool cut,
+static bool RADIO_UDP_RAM(udp_rx)(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t ihl, uint16_t tot, bool cut,
                    uint32_t src, uint32_t dst) {
     uint16_t at = (uint16_t)(NET_ETH_HDR + ihl);
     if (tot - ihl < NET_UDP_HDR || have < at + NET_UDP_HDR) return false;
@@ -193,11 +194,17 @@ static bool udp_rx(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t 
         dhcp_rx(n, eth, u + NET_UDP_HDR, plen < room ? plen : room, radio_svc_now(s));
         return true;
     }
-    if (cut) n->st.oversize++;
-    return false;
+    if (cut) {
+        n->st.oversize++;
+        return false;
+    }
+    if (!n->on_udp || !n->ip) return false;
+    NetUdpRx r = { src, dst, net_be16(u), net_be16(u + 2), eth + 6, u + NET_UDP_HDR,
+                   (uint16_t)(ulen - NET_UDP_HDR), dst != n->ip };
+    return n->on_udp(n->udp_ctx, n, s, &r);
 }
 
-static bool ip_rx(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
+static bool RADIO_UDP_RAM(ip_rx)(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
     if (have < NET_ETH_HDR + NET_IP_HDR) return false;
     uint8_t *ip = eth + NET_ETH_HDR;
     uint16_t ihl = (uint16_t)((ip[0] & 0x0Fu) * 4u), tot = net_be16(ip + 2);
@@ -216,7 +223,7 @@ static bool ip_rx(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t l
     return false;
 }
 
-void net_eth_rx(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
+void RADIO_UDP_RAM(net_eth_rx)(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
     NetIf *n = ctx;
     bool used = false;
     if (n->link && have >= NET_ETH_HDR && have <= len && for_us(n, eth)) {

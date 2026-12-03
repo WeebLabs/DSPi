@@ -3,6 +3,7 @@
  * Protocol: Documentation/Features/wifi_bluetooth/research_bus.md sections 2.9 and 5.
  */
 #include "radio_svc.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -182,9 +183,9 @@ static bool eth_tx_ok(const RadioSvc *s) { return radio_pkt_free(s) && sdpcm_can
 
 bool radio_svc_spare_credit(const RadioSvc *s) { return sdpcm_can_send(&s->sdpcm, true); }
 
-uint8_t *radio_eth_tx_buf(RadioSvc *s) { return eth_tx_ok(s) ? radio_pkt + RADIO_ETH_OFF : NULL; }
+uint8_t *RADIO_UDP_RAM(radio_eth_tx_buf)(RadioSvc *s) { return eth_tx_ok(s) ? radio_pkt + RADIO_ETH_OFF : NULL; }
 
-int radio_eth_send(RadioSvc *s, uint16_t len) {
+int RADIO_UDP_RAM(radio_eth_send)(RadioSvc *s, uint16_t len) {
     if (len > RADIO_ETH_MAX) return RADIO_ERR_ARG;
     if (!eth_tx_ok(s)) return RADIO_ERR_BUSY;
     if (len < 60u) {

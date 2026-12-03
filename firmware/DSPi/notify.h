@@ -134,6 +134,8 @@ typedef enum {
     PARAM_SRC_UAC1     = 7,  // UAC1 Feature Unit SET_CUR (OS volume slider, mute key)
     PARAM_SRC_UART     = 8,  // External UART control interface
     PARAM_SRC_I2C      = 9,  // External I2C target control interface
+    PARAM_SRC_UDP      = 10, // Wi-Fi control transport (radio builds)
+    PARAM_SRC_BLE      = 11, // Bluetooth LE control transport (radio builds)
 } ParamSource;
 
 // ---------------------------------------------------------------------------
@@ -241,6 +243,9 @@ typedef enum {
     NOTIFY_CONSUMER_USB  = 0,   // always active
     NOTIFY_CONSUMER_UART = 1,   // active while the UART transport is live
                                 // with notifications enabled
+#ifdef DSPI_RADIO
+    NOTIFY_CONSUMER_UDP  = 2,   // active while a Wi-Fi control peer is registered
+#endif
     NOTIFY_CONSUMER_COUNT
 } NotifyConsumer;
 

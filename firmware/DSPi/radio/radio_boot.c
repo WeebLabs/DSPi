@@ -3,6 +3,7 @@
  * Sequence: research_bus.md 1.3, 2.6, 3.4, 3.5, 4.1 to 4.4, then research_wifi.md 1.3.
  */
 #include "radio_boot.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -688,7 +689,7 @@ static bool eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t l
     return net_eth_filter(&((RadioBoot *)ctx)->net, eth, avail, len);
 }
 
-static void on_eth(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
+static void RADIO_UDP_RAM(on_eth)(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
     net_eth_rx(&((RadioBoot *)ctx)->net, s, eth, have, len);
 }
 
@@ -768,6 +769,7 @@ void radio_boot_stop(RadioBoot *rb) {
 RadioState radio_boot_poll(RadioBoot *rb) {
     if (rb->state == RADIO_STATE_UP) {
         uint32_t t0 = now_us(rb);
+        uint32_t xfers = rb->bus.transfers;
         radio_svc_poll(&rb->svc);
         uint32_t now = now_us(rb);
         // A scan waits out a join attempt; the join holds its next attempt while a scan runs.
@@ -778,8 +780,12 @@ RadioState radio_boot_poll(RadioBoot *rb) {
 #ifdef DSPI_RADIO_BENCH
         uint32_t t_wifi = now_us(rb);
 #endif
-        // Wi-Fi work first: a pass that already spent this long leaves Bluetooth for the next.
-        if (now_us(rb) - t0 < RADIO_BT_AFTER_SVC_US) bt_ctl_poll(&rb->bt, &rb->svc, rb->mac, rb->boot_ms);
+        // Wi-Fi work first: a pass that already spent this long, or (once READY) used the bus, leaves
+        // a timed ring check for the next (current_architecture.md). An interrupt is served at once:
+        // its line stays high until the ring is read, so deferring it would starve Bluetooth.
+        bool bus_used = rb->bus.transfers != xfers && rb->bt.state == BT_STATE_READY && !rb->svc.bt_irq;
+        if (now_us(rb) - t0 < RADIO_BT_AFTER_SVC_US && !bus_used)
+            bt_ctl_poll(&rb->bt, &rb->svc, rb->mac, rb->boot_ms);
 #ifdef DSPI_RADIO_BENCH
         rb->pass_us[0] = (uint16_t)(now - t0);
         rb->pass_us[1] = (uint16_t)(t_wifi - now);

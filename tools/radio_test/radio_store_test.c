@@ -34,7 +34,8 @@ static void set_ssid(RadioStoreRec *r, const char *s) {
 static void test_layout(void) {
     CHECK(sizeof(RadioStoreRec) == 384, "record is 384 bytes");
     CHECK(offsetof(RadioStoreRec, wifi) == 12 && offsetof(RadioStoreRec, country) == 112 &&
-          offsetof(RadioStoreRec, bonds) == 132 && offsetof(RadioStoreRec, reserved) == 340,
+          offsetof(RadioStoreRec, bonds) == 132 && offsetof(RadioStoreRec, ctrl_port) == 340 &&
+          offsetof(RadioStoreRec, reserved) == 342,
           "v1 field offsets");
     RadioStoreRec r;
     radio_store_defaults(&r);

@@ -51,7 +51,7 @@ ADDR_KINDS = (
     "CS_NOUN", "PAGE", "PAGE_CMD", "OFFSET", "INDEX",
 )
 FLAG_BITS = ((0x0001, "USB_ONLY"), (0x0002, "SET_USB_ONLY"), (0x0004, "BULK"),
-             (0x0008, "DEFERRED"), (0x0010, "FLASH"), (0x0020, "RESTART"), (0x0040, "KEEPALIVE"))
+             (0x0008, "DEFERRED"), (0x0010, "FLASH"), (0x0020, "RESTART"), (0x0040, "KEEPALIVE"), (0x0080, "WIRED_ONLY"))
 
 REGISTRY_REL = Path("Documentation") / "protocol" / "dspi_commands.json"
 

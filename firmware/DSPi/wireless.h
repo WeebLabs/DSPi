@@ -55,6 +55,11 @@ const RadioStoreRec *wireless_store(void);   // the stored record in flash, NULL
 uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
 void wireless_factory_reset(void);           // decision D2; safe before wireless_init()
 uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);
+// Wireless control (Phase 4). Both queue a settings write and return a VcResult. The token is
+// write-only: nothing reads it back.
+uint8_t wireless_ctrl_config_set(uint8_t bits, uint16_t port);
+uint8_t wireless_ctrl_token_set(const uint8_t tok[8]);
+uint16_t wireless_ctrl_pending(void);   // 0x100 | bits while a config write is queued
 const WifiScanEntry *wireless_scan_table(void);   // NULL unless scan results are held
 
 // main.c LP_FLASH_SETS: take (as FLASH owner), prepare, write (releases), complete.

@@ -18,7 +18,8 @@ REGISTRY = Path(__file__).resolve().parents[3] / "Documentation" / "protocol" / 
 
 # SYS.COMMAND_INFO flag bits and address kind numbers (commands.md 2.4 and 4.5).
 FLAG_BITS = {"USB_ONLY": 0x01, "SET_USB_ONLY": 0x02, "BULK": 0x04, "DEFERRED": 0x08, "FLASH": 0x10,
-             "RESTART": 0x20, "KEEPALIVE": 0x40}
+             "RESTART": 0x20, "KEEPALIVE": 0x40,
+             "WIRED_ONLY": 0x80}
 ADDR_KINDS = ("NONE", "CHANNEL", "INPUT", "OUTPUT", "OUTPUT_ALL", "SLOT", "PIN_OUTPUT", "PRESET", "CH_BAND",
               "IN_OUT", "SOURCE", "SPDIF_RX", "I2S_PAIR", "ROLE", "CS_SLOT", "CS_SUB", "CS_GROUP", "CS_MACRO",
               "CS_MACRO_STEP", "CS_PAGE", "CS_NOUN", "PAGE", "PAGE_CMD", "OFFSET", "INDEX")
@@ -200,7 +201,10 @@ def discovery_matches_registry(dev, profile, chk):
             chk.eq((c["cmd"] in got_get, c["cmd"] in got_set), (c["get"], c["set"]), f"{name} direction bits")
             info = command_info(dev, c["id"])
             want_len = 0xFFFF if c["get_len"] == "var" else (c["get_len"] or 0)
-            chk.eq(info["flags"], sum(FLAG_BITS[f] for f in c["flags"]), f"{name} flags")
+            # WIRED_ONLY is 0 on builds without the RADIO page (vc_core.h).
+            radio = 0x0D in listed
+            chk.eq(info["flags"], sum(FLAG_BITS[f] for f in c["flags"] if radio or f != "WIRED_ONLY"),
+                   f"{name} flags")
             chk.eq((info["get_len"], info["set_min"], info["set_max"]), (want_len, c["set_min"], c["set_max"]),
                    f"{name} sizes")
             chk.eq(ADDR_KINDS[info["kind"]] if info["kind"] < len(ADDR_KINDS) else info["kind"], c["addr"],

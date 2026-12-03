@@ -16,7 +16,7 @@ VC_CMD(0x20, WIFI_SSID, radio_wifi_ssid_get, radio_wifi_ssid_set,
 VC_CMD(0x21, WIFI_PASSPHRASE, VC_NONE, radio_wifi_key_set,
        INDEX, 0, 1, 32, VC_F_USB_ONLY, 0, "SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK")
 VC_CMD(0x22, WIFI_COUNTRY, radio_wifi_country_get, radio_wifi_country_set,
-       NONE, 6, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio")
+       NONE, 6, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART | VC_F_WIRED_ONLY, 0, "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio")
 VC_CMD(0x23, WIFI_COMMIT, VC_NONE, radio_wifi_commit_set,
        NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join")
 VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
@@ -24,7 +24,7 @@ VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
 VC_CMD(0x25, WIFI_STATUS, radio_wifi_status_get, VC_NONE,
        NONE, 40, 0, 0, 0, 0, "u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason")
 VC_CMD(0x26, WIFI_ENABLE, radio_wifi_enable_get, radio_wifi_enable_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_FLASH, 0, "u8 0 or 1: join the stored network")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_FLASH | VC_F_WIRED_ONLY, 0, "u8 0 or 1: join the stored network")
 // Wi-Fi scan. Flag and state numbers: radio/wifi_scan.h. Results live in the transient region.
 VC_CMD(0x27, WIFI_SCAN, radio_wifi_scan_get, radio_wifi_scan_set,
        NONE, 16, 1, 33, 0, 0, "GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results")
@@ -33,6 +33,13 @@ VC_CMD(0x28, WIFI_SCAN_RESULTS, radio_wifi_scan_results_get, VC_NONE,
 // IP (Phase 3). DHCP state numbers: radio/net_dhcp.h. Addresses in network byte order.
 VC_CMD(0x30, NET_STATUS, radio_net_status_get, VC_NONE,
        NONE, 68, 0, 0, 0, 0, "u8 DHCP state, flags (1 link up, 2 address in use), NAKs, declines; u8[4] IP, mask, router, DHCP server; u32 lease s left (0xFFFFFFFF infinite), s to renewal; u32 frames in, dropped, oversize, ARP replies, echo replies; u16 leases, renewals; u8[6] server MAC; u8 sends of the current DHCP message, 0; u32 Ethernet frames lost to a busy buffer, ms to the next DHCP step")
+// Wireless control (Phase 4). Wire format, flags and counters: current_architecture.md "UDP control transport (Phase 4)".
+VC_CMD(0x40, CTRL_CONFIG, radio_ctrl_config_get, radio_ctrl_config_set,
+       NONE, 8, 4, 4, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "GET u8 stored enable bits (1 UDP, 2 BLE), flags (1 token provisioned, 2 write queued, 4 UDP live); u16 stored port (0 default), port in use; u8 queued bits, 0. SET u8 enable bits, u8 0, u16 port (0 default, else 1024 or above)")
+VC_CMD(0x41, CTRL_TOKEN, VC_NONE, radio_ctrl_token_set,
+       NONE, 0, 8, 8, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET only: the 8-byte wireless control token; all zero removes it. Never readable")
+VC_CMD(0x42, CTRL_STATUS, radio_ctrl_status_get, VC_NONE,
+       NONE, 40, 0, 0, 0, 0, "u8 flags (1 UDP on, 2 token provisioned, 4 peer registered, 8 address bound), wire version; u16 port; u8[4] peer IP; u16 peer port, peer ms left; u16 datagrams, dispatched, malformed, bad token, rate limited, disabled, deduplicated, busy, replies lost, notifications, DISCOVER replies, worst dispatch us, its command ID, notifications dropped")
 // Bluetooth controller. Step, error and HCI error numbers: radio/bt_ctl.h, radio/bt_hci.h.
 VC_CMD(0x50, BT_STATUS, radio_bt_status_get, VC_NONE,
        NONE, 92, 0, 0, 0, 0, "u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, manufacturer, LMP subver, ACL len, ACL num, LE len; u8 LE num, SCO len; u16 SCO num; u8[8] features, LE features; u16 patch ms, start ms; u32 power-on to ready ms; u16 HW errors, ring faults, starts, readies, failure detail, opcode; u32 events, commands, ring base; u16 worst start ms, ring drops; u32 worst poll us; u16 patch end to firmware ready ms, HCI init ms, interrupt wakes, bus errors. Timing fields are zero outside bench builds")

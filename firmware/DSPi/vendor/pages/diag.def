@@ -85,7 +85,7 @@ VC_CMD(0x75, RADIO_CTRL_ENABLE, diag_radio_ctrl_get, diag_radio_ctrl_set,
        NONE, 1, 1, 1, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write")
 // wireless_poll() peaks per phase (wireless.h WPHASE_*, WPF_*) since boot or the last clear.
 VC_CMD(0x76, RADIO_POLL_PEAKS, diag_radio_peaks_get, diag_radio_peaks_set,
-       NONE, 60, 0, 0, 0, 0, "u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears")
+       NONE, 60, 0, 0, 0, 0, "u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears, with the UDP control worst dispatch time")
 // DHCP timer bench hook: lease renewal and expiry without waiting for the lease.
 VC_CMD(0x77, RADIO_NET_RENEW, VC_NONE, diag_radio_net_renew_set,
        NONE, 0, 1, 1, VC_F_USB_ONLY, 0, "SET u8 1 renew now (T1), 2 rebind now (T2), 3 expire the lease now; ignored without a lease")

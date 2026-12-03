@@ -174,6 +174,9 @@ VcResult vc_bulk_ext_check(CtrlSource src, uint16_t id, const VcCmd *e) {
     if (!(e->flags & VC_F_BULK) || src == CTRL_SOURCE_USB) return VC_OK;
     if ((src == CTRL_SOURCE_UART || src == CTRL_SOURCE_I2C) && id == VC_STORE_ALL_PARAMS)
         return VC_OK;
+#ifdef DSPI_RADIO
+    if (ctrl_source_wireless(src) && id == VC_STORE_ALL_PARAMS_CHUNK) return VC_OK;
+#endif
     return VC_ERR_BLOCKED;
 }
 
@@ -253,9 +256,120 @@ static bool vc_chunk_live(bool is_get) {
     return vendor_bulk_usb_holds() && (is_get ? usb_chunk_get_open : usb_chunk_set_open);
 }
 
+#ifdef DSPI_RADIO
+// ---- Wireless chunk sessions ----
+// Keyed by the owner of the bulk lock: a session lives only while its source holds the
+// lock, so the external 500 ms stale rule also ends it. Other requests leave it open.
+enum { EXT_CHUNK_NONE = 0, EXT_CHUNK_GET, EXT_CHUNK_SET, EXT_CHUNK_GET_DONE };
+static uint8_t  ext_chunk_kind;
+static uint16_t ext_chunk_next;   // SET: next expected byte offset
+
+static bool ext_chunk_live(CtrlSource src, uint8_t kind) {
+    return bulk_buf_owner == bulk_owner_for(src) && ext_chunk_kind == kind;
+}
+
+// Offset 0 (re)opens under the lock, which a chunk session takes as an evicting owner.
+static VcResult ext_chunk_open(CtrlSource src, uint8_t kind) {
+    if (bulk_buf_owner == bulk_owner_for(src)) {
+        uint32_t save = save_and_disable_interrupts();
+        bool ok = bulk_owner_evicts || bulk_evict_rta();
+        if (ok) bulk_owner_evicts = true;
+        restore_interrupts(save);
+        if (!ok) return VC_ERR_BUSY;
+    } else if (!vendor_bulk_try_acquire(src)) {
+        return VC_ERR_BUSY;
+    }
+    ext_chunk_kind = kind;
+    ext_chunk_next = 0;
+    return VC_OK;
+}
+
+static void ext_chunk_close(CtrlSource src) {
+    ext_chunk_kind = EXT_CHUNK_NONE;
+    vendor_bulk_release(src);
+}
+
+static VcResult ext_chunk_get(VcCtx *c) {
+    uint16_t off = c->addr;
+    if (off >= VC_BULK_PARAMS_LEN) return VC_ERR_ADDRESS;
+    if (c->out != bulk_param_buf + off) return VC_ERR_BLOCKED;
+    if (c->out_cap == 0) return VC_ERR_LENGTH;
+    if (off == 0) {
+        VcResult r = ext_chunk_open(c->src, EXT_CHUNK_GET);
+        if (r != VC_OK) return r;
+        bulk_params_collect(&transient_region.bulk);
+    } else if (!ext_chunk_live(c->src, EXT_CHUNK_GET)) {
+        return VC_ERR_STATE;   // no snapshot: restart at offset 0
+    }
+    // The final chunk keeps the lock until ctrl_chunk_reply_done(): the reply is still in the buffer.
+    if ((uint32_t)off + c->out_cap >= VC_BULK_PARAMS_LEN) ext_chunk_kind = EXT_CHUNK_GET_DONE;
+    vendor_bulk_touch(c->src);
+    c->out_len = c->out_cap;
+    return VC_OK;
+}
+
+void ctrl_chunk_reply_done(CtrlSource src) {
+    if (ext_chunk_live(src, EXT_CHUNK_GET_DONE)) ext_chunk_close(src);
+}
+
+// The payload is already at bulk_param_buf + off (vc_bulk_ext_chunk_set).
+static VcResult ext_chunk_set(VcCtx *c) {
+    uint16_t off = c->addr;
+    if (c->in != bulk_param_buf + off) return VC_ERR_BLOCKED;
+    if (!ext_chunk_live(c->src, EXT_CHUNK_SET) || off != ext_chunk_next) return VC_ERR_STATE;
+    ext_chunk_next = (uint16_t)(off + c->in_len);
+    vendor_bulk_touch(c->src);
+    if (ext_chunk_next < VC_BULK_PARAMS_LEN) return VC_OK;
+    VcResult r = vc_bulk_params_check(bulk_param_buf);
+    if (r == VC_OK) bulk_params_pending = true;   // guards bulk_param_buf until the apply
+    ext_chunk_close(c->src);
+    return r;
+}
+
+uint8_t vc_bulk_ext_chunk_get(CtrlSource src, uint16_t off, uint16_t want,
+                              const uint8_t **out, uint16_t *out_len) {
+    uint8_t page = (uint8_t)(VC_STORE_ALL_PARAMS_CHUNK >> 8), cmd = (uint8_t)VC_STORE_ALL_PARAMS_CHUNK;
+    const VcCmd *e = NULL;
+    *out = NULL;
+    *out_len = 0;
+    VcResult r = vc_check(src, true, page, cmd, off, 0, &e);
+    if (r == VC_OK) {
+        uint16_t room = off < VC_BULK_PARAMS_LEN ? (uint16_t)(VC_BULK_PARAMS_LEN - off) : 0;
+        uint16_t cap = want < room ? want : room;
+        r = vc_run(src, true, e, VC_STORE_ALL_PARAMS_CHUNK, off, NULL, 0,
+                   bulk_param_buf + (room ? off : 0), cap, out, out_len);
+    }
+    vc_record(src, true, VC_STORE_ALL_PARAMS_CHUNK, off, r);
+    return (uint8_t)r;
+}
+
+// Offset 0 opens the session before the payload is stored; a later offset must continue it.
+uint8_t vc_bulk_ext_chunk_set(CtrlSource src, uint16_t off, const uint8_t *in, uint16_t n) {
+    uint8_t page = (uint8_t)(VC_STORE_ALL_PARAMS_CHUNK >> 8), cmd = (uint8_t)VC_STORE_ALL_PARAMS_CHUNK;
+    const VcCmd *e = NULL;
+    VcResult r = vc_check(src, false, page, cmd, off, n, &e);
+    if (r == VC_OK && off >= VC_BULK_PARAMS_LEN) r = VC_ERR_ADDRESS;
+    if (r == VC_OK && (uint32_t)off + n > VC_BULK_PARAMS_LEN) r = VC_ERR_LENGTH;
+    if (r == VC_OK) {
+        if (off == 0) r = ext_chunk_open(src, EXT_CHUNK_SET);
+        else if (!ext_chunk_live(src, EXT_CHUNK_SET) || off != ext_chunk_next) r = VC_ERR_STATE;
+    }
+    if (r == VC_OK) {
+        memcpy(bulk_param_buf + off, in, n);
+        r = vc_run(src, false, e, VC_STORE_ALL_PARAMS_CHUNK, off, bulk_param_buf + off, n,
+                   NULL, 0, NULL, NULL);
+    }
+    vc_record(src, false, VC_STORE_ALL_PARAMS_CHUNK, off, r);
+    return (uint8_t)r;
+}
+#endif
+
 // The GET handler replies in place: vc_bulk_usb_window() points c->out at the
 // requested offset of the snapshot.
 VcResult vc_bulk_chunk_get(VcCtx *c) {
+#ifdef DSPI_RADIO
+    if (ctrl_source_wireless(c->src)) return ext_chunk_get(c);
+#endif
     uint16_t off = c->addr;
     if (off >= VC_BULK_PARAMS_LEN) return VC_ERR_ADDRESS;
     if (c->out != bulk_param_buf + off) return VC_ERR_BLOCKED;
@@ -289,6 +403,9 @@ static VcResult vc_chunk_set_begin(uint16_t off, uint16_t n) {
 
 // DATA stage of a chunk SET. The final chunk hands the buffer to the main-loop apply.
 VcResult vc_bulk_chunk_set(VcCtx *c) {
+#ifdef DSPI_RADIO
+    if (ctrl_source_wireless(c->src)) return ext_chunk_set(c);
+#endif
     uint16_t off = c->addr;
     if (c->in != bulk_param_buf + off) return VC_ERR_BLOCKED;
     if (!vc_chunk_live(false) || off != usb_chunk_set_received) return VC_ERR_STATE;

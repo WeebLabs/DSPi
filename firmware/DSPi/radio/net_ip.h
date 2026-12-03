@@ -26,6 +26,20 @@ typedef struct {
     uint32_t echoes;
 } NetStats;
 
+struct NetIf;
+// A datagram for an upper layer (Phase 4 control). data points into the packet buffer, which is
+// also where any reply is built, so the receiver copies what it needs first.
+typedef struct {
+    uint32_t src, dst;          // host order
+    uint16_t sport, dport;
+    const uint8_t *smac;
+    const uint8_t *data;
+    uint16_t len;
+    bool     bcast;             // sent to a broadcast address
+} NetUdpRx;
+// Returns true when the datagram was taken (otherwise it counts as dropped).
+typedef bool (*NetUdpFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, const NetUdpRx *u);
+
 typedef struct NetIf {
     const uint8_t *mac;      // the radio's MAC, valid once it is UP
     uint32_t ip;             // 0 until a lease is probed and bound
@@ -35,6 +49,8 @@ typedef struct NetIf {
     uint32_t sec_us;         // time_us of the last whole second counted
     NetStats st;
     NetDhcp  dhcp;
+    NetUdpFn on_udp;         // bound addresses only, never a cut datagram
+    void    *udp_ctx;
 } NetIf;
 
 void net_init(NetIf *n, const uint8_t mac[6]);

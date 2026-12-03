@@ -15,7 +15,7 @@ mkdir -p "$WORK"
 
 SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
       "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
-      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_dhcp.c")
+      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_dhcp.c" "$RADIO/ctrl_wire.c")
 # The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
         -DDSPI_RADIO_BENCH -I"$RADIO" -I"$HERE")
@@ -31,7 +31,7 @@ status=0
 build() {  # name
     cc "${CFLAGS[@]}" -o "$WORK/$1" "$HERE/$1.c" "$HERE/fake_radio.c" "${SRCS[@]}"
 }
-for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test net_ip_test net_dhcp_test; do
+for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test net_ip_test net_dhcp_test ctrl_wire_test; do
     build "$t"
 done
 
@@ -44,6 +44,7 @@ echo "== wifi_join_test";   "$WORK/wifi_join_test" || status=1
 echo "== wifi_scan_test";   "$WORK/wifi_scan_test" || status=1
 echo "== net_ip_test (fuzz: one million frames)"; "$WORK/net_ip_test" 1000000 || status=1
 echo "== net_dhcp_test";    "$WORK/net_dhcp_test" || status=1
+echo "== ctrl_wire_test (fuzz: 200000 datagrams)"; "$WORK/ctrl_wire_test" 200000 || status=1
 
 BLOBS=""
 for d in "$ROOT/build-rp2040-radio/DSPi/radio_blobs" "$ROOT/build-rp2350-radio/DSPi/radio_blobs"; do

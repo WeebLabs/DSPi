@@ -262,6 +262,47 @@ static void test_filter_and_udp(void) {
     CHECK(!deliver(f, n), "no echo reply while unconfigured");
 }
 
+// The upper-layer UDP hook (Phase 4 control): bound address only, never a cut datagram.
+static NetUdpRx hook_rx;
+static int hook_calls;
+static uint8_t hook_first;
+static bool hook(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
+    (void)ctx; (void)n; (void)s;
+    hook_calls++;
+    hook_rx = *u;
+    hook_first = u->len ? u->data[0] : 0;
+    return u->dport == 43715;
+}
+
+static void test_udp_hook(void) {
+    setup();
+    N.on_udp = hook;
+    uint8_t f[1000];
+    for (int i = 0; i < 30; i++) f[42 + i] = (uint8_t)(0xA0 + i);
+    uint16_t n = t_udp(f, MAC, PEER, PEER_IP, IP, 5000, 43715, 30);
+    uint32_t d0 = N.st.dropped;
+    hook_calls = 0;
+    deliver(f, n);
+    CHECK(hook_calls == 1 && hook_rx.src == PEER_IP && hook_rx.dst == IP && hook_rx.sport == 5000 &&
+          hook_rx.dport == 43715 && hook_rx.len == 30 && hook_first == 0xA0 && !hook_rx.bcast &&
+          memcmp(hook_rx.smac, PEER, 6) == 0 && N.st.dropped == d0, "unicast datagram handed up and taken");
+    n = t_udp(f, MAC, PEER, PEER_IP, IP, 5000, 9999, 30);
+    deliver(f, n);
+    CHECK(hook_calls == 2 && N.st.dropped == d0 + 1, "refused by the hook: counted dropped");
+    n = t_udp(f, T_BCAST, PEER, PEER_IP, 0xFFFFFFFFu, 5000, 43715, 30);
+    deliver(f, n);
+    CHECK(hook_calls == 3 && hook_rx.bcast, "broadcast flagged");
+    memset(f + 42, 0x5A, 900);
+    n = t_udp(f, MAC, PEER, PEER_IP, IP, 5000, 43715, 900);
+    deliver(f, n);
+    CHECK(hook_calls == 3, "cut datagram never handed up");
+    N.ip = 0;
+    n = t_udp(f, MAC, PEER, PEER_IP, IP, 5000, 43715, 30);
+    deliver(f, n);
+    CHECK(hook_calls == 3, "no address held: not handed up");
+    N.on_udp = NULL;
+}
+
 // Our UDP sender: checksums valid, and a computed zero goes out as 0xFFFF.
 static void test_udp_send(void) {
     setup();
@@ -363,6 +404,7 @@ int main(int argc, char **argv) {
     test_icmp();
     test_filter_and_udp();
     test_udp_send();
+    test_udp_hook();
     fuzz(count);
     fake_free(&F);
     return test_summary("net_ip_test");

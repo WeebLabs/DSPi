@@ -723,6 +723,30 @@ static void test_bt_irq_line(void) {
     CHECK(F.violations == 0, "irq line: no violations (%s)", F.first_violation);
 }
 
+// Once READY, a due ring check never shares a pass with a service bus transfer: it runs on the next.
+static void test_bt_stagger(void) {
+    bt_setup(&g_blobs);
+    boot(false);
+    CHECK(bt_run(3e6), "stagger: Bluetooth READY");
+    passes(1000);
+    int shared = 0, deferred = 0;
+    for (int k = 0; k < 20; k++) {
+        uint32_t now = fake_ops.now_us(&F);
+        RB.svc.last_irq_check_us = now - RADIO_IRQ_BACKSTOP_US - 1u;   // interrupt register poll due
+        RB.bt.next_check_us = now - 1u;                                // ring check due
+        uint32_t x = RB.bus.transfers;
+        uint16_t sl = RB.bt.slices;
+        pass();
+        if (RB.bus.transfers == x) continue;
+        if (RB.bt.slices != sl) shared++;
+        pass();
+        if (RB.bt.slices != sl) deferred++;
+    }
+    CHECK(shared == 0 && deferred == 20, "stagger: ring check after the register poll, never with it (%d shared, %d next pass)",
+          shared, deferred);
+    CHECK(F.violations == 0, "stagger: no violations (%s)", F.first_violation);
+}
+
 typedef void (*BtInject)(void);
 static uint8_t g_bt_bad[8192];
 static void bi_none(void) {}
@@ -902,6 +926,7 @@ int main(int argc, char **argv) {
     test_bt_patch_facts(syn_bt, syn_bt_len, false);
     test_bt_ok(&syn, "synthetic Bluetooth");
     test_bt_irq_line();
+    test_bt_stagger();
     test_bt_faults();
     test_bt_restart_each_step();
     test_bt_main_loop_gap(&syn, "Bluetooth with main-loop stalls");
