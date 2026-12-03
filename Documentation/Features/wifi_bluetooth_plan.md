@@ -43,7 +43,7 @@ These costs apply to every option.
 - **SPI clock.** The radio's limit is 50 MHz. The PIO divider must follow the selectable system clock so the SPI clock stays under that at 307.2, 384 and 480 MHz.
 - **Servicing.** The driver is polled from the Core 0 main loop, outside interrupt context. Nothing is polled during the 45 ms flash-write blackout. The radio holds packets meanwhile and the jitter buffer covers the gap.
 
-Only the Pico 2 W (RP2350) is in scope. The RP2040 arena is 12 KB, which holds SBC and aptX at most, and LDAC needs a float transform that RP2040 cannot afford.
+The Pico 2 W (RP2350) is the target of this plan. Section 13 covers what a Pico W (RP2040) build could carry.
 
 ## 4. Wi-Fi
 
@@ -273,3 +273,31 @@ The licensing items are a product-maker's exposure, not a firmware task. A build
 | Later, optional | Automatic switching to Bluetooth or AirPlay on play (5.2) | Standby state outside the arena |
 
 Each phase needs matching DSPi Console work, and the ESP32 front panel client must be checked for any change to existing scalar replies before release.
+
+## 13. RP2040 (Pico W)
+
+*Added 2026-12-03. Estimates only, like the rest of this document.*
+
+A Pico W build can carry part of the feature set with no growth of its arena. Control and the three lighter Bluetooth codecs fit. LDAC, AAC and AirPlay do not.
+
+The permanent cost is the same 2 KB as on RP2350. The RP2040 arena is 12,288 bytes, against the 19 KB share this plan uses on RP2350. The table shows what each mode gets inside 12 KB, with 0.5 KB of protocol state in every Bluetooth row.
+
+| Feature | Decoder state | Ring | Ring depth | Fits |
+|---|---|---|---|---|
+| Wi-Fi join, Wi-Fi control, Bluetooth control | n/a | n/a | n/a | Yes, permanent RAM only |
+| SBC | 1.5 KB | 10 KB | 244 ms | Yes |
+| aptX | 4 KB | 7.5 KB | 170 ms | Yes |
+| aptX HD | 4 KB | 7.5 KB | 104 ms | Yes, at the limit |
+| AirPlay 1 | 4 KB | 8 KB | 75 ms | Marginal, below the 100 ms target |
+| LDAC, 990 kbps | 6 KB | 5.5 KB | 44 ms | No |
+| AAC | 13 KB | none | none | No, the decoder alone exceeds the arena |
+
+**RAM is not the real limit.** Growing the RP2040 arena by about 8 KB would fit every mode, for roughly 10 KB of new RAM in total, and the RP2040 build has about 96 KB free. The limit is the processor. LDAC and AAC are transform codecs and the RP2040 has no floating-point unit. Both would need fixed-point decoders written for it, and both would likely cost too much CPU beside the Q28 pipeline.
+
+**Recommended RP2040 scope.** Wi-Fi control, Bluetooth control, the setup network, and Bluetooth audio with SBC, aptX and aptX HD. AirPlay 1 is decided after measurement. Its ALAC decoder is integer arithmetic and should be affordable, but the ring is shallow, and the one RSA operation per session will be slow without a hardware long multiply.
+
+**Checks before committing to an RP2040 build.**
+
+- **Flash.** The Pico W has 2 MB. The compressed radio blob plus this scope's code is about 185 KB, or about 200 KB with AirPlay.
+- **Peripherals.** Phase 0 must confirm a free PIO state machine with room for the SPI program, and two free DMA channels.
+- **CPU.** Each decoder must be measured against the Core 0 budget, as on RP2350.
