@@ -27,8 +27,10 @@ The cost that cannot be designed away is flash. The radio needs a 231 KB firmwar
 | Bluetooth audio, aptX HD | Yes | Fits |
 | Bluetooth audio, LDAC | Yes at 330 and 660 kbps | Fits. 990 kbps runs with a shallow buffer (6.3) |
 | Bluetooth audio, AAC | Not inside 17 KB | Needs about 19.5 KB peak (6.4) |
+| Phone volume buttons drive DSPi volume | Yes | About 0.2 KB of arena, none permanent (6.1) |
 | Control over Bluetooth, concurrent with audio | Yes, as Bluetooth Low Energy | About 0.5 KB, inside the 2 KB permanent figure |
 | AirPlay 1 audio | Yes, music only | Sets the 17 KB peak (7) |
+| Automatic switching to a phone on play | Optional, deferred | About 0.5 KB permanent (5.2) |
 
 ## 3. Hardware floor
 
@@ -98,6 +100,31 @@ The arena is 32,768 bytes on RP2350. Wireless audio becomes one more owner under
 
 The jitter ring holds compressed audio and is decoded just in time, the same way the AC-3 and DTS stream layer works. The ring is sized in bytes and takes whatever the decoder leaves of the 15 KB. Its depth in milliseconds therefore depends on the codec's bitrate. The design target is at least 100 ms, which covers phone burstiness, radio retries and the 45 ms flash blackout.
 
+### 5.1 Input selection
+
+Bluetooth and AirPlay are ordinary selectable input sources, chosen the same way as S/PDIF, I2S or ADAT. Selecting one runs the existing deferred switch handler. The previous input stops and releases the arena, and the wireless source claims it. A phone can stream only while its source is the selected input.
+
+The audio endpoints are visible only while their source is selected.
+
+- **AirPlay.** The device advertises its AirPlay service only while AirPlay is the selected input. Under any other input it does not appear in an Apple device's AirPlay list.
+- **Bluetooth audio.** The device is discoverable and accepts a phone's audio connection only while Bluetooth is the selected input.
+
+Control is separate. The radio stays on under every input, and Wi-Fi control and Bluetooth control remain available throughout.
+
+This is the model the 2 KB permanent figure assumes.
+
+### 5.2 Optional later: automatic switching
+
+*Not part of the first implementation. To be considered once the manual model is proven.*
+
+With automatic switching, a phone that starts playing takes over the input by itself. A paired phone could stay connected while USB or another source is selected, and pressing play would queue a switch to Bluetooth through `pending_input_source`, the same path a manual selection uses. An AirPlay session starting would do the same for AirPlay. When the phone disconnects, the device would return to the previous input. Pausing would not switch back, since users pause and resume constantly.
+
+The cost is small but it is not zero.
+
+- **RAM.** About 0.5 KB more permanent RAM. The Bluetooth session state for a connected but idle phone has to live outside the arena, because another input owns the arena until the switch. The jitter ring and decoder are still claimed only at the switch, so the arena share is unchanged.
+- **Start of playback.** The arena changes hands after the phone has begun sending, so the first fraction of a second of audio is dropped or held back in the radio.
+- **Policy.** It needs a device-global setting, and rules for which inputs a phone is allowed to interrupt. A phone taking over from an S/PDIF source mid-film is not always wanted.
+
 ## 6. Bluetooth audio
 
 ### 6.1 Stack
@@ -114,7 +141,9 @@ Rate matching uses the existing input servo and soft VCXO, so there is no resamp
 
 All codecs are advertised at 44.1 and 48 kHz only. Offering 96 kHz would double the LDAC decoder state.
 
-Phone volume and transport buttons (AVRCP) are not required and are left out. They cost about 3 KB of code and little RAM, so they are an easy later addition.
+**Phone volume.** The phone's volume buttons drive DSPi's user volume through AVRCP absolute volume, routed to `update_user_volume()`. The phone then sends audio at full scale, so no resolution is lost at low volume. Without this the buttons still work, but the phone attenuates the audio itself before sending it. The cost is about 3 KB of flash and about 0.2 KB of arena while Bluetooth is the input, so it adds no permanent RAM.
+
+Play, pause and track skip sent from the device to the phone are not required and are left out. They share the AVRCP layer, so they are a cheap later addition.
 
 ### 6.2 Codec fit
 
@@ -195,6 +224,7 @@ These are order-of-magnitude figures.
 | Setup network and form | 3 KB |
 | Bluetooth core (HCI, L2CAP, SDP, AVDTP, pairing) | 7 KB |
 | BLE control | 3 KB |
+| Phone volume (AVRCP) | 3 KB |
 | SBC decoder | 5 KB |
 | aptX and aptX HD decoder | 3 KB |
 | LDAC decoder and tables | 20 KB |
@@ -202,7 +232,7 @@ These are order-of-magnitude figures.
 | AirPlay 1 (RTSP, RSA, AES, ALAC) | 13 KB |
 | **Total** | **about 250 KB** |
 
-Without AAC and LDAC the code is about 45 KB. All of it runs from flash, so none of it counts against the RAM-pinned `.data` budget unless profiling shows a decoder loop needs pinning.
+Without AAC and LDAC the code is about 50 KB. All of it runs from flash, so none of it counts against the RAM-pinned `.data` budget unless profiling shows a decoder loop needs pinning.
 
 ## 10. Licensing and risk
 
@@ -218,7 +248,7 @@ The licensing items are a product-maker's exposure, not a firmware task. A build
 
 ## 11. Open questions
 
-1. **Standby with USB active.** USB has owned the arena since 2026-12-01, when its packet ring slots moved there. A phone therefore cannot stream into the arena while USB is the input. Automatic switching from USB to Bluetooth needs either a small permanent standby state with the ring claimed at the switch, or a sub-division of the arena.
+1. **Automatic switching.** Optional and deferred. See 5.2 for the design and its cost.
 2. **CPU cost.** No decoder has been measured on the device. LDAC and AAC are transform codecs and need a float inverse MDCT. Phase 0 must measure each against the Core 0 budget at every system clock.
 3. **Radio offloads.** ARP offload and broadcast filtering depend on what the blob supports.
 4. **Coexistence.** Wi-Fi and Bluetooth share one radio and one antenna. Control traffic beside A2DP should be fine. BLE control beside AirPlay needs a bench check.
@@ -230,11 +260,12 @@ The licensing items are a product-maker's exposure, not a firmware task. A build
 |---|---|---|
 | 0 | Bus driver, blob upload, radio boot. Host-side decoder prototypes with RAM and cycle counts | The floor, and the two riskiest estimates (AAC and LDAC state) |
 | 1 | Join from Console over USB, UDP control transport, mDNS | Wi-Fi control end to end |
-| 2 | Bluetooth core and SBC sink as a new input source | The Bluetooth stack against real phones |
+| 2 | Bluetooth core and SBC sink as a new input source, phone volume | The Bluetooth stack against real phones |
 | 3 | BLE control transport | Control concurrent with audio |
 | 4 | aptX, aptX HD, LDAC | Codec negotiation and the shared ring |
 | 5 | Setup network and form | Provisioning with no computer |
 | 6 | AirPlay 1 | TCP, RTSP and ALAC |
 | 7 | AAC, optional web page | The 21 KB position |
+| Later, optional | Automatic switching to Bluetooth or AirPlay on play (5.2) | Standby state outside the arena |
 
 Each phase needs matching DSPi Console work, and the ESP32 front panel client must be checked for any change to existing scalar replies before release.
