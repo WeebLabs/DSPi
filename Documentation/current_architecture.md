@@ -212,9 +212,9 @@ Every build regenerates `<build dir>/DSPi/generated/build_info.h` via the `dspi_
 Consumers: `vendor/vc_page_sys.c` serves the stamp over `SYS.BUILD_INFO` (the same 64-byte layout 1.1.6 used), and `main.c` embeds it in the UF2's binary info (`bi_program_version_string`) so `picotool info` identifies a build file or a BOOTSEL-mode device. The stamp is provenance for humans; the version reported by `SYS.PLATFORM` remains the only compatibility contract (see `Documentation/Features/firmware_versioning_spec.md`).
 
 ### Firmware Version Reporting
-*Last updated: 2026-11-16 (byte 6 described against `SYS.PLATFORM`). Previously 2026-11-16 (firmware 1.1.7 beta 1; the version is read through `SYS.PLATFORM`); 2026-09-12*
+*Last updated: 2026-12-03 (firmware 1.1.7 beta 3). Previously 2026-11-16 (byte 6 described against `SYS.PLATFORM`). Previously 2026-11-16 (firmware 1.1.7 beta 1; the version is read through `SYS.PLATFORM`); 2026-09-12*
 
-`config.h` holds the version as four macros: `FW_VERSION_MAJOR`, `FW_VERSION_MINOR`, `FW_VERSION_PATCH`, and `FW_VERSION_BETA`. This tree is 1.1.7 beta 1 (1, 1, 7, 1). `FW_VERSION_PACKED` nibble-packs minor and patch for byte 2 of `SYS.PLATFORM` and feeds nothing else.
+`config.h` holds the version as four macros: `FW_VERSION_MAJOR`, `FW_VERSION_MINOR`, `FW_VERSION_PATCH`, and `FW_VERSION_BETA`. This tree is 1.1.7 beta 3 (1, 1, 7, 3). `FW_VERSION_PACKED` nibble-packs minor and patch for byte 2 of `SYS.PLATFORM` and feeds nothing else.
 
 `SYS.PLATFORM` (page 0x01, command 0x20) returns the same 7 bytes the 1.1.6 platform request (`bRequest` 0x7F) did. Firmware 1.1.7 no longer answers 0x7F, because page 0 answers nothing (see "Vendor Protocol"), so the paragraphs below describe the reply layout, which is unchanged.
 

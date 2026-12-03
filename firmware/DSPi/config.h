@@ -216,7 +216,7 @@ typedef struct __attribute__((packed)) {
 // Pre-release ordinal: 0 = final release, 1..255 = beta N of this patch.  Betas
 // share their patch number, so this byte is the only thing telling two of them
 // apart; it must be zeroed in the same commit that tags the final release.
-#define FW_VERSION_BETA             2
+#define FW_VERSION_BETA             3
 
 // Universal "reset to default" escape hatch for every single-pin SET command
 // (OUTPUT.PIN, OUTPUT.PIN_R, CLOCK.I2S_BCK_PIN, CLOCK.MCK_PIN, OUTPUT.ADAT_TX_PIN,
