@@ -1582,6 +1582,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.WIFI_ENABLE` | 0x0D | 0x26 | none | 1 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_SCAN` | 0x0D | 0x27 | none | 16 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_SCAN_RESULTS` | 0x0D | 0x28 | index | var | `DSPI_RADIO` | 4 + 44 x min(5, entries - wValue), 0 entries past the end. Radio builds only |
+| `RADIO.NET_STATUS` | 0x0D | 0x30 | none | 68 | `DSPI_RADIO` |  |
 | `RADIO.BT_STATUS` | 0x0D | 0x50 | none | 92 | `DSPI_RADIO` |  |
 | `DIAG.CLOCK_DIAG` | 0xF0 | 0x10 | none | var | `DSPI_CLOCK_DIAG` | `ClockDiagPacket`. 226 on RP2040, 248 on RP2350 |
 | `DIAG.LOOPBACK_STATS` | 0xF0 | 0x20 | none | 8 | `DSPI_LOOPBACK` |  |
@@ -1602,7 +1603,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.BT_SNOOP_READ` | 0xF0 | 0x72 | byte offset | var | `DSPI_RADIO_BENCH` | 4 + min(192, bytes logged - offset). Radio bench builds only |
 | `DIAG.USB_HEALTH` | 0xF0 | 0x74 | none | 52 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_CTRL_ENABLE` | 0xF0 | 0x75 | none | 1 | `DSPI_RADIO_BENCH`, USB only |  |
-| `DIAG.RADIO_POLL_PEAKS` | 0xF0 | 0x76 | none | 56 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_POLL_PEAKS` | 0xF0 | 0x76 | none | 60 | `DSPI_RADIO_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

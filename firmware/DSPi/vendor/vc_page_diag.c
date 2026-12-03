@@ -307,6 +307,7 @@ static VcResult diag_radio_peaks_get(VcCtx *c) {
     memcpy(c->out + 32, k->calls, sizeof k->calls);
     vc_out_u8(c, 52, k->bt_step0);
     vc_out_u8(c, 53, k->bt_step1);
+    vc_out_u32(c, 56, wireless_passes);
     return VC_OK;
 }
 _Static_assert(WPHASE_COUNT == 5, "DIAG.RADIO_POLL_PEAKS carries five phases");
@@ -314,6 +315,12 @@ _Static_assert(WPHASE_COUNT == 5, "DIAG.RADIO_POLL_PEAKS carries five phases");
 static VcResult diag_radio_peaks_set(VcCtx *c) {
     (void)c;
     wireless_poll_peaks_clear();
+    return VC_OK;
+}
+
+static VcResult diag_radio_net_renew_set(VcCtx *c) {
+    if (c->in[0] < 1 || c->in[0] > 3) return VC_ERR_VALUE;
+    wireless_net_force(c->in[0]);
     return VC_OK;
 }
 #endif

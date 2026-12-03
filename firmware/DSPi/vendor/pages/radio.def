@@ -30,6 +30,9 @@ VC_CMD(0x27, WIFI_SCAN, radio_wifi_scan_get, radio_wifi_scan_set,
        NONE, 16, 1, 33, 0, 0, "GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results")
 VC_CMD(0x28, WIFI_SCAN_RESULTS, radio_wifi_scan_results_get, VC_NONE,
        INDEX, VC_LEN_VAR, 0, 0, 0, 0, "wValue first entry: u8 total, first, count (up to 5), entry size 44; then entries: u8 SSID length, SSID[32], BSSID[6], channel; i8 RSSI; u8 security flags, cipher flags, times heard")
+// IP (Phase 3). DHCP state numbers: radio/net_dhcp.h. Addresses in network byte order.
+VC_CMD(0x30, NET_STATUS, radio_net_status_get, VC_NONE,
+       NONE, 68, 0, 0, 0, 0, "u8 DHCP state, flags (1 link up, 2 address in use), NAKs, declines; u8[4] IP, mask, router, DHCP server; u32 lease s left (0xFFFFFFFF infinite), s to renewal; u32 frames in, dropped, oversize, ARP replies, echo replies; u16 leases, renewals; u8[6] server MAC; u8 sends of the current DHCP message, 0; u32 Ethernet frames lost to a busy buffer, ms to the next DHCP step")
 // Bluetooth controller. Step, error and HCI error numbers: radio/bt_ctl.h, radio/bt_hci.h.
 VC_CMD(0x50, BT_STATUS, radio_bt_status_get, VC_NONE,
        NONE, 92, 0, 0, 0, 0, "u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, manufacturer, LMP subver, ACL len, ACL num, LE len; u8 LE num, SCO len; u16 SCO num; u8[8] features, LE features; u16 patch ms, start ms; u32 power-on to ready ms; u16 HW errors, ring faults, starts, readies, failure detail, opcode; u32 events, commands, ring base; u16 worst start ms, ring drops; u32 worst poll us; u16 patch end to firmware ready ms, HCI init ms, interrupt wakes, bus errors. Timing fields are zero outside bench builds")

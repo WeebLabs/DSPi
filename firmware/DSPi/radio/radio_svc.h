@@ -16,6 +16,10 @@
 #define RADIO_PKT_BYTES      640u
 #define RADIO_IOCTL_TIMEOUT_US 1000000u
 #define RADIO_IRQ_BACKSTOP_US  10000u   // status register poll even with the line low
+// Ethernet frames sit at a fixed offset in radio_pkt, after the TX data header, on RX and TX.
+#define RADIO_ETH_OFF          SDPCM_DATA_HDR_LEN
+#define RADIO_ETH_MAX          (RADIO_PKT_BYTES - RADIO_ETH_OFF)   // 622
+#define RADIO_ETH_TX_TIMEOUT_US 20000u  // a queued frame still waiting for credit is dropped
 
 typedef enum {
     RADIO_IOCTL_IDLE = 0,
@@ -35,10 +39,17 @@ typedef struct {
     uint32_t credit_stalls;   // passes a queued frame waited on credit or F2 RX ready
     uint32_t ioctl_timeouts;
     uint32_t irq_polls;       // interrupt register reads
+    uint32_t eth_drops;       // data frames lost to a busy packet buffer, queued TX frames preempted or timed out
 } RadioSvcStats;
 
 // Called for each Broadcom event parsed from the event channel, inside radio_svc_poll().
 typedef void (*RadioEventFn)(void *ctx, const RadioEvent *ev);
+struct RadioSvc;
+// Data channel, both with ev_ctx. The filter sees the header peek (avail may be under 14
+// bytes) and returns false to discard the frame without a copy. on_eth gets the frame at
+// radio_pkt + RADIO_ETH_OFF: have bytes present of len (have < len when it was cut).
+typedef bool (*RadioEthFilterFn)(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len);
+typedef void (*RadioEthFn)(void *ctx, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
 
 // Bench bus-pause test (DIAG.RADIO_BUS_PAUSE). One run per request.
 typedef enum { RADIO_PAUSE_IDLE = 0, RADIO_PAUSE_RUNNING, RADIO_PAUSE_DONE } RadioPauseState;
@@ -79,6 +90,8 @@ typedef struct RadioSvc {
     uint32_t  rx_hdr[SDPCM_PEEK_LEN / 4];   // header peek, word aligned for DMA
     RadioSvcStats stats;
     RadioEventFn on_event;
+    RadioEthFilterFn eth_filter;   // NULL: every data frame is discarded
+    RadioEthFn on_eth;
     void     *ev_ctx;
 #ifdef DSPI_RADIO_BENCH
     RadioPauseResult pause;   // reference and paused reads share radio_pkt
@@ -89,7 +102,7 @@ typedef struct RadioSvc {
 #endif
     // Internal: frame in flight and the queued request.
     uint8_t   rx_kind;        // what the frame being read becomes when it completes
-    bool      rx_cdc_late;    // response CDC header lies past the peek; checked on completion
+    bool      rx_cdc_late;    // response CDC or data BDC header lies past the peek; checked on completion
     uint16_t  rx_off;         // payload (response) or BDC (event) offset in the frame
     uint16_t  rx_copy;        // response bytes copied into radio_pkt
     int8_t    ioctl_err;      // bus or timeout error behind RADIO_IOCTL_FAILED
@@ -101,12 +114,18 @@ typedef struct RadioSvc {
     uint32_t  tx_tail;        // final partial word of a gather body, zero padded
     uint32_t  xfer_t0;        // last progress (segment issued) of the asynchronous transfer
     uint8_t   xfer_seg;       // bus segment cursor at xfer_t0
+    bool      rx_held;        // a data frame read into radio_pkt, handed up on the next pass
+    bool      tx_eth;         // the F2 write in flight is the queued Ethernet frame
+    bool      ioctl_rx_seen;  // a frame was read while the request waited QUEUED
+    uint16_t  tx_eth_len;     // queued data frame bytes from radio_pkt[0], 0 when none
+    uint32_t  tx_eth_deadline;
 } RadioSvc;
 
 // The packet buffer itself (defined in radio_svc.c, 4-byte aligned).
 extern uint8_t radio_pkt[RADIO_PKT_BYTES];
 
 void radio_svc_init(RadioSvc *s, RadioBus *bus);
+uint32_t radio_svc_now(const RadioSvc *s);   // the bus clock in microseconds
 // One pass: finish or advance the in-flight transaction, send a queued ioctl, or read
 // at most one F2 frame. Never blocks beyond one short register transaction.
 void radio_svc_poll(RadioSvc *s);
@@ -123,8 +142,8 @@ int  radio_iovar_get(RadioSvc *s, const char *name, uint16_t resp_len);
 int  radio_ioctl_start_gather(RadioSvc *s, uint32_t cmd, const void *head, uint16_t head_len,
                               const void *body, uint16_t body_len);
 // RADIO_PENDING, RADIO_OK (response at radio_pkt, *resp_len bytes), RADIO_ERR_IOCTL
-// (nonzero status in *status), RADIO_ERR_TIMEOUT or another bus error. OK and errors
-// return the engine to IDLE.
+// (nonzero status in *status), RADIO_ERR_CREDIT (never sent: radio busy, not gone),
+// RADIO_ERR_TIMEOUT or another bus error. OK and errors return the engine to IDLE.
 int  radio_ioctl_poll(RadioSvc *s, uint16_t *resp_len, int32_t *status);
 bool radio_ioctl_idle(const RadioSvc *s);
 
@@ -132,6 +151,13 @@ bool radio_ioctl_idle(const RadioSvc *s);
 // when no segment progresses for timeout_us.
 int  radio_svc_quiesce(RadioSvc *s, uint32_t timeout_us);
 void radio_svc_resume(RadioSvc *s);
+
+// Ethernet TX. The frame is built at radio_pkt + RADIO_ETH_OFF while radio_pkt_free() and
+// data credit allow, then queued; short frames are zero padded to 60 bytes. One at a time.
+bool radio_pkt_free(const RadioSvc *s);
+uint8_t *radio_eth_tx_buf(RadioSvc *s);          // NULL unless radio_pkt_free() and data credit
+bool radio_svc_spare_credit(const RadioSvc *s);  // credit above the control reserve (optional ioctls)
+int  radio_eth_send(RadioSvc *s, uint16_t len);  // RADIO_OK, RADIO_ERR_BUSY or RADIO_ERR_ARG
 
 // SET whose value is a, then b (may be flash), zero padded to vlen bytes. name NULL sends
 // ioctl cmd; otherwise the iovar name on WLC_SET_VAR.

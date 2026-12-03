@@ -244,7 +244,7 @@ static uint32_t bulk_resp_progress_time;
 // Set when a queued SYS.ENTER_BOOTLOADER starts waiting for its reply to be read.
 static uint32_t reboot_wait_start;
 
-void i2c_ctrl_poll(void) {
+void RADIO_LOOP_RAM(i2c_ctrl_poll)(void) {
     if (!live) return;
 
     // SYS.ENTER_BOOTLOADER: reboot once the controller has read the reply, or

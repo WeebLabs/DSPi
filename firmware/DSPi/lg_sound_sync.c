@@ -348,7 +348,7 @@ static void leave_present(bool restore_host_vol) {
 /* Tick                                                                */
 /* ------------------------------------------------------------------ */
 
-void lg_sound_sync_tick(void) {
+void RADIO_LOOP_RAM(lg_sound_sync_tick)(void) {
     /* Cheap exit path 1: feature disabled.  If we were previously
      * driving vol_mul, hand it back to the cached host volume now.
      * No throttle on this branch — the user expects the toggle to

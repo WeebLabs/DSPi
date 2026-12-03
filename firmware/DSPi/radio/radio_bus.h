@@ -20,6 +20,7 @@ enum {
     RADIO_ERR_BUSY    = -4,    // another transaction owns the bus
     RADIO_ERR_FRAME   = -5,    // malformed SDPCM, CDC or event frame
     RADIO_ERR_IOCTL   = -6,    // the radio answered an ioctl with nonzero status
+    RADIO_ERR_CREDIT  = -7,    // ioctl never sent: the radio kept delivering frames but gave no credit
 };
 
 // Command word (research_bus.md 2.1). A length of 2048 encodes as 0.

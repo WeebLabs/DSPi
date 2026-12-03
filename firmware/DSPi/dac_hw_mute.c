@@ -391,7 +391,7 @@ uint8_t dac_hw_mute_test_start(void) {
     return PIN_CONFIG_SUCCESS;
 }
 
-void dac_hw_mute_tick(void) {
+void RADIO_LOOP_RAM(dac_hw_mute_tick)(void) {
     /* Hot path is "no deadline active" — two loads + branches. */
     if (s_test_release_us == 0 && s_lifecycle_release_us == 0) return;
 

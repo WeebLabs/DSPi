@@ -33,7 +33,7 @@ void sdpcm_init(Sdpcm *s) {
 bool sdpcm_can_send(const Sdpcm *s, bool data) {
     uint8_t room = (uint8_t)(s->credit - s->tx_seq);
     if (room == 0 || room >= CREDIT_WINDOW) return false;
-    return !data || s->flow == 0;
+    return !data || (s->flow == 0 && room > SDPCM_CTL_RESERVE);
 }
 
 uint16_t sdpcm_build_ioctl(Sdpcm *s, uint8_t hdr[SDPCM_CTL_HDR_LEN], uint32_t cmd,
@@ -51,6 +51,18 @@ uint16_t sdpcm_build_ioctl(Sdpcm *s, uint8_t hdr[SDPCM_CTL_HDR_LEN], uint32_t cm
     wr32(cdc + 4, payload_len);
     wr16(cdc + 8, (uint16_t)((set ? 0x0002u : 0u) | ((uint16_t)(iface & 0xFu) << 12)));
     wr16(cdc + 10, s->ioctl_id);
+    return len;
+}
+
+uint16_t sdpcm_build_data(Sdpcm *s, uint8_t hdr[SDPCM_DATA_HDR_LEN], uint16_t eth_len) {
+    uint16_t len = (uint16_t)(SDPCM_DATA_HDR_LEN + eth_len);
+    memset(hdr, 0, SDPCM_DATA_HDR_LEN);
+    wr16(hdr + 0, len);
+    wr16(hdr + 2, (uint16_t)~len);
+    hdr[4] = s->tx_seq++;
+    hdr[5] = SDPCM_CHAN_DATA;
+    hdr[7] = SDPCM_HDR_LEN + 2u;
+    hdr[SDPCM_HDR_LEN + 2u] = 0x20;   // BDC version 2, priority 0, interface 0 (station), offset 0
     return len;
 }
 

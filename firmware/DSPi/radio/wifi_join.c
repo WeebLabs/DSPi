@@ -155,8 +155,11 @@ void wifi_join_event(void *ctx, const RadioEvent *ev) {
         else w->ev &= (uint8_t)~WJ_EV_LINK_UP;
         break;
     case EV_PSK_SUP:
+        // Status 4 is no first handshake message from the AP (busy air, edge of cell): a key
+        // never checked, so it must not count towards AUTH_FAILED.
         if (ev->status == 6) w->ev |= WJ_EV_KEYED;
-        else if (joining && (ev->status == 4 || ev->status == 8 || ev->status == 10 || ev->status == 7))
+        else if (joining && ev->status == 4) note_fail(w, WIFI_R_JOIN_FAILED, st);
+        else if (joining && (ev->status == 8 || ev->status == 10 || ev->status == 7))
             note_fail(w, WIFI_R_HANDSHAKE, st);
         break;
     case EV_DEAUTH_IND:
@@ -338,7 +341,9 @@ static void poll_joined(WifiJoin *w, RadioSvc *s, uint32_t now) {
         if (r == RADIO_PENDING) return;
         uint8_t q = (uint8_t)(w->step & ~WJ_OUT);
         w->step = 0;
-        if (r < 0) {
+        if (r == RADIO_ERR_CREDIT) {
+            // Not sent: a flood held the radio's credit. Says nothing about the link.
+        } else if (r < 0) {
             // A BSSID query refused twice means the radio left the network and the event was missed.
             if (q == Q_BSSID && ++w->link_errs >= LINK_ERR_LIMIT && w->outcome == WIFI_R_NONE) {
                 w->outcome = WIFI_R_LINK_LOST;

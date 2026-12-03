@@ -365,7 +365,7 @@ void bt_ctl_poll(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms
     RadioBus *b = svc->bus;
     if (c->state != BT_STATE_BOOTING && c->state != BT_STATE_READY) return;
     if (svc->quiesced || svc->rx_phase != RADIO_RX_IDLE || b->state != RADIO_BUS_IDLE ||
-        !radio_ioctl_idle(svc) || radio_svc_pause_running(svc))
+        !radio_ioctl_idle(svc) || !radio_pkt_free(svc) || radio_svc_pause_running(svc))
         return;
     uint32_t t0 = now_of(b);
     if (c->state == BT_STATE_READY) {
@@ -376,10 +376,15 @@ void bt_ctl_poll(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms
         if (r < 0 && r != RADIO_ERR_FRAME) c->bus_errors++;
     } else {
         BT_DIAG(c->slices++;)
+        uint32_t t = t0, unit = 0;
         for (;;) {
-            int u = boot_unit(c, svc, mac, boot_ms, now_of(b));
+            int u = boot_unit(c, svc, mac, boot_ms, t);
+            uint32_t n = now_of(b);
             if (c->state != BT_STATE_BOOTING || u == U_WAIT) break;
-            if (now_of(b) - t0 >= SLICE_US) break;
+            // The next unit must fit the slice, judged by the longest unit run in it so far.
+            if (n - t > unit) unit = n - t;
+            if (n - t0 + unit >= SLICE_US) break;
+            t = n;
         }
     }
 #ifdef DSPI_RADIO_BENCH

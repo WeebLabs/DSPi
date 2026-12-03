@@ -336,6 +336,91 @@ static void test_country(void) {
     CHECK(F.violations == 0, "country: no violations (%s)", F.first_violation);
 }
 
+// Joined on a WPA2 network with the first link queries answered.
+static void joined_setup(const char *what) {
+    wj_setup();
+    creds("TestNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    until_ssid(0, 1e6);
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6), "%s: joined first", what);
+    run_us(3e6);
+}
+
+// Keeps n data frames queued, as an inbound flood the host cannot drain does.
+static void flood_for(double us, int n) {
+    double t0 = F.now;
+    while (F.now - t0 < us) {
+        while (fake_queue_len(&F) < n) fake_queue_data(&F, 200);
+        up_pass();
+    }
+}
+
+// A flood freezes the radio's credit. Link queries that never go out are no sign of a lost
+// link; an explicit event, a refused query or a silent radio still are.
+static void test_busy_and_dead_radio(void) {
+    joined_setup("flood");
+    uint32_t to0 = RB.svc.stats.ioctl_timeouts;
+    uint16_t losses = RB.wifi.losses;
+    F.nlog = 0;   // the ioctl log keeps the first FAKE_LOG_MAX only
+    int n0 = 0;
+    F.credit_frozen = true;
+    flood_for(30e6, 8);
+    int queries = 0;
+    for (int i = n0; i < F.nlog; i++) queries += F.log[i].cmd == C_BSSID || F.log[i].cmd == C_RSSI;
+    printf("flood: 30 s with credit frozen: %d link queries sent, %u ioctl timeouts\n", queries,
+           RB.svc.stats.ioctl_timeouts - to0);
+    CHECK(RB.wifi.state == WIFI_ST_JOINED && RB.wifi.losses == losses, "flood: still JOINED (state %u reason %u)",
+          RB.wifi.state, RB.wifi.reason);
+    CHECK(queries >= 1 && RB.svc.stats.ioctl_timeouts > to0, "flood: queries went out on the reserve, then starved");
+    F.credit_frozen = false;
+    F.stall_pending = true;   // the radio's credit update once it has buffers again
+    F.rssi = -41;
+    run_us(6e6);
+    CHECK(RB.wifi.rssi == -41 && RB.wifi.link_errs == 0, "flood over: link queries answered again (RSSI %d)",
+          RB.wifi.rssi);
+    CHECK(RB.bt.state == BT_STATE_READY && F.violations == 0, "flood: Bluetooth READY, no violations (%s)",
+          F.first_violation);
+
+    // Disassociation event.
+    joined_setup("disassoc");
+    fake_queue_event_ex(&F, 12, 0, 8, 0);
+    CHECK(until_state(WIFI_ST_RETRY_WAIT, 1e6) && RB.wifi.reason == WIFI_R_LINK_LOST,
+          "disassoc event: LINK_LOST (state %u reason %u)", RB.wifi.state, RB.wifi.reason);
+
+    // A radio that takes requests but never answers them.
+    joined_setup("no answers");
+    F.no_resp = true;
+    CHECK(until_state(WIFI_ST_RETRY_WAIT, 15e6) && RB.wifi.reason == WIFI_R_LINK_LOST,
+          "no answers: LINK_LOST (state %u reason %u)", RB.wifi.state, RB.wifi.reason);
+    F.no_resp = false;
+
+    // A radio that goes silent: no frames, no credit, F2 never ready.
+    joined_setup("silent");
+    F.credit_frozen = true;
+    F.credit = F.expect_seq;
+    CHECK(until_state(WIFI_ST_RETRY_WAIT, 15e6) && RB.wifi.reason == WIFI_R_LINK_LOST,
+          "silent radio: LINK_LOST (state %u reason %u)", RB.wifi.state, RB.wifi.reason);
+    F.credit_frozen = false;
+}
+
+// No first handshake message (PSK_SUP status 4) is not a wrong key: retries never stop.
+static void test_no_m1_retries(void) {
+    wj_setup();
+    creds("TestNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    for (int n = 0; n < 4; n++) {
+        CHECK(until_ssid(F.nlog, 40e6) >= 0, "no M1: attempt %d", n + 1);
+        fake_queue_event_ex(&F, E_SET_SSID, 0, 0, 0);
+        fake_queue_event_ex(&F, E_PSK_SUP, 4, 15, 0);
+        CHECK(until_state(WIFI_ST_RETRY_WAIT, 1e6) && RB.wifi.reason == WIFI_R_JOIN_FAILED && RB.wifi.auth_fails == 0,
+              "no M1: attempt %d is JOIN_FAILED, not counted (state %u reason %u)", n + 1, RB.wifi.state, RB.wifi.reason);
+    }
+    CHECK(until_ssid(F.nlog, 40e6) >= 0, "no M1: a fifth attempt follows");
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6), "no M1: joins once the AP answers");
+}
+
 int main(void) {
     make_synthetic();
     make_synthetic_bt();
@@ -345,6 +430,8 @@ int main(void) {
     test_not_found_backoff();
     test_wrong_passphrase();
     test_link_loss();
+    test_busy_and_dead_radio();
+    test_no_m1_retries();
     test_timeout_and_leave();
     test_radio_restart();
     test_country();

@@ -543,7 +543,7 @@ void notify_push_bulk_invalidated(ParamSource src) {
 // Drain
 // ---------------------------------------------------------------------------
 
-bool notify_has_pending_for(NotifyConsumer c) {
+bool RADIO_LOOP_RAM(notify_has_pending_for)(NotifyConsumer c) {
     if (c >= NOTIFY_CONSUMER_COUNT || !notify_active[c]) return false;
     return notify_head != notify_tails[c];
 }

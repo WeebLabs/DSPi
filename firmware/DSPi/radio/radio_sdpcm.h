@@ -14,6 +14,11 @@
 #define BDC_HDR_LEN        4u
 #define SDPCM_CTL_HDR_LEN  (SDPCM_HDR_LEN + CDC_HDR_LEN)    // 28
 #define SDPCM_PEEK_LEN     32u    // header bytes read before a frame's destination is chosen
+#define SDPCM_DATA_HDR_LEN (SDPCM_HDR_LEN + 2u + BDC_HDR_LEN)   // 18: Ethernet offset in a TX data frame
+
+// Credits data frames leave for ioctls. Under an inbound flood the radio stops granting
+// credit, so this reserve is all the control traffic that can still go out.
+#define SDPCM_CTL_RESERVE  4u
 
 #define SDPCM_CHAN_CONTROL 0u
 #define SDPCM_CHAN_EVENT   1u
@@ -68,11 +73,15 @@ typedef struct {
 } RadioEvent;
 
 void sdpcm_init(Sdpcm *s);                    // credit 1, sequence 0 (research_bus.md 5.1)
+// Control may use every credit; data only those above SDPCM_CTL_RESERVE, and not under flow control.
 bool sdpcm_can_send(const Sdpcm *s, bool data);
 // Writes the 28-byte SDPCM + CDC header of an ioctl whose payload is payload_len bytes.
 // Consumes a sequence number and a request id. Returns the frame length (unpadded).
 uint16_t sdpcm_build_ioctl(Sdpcm *s, uint8_t hdr[SDPCM_CTL_HDR_LEN], uint32_t cmd,
                            bool set, uint8_t iface, uint16_t payload_len);
+// Writes the 18-byte SDPCM, pad and BDC header of a station data frame carrying eth_len
+// Ethernet bytes. Consumes a sequence number. Returns the frame length (unpadded).
+uint16_t sdpcm_build_data(Sdpcm *s, uint8_t hdr[SDPCM_DATA_HDR_LEN], uint16_t eth_len);
 // Parses an SDPCM header from at least SDPCM_HDR_LEN bytes and applies its credit and
 // flow control. Returns RADIO_OK or RADIO_ERR_FRAME (length check or a short frame).
 int  sdpcm_parse(Sdpcm *s, const uint8_t *buf, uint16_t avail, SdpcmRx *rx);

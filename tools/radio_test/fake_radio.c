@@ -5,6 +5,7 @@
  * Every contract breach is a recorded violation.
  */
 #include "fake_radio.h"
+#include "radio_sdpcm.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -384,6 +385,7 @@ static bool ht_avail(const FakeRadio *f) {
 }
 
 static bool f2_rx_ready(const FakeRadio *f) {
+    if (f->credit_frozen && f->credit == f->expect_seq) return false;
     return f->fw_running && !f->no_f2 && f->watermark == 0x20 && f->now - f->fw_t0 >= f->f2_delay_us;
 }
 
@@ -391,7 +393,7 @@ static void tick(FakeRadio *f) {
     bt_tick(f);
     if (f->alp_req && !f->alp_avail && !f->no_alp && f->now - f->alp_req_t >= f->alp_delay_us)
         f->alp_avail = true;
-    if (f->stall_pending && f->now >= f->credit_stall_until && f->fw_running) {
+    if (f->stall_pending && f->now >= f->credit_stall_until && f->fw_running && !f->credit_frozen) {
         uint8_t fr[12];
         f->stall_pending = false;
         f->credit = (uint8_t)(f->expect_seq + f->credit_window);
@@ -634,6 +636,26 @@ static void clm_absorb(FakeRadio *f, const uint8_t *v, uint32_t vlen) {
     }
 }
 
+// A host data frame: SDPCM header 14 (2 pad bytes), BDC 0x20 for the station, Ethernet at 18.
+static void eth_tx(FakeRadio *f, const uint8_t *p, uint16_t flen) {
+    if (p[7] != 14 || flen < 18 + 14) { violation(f, "data frame header length %u, frame %u", p[7], flen); return; }
+    if (p[14] != 0x20 || p[16] != 0 || p[17] != 0) violation(f, "data frame BDC %02x %02x %02x", p[14], p[16], p[17]);
+    if (flen - 18u < 60u) violation(f, "Ethernet frame of %u bytes, under the 60-byte minimum", flen - 18u);
+    f->eth_tx_frames++;
+    // Host policy check: data never spends the credits kept for ioctls.
+    uint8_t room = (uint8_t)(f->credit - p[4]);
+    if (room <= SDPCM_CTL_RESERVE) violation(f, "data frame seq %u sent into the control reserve (room %u)", p[4], room);
+    // No answer carries the new credit, so a credit-only frame follows each data frame.
+    if (!f->credit_frozen) f->credit = (uint8_t)(f->expect_seq + f->credit_window);
+    uint8_t cr[12];
+    put_sdpcm(f, cr, 12, 2, 12);
+    q_push(f, cr, 12, f->now);
+    uint16_t n = (uint16_t)(flen - 18u);
+    f->eth_last_len = n < FAKE_ETH_MAX ? n : FAKE_ETH_MAX;
+    memcpy(f->eth_last, p + 18, f->eth_last_len);
+    if (f->on_eth_tx) f->on_eth_tx(f, p + 18, n);
+}
+
 static void fw_rx_frame(FakeRadio *f, const uint8_t *p, uint32_t n) {
     uint16_t flen = rd16(p);
     if ((uint16_t)(flen ^ rd16(p + 2)) != 0xFFFFu) { violation(f, "SDPCM length complement"); return; }
@@ -643,6 +665,10 @@ static void fw_rx_frame(FakeRadio *f, const uint8_t *p, uint32_t n) {
     uint8_t room = (uint8_t)(f->credit - seq);
     if (room == 0 || room >= 0x80) violation(f, "frame seq %u sent without credit (%u)", seq, f->credit);
     f->expect_seq = (uint8_t)(seq + 1);
+    if ((p[5] & 0x0Fu) == 2) {
+        eth_tx(f, p, flen);
+        return;
+    }
     if ((p[5] & 0x0Fu) != 0 || p[7] != 12) { violation(f, "unexpected TX channel or header length"); return; }
 
     const uint8_t *c = p + 12, *pl = c + 16;
@@ -682,7 +708,9 @@ static void fw_rx_frame(FakeRadio *f, const uint8_t *p, uint32_t n) {
     if (f->fail_iovar && var && strcmp(name, f->fail_iovar) == 0) status = f->fail_status;
     if (f->no_resp) return;
 
-    if (f->now >= f->credit_stall_until) {
+    if (f->credit_frozen) {
+        // no new credit while flooded
+    } else if (f->now >= f->credit_stall_until) {
         f->credit = (uint8_t)(f->expect_seq + f->credit_window);
     } else {
         f->credit = f->expect_seq;
@@ -758,6 +786,8 @@ static void build_rx(FakeRadio *f) {
             if (f->len < h->len || r4(f->len) != r4(h->len))
                 violation(f, "F2 read of %u bytes for a %u-byte frame", f->len, h->len);
             memcpy(d, h->data, h->len < w ? h->len : w);
+            // Like the radio, the credit field carries the credit at read time, not at queue time.
+            if (h->len > 12 && w > 9 && (d[5] & 0x0Fu) < 3) d[9] = f->credit;
             uint32_t extra = f->len > h->len ? f->len - h->len : 0;
             q_pop(f);
             // Like the radio, a read longer than the frame takes the extra bytes from the
@@ -964,6 +994,7 @@ void fake_init(FakeRadio *f) {
     f->credit_window = 8;
     f->fail_status = -23;
     f->pad_responses = true;
+    f->pad_data = true;
     f->startup_junk = true;
     f->corrupt_ram_at = 0xFFFFFFFFu;
     f->bt_ready_us = 289000;
@@ -1106,6 +1137,25 @@ void fake_queue_data(FakeRadio *f, uint16_t payload) {
 }
 
 void fake_queue_zero_len(FakeRadio *f) { f->zero_len_pending = true; }
+
+void fake_queue_eth(FakeRadio *f, const uint8_t *eth, uint16_t n) {
+    // Like the radio, a frame under 256 bytes arrives with its SDPCM header padded to 256.
+    uint16_t hl = 14;
+    if (f->pad_data && 18u + n < 256u) hl = (uint16_t)(256u - 4u - n);
+    uint16_t len = (uint16_t)(hl + 4u + n);
+    uint8_t *b = calloc(1, len);
+    put_sdpcm(f, b, len, 2, (uint8_t)hl);
+    b[hl] = 0x20;
+    memcpy(b + hl + 4, eth, n);
+    q_push(f, b, len, f->now);
+    free(b);
+}
+
+int fake_queue_len(const FakeRadio *f) {
+    int n = 0;
+    for (const FakeFrame *q = f->q; q; q = q->next) n++;
+    return n;
+}
 
 int fake_find_ioctl(const FakeRadio *f, uint32_t cmd, const char *name) {
     for (int i = 0; i < f->nlog; i++)

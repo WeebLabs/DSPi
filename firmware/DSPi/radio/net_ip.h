@@ -1,0 +1,67 @@
+/*
+ * net_ip.h: Ethernet, IPv4, ARP, ICMP echo and UDP for the station interface (SDK-free).
+ * No ARP cache, no reassembly, no IPv6: research_wifi.md 5.1 to 5.3. Design: current_architecture.md.
+ */
+#ifndef NET_IP_H
+#define NET_IP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "net_dhcp.h"
+#include "radio_svc.h"
+
+#define NET_ETH_HDR     14u
+#define NET_IP_HDR      20u
+#define NET_UDP_HDR     8u
+#define NET_UDP_OFF     (NET_ETH_HDR + NET_IP_HDR + NET_UDP_HDR)   // 42: UDP payload in a frame we build
+#define NET_TTL         64u
+#define NET_PORT_DHCPS  67u
+#define NET_PORT_DHCPC  68u
+
+typedef struct {
+    uint32_t frames_in;      // data frames offered by the radio service
+    uint32_t dropped;        // not for us, malformed, fragments, closed ports (oversize included)
+    uint32_t oversize;       // cut by the packet buffer and not a DHCP reply
+    uint32_t arp_replies;
+    uint32_t echoes;
+} NetStats;
+
+typedef struct NetIf {
+    const uint8_t *mac;      // the radio's MAC, valid once it is UP
+    uint32_t ip;             // 0 until a lease is probed and bound
+    uint16_t ip_id;
+    bool     link;           // Wi-Fi JOINED as of the last net_poll()
+    uint32_t sec;            // seconds clock for lease timers (wraps after 136 years)
+    uint32_t sec_us;         // time_us of the last whole second counted
+    NetStats st;
+    NetDhcp  dhcp;
+} NetIf;
+
+void net_init(NetIf *n, const uint8_t mac[6]);
+// Link state from Wi-Fi each pass: every rise restarts DHCP, every fall drops the address.
+void net_poll(NetIf *n, struct RadioSvc *s, bool link, uint32_t now_us);
+void net_link_down(NetIf *n);
+// RadioSvc callbacks (ctx is the NetIf).
+bool net_eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len);
+void net_eth_rx(void *ctx, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
+
+// RFC 1071. net_sum adds bytes to a running 32-bit sum; net_csum folds and complements it.
+uint32_t net_sum(const uint8_t *p, uint32_t n, uint32_t acc);
+uint16_t net_csum(uint32_t acc);
+static inline uint32_t net_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static inline uint16_t net_be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static inline void net_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static inline void net_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+
+// Frame senders for net_dhcp.c, built in the radio_eth_tx_buf() frame.
+// UDP: payload already at eth + NET_UDP_OFF. dmac NULL is broadcast.
+int net_udp_send(NetIf *n, struct RadioSvc *s, const uint8_t *dmac, uint32_t src, uint32_t dst,
+                 uint16_t sport, uint16_t dport, uint16_t plen);
+// ARP request from us: spa 0 is a probe, spa == tpa an announce. Broadcast.
+int net_arp_request(NetIf *n, struct RadioSvc *s, uint32_t spa, uint32_t tpa);
+
+#endif // NET_IP_H

@@ -370,7 +370,7 @@ static bool adat_prefilling = false;
 // other running receiver; each stop is a no-op when already inactive.  A
 // stranded receiver would keep writing a buffer the arena handed to another
 // input.  Only the deferred switch handler may write active_input_source.
-static void stop_foreign_input_receivers(uint8_t keep) {
+static void RADIO_LOOP_RAM(stop_foreign_input_receivers)(uint8_t keep) {
     if (!input_source_is_spdif(keep) &&
         spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
         spdif_input_stop();
@@ -1268,7 +1268,7 @@ static void limiter_engage_service(void) {
 // clock-slave I2S input delivers only while LOCKED (pre-lock it would run at a
 // foreign rate and drain the prefill's mute counter).  The reset spins clear it,
 // so a fade completes on whatever still arrives.
-static void pipeline_service_producer(bool lock_gated) {
+static void RADIO_LOOP_RAM(pipeline_service_producer)(bool lock_gated) {
     input_delivery_mark();
     if (active_input_source == INPUT_SOURCE_USB) {
         usb_audio_drain_ring();
@@ -2522,7 +2522,7 @@ int main(void) {
         // (bulk apply, flash) stays on the existing deferred paths below.
 #if DSPI_RADIO
         LOOP_PROF(LP_WIRELESS);
-        wireless_poll();
+        wireless_tick();
 #endif
         LOOP_PROF(LP_TRANSPORTS);
         uart_ctrl_poll();

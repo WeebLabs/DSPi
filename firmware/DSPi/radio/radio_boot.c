@@ -684,9 +684,19 @@ static void on_event(void *ctx, const RadioEvent *ev) {
     wifi_scan_event(&rb->scan, ev, now_us(rb));
 }
 
+static bool eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len) {
+    return net_eth_filter(&((RadioBoot *)ctx)->net, eth, avail, len);
+}
+
+static void on_eth(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
+    net_eth_rx(&((RadioBoot *)ctx)->net, s, eth, have, len);
+}
+
 static void svc_fresh(RadioBoot *rb) {
     radio_svc_init(&rb->svc, &rb->bus);
     rb->svc.on_event = on_event;
+    rb->svc.eth_filter = eth_filter;
+    rb->svc.on_eth = on_eth;
     rb->svc.ev_ctx = rb;
 }
 
@@ -696,6 +706,7 @@ void radio_boot_init(RadioBoot *rb, const RadioBusOps *ops, void *ctx, const Rad
     svc_fresh(rb);
     rb->blobs = blobs ? blobs : &k_no_blobs;
     wifi_join_init(&rb->wifi);
+    net_init(&rb->net, rb->mac);
     bt_ctl_init(&rb->bt, rb->blobs->btfw, rb->blobs->btfw_len);
     memcpy(rb->country, "XX", 2);
     rb->state = RADIO_STATE_OFF;
@@ -718,6 +729,7 @@ static void reset_runtime(RadioBoot *rb) {
 #endif
     wifi_join_radio_reset(&rb->wifi, now_us(rb));
     wifi_scan_radio_reset(&rb->scan);
+    net_link_down(&rb->net);
 }
 
 void radio_boot_restart(RadioBoot *rb, bool verify) {
@@ -762,6 +774,7 @@ RadioState radio_boot_poll(RadioBoot *rb) {
         bool quiet = !rb->svc.quiesced && !radio_svc_pause_running(&rb->svc);
         if (quiet) wifi_scan_poll(&rb->scan, &rb->svc, rb->wifi.state != WIFI_ST_JOINING, now);
         wifi_join_poll(&rb->wifi, &rb->svc, now);
+        net_poll(&rb->net, &rb->svc, rb->wifi.state == WIFI_ST_JOINED, now);
 #ifdef DSPI_RADIO_BENCH
         uint32_t t_wifi = now_us(rb);
 #endif
@@ -785,6 +798,14 @@ RadioState radio_boot_poll(RadioBoot *rb) {
     uint32_t dt = now_us(rb) - t0;
     if (dt > rb->worst_step_us) rb->worst_step_us = dt;
     return (RadioState)rb->state;
+}
+
+bool radio_boot_idle(const RadioBoot *rb) {
+    const RadioSvc *s = &rb->svc;
+    return rb->state == RADIO_STATE_UP && s->rx_phase == RADIO_RX_IDLE && !s->rx_held && !s->tx_eth_len &&
+           s->ioctl_state == RADIO_IOCTL_IDLE && !(rb->bus.status & RADIO_ST_F2_PKT_AVAIL) && !s->bt_irq &&
+           !s->quiesced && !radio_svc_pause_running(s) && rb->bt.state != BT_STATE_BOOTING && !rb->bt.rx_pending &&
+           rb->wifi.state != WIFI_ST_JOINING && !wifi_scan_busy(&rb->scan);
 }
 
 uint32_t radio_boot_uptime_ms(const RadioBoot *rb) {

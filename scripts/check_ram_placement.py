@@ -30,7 +30,7 @@ RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
 # RAM-resident code+data budgets, set 1.5 to 2.5 KB above the measured image.
 # Raise deliberately and record the measured numbers in current_architecture.md
 # "Memory Layout" (history of every raise is there).
-DATA_BUDGET = {"rp2040": 77312, "rp2350": 111616}
+DATA_BUDGET = {"rp2040": 77312, "rp2350": 114304}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {

@@ -33,7 +33,7 @@ static void bg_step_account(BgJobId job, uint32_t elapsed_us) {
 #endif
 }
 
-void bg_run_one(void) {
+void RADIO_LOOP_RAM(bg_run_one)(void) {
 #ifdef DSPI_LOOP_PROF
     static uint16_t skipped;
     if (bg_test_pace > 1 && ++skipped < bg_test_pace) return;

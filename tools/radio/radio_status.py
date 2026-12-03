@@ -27,7 +27,10 @@ SCAN_STATES = "IDLE WAITING RUNNING DONE FAILED".split()
 SCAN_SEC = ((0x02, "WPA"), (0x04, "WPA2"), (0x08, "WPA3"), (0x10, "802.1X"))
 SCAN_CIPHER = ((0x01, "TKIP"), (0x02, "AES"))
 DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF071, 0xF072, 0xF074
-DIAG_RADIO_CTRL, DIAG_POLL_PEAKS = 0xF075, 0xF076
+DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
+RADIO_NET_STATUS = 0x0D30
+DHCP_STATES = "OFF SELECTING REQUESTING PROBING BOUND RENEWING REBINDING DECLINED".split()
+DHCP_BOUND = 4
 STORE_FACTORY_RESET = 0x0230
 SYS_DEVICE_NAME = 0x0124
 RADIO_PAGE, DIAG_PAGE = 0x0D, 0xF0
@@ -258,9 +261,79 @@ def wait_bt(dev, starts_before, timeout_s):
     return b
 
 
-def cmd_restart(dev, n, bt=False):
+def get_net(dev):
+    """RADIO.NET_STATUS (radio.def): DHCP state, addresses, lease timers, IP counters."""
+    r = dev.pget(RADIO_NET_STATUS, length=68)
+    ip = lambda o: ".".join(str(b) for b in r[o:o + 4])  # noqa: E731
+    left, t1, fin, drop, over, arp, echo = struct.unpack_from("<7I", r, 20)
+    leases, renewals = struct.unpack_from("<2H", r, 48)
+    eth_drops, next_ms = struct.unpack_from("<2I", r, 60)
+    return dict(state=r[0], link=bool(r[1] & 1), bound=bool(r[1] & 2), naks=r[2], declines=r[3], ip=ip(4),
+                mask=ip(8), router=ip(12), server=ip(16), left=left, t1=t1, frames_in=fin, dropped=drop,
+                oversize=over, arp_replies=arp, echoes=echo, leases=leases, renewals=renewals,
+                server_mac=":".join(f"{b:02x}" for b in r[52:58]), tries=r[58], eth_drops=eth_drops,
+                next_ms=next_ms)
+
+
+def fmt_secs(v):
+    return "infinite" if v == 0xFFFFFFFF else f"{v} s"
+
+
+def fmt_net(n):
+    return "\n".join([
+        f"dhcp       {name_of(DHCP_STATES, n['state'])}, link {'up' if n['link'] else 'down'}, "
+        f"address {'in use' if n['bound'] else 'not in use'}, sends of this message {n['tries']}, "
+        f"next step in {n['next_ms']} ms",
+        f"address    {n['ip']} mask {n['mask']} router {n['router']}",
+        f"server     {n['server']} ({n['server_mac']}), lease left {fmt_secs(n['left'])}, renewal in {fmt_secs(n['t1'])}",
+        f"dhcp count leases {n['leases']}, renewals {n['renewals']}, NAKs {n['naks']}, declines {n['declines']}",
+        f"frames     in {n['frames_in']}, dropped {n['dropped']}, oversize {n['oversize']}, ARP replies "
+        f"{n['arp_replies']}, echo replies {n['echoes']}, lost to a busy buffer {n['eth_drops']}",
+    ])
+
+
+def wait_lease(dev, timeout_s):
+    """Poll NET_STATUS every 50 ms until an address is in use."""
+    end = time.monotonic() + timeout_s
+    n = None
+    while time.monotonic() < end:
+        try:
+            n = get_net(dev)
+        except (Stall, Timeout):
+            n = None
+        if n and n["bound"]:
+            return n
+        time.sleep(0.05)
+    return n
+
+
+def cmd_net(dev, renew=None, wait_s=10.0):
+    if renew:
+        before = get_net(dev)
+        dev.pset(DIAG_NET_RENEW, bytes([{"renew": 1, "rebind": 2, "expire": 3}[renew]]))
+        t0 = time.monotonic()
+        key = "leases" if renew == "expire" else "renewals"
+        n = before
+        while time.monotonic() - t0 < wait_s:
+            time.sleep(0.05)
+            n = get_net(dev)
+            if n[key] > before[key] and n["state"] == DHCP_BOUND and n["bound"]:
+                break
+        ok = n[key] > before[key] and n["bound"]
+        print(f"{renew}: {'done' if ok else 'NOT DONE'} in {time.monotonic() - t0:.2f} s, address "
+              f"{before['ip']} -> {n['ip']}{' (changed)' if n['ip'] != before['ip'] else ''}")
+        print(fmt_net(n))
+        return 0 if ok else 1
+    n = get_net(dev)
+    print(fmt_net(n))
+    return 0 if n["bound"] else 1
+
+
+def cmd_restart(dev, n, bt=False, net=False):
     boots, fails, bt_ms, bt_total, patch = [], [], [], [], []
+    lease_s, addrs = [], set()
     for i in range(n):
+        t_start = time.monotonic()
         before = get_status(dev)["attempts"]
         bt_before = get_bt_status(dev)["starts"] if bt else 0
         dev.pset(RADIO_RESTART)
@@ -276,6 +349,15 @@ def cmd_restart(dev, n, bt=False):
                 why = (f"bt {name_of(BT_STATE_NAMES, b['state'])} error {name_of(BT_ERROR_NAMES, b['error'])} at "
                        f"{name_of(BT_STEP_NAMES, b['fail_step'])} {fmt_bt_detail(b)}" if b else "no bt status")
                 print(f"restart {i + 1}: BLUETOOTH FAILED, {why}")
+                continue
+        if s and s["state"] == ST_UP and net:
+            ln = wait_lease(dev, 20.0)
+            if ln and ln["bound"]:
+                lease_s.append(time.monotonic() - t_start)
+                addrs.add(ln["ip"])
+            else:
+                fails.append(i)
+                print(f"restart {i + 1}: NO LEASE, dhcp {name_of(DHCP_STATES, ln['state']) if ln else '?'}")
                 continue
         if s and s["state"] == ST_UP:
             boots.append(s["boot_ms"])
@@ -295,8 +377,13 @@ def cmd_restart(dev, n, bt=False):
                 print(f"{name} min {min(v)} median {statistics.median(v):g} max {max(v)}")
         b = get_bt_status(dev)
         print(f"bt counters: hardware errors {b['hw_errors']}, ring faults {b['faults']}, worst bt poll {b['worst_us']} us")
+    if net:
+        print(f"leases {len(lease_s)}/{n}, addresses {sorted(addrs)}")
+        if lease_s:
+            print(f"restart to lease s min {min(lease_s):.2f} median {statistics.median(lease_s):.2f} "
+                  f"max {max(lease_s):.2f}")
     print(f"bus stats: worst boot step {st[6]} us, worst boot ms {st[9]}")
-    return 0 if len(boots) == n and (not bt or len(bt_ms) == n) else 1
+    return 0 if len(boots) == n and (not bt or len(bt_ms) == n) and (not net or len(lease_s) == n) else 1
 
 
 def pause_status(dev):
@@ -698,7 +785,7 @@ def fmt_join_step(step, joined):
 
 def cmd_poll_peaks(dev, clear):
     """Bench wireless_poll() peaks per phase and the context of the overall worst call."""
-    r = dev.pget(DIAG_POLL_PEAKS, length=56)
+    r = dev.pget(DIAG_POLL_PEAKS, length=60)
     peaks = struct.unpack_from("<5H", r, 0)
     worst, svc, wifi, bt, rest, since = struct.unpack_from("<5HI", r, 10)
     phase, wst, js0, js1, flags, io0, io1, bst = r[24:32]
@@ -707,6 +794,8 @@ def cmd_poll_peaks(dev, clear):
     print(f"{'phase':12s} {'peak us':>8s} {'calls':>10s}")
     for n, p, c in zip(PHASE_NAMES, peaks, calls):
         print(f"{n:12s} {p:8d} {c:10d}")
+    if len(r) >= 60:
+        print(f"passes     {struct.unpack_from('<I', r, 56)[0]} main-loop passes, {sum(calls)} of them polled the radio")
     if not worst:
         print("worst      none recorded")
     else:
@@ -737,6 +826,10 @@ def main(argv=None):
     ap.add_argument("--usb", action="store_true", help="bench USB counters and the previous boot's copy")
     ap.add_argument("--wifi", action="store_true", help="Wi-Fi join state and stored settings")
     ap.add_argument("--poll-peaks", action="store_true", help="bench wireless poll peaks per phase")
+    ap.add_argument("--net", action="store_true",
+                    help="DHCP lease and IP counters; with --restart also wait for a lease after each restart")
+    ap.add_argument("--renew", choices=["renew", "rebind", "expire"],
+                    help="bench: force a DHCP renewal, rebind or expiry now and wait for the lease")
     ap.add_argument("--clear", action="store_true", help="with --poll-peaks: clear them after reading")
     ap.add_argument("--scan", nargs="?", const="", metavar="SSID",
                     help="scan for Wi-Fi networks; an SSID also probes for that (hidden) network")
@@ -747,11 +840,16 @@ def main(argv=None):
         dev = DspiDevice()
         check_pages(dev, [DIAG_BUS_PAUSE] if a.pause_test else [DIAG_UPLOAD_VERIFY] if a.verify else
                     [DIAG_USB_HEALTH] if a.usb else [DIAG_POLL_PEAKS] if a.poll_peaks else
+                    [DIAG_NET_RENEW] if a.renew else
                     [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
         if a.usb:
             return cmd_usb(dev)
         if a.poll_peaks:
             return cmd_poll_peaks(dev, a.clear)
+        if a.restart:
+            return cmd_restart(dev, a.restart, a.bt, a.net)
+        if a.net or a.renew:
+            return cmd_net(dev, a.renew)
         if a.wifi:
             stored, used, cflags = get_country(dev)
             print(fmt_wifi(get_wifi(dev), get_ssid(dev)))

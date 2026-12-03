@@ -202,6 +202,40 @@ static VcResult radio_wifi_scan_results_get(VcCtx *c) {
     return VC_OK;
 }
 
+static VcResult radio_net_status_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    const NetIf *n = &rb->net;
+    const NetDhcp *d = &n->dhcp;
+    uint32_t now = time_us_32();
+    bool lease = d->state >= DHCP_PROBING && d->state <= DHCP_REBINDING;
+    vc_out_u8(c, 0, d->state);
+    vc_out_u8(c, 1, (uint8_t)((n->link ? 1u : 0u) | (n->ip ? 2u : 0u)));
+    vc_out_u8(c, 2, d->naks);
+    vc_out_u8(c, 3, d->conflicts);
+    const uint32_t a[4] = { n->ip ? n->ip : d->addr, d->mask, d->router, d->server };
+    for (int i = 0; i < 4; i++) net_put32(c->out + 4 + 4 * i, a[i]);
+    uint32_t left = 0, t1 = 0;
+    if (lease && d->expire == 0xFFFFFFFFu) left = t1 = 0xFFFFFFFFu;
+    else if (lease) {
+        left = (int32_t)(d->expire - n->sec) > 0 ? d->expire - n->sec : 0;
+        t1 = (int32_t)(d->t1 - n->sec) > 0 ? d->t1 - n->sec : 0;
+    }
+    vc_out_u32(c, 20, left);
+    vc_out_u32(c, 24, t1);
+    const uint32_t st[5] = { n->st.frames_in, n->st.dropped, n->st.oversize, n->st.arp_replies, n->st.echoes };
+    memcpy(c->out + 28, st, sizeof st);
+    vc_out_u16(c, 48, d->leases);
+    vc_out_u16(c, 50, d->renewals);
+    memcpy(c->out + 52, d->server_mac, 6);
+    vc_out_u8(c, 58, d->tries);
+    vc_out_u32(c, 60, rb->svc.stats.eth_drops);
+    // Bound and announced, the next step is renewal, carried in seconds above.
+    bool timed = d->state != DHCP_OFF && (d->state != DHCP_BOUND || d->step < DHCP_ANNOUNCES);
+    int32_t next = (int32_t)(d->t_us - now);
+    vc_out_u32(c, 64, timed && next > 0 ? (uint32_t)next / 1000u : 0);
+    return VC_OK;
+}
+
 static VcResult radio_restart_set(VcCtx *c) {
     (void)c;
     wireless_restart(false);

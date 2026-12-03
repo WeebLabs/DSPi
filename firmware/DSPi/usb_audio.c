@@ -435,7 +435,7 @@ void update_user_volume(float db) {
 // Called once per main-loop iteration from main.c.  Also handles the initial
 // arm (first time after enumeration, when the EP is open but no xfer has
 // fired yet) since xfer_cb only re-arms after a completion.
-void usb_notify_tick(void) {
+void RADIO_LOOP_RAM(usb_notify_tick)(void) {
     usb_notify_drain(0);
 }
 

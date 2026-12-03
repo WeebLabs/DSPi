@@ -35,6 +35,7 @@ typedef struct {
 } FakeBtPatch;
 
 #define FAKE_BSS_MAX    40
+#define FAKE_ETH_MAX    1600
 #define FAKE_IE_MAX     1200
 
 // One access point the escan model reports.
@@ -81,12 +82,16 @@ typedef struct FakeRadio {
     uint32_t clm_status;    // value returned by clmload_status
     const char *bad_country;   // the country iovar is refused (-2) for this code
     double credit_stall_until;
+    // Inbound flood beyond the host's drain rate, as measured on hardware: no new credit is
+    // granted, and F2 stops taking frames once the host has spent the window it holds.
+    bool credit_frozen;
     uint32_t corrupt_ram_at;   // byte flipped after upload, 0xFFFFFFFF none
     uint32_t force_status;  // ORed into the next status word only
 
     // Real-firmware behaviour seen on hardware (all on by default).
     bool pad_responses;     // short responses padded to 256 bytes in the SDPCM header
     bool startup_junk;      // two non-event frames on the event channel after F2 comes up
+    bool pad_data;          // data frames under 256 bytes padded to 256 inside the SDPCM header
 
     // Device state.
     bool powered, attached, word32, status_en;
@@ -173,6 +178,13 @@ typedef struct FakeRadio {
     uint32_t bt_doorbells, bt_host_ctrl_writes, bt_patch_writes, bt_cmds, bt_events, bt_h2b_recs;
     FakeBtRec bt_h2b[FAKE_BT_LOG];
 
+    // Host data frames (Ethernet). The hook sees every frame; the last one is kept.
+    void (*on_eth_tx)(struct FakeRadio *f, const uint8_t *eth, uint16_t n);
+    void *user;
+    uint32_t eth_tx_frames;
+    uint16_t eth_last_len;
+    uint8_t eth_last[FAKE_ETH_MAX];
+
     int violations;
     bool quiet;             // expected violations: count them, print nothing
     char first_violation[200];
@@ -196,7 +208,10 @@ void fake_queue_data(FakeRadio *f, uint16_t payload);
 void fake_scan_add(FakeRadio *f, const char *ssid, const uint8_t bssid[6], uint8_t chan, int16_t rssi,
                    uint16_t cap, const uint8_t *ies, uint16_t ie_len);
 void fake_queue_zero_len(FakeRadio *f);
+// Queues an Ethernet frame on the data channel, ready now (padded as pad_data says).
+void fake_queue_eth(FakeRadio *f, const uint8_t *eth, uint16_t n);
 int  fake_find_ioctl(const FakeRadio *f, uint32_t cmd, const char *name);
+int  fake_queue_len(const FakeRadio *f);   // F2 frames queued for the host, ready or not
 
 // Parses a Bluetooth patch; run (may be NULL) gets each type 0 record at its full address.
 bool fake_bt_parse(const uint8_t *p, uint32_t n, FakeBtPatch *info,

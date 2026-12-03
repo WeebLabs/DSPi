@@ -28,6 +28,7 @@
 #define QUIESCE_TIMEOUT_US  1500u     // longest F2 read (2 KB at the 19.2 MHz read clock) is about 860 us
 #define STAGE_TIMEOUT_US    10000000u // an uncommitted settings stage is wiped after this
 #define SCAN_HOLD_US        10000000u // finished scan results are dropped this long after the scan ends
+#define IDLE_POLL_US        1000u     // idle radio: timers are served this late at most
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
@@ -36,6 +37,10 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
 static RadioBoot s_radio;
+uint32_t         wireless_due_us;
+#ifdef DSPI_RADIO_BENCH
+uint32_t         wireless_passes;
+#endif
 static bool      s_inited;            // flash writes at boot precede wireless_init()
 static bool      s_led_on;
 static bool      s_led_pending;       // our gpioout ioctl is in flight
@@ -76,7 +81,10 @@ const BtSnoop *wireless_bt_snoop(void) { return &s_snoop; }
 
 static WirelessPollPeaks s_peaks;
 const WirelessPollPeaks *wireless_poll_peaks(void) { return &s_peaks; }
-void wireless_poll_peaks_clear(void) { memset(&s_peaks, 0, sizeof s_peaks); }
+void wireless_poll_peaks_clear(void) {
+    memset(&s_peaks, 0, sizeof s_peaks);
+    wireless_passes = 0;
+}
 
 typedef struct {
     RadioSvcStats st;
@@ -180,7 +188,9 @@ static void led_heartbeat(uint32_t now) {
         if (radio_ioctl_poll(s, &len, &st) != RADIO_PENDING) s_led_pending = false;
         return;
     }
-    if ((int32_t)(now - s_led_next_us) < 0 || !radio_ioctl_idle(s) || radio_svc_pause_running(s))
+    // The blink waits while credit is down to the control reserve, which the link queries need.
+    if ((int32_t)(now - s_led_next_us) < 0 || !radio_ioctl_idle(s) || radio_svc_pause_running(s) ||
+        !radio_svc_spare_credit(s))
         return;
     uint32_t v[2] = { 1u << 0, s_led_on ? 0u : 1u << 0 };
     if (radio_iovar_set(s, "gpioout", v, sizeof v) >= 0) {
@@ -233,6 +243,7 @@ void wireless_poll(void) {
     poll_snap(&snap);   // before t0, so the bench bookkeeping stays out of the measured time
 #endif
     uint32_t t0 = time_us_32();
+    wireless_due_us = t0;   // poll again next pass unless the radio turns out idle
 #ifdef DSPI_RADIO_BENCH
     usb_health_poll(t0);
 #endif
@@ -252,6 +263,7 @@ void wireless_poll(void) {
         return;
     }
     led_heartbeat(t0);
+    if (radio_boot_idle(&s_radio)) wireless_due_us = time_us_32() + IDLE_POLL_US;
     uint32_t dt = time_us_32() - t0;
     if (dt > s_poll_worst_us) s_poll_worst_us = dt;
 #ifdef DSPI_RADIO_BENCH
@@ -422,6 +434,8 @@ uint8_t wireless_ctrl_enable_set(uint8_t bits) {
     s_ops &= (uint8_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_CTRL);
 }
+
+void wireless_net_force(uint8_t what) { dhcp_force(&s_radio.net, what); }
 
 int wireless_pause_start(uint8_t fn, uint16_t hold_ms) {
     if (s_radio.state != RADIO_STATE_UP || s_led_pending) return RADIO_ERR_BUSY;

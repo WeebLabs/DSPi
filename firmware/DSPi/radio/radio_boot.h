@@ -11,6 +11,7 @@
 #include "radio_bus.h"
 #include "radio_svc.h"
 #include "bt_ctl.h"
+#include "net_ip.h"
 #include "wifi_join.h"
 #include "wifi_scan.h"
 
@@ -140,6 +141,7 @@ typedef struct RadioBoot {
     WifiJoin   wifi;           // runs while UP; reset with the radio
     WifiScan   scan;           // table owned by the caller (wireless.c: transient region)
     BtCtl      bt;             // started when Wi-Fi reaches UP
+    NetIf      net;            // IP over the station link; DHCP restarts on every join
 } RadioBoot;
 
 // blobs must outlive rb.
@@ -149,8 +151,11 @@ void radio_boot_restart(RadioBoot *rb, bool verify);
 // Powers the radio down and stays OFF.
 void radio_boot_stop(RadioBoot *rb);
 // The one per-pass entry: a boot slice while booting; once UP the service, one Wi-Fi join
-// or scan step, then one Bluetooth slice when time is left.
+// or scan step, one IP step, then one Bluetooth slice when time is left.
 RadioState radio_boot_poll(RadioBoot *rb);
+// True when UP with nothing in flight, nothing pending in the radio's last status word, and
+// no join, scan or Bluetooth bring-up running: only timers and the IRQ line can make work.
+bool radio_boot_idle(const RadioBoot *rb);
 // Milliseconds since UP, 0 unless UP.
 uint32_t radio_boot_uptime_ms(const RadioBoot *rb);
 

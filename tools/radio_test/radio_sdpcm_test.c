@@ -170,8 +170,25 @@ static void test_event(void) {
     CHECK(radio_event_parse(e, 71, &ev) == RADIO_ERR_FRAME, "short event rejected");
 }
 
+// Data frame header: SDPCM 14 (two pad bytes), BDC version 2 for the station, Ethernet at 18.
+static void test_build_data(void) {
+    Sdpcm s;
+    sdpcm_init(&s);
+    s.tx_seq = 9;
+    uint8_t h[SDPCM_DATA_HDR_LEN];
+    memset(h, 0xEE, sizeof h);
+    uint16_t len = sdpcm_build_data(&s, h, 60);
+    static const uint8_t want[18] = { 78, 0, 0xB1, 0xFF, 9, 2, 0, 14, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0 };
+    CHECK(len == 78 && memcmp(h, want, 18) == 0, "data header bytes");
+    CHECK(s.tx_seq == 10 && s.ioctl_id == 0, "data frame takes a sequence number, no request id");
+    SdpcmRx rx;
+    CHECK(sdpcm_parse(&s, h, 18, &rx) == RADIO_OK && rx.chan == SDPCM_CHAN_DATA && rx.hdr_len == 14 && rx.len == 78,
+          "our own data header parses back");
+}
+
 int main(void) {
     test_build();
+    test_build_data();
     test_parse_credit();
     test_flow();
     test_ioctl_match();

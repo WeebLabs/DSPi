@@ -1608,7 +1608,7 @@ volatile uint32_t output_ring_min_prewrite = UINT32_MAX;
 volatile uint32_t input_delivery_worst_gap_us = 0;
 static uint32_t input_delivery_last_us = 0;
 
-void input_delivery_mark(void) {
+void RADIO_LOOP_RAM(input_delivery_mark)(void) {
     uint32_t now = time_us_32();
     if (input_delivery_last_us && now - input_delivery_last_us > input_delivery_worst_gap_us)
         input_delivery_worst_gap_us = now - input_delivery_last_us;
@@ -1823,7 +1823,7 @@ static void update_buffer_watermarks(void) {
 // prefill logic use), topping up to the target fill.  Every block goes through the
 // full pipeline, so inter-slot alignment and the delay-line write index
 // advance exactly as they do for a real input source.
-void siggen_pump(void) {
+void RADIO_LOOP_RAM(siggen_pump)(void) {
     if (!siggen_running) return;
 
     // Never pump while the pipeline is owned by someone else: an input

@@ -230,6 +230,7 @@ if (DSPI_RADIO)
         VERBATIM)
     set(RADIO_SOURCES radio/radio_bus.c radio/radio_sdpcm.c radio/radio_svc.c radio/radio_boot.c
                       radio/bt_ring.c radio/bt_hci.c radio/bt_ctl.c radio/wifi_join.c radio/wifi_scan.c radio/radio_store.c
+                      radio/net_ip.c radio/net_dhcp.c
                       radio/radio_pio_bus.c radio/radio_port.c wireless.c vendor/vc_page_radio.c)
     target_sources(DSPi PRIVATE ${RADIO_SOURCES} radio/radio_blob.S ${RADIO_BLOBS})
     set_source_files_properties(radio/radio_blob.S PROPERTIES

@@ -56,6 +56,7 @@ VALID_ADDR = {
     "DIAG.LOOP_PROF_COMMAND": 0x0120,  # any built command ID
 }
 AUX_GETS = ("CS.AUX_STATE", "CS.AUX_LEVEL")   # VC_ERR_STATE unless the slot is a live aux output (15.6)
+LIVE_GETS = ("DIAG.RADIO_POLL_PEAKS",)          # counts main-loop passes, so two reads always differ
 
 
 # --- Registry and discovery ---------------------------------------------------------------------
@@ -302,7 +303,7 @@ def set_length_refused(dev, profile, chk):
             continue
         addr = 0 if c["addr"] in CMD_CHECKED else ranges[c["addr"]][0]
         lengths = [c["set_max"] + 1, MAX_SET + 1] + ([c["set_min"] - 1] if c["set_min"] else [])
-        before = dev.pget(name, addr, reply_len(c)) if c["get"] and name not in AUX_GETS else None
+        before = dev.pget(name, addr, reply_len(c)) if c["get"] and name not in AUX_GETS + LIVE_GETS else None
         for n in lengths:
             assert_refused(c, info, n, addr, ranges)
             expect_stall(chk, lambda: dev.pset(name, bytes(n), addr), "VC_ERR_LENGTH", f"{n}-byte SET to {name}")

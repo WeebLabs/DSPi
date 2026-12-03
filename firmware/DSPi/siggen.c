@@ -1311,7 +1311,7 @@ void siggen_get_status(SiggenStatus *out) {
         out->current_freq = (float)((double)sweep_inc * fs / 281474976710656.0);
 }
 
-void siggen_service(void) {
+void RADIO_LOOP_RAM(siggen_service)(void) {
     // relaunch after a fade-out with a staged config (SET_CONFIG or START
     // while running); done here so the render path never calls cold code
     if (swap_pending && eng_state == SIGGEN_STATE_IDLE) {

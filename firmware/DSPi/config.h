@@ -702,6 +702,14 @@ extern volatile SystemStatusPacket global_status;
 #define DSP_TIME_CRITICAL __attribute__((section(".time_critical")))
 #endif
 
+// Radio builds only: main-loop helpers that run every pass, kept out of the XIP cache.
+// Plain builds must stay byte-identical (current_architecture.md "Main-loop RAM pins").
+#if DSPI_RADIO
+#define RADIO_LOOP_RAM(fn) __not_in_flash_func(fn)
+#else
+#define RADIO_LOOP_RAM(fn) fn
+#endif
+
 // ----------------------------------------------------------------------------
 // UTILS
 // ----------------------------------------------------------------------------

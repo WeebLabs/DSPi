@@ -16,7 +16,7 @@ _Alignas(4) uint8_t radio_pkt[RADIO_PKT_BYTES];
 #define PAUSE_VER_LEN    128u
 #define BODY_CAP         (RADIO_PKT_BYTES - SDPCM_PEEK_LEN)
 
-enum { KIND_DISCARD = 0, KIND_RESP, KIND_EVENT };
+enum { KIND_DISCARD = 0, KIND_RESP, KIND_EVENT, KIND_DATA };
 #ifdef DSPI_RADIO_BENCH
 enum { PS_START = 0, PS_F1_HELD, PS_F2_WAIT, PS_F2_HOLD, PS_F2_RESUMED };
 #endif
@@ -36,6 +36,8 @@ static void xfer_mark(RadioSvc *s, uint32_t now) {
     s->xfer_t0 = now;
 }
 
+uint32_t radio_svc_now(const RadioSvc *s) { return now_us(s); }
+
 void radio_svc_init(RadioSvc *s, RadioBus *bus) {
     memset(s, 0, sizeof *s);
     s->bus = bus;
@@ -50,7 +52,7 @@ static void ioctl_fail(RadioSvc *s, int err) {
 }
 
 static bool pkt_owned(const RadioSvc *s) {
-    if (s->rx_phase == RADIO_RX_BODY && s->rx_kind != KIND_DISCARD) return true;
+    if (s->tx_eth_len || s->rx_held || (s->rx_phase == RADIO_RX_BODY && s->rx_kind != KIND_DISCARD)) return true;
 #ifdef DSPI_RADIO_BENCH
     return s->pause.state == RADIO_PAUSE_RUNNING && s->pause.fn == 1;
 #else
@@ -78,6 +80,7 @@ static void ioctl_queue(RadioSvc *s, uint32_t cmd, bool set, uint16_t used, uint
     s->ioctl_status = 0;
     s->ioctl_err = 0;
     s->ioctl_deadline = now_us(s) + RADIO_IOCTL_TIMEOUT_US;
+    s->ioctl_rx_seen = false;
     s->ioctl_state = RADIO_IOCTL_QUEUED;
 }
 
@@ -164,6 +167,55 @@ int radio_ioctl_poll(RadioSvc *s, uint16_t *resp_len, int32_t *status) {
 
 bool radio_ioctl_idle(const RadioSvc *s) { return s->ioctl_state == RADIO_IOCTL_IDLE; }
 
+// ---- Ethernet TX ----
+
+// A response arriving while a request waits takes radio_pkt back from a queued frame.
+bool radio_pkt_free(const RadioSvc *s) {
+    uint8_t st = s->ioctl_state;
+    return !pkt_owned(s) && s->rx_phase != RADIO_RX_TX && s->rx_phase != RADIO_RX_HDR &&
+           st != RADIO_IOCTL_QUEUED && st != RADIO_IOCTL_SENDING && st != RADIO_IOCTL_DONE;
+}
+
+// No credit above the control reserve: the frame is refused at once rather than queued, so
+// it never holds radio_pkt (and with it the ioctl engine) while the radio withholds credit.
+static bool eth_tx_ok(const RadioSvc *s) { return radio_pkt_free(s) && sdpcm_can_send(&s->sdpcm, true); }
+
+bool radio_svc_spare_credit(const RadioSvc *s) { return sdpcm_can_send(&s->sdpcm, true); }
+
+uint8_t *radio_eth_tx_buf(RadioSvc *s) { return eth_tx_ok(s) ? radio_pkt + RADIO_ETH_OFF : NULL; }
+
+int radio_eth_send(RadioSvc *s, uint16_t len) {
+    if (len > RADIO_ETH_MAX) return RADIO_ERR_ARG;
+    if (!eth_tx_ok(s)) return RADIO_ERR_BUSY;
+    if (len < 60u) {
+        memset(radio_pkt + RADIO_ETH_OFF + len, 0, 60u - len);
+        len = 60u;
+    }
+    s->tx_eth_len = (uint16_t)(RADIO_ETH_OFF + len);
+    s->tx_eth_deadline = now_us(s) + RADIO_ETH_TX_TIMEOUT_US;
+    return RADIO_OK;
+}
+
+static void eth_drop(RadioSvc *s) {
+    s->tx_eth = false;
+    s->tx_eth_len = 0;
+    s->stats.eth_drops++;
+}
+
+static void eth_send(RadioSvc *s) {
+    sdpcm_build_data(&s->sdpcm, radio_pkt, (uint16_t)(s->tx_eth_len - RADIO_ETH_OFF));
+    uint16_t total = round4(s->tx_eth_len);
+    memset(radio_pkt + s->tx_eth_len, 0, (size_t)(total - s->tx_eth_len));
+    RadioSeg seg = { radio_pkt, total, 0, 0 };
+    if (radio_bus_start(s->bus, radio_cmd(true, RADIO_FN_WLAN, 0, total), &seg, 1) < 0) {
+        eth_drop(s);
+        return;
+    }
+    s->tx_eth = true;
+    s->rx_phase = RADIO_RX_TX;
+    xfer_mark(s, now_us(s));
+}
+
 static void ioctl_send(RadioSvc *s) {
     uint16_t payload = (uint16_t)(s->tx_head_len + s->tx_body_len);
     sdpcm_build_ioctl(&s->sdpcm, radio_pkt, s->ioctl_cmd, s->ioctl_set, 0, payload);
@@ -206,6 +258,10 @@ static void rx_complete(RadioSvc *s) {
         return;
     }
     memcpy(radio_pkt, s->rx_hdr, peek_len(s));
+    if (s->rx_kind == KIND_DATA) {
+        s->rx_held = true;   // handed up on the next pass, so the read and the IP work never share one
+        return;
+    }
     if (s->rx_kind == KIND_RESP) {
         if (s->rx_cdc_late) {
             CdcHdr cdc;
@@ -235,6 +291,26 @@ static void rx_complete(RadioSvc *s) {
     if (s->on_event) s->on_event(s->ev_ctx, &ev);
 }
 
+// A held data frame: rx_off is the Ethernet offset (late: the BDC offset), rx_copy the frame length.
+static void eth_deliver(RadioSvc *s) {
+    s->rx_held = false;
+    uint16_t kept = s->rx_copy < RADIO_PKT_BYTES ? s->rx_copy : (uint16_t)RADIO_PKT_BYTES;
+    if (s->rx_cdc_late) {
+        uint32_t e = s->rx_off + BDC_HDR_LEN;
+        if (e <= kept) e += 4u * radio_pkt[s->rx_off + 3];
+        if (e >= kept ||
+            !s->eth_filter(s->ev_ctx, radio_pkt + e, (uint16_t)(kept - e), (uint16_t)(s->rx_copy - e))) {
+            s->stats.rx_discards++;
+            return;
+        }
+        s->rx_off = (uint16_t)e;
+    }
+    uint16_t have = (uint16_t)(kept - s->rx_off), len = (uint16_t)(s->rx_copy - s->rx_off);
+    if (have > RADIO_ETH_MAX) have = RADIO_ETH_MAX;
+    if (s->rx_off != RADIO_ETH_OFF) memmove(radio_pkt + RADIO_ETH_OFF, radio_pkt + s->rx_off, have);
+    s->on_eth(s->ev_ctx, s, radio_pkt + RADIO_ETH_OFF, have, len);
+}
+
 // Destination chosen: fetch what is kept, discard the rest through the bus remainder.
 static void rx_go(RadioSvc *s) {
     RadioBus *b = s->bus;
@@ -243,7 +319,7 @@ static void rx_go(RadioSvc *s) {
     if (s->rx_kind == KIND_RESP) {
         uint32_t end = (uint32_t)s->rx_off + s->rx_copy;
         if (end > peek) want = round4(end - peek);
-    } else if (s->rx_kind == KIND_EVENT) {
+    } else if (s->rx_kind == KIND_EVENT || s->rx_kind == KIND_DATA) {
         want = (uint16_t)(padded - peek);
         if (want > BODY_CAP) {
             want = BODY_CAP;
@@ -266,6 +342,35 @@ static bool pause_wants_frame(const RadioSvc *s) {
 }
 #endif
 
+// Data frame: the filter decides from the Ethernet header in the peek, then the frame is
+// kept only while radio_pkt is free. Short frames arrive with the SDPCM header padded past
+// the peek (as ioctl responses do); those are filtered once read.
+static void rx_data(RadioSvc *s, const uint8_t *h, uint16_t avail, const SdpcmRx *rx) {
+    bool late = rx->hdr_len + BDC_HDR_LEN > avail;
+    uint32_t eth = (uint32_t)rx->hdr_len + BDC_HDR_LEN;
+    if (!late) eth += 4u * h[rx->hdr_len + 3];
+    if (eth >= rx->len || eth >= RADIO_PKT_BYTES) {
+        s->stats.rx_discards++;
+        return;
+    }
+    if (!late) {
+        uint16_t seen = (uint16_t)(avail > eth ? avail - eth : 0);
+        if (!s->eth_filter(s->ev_ctx, h + eth, seen, (uint16_t)(rx->len - eth))) {
+            s->stats.rx_discards++;
+            return;
+        }
+    }
+    if (s->ioctl_state == RADIO_IOCTL_QUEUED || s->tx_eth_len) {
+        s->stats.rx_discards++;
+        s->stats.eth_drops++;
+        return;
+    }
+    s->rx_kind = KIND_DATA;
+    s->rx_cdc_late = late;
+    s->rx_off = (uint16_t)(late ? rx->hdr_len : eth);
+    s->rx_copy = rx->len;
+}
+
 // Header peek is in rx_hdr with CS still low: parse it and choose the destination.
 static void rx_header(RadioSvc *s) {
     const uint8_t *h = (const uint8_t *)s->rx_hdr;
@@ -275,6 +380,7 @@ static void rx_header(RadioSvc *s) {
     CdcHdr cdc;
     s->rx_kind = KIND_DISCARD;
     s->stats.f2_rx++;
+    if (s->ioctl_state == RADIO_IOCTL_QUEUED) s->ioctl_rx_seen = true;
     if (sdpcm_parse(&s->sdpcm, h, avail, &rx) < 0 || rx.len > len) {
         s->stats.frame_errors++;
     } else if (rx.credit_only) {
@@ -292,6 +398,7 @@ static void rx_header(RadioSvc *s) {
             if (!late && cdc.len < plen) plen = cdc.len;
             if (plen > s->ioctl_resp_cap) plen = s->ioctl_resp_cap;
             if (off + plen > RADIO_PKT_BYTES) plen = RADIO_PKT_BYTES - off;
+            if (s->tx_eth_len) eth_drop(s);
             s->rx_kind = KIND_RESP;
             s->rx_cdc_late = late;
             s->rx_off = (uint16_t)off;
@@ -310,8 +417,11 @@ static void rx_header(RadioSvc *s) {
             s->stats.rx_discards++;
         }
     } else if (rx.chan == SDPCM_CHAN_EVENT && s->ioctl_state != RADIO_IOCTL_QUEUED) {
+        if (s->tx_eth_len) eth_drop(s);   // an event matters more than one reply
         s->rx_kind = KIND_EVENT;
         s->rx_off = rx.hdr_len;
+    } else if (rx.chan == SDPCM_CHAN_DATA && s->eth_filter && s->on_eth) {
+        rx_data(s, h, avail, &rx);
     } else {
         s->stats.rx_discards++;   // data, unknown channel, or an event while a request waits
     }
@@ -445,7 +555,9 @@ int radio_svc_pause_start(RadioSvc *s, uint8_t fn, uint16_t hold_ms) {
 static void xfer_abort(RadioSvc *s) {
     radio_bus_wait(s->bus, 0);
     if (s->bus->state == RADIO_BUS_DONE) radio_bus_finish(s->bus);
-    if (s->rx_phase == RADIO_RX_TX || (s->rx_phase == RADIO_RX_BODY && s->rx_kind == KIND_RESP))
+    if (s->rx_phase == RADIO_RX_TX && s->tx_eth)
+        eth_drop(s);
+    else if (s->rx_phase == RADIO_RX_TX || (s->rx_phase == RADIO_RX_BODY && s->rx_kind == KIND_RESP))
         ioctl_fail(s, RADIO_ERR_TIMEOUT);
     else if (s->rx_phase == RADIO_RX_BODY)
         s->stats.frame_errors++;
@@ -473,6 +585,12 @@ static void advance(RadioSvc *s, uint32_t now) {
         int r = radio_bus_finish(b);
         s->rx_phase = RADIO_RX_IDLE;
         s->stats.f2_tx++;
+        if (s->tx_eth) {
+            s->tx_eth = false;
+            s->tx_eth_len = 0;
+            if (r < 0) s->stats.eth_drops++;
+            return;
+        }
         if (r < 0) ioctl_fail(s, r);
         else if (s->ioctl_state == RADIO_IOCTL_SENDING) s->ioctl_state = RADIO_IOCTL_WAIT;
         return;
@@ -517,24 +635,33 @@ void radio_svc_poll(RadioSvc *s) {
     if ((s->ioctl_state == RADIO_IOCTL_QUEUED || s->ioctl_state == RADIO_IOCTL_WAIT) &&
         after(now, s->ioctl_deadline)) {
         s->stats.ioctl_timeouts++;
-        ioctl_fail(s, RADIO_ERR_TIMEOUT);
+        // Never sent, yet frames kept coming: the radio is alive but withheld credit (a flood).
+        bool starved = s->ioctl_state == RADIO_IOCTL_QUEUED && s->ioctl_rx_seen;
+        ioctl_fail(s, starved ? RADIO_ERR_CREDIT : RADIO_ERR_TIMEOUT);
     }
     if (s->rx_phase != RADIO_RX_IDLE) {
         advance(s, now);
         return;
     }
+    if (s->rx_held) {
+        eth_deliver(s);
+        return;
+    }
 #ifdef DSPI_RADIO_BENCH
     if (s->pause.state == RADIO_PAUSE_RUNNING && pause_poll(s)) return;
 #endif
-    if (s->ioctl_state == RADIO_IOCTL_QUEUED) {
+    if (s->tx_eth_len && after(now, s->tx_eth_deadline)) eth_drop(s);
+    if (s->tx_eth_len || s->ioctl_state == RADIO_IOCTL_QUEUED) {
+        bool data = s->tx_eth_len != 0;
         bool ready = (b->status & RADIO_ST_F2_RX_READY) != 0;
         if (!ready) {
             uint32_t v;
             radio_reg_read(b, RADIO_FN_BUS, RADIO_F0_STATUS, 4, &v);
             ready = (b->status & RADIO_ST_F2_RX_READY) != 0;
         }
-        if (ready && sdpcm_can_send(&s->sdpcm, false)) {
-            ioctl_send(s);
+        if (ready && sdpcm_can_send(&s->sdpcm, data)) {
+            if (data) eth_send(s);
+            else ioctl_send(s);
             if (s->rx_phase == RADIO_RX_TX) advance(s, now);
             return;
         }

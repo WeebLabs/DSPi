@@ -7,13 +7,32 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "hardware/gpio.h"
+#include "hardware/timer.h"
 #include "radio/radio_boot.h"
+#include "radio/radio_port.h"
 #include "radio/radio_store.h"
 
 void wireless_claim_pio(void);       // first in core0_init(): before any PIO1 program loads
 void wireless_claim_dma(void);       // right after usb_sound_card_init()
 void wireless_init(void);            // end of core0_init(): starts the stepped boot
-void wireless_poll(void);            // once per main-loop pass
+void wireless_poll(void);            // through wireless_tick() only
+
+// Next time wireless_poll() must run even with the radio IRQ line low (set by the poll itself).
+extern uint32_t wireless_due_us;
+#ifdef DSPI_RADIO_BENCH
+extern uint32_t wireless_passes;     // main-loop passes, for DIAG.RADIO_POLL_PEAKS
+#endif
+
+// Once per main-loop pass. Inline so an idle radio costs a few instructions in main()'s own
+// cache lines, not a call into flash-resident code that evicts the loop's XIP lines.
+static inline void wireless_tick(void) {
+#ifdef DSPI_RADIO_BENCH
+    wireless_passes++;
+#endif
+    // The data pin is the radio's IRQ line while no transfer runs; idle means none does.
+    if ((int32_t)(time_us_32() - wireless_due_us) >= 0 || gpio_get(RADIO_PIN_DATA)) wireless_poll();
+}
 
 // flash_program_staged() and preset_delete() bracket every erase and program with these.
 void wireless_flash_quiesce(void);
@@ -47,6 +66,7 @@ void wireless_store_write(void);
 #include "radio/bt_snoop.h"
 int wireless_pause_start(uint8_t fn, uint16_t hold_ms);
 uint8_t wireless_ctrl_enable_set(uint8_t bits);   // queues a ctrl_enable write (VcResult)
+void wireless_net_force(uint8_t what);           // dhcp_force(): 1 renew, 2 rebind, 3 expire
 const BtSnoop *wireless_bt_snoop(void);   // HCI capture since the last radio restart
 
 // wireless_poll() peaks by the phase in force at the call's start (DIAG.RADIO_POLL_PEAKS).
