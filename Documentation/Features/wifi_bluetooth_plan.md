@@ -6,9 +6,9 @@
 
 DSPi can gain Wi-Fi control, Bluetooth audio input, Bluetooth control and AirPlay 1 on the Pico 2 W with a host stack written from scratch. The radio chip (Infineon CYW43439) does the heavy work itself, including Wi-Fi encryption and handshakes and Bluetooth pairing cryptography. That leaves the host with small, simple protocols.
 
-The whole feature set fits in about **17 KB of RAM at peak**. About 2 KB of that is new permanent RAM. The other 15 KB sits in the existing 32 KB input capture arena, which is free whenever a wireless source is the active input.
+The whole feature set fits in about **21 KB of RAM at peak**. About 2 KB of that is new permanent RAM. The other 19 KB sits in the existing 32 KB input capture arena, which is free whenever a wireless source is the active input.
 
-Two requested items do not fit that 17 KB figure. AAC and LDAC at its highest bitrate each need a few KB more. Both still fit the arena, so they cost no new permanent RAM, but they exceed the estimate this plan was asked to hold. Section 6 gives the numbers and the choice.
+The 21 KB peak is sized so that every requested codec fits with at least 100 ms of buffer, AAC and LDAC at its highest bitrate included. Those two are the items that set the figure. Section 6 gives the numbers.
 
 The cost that cannot be designed away is flash. The radio needs a 231 KB firmware blob, which compresses to roughly 150 KB.
 
@@ -25,11 +25,11 @@ The cost that cannot be designed away is flash. The radio needs a 231 KB firmwar
 | Bluetooth audio, SBC | Yes | Fits |
 | Bluetooth audio, aptX | Yes | Fits |
 | Bluetooth audio, aptX HD | Yes | Fits |
-| Bluetooth audio, LDAC | Yes at 330 and 660 kbps | Fits. 990 kbps runs with a shallow buffer (6.3) |
-| Bluetooth audio, AAC | Not inside 17 KB | Needs about 19.5 KB peak (6.4) |
+| Bluetooth audio, LDAC | Yes, at 330, 660 and 990 kbps | Fits. 990 kbps sets the peak (6.3) |
+| Bluetooth audio, AAC | Yes | Fits, on the least certain estimate in the plan (6.4) |
 | Phone volume buttons drive DSPi volume | Yes | About 0.2 KB of arena, none permanent (6.1) |
 | Control over Bluetooth, concurrent with audio | Yes, as Bluetooth Low Energy | About 0.5 KB, inside the 2 KB permanent figure |
-| AirPlay 1 audio | Yes, music only | Sets the 17 KB peak (7) |
+| AirPlay 1 audio | Yes, music only | Fits (7) |
 | Automatic switching to a phone on play | Optional, deferred | About 0.5 KB permanent (5.2) |
 
 ## 3. Hardware floor
@@ -91,14 +91,16 @@ The budget is two numbers.
 | Region | Budget | Holds |
 |---|---|---|
 | Permanent | 2 KB | Bus driver state, 512-byte control buffer, IP and DHCP state, TCP connections, Bluetooth link and control state |
-| Arena share | 15 KB | Protocol state for the active audio mode, its decoder, and the jitter ring |
-| **Peak** | **17 KB** | |
+| Arena share | 19 KB | Protocol state for the active audio mode, its decoder, and the jitter ring |
+| **Peak** | **21 KB** | |
 
 Permanent RAM must be outside the arena because control has to work while S/PDIF, I2S or ADAT owns it. The RP2350 build has about 154 KB of free RAM today, so 2 KB is a small draw on it.
 
 The arena is 32,768 bytes on RP2350. Wireless audio becomes one more owner under the existing `input_arena_claim()` rule, exclusive with every other input.
 
-The jitter ring holds compressed audio and is decoded just in time, the same way the AC-3 and DTS stream layer works. The ring is sized in bytes and takes whatever the decoder leaves of the 15 KB. Its depth in milliseconds therefore depends on the codec's bitrate. The design target is at least 100 ms, which covers phone burstiness, radio retries and the 45 ms flash blackout.
+The jitter ring holds compressed audio and is decoded just in time, the same way the AC-3 and DTS stream layer works. The ring is sized in bytes and takes whatever the decoder leaves of the 19 KB. Its depth in milliseconds therefore depends on the codec's bitrate. The design target is at least 100 ms, which covers phone burstiness, radio retries and the 45 ms flash blackout. The 19 KB share is the smallest that meets that target for every codec. LDAC at 990 kbps is the case that sets it.
+
+The share leaves about 13 KB of the arena unused during wireless playback. That is the margin if a decoder estimate proves low.
 
 ### 5.1 Input selection
 
@@ -147,40 +149,42 @@ Play, pause and track skip sent from the device to the phone are not required an
 
 ### 6.2 Codec fit
 
-The table shows how deep the jitter ring is for each codec inside the 15 KB arena share. Protocol state takes 0.5 KB in every row.
+The table shows how deep the jitter ring can be for each codec inside the 19 KB arena share. Protocol state takes 0.5 KB in every row.
 
 | Codec | Bitrate | Decoder state | Ring | Ring depth | Fits |
 |---|---|---|---|---|---|
-| SBC | 328 kbps | 1.5 KB | 13 KB | 317 ms | Yes |
-| aptX | 352 kbps | 4 KB | 10.5 KB | 239 ms | Yes |
-| aptX HD | 576 kbps | 4 KB | 10.5 KB | 146 ms | Yes |
-| LDAC | 330 kbps | 6 KB | 8.5 KB | 206 ms | Yes |
-| LDAC | 660 kbps | 6 KB | 8.5 KB | 103 ms | Yes, at the limit |
-| LDAC | 990 kbps | 6 KB | 8.5 KB | 69 ms | No |
-| AAC | 256 kbps | 13 KB | 1.5 KB | 47 ms | No |
+| SBC | 328 kbps | 1.5 KB | 17 KB | 415 ms | Yes |
+| aptX | 352 kbps | 4 KB | 14.5 KB | 330 ms | Yes |
+| aptX HD | 576 kbps | 4 KB | 14.5 KB | 201 ms | Yes |
+| LDAC | 330 kbps | 6 KB | 12.5 KB | 303 ms | Yes |
+| LDAC | 660 kbps | 6 KB | 12.5 KB | 152 ms | Yes |
+| LDAC | 990 kbps | 6 KB | 12.5 KB | 101 ms | Yes, at the limit |
+| AAC | 256 kbps | 13 KB | 5.5 KB | 172 ms | Yes |
+| AAC | 320 kbps | 13 KB | 5.5 KB | 138 ms | Yes |
 
-Only one codec is active at a time, so the cost is the largest one offered, not the sum.
+Only one codec is active at a time, so the cost is the largest one offered, not the sum. The depths are capacities, not latency. The servo holds the ring near a fixed fill target, so a low-bitrate codec does not play later than a high-bitrate one.
 
 ### 6.3 LDAC bitrate
 
 A sink cannot limit the LDAC bitrate. The phone chooses 330, 660 or 990 kbps, and most Android phones default to an adaptive mode that moves between them with link quality. The device therefore has to accept 990 kbps when a phone sends it.
 
-Inside the 17 KB figure, a 990 kbps stream gets 69 ms of ring. The radio holds roughly another 24 ms in its own flow-control buffers. That is enough for normal playback and marginal across a flash write, where a short dropout is possible. A full 100 ms at 990 kbps needs an arena share of about 19 KB.
+The 19 KB arena share is sized for this case. A 990 kbps stream gets 101 ms of ring, and the radio holds roughly another 24 ms in its own flow-control buffers. That covers the 45 ms flash blackout with margin.
 
 ### 6.4 AAC
 
-AAC is the awkward one. Its decoder works on 1024-sample frames and needs spectrum and overlap storage for both channels. The 13 KB figure assumes a decoder written for minimum state, and it is the least certain number in this document. Common embedded decoders use about 25 KB. With 13 KB, a 100 ms ring puts the arena share at about 17.5 KB and the peak at 19.5 KB.
+AAC is the awkward one. Its decoder works on 1024-sample frames and needs spectrum and overlap storage for both channels. The 13 KB figure assumes a decoder written for minimum state, and it is the least certain number in this document. Common embedded decoders use about 25 KB. At 13 KB the ring has 5.5 KB, which is 138 ms at the highest bitrate phones send. If the decoder cannot be brought under about 15 KB, AAC needs a larger arena share. A 25 KB decoder with a 100 ms ring needs about 30 KB, which still fits the 32 KB arena but leaves almost no margin.
 
 AAC matters for one reason. iPhones offer only SBC and AAC, so without AAC every iPhone uses SBC. With aptX and LDAC, only Android phones and Macs see a benefit.
 
-### 6.5 The choice
+### 6.5 Why 21 KB
 
-There are two consistent positions.
+*Decided 2026-12-03.*
 
-- **Hold 17 KB.** Ship SBC, aptX, aptX HD and LDAC. Accept the shallow ring at LDAC 990 kbps. Leave AAC out.
-- **Raise the peak to 21 KB.** Everything in the table then fits with at least 100 ms of ring, AAC and LDAC 990 kbps included. The extra 4 KB comes from the arena, which has 32 KB, so permanent RAM stays at 2 KB.
+A 17 KB peak was considered first. It holds SBC, aptX, aptX HD and LDAC up to 660 kbps, but it leaves LDAC at 990 kbps with a 69 ms ring and has no room for AAC. The 21 KB peak fits everything in the table with at least 100 ms of ring.
 
-The second position costs no memory that is in use for anything else during wireless playback. The recommendation is to take it, with AAC as the last codec implemented, because its decoder is the largest single piece of work and the least certain estimate.
+The extra 4 KB comes from the arena, which is not in use for anything else during wireless playback. Permanent RAM stays at 2 KB under either figure.
+
+AAC is the last codec implemented, because its decoder is the largest single piece of work and the least certain estimate.
 
 ## 7. AirPlay 1
 
@@ -193,7 +197,7 @@ AirPlay 1 adds these pieces on top of the Wi-Fi stack.
 - AES-128 decryption of each audio packet.
 - An ALAC decoder that writes straight into the pipeline's input block.
 
-The arena share is about 4 KB of state and an 11 KB ring, which is 104 ms at ALAC's typical bitrate. This is the mode that sets the 17 KB peak.
+The arena share is about 4 KB of state and a ring of up to 15 KB, which is 141 ms at ALAC's typical bitrate.
 
 There are three limits to accept.
 
@@ -265,7 +269,7 @@ The licensing items are a product-maker's exposure, not a firmware task. A build
 | 4 | aptX, aptX HD, LDAC | Codec negotiation and the shared ring |
 | 5 | Setup network and form | Provisioning with no computer |
 | 6 | AirPlay 1 | TCP, RTSP and ALAC |
-| 7 | AAC, optional web page | The 21 KB position |
+| 7 | AAC, optional web page | The AAC decoder state estimate on the device |
 | Later, optional | Automatic switching to Bluetooth or AirPlay on play (5.2) | Standby state outside the arena |
 
 Each phase needs matching DSPi Console work, and the ESP32 front panel client must be checked for any change to existing scalar replies before release.
