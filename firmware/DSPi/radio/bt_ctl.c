@@ -1,0 +1,389 @@
+/*
+ * bt_ctl.c: Bluetooth controller bring-up and HCI service on the shared bus (SDK-free).
+ * Sequence: research_bus.md 6.2 to 6.4; init script: bt_hci.c.
+ */
+#include "bt_ctl.h"
+
+#include <string.h>
+
+#define SLICE_US          60u
+#define PATCH_BASE        0x19000000u
+#define BT_PWRUP_WAKE_REG 0x19640894u
+#define BT_PWRUP_WAKE     3u
+#define F0_INT_ENABLE_BT  (0x00BEu | RADIO_F0_INT_F1)
+#define WAKE_WAIT_US      2000u
+#define FW_SETTLE_US      150000u   // SDK settle before the first poll; ready came at 289 ms on hardware
+#define FW_TIMEOUT_US     600000u   // from the end of the patch download
+#define AWAKE_TIMEOUT_US  300000u
+#define MIN_POLLS         10u         // a wait only times out after this many real polls
+#define RX_POLL_US        500u        // ring check cadence while a command is out
+#define RX_BACKSTOP_US    10000u      // ring check cadence otherwise, IRQ or not
+
+enum { U_MORE = 0, U_WAIT };
+
+static uint32_t now_of(const RadioBus *b) { return b->ops->now_us(b->ctx); }
+static bool after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
+
+void bt_ctl_init(BtCtl *c, const uint8_t *patch, uint32_t patch_len) {
+    memset(c, 0, sizeof *c);
+    c->patch = patch;
+    c->patch_len = patch_len;
+}
+
+static void go(BtCtl *c, uint8_t step, uint32_t now) {
+    c->step = step;
+    c->sub = 0;
+    c->polls = 0;
+    c->t_step_us = now;
+}
+
+static void fail(BtCtl *c, uint8_t err, uint16_t detail) {
+    c->error = err;
+    c->error_step = c->step;
+    c->error_detail = detail;
+    c->state = BT_STATE_ERROR;
+}
+
+static bool bus_fail(BtCtl *c, int r) {
+    if (r >= 0) return false;
+    fail(c, BT_E_BUS, (uint16_t)((c->sub << 8) | (uint8_t)-r));
+    return true;
+}
+
+void bt_ctl_start(BtCtl *c, uint32_t now) {
+    c->boots++;
+    c->state = BT_STATE_BOOTING;
+    c->t0_us = now;
+    c->rx_pending = false;
+    BT_DIAG(c->patch_ms = c->start_ms = c->fw_ready_ms = c->hci_ms = 0;)
+    bt_hci_start(&c->hci, (const uint8_t[6]){ 0 });   // no stale controller facts while booting
+    c->hci.state = BT_HCI_IDLE;
+    BT_DIAG(c->total_ms = 0;)
+    go(c, BT_STEP_CHECK, now);
+}
+
+void bt_ctl_stop(BtCtl *c) {
+    c->state = BT_STATE_OFF;
+    c->step = BT_STEP_NONE;
+}
+
+// ---- patch (research_bus.md 6.2) ----
+
+static uint32_t rd_be16(const uint8_t *p) { return ((uint32_t)p[0] << 8) | p[1]; }
+
+// Moves the cursor to the next data byte, taking type 4 records on the way.
+// Returns 1 at data, 0 at the terminating record, -1 on a malformed patch.
+static int patch_seek(BtCtl *c) {
+    const uint8_t *pt = c->patch;
+    for (;;) {
+        uint32_t off = c->patch_off;
+        if (off + 4u > c->patch_len) return -1;
+        uint8_t cnt = pt[off], type = pt[off + 3];
+        if (cnt == 0) return 0;
+        if (off + 4u + cnt > c->patch_len) return -1;
+        if (type == 4 && cnt >= 2) {
+            c->upper = (uint16_t)rd_be16(pt + off + 4);
+        } else if (type != 0) {
+            return -1;
+        } else if (c->rec_done < cnt) {
+            return 1;
+        }
+        c->patch_off = (uint16_t)(off + 4u + cnt);
+        c->rec_done = 0;
+    }
+}
+
+static uint32_t patch_addr(const BtCtl *c) {
+    const uint8_t *r = c->patch + c->patch_off;
+    return PATCH_BASE + ((uint32_t)c->upper << 16) + rd_be16(r + 1) + c->rec_done;
+}
+
+// Validates the whole patch and leaves the cursor on the first record.
+static bool patch_check(BtCtl *c) {
+    if (!c->patch || c->patch_len < 3) return false;
+    uint32_t vlen = c->patch[0];
+    if (vlen == 0 || 1u + vlen + 1u > c->patch_len || c->patch[vlen] != 0) return false;
+    uint16_t first = (uint16_t)(1u + vlen + 1u);
+    c->patch_off = first;
+    c->rec_done = 0;
+    int r;
+    while ((r = patch_seek(c)) == 1) c->rec_done = c->patch[c->patch_off];
+    c->patch_off = first;
+    c->rec_done = 0;
+    c->upper = 0;
+    return r == 0;
+}
+
+// One write of at most 64 bytes: a contiguous run of record bytes, 4-byte aligned in start
+// and length by merging the neighbouring chip bytes (read-modify-write), never crossing 4 KB.
+static int patch_unit(BtCtl *c, uint8_t *buf, RadioBus *b, bool *done) {
+    int r = patch_seek(c);
+    if (r <= 0) {
+        *done = r == 0;
+        return r == 0 ? RADIO_OK : RADIO_ERR_FRAME;
+    }
+    uint32_t a = patch_addr(c), base = a & ~3u, n = a & 3u;
+    uint32_t lim = 0x1000u - (base & 0xFFFu);
+    if (lim > RADIO_F1_MAX) lim = RADIO_F1_MAX;
+    if (n) {
+        r = radio_bp_read(b, base, buf, 4);
+        if (r < 0) return r;
+    }
+    uint32_t expect = a;
+    while (n < lim) {
+        r = patch_seek(c);
+        if (r < 0) return RADIO_ERR_FRAME;
+        if (r == 0 || patch_addr(c) != expect) break;
+        uint32_t cnt = c->patch[c->patch_off], take = cnt - c->rec_done;
+        if (take > lim - n) take = lim - n;
+        memcpy(buf + n, c->patch + c->patch_off + 4u + c->rec_done, take);
+        n += take;
+        expect += take;
+        c->rec_done = (uint8_t)(c->rec_done + take);
+    }
+    if (n & 3u) {
+        uint32_t w = 0;
+        r = radio_bp_read32(b, base + (n & ~3u), &w);
+        if (r < 0) return r;
+        memcpy(buf + n, (const uint8_t *)&w + (n & 3u), 4u - (n & 3u));
+        n = (n + 3u) & ~3u;
+    }
+    *done = false;
+    return radio_bp_write(b, base, buf, n);
+}
+
+// ---- HCI over the ring ----
+
+static void snoop(BtCtl *c, uint8_t dir, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now) {
+    if (c->snoop) c->snoop(dir, type, p, n, now);
+}
+
+// Receives and dispatches at most one packet. Returns a bus error or 0/1 packets.
+static int rx_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
+    RadioBus *b = svc->bus;
+    int r;
+    if (svc->bt_irq) {
+        uint32_t v = 0;
+        svc->bt_irq = false;
+        BT_DIAG(c->irq_wakes++;)
+        r = radio_bp_read32(b, BT_REG_SDIO_INT, &v);
+        if (r >= 0 && (v & BT_SDIO_INT_FC)) r = radio_bp_write32(b, BT_REG_SDIO_INT, BT_SDIO_INT_FC);
+        if (r < 0) return r;
+    }
+    uint8_t type = 0;
+    uint16_t n = 0;
+    r = bt_ring_recv(&c->ring, b, radio_pkt, RADIO_PKT_BYTES, &type, &n);
+    c->rx_pending = r == 1;
+    c->next_check_us = now + (c->hci.waiting ? RX_POLL_US : RX_BACKSTOP_US);
+    if (r != 1) return r;
+    const uint8_t *p = radio_pkt + BT_RING_REC_HDR;
+    snoop(c, 1, type, p, n, now);
+    if (type == BT_PKT_EVT) bt_hci_event(&c->hci, p, n);
+    return 1;
+}
+
+static int hci_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
+    RadioBus *b = svc->bus;
+    BtHci *h = &c->hci;
+    uint16_t n = bt_hci_next(h, radio_pkt + BT_RING_REC_HDR);
+    if (n) {
+        int r = bt_ring_send(&c->ring, b, BT_PKT_CMD, radio_pkt + BT_RING_REC_HDR, n, radio_pkt);
+        if (r == RADIO_ERR_BUSY) return U_WAIT;
+        if (r < 0) {
+            if (r == RADIO_ERR_FRAME) fail(c, BT_E_RING, c->ring.faults);
+            else bus_fail(c, r);
+            return U_WAIT;
+        }
+        snoop(c, 0, BT_PKT_CMD, radio_pkt + BT_RING_REC_HDR, n, now);
+        bt_hci_sent(h);
+        c->deadline_us = now + BT_HCI_TIMEOUT_US;
+        c->polls = 0;
+        c->next_check_us = now + RX_POLL_US / 4u;
+        return U_MORE;
+    }
+    if (!h->waiting) return U_WAIT;
+    if (!svc->bt_irq && !c->rx_pending && !after(now, c->next_check_us)) return U_WAIT;
+    int r = rx_unit(c, svc, now);
+    c->polls++;
+    if (r < 0) {
+        if (r == RADIO_ERR_FRAME) fail(c, BT_E_RING, c->ring.faults);
+        else bus_fail(c, r);
+        return U_WAIT;
+    }
+    if (h->waiting && after(now, c->deadline_us) && c->polls >= MIN_POLLS)
+        fail(c, BT_E_HCI_TIMEOUT, h->opcode);
+    return r == 1 ? U_MORE : U_WAIT;
+}
+
+// ---- bring-up ----
+
+static bool wait_poll(BtCtl *c, uint32_t now, uint32_t period_us) {
+    if (!after(now, c->t_step_us + period_us)) return false;
+    c->t_step_us = now;
+    c->polls++;
+    return true;
+}
+
+static void go_ready(BtCtl *c, uint32_t now, uint32_t boot_ms) {
+    c->state = BT_STATE_READY;
+    c->step = BT_STEP_READY;
+    c->readies++;
+#ifdef DSPI_RADIO_BENCH
+    uint32_t ms = (now - c->t0_us) / 1000u;
+    c->start_ms = (uint16_t)(ms > 0xFFFFu ? 0xFFFFu : ms);
+    if (c->start_ms > c->start_ms_worst) c->start_ms_worst = c->start_ms;
+    c->total_ms = boot_ms + ms;
+#else
+    (void)boot_ms;
+#endif
+    c->next_check_us = now;
+}
+
+static int boot_unit(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms, uint32_t now) {
+    RadioBus *b = svc->bus;
+    uint32_t v = 0;
+    bool done = false;
+    int r;
+    switch (c->step) {
+    case BT_STEP_CHECK:
+        if (!c->patch || !c->patch_len) {
+            fail(c, BT_E_NO_PATCH, 0);
+            return U_WAIT;
+        }
+        if (!patch_check(c)) {
+            fail(c, BT_E_PATCH_FORMAT, 0);
+            return U_WAIT;
+        }
+        go(c, BT_STEP_IRQ, now);
+        return U_MORE;
+
+    case BT_STEP_IRQ:
+        // Host mask down to the Bluetooth bit alone: with the Wi-Fi mailbox bits (0xF0) left
+        // in, the F1 interrupt stays asserted and the line never drops.
+        if (c->sub == 0) r = radio_bp_write32(b, BT_REG_SDIO_INTMASK, BT_SDIO_INT_FC);
+        else r = radio_reg_write(b, RADIO_FN_BUS, RADIO_F0_INT_ENABLE, 2, F0_INT_ENABLE_BT);
+        if (bus_fail(c, r)) return U_WAIT;
+        if (++c->sub < 2) return U_MORE;
+        go(c, BT_STEP_WAKE, now);
+        return U_MORE;
+
+    case BT_STEP_WAKE:
+        if (c->sub == 0) {
+            if (bus_fail(c, radio_bp_write32(b, BT_PWRUP_WAKE_REG, BT_PWRUP_WAKE))) return U_WAIT;
+            c->sub = 1;
+            c->t_step_us = now;
+            return U_WAIT;
+        }
+        if (!after(now, c->t_step_us + WAKE_WAIT_US)) return U_WAIT;
+        go(c, BT_STEP_PATCH, now);
+        return U_MORE;
+
+    case BT_STEP_PATCH:
+        r = patch_unit(c, radio_pkt, b, &done);
+        if (r == RADIO_ERR_FRAME) {
+            fail(c, BT_E_PATCH_FORMAT, c->patch_off);
+            return U_WAIT;
+        }
+        if (bus_fail(c, r)) return U_WAIT;
+        if (done) {
+            BT_DIAG(uint32_t ms = (now - c->t_step_us) / 1000u;)
+            BT_DIAG(c->patch_ms = (uint16_t)(ms > 0xFFFFu ? 0xFFFFu : ms);)
+            go(c, BT_STEP_FW_READY, now);
+            c->deadline_us = now + FW_TIMEOUT_US;
+            c->t_step_us = now + FW_SETTLE_US - 1000u;
+        }
+        return U_MORE;
+
+    case BT_STEP_FW_READY:
+        if (!wait_poll(c, now, 1000u)) return U_WAIT;
+        if (bus_fail(c, radio_bp_read32(b, BT_REG_CTRL, &v))) return U_WAIT;
+        if (v & BT_CTRL_FW_READY) {
+            BT_DIAG(c->fw_ready_ms = (uint16_t)((now - c->deadline_us + FW_TIMEOUT_US) / 1000u);)
+            go(c, BT_STEP_RING, now);
+            return U_MORE;
+        }
+        if (after(now, c->deadline_us) && c->polls >= MIN_POLLS) fail(c, BT_E_FW_TIMEOUT, (uint16_t)(v >> 16));
+        return U_WAIT;
+
+    case BT_STEP_RING:
+        if (c->sub == 0) {
+            if (bus_fail(c, radio_bp_read32(b, BT_REG_RING_BASE, &v))) return U_WAIT;
+            if (v == 0 || (v & 3u)) {
+                fail(c, BT_E_NO_RING, (uint16_t)v);
+                return U_WAIT;
+            }
+            c->ring.base = v;
+            c->sub = 1;
+            return U_MORE;
+        }
+        if (bus_fail(c, bt_ring_reset(&c->ring, b, c->ring.base))) return U_WAIT;
+        go(c, BT_STEP_AWAKE, now - 1000u);
+        c->deadline_us = now + AWAKE_TIMEOUT_US;
+        return U_MORE;
+
+    case BT_STEP_AWAKE:
+        if (!wait_poll(c, now, 1000u)) return U_WAIT;
+        if (bus_fail(c, radio_bp_read32(b, BT_REG_CTRL, &v))) return U_WAIT;
+        if (v & BT_CTRL_AWAKE) {
+            go(c, BT_STEP_HOST_READY, now);
+            return U_MORE;
+        }
+        if (after(now, c->deadline_us) && c->polls >= MIN_POLLS) fail(c, BT_E_AWAKE_TIMEOUT, (uint16_t)v);
+        return U_WAIT;
+
+    case BT_STEP_HOST_READY:
+        // SDK order: software ready, one doorbell, then wake held for every later access.
+        if (c->sub == 0) r = bt_ring_host_ctrl(&c->ring, b, BT_HOST_SW_READY, 0);
+        else if (c->sub == 1) r = bt_ring_doorbell(&c->ring, b);
+        else r = bt_ring_host_ctrl(&c->ring, b, BT_HOST_WAKE, 0);
+        if (bus_fail(c, r)) return U_WAIT;
+        if (++c->sub < 3) return U_MORE;
+        go(c, BT_STEP_HCI, now);
+        bt_hci_start(&c->hci, mac);
+        return U_MORE;
+
+    case BT_STEP_HCI:
+        r = hci_unit(c, svc, now);
+        if (c->state != BT_STATE_BOOTING) return U_WAIT;
+        if (c->hci.state == BT_HCI_FAILED) {
+            fail(c, BT_E_HCI, (uint16_t)((c->hci.error << 8) | c->hci.hci_status));
+            return U_WAIT;
+        }
+        if (c->hci.state == BT_HCI_READY) {
+            BT_DIAG(c->hci_ms = (uint16_t)((now - c->t_step_us) / 1000u);)
+            go_ready(c, now, boot_ms);
+            return U_WAIT;
+        }
+        return r;
+
+    default:
+        return U_WAIT;
+    }
+}
+
+void bt_ctl_poll(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms) {
+    RadioBus *b = svc->bus;
+    if (c->state != BT_STATE_BOOTING && c->state != BT_STATE_READY) return;
+    if (svc->quiesced || svc->rx_phase != RADIO_RX_IDLE || b->state != RADIO_BUS_IDLE ||
+        !radio_ioctl_idle(svc) || radio_svc_pause_running(svc))
+        return;
+    uint32_t t0 = now_of(b);
+    if (c->state == BT_STATE_READY) {
+        // Steady state: drain what the controller sends. Nothing is sent in Phase 1.
+        if (!svc->bt_irq && !c->rx_pending && !after(t0, c->next_check_us)) return;
+        BT_DIAG(c->slices++;)
+        int r = rx_unit(c, svc, t0);
+        if (r < 0 && r != RADIO_ERR_FRAME) c->bus_errors++;
+    } else {
+        BT_DIAG(c->slices++;)
+        for (;;) {
+            int u = boot_unit(c, svc, mac, boot_ms, now_of(b));
+            if (c->state != BT_STATE_BOOTING || u == U_WAIT) break;
+            if (now_of(b) - t0 >= SLICE_US) break;
+        }
+    }
+#ifdef DSPI_RADIO_BENCH
+    uint32_t dt = now_of(b) - t0;
+    if (dt > c->worst_us) c->worst_us = dt;
+#endif
+}

@@ -9,7 +9,7 @@ import struct
 import time
 
 from ..framework import Skip, test
-from ..helpers import (INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, TYPE_I2S, TYPE_PWM, expect_stall,
+from ..helpers import (INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, PIN_FN_RADIO, TYPE_I2S, TYPE_PWM, expect_stall,
                        has_command, input_blocks, pin_claims, push_bulk, reached, read_bulk, require_paged,
                        restore_input_blocks, settle, spdif_rx_config, try_set)
 
@@ -77,11 +77,11 @@ def pin_state_and_claims_shapes(dev, profile, chk):
     chk.eq(st["claims"], len(claims), "claim count matches PIN_CLAIMS")
     chk.eq([c[0] for c in claims], sorted(c[0] for c in claims), "entries sorted by GPIO")
     for g, fn, idx, state, role, cs_type in claims:
-        chk.in_range(fn, 1, PIN_FN_PWM_OUT, f"GPIO {g} function ID")
+        chk.in_range(fn, 1, PIN_FN_RADIO, f"GPIO {g} function ID")
         chk.ne(fn, 2, f"GPIO {g}: function 2 is retired")
         chk.member(state, (0, 1), f"GPIO {g} claim state")
         chk.ok(cs_type == 0 or fn == 12, f"GPIO {g}: CS type only on CS claims")
-        chk.ok(role <= 1, f"GPIO {g} role")
+        chk.ok(role <= (3 if fn == PIN_FN_RADIO else 1), f"GPIO {g} role")
 
 
 @test("paged_pins")

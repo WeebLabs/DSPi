@@ -430,7 +430,7 @@ Pin moves are RAM only. They persist when they are saved with the IO configurati
 
 ## 5. Page map
 
-The page map is generated from the firmware's page table. Pages `0x0D` to `0x7F` are free for future subsystems, `0x80` to `0xDF` and `0xF1` to `0xFF` are reserved, and `0xE0` to `0xEF` are kept for private use by forks and ports and are never allocated upstream.
+The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F` are free for future subsystems, `0x80` to `0xDF` and `0xF1` to `0xFF` are reserved, and `0xE0` to `0xEF` are kept for private use by forks and ports and are never allocated upstream.
 
 <!-- VC:BEGIN PAGES -->
 
@@ -448,7 +448,8 @@ The page map is generated from the firmware's page table. Pages `0x0D` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0xF0 | `DIAG` | 1 | 21 | Bench and diagnostic commands with no stability promise |
+| 0x0D | `RADIO` | 1 | 14 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0xF0 | `DIAG` | 1 | 27 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -1982,6 +1983,80 @@ Spec: `Features/master_clock_spec.md`.
 
 ---
 
+## 17a. RADIO (0x0D)
+
+The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds (`DSPI_RADIO`) have this page, so it is absent from `SYS.PAGE_LIST` everywhere else. Phase 0 reports radio state and bus health only. It carries no audio.
+
+<!-- VC:BEGIN RADIO -->
+
+| Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
+|---|---|---|---|---|---|---|---|
+| 0x10 | `STATUS` | G | none | 32 | - |  | u8 state, error, failing step, step; u32 boot ms; u16 chip id; u8 rev, flags; u8[6] MAC; u16 boots, ups, failure detail (position << 8 \| -bus result); i32 ioctl status; u32 ms up (build: `DSPI_RADIO` only) |
+| 0x11 | `FW_VERSION` | G | none | 80 | - |  | Radio firmware 'ver' string, NUL padded (build: `DSPI_RADIO` only) |
+| 0x12 | `BUS_STATS` | G | none | 52 | - |  | u32 x13: transfers, F2 in, F2 out, status errors, credit stalls, worst poll us, worst boot step us, discards, ioctl timeouts, worst and best boot ms, events, frame errors (build: `DSPI_RADIO` only) |
+| 0x13 | `RESTART` | S0 | none | - | 0 | USB_ONLY, RESTART | Power-cycle the radio and boot it again (build: `DSPI_RADIO` only) |
+| 0x20 | `WIFI_SSID` | G, S | none | 33 | 1-32 | SET_USB_ONLY | GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT (build: `DSPI_RADIO` only) |
+| 0x21 | `WIFI_PASSPHRASE` | S | index | - | 1-32 | USB_ONLY | SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK (build: `DSPI_RADIO` only) |
+| 0x22 | `WIFI_COUNTRY` | G, S | none | 6 | 2 | DEFERRED, FLASH, RESTART | GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio (build: `DSPI_RADIO` only) |
+| 0x23 | `WIFI_COMMIT` | S | none | - | 1 | SET_USB_ONLY, DEFERRED, FLASH | SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join (build: `DSPI_RADIO` only) |
+| 0x24 | `WIFI_FORGET` | S | none | - | 1 | SET_USB_ONLY, DEFERRED, FLASH | SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds) (build: `DSPI_RADIO` only) |
+| 0x25 | `WIFI_STATUS` | G | none | 40 | - |  | u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason (build: `DSPI_RADIO` only) |
+| 0x26 | `WIFI_ENABLE` | G, S | none | 1 | 1 | DEFERRED, FLASH | u8 0 or 1: join the stored network (build: `DSPI_RADIO` only) |
+| 0x27 | `WIFI_SCAN` | G, S | none | 16 | 1-33 |  | GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results (build: `DSPI_RADIO` only) |
+| 0x28 | `WIFI_SCAN_RESULTS` | G | index | var | - |  | wValue first entry: u8 total, first, count (up to 5), entry size 44; then entries: u8 SSID length, SSID[32], BSSID[6], channel; i8 RSSI; u8 security flags, cipher flags, times heard (build: `DSPI_RADIO` only) |
+| 0x50 | `BT_STATUS` | G | none | 92 | - |  | u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, manufacturer, LMP subver, ACL len, ACL num, LE len; u8 LE num, SCO len; u16 SCO num; u8[8] features, LE features; u16 patch ms, start ms; u32 power-on to ready ms; u16 HW errors, ring faults, starts, readies, failure detail, opcode; u32 events, commands, ring base; u16 worst start ms, ring drops; u32 worst poll us; u16 patch end to firmware ready ms, HCI init ms, interrupt wakes, bus errors. Timing fields are zero outside bench builds (build: `DSPI_RADIO` only) |
+
+<!-- VC:END RADIO -->
+
+`RADIO.STATUS` (32 bytes).
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | State: 0 off, 1 booting, 2 up, 3 error |
+| 1 | u8 | Error code of the last failure, 0 none |
+| 2 | u8 | Boot step the error happened in |
+| 3 | u8 | Current boot step (`UP` once running) |
+| 4 | u32 | Duration of the last successful boot, ms |
+| 8 | u16 | Chip ID (43439) |
+| 10 | u8 | Chip revision |
+| 11 | u8 | Flags: bit 0 bench build, bit 1 LED lit |
+| 12 | u8[6] | Radio MAC address |
+| 18 | u16 | Boot attempts since power-on |
+| 20 | u16 | Successful boots since power-on |
+| 22 | u16 | Failure detail: script position in the high byte, negated bus or ioctl result in the low byte (16 = wrong value read), 0 none |
+| 24 | i32 | Status of the last failed radio ioctl, 0 none |
+| 28 | u32 | Time since the radio came up, ms, 0 unless up |
+
+`RADIO.FW_VERSION` returns the radio firmware's NUL-terminated version string (80 bytes). `RADIO.BUS_STATS` returns 13 u32 counters: bus transfers, F2 frames in, F2 frames out, status-word errors, credit stalls, worst main-loop radio poll (us), worst boot step (us), discarded frames, ioctl timeouts, worst and best boot time (ms), radio events, and SDPCM or CDC framing errors (zero in normal operation). `RADIO.RESTART` powers the radio off and boots it again. Error and step codes: `firmware/DSPi/radio/radio_boot.h`. Design: `current_architecture.md`, "Wireless (radio) subsystem".
+
+**Wi-Fi (Phase 2).** A host stores one network in three steps, all over USB: `WIFI_SSID` SET, then `WIFI_PASSPHRASE` SET with `wValue` 0 for bytes 0 to 31 and, for a longer key, `wValue` 1 for bytes 32 to 63, then `WIFI_COMMIT` SET with the security byte. The first two open a stage that is wiped if no commit follows within 10 s. While a stage or a queued settings write is open, a new stage is refused with `VC_ERR_BUSY`. A commit with nothing staged is `VC_ERR_STATE`. A commit whose settings are unusable is `VC_ERR_VALUE`: a passphrase outside 8 to 63 printable ASCII bytes (64 hex digits are taken as a PMK), WPA3-only with a PMK, or no SSID. Security 0 (auto) becomes WPA2 with a key and open without one. No command returns the passphrase. `WIFI_PASSPHRASE` has no GET, and its SET and the SETs of `WIFI_SSID`, `WIFI_COMMIT` and `WIFI_FORGET` are refused off USB. `WIFI_COUNTRY`, `WIFI_ENABLE`, `WIFI_FORGET` and the commit are written to the radio settings sector by the main loop. `WIFI_STATUS` byte 3 bit 2 stays set until that write has landed. A country change restarts the radio. A code the radio refuses falls back to `XX` and sets `WIFI_COUNTRY` flags bit 0. `STORE.FACTORY_RESET` keeps the network and turns wireless control off. `WIFI_FORGET` scope 1 returns every radio setting to defaults. Radio builds push `NOTIFY_EVT_RADIO` (0x12) on every Wi-Fi state or reason change.
+
+`RADIO.WIFI_STATUS` (40 bytes). States: 0 off, 1 waiting for the radio, 2 joining, 3 joined, 4 waiting to retry, 5 failed (retries stopped). Reasons: 0 none, 1 not found, 2 authentication failed (three handshake failures in a row), 3 one handshake failure, 4 join failed, 5 timeout, 6 link lost, 7 the radio refused a join ioctl, 8 unusable settings, 9 the radio restarted.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | State |
+| 1 | u8 | Reason |
+| 2 | u8 | Stored security (1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3) |
+| 3 | u8 | Flags: 1 network stored, 2 Wi-Fi enabled, 4 settings write queued, 8 stage open, 0x10 key stored, 0x20 join held |
+| 4 | i8 | RSSI in dBm (joined) |
+| 5 | u8 | Channel (joined) |
+| 6 | u8[6] | BSSID (joined) |
+| 12 | u16 | Attempts since the settings changed |
+| 14 | u16 | Joins |
+| 16 | u16 | Link losses |
+| 18 | u8 | Authentication failures in a row |
+| 19 | u8 | Join script position, bit 7 while its ioctl is out |
+| 20 | u32 | Last attempt start to joined, ms |
+| 24 | i32 | Status of the last failing ioctl or event |
+| 28 | u32 | Time in the current state, ms |
+| 32 | u32 | Time to the next attempt, ms (waiting to retry) |
+| 36 | u8 | Last event type |
+| 37 | u8 | Last event status |
+| 38 | u16 | Last event reason |
+
+---
+
 ## 18. DIAG (0xF0)
 
 Bench and diagnostic commands with no stability promise. Release firmware builds none of them, so the whole page is absent from `SYS.PAGE_LIST`. Each command exists only in the bench build whose option enables it.
@@ -2011,6 +2086,12 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x63 | `DTS_PROF_INFO` | G | index | 64 | - |  | wValue 0 live, 1 bench copy: u32 stages, clk_sys Hz, XIP acc/hit x3, meter us, u64 bench cycles, u32 frames, min sum, u64 handler cycles, u32 handler count (build: `DSPI_AC3_BENCH` only) |
 | 0x64 | `DTS_PROF_RESET` | S0 | none | - | 0 |  | Zero the live DTS stage totals (build: `DSPI_AC3_BENCH` only) |
 | 0x65 | `DTS_PROF_IRQ` | G | index | 8 | - |  | Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows (build: `DSPI_AC3_BENCH` only) |
+| 0x70 | `RADIO_BUS_PAUSE` | G, S | none | 28 | 3 |  | SET u8 fn (1 F1, 2 F2), u16 hold ms: one stalled read across passes. GET u8 state, fn, u16 ms, u32 runs, mismatches, pattern fails, errors, held us, quiesced (build: `DSPI_RADIO_BENCH` only) |
+| 0x71 | `RADIO_UPLOAD_VERIFY` | G, S0 | none | 20 | 0 | USB_ONLY, RESTART | SET restarts the radio with a chip RAM readback. GET u8 state, match, u16 0, u32 blob CRC, read CRC, first mismatch, bytes (build: `DSPI_RADIO_BENCH` only) |
+| 0x72 | `BT_SNOOP_READ` | G | byte offset | var | - |  | HCI capture since the last radio restart from byte offset wValue: u16 bytes logged, records dropped, then up to 192 log bytes (format: radio/bt_snoop.h) (build: `DSPI_RADIO_BENCH` only) |
+| 0x74 | `USB_HEALTH` | G | none | 52 | - |  | u32 SETUPs queued, EP0 stages done; u16 bus resets, unplugs, suspends, resumes, mounts, unmounts; u8[8] last SETUP; u32 ms since it (0xFFFFFFFF none); u8 flags (1 mounted, 2 suspended, 4 ready), previous reset (0 power-on, 1 watchdog timeout, 2 software); u16 control requests the stack processed (low 16 bits); u32[4] previous boot's copy (build: `DSPI_RADIO_BENCH` only) |
+| 0x75 | `RADIO_CTRL_ENABLE` | G, S | none | 1 | 1 | USB_ONLY, DEFERRED, FLASH | u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write (build: `DSPI_RADIO_BENCH` only) |
+| 0x76 | `RADIO_POLL_PEAKS` | G, S0 | none | 56 | 0 |  | u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0. SET clears (build: `DSPI_RADIO_BENCH` only) |
 
 <!-- VC:END DIAG -->
 
@@ -2348,8 +2429,11 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | BAND_BYPASS | [`FILTER.BAND_BYPASS`](#11-filter-0x06) | `0x0611` |  |
 | BINDING | [`CS.BINDING`](#15-cs-0x0a) | `0x0A20` |  |
 | BINDING_PIN_AVAIL | [`CS.BINDING_PIN_AVAIL`](#15-cs-0x0a) | `0x0A22` |  |
+| BT_SNOOP_READ | [`DIAG.BT_SNOOP_READ`](#18-diag-0xf0) | `0xF072` | `DSPI_RADIO_BENCH` |
+| BT_STATUS | [`RADIO.BT_STATUS`](#17a-radio-0x0d) | `0x0D50` | `DSPI_RADIO` |
 | BUFFER_STATS | [`SYS.BUFFER_STATS`](#6-sys-0x01) | `0x0142` |  |
 | BUILD_INFO | [`SYS.BUILD_INFO`](#6-sys-0x01) | `0x0122` |  |
+| BUS_STATS | [`RADIO.BUS_STATS`](#17a-radio-0x0d) | `0x0D12` | `DSPI_RADIO` |
 | CAPS | [`CS.CAPS`](#15-cs-0x0a) | `0x0A10` |  |
 | CHANNEL_DELAY | [`ROUTE.CHANNEL_DELAY`](#10-route-0x05) | `0x0530` |  |
 | CHANNEL_NAME | [`ROUTE.CHANNEL_NAME`](#10-route-0x05) | `0x0531` |  |
@@ -2384,6 +2468,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | EQ_PROF_RESET_MIN | [`DIAG.EQ_PROF_RESET_MIN`](#18-diag-0xf0) | `0xF041` | `DSPI_EQ_PROF` |
 | EXT_STATUS | [`CS.EXT_STATUS`](#15-cs-0x0a) | `0x0A13` |  |
 | FACTORY_RESET | [`STORE.FACTORY_RESET`](#7-store-0x02) | `0x0230` |  |
+| FW_VERSION | [`RADIO.FW_VERSION`](#17a-radio-0x0d) | `0x0D11` | `DSPI_RADIO` |
 | GROUP | [`CS.GROUP`](#15-cs-0x0a) | `0x0A40` |  |
 | I2C_CONFIG | [`XPORT.I2C_CONFIG`](#16-xport-0x0b) | `0x0B11` |  |
 | I2C_PIN_AVAIL | [`XPORT.I2C_PIN_AVAIL`](#16-xport-0x0b) | `0x0B14` |  |
@@ -2478,6 +2563,11 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | PSYBASS_ORIGINAL | [`FX.PSYBASS_ORIGINAL`](#13-fx-0x08) | `0x0845` |  |
 | PWM_LEVEL | [`OUTPUT.PWM_LEVEL`](#9-output-0x04) | `0x0415` |  |
 | PWM_PIN_AVAIL | [`OUTPUT.PWM_PIN_AVAIL`](#9-output-0x04) | `0x0414` |  |
+| RADIO_BUS_PAUSE | [`DIAG.RADIO_BUS_PAUSE`](#18-diag-0xf0) | `0xF070` | `DSPI_RADIO_BENCH` |
+| RADIO_CTRL_ENABLE | [`DIAG.RADIO_CTRL_ENABLE`](#18-diag-0xf0) | `0xF075` | `DSPI_RADIO_BENCH` |
+| RADIO_POLL_PEAKS | [`DIAG.RADIO_POLL_PEAKS`](#18-diag-0xf0) | `0xF076` | `DSPI_RADIO_BENCH` |
+| RADIO_UPLOAD_VERIFY | [`DIAG.RADIO_UPLOAD_VERIFY`](#18-diag-0xf0) | `0xF071` | `DSPI_RADIO_BENCH` |
+| RESTART | [`RADIO.RESTART`](#17a-radio-0x0d) | `0x0D13` | `DSPI_RADIO` |
 | REVERT | [`CS.REVERT`](#15-cs-0x0a) | `0x0A19` |  |
 | RTA_BANDS | [`MEAS.RTA_BANDS`](#14-meas-0x09) | `0x0923` |  |
 | RTA_BANDS_ALL | [`MEAS.RTA_BANDS_ALL`](#14-meas-0x09) | `0x0926` |  |
@@ -2526,6 +2616,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | STATUS | [`INPUT.STATUS`](#8-input-0x03) | `0x0311` |  |
 | STATUS | [`CS.STATUS`](#15-cs-0x0a) | `0x0A12` |  |
 | STATUS | [`XPORT.STATUS`](#16-xport-0x0b) | `0x0B12` |  |
+| STATUS | [`RADIO.STATUS`](#17a-radio-0x0d) | `0x0D10` | `DSPI_RADIO` |
 | SUBHARM_BOOST | [`FX.SUBHARM_BOOST`](#13-fx-0x08) | `0x0824` |  |
 | SUBHARM_CEILING | [`FX.SUBHARM_CEILING`](#13-fx-0x08) | `0x0829` |  |
 | SUBHARM_DEPTH | [`FX.SUBHARM_DEPTH`](#13-fx-0x08) | `0x0827` |  |
@@ -2581,8 +2672,18 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | UPMIX_SUR_LPF | [`FX.UPMIX_SUR_LPF`](#13-fx-0x08) | `0x089B` | RP2350 only |
 | UPMIX_THRESHOLD | [`FX.UPMIX_THRESHOLD`](#13-fx-0x08) | `0x0895` | RP2350 only |
 | USB_AUDIO_STATUS | [`SYS.USB_AUDIO_STATUS`](#6-sys-0x01) | `0x0141` |  |
+| USB_HEALTH | [`DIAG.USB_HEALTH`](#18-diag-0xf0) | `0xF074` | `DSPI_RADIO_BENCH` |
 | USER_MUTE | [`ROUTE.USER_MUTE`](#10-route-0x05) | `0x0561` |  |
 | USER_VOLUME | [`ROUTE.USER_VOLUME`](#10-route-0x05) | `0x0560` |  |
+| WIFI_COMMIT | [`RADIO.WIFI_COMMIT`](#17a-radio-0x0d) | `0x0D23` | `DSPI_RADIO` |
+| WIFI_COUNTRY | [`RADIO.WIFI_COUNTRY`](#17a-radio-0x0d) | `0x0D22` | `DSPI_RADIO` |
+| WIFI_ENABLE | [`RADIO.WIFI_ENABLE`](#17a-radio-0x0d) | `0x0D26` | `DSPI_RADIO` |
+| WIFI_FORGET | [`RADIO.WIFI_FORGET`](#17a-radio-0x0d) | `0x0D24` | `DSPI_RADIO` |
+| WIFI_PASSPHRASE | [`RADIO.WIFI_PASSPHRASE`](#17a-radio-0x0d) | `0x0D21` | `DSPI_RADIO` |
+| WIFI_SCAN | [`RADIO.WIFI_SCAN`](#17a-radio-0x0d) | `0x0D27` | `DSPI_RADIO` |
+| WIFI_SCAN_RESULTS | [`RADIO.WIFI_SCAN_RESULTS`](#17a-radio-0x0d) | `0x0D28` | `DSPI_RADIO` |
+| WIFI_SSID | [`RADIO.WIFI_SSID`](#17a-radio-0x0d) | `0x0D20` | `DSPI_RADIO` |
+| WIFI_STATUS | [`RADIO.WIFI_STATUS`](#17a-radio-0x0d) | `0x0D25` | `DSPI_RADIO` |
 | WIRECAP_ARM | [`DIAG.WIRECAP_ARM`](#18-diag-0xf0) | `0xF050` | `DSPI_WIRECAP` |
 | WIRECAP_CLKGEN | [`DIAG.WIRECAP_CLKGEN`](#18-diag-0xf0) | `0xF053` | `DSPI_WIRECAP` |
 | WIRECAP_CLKGEN_GLITCH | [`DIAG.WIRECAP_CLKGEN_GLITCH`](#18-diag-0xf0) | `0xF054` | `DSPI_WIRECAP` |

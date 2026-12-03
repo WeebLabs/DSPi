@@ -27,6 +27,9 @@
  * into slot 0.
  */
 
+#ifdef DSPI_RADIO
+#include "wireless.h"
+#endif
 #include "flash_storage.h"
 #include "config.h"
 #include "audio_input.h"
@@ -2068,6 +2071,9 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     // lockout (it waits for an in-progress pump run, which a parked Core 1 never ends).
     audio_pwm_flash_silence();
     if (do_lockout) multicore_lockout_start_blocking();
+#ifdef DSPI_RADIO
+    wireless_flash_quiesce();   // a radio DMA may be reading the blob from flash
+#endif
 
     // Selective blackout: the stall alarm stays live so every slot keeps
     // playing framed silence for the whole erase/program window.
@@ -2075,6 +2081,9 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     dspi_flash_range_erase(offset, erase_size);
     dspi_flash_range_program(offset, flash_stage_bytes, write_size);
     flash_irq_blackout_end();
+#ifdef DSPI_RADIO
+    wireless_flash_resume();
+#endif
 
     if (do_lockout) multicore_lockout_end_blocking();
     audio_pwm_flash_resume();
@@ -2098,6 +2107,33 @@ static int flash_program_staged(uint32_t offset, size_t len) {
     }
     return 0;
 }
+
+#ifdef DSPI_RADIO
+// Radio settings record (radio/radio_store.h): one sector right below the presets.
+#define RADIO_SECTOR_OFFSET  (PRESET_BASE_OFFSET - FLASH_SECTOR_SIZE)
+_Static_assert(RADIO_SECTOR_OFFSET % FLASH_SECTOR_SIZE == 0 &&
+               RADIO_SECTOR_OFFSET + FLASH_SECTOR_SIZE <= PRESET_BASE_OFFSET,
+               "the radio sector must sit wholly below the preset region");
+// The image end is only known at link time: radio_sector_usable() checks it at run time.
+_Static_assert(RADIO_SECTOR_OFFSET >= PICO_FLASH_SIZE_BYTES / 2,
+               "the radio sector must leave the image at least half the flash");
+_Static_assert(TRANSIENT_RADIO_STAGE_BYTES % FLASH_PAGE_SIZE == 0 &&
+               TRANSIENT_RADIO_STAGE_BYTES <= FLASH_STAGE_BYTES, "radio stage is whole pages of the stage");
+
+bool radio_sector_usable(void) {
+    extern char __flash_binary_end;
+    return (uintptr_t)&__flash_binary_end <= XIP_BASE + RADIO_SECTOR_OFFSET;
+}
+const void *radio_sector_xip(void) { return (const void *)(XIP_BASE + RADIO_SECTOR_OFFSET); }
+
+// Programs the first len bytes of the stage (the caller built the record there) to the
+// radio sector. The caller holds the region as FLASH and brackets this like any flash write.
+int radio_sector_program(size_t len) {
+    if (len > TRANSIENT_RADIO_STAGE_BYTES || !radio_sector_usable()) return -1;
+    memset(flash_stage_bytes + len, 0xFF, TRANSIENT_RADIO_STAGE_BYTES - len);
+    return flash_program_staged(RADIO_SECTOR_OFFSET, TRANSIENT_RADIO_STAGE_BYTES);
+}
+#endif
 
 // Stage `len` bytes of `data` (0xFF-padded) and write them to `offset`.
 static int flash_write_sector(uint32_t offset, const void *data, size_t len) {
@@ -5135,9 +5171,15 @@ uint8_t preset_delete(uint8_t slot) {
 
     // Same treatment as flash_program_staged(): stall bracket, then a blackout
     // that leaves the stall alarm alive through the erase.
+#ifdef DSPI_RADIO
+    wireless_flash_quiesce();
+#endif
     flash_irq_blackout_begin();
     dspi_flash_range_erase(SLOT_SECTOR_OFFSET(slot), SLOT_BYTES);
     flash_irq_blackout_end();
+#ifdef DSPI_RADIO
+    wireless_flash_resume();
+#endif
 
     if (do_lockout) multicore_lockout_end_blocking();
     audio_pwm_flash_resume();
@@ -5720,5 +5762,8 @@ void flash_factory_reset(void) {
     // philosophy as leaving the master-volume ceiling intact).
     dir_ensure();
     apply_output_config_from_mode(NULL, false);
+#ifdef DSPI_RADIO
+    wireless_factory_reset();
+#endif
     notify_end_bulk();
 }

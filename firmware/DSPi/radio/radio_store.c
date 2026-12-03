@@ -1,0 +1,106 @@
+/*
+ * radio_store.c: radio settings record layout, CRC and host-command transforms (SDK-free).
+ */
+#include "radio_store.h"
+#include "radio_boot.h"   // radio_crc32()
+
+#include <stddef.h>
+#include <string.h>
+
+void radio_store_defaults(RadioStoreRec *r) {
+    memset(r, 0, sizeof *r);
+    r->country[0] = 'X';
+    r->country[1] = 'X';
+    r->wifi_enable = 1;
+    radio_store_seal(r);
+}
+
+void radio_store_seal(RadioStoreRec *r) {
+    r->magic = RADIO_STORE_MAGIC;
+    r->version = RADIO_STORE_VERSION;
+    r->size = (uint16_t)sizeof *r;
+    r->crc = radio_crc32(0, (const uint8_t *)r + RADIO_STORE_CRC_FROM, sizeof *r - RADIO_STORE_CRC_FROM);
+}
+
+const RadioStoreRec *radio_store_view(const void *p, uint32_t avail) {
+    const RadioStoreRec *r = p;
+    if (avail < sizeof *r || r->magic != RADIO_STORE_MAGIC || r->version < 1u ||
+        r->size < sizeof *r || r->size > avail)
+        return NULL;
+    uint32_t crc = radio_crc32(0, (const uint8_t *)p + RADIO_STORE_CRC_FROM, r->size - RADIO_STORE_CRC_FROM);
+    return crc == r->crc ? r : NULL;
+}
+
+bool radio_store_load(RadioStoreRec *r, const void *p, uint32_t avail) {
+    const RadioStoreRec *v = radio_store_view(p, avail);
+    if (!v) {
+        radio_store_defaults(r);
+        return false;
+    }
+    memcpy(r, v, sizeof *r);
+    return true;
+}
+
+bool radio_country_ok(const char cc[2]) {
+    return cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z';
+}
+
+bool radio_store_key_part(RadioStoreRec *r, uint8_t half, const uint8_t *p, uint8_t n) {
+    WifiCreds *w = &r->wifi;
+    if (half > 1 || n == 0 || n > 32) return false;
+    if (half == 1 && w->key_len != 32) return false;
+    if (half == 0) memset(w->key, 0, sizeof w->key);
+    memcpy(w->key + half * 32u, p, n);
+    w->key_len = (uint8_t)(half * 32u + n);
+    w->key_kind = WIFI_KEY_PASSPHRASE;
+    return true;
+}
+
+static int hexval(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+uint8_t radio_store_finish(RadioStoreRec *r, uint8_t security, bool key_new) {
+    WifiCreds c = r->wifi;
+    if (security >= WIFI_SEC_COUNT) return WIFI_R_BAD_CONFIG;
+    if (security == WIFI_SEC_OPEN) {
+        c.key_kind = WIFI_KEY_NONE;
+        c.key_len = 0;
+        memset(c.key, 0, sizeof c.key);
+    }
+    if (key_new && c.key_len == WIFI_KEY_MAX) {
+        uint8_t pmk[WIFI_PMK_LEN];
+        for (unsigned i = 0; i < WIFI_PMK_LEN; i++) {
+            int hi = hexval(c.key[2 * i]), lo = hexval(c.key[2 * i + 1]);
+            if (hi < 0 || lo < 0) return WIFI_R_BAD_CONFIG;
+            pmk[i] = (uint8_t)(hi << 4 | lo);
+        }
+        memset(c.key, 0, sizeof c.key);
+        memcpy(c.key, pmk, sizeof pmk);
+        c.key_len = WIFI_PMK_LEN;
+        c.key_kind = WIFI_KEY_PMK;
+    }
+    if (c.key_len == 0) c.key_kind = WIFI_KEY_NONE;
+    if (security == WIFI_SEC_AUTO) security = c.key_kind == WIFI_KEY_NONE ? WIFI_SEC_OPEN : WIFI_SEC_WPA2;
+    c.security = security;
+    if (wifi_creds_check(&c) != WIFI_R_NONE) return WIFI_R_BAD_CONFIG;
+    r->wifi = c;
+    return WIFI_R_NONE;
+}
+
+bool radio_store_factory(RadioStoreRec *r) {
+    if (!r->ctrl_enable) return false;
+    r->ctrl_enable = 0;
+    return true;
+}
+
+void radio_store_forget(RadioStoreRec *r, bool all) {
+    if (all) {
+        radio_store_defaults(r);
+        return;
+    }
+    memset(&r->wifi, 0, sizeof r->wifi);
+}

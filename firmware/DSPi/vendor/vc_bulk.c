@@ -33,6 +33,10 @@ uint16_t vc_bulk_cap(void) { return (uint16_t)WIRE_BULK_BUF_SIZE; }
 #define BULK_OWNER_NONE  0u
 #define BULK_OWNER_USB   ((uint8_t)(CTRL_SOURCE_USB + 1))
 #define BULK_OWNER_FLASH 0x80u
+#ifdef DSPI_RADIO
+#define BULK_OWNER_RADIO 0x81u   // Wi-Fi settings stage and scan table; wireless.c times them out
+_Static_assert(TRANSIENT_RTA_OFFSET >= TRANSIENT_RADIO_BYTES, "the radio stage and scan must not reach the analyser");
+#endif
 static volatile uint8_t bulk_buf_owner = BULK_OWNER_NONE;
 static volatile bool bulk_owner_evicts;
 static bool bulk_tail_checked;          // the owner's first tail store passed its check
@@ -44,6 +48,9 @@ static inline uint8_t bulk_owner_for(CtrlSource src) { return (uint8_t)(src + 1)
 // Interrupts disabled by the caller.
 static void bulk_reclaim_stale(void) {
     if (bulk_buf_owner == BULK_OWNER_NONE || bulk_buf_owner == BULK_OWNER_FLASH) return;
+#ifdef DSPI_RADIO
+    if (bulk_buf_owner == BULK_OWNER_RADIO) return;
+#endif
     uint32_t limit = (bulk_buf_owner == BULK_OWNER_USB) ? 3000000u : 500000u;
     if ((uint32_t)(time_us_32() - bulk_owner_since) > limit) {
         bulk_buf_owner = BULK_OWNER_NONE;
@@ -93,6 +100,19 @@ bool transient_region_flash_acquire(void) {
 }
 void transient_region_flash_release(void) { bulk_drop(BULK_OWNER_FLASH); }
 bool transient_region_flash_holds(void) { return bulk_buf_owner == BULK_OWNER_FLASH; }
+
+#ifdef DSPI_RADIO
+bool transient_region_radio_acquire(void) { return bulk_take(BULK_OWNER_RADIO, false); }
+void transient_region_radio_release(void) { bulk_drop(BULK_OWNER_RADIO); }
+bool transient_region_radio_holds(void) { return bulk_buf_owner == BULK_OWNER_RADIO; }
+bool transient_region_radio_to_flash(void) {
+    uint32_t save = save_and_disable_interrupts();
+    bool ok = bulk_buf_owner == BULK_OWNER_RADIO;
+    if (ok) bulk_buf_owner = BULK_OWNER_FLASH;
+    restore_interrupts(save);
+    return ok;
+}
+#endif
 
 bool transient_region_rta_free(void) {
     bulk_reclaim_stale();

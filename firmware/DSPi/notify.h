@@ -110,6 +110,12 @@
 // Coalesced.  Packet (8 bytes): [ver=2, evt=0x11, flags=0, seq, generation(4)]
 #define NOTIFY_EVT_PIN_MAP_CHANGED   0x11
 
+#ifdef DSPI_RADIO
+// v2 radio link state changed (wireless builds). Coalesced.  Packet (8 bytes):
+// [ver=2, evt=0x12, flags=0, seq, subsystem (0 = Wi-Fi), state, reason, 0]
+#define NOTIFY_EVT_RADIO             0x12
+#endif
+
 // v2 protocol version byte (first byte of every v2 packet)
 #define NOTIFY_V2_VERSION            0x02
 
@@ -212,6 +218,11 @@ void notify_push_device_name(const char *name, ParamSource src);
 
 // Pin map generation changed (NOTIFY_EVT_PIN_MAP_CHANGED).  Main loop only.
 void notify_push_pin_map_changed(uint32_t generation);
+
+#ifdef DSPI_RADIO
+// Radio link state (NOTIFY_EVT_RADIO); a queued unsent entry is refreshed.  Main loop only.
+void notify_push_radio(uint8_t subsystem, uint8_t state, uint8_t reason);
+#endif
 
 // ---------------------------------------------------------------------------
 // Consumers

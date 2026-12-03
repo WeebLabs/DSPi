@@ -1,0 +1,430 @@
+/*
+ * wireless.c: top level of the radio build variant. Owns the radio instance, steps the
+ * boot and service from the Core 0 main loop, and drives the LED through radio GPIO 0.
+ * Design: "Wireless (radio) subsystem" in Documentation/current_architecture.md.
+ */
+#include "wireless.h"
+#include "radio/radio_pio_bus.h"
+#include "radio/radio_port.h"
+#include "radio/radio_store.h"
+#include "flash_storage.h"
+#include "notify.h"
+#include "transient_region.h"
+#include "vendor/vc_ctrl.h"
+#ifdef DSPI_RADIO_BENCH
+#include "radio/bt_snoop.h"
+#include "usb_health.h"
+#endif
+
+#include "hardware/timer.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define LED_HALF_PERIOD_US  500000u   // 1 Hz heartbeat once UP
+#define LED_FLASH_US        100000u   // bench double blink: USB not mounted or suspended
+#define LED_GAP_SHORT_US    150000u
+#define LED_GAP_LONG_US     650000u
+#define QUIESCE_TIMEOUT_US  1500u     // longest F2 read (2 KB at the 19.2 MHz read clock) is about 860 us
+#define STAGE_TIMEOUT_US    10000000u // an uncommitted settings stage is wiped after this
+#define SCAN_HOLD_US        10000000u // finished scan results are dropped this long after the scan ends
+
+// Settings writes waiting for the main loop (wireless_store_take / _write).
+enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
+       OP_FACTORY = 0x20, OP_CTRL = 0x40 };
+// Stage session: settings collected at the transient region head between host SETs.
+enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
+
+static RadioBoot s_radio;
+static bool      s_inited;            // flash writes at boot precede wireless_init()
+static bool      s_led_on;
+static bool      s_led_pending;       // our gpioout ioctl is in flight
+static uint32_t  s_led_next_us;
+static uint32_t  s_poll_worst_us;
+static uint8_t   s_ops;               // OP_*
+static uint8_t   s_stage;             // STAGE_*
+static uint8_t   s_op_enable;
+static char      s_op_country[2];
+static uint16_t  s_note;              // last NOTIFY_EVT_RADIO sent: state << 8 | reason, plus 1
+static uint32_t  s_stage_until;
+static bool      s_scan_hold;         // the scan table holds the region (with or without a stage)
+static uint32_t  s_scan_until;
+#ifdef DSPI_RADIO_BENCH
+static uint8_t   s_op_ctrl;
+#endif
+#ifdef DSPI_RADIO_BENCH
+static bool      s_led_gap_long;      // double blink: the next off period is the long one
+#endif
+
+#define STAGE_REC ((RadioStoreRec *)(void *)transient_region.bytes)
+#define SCAN_SSID (transient_region.bytes + TRANSIENT_RADIO_SCAN_SSID)
+#define SCAN_TAB  ((WifiScanEntry *)(void *)(transient_region.bytes + TRANSIENT_RADIO_SCAN_TAB))
+_Static_assert(sizeof(RadioStoreRec) <= TRANSIENT_RADIO_STAGE_BYTES, "the record fits the radio stage");
+_Static_assert(TRANSIENT_RADIO_SCAN_TAB - TRANSIENT_RADIO_SCAN_SSID >= 33u &&
+               TRANSIENT_RADIO_SCAN_MAX * sizeof(WifiScanEntry) == TRANSIENT_RADIO_BYTES - TRANSIENT_RADIO_SCAN_TAB,
+               "scan request and table fit the radio extent");
+
+void wireless_claim_pio(void) { radio_pio_bus_claim_pio(); }
+void wireless_claim_dma(void) { radio_pio_bus_claim_dma(); }
+
+#ifdef DSPI_RADIO_BENCH
+static BtSnoop s_snoop;
+static void snoop_hook(uint8_t dir, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us) {
+    bt_snoop_add(&s_snoop, dir, type, p, n, now_us);
+}
+const BtSnoop *wireless_bt_snoop(void) { return &s_snoop; }
+
+static WirelessPollPeaks s_peaks;
+const WirelessPollPeaks *wireless_poll_peaks(void) { return &s_peaks; }
+void wireless_poll_peaks_clear(void) { memset(&s_peaks, 0, sizeof s_peaks); }
+
+typedef struct {
+    RadioSvcStats st;
+    uint8_t phase, join_step, ioctl, led_pending, bt_step;
+    uint16_t bt_slices;
+} PollSnap;
+
+static void poll_snap(PollSnap *p) {
+    const RadioBoot *rb = &s_radio;
+    uint8_t w = rb->wifi.state;
+    p->st = rb->svc.stats;
+    p->join_step = rb->wifi.step;
+    p->ioctl = rb->svc.ioctl_state;
+    p->led_pending = s_led_pending;
+    p->bt_slices = rb->bt.slices;
+    p->bt_step = rb->bt.step;
+    if (wifi_scan_busy(&rb->scan)) p->phase = WPHASE_SCAN;
+    else if (rb->bt.state == BT_STATE_BOOTING) p->phase = WPHASE_BT_BRINGUP;
+    else if (w == WIFI_ST_JOINED) p->phase = WPHASE_JOINED;
+    else if (w == WIFI_ST_JOINING || w == WIFI_ST_RETRY_WAIT) p->phase = WPHASE_CONNECTING;
+    else p->phase = WPHASE_WIFI_IDLE;
+}
+
+// The snapshot at entry is compared with the state on exit to name the cause of a new worst.
+static void poll_peak(const PollSnap *a, uint32_t t0, uint32_t dt) {
+    WirelessPollPeaks *k = &s_peaks;
+    uint16_t d = (uint16_t)(dt > 0xFFFFu ? 0xFFFFu : dt);
+    k->calls[a->phase]++;
+    if (d > k->peak_us[a->phase]) k->peak_us[a->phase] = d;
+    if (d <= k->worst_us) return;
+    const RadioBoot *rb = &s_radio;
+    const RadioSvcStats *b = &rb->svc.stats;
+    uint8_t f = 0;
+    if (b->f2_rx != a->st.f2_rx) f |= WPF_F2_RX;
+    if (b->f2_tx != a->st.f2_tx) f |= WPF_F2_TX;
+    if (b->events != a->st.events) f |= WPF_EVENT;
+    if (b->irq_polls != a->st.irq_polls) f |= WPF_IRQ_POLL;
+    if (a->ioctl == RADIO_IOCTL_IDLE && rb->svc.ioctl_state != RADIO_IOCTL_IDLE) f |= WPF_IOCTL_START;
+    if (a->ioctl != RADIO_IOCTL_IDLE && rb->svc.ioctl_state == RADIO_IOCTL_IDLE) f |= WPF_IOCTL_END;
+    if (!a->led_pending && s_led_pending) f |= WPF_LED;
+    if (rb->bt.slices != a->bt_slices) f |= WPF_BT;
+    uint32_t used = (uint32_t)rb->pass_us[0] + rb->pass_us[1] + rb->pass_us[2];
+    k->worst_us = d;
+    memcpy(k->seg_us, rb->pass_us, sizeof rb->pass_us);
+    k->seg_us[3] = (uint16_t)(d > used ? d - used : 0);
+    k->worst_at_us = t0;
+    k->phase = a->phase;
+    k->wifi_state = rb->wifi.state;
+    k->join_step0 = a->join_step;
+    k->join_step1 = rb->wifi.step;
+    k->flags = f;
+    k->ioctl0 = a->ioctl;
+    k->ioctl1 = rb->svc.ioctl_state;
+    k->bt_state = rb->bt.state;
+    k->bt_step0 = a->bt_step;
+    k->bt_step1 = rb->bt.step;
+}
+#endif
+
+const RadioStoreRec *wireless_store(void) {
+    return radio_sector_usable() ? radio_store_view(radio_sector_xip(), sizeof(RadioStoreRec)) : NULL;
+}
+
+// The join reads the stored network straight from flash; nothing stored means nothing to join.
+static void join_apply(const RadioStoreRec *r, uint32_t now) {
+    const WifiCreds *c = r && r->wifi.ssid_len ? &r->wifi : NULL;
+    wifi_join_set(&s_radio.wifi, c, r ? r->wifi_enable != 0 : true, now);
+}
+
+void wireless_init(void) {
+    radio_boot_init(&s_radio, &radio_pio_ops, NULL, radio_port_blobs());
+#ifdef DSPI_RADIO_BENCH
+    s_radio.bt.snoop = snoop_hook;
+#endif
+    s_inited = true;
+#ifdef DSPI_RADIO_BENCH
+    usb_health_init();
+#endif
+    const RadioStoreRec *r = wireless_store();
+    if (r && radio_country_ok(r->country)) memcpy(s_radio.country, r->country, 2);
+    join_apply(r, time_us_32());
+    radio_boot_restart(&s_radio, false);
+}
+
+void wireless_restart(bool verify) {
+    s_led_pending = false;
+    s_led_on = false;
+#ifdef DSPI_RADIO_BENCH
+    bt_snoop_clear(&s_snoop);
+#endif
+    radio_boot_restart(&s_radio, verify);
+}
+
+// One gpioout per toggle (research_bus.md 1.2). Skipped while a bench pause run owns
+// the ioctl engine, so its response is never taken here.
+static void led_heartbeat(uint32_t now) {
+    RadioSvc *s = &s_radio.svc;
+    if (s_led_pending) {
+        uint16_t len;
+        int32_t st;
+        if (radio_ioctl_poll(s, &len, &st) != RADIO_PENDING) s_led_pending = false;
+        return;
+    }
+    if ((int32_t)(now - s_led_next_us) < 0 || !radio_ioctl_idle(s) || radio_svc_pause_running(s))
+        return;
+    uint32_t v[2] = { 1u << 0, s_led_on ? 0u : 1u << 0 };
+    if (radio_iovar_set(s, "gpioout", v, sizeof v) >= 0) {
+        s_led_on = !s_led_on;
+        s_led_pending = true;
+    }
+    uint32_t hold = LED_HALF_PERIOD_US;
+#ifdef DSPI_RADIO_BENCH
+    if (usb_health_bus_bad()) {
+        if (s_led_on) {
+            hold = LED_FLASH_US;
+        } else {
+            hold = s_led_gap_long ? LED_GAP_LONG_US : LED_GAP_SHORT_US;
+            s_led_gap_long = !s_led_gap_long;
+        }
+    }
+#endif
+    s_led_next_us = now + hold;
+}
+
+// The stage and the scan table share the RADIO hold; the last user gives it back.
+static void radio_region_release(void) {
+    if (!s_stage && !s_scan_hold) transient_region_radio_release();
+}
+
+static void stage_drop(void) {
+    memset(transient_region.bytes, 0, TRANSIENT_RADIO_STAGE_BYTES);
+    s_stage = 0;
+    radio_region_release();
+}
+
+static void scan_drop(void) {
+    wifi_scan_stop(&s_radio.scan);
+    if (!s_scan_hold) return;
+    s_scan_hold = false;
+    radio_region_release();
+}
+
+static void store_notify(void) {
+    const WifiJoin *w = &s_radio.wifi;
+    uint16_t n = (uint16_t)(((w->state << 8) | w->reason) + 1u);
+    if (n == s_note) return;
+    s_note = n;
+    notify_push_radio(0, w->state, w->reason);
+}
+
+void wireless_poll(void) {
+#ifdef DSPI_RADIO_BENCH
+    PollSnap snap;
+    poll_snap(&snap);   // before t0, so the bench bookkeeping stays out of the measured time
+#endif
+    uint32_t t0 = time_us_32();
+#ifdef DSPI_RADIO_BENCH
+    usb_health_poll(t0);
+#endif
+    if ((s_stage & (STAGE_OPEN | STAGE_COMMITTED)) == STAGE_OPEN && (int32_t)(t0 - s_stage_until) >= 0)
+        stage_drop();
+    if (s_scan_hold) {
+        if (wifi_scan_busy(&s_radio.scan)) s_scan_until = t0 + SCAN_HOLD_US;
+        else if ((int32_t)(t0 - s_scan_until) >= 0) scan_drop();
+    }
+    s_radio.wifi.hold = s_ops != 0 || wifi_scan_busy(&s_radio.scan);
+    store_notify();
+    bool was_up = s_radio.state == RADIO_STATE_UP;
+    if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
+    if (!was_up) {
+        s_led_on = true;              // the boot's last gpioout lit it
+        s_led_next_us = t0 + LED_HALF_PERIOD_US;
+        return;
+    }
+    led_heartbeat(t0);
+    uint32_t dt = time_us_32() - t0;
+    if (dt > s_poll_worst_us) s_poll_worst_us = dt;
+#ifdef DSPI_RADIO_BENCH
+    poll_peak(&snap, t0, dt);
+#endif
+}
+
+void wireless_flash_quiesce(void) {
+    if (s_inited) radio_svc_quiesce(&s_radio.svc, QUIESCE_TIMEOUT_US);
+}
+void wireless_flash_resume(void) {
+    if (s_inited) radio_svc_resume(&s_radio.svc);
+}
+
+// ---- Wi-Fi settings: host SETs stage, the main loop writes (main.c LP_FLASH_SETS) ----
+
+// Opens or refreshes the stage. A new stage starts from the stored record.
+static VcResult stage_open(void) {
+    if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
+    if (s_stage & STAGE_COMMITTED) return VC_ERR_BUSY;
+    if (!(s_stage & STAGE_OPEN)) {
+        // Queued writes go first, so they never land on top of half-entered settings.
+        if (s_ops || (!s_scan_hold && !transient_region_radio_acquire())) return VC_ERR_BUSY;
+        radio_store_load(STAGE_REC, radio_sector_xip(), sizeof(RadioStoreRec));
+        s_stage = STAGE_OPEN;
+    }
+    s_stage_until = time_us_32() + STAGE_TIMEOUT_US;
+    return VC_OK;
+}
+
+uint8_t wireless_wifi_ssid_set(const uint8_t *p, uint8_t n) {
+    if (n == 0 || n > WIFI_SSID_MAX) return VC_ERR_LENGTH;
+    VcResult r = stage_open();
+    if (r != VC_OK) return r;
+    WifiCreds *c = &STAGE_REC->wifi;
+    memset(c->ssid, 0, sizeof c->ssid);
+    memcpy(c->ssid, p, n);
+    c->ssid_len = n;
+    return VC_OK;
+}
+
+uint8_t wireless_wifi_key_set(uint8_t half, const uint8_t *p, uint8_t n) {
+    VcResult r = stage_open();
+    if (r != VC_OK) return r;
+    if (!radio_store_key_part(STAGE_REC, half, p, n)) return VC_ERR_VALUE;
+    s_stage |= STAGE_KEY;
+    return VC_OK;
+}
+
+uint8_t wireless_wifi_commit(uint8_t security) {
+    if (!(s_stage & STAGE_OPEN) || (s_stage & STAGE_COMMITTED)) return VC_ERR_STATE;
+    if (radio_store_finish(STAGE_REC, security, (s_stage & STAGE_KEY) != 0) != WIFI_R_NONE) {
+        stage_drop();
+        return VC_ERR_VALUE;
+    }
+    s_stage |= STAGE_COMMITTED;
+    s_ops |= OP_COMMIT;
+    return VC_OK;
+}
+
+static uint8_t queue_op(uint8_t op) {
+    if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
+    s_ops |= op;
+    return VC_OK;
+}
+
+uint8_t wireless_wifi_forget(bool all) {
+    // Forgetting everything supersedes the settings queued before it.
+    if (all && s_inited) s_ops &= (uint8_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL);
+    return queue_op(all ? OP_FORGET_ALL : OP_FORGET);
+}
+
+uint8_t wireless_wifi_country_set(const char cc[2]) {
+    if (!radio_country_ok(cc)) return VC_ERR_VALUE;
+    memcpy(s_op_country, cc, 2);
+    return queue_op(OP_COUNTRY);
+}
+
+uint8_t wireless_wifi_enable_set(bool on) {
+    s_op_enable = on;
+    return queue_op(OP_ENABLE);
+}
+
+// Decision D2: keep the network and bonds, switch wireless control off. Writes only on a change.
+void wireless_factory_reset(void) {
+    const RadioStoreRec *r = wireless_store();
+    if ((r && r->ctrl_enable) || (s_ops & OP_CTRL)) {
+        s_ops &= (uint8_t)~OP_CTRL;
+        s_ops |= OP_FACTORY;
+    }
+}
+
+bool wireless_store_write_pending(void) { return s_ops != 0; }
+uint8_t wireless_stage_flags(void) { return s_stage; }
+
+bool wireless_store_take(void) {
+    if (s_ops & OP_COMMIT) {
+        scan_drop();   // the flash owner takes the whole region
+        return transient_region_radio_to_flash();
+    }
+    if (s_stage) return false;   // the open stage holds the region; its commit or timeout frees it
+    if (!transient_region_flash_acquire()) return false;
+    radio_store_load(STAGE_REC, radio_sector_xip(), sizeof(RadioStoreRec));
+    return true;
+}
+
+void wireless_store_write(void) {
+    RadioStoreRec *n = STAGE_REC;
+    uint8_t ops = s_ops;
+    if (ops & OP_FORGET_ALL) radio_store_forget(n, true);
+    if (ops & OP_FORGET) radio_store_forget(n, false);
+    if (ops & OP_COUNTRY) memcpy(n->country, s_op_country, 2);
+    if (ops & OP_ENABLE) n->wifi_enable = s_op_enable;
+#ifdef DSPI_RADIO_BENCH
+    if (ops & OP_CTRL) n->ctrl_enable = s_op_ctrl;
+#endif
+    if (ops & OP_FACTORY) radio_store_factory(n);
+    radio_store_seal(n);
+    const RadioStoreRec *o = wireless_store();
+    bool join_changed = !o || memcmp(&o->wifi, &n->wifi, sizeof n->wifi) != 0 || o->wifi_enable != n->wifi_enable;
+    char cc[2];
+    memcpy(cc, radio_country_ok(n->country) ? n->country : "XX", 2);
+    int err = radio_sector_program(sizeof *n);
+    memset(transient_region.bytes, 0, TRANSIENT_RADIO_STAGE_BYTES);
+    s_stage = 0;
+    s_ops = 0;
+    transient_region_flash_release();
+    uint32_t now = time_us_32();
+    const RadioStoreRec *r = wireless_store();
+    if (err) printf("radio: settings write failed\n");
+    if (join_changed || err) join_apply(r, now);
+    s_radio.wifi.hold = false;
+    if (memcmp(cc, s_radio.country, 2) != 0) {
+        memcpy(s_radio.country, cc, 2);
+        wireless_restart(false);
+    }
+}
+
+// action 1 starts a scan (SSID optional, for a hidden network), 0 drops the results.
+uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n) {
+    if (!s_inited) return VC_ERR_UNSUPPORTED;
+    if (action == 0 && n == 0) {
+        scan_drop();
+        return VC_OK;
+    }
+    if (action != 1 || n > WIFI_SSID_MAX) return VC_ERR_VALUE;
+    if (s_radio.state != RADIO_STATE_UP) return VC_ERR_STATE;
+    // Queued settings writes need the region the table would hold.
+    if (wifi_scan_busy(&s_radio.scan) || s_ops || (s_stage & STAGE_COMMITTED)) return VC_ERR_BUSY;
+    if (!s_scan_hold && !s_stage && !transient_region_radio_acquire()) return VC_ERR_BUSY;
+    s_scan_hold = true;
+    SCAN_SSID[0] = n;
+    memcpy(SCAN_SSID + 1, ssid, n);
+    wifi_scan_start(&s_radio.scan, SCAN_TAB, TRANSIENT_RADIO_SCAN_MAX, SCAN_SSID);
+    s_scan_until = time_us_32() + SCAN_HOLD_US;
+    return VC_OK;
+}
+
+const WifiScanEntry *wireless_scan_table(void) { return s_scan_hold ? SCAN_TAB : NULL; }
+
+const RadioBoot *wireless_radio(void) { return &s_radio; }
+bool wireless_led_on(void) { return s_radio.state == RADIO_STATE_UP && s_led_on; }
+uint32_t wireless_poll_worst_us(void) { return s_poll_worst_us; }
+
+#ifdef DSPI_RADIO_BENCH
+uint8_t wireless_ctrl_enable_set(uint8_t bits) {
+    s_op_ctrl = bits;
+    s_ops &= (uint8_t)~OP_FACTORY;   // the later request wins
+    return queue_op(OP_CTRL);
+}
+
+int wireless_pause_start(uint8_t fn, uint16_t hold_ms) {
+    if (s_radio.state != RADIO_STATE_UP || s_led_pending) return RADIO_ERR_BUSY;
+    return radio_svc_pause_start(&s_radio.svc, fn, hold_ms);
+}
+#endif

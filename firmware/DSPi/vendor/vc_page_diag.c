@@ -9,6 +9,11 @@
 #include "loop_prof.h"
 #include "eq_prof.h"
 #include "wirecap.h"
+#ifdef DSPI_RADIO_BENCH
+#include "wireless.h"
+#include "usb_health.h"
+#include "tusb.h"
+#endif
 #ifdef DSPI_AC3_BENCH
 #include "ac3_bench.h"
 #include "dts_prof.h"
@@ -213,6 +218,102 @@ _Static_assert(DTS_PROF_XIP_WINDOWS == 3, "DIAG.DTS_PROF_INFO carries three XIP 
 static VcResult diag_dts_prof_reset_set(VcCtx *c) {
     (void)c;
     dts_prof_reset();
+    return VC_OK;
+}
+#endif
+
+#ifdef DSPI_RADIO_BENCH
+static VcResult diag_radio_pause_get(VcCtx *c) {
+    const RadioPauseResult *p = &wireless_radio()->svc.pause;
+    vc_out_u8(c, 0, p->state);
+    vc_out_u8(c, 1, p->fn);
+    vc_out_u16(c, 2, p->hold_ms);
+    const uint32_t v[6] = { p->runs, p->mismatches, p->pattern_fails, p->errors,
+                            p->last_held_us, p->quiesced };
+    memcpy(c->out + 4, v, sizeof v);
+    return VC_OK;
+}
+
+static VcResult diag_radio_pause_set(VcCtx *c) {
+    uint8_t fn = vc_in_u8(c, 0);
+    uint16_t ms = vc_in_u16(c, 1);
+    if ((fn != 1 && fn != 2) || ms == 0 || ms > 1000) return VC_ERR_VALUE;
+    int r = wireless_pause_start(fn, ms);
+    return r == RADIO_ERR_BUSY ? VC_ERR_BUSY : (r < 0 ? VC_ERR_STATE : VC_OK);
+}
+
+static VcResult diag_radio_verify_get(VcCtx *c) {
+    const RadioVerify *v = &wireless_radio()->verify;
+    vc_out_u8(c, 0, v->state);
+    vc_out_u8(c, 1, v->match);
+    vc_out_u32(c, 4, v->crc_blob);
+    vc_out_u32(c, 8, v->crc_read);
+    vc_out_u32(c, 12, v->first_mismatch);
+    vc_out_u32(c, 16, v->bytes);
+    return VC_OK;
+}
+
+static VcResult diag_radio_verify_set(VcCtx *c) {
+    (void)c;
+    wireless_restart(true);
+    return VC_OK;
+}
+
+static VcResult diag_bt_snoop_get(VcCtx *c) {
+    const BtSnoop *s = wireless_bt_snoop();
+    uint16_t off = c->addr, n = 0;
+    if (off > s->used) return VC_ERR_ADDRESS;
+    n = (uint16_t)(s->used - off);
+    if (n > 192u) n = 192u;
+    vc_out_u16(c, 0, s->used);
+    vc_out_u16(c, 2, s->dropped);
+    memcpy(c->out + 4, s->log + off, n);
+    c->out_len = (uint16_t)(4u + n);
+    return VC_OK;
+}
+
+static VcResult diag_usb_health_get(VcCtx *c) {
+    const UsbHealth *h = usb_health();
+    const UsbHealthPrev *p = usb_health_prev();
+    vc_out_u32(c, 0, h->setups);
+    vc_out_u32(c, 4, h->ep0_done);
+    const uint16_t n[6] = { h->bus_resets, h->unplugs, h->suspends, h->resumes, h->mounts, h->umounts };
+    memcpy(c->out + 8, n, sizeof n);
+    memcpy(c->out + 20, h->last_setup, 8);
+    vc_out_u32(c, 28, h->last_setup_us ? (time_us_32() - h->last_setup_us) / 1000u : 0xFFFFFFFFu);
+    vc_out_u8(c, 32, (uint8_t)((tud_mounted() ? 1u : 0u) | (tud_suspended() ? 2u : 0u) | (tud_ready() ? 4u : 0u)));
+    vc_out_u8(c, 33, p->reset);
+    vc_out_u16(c, 34, (uint16_t)h->served);
+    memcpy(c->out + 36, p->words, sizeof p->words);
+    return VC_OK;
+}
+
+static VcResult diag_radio_ctrl_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    vc_out_u8(c, 0, r ? r->ctrl_enable : 0);
+    return VC_OK;
+}
+static VcResult diag_radio_ctrl_set(VcCtx *c) { return (VcResult)wireless_ctrl_enable_set(c->in[0]); }
+
+static VcResult diag_radio_peaks_get(VcCtx *c) {
+    const WirelessPollPeaks *k = wireless_poll_peaks();
+    memcpy(c->out, k->peak_us, sizeof k->peak_us);
+    vc_out_u16(c, 10, k->worst_us);
+    memcpy(c->out + 12, k->seg_us, sizeof k->seg_us);
+    vc_out_u32(c, 20, k->worst_us ? (time_us_32() - k->worst_at_us) / 1000u : 0xFFFFFFFFu);
+    const uint8_t b[8] = { k->phase, k->wifi_state, k->join_step0, k->join_step1,
+                           k->flags, k->ioctl0, k->ioctl1, k->bt_state };
+    memcpy(c->out + 24, b, sizeof b);
+    memcpy(c->out + 32, k->calls, sizeof k->calls);
+    vc_out_u8(c, 52, k->bt_step0);
+    vc_out_u8(c, 53, k->bt_step1);
+    return VC_OK;
+}
+_Static_assert(WPHASE_COUNT == 5, "DIAG.RADIO_POLL_PEAKS carries five phases");
+
+static VcResult diag_radio_peaks_set(VcCtx *c) {
+    (void)c;
+    wireless_poll_peaks_clear();
     return VC_OK;
 }
 #endif

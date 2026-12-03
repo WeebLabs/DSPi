@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""Status and bench tests for the CYW43439 radio over the paged vendor protocol (RADIO, DIAG pages).
+Run with /Users/weeblabs/venv/bin/python; DIAG tests need a bench build. See --help for modes.
+"""
+from __future__ import annotations
+
+import argparse
+import random
+import statistics
+import struct
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.dspi_test.device import (Disconnected, DspiDevice, PagedStall, ProtocolError,  # noqa: E402
+                                    Stall, Timeout)
+from tools.radio.wifi_setup import (REASONS, STATES, WIFI_COMMIT, WIFI_COUNTRY, WIFI_ENABLE,  # noqa: E402
+                                    WIFI_FORGET, WIFI_PASSPHRASE, WIFI_SSID, fmt_wifi, get_country, get_ssid,
+                                    get_wifi, wait_write)
+
+# Numeric ids (page << 8 | cmd) so the tool works before dspi_commands.json is regenerated.
+RADIO_STATUS, RADIO_FW_VERSION, RADIO_BUS_STATS, RADIO_RESTART = 0x0D10, 0x0D11, 0x0D12, 0x0D13
+RADIO_BT_STATUS = 0x0D50
+RADIO_WIFI_SCAN, RADIO_WIFI_SCAN_RESULTS = 0x0D27, 0x0D28
+SCAN_STATES = "IDLE WAITING RUNNING DONE FAILED".split()
+SCAN_SEC = ((0x02, "WPA"), (0x04, "WPA2"), (0x08, "WPA3"), (0x10, "802.1X"))
+SCAN_CIPHER = ((0x01, "TKIP"), (0x02, "AES"))
+DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF071, 0xF072, 0xF074
+DIAG_RADIO_CTRL, DIAG_POLL_PEAKS = 0xF075, 0xF076
+STORE_FACTORY_RESET = 0x0230
+SYS_DEVICE_NAME = 0x0124
+RADIO_PAGE, DIAG_PAGE = 0x0D, 0xF0
+
+ST_OFF, ST_BOOTING, ST_UP, ST_ERROR = range(4)
+STATE_NAMES = ["OFF", "BOOTING", "UP", "ERROR"]
+ERROR_NAMES = ("NONE NO_PATTERN TEST_RW BUS_CONFIG F1_RW ALP_TIMEOUT CHIP_ID CORE_RESET UPLOAD CORE_UP "
+               "HT_TIMEOUT F2_TIMEOUT IOCTL IOCTL_TIMEOUT CLM BUS NO_BLOB").split()
+STEP_NAMES = ("NONE POWER_OFF POWER_ON TEST_POLL TEST_RW BUS_CONFIG ALP_REQ ALP_WAIT CHIP_ID CORES_DOWN "
+              "UPLOAD_FW VERIFY_FW UPLOAD_NVRAM CORE_UP HT_WAIT F2_WAIT CLOCK_SETUP CLM CLM_STATUS COUNTRY "
+              "TUNE EVENTS WLC_UP PM MAC VERSION GPIO UP").split()
+BT_STATE_NAMES = ["OFF", "BOOTING", "READY", "ERROR"]
+BT_ERROR_NAMES = ("NONE NO_PATCH PATCH_FORMAT BUS FW_TIMEOUT NO_RING AWAKE_TIMEOUT HCI_TIMEOUT HCI RING").split()
+BT_STEP_NAMES = ("NONE CHECK IRQ WAKE PATCH FW_READY RING AWAKE HOST_READY HCI READY").split()
+HCI_ERROR_NAMES = ("NONE STATUS BDADDR HW_ERROR SHORT").split()
+BT_READY = 2
+# LMP feature bits recorded by the plan (Core Vol 2 Part C 3.3) and LE feature bits (Vol 6 Part B 4.6).
+LMP_BITS = {25: "EDR 2M", 26: "EDR 3M", 39: "3-slot EDR", 40: "5-slot EDR", 38: "LE", 51: "SSP",
+            57: "LE+BR/EDR controller"}
+LE_BITS = {0: "LE encryption", 5: "LE data length extension", 8: "LE 2M PHY", 11: "LE coded PHY",
+           12: "LE extended advertising"}
+STAT_NAMES = ("transfers f2_in f2_out status_errors credit_stalls worst_poll_us worst_boot_step_us "
+              "rx_discards ioctl_timeouts worst_boot_ms best_boot_ms events frame_errors").split()
+CUMULATIVE = {0, 1, 2, 3, 4, 7, 8, 11, 12}
+
+
+def name_of(table, i):
+    return table[i] if i < len(table) else f"?{i}"
+
+
+def get_status(dev):
+    r = dev.pget(RADIO_STATUS, length=32)
+    if len(r) < 32:
+        raise ProtocolError(f"RADIO.STATUS returned {len(r)} bytes, expected 32")
+    st, err, fail_step, step, boot_ms, chip, rev, flags = struct.unpack_from("<BBBBIHBB", r, 0)
+    attempts, ups, detail, ioctl_status, up_ms = struct.unpack_from("<HHHiI", r, 18)
+    return dict(state=st, error=err, fail_step=fail_step, step=step, boot_ms=boot_ms, chip=chip, rev=rev,
+                flags=flags, mac=r[12:18], attempts=attempts, ups=ups, ioctl_status=ioctl_status,
+                up_ms=up_ms, detail=detail)
+
+
+def get_version(dev):
+    return dev.pget(RADIO_FW_VERSION, length=80).split(b"\0")[0].decode("ascii", "replace").rstrip()
+
+
+def get_bus_stats(dev):
+    return list(struct.unpack("<13I", dev.pget(RADIO_BUS_STATS, length=52)))
+
+
+def get_bt_status(dev):
+    r = dev.pget(RADIO_BT_STATUS, length=92)
+    if len(r) < 92:
+        raise ProtocolError(f"RADIO.BT_STATUS returned {len(r)} bytes, expected 92")
+    st, err, fail_step, step = r[0:4]
+    hci_ver, lmp_ver = r[10], r[11]
+    hci_rev, manuf, lmp_sub, acl_len, acl_num, le_len = struct.unpack_from("<6H", r, 12)
+    le_num, sco_len, sco_num = r[24], r[25], struct.unpack_from("<H", r, 26)[0]
+    patch_ms, start_ms, total_ms = struct.unpack_from("<HHI", r, 44)
+    hw_err, faults, starts, readies, detail, opcode = struct.unpack_from("<6H", r, 52)
+    events, cmds, base, worst_start, drops, worst_us = struct.unpack_from("<IIIHHI", r, 64)
+    fw_ready_ms, hci_ms, irq_wakes, bus_errors = struct.unpack_from("<4H", r, 84)
+    return dict(state=st, error=err, fail_step=fail_step, step=step, bd_addr=bytes(r[4:10]),
+                hci_ver=hci_ver, lmp_ver=lmp_ver, hci_rev=hci_rev, manufacturer=manuf, lmp_subver=lmp_sub,
+                acl_len=acl_len, acl_num=acl_num, le_len=le_len, le_num=le_num, sco_len=sco_len,
+                sco_num=sco_num, features=int.from_bytes(r[28:36], "little"),
+                le_features=int.from_bytes(r[36:44], "little"), patch_ms=patch_ms, start_ms=start_ms,
+                total_ms=total_ms, hw_errors=hw_err, faults=faults, starts=starts, readies=readies,
+                detail=detail, opcode=opcode, events=events, cmds=cmds, ring_base=base,
+                worst_start_ms=worst_start, drops=drops, worst_us=worst_us, fw_ready_ms=fw_ready_ms,
+                hci_ms=hci_ms, irq_wakes=irq_wakes, bus_errors=bus_errors)
+
+
+def has_bt(dev):
+    gets, _ = dev.paged_commands().get(RADIO_PAGE, (frozenset(), frozenset()))
+    return (RADIO_BT_STATUS & 0xFF) in gets
+
+
+def mac_plus_one(mac):
+    return bytes(mac[:5]) + bytes([(mac[5] + 1) & 0xFF])
+
+
+def fmt_bt_detail(b):
+    if b["error"] == 8:     # HCI: script error and HCI status
+        return f"(hci {name_of(HCI_ERROR_NAMES, b['detail'] >> 8)}, status 0x{b['detail'] & 0xFF:02x}, " \
+               f"opcode 0x{b['opcode']:04x})"
+    if b["error"] == 7:
+        return f"(opcode 0x{b['opcode']:04x})"
+    return f"(detail 0x{b['detail']:04x})"
+
+
+def fmt_bits(v, table):
+    return ", ".join(f"{n} {'yes' if v >> bit & 1 else 'no'}" for bit, n in sorted(table.items()))
+
+
+def fmt_bt(b, mac=None):
+    addr = ":".join(f"{x:02x}" for x in b["bd_addr"])
+    ok = "" if mac is None else ("  (= Wi-Fi MAC + 1)" if b["bd_addr"] == mac_plus_one(mac) else
+                                 "  (NOT Wi-Fi MAC + 1)")
+    lines = [f"bt state   {name_of(BT_STATE_NAMES, b['state'])}  error {name_of(BT_ERROR_NAMES, b['error'])}"
+             f"  failing step {name_of(BT_STEP_NAMES, b['fail_step'])}  current step "
+             f"{name_of(BT_STEP_NAMES, b['step'])}{'  ' + fmt_bt_detail(b) if b['error'] else ''}",
+             f"bd_addr    {addr}{ok}",
+             f"hci        version {b['hci_ver']} rev 0x{b['hci_rev']:04x}  lmp version {b['lmp_ver']} subversion "
+             f"0x{b['lmp_subver']:04x}  manufacturer {b['manufacturer']} (0x{b['manufacturer']:04x})",
+             f"buffers    ACL {b['acl_num']} x {b['acl_len']} B, SCO {b['sco_num']} x {b['sco_len']} B, "
+             f"LE {b['le_num']} x {b['le_len']} B",
+             f"features   0x{b['features']:016x}: {fmt_bits(b['features'], LMP_BITS)}",
+             f"le feat.   0x{b['le_features']:016x}: {fmt_bits(b['le_features'], LE_BITS)}",
+             f"timing     patch {b['patch_ms']} ms, patch end to firmware ready {b['fw_ready_ms']} ms, "
+             f"HCI init {b['hci_ms']} ms, Wi-Fi UP to ready {b['start_ms']} ms (worst {b['worst_start_ms']}), "
+             f"power-on to ready {b['total_ms']} ms",
+             f"counters   starts {b['starts']}, ready {b['readies']}, events {b['events']}, commands {b['cmds']}, "
+             f"hardware errors {b['hw_errors']}, ring faults {b['faults']}, drops {b['drops']}, "
+             f"worst bt poll {b['worst_us']} us, interrupt wakes {b['irq_wakes']}, bus errors {b['bus_errors']}, "
+             f"ring base 0x{b['ring_base']:08x}"]
+    return "\n".join(lines)
+
+
+def fmt_detail(d):
+    """Failing position inside the step and the bus result behind it (16 = wrong value read back)."""
+    return f"(position {d >> 8:#04x}, bus result -{d & 0xFF})"
+
+
+def fmt_status(s):
+    mac = ":".join(f"{b:02x}" for b in s["mac"])
+    return (f"state      {name_of(STATE_NAMES, s['state'])}\n"
+            f"error      {name_of(ERROR_NAMES, s['error'])}  failing step {name_of(STEP_NAMES, s['fail_step'])}"
+            f"  current step {name_of(STEP_NAMES, s['step'])}  last ioctl status {s['ioctl_status']}"
+            f"{'  ' + fmt_detail(s['detail']) if s['error'] else ''}\n"
+            f"chip       {s['chip']} rev {s['rev']}  mac {mac}  flags "
+            f"{'bench ' if s['flags'] & 1 else ''}{'led-lit' if s['flags'] & 2 else ''}".rstrip() + "\n"
+            f"boots      last boot {s['boot_ms']} ms, attempts {s['attempts']}, reached UP {s['ups']}, "
+            f"up for {s['up_ms'] / 1000:.1f} s")
+
+
+def fmt_stats(stats, prev=None):
+    lines = []
+    for i, (n, v) in enumerate(zip(STAT_NAMES, stats)):
+        d = f" ({v - prev[i]:+d})" if prev is not None and i in CUMULATIVE else ""
+        lines.append(f"  {n:20s} {v}{d}")
+    return "\n".join(lines)
+
+
+def check_pages(dev, need_diag_cmds=()):
+    """Raise SystemExit with a clear reason when the RADIO page or a DIAG command is missing."""
+    pages = dev.paged_commands()
+    if not pages:
+        raise SystemExit("device does not expose the paged protocol (firmware older than 1.1.7)")
+    if RADIO_PAGE not in pages:
+        raise SystemExit("this firmware has no RADIO page: not a radio (Pico W / Pico 2 W) build")
+    for cid in need_diag_cmds:
+        gets, sets = pages.get(DIAG_PAGE, (frozenset(), frozenset()))
+        if (cid & 0xFF) not in gets | sets:
+            raise SystemExit(f"DIAG command 0x{cid:04X} is absent: not a bench build "
+                             "(configure with the radio bench option and flash that build)")
+
+
+def wait_boot(dev, attempts_before, timeout_s):
+    """Poll STATUS every 20 ms until a boot newer than attempts_before ends in UP or ERROR."""
+    end = time.monotonic() + timeout_s
+    s = None
+    while time.monotonic() < end:
+        try:
+            s = get_status(dev)
+        except (Stall, Timeout):
+            s = None
+        if s and s["attempts"] != attempts_before and s["state"] in (ST_UP, ST_ERROR):
+            return s
+        time.sleep(0.02)
+    return s
+
+
+def wait_up(dev, timeout_s=5.0):
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        try:
+            if get_status(dev)["state"] == ST_UP:
+                return True
+        except (Stall, Timeout):
+            pass
+        time.sleep(0.02)
+    return False
+
+
+def cmd_status(dev, bt=False):
+    s = get_status(dev)
+    print(fmt_status(s))
+    print(f"version    {get_version(dev) if s['state'] == ST_UP else '(radio not up)'}")
+    print("bus stats")
+    print(fmt_stats(get_bus_stats(dev)))
+    ok = s["state"] == ST_UP
+    if has_bt(dev):
+        b = get_bt_status(dev)
+        print(fmt_bt(b, s["mac"]))
+        if bt:
+            ok &= b["state"] == BT_READY and b["bd_addr"] == mac_plus_one(s["mac"])
+    elif bt:
+        raise SystemExit("this firmware has no RADIO.BT_STATUS")
+    return 0 if ok else 1
+
+
+def cmd_watch(dev, period):
+    prev = None
+    try:
+        while True:
+            s = get_status(dev)
+            st = get_bus_stats(dev)
+            print(f"\n--- {time.strftime('%H:%M:%S')} ---\n{fmt_status(s)}\nbus stats")
+            print(fmt_stats(st, prev))
+            prev = st
+            time.sleep(period)
+    except KeyboardInterrupt:
+        return 0
+
+
+def wait_bt(dev, starts_before, timeout_s):
+    """Poll BT_STATUS every 20 ms until a bring-up newer than starts_before ends READY or ERROR."""
+    end = time.monotonic() + timeout_s
+    b = None
+    while time.monotonic() < end:
+        try:
+            b = get_bt_status(dev)
+        except (Stall, Timeout):
+            b = None
+        if b and b["starts"] != starts_before and b["state"] in (BT_READY, 3):
+            return b
+        time.sleep(0.02)
+    return b
+
+
+def cmd_restart(dev, n, bt=False):
+    boots, fails, bt_ms, bt_total, patch = [], [], [], [], []
+    for i in range(n):
+        before = get_status(dev)["attempts"]
+        bt_before = get_bt_status(dev)["starts"] if bt else 0
+        dev.pset(RADIO_RESTART)
+        s = wait_boot(dev, before, 5.0)
+        if s and s["state"] == ST_UP and bt:
+            b = wait_bt(dev, bt_before, 5.0)
+            if b and b["state"] == BT_READY and b["bd_addr"] == mac_plus_one(s["mac"]):
+                bt_ms.append(b["start_ms"])
+                bt_total.append(b["total_ms"])
+                patch.append(b["patch_ms"])
+            else:
+                fails.append(i)
+                why = (f"bt {name_of(BT_STATE_NAMES, b['state'])} error {name_of(BT_ERROR_NAMES, b['error'])} at "
+                       f"{name_of(BT_STEP_NAMES, b['fail_step'])} {fmt_bt_detail(b)}" if b else "no bt status")
+                print(f"restart {i + 1}: BLUETOOTH FAILED, {why}")
+                continue
+        if s and s["state"] == ST_UP:
+            boots.append(s["boot_ms"])
+        else:
+            why = (f"error {name_of(ERROR_NAMES, s['error'])} at step {name_of(STEP_NAMES, s['fail_step'])}"
+                   f" ioctl status {s['ioctl_status']} {fmt_detail(s['detail'])}" if s else "no status")
+            fails.append(i)
+            print(f"restart {i + 1}: FAILED, {why}" + ("" if s and s["state"] == ST_ERROR else " (timeout)"))
+    st = get_bus_stats(dev)
+    print(f"ups {len(boots)}/{n}")
+    if boots:
+        print(f"boot ms min {min(boots)} median {statistics.median(boots):g} max {max(boots)}")
+    if bt:
+        print(f"bluetooth ready {len(bt_ms)}/{n}")
+        for name, v in (("patch ms", patch), ("Wi-Fi UP to bt ready ms", bt_ms), ("power-on to bt ready ms", bt_total)):
+            if v:
+                print(f"{name} min {min(v)} median {statistics.median(v):g} max {max(v)}")
+        b = get_bt_status(dev)
+        print(f"bt counters: hardware errors {b['hw_errors']}, ring faults {b['faults']}, worst bt poll {b['worst_us']} us")
+    print(f"bus stats: worst boot step {st[6]} us, worst boot ms {st[9]}")
+    return 0 if len(boots) == n and (not bt or len(bt_ms) == n) else 1
+
+
+def pause_status(dev):
+    r = dev.pget(DIAG_BUS_PAUSE, length=28)
+    state, fn, hold = struct.unpack_from("<BBH", r, 0)
+    runs, mism, pat, errs, held, quiesced = struct.unpack_from("<6I", r, 4)
+    return dict(state=state, fn=fn, hold=hold, runs=runs, mism=mism, pat=pat, errs=errs, held=held,
+                quiesced=quiesced)
+
+
+def start_pause(dev, fn, hold_ms):
+    """SET refuses unless the radio is up and idle, so retry briefly."""
+    end = time.monotonic() + 3.0
+    while True:
+        try:
+            dev.pset(DIAG_BUS_PAUSE, struct.pack("<BH", fn, hold_ms))
+            return
+        except PagedStall as e:
+            if time.monotonic() > end:
+                raise SystemExit(f"DIAG.RADIO_BUS_PAUSE refused for 3 s ({e.result_name}); is the radio up?")
+            time.sleep(0.02)
+
+
+def cmd_pause_test(dev, runs):
+    if not wait_up(dev):
+        raise SystemExit("radio is not up; cannot run the pause test")
+    ok = True
+    print("fn hold_ms  runs mismatch pattern errors quiesced max_held_us")
+    for fn in (1, 2):
+        for hold in (1, 10, 50):
+            base = pause_status(dev)
+            tot = dict(runs=0, mism=0, pat=0, errs=0, quiesced=0)
+            max_held, cur = 0, base
+            for _ in range(runs):
+                want = cur["runs"] + 1
+                start_pause(dev, fn, hold)
+                end = time.monotonic() + hold / 1000 + 2.0
+                while time.monotonic() < end:
+                    p = pause_status(dev)
+                    if p["runs"] >= want and p["state"] == 2:
+                        break
+                    time.sleep(0.005)
+                else:
+                    print(f"fn {fn} hold {hold}: run timed out")
+                    ok = False
+                    break
+                for k in ("mism", "pat", "errs", "quiesced"):
+                    tot[k] += p[k] - cur[k]
+                tot["runs"] += 1
+                max_held = max(max_held, p["held"])
+                cur = p
+            combo_ok = tot["runs"] == runs and not (tot["mism"] or tot["pat"] or tot["errs"])
+            ok &= combo_ok
+            print(f"{fn:2d} {hold:7d} {tot['runs']:5d} {tot['mism']:8d} {tot['pat']:7d} {tot['errs']:6d} "
+                  f"{tot['quiesced']:8d} {max_held:12d}  {'ok' if combo_ok else 'FAIL'}")
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def cmd_verify(dev):
+    before = get_status(dev)["attempts"]
+    dev.pset(DIAG_UPLOAD_VERIFY)
+    s = wait_boot(dev, before, 5.0)
+    if not s or s["state"] != ST_UP:
+        print("radio did not come back up after arming the verify")
+        return 1
+    r = dev.pget(DIAG_UPLOAD_VERIFY, length=20)
+    state, match, _res, crc_blob, crc_back, first, compared = struct.unpack("<BBHIIII", r)
+    print(f"state {state} (2 = done)  match {match}  blob crc 0x{crc_blob:08X}  readback crc "
+          f"0x{crc_back:08X}  first mismatch {'none' if first == 0xFFFFFFFF else first}  compared {compared} bytes")
+    return 0 if state == 2 and match else 1
+
+
+def reconnect(timeout_s=10.0):
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        try:
+            d = DspiDevice()
+            if d.wait_ready(1.0):
+                return d
+        except (Disconnected, ProtocolError, Stall, Timeout):
+            pass
+        time.sleep(0.2)
+    return None
+
+
+def cmd_flash_stress(dev, count, bt=False):
+    # SYS.SYSTEM_STATUS has no uptime field, so a drop in the RADIO.STATUS boot attempt counter marks a reset.
+    orig = dev.pget(SYS_DEVICE_NAME, length=32).split(b"\0")[0]
+    names = (b"RadioStressA", b"RadioStressB")
+    resets, fails, bt_fails, last_attempts = 0, 0, 0, get_status(dev)["attempts"]
+    try:
+        for i in range(count):
+            try:
+                dev.pset(RADIO_RESTART)
+                time.sleep(random.uniform(0.0, 1.5))
+                dev.pset(SYS_DEVICE_NAME, names[i % 2] + b"\0")
+                s = None
+                end = time.monotonic() + 8.0
+                while time.monotonic() < end:
+                    s = get_status(dev)
+                    if s["state"] == ST_UP:
+                        break
+                    time.sleep(0.02)
+                if s["attempts"] < last_attempts:
+                    resets += 1
+                    print(f"round {i + 1}: device reset (boot attempts {last_attempts} -> {s['attempts']})")
+                last_attempts = s["attempts"]
+                if s["state"] != ST_UP:
+                    fails += 1
+                    print(f"round {i + 1}: radio not up after 8 s, state {name_of(STATE_NAMES, s['state'])} "
+                          f"error {name_of(ERROR_NAMES, s['error'])} at step {name_of(STEP_NAMES, s['fail_step'])} "
+                          f"{fmt_detail(s['detail'])}")
+                elif bt:
+                    b = None
+                    end = time.monotonic() + 3.0
+                    while time.monotonic() < end:
+                        b = get_bt_status(dev)
+                        if b["state"] in (BT_READY, 3):
+                            break
+                        time.sleep(0.02)
+                    if b["state"] != BT_READY:
+                        bt_fails += 1
+                        print(f"round {i + 1}: bluetooth {name_of(BT_STATE_NAMES, b['state'])} error "
+                              f"{name_of(BT_ERROR_NAMES, b['error'])} at {name_of(BT_STEP_NAMES, b['fail_step'])} "
+                              f"{fmt_bt_detail(b)}")
+            except (Disconnected, Stall, Timeout):
+                resets += 1
+                print(f"round {i + 1}: device disappeared or stalled, reconnecting")
+                dev = reconnect()
+                if dev is None:
+                    print("device did not come back")
+                    return 1
+                last_attempts = 0
+                fails += not wait_up(dev, 8.0)
+    finally:
+        d = dev or reconnect()
+        if d is not None:
+            try:
+                d.pset(SYS_DEVICE_NAME, orig + b"\0")
+                print(f"restored device name {orig.decode('ascii', 'replace')!r}")
+            except Exception as e:  # noqa: BLE001
+                print(f"WARNING: could not restore device name {orig!r}: {e}")
+    print(f"{count} rounds, {resets} resets, {fails} radio failures"
+          + (f", {bt_fails} bluetooth failures" if bt else ""))
+    return 0 if resets == 0 and fails == 0 and bt_fails == 0 else 1
+
+
+def refused(dev, cid, data=b"", addr=0, get=False):
+    """The VC_* result name of a refused request, or None when it was accepted."""
+    try:
+        dev.pget(cid, addr=addr) if get else dev.pset(cid, data, addr=addr)
+        return None
+    except PagedStall as e:
+        return (e.result_name or "STALL").replace("VC_ERR_", "")
+
+
+def watch_join(dev, seconds, label):
+    """Polls Wi-Fi, radio and Bluetooth state; returns the transitions and any radio or BT drop."""
+    t0, last, seen, drops = time.monotonic(), None, [], 0
+    while time.monotonic() - t0 < seconds:
+        w = get_wifi(dev)
+        s = get_status(dev)
+        b = get_bt_status(dev)
+        if s["state"] != ST_UP or b["state"] != BT_READY:
+            drops += 1
+        k = (w["state"], w["reason"])
+        if k != last:
+            seen.append((round(time.monotonic() - t0, 1), name_of(STATES, k[0]), name_of(REASONS, k[1]),
+                         w["next_ms"]))
+            last = k
+        time.sleep(0.1)
+    for t, st, r, nxt in seen:
+        print(f"  {label} {t:5.1f} s  {st:11s} {r:12s}" + (f" next attempt in {nxt} ms" if nxt else ""))
+    return seen, drops
+
+
+def cmd_wifi_test(dev, which):
+    """Credential-free Wi-Fi checks with dummy values. Leaves no network stored unless 'store' ran alone."""
+    ok = True
+
+    def check(cond, msg):
+        nonlocal ok
+        ok &= bool(cond)
+        print(f"{'PASS' if cond else 'FAIL'}  {msg}")
+
+    if which in ("formats", "all"):
+        check(refused(dev, WIFI_PASSPHRASE, get=True) is not None, "GET WIFI_PASSPHRASE is refused")
+        check(refused(dev, WIFI_SSID, b"x" * 33) is not None, "33-byte SSID refused")
+        check(refused(dev, WIFI_COMMIT, b"\x02") == "STATE", "COMMIT with nothing staged: STATE")
+        check(refused(dev, WIFI_COUNTRY, b"gb") == "VALUE", "lower-case country: VALUE")
+        for key, sec, what in ((b"short12", 2, "7-byte passphrase"), (b"z" * 64, 2, "64 non-hex digits"),
+                               (b"0123456789abcdef" * 4, 3, "WPA3 with a PMK"), (b"pass\nword", 2, "control byte")):
+            dev.pset(WIFI_SSID, b"DSPi-format-test")
+            dev.pset(WIFI_PASSPHRASE, key[:32], addr=0)
+            if len(key) > 32:
+                dev.pset(WIFI_PASSPHRASE, key[32:], addr=1)
+            check(refused(dev, WIFI_COMMIT, bytes([sec])) == "VALUE", f"{what}: COMMIT refused with VALUE")
+        check(refused(dev, WIFI_PASSPHRASE, b"x", addr=2) == "ADDRESS", "passphrase half 2: ADDRESS")
+        dev.pset(WIFI_SSID, b"DSPi-format-test")
+        check(refused(dev, WIFI_PASSPHRASE, b"x", addr=1) == "VALUE", "half 1 before half 0: VALUE")
+        w = get_wifi(dev)
+        check(not w["flags"] & 4, "no write queued by refused commits")
+        print("  (the open stage above is wiped by its 10 s timeout)")
+        time.sleep(10.5)
+        check(not get_wifi(dev)["flags"] & 8, "stage closed after its timeout")
+
+    if which in ("store", "all"):
+        dev.pset(WIFI_SSID, b"DSPi-bench-no-such-network")
+        dev.pset(WIFI_PASSPHRASE, b"dummy-passphrase-0000", addr=0)
+        dev.pset(WIFI_COMMIT, b"\x02")
+        check(wait_write(dev), "dummy network written")
+        check(get_ssid(dev) == b"DSPi-bench-no-such-network", "SSID reads back")
+        w = get_wifi(dev)
+        check(w["flags"] & 0x11 == 0x11 and w["security"] == 2, "stored, key present, WPA2")
+        seen, drops = watch_join(dev, 40.0, "join")
+        reasons = {r for _, _, r, _ in seen}
+        check(any(st == "JOINING" for _, st, _, _ in seen), "attempts start without a USB action")
+        check(reasons & {"NOT_FOUND", "TIMEOUT", "JOIN_FAILED"}, f"fails cleanly ({', '.join(sorted(reasons))})")
+        check(not any(st == "FAILED" for _, st, _, _ in seen), "keeps retrying (not AUTH_FAILED)")
+        waits = [n for _, st, _, n in seen if st == "RETRY_WAIT"]
+        check(len(waits) >= 3 and waits[-1] > waits[0], f"back-off grows: {waits} ms")
+        check(drops == 0, f"radio UP and Bluetooth READY throughout ({drops} bad polls)")
+        print(f"  worst wireless poll {get_bus_stats(dev)[5]} us, attempts {get_wifi(dev)['attempts']}")
+
+    if which in ("enable", "all"):
+        dev.pset(WIFI_ENABLE, b"\x00")
+        wait_write(dev)
+        a0 = get_wifi(dev)["attempts"]
+        time.sleep(6.0)
+        w = get_wifi(dev)
+        check(w["state"] == 0 and dev.pget(WIFI_ENABLE)[0] == 0, "disabled: OFF")
+        check(w["attempts"] == a0, "disabled: no attempts")
+        dev.pset(WIFI_ENABLE, b"\x01")
+        wait_write(dev)
+        time.sleep(2.0)
+        check(get_wifi(dev)["attempts"] > 0, "enabled again: attempts resume")
+
+    if which in ("country", "all"):
+        for cc in ("GB", "US", "DE", "JP", "QQ", "XX"):
+            before = get_status(dev)["attempts"]
+            dev.pset(WIFI_COUNTRY, cc.encode())
+            wait_write(dev)
+            s = wait_boot(dev, before, 6.0)
+            stored, used, cflags = get_country(dev)
+            b = wait_bt(dev, -1, 3.0)
+            print(f"  country {cc}: stored {stored}, in use {used}, flags {cflags}, radio "
+                  f"{name_of(STATE_NAMES, s['state']) if s else '?'}, Bluetooth "
+                  f"{name_of(BT_STATE_NAMES, b['state']) if b else '?'}")
+            check(stored == cc and s and s["state"] == ST_UP and b and b["state"] == BT_READY,
+                  f"country {cc}: stored, radio UP, Bluetooth READY")
+
+    if which in ("d2", "all"):
+        dev.pset(WIFI_COUNTRY, b"GB")
+        wait_write(dev)
+        dev.pset(DIAG_RADIO_CTRL, b"\x03")
+        wait_write(dev)
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 3, "control bits stored")
+        ssid = get_ssid(dev)
+        dev.pset(STORE_FACTORY_RESET)
+        time.sleep(1.0)
+        wait_write(dev)
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 0, "D2: factory reset turns wireless control off")
+        check(get_ssid(dev) == ssid and get_country(dev)[0] == "GB", "D2: network and country kept")
+
+    if which in ("forget", "all"):
+        dev.pset(WIFI_COUNTRY, b"GB")
+        wait_write(dev)
+        dev.pset(WIFI_FORGET, b"\x00")
+        wait_write(dev)
+        w = get_wifi(dev)
+        check(get_ssid(dev) == b"" and not w["flags"] & 0x11 and w["state"] == 0, "forget Wi-Fi: network gone, OFF")
+        check(get_country(dev)[0] == "GB", "forget Wi-Fi: country kept")
+        dev.pset(DIAG_RADIO_CTRL, b"\x01")
+        wait_write(dev)
+        dev.pset(WIFI_FORGET, b"\x01")
+        wait_write(dev)
+        check(get_country(dev)[0] == "XX" and dev.pget(DIAG_RADIO_CTRL)[0] == 0 and dev.pget(WIFI_ENABLE)[0] == 1,
+              "forget all: country XX, control off, Wi-Fi enabled (defaults)")
+    check(wait_up(dev, 6.0), "radio UP at the end")
+    return 0 if ok else 1
+
+
+def get_scan(dev):
+    r = dev.pget(RADIO_WIFI_SCAN, length=16)
+    st, n, cap, flags, heard, dropped, ms, status = struct.unpack("<BBBBHHIi", bytes(r))
+    return dict(state=st, n=n, cap=cap, flags=flags, heard=heard, dropped=dropped, ms=ms, status=status)
+
+
+def get_scan_results(dev):
+    out, first = [], 0
+    while True:
+        r = bytes(dev.pget(RADIO_WIFI_SCAN_RESULTS, addr=first))
+        total, _, n, size = r[0:4]
+        for i in range(n):
+            e = r[4 + i * size:4 + (i + 1) * size]
+            out.append(dict(ssid=e[1:1 + min(e[0], 32)], bssid=e[33:39], channel=e[39],
+                            rssi=struct.unpack_from("<b", e, 40)[0], sec=e[41], cipher=e[42], seen=e[43]))
+        first += n
+        if n == 0 or first >= total:
+            return out
+
+
+def fmt_security(sec, cipher):
+    names = [n for bit, n in SCAN_SEC if sec & bit]
+    if not names:
+        names = ["WEP" if sec & 1 else "open"]
+    ciph = lambda sh: "+".join(n for bit, n in SCAN_CIPHER if cipher >> sh & bit) or "-"
+    txt = "/".join(names)
+    if names[0] not in ("open", "WEP"):
+        txt += f" pairwise {ciph(0)} group {ciph(2)}"
+    return txt + (" (IEs cut short)" if sec & 0x20 else "")
+
+
+def cmd_scan(dev, ssid=None, timeout_s=12.0):
+    """Starts a scan, waits for it, prints the table sorted by RSSI and drops the results."""
+    payload = b"\x01" + (ssid.encode("utf-8") if ssid else b"")
+    end = time.monotonic() + 5.0
+    while True:
+        why = refused(dev, RADIO_WIFI_SCAN, payload)
+        if why is None:
+            break
+        if why != "BUSY" or time.monotonic() > end:
+            print(f"scan refused: {why}")
+            return 1
+        time.sleep(0.2)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        s = get_scan(dev)
+        if s["state"] in (3, 4):
+            break
+        time.sleep(0.1)
+    rows = get_scan_results(dev)
+    dev.pset(RADIO_WIFI_SCAN, b"\x00")
+    print(f"scan {name_of(SCAN_STATES, s['state'])} in {s['ms']} ms, final status {s['status']}, "
+          f"{len(rows)} networks kept of capacity {s['cap']}, {s['heard']} results heard, {s['dropped']} dropped"
+          + (f", directed at '{ssid}'" if ssid else ""))
+    print(f"  {'SSID':32s} {'BSSID':17s} {'ch':>3s} {'RSSI':>4s} {'seen':>4s}  security")
+    for e in sorted(rows, key=lambda e: -e["rssi"]):
+        name = e["ssid"].decode("utf-8", "replace") if e["ssid"] else "(hidden)"
+        print(f"  {name:32s} {e['bssid'].hex(':')} {e['channel']:3d} {e['rssi']:4d} {e['seen']:4d}  "
+              f"{fmt_security(e['sec'], e['cipher'])}")
+    return 0 if s["state"] == 3 else 1
+
+
+RESET_NAMES = ["power-on or other", "watchdog timeout", "software reboot"]
+SNAP_REASONS = {1: "periodic copy", 2: "EP0 wedge reboot"}
+
+
+def fmt_setup(b):
+    rt, req, wv, wi, wl = struct.unpack("<BBHHH", bytes(b))
+    return f"bmRequestType 0x{rt:02x} bRequest 0x{req:02x} wValue 0x{wv:04x} wIndex 0x{wi:04x} wLength {wl}"
+
+
+def cmd_usb(dev):
+    """Bench USB counters and the copy the previous boot left in watchdog scratch 0 to 3."""
+    r = dev.pget(DIAG_USB_HEALTH, length=52)
+    setups, ep0 = struct.unpack_from("<II", r, 0)
+    resets, unplugs, susp, res, mounts, umounts = struct.unpack_from("<6H", r, 8)
+    since, flags, prev_reset, served = struct.unpack_from("<IBBH", r, 28)
+    words = struct.unpack_from("<4I", r, 36)
+    print(f"setups     {setups} queued by the USB IRQ, {served} handler callback calls (1 or 2 per request, low 16 bits), "
+          f"{ep0} EP0 stages completed by the stack")
+    print(f"bus        resets {resets}, unplugs {unplugs}, suspends {susp}, resumes {res}, mounts {mounts}, "
+          f"unmounts {umounts}")
+    print(f"last setup {fmt_setup(r[20:28])}, "
+          f"{'never' if since == 0xFFFFFFFF else f'{since} ms ago'}")
+    print(f"stack      {'mounted' if flags & 1 else 'NOT mounted'}, {'SUSPENDED' if flags & 2 else 'not suspended'}"
+          f", {'ready' if flags & 4 else 'not ready'}")
+    print(f"last reset {name_of(RESET_NAMES, prev_reset)}")
+    if not words[0]:
+        print("previous   no copy (power-on, or the previous firmware kept none); nothing survives a power cycle")
+        return 0
+    w0, w1, w2, w3 = words
+    print(f"previous   {SNAP_REASONS.get((w0 >> 16) & 0xFF, '?')}: setups {w1 >> 16} (low 16 bits), "
+          f"EP0 stages {w1 & 0xFFFF}, flags {'mounted ' if w0 >> 8 & 1 else 'NOT-mounted '}"
+          f"{'suspended ' if w0 >> 8 & 2 else ''}{'setups-without-EP0 ' if w0 >> 8 & 4 else ''}"
+          f"last setup {w0 & 0xFF} s before the copy (255 = never or longer)")
+    print(f"           bus resets {w2 & 0xFF}, suspends {w2 >> 8 & 0xFF}, resumes {w2 >> 16 & 0xFF}, "
+          f"mounts {w2 >> 24 & 0xF}, unmounts {w2 >> 28 & 0xF} (saturating or low bits)")
+    print(f"           last setup bmRequestType 0x{w3 & 0xFF:02x} bRequest 0x{w3 >> 8 & 0xFF:02x} "
+          f"wValue high 0x{w3 >> 16 & 0xFF:02x} wIndex high 0x{w3 >> 24:02x}")
+    return 0
+
+
+PHASE_NAMES = ["BT bring-up", "Wi-Fi idle", "connecting", "joined", "scan"]
+POLL_FLAGS = ((0x01, "F2-rx"), (0x02, "F2-tx"), (0x04, "event"), (0x08, "irq-poll"), (0x10, "ioctl-start"),
+              (0x20, "ioctl-end"), (0x40, "LED-ioctl"), (0x80, "BT-slice"))
+IOCTL_NAMES = "IDLE QUEUED SENDING WAIT DONE FAILED".split()
+JOIN_STEPS = "DISASSOC WSEC SUP_WPA EAPVER TMO PMK SAE INFRA AUTH MFP WPA_AUTH SSID WAIT".split()
+QUERY_STEPS = "BSSID CHANNEL RSSI".split()
+
+
+def fmt_join_step(step, joined):
+    """wifi_join.c step: the join script position, or the link query while JOINED; 0x80 = ioctl out."""
+    names = QUERY_STEPS if joined else JOIN_STEPS
+    return name_of(names, step & 0x7F) + ("(out)" if step & 0x80 else "")
+
+
+def cmd_poll_peaks(dev, clear):
+    """Bench wireless_poll() peaks per phase and the context of the overall worst call."""
+    r = dev.pget(DIAG_POLL_PEAKS, length=56)
+    peaks = struct.unpack_from("<5H", r, 0)
+    worst, svc, wifi, bt, rest, since = struct.unpack_from("<5HI", r, 10)
+    phase, wst, js0, js1, flags, io0, io1, bst = r[24:32]
+    calls = struct.unpack_from("<5I", r, 32)
+    bs0, bs1 = r[52], r[53]
+    print(f"{'phase':12s} {'peak us':>8s} {'calls':>10s}")
+    for n, p, c in zip(PHASE_NAMES, peaks, calls):
+        print(f"{n:12s} {p:8d} {c:10d}")
+    if not worst:
+        print("worst      none recorded")
+    else:
+        joined = wst == 3
+        print(f"worst      {worst} us, {since / 1000:.1f} s ago, phase {name_of(PHASE_NAMES, phase)}, "
+              f"Wi-Fi {name_of(STATES, wst)}, BT {name_of(BT_STATE_NAMES, bst)}")
+        print(f"split      service {svc} us, Wi-Fi scan+join {wifi} us, BT {bt} us, rest (LED, USB, bookkeeping) {rest} us")
+        print(f"inside     {' '.join(n for b, n in POLL_FLAGS if flags & b) or 'nothing flagged'}; "
+              f"ioctl {name_of(IOCTL_NAMES, io0)} -> {name_of(IOCTL_NAMES, io1)}; "
+              f"join step {fmt_join_step(js0, joined)} -> {fmt_join_step(js1, joined)}; "
+              f"BT step {name_of(BT_STEP_NAMES, bs0)} -> {name_of(BT_STEP_NAMES, bs1)}")
+    if clear:
+        dev.pset(DIAG_POLL_PEAKS)
+        print("cleared")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--watch", nargs="?", const=1.0, type=float, metavar="SECONDS")
+    ap.add_argument("--restart", type=int, metavar="N")
+    ap.add_argument("--pause-test", action="store_true")
+    ap.add_argument("--runs", type=int, default=100)
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--flash-stress", action="store_true")
+    ap.add_argument("--count", type=int, default=50)
+    ap.add_argument("--bt", action="store_true", help="also require Bluetooth READY with BD_ADDR = MAC + 1")
+    ap.add_argument("--usb", action="store_true", help="bench USB counters and the previous boot's copy")
+    ap.add_argument("--wifi", action="store_true", help="Wi-Fi join state and stored settings")
+    ap.add_argument("--poll-peaks", action="store_true", help="bench wireless poll peaks per phase")
+    ap.add_argument("--clear", action="store_true", help="with --poll-peaks: clear them after reading")
+    ap.add_argument("--scan", nargs="?", const="", metavar="SSID",
+                    help="scan for Wi-Fi networks; an SSID also probes for that (hidden) network")
+    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "d2", "forget", "all"],
+                    help="credential-free Wi-Fi checks with dummy values (d2 and forget need a bench build)")
+    a = ap.parse_args(argv)
+    try:
+        dev = DspiDevice()
+        check_pages(dev, [DIAG_BUS_PAUSE] if a.pause_test else [DIAG_UPLOAD_VERIFY] if a.verify else
+                    [DIAG_USB_HEALTH] if a.usb else [DIAG_POLL_PEAKS] if a.poll_peaks else
+                    [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
+        if a.usb:
+            return cmd_usb(dev)
+        if a.poll_peaks:
+            return cmd_poll_peaks(dev, a.clear)
+        if a.wifi:
+            stored, used, cflags = get_country(dev)
+            print(fmt_wifi(get_wifi(dev), get_ssid(dev)))
+            print(f"country    stored {stored}, in use {used}{' (refused, fell back)' if cflags & 1 else ''}")
+            return 0
+        if a.wifi_test:
+            return cmd_wifi_test(dev, a.wifi_test)
+        if a.scan is not None:
+            return cmd_scan(dev, a.scan or None)
+        if a.watch is not None:
+            return cmd_watch(dev, a.watch)
+        if a.restart:
+            return cmd_restart(dev, a.restart, a.bt)
+        if a.pause_test:
+            return cmd_pause_test(dev, a.runs)
+        if a.verify:
+            return cmd_verify(dev)
+        if a.flash_stress:
+            return cmd_flash_stress(dev, a.count, a.bt)
+        return cmd_status(dev, a.bt)
+    except Disconnected as e:
+        sys.exit(f"no device: {e}")
+    except ProtocolError as e:
+        sys.exit(f"protocol error: {e}")
+    except PagedStall as e:
+        sys.exit(f"command refused: {e}")
+    except (Stall, Timeout) as e:
+        sys.exit(f"transfer failed: {e}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

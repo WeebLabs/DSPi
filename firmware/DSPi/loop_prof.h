@@ -11,7 +11,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Main-loop sections in loop order: LOOP_PROF(id) closes the running one.
+// Main-loop sections in loop order: LOOP_PROF(id) closes the running one. LP_WIRELESS
+// (radio builds, before LP_TRANSPORTS) sits last so other section numbers never move.
 #define LOOP_PROF_SECTION_LIST(X)            \
     X(LP_HEAD,          "head")              \
     X(LP_USB_VENDOR,    "usb+vendor")        \
@@ -28,7 +29,8 @@
     X(LP_EQ_UPDATES,    "eq_updates")        \
     X(LP_COEFF_UPDATES, "coeff_updates")     \
     X(LP_DEFERRED_OPS,  "deferred_ops")      \
-    X(LP_DELIVERY_END,  "delivery_end")
+    X(LP_DELIVERY_END,  "delivery_end")      \
+    X(LP_WIRELESS,      "wireless")
 
 // Background steps accounted against the step budget (bg_job.h).
 #define BG_JOB_LIST(X)                       \

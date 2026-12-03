@@ -1,0 +1,583 @@
+/*
+ * radio_svc.c: per-pass radio service once F2 is up (SDK-free).
+ * Protocol: Documentation/Features/wifi_bluetooth/research_bus.md sections 2.9 and 5.
+ */
+#include "radio_svc.h"
+
+#include <string.h>
+
+_Alignas(4) uint8_t radio_pkt[RADIO_PKT_BYTES];
+
+#define SYNC_TIMEOUT_US  200u
+#define XFER_TIMEOUT_US  20000u     // an asynchronous transfer with no progress this long is aborted
+#define PAUSE_BP_ADDR    0x00000100u
+#define PAUSE_F1_BYTES   64u
+#define PAUSE_F1_HEAD    8u
+#define PAUSE_VER_LEN    128u
+#define BODY_CAP         (RADIO_PKT_BYTES - SDPCM_PEEK_LEN)
+
+enum { KIND_DISCARD = 0, KIND_RESP, KIND_EVENT };
+#ifdef DSPI_RADIO_BENCH
+enum { PS_START = 0, PS_F1_HELD, PS_F2_WAIT, PS_F2_HOLD, PS_F2_RESUMED };
+#endif
+
+static uint32_t now_us(const RadioSvc *s) { return s->bus->ops->now_us(s->bus->ctx); }
+static bool after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
+static uint16_t round4(uint32_t n) { return (uint16_t)((n + 3u) & ~3u); }
+static uint16_t peek_len(const RadioSvc *s) {
+    uint16_t p = round4(s->rx_frame_len);
+    return p < SDPCM_PEEK_LEN ? p : (uint16_t)SDPCM_PEEK_LEN;
+}
+
+// Stall timeouts count from the last segment issued, not the transfer start: a main loop
+// held off for tens of ms must not abort a healthy transfer that only needs re-arming.
+static void xfer_mark(RadioSvc *s, uint32_t now) {
+    s->xfer_seg = s->bus->seg_i;
+    s->xfer_t0 = now;
+}
+
+void radio_svc_init(RadioSvc *s, RadioBus *bus) {
+    memset(s, 0, sizeof *s);
+    s->bus = bus;
+    sdpcm_init(&s->sdpcm);
+}
+
+// ---- ioctl engine ----
+
+static void ioctl_fail(RadioSvc *s, int err) {
+    s->ioctl_state = RADIO_IOCTL_FAILED;
+    s->ioctl_err = (int8_t)err;
+}
+
+static bool pkt_owned(const RadioSvc *s) {
+    if (s->rx_phase == RADIO_RX_BODY && s->rx_kind != KIND_DISCARD) return true;
+#ifdef DSPI_RADIO_BENCH
+    return s->pause.state == RADIO_PAUSE_RUNNING && s->pause.fn == 1;
+#else
+    return false;
+#endif
+}
+
+static int ioctl_check(const RadioSvc *s, uint32_t payload_len) {
+    if (s->ioctl_state != RADIO_IOCTL_IDLE || pkt_owned(s)) return RADIO_ERR_BUSY;
+    if (SDPCM_CTL_HDR_LEN + payload_len > RADIO_PKT_BYTES) return RADIO_ERR_ARG;
+    return RADIO_OK;
+}
+
+// Payload bytes [0, used) are already in radio_pkt; zero the padding up to the word end.
+static void ioctl_queue(RadioSvc *s, uint32_t cmd, bool set, uint16_t used, uint16_t resp_cap) {
+    uint16_t end = round4(SDPCM_CTL_HDR_LEN + used);
+    memset(radio_pkt + SDPCM_CTL_HDR_LEN + used, 0, (size_t)(end - SDPCM_CTL_HDR_LEN - used));
+    s->ioctl_cmd = cmd;
+    s->ioctl_set = set;
+    s->tx_head_len = used;
+    s->tx_body = NULL;
+    s->tx_body_len = 0;
+    s->ioctl_resp_cap = resp_cap;
+    s->ioctl_len = 0;
+    s->ioctl_status = 0;
+    s->ioctl_err = 0;
+    s->ioctl_deadline = now_us(s) + RADIO_IOCTL_TIMEOUT_US;
+    s->ioctl_state = RADIO_IOCTL_QUEUED;
+}
+
+int radio_ioctl_start(RadioSvc *s, uint32_t cmd, bool set, const void *payload,
+                      uint16_t len, uint16_t resp_len) {
+    uint32_t total = (uint32_t)len + (set ? 0u : resp_len);
+    int r = ioctl_check(s, total);
+    if (r) return r;
+    uint8_t *p = radio_pkt + SDPCM_CTL_HDR_LEN;
+    if (len) memmove(p, payload, len);
+    memset(p + len, 0, total - len);
+    ioctl_queue(s, cmd, set, (uint16_t)total, resp_len);
+    return RADIO_OK;
+}
+
+int radio_iovar_set(RadioSvc *s, const char *name, const void *val, uint16_t len) {
+    size_t n = strlen(name) + 1;
+    uint32_t total = (uint32_t)n + len;
+    int r = ioctl_check(s, total);
+    if (r) return r;
+    uint8_t *p = radio_pkt + SDPCM_CTL_HDR_LEN;
+    memcpy(p, name, n);
+    if (len) memmove(p + n, val, len);
+    ioctl_queue(s, WLC_SET_VAR, true, (uint16_t)total, 0);
+    return RADIO_OK;
+}
+
+int radio_ioctl_set_parts(RadioSvc *s, uint32_t cmd, const char *name, const void *a, uint16_t alen,
+                          const void *b, uint16_t blen, uint16_t vlen) {
+    size_t n = name ? strlen(name) + 1 : 0;
+    if ((uint32_t)alen + blen > vlen) return RADIO_ERR_ARG;
+    uint32_t total = (uint32_t)n + vlen;
+    int r = ioctl_check(s, total);
+    if (r) return r;
+    uint8_t *p = radio_pkt + SDPCM_CTL_HDR_LEN;
+    if (n) memcpy(p, name, n);
+    if (alen) memcpy(p + n, a, alen);
+    if (blen) memcpy(p + n + alen, b, blen);
+    memset(p + n + alen + blen, 0, vlen - alen - blen);
+    ioctl_queue(s, name ? WLC_SET_VAR : cmd, true, (uint16_t)total, 0);
+    return RADIO_OK;
+}
+
+int radio_iovar_get(RadioSvc *s, const char *name, uint16_t resp_len) {
+    size_t n = strlen(name) + 1;
+    if (n > RADIO_PKT_BYTES) return RADIO_ERR_ARG;
+    return radio_ioctl_start(s, WLC_GET_VAR, false, name, (uint16_t)n, resp_len);
+}
+
+int radio_ioctl_start_gather(RadioSvc *s, uint32_t cmd, const void *head, uint16_t head_len,
+                             const void *body, uint16_t body_len) {
+    if ((head_len & 3u) || (body_len && (!body || ((uintptr_t)body & 3u))) ||
+        SDPCM_CTL_HDR_LEN + (uint32_t)head_len + body_len > RADIO_F2_MAX)
+        return RADIO_ERR_ARG;
+    int r = ioctl_check(s, head_len);
+    if (r) return r;
+    if (head_len) memmove(radio_pkt + SDPCM_CTL_HDR_LEN, head, head_len);
+    ioctl_queue(s, cmd, true, head_len, 0);
+    s->tx_body = body;
+    s->tx_body_len = body_len;
+    s->tx_tail = 0;
+    uint16_t whole = (uint16_t)(body_len & ~3u);
+    if (body_len & 3u) memcpy(&s->tx_tail, s->tx_body + whole, body_len & 3u);
+    return RADIO_OK;
+}
+
+int radio_ioctl_poll(RadioSvc *s, uint16_t *resp_len, int32_t *status) {
+    switch (s->ioctl_state) {
+    case RADIO_IOCTL_IDLE:
+        return RADIO_ERR_ARG;
+    case RADIO_IOCTL_DONE:
+        s->ioctl_state = RADIO_IOCTL_IDLE;
+        if (status) *status = s->ioctl_status;
+        if (s->ioctl_status != 0) return RADIO_ERR_IOCTL;
+        if (resp_len) *resp_len = s->ioctl_len;
+        return RADIO_OK;
+    case RADIO_IOCTL_FAILED:
+        s->ioctl_state = RADIO_IOCTL_IDLE;
+        return s->ioctl_err ? s->ioctl_err : RADIO_ERR_TIMEOUT;
+    default:
+        return RADIO_PENDING;
+    }
+}
+
+bool radio_ioctl_idle(const RadioSvc *s) { return s->ioctl_state == RADIO_IOCTL_IDLE; }
+
+static void ioctl_send(RadioSvc *s) {
+    uint16_t payload = (uint16_t)(s->tx_head_len + s->tx_body_len);
+    sdpcm_build_ioctl(&s->sdpcm, radio_pkt, s->ioctl_cmd, s->ioctl_set, 0, payload);
+    RadioSeg seg[3];
+    uint8_t n = 0;
+    uint16_t head = round4(SDPCM_CTL_HDR_LEN + s->tx_head_len);
+    uint32_t total = head;
+    RadioSeg h = { radio_pkt, head, 0, 0 };
+    seg[n++] = h;
+    uint16_t whole = (uint16_t)(s->tx_body_len & ~3u);
+    if (whole) {
+        RadioSeg b = { (void *)(uintptr_t)s->tx_body, whole, 0, 0 };
+        seg[n++] = b;
+        total += whole;
+    }
+    if (s->tx_body_len & 3u) {
+        RadioSeg t = { &s->tx_tail, 4, 0, 0 };
+        seg[n++] = t;
+        total += 4;
+    }
+    int r = radio_bus_start(s->bus, radio_cmd(true, RADIO_FN_WLAN, 0, total), seg, n);
+    if (r < 0) {
+        ioctl_fail(s, r);
+        return;
+    }
+    s->ioctl_state = RADIO_IOCTL_SENDING;
+    s->rx_phase = RADIO_RX_TX;
+    xfer_mark(s, now_us(s));
+}
+
+// ---- F2 receive ----
+
+static void rx_complete(RadioSvc *s) {
+    int r = radio_bus_finish(s->bus);
+    s->rx_phase = RADIO_RX_IDLE;
+    if (s->rx_kind == KIND_DISCARD) return;
+    if (r < 0) {
+        s->stats.frame_errors++;
+        if (s->rx_kind == KIND_RESP) ioctl_fail(s, r);
+        return;
+    }
+    memcpy(radio_pkt, s->rx_hdr, peek_len(s));
+    if (s->rx_kind == KIND_RESP) {
+        if (s->rx_cdc_late) {
+            CdcHdr cdc;
+            cdc_parse(radio_pkt + s->rx_off - CDC_HDR_LEN, CDC_HDR_LEN, &cdc);
+            if (cdc.id != s->sdpcm.ioctl_id) {
+                s->stats.rx_discards++;
+                return;
+            }
+            if (cdc.len < s->rx_copy) s->rx_copy = (uint16_t)cdc.len;
+            s->ioctl_status = cdc.status;
+        }
+        memmove(radio_pkt, radio_pkt + s->rx_off, s->rx_copy);
+        s->ioctl_len = s->rx_copy;
+        s->ioctl_state = RADIO_IOCTL_DONE;
+        return;
+    }
+    uint16_t avail = s->rx_frame_len < RADIO_PKT_BYTES ? s->rx_frame_len : (uint16_t)RADIO_PKT_BYTES;
+    RadioEvent ev;
+    int off = bdc_payload_offset(radio_pkt + s->rx_off, (uint16_t)(avail - s->rx_off));
+    // Two event-channel frames without a Broadcom event arrive at every boot: dropped, not errors.
+    if (off < 0 || radio_event_parse(radio_pkt + s->rx_off + off,
+                                     (uint16_t)(avail - s->rx_off - off), &ev) < 0) {
+        s->stats.rx_discards++;
+        return;
+    }
+    s->stats.events++;
+    if (s->on_event) s->on_event(s->ev_ctx, &ev);
+}
+
+// Destination chosen: fetch what is kept, discard the rest through the bus remainder.
+static void rx_go(RadioSvc *s) {
+    RadioBus *b = s->bus;
+    uint16_t padded = round4(s->rx_frame_len), peek = peek_len(s);
+    uint16_t want = 0;
+    if (s->rx_kind == KIND_RESP) {
+        uint32_t end = (uint32_t)s->rx_off + s->rx_copy;
+        if (end > peek) want = round4(end - peek);
+    } else if (s->rx_kind == KIND_EVENT) {
+        want = (uint16_t)(padded - peek);
+        if (want > BODY_CAP) {
+            want = BODY_CAP;
+            s->stats.rx_discards++;
+        }
+    }
+    if (want > padded - peek) want = (uint16_t)(padded - peek);
+    if (b->state == RADIO_BUS_HELD) {
+        if (want) radio_bus_append_rx(b, radio_pkt + SDPCM_PEEK_LEN, want);
+        radio_bus_resume(b);
+    }
+    s->rx_phase = RADIO_RX_BODY;
+    xfer_mark(s, now_us(s));
+    if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
+}
+
+#ifdef DSPI_RADIO_BENCH
+static bool pause_wants_frame(const RadioSvc *s) {
+    return s->pause.state == RADIO_PAUSE_RUNNING && s->pause.fn == 2 && s->pause_step == PS_F2_WAIT;
+}
+#endif
+
+// Header peek is in rx_hdr with CS still low: parse it and choose the destination.
+static void rx_header(RadioSvc *s) {
+    const uint8_t *h = (const uint8_t *)s->rx_hdr;
+    uint16_t len = s->rx_frame_len, peek = peek_len(s);
+    uint16_t avail = peek < len ? peek : len;
+    SdpcmRx rx;
+    CdcHdr cdc;
+    s->rx_kind = KIND_DISCARD;
+    s->stats.f2_rx++;
+    if (sdpcm_parse(&s->sdpcm, h, avail, &rx) < 0 || rx.len > len) {
+        s->stats.frame_errors++;
+    } else if (rx.credit_only) {
+        // credit already applied by the parse
+    } else if (rx.chan == SDPCM_CHAN_CONTROL) {
+        // The radio may pad the SDPCM header far past the peek (224 bytes seen on a GET
+        // response). Then the CDC header is checked once the frame is in radio_pkt.
+        uint32_t off = (uint32_t)rx.hdr_len + CDC_HDR_LEN;
+        bool late = off > avail;
+        if (off > rx.len || (!late && cdc_parse(h + rx.hdr_len, CDC_HDR_LEN, &cdc) < 0)) {
+            s->stats.frame_errors++;
+        } else if (s->ioctl_state == RADIO_IOCTL_WAIT && off <= RADIO_PKT_BYTES &&
+                   (late || cdc.id == s->sdpcm.ioctl_id)) {
+            uint32_t plen = rx.len - off;
+            if (!late && cdc.len < plen) plen = cdc.len;
+            if (plen > s->ioctl_resp_cap) plen = s->ioctl_resp_cap;
+            if (off + plen > RADIO_PKT_BYTES) plen = RADIO_PKT_BYTES - off;
+            s->rx_kind = KIND_RESP;
+            s->rx_cdc_late = late;
+            s->rx_off = (uint16_t)off;
+            s->rx_copy = (uint16_t)plen;
+            if (!late) s->ioctl_status = cdc.status;
+#ifdef DSPI_RADIO_BENCH
+            if (pause_wants_frame(s)) {
+                s->pause_step = PS_F2_HOLD;
+                s->pause_t0 = now_us(s);
+                s->pause_until = s->pause_t0 + (uint32_t)s->pause.hold_ms * 1000u;
+                s->ioctl_deadline = s->pause_until + RADIO_IOCTL_TIMEOUT_US;
+                return;
+            }
+#endif
+        } else {
+            s->stats.rx_discards++;
+        }
+    } else if (rx.chan == SDPCM_CHAN_EVENT && s->ioctl_state != RADIO_IOCTL_QUEUED) {
+        s->rx_kind = KIND_EVENT;
+        s->rx_off = rx.hdr_len;
+    } else {
+        s->stats.rx_discards++;   // data, unknown channel, or an event while a request waits
+    }
+    rx_go(s);
+}
+
+static bool rx_start(RadioSvc *s) {
+    RadioBus *b = s->bus;
+    if (!(b->status & RADIO_ST_F2_PKT_AVAIL)) return false;
+    uint16_t len = (uint16_t)RADIO_ST_F2_PKT_LEN(b->status);
+    if (len == 0) {
+        // A length the bus cannot read: terminate the frame in the radio.
+        s->stats.frame_errors++;
+        radio_reg_write(b, RADIO_FN_BP, RADIO_F1_FRAME_CTRL, 1, 1);
+        return true;
+    }
+    s->rx_frame_len = len;
+    if (radio_f2_read_start(b, len, s->rx_hdr, peek_len(s)) < 0) return false;
+    s->rx_phase = RADIO_RX_HDR;
+    if (radio_bus_wait(b, SYNC_TIMEOUT_US) < 0) {
+        s->stats.frame_errors++;
+        s->rx_phase = RADIO_RX_IDLE;
+        return true;
+    }
+    rx_header(s);
+    return true;
+}
+
+// ---- bench bus-pause test ----
+#ifdef DSPI_RADIO_BENCH
+
+static void pause_end(RadioSvc *s, bool check_pattern) {
+    RadioPauseResult *p = &s->pause;
+    if (check_pattern) {
+        uint32_t v = 0;
+        if (radio_reg_read(s->bus, RADIO_FN_BUS, RADIO_F0_TEST_RO, 4, &v) < 0 || v != RADIO_TEST_PATTERN)
+            p->pattern_fails++;
+    }
+    p->runs++;
+    p->state = RADIO_PAUSE_DONE;
+    s->pause_step = PS_START;
+}
+
+static void pause_f1_finish(RadioSvc *s, bool quiesce) {
+    RadioBus *b = s->bus;
+    RadioPauseResult *p = &s->pause;
+    p->last_held_us = now_us(s) - s->pause_t0;
+    radio_bus_resume(b);
+    int r = radio_bus_wait(b, SYNC_TIMEOUT_US);
+    if (r == RADIO_OK) r = radio_bus_finish(b);
+    s->rx_phase = RADIO_RX_IDLE;
+    if (r < 0) p->errors++;
+    else if (memcmp(radio_pkt, radio_pkt + PAUSE_F1_BYTES, PAUSE_F1_BYTES) != 0) p->mismatches++;
+    if (quiesce) p->quiesced++;
+    pause_end(s, !quiesce);
+}
+
+// Reference read into radio_pkt[0..63], then the same read held after 8 data bytes.
+static int pause_f1_hold(RadioSvc *s) {
+    RadioBus *b = s->bus;
+    int r = radio_bp_read(b, PAUSE_BP_ADDR, radio_pkt, PAUSE_F1_BYTES);
+    if (r < 0) return r;
+    RadioSeg seg[2] = {
+        { radio_pkt + PAUSE_F1_BYTES, PAUSE_F1_HEAD, 1, 1 },
+        { radio_pkt + PAUSE_F1_BYTES + PAUSE_F1_HEAD, PAUSE_F1_BYTES - PAUSE_F1_HEAD, 1, 0 },
+    };
+    uint32_t f1 = (PAUSE_BP_ADDR & (RADIO_WINDOW_SIZE - 1u)) | 0x8000u;
+    r = radio_bus_start(b, radio_cmd(false, RADIO_FN_BP, f1, PAUSE_F1_BYTES), seg, 2);
+    if (r < 0) return r;
+    r = radio_bus_wait(b, SYNC_TIMEOUT_US);
+    if (r < 0) return r;
+    if (b->state != RADIO_BUS_HELD) {
+        radio_bus_finish(b);
+        return RADIO_ERR_ARG;
+    }
+    s->pause_t0 = now_us(s);
+    s->pause_until = s->pause_t0 + (uint32_t)s->pause.hold_ms * 1000u;
+    s->pause_step = PS_F1_HELD;
+    s->rx_phase = RADIO_RX_PAUSE;
+    return RADIO_OK;
+}
+
+// Returns true when the pause run used the bus this pass.
+static bool pause_poll(RadioSvc *s) {
+    RadioPauseResult *p = &s->pause;
+    if (p->fn == 1) {
+        if (pause_f1_hold(s) < 0) {
+            p->errors++;
+            pause_end(s, true);
+        }
+        return true;
+    }
+    if (s->pause_step == PS_START) {
+        if (s->ioctl_state != RADIO_IOCTL_IDLE) return false;
+        int r = radio_iovar_get(s, "ver", PAUSE_VER_LEN);
+        if (r == RADIO_ERR_BUSY) return false;
+        if (r < 0) {
+            p->errors++;
+            pause_end(s, true);
+            return true;
+        }
+        s->pause_step = PS_F2_WAIT;
+        return false;
+    }
+    if (s->ioctl_state != RADIO_IOCTL_DONE && s->ioctl_state != RADIO_IOCTL_FAILED) return false;
+    uint16_t n = 0;
+    int32_t st = 0;
+    int r = radio_ioctl_poll(s, &n, &st);
+    // PS_F2_WAIT here means the response completed without the hold taking place.
+    if (r != RADIO_OK || s->pause_step != PS_F2_RESUMED) p->errors++;
+    else if (s->ref_ver && strncmp((const char *)radio_pkt, s->ref_ver, strlen(s->ref_ver)) != 0)
+        p->mismatches++;
+    pause_end(s, true);
+    return true;
+}
+
+int radio_svc_pause_start(RadioSvc *s, uint8_t fn, uint16_t hold_ms) {
+    if (fn != 1 && fn != 2) return RADIO_ERR_ARG;
+    if (s->quiesced || s->pause.state == RADIO_PAUSE_RUNNING || s->ioctl_state != RADIO_IOCTL_IDLE)
+        return RADIO_ERR_BUSY;
+    s->pause.state = RADIO_PAUSE_RUNNING;
+    s->pause.fn = fn;
+    s->pause.hold_ms = hold_ms;
+    s->pause_step = PS_START;
+    return RADIO_OK;
+}
+#endif
+
+// ---- per-pass service ----
+
+static void xfer_abort(RadioSvc *s) {
+    radio_bus_wait(s->bus, 0);
+    if (s->bus->state == RADIO_BUS_DONE) radio_bus_finish(s->bus);
+    if (s->rx_phase == RADIO_RX_TX || (s->rx_phase == RADIO_RX_BODY && s->rx_kind == KIND_RESP))
+        ioctl_fail(s, RADIO_ERR_TIMEOUT);
+    else if (s->rx_phase == RADIO_RX_BODY)
+        s->stats.frame_errors++;
+    // Drop the half-read frame in the radio; the write also refreshes the stale status word.
+    if (s->rx_phase == RADIO_RX_BODY) radio_reg_write(s->bus, RADIO_FN_BP, RADIO_F1_FRAME_CTRL, 1, 1);
+    s->rx_phase = RADIO_RX_IDLE;
+}
+
+// Advances the transaction the service owns; completion dispatches it.
+static void advance(RadioSvc *s, uint32_t now) {
+    RadioBus *b = s->bus;
+    switch (s->rx_phase) {
+    case RADIO_RX_TX:
+    case RADIO_RX_BODY: {
+        RadioBusState st = radio_bus_poll(b);
+        if (st != RADIO_BUS_DONE) {
+            if (b->seg_i != s->xfer_seg) xfer_mark(s, now);
+            else if (after(now, s->xfer_t0 + XFER_TIMEOUT_US)) xfer_abort(s);
+            return;
+        }
+        if (s->rx_phase == RADIO_RX_BODY) {
+            rx_complete(s);
+            return;
+        }
+        int r = radio_bus_finish(b);
+        s->rx_phase = RADIO_RX_IDLE;
+        s->stats.f2_tx++;
+        if (r < 0) ioctl_fail(s, r);
+        else if (s->ioctl_state == RADIO_IOCTL_SENDING) s->ioctl_state = RADIO_IOCTL_WAIT;
+        return;
+    }
+    case RADIO_RX_HDR:
+#ifdef DSPI_RADIO_BENCH
+        if (s->pause_step == PS_F2_HOLD) {
+            if (!after(now, s->pause_until)) return;
+            s->pause.last_held_us = now - s->pause_t0;
+            s->pause_step = PS_F2_RESUMED;
+            rx_go(s);
+            return;
+        }
+#endif
+        if (radio_bus_poll(b) != RADIO_BUS_RUN) rx_header(s);
+        return;
+#ifdef DSPI_RADIO_BENCH
+    case RADIO_RX_PAUSE:
+        if (after(now, s->pause_until)) pause_f1_finish(s, false);
+        return;
+#endif
+    default:
+        return;
+    }
+}
+
+static void irq_check(RadioSvc *s, uint32_t now) {
+    RadioBus *b = s->bus;
+    if (!b->ops->irq_line(b->ctx) && !after(now, s->last_irq_check_us + RADIO_IRQ_BACKSTOP_US)) return;
+    s->last_irq_check_us = now;
+    uint32_t v = 0;
+    if (radio_reg_read(b, RADIO_FN_BUS, RADIO_F0_INT_STATUS, 2, &v) < 0) return;
+    s->stats.irq_polls++;
+    if (v & RADIO_F0_INT_F1) s->bt_irq = true;
+    if (v) radio_reg_write(b, RADIO_FN_BUS, RADIO_F0_INT_STATUS, 2, v);
+}
+
+void radio_svc_poll(RadioSvc *s) {
+    if (s->quiesced) return;
+    RadioBus *b = s->bus;
+    uint32_t now = now_us(s);
+    if ((s->ioctl_state == RADIO_IOCTL_QUEUED || s->ioctl_state == RADIO_IOCTL_WAIT) &&
+        after(now, s->ioctl_deadline)) {
+        s->stats.ioctl_timeouts++;
+        ioctl_fail(s, RADIO_ERR_TIMEOUT);
+    }
+    if (s->rx_phase != RADIO_RX_IDLE) {
+        advance(s, now);
+        return;
+    }
+#ifdef DSPI_RADIO_BENCH
+    if (s->pause.state == RADIO_PAUSE_RUNNING && pause_poll(s)) return;
+#endif
+    if (s->ioctl_state == RADIO_IOCTL_QUEUED) {
+        bool ready = (b->status & RADIO_ST_F2_RX_READY) != 0;
+        if (!ready) {
+            uint32_t v;
+            radio_reg_read(b, RADIO_FN_BUS, RADIO_F0_STATUS, 4, &v);
+            ready = (b->status & RADIO_ST_F2_RX_READY) != 0;
+        }
+        if (ready && sdpcm_can_send(&s->sdpcm, false)) {
+            ioctl_send(s);
+            if (s->rx_phase == RADIO_RX_TX) advance(s, now);
+            return;
+        }
+        s->stats.credit_stalls++;
+    }
+    if (s->ioctl_state != RADIO_IOCTL_DONE && rx_start(s)) return;
+    irq_check(s, now);
+}
+
+// timeout_us bounds the wait for each next segment, so an interrupt that delays one
+// re-arm does not abort the transfer.
+int radio_svc_quiesce(RadioSvc *s, uint32_t timeout_us) {
+    RadioBus *b = s->bus;
+    uint32_t t0 = now_us(s);
+    uint8_t seg = b->seg_i, phase = s->rx_phase;
+    s->quiesced = true;
+    while (s->rx_phase != RADIO_RX_IDLE) {
+        uint32_t now = now_us(s);
+#ifdef DSPI_RADIO_BENCH
+        if (s->rx_phase == RADIO_RX_PAUSE) {
+            pause_f1_finish(s, true);
+        } else if (s->rx_phase == RADIO_RX_HDR && s->pause_step == PS_F2_HOLD) {
+            s->pause.last_held_us = now - s->pause_t0;
+            s->pause.quiesced++;
+            s->pause_step = PS_F2_RESUMED;
+            rx_go(s);
+        } else
+#endif
+        if (s->rx_phase == RADIO_RX_HDR) {
+            if (radio_bus_poll(b) != RADIO_BUS_RUN) rx_header(s);
+        } else {
+            advance(s, now);
+        }
+        if (b->seg_i != seg || s->rx_phase != phase) {
+            seg = b->seg_i;
+            phase = s->rx_phase;
+            t0 = now_us(s);
+        } else if (s->rx_phase != RADIO_RX_IDLE && now_us(s) - t0 > timeout_us) {
+            xfer_abort(s);
+            return RADIO_ERR_TIMEOUT;
+        }
+    }
+    return RADIO_OK;
+}
+
+void radio_svc_resume(RadioSvc *s) { s->quiesced = false; }

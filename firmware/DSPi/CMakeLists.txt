@@ -193,6 +193,57 @@ if (DSPI_WIRECAP)
     target_link_options(DSPi PRIVATE "LINKER:--wrap=gpio_set_function" "LINKER:--wrap=gpio_init")
 endif()
 
+# DSPI_RADIO: Pico W / Pico 2 W variant with the from-scratch CYW43439 driver (radio/).
+# The blobs are extracted from DSPI_RADIO_FW_DIR into the build dir and checked against
+# pinned hashes; nothing blob-derived is in the repo. Design: current_architecture.md.
+option(DSPI_RADIO "Build the Pico W / Pico 2 W radio variant (RADIO page)" OFF)
+option(DSPI_RADIO_BENCH "Add the radio bench commands (DIAG.RADIO_*); needs DSPI_RADIO" OFF)
+set(DSPI_RADIO_FW_DIR "$ENV{HOME}/.pico-sdk/sdk/2.2.0/lib/cyw43-driver/firmware" CACHE PATH
+    "cyw43-driver firmware directory the radio blobs are extracted from")
+if (DSPI_RADIO_BENCH AND NOT DSPI_RADIO)
+    message(FATAL_ERROR "DSPI_RADIO_BENCH needs DSPI_RADIO")
+endif()
+if (DSPI_RADIO)
+    if (NOT (PICO_BOARD STREQUAL "pico_w" OR PICO_BOARD STREQUAL "pico2_w"))
+        message(FATAL_ERROR "DSPI_RADIO needs PICO_BOARD pico_w or pico2_w, not ${PICO_BOARD}")
+    endif()
+    if (DSPI_WIRECAP)
+        message(FATAL_ERROR "DSPI_RADIO and DSPI_WIRECAP both use GPIO 24 and 25")
+    endif()
+    set(RADIO_BLOB_DIR ${CMAKE_CURRENT_BINARY_DIR}/radio_blobs)
+    set(RADIO_BLOBS ${RADIO_BLOB_DIR}/fw.bin ${RADIO_BLOB_DIR}/clm.bin
+                    ${RADIO_BLOB_DIR}/btfw.bin ${RADIO_BLOB_DIR}/nvram.bin)
+    set(RADIO_EXTRACT ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/radio_blob/extract_blob.py)
+    add_custom_command(
+        OUTPUT ${RADIO_BLOBS}
+        COMMAND python3 -I ${RADIO_EXTRACT} ${DSPI_RADIO_FW_DIR} ${RADIO_BLOB_DIR}
+        COMMAND ${CMAKE_COMMAND} -DDIR=${RADIO_BLOB_DIR}
+                -DSHA_fw=5555e0261da2610a500d68c18d895cace0152bbefbf76f4aa683ebce77e3d7eb
+                -DSHA_clm=e712b3d218e8b1e2747b092e03b8b0afcb8c8c8e355d2a4a0d47b493800f3f89
+                -DSHA_btfw=d974384d0aa8124d30084f30d13519a3ed3b9f759f7ddd6a34ef3dcf1441bcf7
+                -DSHA_nvram=36fa0ddfac5a899e2ec1fbe2f618cf319b58952bed24a26abe4f89f06c9a7664
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_blobs_check.cmake
+        DEPENDS ${RADIO_EXTRACT} ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_blobs_check.cmake
+                ${DSPI_RADIO_FW_DIR}/wb43439A0_7_95_49_00_combined.h
+                ${DSPI_RADIO_FW_DIR}/cyw43_btfw_43439.h ${DSPI_RADIO_FW_DIR}/wifi_nvram_43439.h
+        COMMENT "Extracting and checking the CYW43439 blobs"
+        VERBATIM)
+    set(RADIO_SOURCES radio/radio_bus.c radio/radio_sdpcm.c radio/radio_svc.c radio/radio_boot.c
+                      radio/bt_ring.c radio/bt_hci.c radio/bt_ctl.c radio/wifi_join.c radio/wifi_scan.c radio/radio_store.c
+                      radio/radio_pio_bus.c radio/radio_port.c wireless.c vendor/vc_page_radio.c)
+    target_sources(DSPi PRIVATE ${RADIO_SOURCES} radio/radio_blob.S ${RADIO_BLOBS})
+    set_source_files_properties(radio/radio_blob.S PROPERTIES
+        COMPILE_OPTIONS "-Wa,-I${RADIO_BLOB_DIR}" OBJECT_DEPENDS "${RADIO_BLOBS}")
+    pico_generate_pio_header(DSPi ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_gspi.pio)
+    target_compile_definitions(DSPi PRIVATE DSPI_RADIO=1)
+    if (DSPI_RADIO_BENCH)
+        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_BENCH=1)
+        target_sources(DSPi PRIVATE radio/bt_snoop.c usb_health.c)
+        target_link_options(DSPi PRIVATE "LINKER:--wrap=usbd_control_xfer_cb"
+                                            "LINKER:--wrap=usbd_control_set_complete_callback")
+    endif()
+endif()
+
 # DSPI_EQ_PROF (bench instrumentation, RP2350): DWT cycle totals around every
 # dsp_cascade_block() call, read through DIAG.EQ_PROF (eq_prof.h). Release builds leave it OFF.
 option(DSPI_EQ_PROF "Build the EQ cascade cycle profiler (DIAG.EQ_PROF)" OFF)

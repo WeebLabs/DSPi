@@ -46,6 +46,9 @@ enum {
     PIN_FN_I2C_CTRL  = 11,   // role 0 SDA, 1 SCL
     PIN_FN_CS        = 12,   // index = binding slot
     PIN_FN_PWM_OUT   = 13,   // index = output slot; role 0 = L, 1 = R (one PWM slice)
+#ifdef DSPI_RADIO
+    PIN_FN_RADIO     = 14,   // radio build: GPIO 23, 24, 25, 29, role = order of that list
+#endif
     PIN_FN_COUNT
 };
 #define PIN_FN_UNUSED_MASK  ((1u << PIN_FN_NONE) | (1u << 2))   // values no function claims with
@@ -71,10 +74,19 @@ static inline uint8_t pin_claim_cs_type(const PinClaim *c) { return c->meta >> 4
 #else
 #define PIN_ADAT_CLAIMS 0
 #endif
+// RP2350 lists only GPIO 29: four would overrun the SYS.PIN_CLAIMS reply, and 23 to 25
+// are refused for every function on every build anyway.
+#if defined(DSPI_RADIO) && PICO_RP2350
+#define PIN_RADIO_CLAIMS 1
+#elif defined(DSPI_RADIO)
+#define PIN_RADIO_CLAIMS 4
+#else
+#define PIN_RADIO_CLAIMS 0
+#endif
 
 // Every claim a quiet device can list: SYS.PIN_CLAIMS must hold this many. Each
 // output slot lists two (its data pin or PWM pair, and the stored right pin).
-#define PIN_CLAIMS_STEADY_MAX (2 * NUM_PIN_OUTPUTS + PIN_ADAT_CLAIMS + SPDIF_RX_NUM_INPUTS + \
+#define PIN_CLAIMS_STEADY_MAX (2 * NUM_PIN_OUTPUTS + PIN_ADAT_CLAIMS + PIN_RADIO_CLAIMS + SPDIF_RX_NUM_INPUTS + \
                                I2S_RX_MAX_PAIRS + 4 + 1 + 1 + 2 + 2 + 2 * CS_MAX_BINDINGS)
 // A Control Surfaces revert can hold the outgoing and the reloading bindings at once,
 // and a queued type switch to or from PWM lists one more claim for its slot.

@@ -613,6 +613,8 @@ VAR_RULES = {
     "MEAS.RTA_BANDS_ALL": "82 x live channels at the tap, 0 when none",
     "DIAG.CLOCK_DIAG": "`ClockDiagPacket`. 226 on RP2040, 248 on RP2350",
     "DIAG.WIRECAP_READ": "min(256, captured bytes - 256 x wValue)",
+    "DIAG.BT_SNOOP_READ": "4 + min(192, bytes logged - offset). Radio bench builds only",
+    "RADIO.WIFI_SCAN_RESULTS": "4 + 44 x min(5, entries - wValue), 0 entries past the end. Radio builds only",
     "SYS.PIN_CLAIMS": "8 + 4 x claims (`SYS.PIN_STATE` byte 5). At most 212 on RP2040, 248 on RP2350",
 }
 

@@ -8,8 +8,8 @@ Runs four checks against one or more linked ELFs and exits non-zero on any FAIL:
   C  RAM/flash size accounting vs scripts/ram_baseline.json and .data budgets
 
 Usage: python3 scripts/check_ram_placement.py <elf> [<elf> ...]
-Platform (rp2040 / rp2350) and the loopback variant are auto-detected from the
-ELF path. Requires arm-none-eabi-nm / -objdump / -size on PATH (stdlib only).
+Platform (rp2040 / rp2350) and the loopback and radio variants are auto-detected
+from the ELF path; both skip the baseline comparison but keep the .data budget. Requires arm-none-eabi-nm / -objdump / -size on PATH (stdlib only).
 """
 
 import bisect
@@ -295,6 +295,9 @@ def detect_platform(path):
 def is_loopback(path):
     return "loopback" in path.lower()
 
+def is_radio(path):
+    return "-radio" in path.lower()
+
 def hot_list(platform, loopback):
     entries = list(COMMON)
     entries += RP2350_EXTRA if platform == "rp2350" else RP2040_EXTRA
@@ -420,12 +423,14 @@ def load_sections(elf):
 def check_elf(elf, baseline):
     platform = detect_platform(elf)
     loopback = is_loopback(elf)
+    radio = is_radio(elf)
     lines = []
     fails = warns = 0
 
     lines.append("=" * 78)
     lines.append("ELF: %s" % elf)
-    lines.append("platform=%s  variant=%s" % (platform, "loopback" if loopback else "standard"))
+    variant = "+".join(v for v, on in (("radio", radio), ("loopback", loopback)) if on) or "standard"
+    lines.append("platform=%s  variant=%s" % (platform, variant))
     lines.append("=" * 78)
 
     syms = load_symbols(elf)
@@ -601,8 +606,8 @@ def check_elf(elf, baseline):
     lines.append("  flash_code (.text+.rodata%s)=%d" %
                  ("+.boot2" if ".boot2" in sec else "", flash_code))
 
-    if loopback:
-        lines.append("  baseline comparison skipped (loopback variant)")
+    if loopback or radio:
+        lines.append("  baseline comparison skipped (%s variant)" % variant)
     elif baseline and platform in baseline:
         b = baseline[platform]
         b_img = b.get("ram_image_bytes", 0)

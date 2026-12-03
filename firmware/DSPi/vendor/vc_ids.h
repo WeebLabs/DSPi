@@ -10,9 +10,14 @@
 
 // Every page in ascending order. Adding a page: a line here, a block below,
 // pages/<mnem>.def and vc_page_<mnem>.c.
+#ifdef DSPI_RADIO
+#define VC_PAGE_LIST_RADIO(X) X(RADIO)
+#else
+#define VC_PAGE_LIST_RADIO(X)
+#endif
 #define VC_PAGE_LIST(X) \
     X(SYS) X(STORE) X(INPUT) X(OUTPUT) X(ROUTE) X(FILTER) X(DYN) \
-    X(FX) X(MEAS) X(CS) X(XPORT) X(CLOCK) X(DIAG)
+    X(FX) X(MEAS) X(CS) X(XPORT) X(CLOCK) VC_PAGE_LIST_RADIO(X) X(DIAG)
 
 #define VC_IDS_CAT_(a, b) a##b
 #define VC_IDS_CAT(a, b) VC_IDS_CAT_(a, b)
@@ -63,6 +68,11 @@ enum {
 #define VC_MNEM CLOCK
 #include "pages/clock.def"
 #undef VC_MNEM
+#ifdef DSPI_RADIO
+#define VC_MNEM RADIO
+#include "pages/radio.def"
+#undef VC_MNEM
+#endif
 #define VC_MNEM DIAG
 #include "pages/diag.def"
 #undef VC_MNEM

@@ -1,0 +1,36 @@
+// Radio (CYW43439) on Pico W and Pico 2 W builds. Error and step numbers: radio/radio_boot.h.
+VC_PAGE(RADIO, 0x0D, 1, "Wireless radio status, Wi-Fi join and settings, Bluetooth status")
+
+#ifdef DSPI_RADIO
+VC_CMD(0x10, STATUS, radio_status_get, VC_NONE,
+       NONE, 32, 0, 0, 0, 0, "u8 state, error, failing step, step; u32 boot ms; u16 chip id; u8 rev, flags; u8[6] MAC; u16 boots, ups, failure detail (position << 8 | -bus result); i32 ioctl status; u32 ms up")
+VC_CMD(0x11, FW_VERSION, radio_fw_version_get, VC_NONE,
+       NONE, 80, 0, 0, 0, 0, "Radio firmware 'ver' string, NUL padded")
+VC_CMD(0x12, BUS_STATS, radio_bus_stats_get, VC_NONE,
+       NONE, 52, 0, 0, 0, 0, "u32 x13: transfers, F2 in, F2 out, status errors, credit stalls, worst poll us, worst boot step us, discards, ioctl timeouts, worst and best boot ms, events, frame errors")
+VC_CMD(0x13, RESTART, VC_NONE, radio_restart_set,
+       NONE, 0, 0, 0, VC_F_USB_ONLY | VC_F_RESTART, 0, "Power-cycle the radio and boot it again")
+// Wi-Fi join (Phase 2). State and reason numbers: radio/wifi_join.h. The key is never readable.
+VC_CMD(0x20, WIFI_SSID, radio_wifi_ssid_get, radio_wifi_ssid_set,
+       NONE, 33, 1, 32, VC_F_SET_USB_ONLY, 0, "GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT")
+VC_CMD(0x21, WIFI_PASSPHRASE, VC_NONE, radio_wifi_key_set,
+       INDEX, 0, 1, 32, VC_F_USB_ONLY, 0, "SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK")
+VC_CMD(0x22, WIFI_COUNTRY, radio_wifi_country_get, radio_wifi_country_set,
+       NONE, 6, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio")
+VC_CMD(0x23, WIFI_COMMIT, VC_NONE, radio_wifi_commit_set,
+       NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join")
+VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
+       NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds)")
+VC_CMD(0x25, WIFI_STATUS, radio_wifi_status_get, VC_NONE,
+       NONE, 40, 0, 0, 0, 0, "u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason")
+VC_CMD(0x26, WIFI_ENABLE, radio_wifi_enable_get, radio_wifi_enable_set,
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_FLASH, 0, "u8 0 or 1: join the stored network")
+// Wi-Fi scan. Flag and state numbers: radio/wifi_scan.h. Results live in the transient region.
+VC_CMD(0x27, WIFI_SCAN, radio_wifi_scan_get, radio_wifi_scan_set,
+       NONE, 16, 1, 33, 0, 0, "GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results")
+VC_CMD(0x28, WIFI_SCAN_RESULTS, radio_wifi_scan_results_get, VC_NONE,
+       INDEX, VC_LEN_VAR, 0, 0, 0, 0, "wValue first entry: u8 total, first, count (up to 5), entry size 44; then entries: u8 SSID length, SSID[32], BSSID[6], channel; i8 RSSI; u8 security flags, cipher flags, times heard")
+// Bluetooth controller. Step, error and HCI error numbers: radio/bt_ctl.h, radio/bt_hci.h.
+VC_CMD(0x50, BT_STATUS, radio_bt_status_get, VC_NONE,
+       NONE, 92, 0, 0, 0, 0, "u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, manufacturer, LMP subver, ACL len, ACL num, LE len; u8 LE num, SCO len; u16 SCO num; u8[8] features, LE features; u16 patch ms, start ms; u32 power-on to ready ms; u16 HW errors, ring faults, starts, readies, failure detail, opcode; u32 events, commands, ring base; u16 worst start ms, ring drops; u32 worst poll us; u16 patch end to firmware ready ms, HCI init ms, interrupt wakes, bus errors. Timing fields are zero outside bench builds")
+#endif

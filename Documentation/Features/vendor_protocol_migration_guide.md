@@ -1573,6 +1573,16 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `CLOCK.MCK_PIN` | 0x0C | 0x21 | none | 1 |  |  |
 | `CLOCK.MCK_MULTIPLIER` | 0x0C | 0x22 | none | 1 |  |  |
 | `CLOCK.MCK_PIN_AVAIL` | 0x0C | 0x23 | none | 24 |  |  |
+| `RADIO.STATUS` | 0x0D | 0x10 | none | 32 | `DSPI_RADIO` |  |
+| `RADIO.FW_VERSION` | 0x0D | 0x11 | none | 80 | `DSPI_RADIO` |  |
+| `RADIO.BUS_STATS` | 0x0D | 0x12 | none | 52 | `DSPI_RADIO` |  |
+| `RADIO.WIFI_SSID` | 0x0D | 0x20 | none | 33 | `DSPI_RADIO` |  |
+| `RADIO.WIFI_COUNTRY` | 0x0D | 0x22 | none | 6 | `DSPI_RADIO` |  |
+| `RADIO.WIFI_STATUS` | 0x0D | 0x25 | none | 40 | `DSPI_RADIO` |  |
+| `RADIO.WIFI_ENABLE` | 0x0D | 0x26 | none | 1 | `DSPI_RADIO` |  |
+| `RADIO.WIFI_SCAN` | 0x0D | 0x27 | none | 16 | `DSPI_RADIO` |  |
+| `RADIO.WIFI_SCAN_RESULTS` | 0x0D | 0x28 | index | var | `DSPI_RADIO` | 4 + 44 x min(5, entries - wValue), 0 entries past the end. Radio builds only |
+| `RADIO.BT_STATUS` | 0x0D | 0x50 | none | 92 | `DSPI_RADIO` |  |
 | `DIAG.CLOCK_DIAG` | 0xF0 | 0x10 | none | var | `DSPI_CLOCK_DIAG` | `ClockDiagPacket`. 226 on RP2040, 248 on RP2350 |
 | `DIAG.LOOPBACK_STATS` | 0xF0 | 0x20 | none | 8 | `DSPI_LOOPBACK` |  |
 | `DIAG.LOOP_PROF_SECTION` | 0xF0 | 0x30 | index | 4 | `DSPI_LOOP_PROF` |  |
@@ -1587,6 +1597,12 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.DTS_PROF` | 0xF0 | 0x62 | index | 40 | `DSPI_AC3_BENCH` |  |
 | `DIAG.DTS_PROF_INFO` | 0xF0 | 0x63 | index | 64 | `DSPI_AC3_BENCH` |  |
 | `DIAG.DTS_PROF_IRQ` | 0xF0 | 0x65 | index | 8 | `DSPI_AC3_BENCH` |  |
+| `DIAG.RADIO_BUS_PAUSE` | 0xF0 | 0x70 | none | 28 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_UPLOAD_VERIFY` | 0xF0 | 0x71 | none | 20 | `DSPI_RADIO_BENCH`, USB only |  |
+| `DIAG.BT_SNOOP_READ` | 0xF0 | 0x72 | byte offset | var | `DSPI_RADIO_BENCH` | 4 + min(192, bytes logged - offset). Radio bench builds only |
+| `DIAG.USB_HEALTH` | 0xF0 | 0x74 | none | 52 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_CTRL_ENABLE` | 0xF0 | 0x75 | none | 1 | `DSPI_RADIO_BENCH`, USB only |  |
+| `DIAG.RADIO_POLL_PEAKS` | 0xF0 | 0x76 | none | 56 | `DSPI_RADIO_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

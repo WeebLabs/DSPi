@@ -24,6 +24,9 @@ enum {
 #include "pages/cs.def"
 #include "pages/xport.def"
 #include "pages/clock.def"
+#ifdef DSPI_RADIO
+#include "pages/radio.def"
+#endif
 #include "pages/diag.def"
     LP_PAGES_AND_CMDS
 };

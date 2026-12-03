@@ -68,3 +68,22 @@ VC_CMD(0x64, DTS_PROF_RESET, VC_NONE, diag_dts_prof_reset_set,
 VC_CMD(0x65, DTS_PROF_IRQ, diag_dts_prof_irq_get, VC_NONE,
        INDEX, 8, 0, 0, 0, 0, "Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows")
 #endif
+
+// Radio bus bench (DSPI_RADIO_BENCH). Results accumulate since boot; the host differences two reads.
+#ifdef DSPI_RADIO_BENCH
+VC_CMD(0x70, RADIO_BUS_PAUSE, diag_radio_pause_get, diag_radio_pause_set,
+       NONE, 28, 3, 3, 0, 0, "SET u8 fn (1 F1, 2 F2), u16 hold ms: one stalled read across passes. GET u8 state, fn, u16 ms, u32 runs, mismatches, pattern fails, errors, held us, quiesced")
+VC_CMD(0x71, RADIO_UPLOAD_VERIFY, diag_radio_verify_get, diag_radio_verify_set,
+       NONE, 20, 0, 0, VC_F_USB_ONLY | VC_F_RESTART, 0, "SET restarts the radio with a chip RAM readback. GET u8 state, match, u16 0, u32 blob CRC, read CRC, first mismatch, bytes")
+VC_CMD(0x72, BT_SNOOP_READ, diag_bt_snoop_get, VC_NONE,
+       OFFSET, VC_LEN_VAR, 0, 0, 0, 0, "HCI capture since the last radio restart from byte offset wValue: u16 bytes logged, records dropped, then up to 192 log bytes (format: radio/bt_snoop.h)")
+// USB bus and EP0 counters (usb_health.h). The previous-boot copy survives a watchdog or software reset only.
+VC_CMD(0x74, USB_HEALTH, diag_usb_health_get, VC_NONE,
+       NONE, 52, 0, 0, 0, 0, "u32 SETUPs queued, EP0 stages done; u16 bus resets, unplugs, suspends, resumes, mounts, unmounts; u8[8] last SETUP; u32 ms since it (0xFFFFFFFF none); u8 flags (1 mounted, 2 suspended, 4 ready), previous reset (0 power-on, 1 watchdog timeout, 2 software); u16 control requests the stack processed (low 16 bits); u32[4] previous boot's copy")
+// Radio settings bench hook: lets a bench check exercise decision D2 before Phase 4 ships controls.
+VC_CMD(0x75, RADIO_CTRL_ENABLE, diag_radio_ctrl_get, diag_radio_ctrl_set,
+       NONE, 1, 1, 1, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write")
+// wireless_poll() peaks per phase (wireless.h WPHASE_*, WPF_*) since boot or the last clear.
+VC_CMD(0x76, RADIO_POLL_PEAKS, diag_radio_peaks_get, diag_radio_peaks_set,
+       NONE, 56, 0, 0, 0, 0, "u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0. SET clears")
+#endif

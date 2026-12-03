@@ -1,0 +1,60 @@
+/*
+ * radio_store.h: the radio settings record (one flash sector below the presets), layout v1,
+ * CRC and the transforms the host commands apply (SDK-free). Credentials are never sent back.
+ * Design: current_architecture.md "Wi-Fi join (Phase 2)".
+ */
+#ifndef RADIO_STORE_H
+#define RADIO_STORE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "wifi_join.h"
+
+#define RADIO_STORE_MAGIC     0x44524144u   // "DRAD"
+#define RADIO_STORE_VERSION   1u
+#define RADIO_STORE_BONDS     8u
+#define RADIO_STORE_BOND_LEN  26u
+#define RADIO_STORE_CRC_FROM  12u           // the CRC covers [12, size)
+#define RADIO_CTRL_UDP        0x01u         // ctrl_enable bits (Phase 4 and 8)
+#define RADIO_CTRL_BLE        0x02u
+
+// Layout v1. Fields are append-only; a newer firmware's longer record still reads as v1.
+typedef struct {
+    uint32_t  magic;
+    uint16_t  version;
+    uint16_t  size;          // record bytes, CRC included
+    uint32_t  crc;
+    WifiCreds wifi;
+    char      country[4];    // two letters, zero padded; "XX" is worldwide
+    uint8_t   wifi_enable;
+    uint8_t   ctrl_enable;   // RADIO_CTRL_*: wireless control transports
+    uint8_t   ble_addr[6];
+    uint8_t   token[8];
+    uint8_t   bonds[RADIO_STORE_BONDS][RADIO_STORE_BOND_LEN];
+    uint8_t   reserved[44];
+} RadioStoreRec;
+
+_Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");
+_Static_assert(sizeof(WifiCreds) == 100, "WifiCreds is part of the frozen layout");
+
+void radio_store_defaults(RadioStoreRec *r);
+void radio_store_seal(RadioStoreRec *r);                 // magic, version, size and CRC
+// p points at avail bytes of the sector; NULL unless it holds a valid record (v1 or newer).
+const RadioStoreRec *radio_store_view(const void *p, uint32_t avail);
+// Copies the valid record at p into r, or fills r with defaults. Returns true when valid.
+bool radio_store_load(RadioStoreRec *r, const void *p, uint32_t avail);
+
+bool radio_country_ok(const char cc[2]);                 // two letters A to Z
+// Passphrase bytes as the host sends them: half 0 starts over, half 1 continues at byte 32.
+// Returns false on a bad half, length or ordering.
+bool radio_store_key_part(RadioStoreRec *r, uint8_t half, const uint8_t *p, uint8_t n);
+// Turns staged settings into a storable network. key_new: a key was sent in this stage, so
+// 64 hex digits become a PMK. Returns WIFI_R_NONE or WIFI_R_BAD_CONFIG; r is changed only on success.
+uint8_t radio_store_finish(RadioStoreRec *r, uint8_t security, bool key_new);
+// Decision D2: factory reset keeps credentials and bonds and turns wireless control off.
+// Returns true when the record changed.
+bool radio_store_factory(RadioStoreRec *r);
+// all false: forget the Wi-Fi network only; true: every radio setting back to defaults.
+void radio_store_forget(RadioStoreRec *r, bool all);
+
+#endif // RADIO_STORE_H

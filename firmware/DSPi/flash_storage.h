@@ -22,6 +22,14 @@
 // The active preset slot is unchanged (still selected, now running defaults).
 void flash_factory_reset(void);
 
+#ifdef DSPI_RADIO
+// Radio settings sector (wireless.c). radio_sector_program() needs the FLASH owner.
+#include <stddef.h>
+bool radio_sector_usable(void);
+const void *radio_sector_xip(void);
+int radio_sector_program(size_t len);
+#endif
+
 // ============================================================================
 // PRESET API
 // ============================================================================

@@ -354,8 +354,9 @@ def invalid_gpios(profile):
 # SYS.PIN_CLAIMS function IDs (vendor/vc_pins.h) and the owner names the tests use.
 PIN_FN_NAMES = {1: "output", 3: "i2s_bck", 4: "mck", 5: "adat_tx", 6: "adat_rx",
                 7: "spdif_rx", 8: "i2s_rx", 9: "dac_mute", 10: "uart", 11: "i2c", 12: "cs",
-                13: "pwm_out"}
+                13: "pwm_out", 14: "radio"}
 PIN_FN_PWM_OUT = 13                     # a PWM slot's pair: role 0 left, 1 right; same owner as its slot
+PIN_FN_RADIO = 14                       # radio builds only: role = index into GPIO 23, 24, 25, 29
 PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED = 0, 1
 
 

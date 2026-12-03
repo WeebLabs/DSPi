@@ -43,7 +43,9 @@ bool is_valid_gpio_pin(uint8_t pin) {
     return dspi_platform_pin_valid(DSPI_PIN_FN_ANY, pin);
 #else
     if (pin >= 23 && pin <= 25) return false;   // Power/LED
-#if PICO_RP2350
+#if PICO_RP2350 && defined(DSPI_RADIO)
+    return pin <= 28;                           // GPIO 29 is the radio clock
+#elif PICO_RP2350
     return pin <= 29;
 #else
     return pin <= 28;
@@ -260,6 +262,11 @@ static void add_ctrl_claims(PinState *st) {
     bool i_live = i2c_ctrl_live_config(&i);
     pin_state_add(st, i.sda_pin, PIN_FN_I2C_CTRL, 0, 0, i_live ? PIN_CLAIM_ACTIVE : PIN_CLAIM_STORED, 0);
     pin_state_add(st, i.scl_pin, PIN_FN_I2C_CTRL, 0, 1, i_live ? PIN_CLAIM_ACTIVE : PIN_CLAIM_STORED, 0);
+#ifdef DSPI_RADIO
+    static const uint8_t radio_pins[4] = { 23, 24, 25, 29 };
+    for (uint8_t k = 4 - PIN_RADIO_CLAIMS; k < 4; k++)
+        pin_state_add(st, radio_pins[k], PIN_FN_RADIO, 0, k, PIN_CLAIM_ACTIVE, 0);
+#endif
 }
 
 static void add_dac_mute_claim(PinState *st) {

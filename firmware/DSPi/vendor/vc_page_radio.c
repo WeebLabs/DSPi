@@ -1,0 +1,212 @@
+/*
+ * vc_page_radio.c: RADIO page (0x0D), built only with DSPI_RADIO. Layouts: pages/radio.def.
+ */
+#include "vc_core.h"
+#include "wireless.h"
+#include "hardware/timer.h"
+
+static VcResult radio_status_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    vc_out_u8(c, 0, rb->state);
+    vc_out_u8(c, 1, rb->error);
+    vc_out_u8(c, 2, rb->error_step);
+    vc_out_u8(c, 3, rb->step);
+    vc_out_u32(c, 4, rb->boot_ms);
+    vc_out_u16(c, 8, (uint16_t)rb->chip_id);
+    vc_out_u8(c, 10, (uint8_t)((rb->chip_id >> 16) & 0xFu));
+    uint8_t flags = wireless_led_on() ? 2u : 0u;
+#ifdef DSPI_RADIO_BENCH
+    flags |= 1u;
+#endif
+    vc_out_u8(c, 11, flags);
+    memcpy(c->out + 12, rb->mac, 6);
+    vc_out_u16(c, 18, rb->boots);
+    vc_out_u16(c, 20, rb->ups);
+    vc_out_u16(c, 22, rb->error_detail);
+    vc_out_u32(c, 24, (uint32_t)rb->ioctl_status);
+    vc_out_u32(c, 28, radio_boot_uptime_ms(rb));
+    return VC_OK;
+}
+
+static VcResult radio_fw_version_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    memcpy(c->out, rb->ver, RADIO_VER_LEN);
+    c->out[RADIO_VER_LEN - 1] = 0;
+    return VC_OK;
+}
+
+static VcResult radio_bus_stats_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    const RadioSvcStats *s = &rb->svc.stats;
+    const uint32_t v[13] = {
+        rb->bus.transfers, s->f2_rx, s->f2_tx, rb->bus.status_errors, s->credit_stalls,
+        wireless_poll_worst_us(), rb->worst_step_us, s->rx_discards, s->ioctl_timeouts,
+        rb->boot_ms_worst, rb->boot_ms_best, s->events, s->frame_errors,
+    };
+    memcpy(c->out, v, sizeof v);
+    return VC_OK;
+}
+
+static VcResult radio_bt_status_get(VcCtx *c) {
+    const BtCtl *bt = &wireless_radio()->bt;
+    const BtInfo *in = &bt->hci.info;
+    vc_out_u8(c, 0, bt->state);
+    vc_out_u8(c, 1, bt->error);
+    vc_out_u8(c, 2, bt->error_step);
+    vc_out_u8(c, 3, bt->step);
+    for (int i = 0; i < 6; i++) c->out[4 + i] = in->bd_addr[5 - i];
+    vc_out_u8(c, 10, in->hci_ver);
+    vc_out_u8(c, 11, in->lmp_ver);
+    const uint16_t a[6] = { in->hci_rev, in->manufacturer, in->lmp_subver, in->acl_len, in->acl_num,
+                            in->le_len };
+    memcpy(c->out + 12, a, sizeof a);
+    vc_out_u8(c, 24, in->le_num);
+    vc_out_u8(c, 25, in->sco_len);
+    vc_out_u16(c, 26, in->sco_num);
+    memcpy(c->out + 28, in->features, 8);
+    memcpy(c->out + 36, in->le_features, 8);
+#ifdef DSPI_RADIO_BENCH
+    vc_out_u16(c, 44, bt->patch_ms);
+    vc_out_u16(c, 46, bt->start_ms);
+    vc_out_u32(c, 48, bt->total_ms);
+#endif
+    const uint16_t b[6] = { bt->hci.hw_errors, bt->ring.faults, bt->boots, bt->readies, bt->error_detail,
+                            bt->hci.opcode };
+    memcpy(c->out + 52, b, sizeof b);
+    vc_out_u32(c, 64, bt->hci.events);
+    vc_out_u32(c, 68, bt->hci.cmds);
+    vc_out_u32(c, 72, bt->ring.base);
+    vc_out_u16(c, 78, bt->ring.drops);
+#ifdef DSPI_RADIO_BENCH
+    vc_out_u16(c, 76, bt->start_ms_worst);
+    vc_out_u32(c, 80, bt->worst_us);
+    const uint16_t t[3] = { bt->fw_ready_ms, bt->hci_ms, bt->irq_wakes };
+    memcpy(c->out + 84, t, sizeof t);
+#endif
+    vc_out_u16(c, 90, bt->bus_errors);
+    return VC_OK;
+}
+
+static VcResult radio_wifi_ssid_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    if (r && r->wifi.ssid_len <= WIFI_SSID_MAX) {
+        vc_out_u8(c, 0, r->wifi.ssid_len);
+        memcpy(c->out + 1, r->wifi.ssid, r->wifi.ssid_len);
+    }
+    return VC_OK;
+}
+
+static VcResult radio_wifi_ssid_set(VcCtx *c) {
+    return (VcResult)wireless_wifi_ssid_set(c->in, (uint8_t)c->in_len);
+}
+
+static VcResult radio_wifi_key_set(VcCtx *c) {
+    if (c->addr > 1) return VC_ERR_ADDRESS;
+    return (VcResult)wireless_wifi_key_set((uint8_t)c->addr, c->in, (uint8_t)c->in_len);
+}
+
+static VcResult radio_wifi_country_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    const RadioStoreRec *r = wireless_store();
+    memcpy(c->out, r ? r->country : "XX", 2);
+    memcpy(c->out + 2, rb->country_eff, 2);
+    vc_out_u8(c, 4, (uint8_t)((rb->country_flags & RADIO_COUNTRY_FALLBACK) | (wireless_store_write_pending() ? 2u : 0u)));
+    return VC_OK;
+}
+
+static VcResult radio_wifi_country_set(VcCtx *c) {
+    return (VcResult)wireless_wifi_country_set((const char *)c->in);
+}
+
+static VcResult radio_wifi_commit_set(VcCtx *c) { return (VcResult)wireless_wifi_commit(c->in[0]); }
+
+static VcResult radio_wifi_forget_set(VcCtx *c) {
+    if (c->in[0] > 1) return VC_ERR_VALUE;
+    return (VcResult)wireless_wifi_forget(c->in[0] == 1);
+}
+
+static VcResult radio_wifi_status_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    const WifiJoin *w = &rb->wifi;
+    const RadioStoreRec *r = wireless_store();
+    uint32_t now = time_us_32();
+    uint8_t flags = (r && r->wifi.ssid_len ? 1u : 0u) | (w->enabled ? 2u : 0u) |
+                    (wireless_store_write_pending() ? 4u : 0u) | (wireless_stage_flags() ? 8u : 0u) |
+                    (r && r->wifi.key_kind != WIFI_KEY_NONE ? 0x10u : 0u) | (w->hold ? 0x20u : 0u);
+    vc_out_u8(c, 0, w->state);
+    vc_out_u8(c, 1, w->reason);
+    vc_out_u8(c, 2, r ? r->wifi.security : 0);
+    vc_out_u8(c, 3, flags);
+    vc_out_u8(c, 4, (uint8_t)w->rssi);
+    vc_out_u8(c, 5, w->channel);
+    memcpy(c->out + 6, w->bssid, 6);
+    vc_out_u16(c, 12, w->attempts);
+    vc_out_u16(c, 14, w->joins);
+    vc_out_u16(c, 16, w->losses);
+    vc_out_u8(c, 18, w->auth_fails);
+    vc_out_u8(c, 19, w->step);
+    vc_out_u32(c, 20, w->join_ms);
+    vc_out_u32(c, 24, (uint32_t)w->last_status);
+    vc_out_u32(c, 28, (now - w->state_us) / 1000u);
+    int32_t left = (int32_t)(w->t_us - now);
+    vc_out_u32(c, 32, w->state == WIFI_ST_RETRY_WAIT && left > 0 ? (uint32_t)left / 1000u : 0);
+    vc_out_u8(c, 36, w->ev_type);
+    vc_out_u8(c, 37, w->ev_status);
+    vc_out_u16(c, 38, w->ev_reason);
+    return VC_OK;
+}
+
+static VcResult radio_wifi_enable_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    vc_out_u8(c, 0, r ? r->wifi_enable : 1);
+    return VC_OK;
+}
+
+static VcResult radio_wifi_enable_set(VcCtx *c) {
+    if (c->in[0] > 1) return VC_ERR_VALUE;
+    return (VcResult)wireless_wifi_enable_set(c->in[0] != 0);
+}
+
+static VcResult radio_wifi_scan_get(VcCtx *c) {
+    const WifiScan *s = &wireless_radio()->scan;
+    const WifiScanEntry *t = wireless_scan_table();
+    uint32_t ms = s->state == WIFI_SCAN_RUNNING ? (time_us_32() - s->t0_us) / 1000u : s->ms;
+    vc_out_u8(c, 0, s->state);
+    vc_out_u8(c, 1, t ? s->n : 0);
+    vc_out_u8(c, 2, s->cap);
+    vc_out_u8(c, 3, (uint8_t)((t ? 1u : 0u) | (t && s->ssid && s->ssid[0] ? 2u : 0u)));
+    vc_out_u16(c, 4, s->heard);
+    vc_out_u16(c, 6, s->dropped);
+    vc_out_u32(c, 8, ms);
+    vc_out_u32(c, 12, (uint32_t)s->status);
+    return VC_OK;
+}
+
+static VcResult radio_wifi_scan_set(VcCtx *c) {
+    return (VcResult)wireless_wifi_scan(c->in[0], c->in + 1, (uint8_t)(c->in_len - 1));
+}
+
+// wValue: first entry. Up to 5 entries per reply, after a 4-byte header.
+static VcResult radio_wifi_scan_results_get(VcCtx *c) {
+    const WifiScan *s = &wireless_radio()->scan;
+    const WifiScanEntry *t = wireless_scan_table();
+    uint8_t total = t ? s->n : 0;
+    uint8_t first = c->addr < total ? (uint8_t)c->addr : total;
+    uint8_t n = (uint8_t)(total - first < 5 ? total - first : 5);
+    vc_out_u8(c, 0, total);
+    vc_out_u8(c, 1, first);
+    vc_out_u8(c, 2, n);
+    vc_out_u8(c, 3, (uint8_t)sizeof(WifiScanEntry));
+    if (n) memcpy(c->out + 4, t + first, (size_t)n * sizeof(WifiScanEntry));
+    c->out_len = (uint16_t)(4u + n * sizeof(WifiScanEntry));
+    return VC_OK;
+}
+
+static VcResult radio_restart_set(VcCtx *c) {
+    (void)c;
+    wireless_restart(false);
+    return VC_OK;
+}
+
+#define VC_PAGE_DEF "pages/radio.def"
+#include "vc_page_table.inc"

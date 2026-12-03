@@ -86,6 +86,10 @@ static bool vc_usb_set_data(tusb_control_request_t const *req, uint8_t page, uin
                                  : vc_usb_rx;
         r = vc_run(CTRL_SOURCE_USB, false, e, id, req->wValue, in, req->wLength,
                    NULL, 0, NULL, NULL);
+#if DSPI_RADIO
+        // Wi-Fi credentials pass through here: leave no copy once the handler has run.
+        if (!bulk) memset(vc_usb_rx, 0, req->wLength);
+#endif
     }
     vendor_usb_busy_end();
     vc_record(CTRL_SOURCE_USB, false, id, req->wValue, r);

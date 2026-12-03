@@ -1,0 +1,357 @@
+/*
+ * wifi_join_test.c: Wi-Fi join, outcomes, reconnect and country against fake_radio.c,
+ * reusing the radio_boot_test.c harness. research_wifi.md 1.6 to 1.9.
+ */
+#define RADIO_BOOT_TEST_NO_MAIN
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#include "radio_boot_test.c"
+
+#include "wifi_join.h"
+
+enum { C_INFRA = 20, C_AUTH = 22, C_BSSID = 23, C_SSID = 26, C_CHANNEL = 29, C_DISASSOC = 52,
+       C_RSSI = 127, C_WSEC = 134, C_WPA_AUTH = 165, C_PMK = 268, C_SETVAR = 263 };
+enum { E_SET_SSID = 0, E_AUTH = 3, E_DEAUTH_IND = 6, E_LINK = 16, E_PSK_SUP = 46 };
+
+static WifiCreds C;
+static double g_worst_up;        // longest radio_boot_poll() while UP
+
+static uint32_t now32(void) { return (uint32_t)F.now; }
+
+static void up_pass(void) {
+    double t0 = F.now;
+    radio_boot_poll(&RB);
+    if (F.now - t0 > g_worst_up) g_worst_up = F.now - t0;
+    fake_advance(&F, PASS_US);
+}
+
+static void run_us(double us) {
+    double t0 = F.now;
+    while (F.now - t0 < us) up_pass();
+}
+
+static void creds(const char *ssid, const char *key, uint8_t kind, uint8_t sec) {
+    memset(&C, 0, sizeof C);
+    C.ssid_len = (uint8_t)strlen(ssid);
+    memcpy(C.ssid, ssid, C.ssid_len);
+    C.key_kind = kind;
+    C.security = sec;
+    if (key) {
+        C.key_len = (uint8_t)strlen(key);
+        memcpy(C.key, key, C.key_len);
+    }
+}
+
+// Boots with synthetic blobs, Bluetooth READY, nothing to join.
+static void wj_setup(void) {
+    bt_setup(&g_blobs);
+    boot(false);
+    CHECK(RB.state == RADIO_STATE_UP && bt_run(3e6), "join setup: radio UP and Bluetooth READY");
+    F.channel = 6;
+    F.rssi = -55;
+    static const uint8_t ap[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    memcpy(F.bssid, ap, 6);
+    g_worst_up = 0;
+}
+
+// Passes until the fake logs a SET_SSID after log index from, or limit_us. Returns its index.
+static int until_ssid(int from, double limit_us) {
+    double t0 = F.now;
+    while (F.now - t0 < limit_us) {
+        for (int i = from; i < F.nlog; i++)
+            if (F.log[i].cmd == C_SSID) return i;
+        up_pass();
+    }
+    return -1;
+}
+
+static bool until_state(uint8_t st, double limit_us) {
+    double t0 = F.now;
+    while (RB.wifi.state != st && F.now - t0 < limit_us) up_pass();
+    return RB.wifi.state == st;
+}
+
+static uint32_t u32le(const uint8_t *p) { return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+typedef struct { uint32_t cmd; const char *name; int len; int64_t val; } JExp;   // val -1 unchecked
+
+static void check_join_seq(int from, const JExp *x, int n, const char *what) {
+    int got = 0;
+    for (int i = from; i < F.nlog && got < n; i++, got++) {
+        const FakeIoctl *e = &F.log[i];
+        CHECK(e->cmd == x[got].cmd && strcmp(e->name, x[got].name) == 0 && e->set,
+              "%s: ioctl %d is cmd %u '%s' (got cmd %u '%s')", what, got, x[got].cmd, x[got].name, e->cmd, e->name);
+        if (x[got].len >= 0) CHECK(e->len == x[got].len, "%s: '%s' %u bytes, expected %d", what, x[got].name, e->len,
+                                   x[got].len);
+        if (x[got].val >= 0) {
+            // bsscfg iovars carry the bsscfg index first.
+            uint32_t v = strncmp(x[got].name, "bsscfg:", 7) == 0 ? u32le(e->data + 4) : u32le(e->data);
+            CHECK(v == (uint32_t)x[got].val, "%s: '%s' cmd %u value 0x%X, expected 0x%X", what, x[got].name,
+                  x[got].cmd, v, (uint32_t)x[got].val);
+        }
+    }
+    CHECK(got == n, "%s: %d join ioctls, expected %d", what, got, n);
+}
+
+static void succeed(bool secured) {
+    fake_queue_event_ex(&F, E_SET_SSID, 0, 0, 0);
+    fake_queue_event_ex(&F, E_LINK, 0, 0, 1);
+    if (secured) fake_queue_event_ex(&F, E_PSK_SUP, 6, 0, 0);
+}
+
+static void test_sequences(void) {
+    static const JExp open[] = {
+        { C_WSEC, "", 4, 0 }, { C_SETVAR, "bsscfg:sup_wpa", 8, 0 }, { C_INFRA, "", 4, 1 }, { C_AUTH, "", 4, 0 },
+        { C_SETVAR, "mfp", 4, 0 }, { C_WPA_AUTH, "", 4, 0 }, { C_SSID, "", 36, 7 },
+    };
+    static const JExp wpa2[] = {
+        { C_WSEC, "", 4, 4 }, { C_SETVAR, "bsscfg:sup_wpa", 8, 1 }, { C_SETVAR, "bsscfg:sup_wpa2_eapver", 8, 0xFFFFFFFF },
+        { C_SETVAR, "bsscfg:sup_wpa_tmo", 8, 2500 }, { C_PMK, "", 68, -1 }, { C_INFRA, "", 4, 1 },
+        { C_AUTH, "", 4, 0 }, { C_SETVAR, "mfp", 4, 1 }, { C_WPA_AUTH, "", 4, 0x80 }, { C_SSID, "", 36, 7 },
+    };
+    static const JExp wpa3[] = {
+        { C_WSEC, "", 4, 4 }, { C_SETVAR, "bsscfg:sup_wpa", 8, 1 }, { C_SETVAR, "bsscfg:sup_wpa2_eapver", 8, 0xFFFFFFFF },
+        { C_SETVAR, "bsscfg:sup_wpa_tmo", 8, 2500 }, { C_SETVAR, "sae_password", 130, -1 }, { C_INFRA, "", 4, 1 },
+        { C_AUTH, "", 4, 3 }, { C_SETVAR, "mfp", 4, 2 }, { C_WPA_AUTH, "", 4, 0x40000 }, { C_SSID, "", 36, 7 },
+    };
+    static const JExp mixed[] = {
+        { C_WSEC, "", 4, 4 }, { C_SETVAR, "bsscfg:sup_wpa", 8, 1 }, { C_SETVAR, "bsscfg:sup_wpa2_eapver", 8, 0xFFFFFFFF },
+        { C_SETVAR, "bsscfg:sup_wpa_tmo", 8, 2500 }, { C_PMK, "", 68, -1 }, { C_SETVAR, "sae_password", 130, -1 },
+        { C_INFRA, "", 4, 1 }, { C_AUTH, "", 4, 3 }, { C_SETVAR, "mfp", 4, 1 }, { C_WPA_AUTH, "", 4, 0x40000 },
+        { C_SSID, "", 36, 7 },
+    };
+    struct { const char *what; const char *key; uint8_t kind, sec; const JExp *x; int n; } cases[] = {
+        { "open", NULL, WIFI_KEY_NONE, WIFI_SEC_OPEN, open, 7 },
+        { "WPA2", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2, wpa2, 10 },
+        { "WPA3-only", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA3, wpa3, 10 },
+        { "WPA2/WPA3 mixed", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2_WPA3, mixed, 11 },
+    };
+    for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        wj_setup();
+        creds("TestNet", cases[k].key, cases[k].kind, cases[k].sec);
+        int from = F.nlog;
+        wifi_join_set(&RB.wifi, &C, true, now32());
+        int at = until_ssid(from, 1e6);
+        CHECK(at >= 0, "%s: SET_SSID issued", cases[k].what);
+        check_join_seq(from, cases[k].x, cases[k].n, cases[k].what);
+        if (at >= 0) CHECK(memcmp(F.log[at].data + 4, "TestNet", 7) == 0, "%s: SSID bytes", cases[k].what);
+        int pmk = fake_find_ioctl(&F, C_PMK, NULL);
+        if (pmk >= 0) {
+            const FakeIoctl *e = &F.log[pmk];
+            CHECK(e->data[0] == 13 && e->data[2] == 1 && memcmp(e->data + 4, "correct horse", 13) == 0,
+                  "%s: wsec_pmk length 13, passphrase flag, key bytes", cases[k].what);
+        }
+        int sae = fake_find_ioctl(&F, C_SETVAR, "sae_password");
+        if (sae >= 0) CHECK(F.log[sae].data[0] == 13 && memcmp(F.log[sae].data + 2, "correct horse", 13) == 0,
+                            "%s: sae_password length and bytes", cases[k].what);
+        succeed(cases[k].sec != WIFI_SEC_OPEN);
+        CHECK(until_state(WIFI_ST_JOINED, 1e6), "%s: JOINED (state %u reason %u)", cases[k].what, RB.wifi.state,
+              RB.wifi.reason);
+        run_us(400e3);
+        CHECK(RB.wifi.rssi == -55 && RB.wifi.channel == 6 && memcmp(RB.wifi.bssid, F.bssid, 6) == 0,
+              "%s: RSSI %d, channel %u, BSSID after joining", cases[k].what, RB.wifi.rssi, RB.wifi.channel);
+        CHECK(RB.bt.state == BT_STATE_READY && RB.bt.bus_errors == 0, "%s: Bluetooth stays READY", cases[k].what);
+        CHECK(F.violations == 0, "%s: no contract violations (%s)", cases[k].what, F.first_violation);
+    }
+    // A PMK (64 hex digits converted by the store) goes with flags 0 and 32 bytes.
+    wj_setup();
+    creds("TestNet", NULL, WIFI_KEY_PMK, WIFI_SEC_WPA2);
+    C.key_len = WIFI_PMK_LEN;
+    for (int i = 0; i < 32; i++) C.key[i] = (uint8_t)(0xA0 + i);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    until_ssid(0, 1e6);
+    int pmk = fake_find_ioctl(&F, C_PMK, NULL);
+    CHECK(pmk >= 0 && F.log[pmk].data[0] == 32 && F.log[pmk].data[2] == 0 && F.log[pmk].data[4] == 0xA0,
+          "PMK: wsec_pmk length 32, flags 0");
+    printf("join sequences: worst radio_boot_poll while UP %.1f us\n", g_worst_up);
+}
+
+static void test_not_found_backoff(void) {
+    wj_setup();
+    creds("NoSuchNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    uint32_t prev_t = 0;
+    for (int n = 0; n < 4; n++) {
+        int from = F.nlog;
+        int at = until_ssid(from, 40e6);
+        CHECK(at >= 0, "not found: attempt %d issued SET_SSID", n + 1);
+        if (n > 0) CHECK(at == from, "not found: attempt %d re-sends SET_SSID only", n + 1);
+        fake_queue_event_ex(&F, E_SET_SSID, 3, 0, 0);
+        CHECK(until_state(WIFI_ST_RETRY_WAIT, 1e6) && RB.wifi.reason == WIFI_R_NOT_FOUND,
+              "not found: attempt %d ends in RETRY_WAIT, NOT_FOUND (state %u reason %u)", n + 1, RB.wifi.state,
+              RB.wifi.reason);
+        uint32_t wait = RB.wifi.t_us - now32();
+        uint32_t want = 1000000u << n;
+        CHECK(wait > want - 20000u && wait <= want, "not found: back-off %u ms after attempt %d", wait / 1000, n + 1);
+        CHECK(n == 0 || wait > prev_t, "not found: back-off grows");
+        prev_t = wait;
+    }
+    CHECK(RB.wifi.attempts == 4 && RB.wifi.auth_fails == 0, "not found: 4 attempts, no auth failures");
+    CHECK(RB.bt.state == BT_STATE_READY && F.violations == 0, "not found: Bluetooth READY, no violations");
+    // The cap: back-off never exceeds 30 s.
+    for (int n = 0; n < 4; n++) {
+        until_ssid(F.nlog, 40e6);
+        fake_queue_event_ex(&F, E_SET_SSID, 3, 0, 0);
+        until_state(WIFI_ST_RETRY_WAIT, 1e6);
+    }
+    CHECK(RB.wifi.t_us - now32() <= 30000000u, "not found: back-off capped at 30 s (%u ms)",
+          (RB.wifi.t_us - now32()) / 1000);
+}
+
+static void test_wrong_passphrase(void) {
+    wj_setup();
+    creds("TestNet", "wrong passphrase", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    for (int n = 0; n < 3; n++) {
+        CHECK(until_ssid(F.nlog, 40e6) >= 0, "wrong passphrase: attempt %d", n + 1);
+        fake_queue_event_ex(&F, E_SET_SSID, 0, 0, 0);
+        fake_queue_event_ex(&F, E_PSK_SUP, 8, 15, 0);    // four-way handshake timeout
+        uint8_t want = n < 2 ? WIFI_ST_RETRY_WAIT : WIFI_ST_FAILED;
+        CHECK(until_state(want, 1e6), "wrong passphrase: attempt %d ends in state %u (got %u reason %u)", n + 1, want,
+              RB.wifi.state, RB.wifi.reason);
+    }
+    CHECK(RB.wifi.reason == WIFI_R_AUTH_FAILED && RB.wifi.auth_fails == 3, "wrong passphrase: AUTH_FAILED after 3");
+    int n0 = F.nlog;
+    run_us(60e6);
+    CHECK(fake_find_ioctl(&F, C_SSID, NULL) < n0 || RB.wifi.attempts == 3, "wrong passphrase: retries stop");
+    CHECK(RB.wifi.attempts == 3 && RB.wifi.state == WIFI_ST_FAILED, "wrong passphrase: still FAILED after 60 s");
+    CHECK(RB.bt.state == BT_STATE_READY && F.violations == 0, "wrong passphrase: Bluetooth READY, no violations");
+    // A reason-2 deauthentication during the handshake counts the same way.
+    wj_setup();
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    for (int n = 0; n < 3; n++) {
+        until_ssid(F.nlog, 40e6);
+        fake_queue_event_ex(&F, E_SET_SSID, 0, 0, 0);
+        fake_queue_event_ex(&F, E_DEAUTH_IND, 0, 2, 0);
+        until_state(n < 2 ? WIFI_ST_RETRY_WAIT : WIFI_ST_FAILED, 1e6);
+    }
+    CHECK(RB.wifi.state == WIFI_ST_FAILED && RB.wifi.reason == WIFI_R_AUTH_FAILED,
+          "reason-2 deauth three times: AUTH_FAILED");
+    // New settings start over.
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    CHECK(until_ssid(F.nlog, 2e6) >= 0 && RB.wifi.auth_fails == 0, "new settings after FAILED: joining again");
+}
+
+static void test_link_loss(void) {
+    wj_setup();
+    creds("TestNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    until_ssid(0, 1e6);
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6), "link loss: joined first");
+    run_us(3e6);
+    fake_queue_event_ex(&F, E_LINK, 0, 0, 0);
+    CHECK(until_state(WIFI_ST_RETRY_WAIT, 1e6) && RB.wifi.reason == WIFI_R_LINK_LOST && RB.wifi.losses == 1,
+          "link loss: LINK_LOST, RETRY_WAIT (state %u reason %u)", RB.wifi.state, RB.wifi.reason);
+    uint32_t wait = RB.wifi.t_us - now32();
+    CHECK(wait <= 1000000u && wait > 900000u, "link loss: first retry after 1 s (%u ms)", wait / 1000);
+    int from = F.nlog;
+    CHECK(until_ssid(from, 3e6) >= 0, "link loss: rejoin attempt");
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6) && RB.wifi.joins == 2, "link loss: joined again");
+
+    // A missed link-down event: the BSSID query fails twice and the join notices.
+    run_us(3e6);
+    F.unassociated = true;
+    CHECK(until_state(WIFI_ST_RETRY_WAIT, 12e6) && RB.wifi.reason == WIFI_R_LINK_LOST,
+          "silent loss: BSSID refusals end the link (state %u reason %u)", RB.wifi.state, RB.wifi.reason);
+    F.unassociated = false;
+    from = F.nlog;
+    CHECK(until_ssid(from, 3e6) >= 0 && fake_find_ioctl(&F, C_DISASSOC, NULL) >= 0,
+          "silent loss: the next attempt is a full join");
+    CHECK(RB.bt.state == BT_STATE_READY && F.violations == 0, "link loss: Bluetooth READY, no violations");
+}
+
+static void test_timeout_and_leave(void) {
+    wj_setup();
+    creds("TestNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    until_ssid(0, 1e6);
+    CHECK(until_state(WIFI_ST_RETRY_WAIT, 16e6) && RB.wifi.reason == WIFI_R_TIMEOUT, "silence: TIMEOUT after 15 s");
+    int from = F.nlog;
+    until_ssid(from, 3e6);
+    CHECK(from < F.nlog && F.log[from].cmd == C_DISASSOC, "after a timeout the next attempt disassociates first");
+
+    // Settings changed while an ioctl is out: its answer is collected, never taken by another user.
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    double t0 = F.now;
+    while (!(RB.wifi.step & 0x80) && F.now - t0 < 1e6) up_pass();
+    CHECK(RB.wifi.step & 0x80, "orphan: an ioctl is out");
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    CHECK(RB.wifi.orphan, "orphan: marked");
+    from = F.nlog;
+    CHECK(until_ssid(from, 2e6) >= 0 && !RB.wifi.orphan, "orphan: collected, the new attempt proceeds");
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6), "orphan: joined");
+
+    // Forgetting while joined disassociates and stays OFF.
+    from = F.nlog;
+    wifi_join_set(&RB.wifi, NULL, true, now32());
+    run_us(200e3);
+    bool dis = false;
+    for (int i = from; i < F.nlog; i++) dis |= F.log[i].cmd == C_DISASSOC;
+    CHECK(dis && RB.wifi.state == WIFI_ST_OFF && !RB.wifi.leave, "forget while joined: disassociated, OFF");
+    CHECK(radio_ioctl_idle(&RB.svc), "forget: ioctl engine idle afterwards");
+    int n0 = F.nlog;
+    run_us(5e6);
+    CHECK(F.nlog == n0 || fake_find_ioctl(&F, C_SSID, NULL) < n0, "forget: no further join ioctls");
+    CHECK(F.violations == 0 && RB.bt.state == BT_STATE_READY, "leave: no violations, Bluetooth READY");
+}
+
+static void test_radio_restart(void) {
+    wj_setup();
+    creds("TestNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    until_ssid(0, 1e6);
+    succeed(true);
+    until_state(WIFI_ST_JOINED, 1e6);
+    radio_boot_restart(&RB, false);
+    CHECK(RB.wifi.state == WIFI_ST_WAIT_RADIO && RB.wifi.reason == WIFI_R_RADIO && !RB.wifi.configured,
+          "radio restart: WAIT_RADIO, reason RADIO");
+    double t0 = F.now;
+    while (RB.state == RADIO_STATE_BOOTING && F.now - t0 < 5e6) pass();
+    int from = F.nlog;
+    CHECK(until_ssid(from, 2e6) >= 0, "radio restart: joins again once UP");
+    // While BOOTING nothing of the join ran (the boot sequence check covers the order).
+    CHECK(fake_find_ioctl(&F, C_WSEC, NULL) >= 0, "radio restart: full script");
+}
+
+static void test_country(void) {
+    setup(&g_blobs);
+    memcpy(RB.country, "GB", 2);
+    boot(false);
+    check_up("country GB");
+    int i = fake_find_ioctl(&F, C_SETVAR, "country");
+    CHECK(i >= 0 && memcmp(F.log[i].data, "GB", 2) == 0 && memcmp(F.log[i].data + 8, "GB", 2) == 0,
+          "country GB sent as abbreviation and code");
+    CHECK(memcmp(RB.country_eff, "GB", 2) == 0 && RB.country_flags == 0, "country GB read back, no fallback");
+    setup(&g_blobs);
+    F.bad_country = "QQ";
+    memcpy(RB.country, "QQ", 2);
+    boot(false);
+    CHECK(RB.state == RADIO_STATE_UP, "refused country: the boot still reaches UP (error %u)", RB.error);
+    CHECK(memcmp(RB.country_eff, "XX", 2) == 0 && (RB.country_flags & RADIO_COUNTRY_FALLBACK),
+          "refused country: XX in use, fallback flagged");
+    CHECK(F.violations == 0, "country: no violations (%s)", F.first_violation);
+}
+
+int main(void) {
+    make_synthetic();
+    make_synthetic_bt();
+    RadioBlobs syn = { syn_fw, syn_fw_len, syn_clm, syn_clm_len, syn_nvram, syn_nvram_len, syn_bt, syn_bt_len };
+    g_blobs = syn;
+    test_sequences();
+    test_not_found_backoff();
+    test_wrong_passphrase();
+    test_link_loss();
+    test_timeout_and_leave();
+    test_radio_restart();
+    test_country();
+    printf("wifi_join_test: worst radio_boot_poll while UP %.1f us\n", g_worst_up);
+    fake_free(&F);
+    free(syn_fw);
+    free(syn_clm);
+    free(syn_nvram);
+    return test_summary("wifi_join_test");
+}

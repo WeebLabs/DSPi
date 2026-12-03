@@ -1,0 +1,150 @@
+/*
+ * radio_svc.h: per-pass radio service once F2 is up (SDK-free). IRQ check, one F2 frame
+ * per pass, the single ioctl in flight, and the bench bus-pause test.
+ * Design: "Wireless (radio) subsystem" in Documentation/current_architecture.md.
+ */
+#ifndef RADIO_SVC_H
+#define RADIO_SVC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "radio_bus.h"
+#include "radio_sdpcm.h"
+
+// Shared radio packet buffer (implementation plan 2.1). One packet at a time, fully
+// consumed before the next read; ioctl requests are built here too.
+#define RADIO_PKT_BYTES      640u
+#define RADIO_IOCTL_TIMEOUT_US 1000000u
+#define RADIO_IRQ_BACKSTOP_US  10000u   // status register poll even with the line low
+
+typedef enum {
+    RADIO_IOCTL_IDLE = 0,
+    RADIO_IOCTL_QUEUED,     // built, waiting for credit and F2 RX ready
+    RADIO_IOCTL_SENDING,    // F2 write in flight
+    RADIO_IOCTL_WAIT,       // waiting for the response frame
+    RADIO_IOCTL_DONE,       // response in the packet buffer
+    RADIO_IOCTL_FAILED,     // timeout, bus error or nonzero CDC status
+} RadioIoctlState;
+
+typedef struct {
+    uint32_t f2_rx;           // F2 frames read
+    uint32_t f2_tx;           // F2 frames written
+    uint32_t events;          // event frames parsed
+    uint32_t rx_discards;     // frames or tails dropped: oversize, data, unknown, non-Broadcom event
+    uint32_t frame_errors;    // SDPCM or CDC framing failures; zero in normal operation
+    uint32_t credit_stalls;   // passes a queued frame waited on credit or F2 RX ready
+    uint32_t ioctl_timeouts;
+    uint32_t irq_polls;       // interrupt register reads
+} RadioSvcStats;
+
+// Called for each Broadcom event parsed from the event channel, inside radio_svc_poll().
+typedef void (*RadioEventFn)(void *ctx, const RadioEvent *ev);
+
+// Bench bus-pause test (DIAG.RADIO_BUS_PAUSE). One run per request.
+typedef enum { RADIO_PAUSE_IDLE = 0, RADIO_PAUSE_RUNNING, RADIO_PAUSE_DONE } RadioPauseState;
+typedef struct {
+    uint8_t  state;           // RadioPauseState
+    uint8_t  fn;              // 1 F1 backplane read, 2 F2 ioctl response read
+    uint16_t hold_ms;
+    uint32_t runs;            // completed runs since boot
+    uint32_t mismatches;      // runs whose paused read differed from the reference
+    uint32_t pattern_fails;   // runs after which F0 0x14 did not read 0xFEEDBEAD
+    uint32_t errors;          // runs that failed on a bus or ioctl error
+    uint32_t last_held_us;    // measured hold of the last run
+    uint32_t quiesced;        // runs cut short by a flash quiesce
+} RadioPauseResult;
+
+// rx_phase values: which transaction the service owns across passes.
+typedef enum {
+    RADIO_RX_IDLE = 0,
+    RADIO_RX_HDR,           // F2 header peek held (only across passes during an F2 pause run)
+    RADIO_RX_BODY,          // F2 frame body or tail moving
+    RADIO_RX_TX,            // F2 ioctl write moving
+    RADIO_RX_PAUSE,         // F1 pause-test read held
+} RadioRxPhase;
+
+typedef struct RadioSvc {
+    RadioBus *bus;
+    Sdpcm     sdpcm;
+    uint8_t   ioctl_state;    // RadioIoctlState
+    uint8_t   rx_phase;       // RadioRxPhase
+    bool      quiesced;       // no new transaction until radio_svc_resume()
+    bool      bt_irq;         // F0 showed the F1 interrupt; bt_ctl clears the source
+    uint16_t  ioctl_len;      // response payload bytes at radio_pkt
+    uint16_t  ioctl_resp_cap; // response bytes wanted
+    int32_t   ioctl_status;   // CDC status of the last response
+    uint32_t  ioctl_deadline;
+    uint32_t  last_irq_check_us;
+    uint16_t  rx_frame_len;
+    uint32_t  rx_hdr[SDPCM_PEEK_LEN / 4];   // header peek, word aligned for DMA
+    RadioSvcStats stats;
+    RadioEventFn on_event;
+    void     *ev_ctx;
+#ifdef DSPI_RADIO_BENCH
+    RadioPauseResult pause;   // reference and paused reads share radio_pkt
+    uint32_t  pause_until;    // hold deadline while a paused read is HELD
+    uint32_t  pause_t0;
+    uint8_t   pause_step;
+    const char *ref_ver;      // boot's version string, compared by the F2 pause run
+#endif
+    // Internal: frame in flight and the queued request.
+    uint8_t   rx_kind;        // what the frame being read becomes when it completes
+    bool      rx_cdc_late;    // response CDC header lies past the peek; checked on completion
+    uint16_t  rx_off;         // payload (response) or BDC (event) offset in the frame
+    uint16_t  rx_copy;        // response bytes copied into radio_pkt
+    int8_t    ioctl_err;      // bus or timeout error behind RADIO_IOCTL_FAILED
+    bool      ioctl_set;
+    uint16_t  tx_head_len;    // payload bytes in radio_pkt after the 28-byte header
+    uint16_t  tx_body_len;    // gather payload bytes streamed from tx_body
+    uint32_t  ioctl_cmd;
+    const uint8_t *tx_body;
+    uint32_t  tx_tail;        // final partial word of a gather body, zero padded
+    uint32_t  xfer_t0;        // last progress (segment issued) of the asynchronous transfer
+    uint8_t   xfer_seg;       // bus segment cursor at xfer_t0
+} RadioSvc;
+
+// The packet buffer itself (defined in radio_svc.c, 4-byte aligned).
+extern uint8_t radio_pkt[RADIO_PKT_BYTES];
+
+void radio_svc_init(RadioSvc *s, RadioBus *bus);
+// One pass: finish or advance the in-flight transaction, send a queued ioctl, or read
+// at most one F2 frame. Never blocks beyond one short register transaction.
+void radio_svc_poll(RadioSvc *s);
+
+// Ioctls. One in flight. The payload is copied into the packet buffer and padded.
+// A GET reserves resp_len bytes after the name; the answer lands at radio_pkt[0].
+int  radio_ioctl_start(RadioSvc *s, uint32_t cmd, bool set, const void *payload,
+                       uint16_t len, uint16_t resp_len);
+int  radio_iovar_set(RadioSvc *s, const char *name, const void *val, uint16_t len);
+int  radio_iovar_get(RadioSvc *s, const char *name, uint16_t resp_len);
+// SET whose payload tail streams from body (flash or RAM) without a copy. head is the
+// name and any header, copied after the CDC header; head_len a multiple of 4, body
+// 4-byte aligned (a partial final word is sent from a padded copy).
+int  radio_ioctl_start_gather(RadioSvc *s, uint32_t cmd, const void *head, uint16_t head_len,
+                              const void *body, uint16_t body_len);
+// RADIO_PENDING, RADIO_OK (response at radio_pkt, *resp_len bytes), RADIO_ERR_IOCTL
+// (nonzero status in *status), RADIO_ERR_TIMEOUT or another bus error. OK and errors
+// return the engine to IDLE.
+int  radio_ioctl_poll(RadioSvc *s, uint16_t *resp_len, int32_t *status);
+bool radio_ioctl_idle(const RadioSvc *s);
+
+// Flash-write bracket: finish the in-flight transaction and start nothing new. Aborts
+// when no segment progresses for timeout_us.
+int  radio_svc_quiesce(RadioSvc *s, uint32_t timeout_us);
+void radio_svc_resume(RadioSvc *s);
+
+// SET whose value is a, then b (may be flash), zero padded to vlen bytes. name NULL sends
+// ioctl cmd; otherwise the iovar name on WLC_SET_VAR.
+int  radio_ioctl_set_parts(RadioSvc *s, uint32_t cmd, const char *name, const void *a, uint16_t alen,
+                           const void *b, uint16_t blen, uint16_t vlen);
+
+#ifdef DSPI_RADIO_BENCH
+// Bench: fn 1 holds an F1 64-byte backplane read after its first 8 data bytes; fn 2 holds
+// the response frame of a 'ver' GET after its header peek. Then F0 0x14 is checked.
+int  radio_svc_pause_start(RadioSvc *s, uint8_t fn, uint16_t hold_ms);
+static inline bool radio_svc_pause_running(const RadioSvc *s) { return s->pause.state == RADIO_PAUSE_RUNNING; }
+#else
+static inline bool radio_svc_pause_running(const RadioSvc *s) { (void)s; return false; }
+#endif
+
+#endif // RADIO_SVC_H

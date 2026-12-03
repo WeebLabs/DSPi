@@ -502,6 +502,20 @@ void notify_push_pin_map_changed(uint32_t generation) {
     restore_interrupts(flags);
 }
 
+#ifdef DSPI_RADIO
+void notify_push_radio(uint8_t subsystem, uint8_t state, uint8_t reason) {
+    uint32_t flags = save_and_disable_interrupts();
+    uint8_t idx = ring_find_event_locked(NOTIFY_EVT_RADIO);
+    NotifyRingEntry e = { .event_id = NOTIFY_EVT_RADIO };
+    NotifyRingEntry *t = idx != 0xFF ? &notify_ring[idx] : &e;
+    t->value[0] = subsystem;
+    t->value[1] = state;
+    t->value[2] = reason;
+    if (idx == 0xFF) ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+#endif
+
 void notify_push_bulk_invalidated(ParamSource src) {
     uint32_t flags = save_and_disable_interrupts();
 
@@ -790,6 +804,18 @@ uint16_t notify_peek_next_for(NotifyConsumer c, uint8_t *out_buf, uint16_t max_l
             memcpy(&out_buf[4], e.value, 4);
             return 8;
         }
+
+#ifdef DSPI_RADIO
+        case NOTIFY_EVT_RADIO:
+            if (max_len < 8) return 0;
+            out_buf[0] = NOTIFY_V2_VERSION;
+            out_buf[1] = NOTIFY_EVT_RADIO;
+            out_buf[2] = 0;
+            out_buf[3] = seq;
+            memcpy(&out_buf[4], e.value, 3);
+            out_buf[7] = 0;
+            return 8;
+#endif
 
         default:
             // Unknown event (shouldn't happen).  Skip it and try the next

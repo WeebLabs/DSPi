@@ -1,0 +1,71 @@
+/*
+ * wireless.h: top level of the radio build variant (DSPI_RADIO). Main loop only.
+ * Design: "Wireless (radio) subsystem" in Documentation/current_architecture.md.
+ */
+#ifndef WIRELESS_H
+#define WIRELESS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "radio/radio_boot.h"
+#include "radio/radio_store.h"
+
+void wireless_claim_pio(void);       // first in core0_init(): before any PIO1 program loads
+void wireless_claim_dma(void);       // right after usb_sound_card_init()
+void wireless_init(void);            // end of core0_init(): starts the stepped boot
+void wireless_poll(void);            // once per main-loop pass
+
+// flash_program_staged() and preset_delete() bracket every erase and program with these.
+void wireless_flash_quiesce(void);
+void wireless_flash_resume(void);
+
+void wireless_restart(bool verify);
+const RadioBoot *wireless_radio(void);
+bool wireless_led_on(void);
+uint32_t wireless_poll_worst_us(void);   // worst wireless_poll() while UP
+
+// Wi-Fi settings, from vc_page_radio.c. Each returns a VcResult. SSID and key go to a stage
+// in the transient region; commit queues the write. The key is never readable back.
+uint8_t wireless_wifi_ssid_set(const uint8_t *p, uint8_t n);
+uint8_t wireless_wifi_key_set(uint8_t half, const uint8_t *p, uint8_t n);
+uint8_t wireless_wifi_commit(uint8_t security);
+uint8_t wireless_wifi_forget(bool all);
+uint8_t wireless_wifi_country_set(const char cc[2]);
+uint8_t wireless_wifi_enable_set(bool on);
+const RadioStoreRec *wireless_store(void);   // the stored record in flash, NULL when none
+uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
+void wireless_factory_reset(void);           // decision D2; safe before wireless_init()
+uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);
+const WifiScanEntry *wireless_scan_table(void);   // NULL unless scan results are held
+
+// main.c LP_FLASH_SETS: take (as FLASH owner), prepare, write (releases), complete.
+bool wireless_store_write_pending(void);
+bool wireless_store_take(void);
+void wireless_store_write(void);
+
+#ifdef DSPI_RADIO_BENCH
+#include "radio/bt_snoop.h"
+int wireless_pause_start(uint8_t fn, uint16_t hold_ms);
+uint8_t wireless_ctrl_enable_set(uint8_t bits);   // queues a ctrl_enable write (VcResult)
+const BtSnoop *wireless_bt_snoop(void);   // HCI capture since the last radio restart
+
+// wireless_poll() peaks by the phase in force at the call's start (DIAG.RADIO_POLL_PEAKS).
+enum { WPHASE_BT_BRINGUP = 0, WPHASE_WIFI_IDLE, WPHASE_CONNECTING, WPHASE_JOINED, WPHASE_SCAN, WPHASE_COUNT };
+// What happened inside the worst call (WirelessPollPeaks.flags).
+enum { WPF_F2_RX = 0x01, WPF_F2_TX = 0x02, WPF_EVENT = 0x04, WPF_IRQ_POLL = 0x08,
+       WPF_IOCTL_START = 0x10, WPF_IOCTL_END = 0x20, WPF_LED = 0x40, WPF_BT = 0x80 };
+typedef struct {
+    uint32_t calls[WPHASE_COUNT];
+    uint16_t peak_us[WPHASE_COUNT];
+    uint16_t worst_us;
+    uint16_t seg_us[4];        // worst call: service, Wi-Fi scan and join, Bluetooth, the rest
+    uint32_t worst_at_us;      // time_us_32() of the worst call
+    uint8_t  phase, wifi_state, join_step0, join_step1;   // join step at the call's start and end
+    uint8_t  flags, ioctl0, ioctl1, bt_state;             // ioctl engine state at start and end
+    uint8_t  bt_step0, bt_step1;                          // BtStep at the call's start and end
+} WirelessPollPeaks;
+const WirelessPollPeaks *wireless_poll_peaks(void);
+void wireless_poll_peaks_clear(void);
+#endif
+
+#endif // WIRELESS_H

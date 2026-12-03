@@ -61,6 +61,21 @@ bool transient_region_flash_acquire(void);
 void transient_region_flash_release(void);
 bool transient_region_flash_holds(void);
 
+#ifdef DSPI_RADIO
+// RADIO owner: Wi-Fi settings staged at the region head between host SETs (wireless.c).
+// Never reclaimed as stale. radio_to_flash hands the stage to the FLASH owner unchanged.
+#define TRANSIENT_RADIO_STAGE_BYTES 512u
+// Wi-Fi scan, held only while a scan runs and its results wait: directed SSID, then the table.
+#define TRANSIENT_RADIO_SCAN_SSID   TRANSIENT_RADIO_STAGE_BYTES
+#define TRANSIENT_RADIO_SCAN_TAB    (TRANSIENT_RADIO_STAGE_BYTES + 36u)
+#define TRANSIENT_RADIO_SCAN_MAX    32u
+#define TRANSIENT_RADIO_BYTES       (TRANSIENT_RADIO_SCAN_TAB + TRANSIENT_RADIO_SCAN_MAX * 44u)
+bool transient_region_radio_acquire(void);
+void transient_region_radio_release(void);
+bool transient_region_radio_holds(void);
+bool transient_region_radio_to_flash(void);
+#endif
+
 // True when no owner whose extent reaches the analyser tail holds the region and
 // no bulk SET awaits apply. Call with interrupts disabled (rta.c resume).
 bool transient_region_rta_free(void);

@@ -68,6 +68,9 @@
 #include "pico/binary_info.h"
 #include "build_info.h"
 #include "wirecap.h"
+#if DSPI_RADIO
+#include "wireless.h"
+#endif
 
 // Same stamp SYS.BUILD_INFO reports, embedded in the UF2's binary info
 // so `picotool info` can identify a build file or a BOOTSEL-mode device.
@@ -1977,8 +1980,14 @@ static void complete_flash_write_operation_full(void) {
 }
 
 void core0_init() {
+#if DSPI_RADIO
+    // GPIO 23 and 25 are WL_REG_ON and radio CS on a W board; the LED is radio GPIO 0.
+    // The bus program loads at PIO1 offset 0 before any receiver program can.
+    wireless_claim_pio();
+#else
     // LED setup
     gpio_init(25); gpio_set_dir(25, GPIO_OUT);
+#endif
 
 #if PICO_RP2350
     // Enable flush-to-zero and default-NaN for audio processing.
@@ -2009,7 +2018,9 @@ void core0_init() {
     set_sys_clock_pll(1536000000, 5, 1);
 #endif
 
+#if !DSPI_RADIO
     gpio_init(23); gpio_set_dir(23, GPIO_OUT); gpio_put(23, 1);
+#endif
 
     pico_get_unique_board_id_string(usb_descriptor_str_serial, 17);
 
@@ -2034,6 +2045,9 @@ void core0_init() {
     // SPDIF claims fixed DMA channels (channel == slot index), so it must init
     // before anything that calls dma_claim_unused_channel().
     usb_sound_card_init();
+#if DSPI_RADIO
+    wireless_claim_dma();
+#endif
 
 #if PICO_RP2350
     // Templates only, no hardware; must precede the first adat_output_resync()
@@ -2228,6 +2242,10 @@ void core0_init() {
     // boot-sync dispatches fire from the first main-loop ticks, not here.
     control_surfaces_init();
     rta_init();
+#if DSPI_RADIO
+    // After preset_boot_load() so no boot-time flash write can overlap the blob upload.
+    wireless_init();
+#endif
 }
 
 // A main-loop delivery point (current_architecture.md "Delivery points").
@@ -2459,9 +2477,11 @@ static void decode_floor_service(void) {
 }
 
 int main(void) {
+#if !DSPI_RADIO
     // Initial LED on to show we're alive
     gpio_init(25); gpio_set_dir(25, GPIO_OUT);
     gpio_put(25, 1);
+#endif
 
 #if !PICO_RP2350
     set_sys_clock_pll(1536000000, 4, 2);
@@ -2500,6 +2520,10 @@ int main(void) {
         // and dispatch them through the shared vendor-command surface.
         // Both are cheap no-ops while disabled and never block; heavy work
         // (bulk apply, flash) stays on the existing deferred paths below.
+#if DSPI_RADIO
+        LOOP_PROF(LP_WIRELESS);
+        wireless_poll();
+#endif
         LOOP_PROF(LP_TRANSPORTS);
         uart_ctrl_poll();
         i2c_ctrl_poll();
@@ -2586,6 +2610,14 @@ int main(void) {
         // Each write first takes the transient region as its FLASH owner; when
         // that fails its flag stays set and the next pass retries.
         {
+#if DSPI_RADIO
+            // Radio settings sector; the take hands over a committed stage or loads the record.
+            if (wireless_store_write_pending() && wireless_store_take()) {
+                prepare_flash_write_operation();
+                wireless_store_write();
+                complete_flash_write_operation_full();
+            }
+#endif
             extern volatile bool flash_set_name_pending;
             if (flash_set_name_pending && transient_region_flash_acquire()) {
                 char name[PRESET_NAME_LEN];
@@ -4132,11 +4164,13 @@ int main(void) {
         wirecap_poll();
 #endif
 
+#if !DSPI_RADIO
         // LED heartbeat - toggle every ~1000 iterations
         static uint32_t loop_counter = 0;
         if (++loop_counter >= 1000) {
             loop_counter = 0;
             gpio_xor_mask(1u << 25);
         }
+#endif
     }
 }

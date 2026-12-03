@@ -1,0 +1,61 @@
+#!/bin/bash
+# Host tests of the SDK-free radio driver (firmware/DSPi/radio) against fake_radio.c.
+#
+# Builds each test under ASan and UBSan, runs them, and compile-checks the firmware files
+# with -pedantic-errors. Real blobs are used when a radio build has extracted them.
+#
+#   tools/radio_test/run.sh [workdir]
+
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$HERE/../.."
+RADIO="$ROOT/firmware/DSPi/radio"
+WORK="${1:-$HERE/build}"
+mkdir -p "$WORK"
+
+SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
+      "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
+      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c")
+# The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
+CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
+        -DDSPI_RADIO_BENCH -I"$RADIO" -I"$HERE")
+
+echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
+for f in "${SRCS[@]}"; do
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$f" -o "$WORK/$(basename "$f" .c).o"
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
+done
+echo "ok"
+
+status=0
+build() {  # name
+    cc "${CFLAGS[@]}" -o "$WORK/$1" "$HERE/$1.c" "$HERE/fake_radio.c" "${SRCS[@]}"
+}
+for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test; do
+    build "$t"
+done
+
+echo "== radio_sdpcm_test"; "$WORK/radio_sdpcm_test" || status=1
+echo "== radio_bus_test";   "$WORK/radio_bus_test" || status=1
+echo "== bt_hci_test";      "$WORK/bt_hci_test" || status=1
+echo "== bt_ring_test";     "$WORK/bt_ring_test" || status=1
+echo "== radio_store_test"; "$WORK/radio_store_test" || status=1
+echo "== wifi_join_test";   "$WORK/wifi_join_test" || status=1
+echo "== wifi_scan_test";   "$WORK/wifi_scan_test" || status=1
+
+BLOBS=""
+for d in "$ROOT/build-rp2040-radio/DSPi/radio_blobs" "$ROOT/build-rp2350-radio/DSPi/radio_blobs"; do
+    if [ -f "$d/fw.bin" ] && [ -f "$d/clm.bin" ] && [ -f "$d/nvram.bin" ] && [ -f "$d/btfw.bin" ]; then
+        BLOBS="$d"
+        break
+    fi
+done
+echo "== radio_boot_test${BLOBS:+ (plus real blobs from $BLOBS)}"
+if [ -n "$BLOBS" ]; then
+    "$WORK/radio_boot_test" "$BLOBS/fw.bin" "$BLOBS/clm.bin" "$BLOBS/nvram.bin" "$BLOBS/btfw.bin" || status=1
+else
+    "$WORK/radio_boot_test" || status=1
+fi
+
+[ $status -eq 0 ] && echo "ALL PASS" || echo "SOME TESTS FAILED"
+exit $status
