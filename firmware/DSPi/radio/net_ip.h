@@ -62,6 +62,8 @@ typedef struct NetIf {
     void    *mcast_ctx;
     NetTcpFn on_tcp;         // net_tcp.c; bound address only
     void    *tcp_ctx;
+    NetUdpFn on_big_udp;     // datagrams in frames over the packet buffer (radio_svc_lend_big)
+    void    *big_ctx;
 } NetIf;
 
 void net_init(NetIf *n, const uint8_t mac[6]);
@@ -71,6 +73,9 @@ void net_link_down(NetIf *n);
 // RadioSvc callbacks (ctx is the NetIf).
 bool net_eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len);
 void net_eth_rx(void *ctx, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
+// A whole frame in the lent buffer: unicast IPv4 UDP to our address with a valid checksum goes to
+// on_big_udp, everything else is dropped. Nothing is ever sent in reply.
+void net_eth_rx_big(NetIf *n, struct RadioSvc *s, const uint8_t *eth, uint16_t len);
 
 // RFC 1071. net_sum adds bytes to a running 32-bit sum; net_csum folds and complements it.
 uint32_t net_sum(const uint8_t *p, uint32_t n, uint32_t acc);

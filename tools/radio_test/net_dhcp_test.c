@@ -552,6 +552,7 @@ static void test_combined_flood(void) {
     CHECK(RB.net.st.echoes == e1 + 1 && RB.bt.state == BT_STATE_READY, "combined flood over: ping answered");
 }
 
+#ifndef NET_DHCP_TEST_NO_MAIN
 int main(void) {
     make_synthetic();
     make_synthetic_bt();
@@ -573,3 +574,4 @@ int main(void) {
     free(syn_nvram);
     return test_summary("net_dhcp_test");
 }
+#endif

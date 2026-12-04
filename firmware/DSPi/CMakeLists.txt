@@ -237,9 +237,33 @@ if (DSPI_RADIO)
         COMPILE_OPTIONS "-Wa,-I${RADIO_BLOB_DIR}" OBJECT_DEPENDS "${RADIO_BLOBS}")
     pico_generate_pio_header(DSPi ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_gspi.pio)
     target_compile_definitions(DSPi PRIVATE DSPI_RADIO=1)
+    # AirPlay key: converted into a header in the build dir. Without the file the crypto compiles out.
+    set(DSPI_AIRPLAY_KEY "${CMAKE_CURRENT_SOURCE_DIR}/radio/airplay_key.pem" CACHE FILEPATH
+        "RSA-2048 PEM the AirPlay receiver signs with (airplay_plan.md)")
+    set(AIRPLAY_KEY_H "")
+    if (EXISTS "${DSPI_AIRPLAY_KEY}")
+        set(AIRPLAY_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/radio_gen)
+        set(AIRPLAY_KEY_H ${AIRPLAY_GEN_DIR}/airplay_key.h)
+        set(AIRPLAY_KEY_TOOL ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/airplay_key/gen_key_header.py)
+        add_custom_command(
+            OUTPUT ${AIRPLAY_KEY_H}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${AIRPLAY_GEN_DIR}
+            COMMAND python3 -I ${AIRPLAY_KEY_TOOL} ${DSPI_AIRPLAY_KEY} ${AIRPLAY_KEY_H}
+            DEPENDS ${AIRPLAY_KEY_TOOL} ${DSPI_AIRPLAY_KEY}
+            COMMENT "Generating the AirPlay key header"
+            VERBATIM)
+        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c ${AIRPLAY_KEY_H})
+        target_include_directories(DSPi PRIVATE ${AIRPLAY_GEN_DIR})
+        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1)
+    else()
+        message(STATUS "DSPI_AIRPLAY_KEY ${DSPI_AIRPLAY_KEY} not found: AirPlay crypto left out")
+    endif()
     if (DSPI_RADIO_BENCH)
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_BENCH=1)
         target_sources(DSPi PRIVATE radio/bt_snoop.c usb_health.c)
+        if (AIRPLAY_KEY_H)
+            target_sources(DSPi PRIVATE airplay_bench.c)
+        endif()
         target_link_options(DSPi PRIVATE "LINKER:--wrap=usbd_control_xfer_cb"
                                             "LINKER:--wrap=usbd_control_set_complete_callback")
     endif()

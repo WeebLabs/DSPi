@@ -76,6 +76,15 @@ void wireless_net_force(uint8_t what);           // dhcp_force(): 1 renew, 2 reb
 const BtSnoop *wireless_bt_snoop(void);   // HCI capture since the last radio restart
 struct NetTcp;
 const struct NetTcp *wireless_tcp(void);   // the bench echo connection (DIAG.RADIO_TCP_STATUS)
+// Bench large-frame sink (DIAG.RADIO_BIG_STATUS): UDP port 9 datagrams read whole into a lent
+// buffer, counted and summed. Payload starts with a big-endian sequence number.
+typedef struct {
+    uint32_t dgrams, bytes, sum, gaps, reorder, wrong_src, other_port, last_seq, peer;
+    uint16_t min_len, max_len;
+    bool     on;
+} WirelessBigSink;
+const WirelessBigSink *wireless_big_sink(void);
+void wireless_big_sink_config(bool on, uint32_t peer);   // clears the counters; peer 0 takes any source
 
 // wireless_poll() peaks by the phase in force at the call's start (DIAG.RADIO_POLL_PEAKS).
 enum { WPHASE_BT_BRINGUP = 0, WPHASE_WIFI_IDLE, WPHASE_CONNECTING, WPHASE_JOINED, WPHASE_SCAN, WPHASE_COUNT };

@@ -244,3 +244,33 @@ void RADIO_UDP_RAM(net_eth_rx)(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t ha
     }
     if (!used) n->st.dropped++;
 }
+
+// RFC 1071 in flash: calling net_sum() would keep its RAM copy linked (current_architecture.md "RAM tiers").
+static uint16_t big_csum(const uint8_t *p, uint32_t n, uint32_t acc) {
+    for (; n >= 2; p += 2, n -= 2) acc += (uint32_t)((p[0] << 8) | p[1]);
+    if (n) acc += (uint32_t)p[0] << 8;
+    while (acc >> 16) acc = (acc & 0xFFFFu) + (acc >> 16);
+    return (uint16_t)~acc;
+}
+
+void net_eth_rx_big(NetIf *n, RadioSvc *s, const uint8_t *eth, uint16_t len) {
+    const uint8_t *ip = eth + NET_ETH_HDR;
+    bool used = false;
+    if (n->link && n->ip && n->on_big_udp && len >= NET_ETH_HDR + NET_IP_HDR + NET_UDP_HDR &&
+        memcmp(eth, n->mac, 6) == 0 && net_be16(eth + 12) == ETH_IPV4) {
+        uint16_t ihl = (uint16_t)((ip[0] & 0x0Fu) * 4u), tot = net_be16(ip + 2);
+        uint32_t src = net_be32(ip + 12), dst = net_be32(ip + 16);
+        const uint8_t *u = ip + ihl;
+        bool fits = tot <= len - NET_ETH_HDR && tot >= ihl + NET_UDP_HDR;
+        uint16_t ulen = (uint16_t)(fits ? net_be16(u + 4) : 0);
+        if (fits && (ip[0] >> 4) == 4 && ihl >= NET_IP_HDR && ip[9] == IP_UDP &&
+            !(net_be16(ip + 6) & 0x3FFFu) && dst == n->ip && !bad_source(n, src) &&
+            ulen >= NET_UDP_HDR && ulen <= tot - ihl && big_csum(ip, ihl, 0) == 0 &&
+            (net_be16(u + 6) == 0 || big_csum(u, ulen, pseudo_sum(src, dst, IP_UDP, ulen)) == 0)) {
+            NetUdpRx r = { src, dst, net_be16(u), net_be16(u + 2), eth + 6, u + NET_UDP_HDR,
+                           (uint16_t)(ulen - NET_UDP_HDR), false };
+            used = n->on_big_udp(n->big_ctx, n, s, &r);
+        }
+    }
+    if (!used) n->st.dropped++;
+}

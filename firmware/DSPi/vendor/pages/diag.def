@@ -92,4 +92,13 @@ VC_CMD(0x77, RADIO_NET_RENEW, VC_NONE, diag_radio_net_renew_set,
 // TCP connection state and counters (radio/net_tcp.h); the bench echo listens on port 7.
 VC_CMD(0x78, RADIO_TCP_STATUS, diag_radio_tcp_get, VC_NONE,
        NONE, 44, 0, 0, 0, 0, "u8 state (TcpState), flags, retries, last end reason; u16 our port, peer port; u32 peer IPv4; u16 peer window, send buffer bytes, retransmit timeout ms, send MSS; u16 segments in, out, retransmits, bad, accepted, refused, to closed port, RSTs in, RSTs out, out-of-order dropped, timeouts, 0")
+// Large-frame sink on UDP port 9 (wireless.c, airplay_plan.md stage 2); the lent buffer is 1,536 B.
+VC_CMD(0x79, RADIO_BIG_STATUS, diag_radio_big_get, diag_radio_big_set,
+       NONE, 44, 1, 5, 0, 0, "GET u32 datagrams, payload bytes, sum of payload bytes as little-endian u32 words, sequence numbers missed, out of order, wrong source, large datagrams to other ports; u16 shortest, longest; u32 highest sequence; u8 flags (1 sink on, 2 buffer lent now), 0; u16 lent capacity; source filter IPv4 in network order. SET u8 1 on 0 off, optional source filter IPv4 in network order (0 any): clears the counters")
+#endif
+
+// AirPlay crypto timing (airplay_bench.c, airplay_plan.md stage 3); needs the AirPlay key at build time.
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
+VC_CMD(0x7A, RADIO_RSA_BENCH, diag_radio_rsa_get, diag_radio_rsa_set,
+       NONE, 40, 1, 1, 0, 0, "SET u8 op (1 RSA sign, 2 RSA-OAEP unwrap, 3 AES-CBC over 32 x 1,408 B) starts it as a background job (steps capped at 100 us). GET u8 state (0 idle, 1 running, 2 done, 3 failed), op, result matches the build's bench vector, unwrap error; u32 wall us, CPU us in steps, steps; u16 worst step us, worst gap between step starts us; u32 units, main-loop passes; AES bytes/s, AES ns per 1,408 B, sum of the first decrypted 1,408 B as little-endian u32 words (key 00..0F, IV 0, input bytes 0..255 repeating)")
 #endif

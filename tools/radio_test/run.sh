@@ -20,8 +20,12 @@ SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/r
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
         -DDSPI_RADIO_BENCH -I"$RADIO" -I"$HERE")
 
+# AirPlay crypto (stage 3): vectors from the openssl command line, the key header as the build makes it.
+CRYPTO=("$RADIO/ap_rsa.c" "$RADIO/ap_sha1.c" "$RADIO/ap_aes.c")
+KEY="${DSPI_AIRPLAY_KEY:-$RADIO/airplay_key.pem}"
+
 echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
-for f in "${SRCS[@]}"; do
+for f in "${SRCS[@]}" "${CRYPTO[@]}"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
@@ -31,7 +35,7 @@ status=0
 build() {  # name
     cc "${CFLAGS[@]}" -o "$WORK/$1" "$HERE/$1.c" "$HERE/fake_radio.c" "${SRCS[@]}"
 }
-for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test net_ip_test net_tcp_test net_dhcp_test net_mdns_test ctrl_wire_test; do
+for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test net_ip_test net_tcp_test net_dhcp_test net_mdns_test ctrl_wire_test radio_big_test; do
     build "$t"
 done
 
@@ -47,6 +51,15 @@ echo "== net_tcp_test (fuzz: 300000 segments)"; "$WORK/net_tcp_test" 300000 || s
 echo "== net_dhcp_test";    "$WORK/net_dhcp_test" || status=1
 echo "== net_mdns_test (fuzz: 200000 packets)"; "$WORK/net_mdns_test" 200000 || status=1
 echo "== ctrl_wire_test (fuzz: 200000 datagrams)"; "$WORK/ctrl_wire_test" 200000 || status=1
+echo "== radio_big_test";   "$WORK/radio_big_test" || status=1
+
+echo "== ap_crypto_test (vectors from $(command -v openssl), key $(basename "$KEY"))"
+python3 -I "$ROOT/tools/airplay_key/gen_key_header.py" "$KEY" "$WORK/airplay_key.h"
+python3 -I "$HERE/ap_vectors.py" "$KEY" "$WORK/ap_vectors.h" "$WORK"
+for lb in 16 32; do
+    cc "${CFLAGS[@]}" -DAP_LIMB_BITS=$lb -I"$WORK" -o "$WORK/ap_crypto_test$lb" "$HERE/ap_crypto_test.c" "${CRYPTO[@]}"
+    "$WORK/ap_crypto_test$lb" || status=1
+done
 
 BLOBS=""
 for d in "$ROOT/build-rp2040-radio/DSPi/radio_blobs" "$ROOT/build-rp2350-radio/DSPi/radio_blobs"; do

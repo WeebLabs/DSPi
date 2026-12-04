@@ -355,6 +355,55 @@ class StubTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("key file not found", err.getvalue())
 
+    def test_stage0_delays_and_bad_response(self):
+        rx = self.start("--options-delay", "0.4", "--announce-delay", "0.3", "--bad-response",
+                        "--txt", "md=0")
+        snd = Sender(rx.port)
+        self.addCleanup(snd.close)
+        raw = os.urandom(16)
+        hdrs = [("Apple-Challenge", base64.b64encode(raw).decode().rstrip("="))]
+        t0 = time.monotonic()
+        code, hdr, _b = snd.request("OPTIONS", "*", hdrs)
+        held = time.monotonic() - t0
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(held, 0.4)
+        # Well formed (type 1 padding verifies) but signed over the wrong message.
+        sig = int.from_bytes(stub.b64_lenient(hdr["Apple-Response"]), "big")
+        em = pow(sig, self.e, self.n).to_bytes(128, "big")
+        self.assertEqual(em[:2], b"\x00\x01")
+        msg = raw + bytes([127, 0, 0, 1]) + rx.hw
+        msg += bytes(32 - len(msg))
+        self.assertEqual(em[-32:], bytes([msg[0] ^ 0xFF]) + msg[1:])
+        with self.assertRaises(AssertionError):
+            self.check_apple_response(raw, hdr["Apple-Response"], rx.hw)
+        t0 = time.monotonic()
+        self.assertEqual(snd.request("OPTIONS", "*")[0], 200)
+        self.assertLess(time.monotonic() - t0, 0.25)   # no challenge: not held
+        sdp = b"v=0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 AppleLossless\r\n"
+        t0 = time.monotonic()
+        self.assertEqual(snd.request("ANNOUNCE", headers=[("Content-Type", "application/sdp")], body=sdp)[0], 200)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.3)
+        t0 = time.monotonic()
+        self.assertEqual(snd.request("ANNOUNCE", headers=hdrs + [("Content-Type", "application/sdp")],
+                                     body=sdp)[0], 200)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.7)   # both delays add, as on the board
+        snd.request("TEARDOWN")
+        rx.write_summary()
+        with open(os.path.join(rx.out_dir, "summary.json")) as f:
+            r = json.load(f)["receiver"]
+        self.assertEqual((r["options_delay_s"], r["announce_delay_s"], r["bad_response"], r["txt_overrides"]),
+                         (0.4, 0.3, True, ["md=0"]))
+        self.assertIn("holding the reply", self.log.getvalue())
+        held = [e.get("held_s") for e in rx.sessions[-1].events if e["method"] == "ANNOUNCE"]
+        self.assertTrue(held and abs(held[-1] - 0.7) < 1e-9)
+        self.assertEqual(dict(stub.build_txt(["md=0"]))["md"], "0")
+
+    def test_default_key_is_the_repo_key(self):
+        self.assertTrue(stub.DEFAULT_KEY.endswith(os.path.join("firmware", "DSPi", "radio", "airplay_key.pem")))
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                stub.parse_args(["--options-delay", "-1"])
+
     def test_reserved_port_refused(self):
         args = stub.parse_args(["--no-advertise", "--key", self.key_path, "--out", self.tmp.name,
                                 "--port", "7000"])

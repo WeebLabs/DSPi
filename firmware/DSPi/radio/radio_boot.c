@@ -703,11 +703,16 @@ static void RADIO_UDP_RAM(on_eth)(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t
     else net_eth_rx(n, s, eth, have, len);
 }
 
+static void on_big(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t len) {
+    net_eth_rx_big(&((RadioBoot *)ctx)->net, s, eth, len);
+}
+
 static void svc_fresh(RadioBoot *rb) {
     radio_svc_init(&rb->svc, &rb->bus);
     rb->svc.on_event = on_event;
     rb->svc.eth_filter = eth_filter;
     rb->svc.on_eth = on_eth;
+    rb->svc.on_big = on_big;
     rb->svc.ev_ctx = rb;
 }
 
@@ -787,6 +792,7 @@ RadioState radio_boot_poll(RadioBoot *rb) {
         if (quiet) wifi_scan_poll(&rb->scan, &rb->svc, rb->wifi.state != WIFI_ST_JOINING, now);
         wifi_join_poll(&rb->wifi, &rb->svc, now);
         net_poll(&rb->net, &rb->svc, rb->wifi.state == WIFI_ST_JOINED, now);
+        if (!rb->net.link && rb->svc.big_buf) radio_svc_take_big(&rb->svc);   // link loss withdraws the lend
 #ifdef DSPI_RADIO_BENCH
         uint32_t t_wifi = now_us(rb);
 #endif
@@ -818,7 +824,7 @@ RadioState radio_boot_poll(RadioBoot *rb) {
 
 bool radio_boot_idle(const RadioBoot *rb) {
     const RadioSvc *s = &rb->svc;
-    return rb->state == RADIO_STATE_UP && s->rx_phase == RADIO_RX_IDLE && !s->rx_held && !s->tx_eth_len &&
+    return rb->state == RADIO_STATE_UP && s->rx_phase == RADIO_RX_IDLE && !s->rx_held && !s->big_held && !s->tx_eth_len &&
            s->ioctl_state == RADIO_IOCTL_IDLE && !(rb->bus.status & RADIO_ST_F2_PKT_AVAIL) && !s->bt_irq &&
            !s->quiesced && !radio_svc_pause_running(s) && rb->bt.state != BT_STATE_BOOTING && !rb->bt.rx_pending &&
            rb->wifi.state != WIFI_ST_JOINING && !wifi_scan_busy(&rb->scan);

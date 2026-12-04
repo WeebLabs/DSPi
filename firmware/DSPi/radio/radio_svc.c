@@ -17,7 +17,8 @@ _Alignas(4) uint8_t radio_pkt[RADIO_PKT_BYTES];
 #define PAUSE_VER_LEN    128u
 #define BODY_CAP         (RADIO_PKT_BYTES - SDPCM_PEEK_LEN)
 
-enum { KIND_DISCARD = 0, KIND_RESP, KIND_EVENT, KIND_DATA };
+// Kinds that land in radio_pkt come first: pkt_owned() tests them with one compare.
+enum { KIND_RESP = 0, KIND_EVENT, KIND_DATA, KIND_DISCARD, KIND_BIG };
 #ifdef DSPI_RADIO_BENCH
 enum { PS_START = 0, PS_F1_HELD, PS_F2_WAIT, PS_F2_HOLD, PS_F2_RESUMED };
 #endif
@@ -53,7 +54,9 @@ static void ioctl_fail(RadioSvc *s, int err) {
 }
 
 static bool pkt_owned(const RadioSvc *s) {
-    if (s->tx_eth_len || s->rx_held || (s->rx_phase == RADIO_RX_BODY && s->rx_kind != KIND_DISCARD)) return true;
+    // A large frame lands in the lent buffer, never in radio_pkt.
+    if (s->tx_eth_len || s->rx_held || (s->rx_phase == RADIO_RX_BODY && s->rx_kind < KIND_DISCARD))
+        return true;
 #ifdef DSPI_RADIO_BENCH
     return s->pause.state == RADIO_PAUSE_RUNNING && s->pause.fn == 1;
 #else
@@ -258,6 +261,13 @@ static void rx_complete(RadioSvc *s) {
         if (s->rx_kind == KIND_RESP) ioctl_fail(s, r);
         return;
     }
+    if (s->rx_kind == KIND_BIG) {
+        // The buffer starts at frame byte (rx_off & ~3); the body after the peek is already there.
+        uint16_t base = (uint16_t)(s->rx_off & ~3u);
+        memcpy(s->big_buf, (const uint8_t *)s->rx_hdr + base, (size_t)(peek_len(s) - base));
+        s->big_held = true;
+        return;
+    }
     memcpy(radio_pkt, s->rx_hdr, peek_len(s));
     if (s->rx_kind == KIND_DATA) {
         s->rx_held = true;   // handed up on the next pass, so the read and the IP work never share one
@@ -312,11 +322,36 @@ static void eth_deliver(RadioSvc *s) {
     s->on_eth(s->ev_ctx, s, radio_pkt + RADIO_ETH_OFF, have, len);
 }
 
+static void xfer_abort(RadioSvc *s);
+
+static void big_deliver(RadioSvc *s) {
+    s->big_held = false;
+    if (s->on_big && s->big_buf)
+        s->on_big(s->ev_ctx, s, s->big_buf + (s->rx_off & 3u), (uint16_t)(s->rx_copy - s->rx_off));
+}
+
+void radio_svc_lend_big(RadioSvc *s, uint8_t *buf, uint16_t cap) {
+    radio_svc_take_big(s);
+    if (!buf || ((uintptr_t)buf & 3u) || cap < RADIO_PKT_BYTES) return;
+    s->big_buf = buf;
+    s->big_cap = (uint16_t)(cap & ~3u);
+}
+
 // Destination chosen: fetch what is kept, discard the rest through the bus remainder.
 static void rx_go(RadioSvc *s) {
     RadioBus *b = s->bus;
     uint16_t padded = round4(s->rx_frame_len), peek = peek_len(s);
     uint16_t want = 0;
+    if (s->rx_kind == KIND_BIG) {
+        if (b->state == RADIO_BUS_HELD) {
+            radio_bus_append_rx(b, s->big_buf + (peek - (s->rx_off & ~3u)), (uint16_t)(padded - peek));
+            radio_bus_resume(b);
+        }
+        s->rx_phase = RADIO_RX_BODY;
+        xfer_mark(s, now_us(s));
+        if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
+        return;
+    }
     if (s->rx_kind == KIND_RESP) {
         uint32_t end = (uint32_t)s->rx_off + s->rx_copy;
         if (end > peek) want = round4(end - peek);
@@ -358,6 +393,16 @@ static void rx_data(RadioSvc *s, const uint8_t *h, uint16_t avail, const SdpcmRx
         uint16_t seen = (uint16_t)(avail > eth ? avail - eth : 0);
         if (!s->eth_filter(s->ev_ctx, h + eth, seen, (uint16_t)(rx->len - eth))) {
             s->stats.rx_discards++;
+            return;
+        }
+        // The lent buffer starts at the word holding the Ethernet header, so the body after the
+        // peek lands word aligned. Frames too long for it are cut and dropped as without one.
+        uint32_t base = eth & ~3u;
+        if (rx->len > RADIO_PKT_BYTES && s->big_buf && base < avail &&
+            round4(s->rx_frame_len) - base <= s->big_cap) {
+            s->rx_kind = KIND_BIG;
+            s->rx_off = (uint16_t)eth;
+            s->rx_copy = rx->len;
             return;
         }
     }
@@ -648,6 +693,10 @@ void radio_svc_poll(RadioSvc *s) {
         eth_deliver(s);
         return;
     }
+    if (s->big_held) {
+        big_deliver(s);
+        return;
+    }
 #ifdef DSPI_RADIO_BENCH
     if (s->pause.state == RADIO_PAUSE_RUNNING && pause_poll(s)) return;
 #endif
@@ -709,3 +758,19 @@ int radio_svc_quiesce(RadioSvc *s, uint32_t timeout_us) {
 }
 
 void radio_svc_resume(RadioSvc *s) { s->quiesced = false; }
+
+void radio_svc_take_big(RadioSvc *s) {
+    // The DMA may still be writing the lent buffer: stop it and drop the frame in the radio.
+    if (s->rx_phase == RADIO_RX_BODY && s->rx_kind == KIND_BIG) {
+        if (radio_bus_poll(s->bus) == RADIO_BUS_DONE) {
+            radio_bus_finish(s->bus);
+            s->rx_phase = RADIO_RX_IDLE;
+            s->stats.rx_discards++;
+        } else {
+            xfer_abort(s);
+        }
+    }
+    s->big_held = false;
+    s->big_buf = NULL;
+    s->big_cap = 0;
+}

@@ -25,7 +25,8 @@ import raop_pacing as rp  # noqa: E402
 
 SCRATCH = ("/private/tmp/claude-501/-Users-weeblabs--claude-spares-spare-n7dZKJ/"
            "57dfc92b-862b-40de-bef4-f318a5e00a66/scratchpad/airplay")
-DEFAULT_KEY = os.path.join(SCRATCH, "airport_express_key.pem")
+DEFAULT_KEY = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                            "..", "..", "firmware", "DSPi", "radio", "airplay_key.pem"))
 DEFAULT_NAME = "DSPi Probe"
 # Locally administered bit set (0x02), so it cannot clash with a vendor-assigned MAC.
 DEFAULT_HW = "02:44:53:50:69:01"
@@ -154,10 +155,13 @@ def b64_lenient(text):
     return base64.b64decode(text + "=" * (-len(text) % 4))
 
 
-def apple_response(key, challenge_b64, local_ip, hw):
-    """Sign challenge + receiver IP (as the sender reached it) + MAC, zero padded to 32 bytes."""
+def apple_response(key, challenge_b64, local_ip, hw, bad=False):
+    """Sign challenge + receiver IP (as the sender reached it) + MAC, zero padded to 32 bytes.
+    bad signs the message with its first byte inverted: well formed, but wrong."""
     msg = b64_lenient(challenge_b64) + ipaddress.ip_address(local_ip).packed + hw
     msg += b"\x00" * max(0, 32 - len(msg))
+    if bad:
+        msg = bytes([msg[0] ^ 0xFF]) + msg[1:]
     return b64_nopad(key.sign_type1(msg))
 
 
@@ -515,9 +519,14 @@ class Receiver:
         m = req.method
 
         challenge = req.get("Apple-Challenge")
+        delay = 0.0
         if challenge:
-            extra.append(("Apple-Response", apple_response(self.key, challenge, local, self.hw)))
-            note = " (Apple-Challenge answered)"
+            extra.append(("Apple-Response", apple_response(self.key, challenge, local, self.hw,
+                                                           self.args.bad_response)))
+            note = " (Apple-Challenge answered{})".format(", wrong signature" if self.args.bad_response else "")
+            delay += self.args.options_delay
+        if m == "ANNOUNCE":
+            delay += self.args.announce_delay
         if m == "OPTIONS":
             extra.append(("Public", PUBLIC))
         elif m == "ANNOUNCE":
@@ -567,6 +576,13 @@ class Receiver:
         if body:
             lines += [f"Content-Type: {ctype}", f"Content-Length: {len(body)}"]
         reply = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        if delay > 0:
+            # Stands in for the firmware's RSA time: the request is held, the connection stays open.
+            self.say(f"RTSP {m}: holding the reply {delay:.3f} s")
+            time.sleep(delay)
+            note += f" (reply held {delay:.3f} s)"
+            if sess is not None:
+                sess.events[-1]["held_s"] = delay
         conn.sendall(reply)
         self.log(">>>", tag, "\n".join(lines) + ("\n\n" + body.decode() if body else ""))
         self.say(f"RTSP {m} {req.uri} -> {status}{note}")
@@ -735,7 +751,10 @@ class Receiver:
                 "receiver": {"name": self.args.name, "hw": self.args.hw, "rtsp_port": self.port,
                              "ipv4_only": self.v4, "listener_family": self.listener.family.name,
                              "udp_ports": {v: k for k, v in self.udp_ports.items()},
-                             "timing_requests": not self.args.no_timing, "audio_latency": self.args.latency},
+                             "timing_requests": not self.args.no_timing, "audio_latency": self.args.latency,
+                             "options_delay_s": self.args.options_delay,
+                             "announce_delay_s": self.args.announce_delay,
+                             "bad_response": self.args.bad_response, "txt_overrides": self.args.txt or []},
                 "orphan_datagrams": self.orphans,
                 "sessions": [s.summary(self.t0) for s in self.sessions],
             }
@@ -855,7 +874,15 @@ def parse_args(argv):
     ap.add_argument("--txt", action="append", metavar="KEY=VALUE",
                     help="override a TXT record; KEY= removes it (repeatable)")
     ap.add_argument("--duration", type=float, help="stop after this many seconds")
+    ap.add_argument("--options-delay", type=float, default=0.0, metavar="SECONDS",
+                    help="hold every reply that carries an Apple-Response this long (the signing time)")
+    ap.add_argument("--announce-delay", type=float, default=0.0, metavar="SECONDS",
+                    help="hold the ANNOUNCE reply this long (the key unwrap time)")
+    ap.add_argument("--bad-response", action="store_true",
+                    help="answer Apple-Challenge with a well-formed but wrong signature")
     args = ap.parse_args(argv)
+    if args.options_delay < 0 or args.announce_delay < 0:
+        ap.error("delays must not be negative")
     args.name = args.name or (DEFAULT_NAME_V4 if args.ipv4_only else DEFAULT_NAME)
     args.hw = args.hw or (DEFAULT_HW_V4 if args.ipv4_only else DEFAULT_HW)
     if len(bytes.fromhex(args.hw.replace(":", ""))) != 6:
@@ -879,6 +906,11 @@ def main(argv=None):
            + ", ".join(f"{v} {k}" for k, v in rx.udp_ports.items()))
     rx.say(f"address family: {'IPv4 only' if args.ipv4_only else 'IPv4 and IPv6'}"
            f"{f', proxy host {V4_HOST}' if args.ipv4_only and not args.no_advertise else ''}")
+    if args.options_delay or args.announce_delay or args.bad_response:
+        rx.say(f"stage 0 test: Apple-Response reply held {args.options_delay:.3f} s, ANNOUNCE reply held "
+               f"{args.announce_delay:.3f} s, signature {'WRONG' if args.bad_response else 'correct'}")
+    if args.txt:
+        rx.say("TXT overrides: " + " ".join(args.txt))
     rx.say(f"this Mac: {ip or 'address unknown'}{f' on {iface}' if iface else ''}; "
            f"firewall {firewall_hint()}; output {rx.out_dir}")
     adv = None

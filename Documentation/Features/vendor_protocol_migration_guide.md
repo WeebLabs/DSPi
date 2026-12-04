@@ -1608,6 +1608,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.RADIO_CTRL_ENABLE` | 0xF0 | 0x75 | none | 1 | `DSPI_RADIO_BENCH`, USB only |  |
 | `DIAG.RADIO_POLL_PEAKS` | 0xF0 | 0x76 | none | 60 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_TCP_STATUS` | 0xF0 | 0x78 | none | 44 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_BIG_STATUS` | 0xF0 | 0x79 | none | 44 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_RSA_BENCH` | 0xF0 | 0x7A | none | 40 | `defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

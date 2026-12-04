@@ -50,6 +50,9 @@ struct RadioSvc;
 // radio_pkt + RADIO_ETH_OFF: have bytes present of len (have < len when it was cut).
 typedef bool (*RadioEthFilterFn)(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len);
 typedef void (*RadioEthFn)(void *ctx, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
+// A frame over RADIO_PKT_BYTES read whole into the lent buffer: eth is len bytes there. Nothing may
+// be sent from that buffer, and it is reused by the next large frame.
+typedef void (*RadioBigFn)(void *ctx, struct RadioSvc *s, uint8_t *eth, uint16_t len);
 
 // Bench bus-pause test (DIAG.RADIO_BUS_PAUSE). One run per request.
 typedef enum { RADIO_PAUSE_IDLE = 0, RADIO_PAUSE_RUNNING, RADIO_PAUSE_DONE } RadioPauseState;
@@ -92,7 +95,10 @@ typedef struct RadioSvc {
     RadioEventFn on_event;
     RadioEthFilterFn eth_filter;   // NULL: every data frame is discarded
     RadioEthFn on_eth;
+    RadioBigFn on_big;             // frames read into the lent buffer (radio_svc_lend_big)
     void     *ev_ctx;
+    uint8_t  *big_buf;             // lent large-frame buffer, NULL when none
+    uint16_t  big_cap;
 #ifdef DSPI_RADIO_BENCH
     RadioPauseResult pause;   // reference and paused reads share radio_pkt
     uint32_t  pause_until;    // hold deadline while a paused read is HELD
@@ -117,6 +123,7 @@ typedef struct RadioSvc {
     bool      rx_held;        // a data frame read into radio_pkt, handed up on the next pass
     bool      tx_eth;         // the F2 write in flight is the queued Ethernet frame
     bool      ioctl_rx_seen;  // a frame was read while the request waited QUEUED
+    bool      big_held;       // a large frame read into big_buf, handed up on the next pass
     uint16_t  tx_eth_len;     // queued data frame bytes from radio_pkt[0], 0 when none
     uint32_t  tx_eth_deadline;
 } RadioSvc;
@@ -158,6 +165,13 @@ bool radio_pkt_free(const RadioSvc *s);
 uint8_t *radio_eth_tx_buf(RadioSvc *s);          // NULL unless radio_pkt_free() and data credit
 bool radio_svc_spare_credit(const RadioSvc *s);  // credit above the control reserve (optional ioctls)
 int  radio_eth_send(RadioSvc *s, uint16_t len);  // RADIO_OK, RADIO_ERR_BUSY or RADIO_ERR_ARG
+
+// Large frames (airplay_plan.md section 3, option B). While a 4-byte aligned buffer is lent,
+// a filtered data frame over RADIO_PKT_BYTES is read whole into it and offered to on_big one
+// pass later; without one such frames are cut and dropped as before. take stops any read
+// into the buffer before returning, so the owner may reuse it at once.
+void radio_svc_lend_big(RadioSvc *s, uint8_t *buf, uint16_t cap);
+void radio_svc_take_big(RadioSvc *s);
 
 // SET whose value is a, then b (may be flash), zero padded to vlen bytes. name NULL sends
 // ioctl cmd; otherwise the iovar name on WLC_SET_VAR.

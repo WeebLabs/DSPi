@@ -20,7 +20,7 @@ The same test also checks that current iOS still lists an AirPlay 1 receiver, wh
 
 ### The key file
 
-The sender only connects if the receiver proves it holds the well-known AirPort Express private key. The key is not in the repo. The stub reads it from `--key`, and by default from `airport_express_key.pem` in the Claude scratchpad `airplay` directory (the path is printed in `--help`). If the file is missing the stub stops with a clear error. Keep the key out of the repo.
+The sender only connects if the receiver proves it holds the well-known AirPort Express private key. The key is committed at `firmware/DSPi/radio/airplay_key.pem` (the owner's decision), and the stub reads it from there by default. `--key` points at another file. If the file is missing the stub stops with a clear error.
 
 ### Run
 
@@ -52,6 +52,24 @@ This proves a phone will list and connect to a receiver that is reachable over I
 
 On the iPhone, pick `DSPi Probe v4` (not `DSPi Probe`), play for 30 s, stop, then press Ctrl-C in the terminal. Every connection should log `[IPv4]`. Send back the printed output and whether the receiver was listed and played.
 
+### Stage 0: how long iOS waits, and what it checks
+
+These four runs answer the questions in `Documentation/Features/wifi_bluetooth/airplay_plan.md` ("Stage 0 detail") before the firmware does any RSA. Each one is a normal listening session: pick `DSPi Probe` on the iPhone, play for 30 s, pause for 5 s, resume, play 10 s more, stop, then press Ctrl-C. Run them one at a time.
+
+```
+python3 -I tools/airplay_probe/raop_stub.py --options-delay 1.5
+python3 -I tools/airplay_probe/raop_stub.py --announce-delay 1.5
+python3 -I tools/airplay_probe/raop_stub.py --bad-response
+python3 -I tools/airplay_probe/raop_stub.py --txt md=0
+```
+
+- `--options-delay 1.5` holds every reply that carries an Apple-Response for 1.5 s, as long as the RP2040 needs to sign (measured 1.40 to 1.53 s on the Pico W, 2026-12-04). The connection stays open and the reply is correct, only late.
+- `--announce-delay 1.5` holds the ANNOUNCE reply for 1.5 s, as long as the RP2040 needs to unwrap the AES key.
+- `--bad-response` answers the challenge with a well-formed signature over the wrong message. If iOS still plays, the firmware can skip signing.
+- `--txt md=0` advertises no metadata support. Watch whether the transcript still shows large `SET_PARAMETER` bodies (JPEG artwork).
+
+The banner repeats the stage 0 settings, the log shows `holding the reply` for each held reply, and `summary.json` records them under `receiver`. For each run send back whether the receiver was listed, whether playback started, whether it resumed after the pause, and the printed output. If a run fails, try once more with half the delay (0.75) and say so.
+
 ### What it prints
 
 - One line per RTSP request, for example `RTSP ANNOUNCE ... codec=96 AppleLossless ... rsaaeskey=yes`.
@@ -78,7 +96,8 @@ To re-analyse a session, run `python3 -I tools/airplay_probe/raop_pacing.py <dir
 - `--name` changes the name in the AirPlay list.
 - `--port` picks the RTSP port.
 - `--out` picks the output directory.
-- `--key` points at the key file.
+- `--key` points at the key file (default: the repo key).
+- `--options-delay S`, `--announce-delay S` and `--bad-response` are the stage 0 options above.
 - `--iface` or `--ip` sets the receiver address if it cannot be found automatically. `--ip` also overrides the address signed in the Apple-Response.
 - `--no-timing` stops the receiver from sending timing requests to the sender.
 - `--latency` sets the Audio-Latency in the RECORD reply (default 11025 frames, as shairport-sync).

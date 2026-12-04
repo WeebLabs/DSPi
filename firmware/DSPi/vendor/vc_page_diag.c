@@ -17,6 +17,9 @@
 #include "usb_health.h"
 #include "tusb.h"
 #endif
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
+#include "airplay_bench.h"
+#endif
 #ifdef DSPI_AC3_BENCH
 #include "ac3_bench.h"
 #include "dts_prof.h"
@@ -342,6 +345,49 @@ static VcResult diag_radio_tcp_get(VcCtx *c) {
     return VC_OK;
 }
 _Static_assert(sizeof(NetTcpStats) == 24, "DIAG.RADIO_TCP_STATUS carries 12 counters");
+
+static VcResult diag_radio_big_get(VcCtx *c) {
+    const WirelessBigSink *k = wireless_big_sink();
+    const RadioSvc *s = &wireless_radio()->svc;
+    const uint32_t w[7] = { k->dgrams, k->bytes, k->sum, k->gaps, k->reorder, k->wrong_src, k->other_port };
+    for (unsigned i = 0; i < 7; i++) vc_out_u32(c, (uint16_t)(4u * i), w[i]);
+    vc_out_u16(c, 28, k->dgrams ? k->min_len : 0);
+    vc_out_u16(c, 30, k->max_len);
+    vc_out_u32(c, 32, k->last_seq);
+    vc_out_u8(c, 36, (uint8_t)((k->on ? 1u : 0u) | (s->big_buf ? 2u : 0u)));
+    vc_out_u16(c, 38, s->big_cap);
+    net_put32(c->out + 40, k->peer);   // network order, as SET takes it
+    return VC_OK;
+}
+
+static VcResult diag_radio_big_set(VcCtx *c) {
+    if (c->in[0] > 1 || (c->in_len != 1 && c->in_len != 5)) return VC_ERR_VALUE;
+    uint32_t peer = c->in_len == 5 ? (uint32_t)c->in[1] << 24 | (uint32_t)c->in[2] << 16 | (uint32_t)c->in[3] << 8 | c->in[4] : 0;
+    wireless_big_sink_config(c->in[0] != 0, peer);
+    return VC_OK;
+}
+#endif
+
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
+static VcResult diag_radio_rsa_get(VcCtx *c) {
+    const ApBenchResult *r = airplay_bench_result();
+    vc_out_u8(c, 0, r->state);
+    vc_out_u8(c, 1, r->op);
+    vc_out_u8(c, 2, r->ok);
+    vc_out_u8(c, 3, r->err);
+    const uint32_t a[3] = { r->wall_us, r->cpu_us, r->steps };
+    for (unsigned i = 0; i < 3; i++) vc_out_u32(c, (uint16_t)(4u + 4u * i), a[i]);
+    vc_out_u16(c, 16, r->worst_step_us);
+    vc_out_u16(c, 18, r->worst_gap_us);
+    const uint32_t b[5] = { r->units, r->passes, r->aes_bytes_per_s, r->aes_ns_per_1408, r->aes_check };
+    for (unsigned i = 0; i < 5; i++) vc_out_u32(c, (uint16_t)(20u + 4u * i), b[i]);
+    return VC_OK;
+}
+
+static VcResult diag_radio_rsa_set(VcCtx *c) {
+    if (c->in[0] < AP_BENCH_SIGN || c->in[0] > AP_BENCH_AES) return VC_ERR_VALUE;
+    return airplay_bench_start(c->in[0]) == 0 ? VC_OK : VC_ERR_STATE;
+}
 #endif
 
 #define VC_PAGE_DEF "pages/diag.def"

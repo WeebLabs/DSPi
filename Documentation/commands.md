@@ -450,7 +450,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 1 | 19 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
-| 0xF0 | `DIAG` | 1 | 29 | Bench and diagnostic commands with no stability promise |
+| 0xF0 | `DIAG` | 1 | 31 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -2100,6 +2100,8 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x76 | `RADIO_POLL_PEAKS` | G, S0 | none | 60 | 0 |  | u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears, with the UDP control worst dispatch time (build: `DSPI_RADIO_BENCH` only) |
 | 0x77 | `RADIO_NET_RENEW` | S | none | - | 1 | USB_ONLY | SET u8 1 renew now (T1), 2 rebind now (T2), 3 expire the lease now; ignored without a lease (build: `DSPI_RADIO_BENCH` only) |
 | 0x78 | `RADIO_TCP_STATUS` | G | none | 44 | - |  | u8 state (TcpState), flags, retries, last end reason; u16 our port, peer port; u32 peer IPv4; u16 peer window, send buffer bytes, retransmit timeout ms, send MSS; u16 segments in, out, retransmits, bad, accepted, refused, to closed port, RSTs in, RSTs out, out-of-order dropped, timeouts, 0 (build: `DSPI_RADIO_BENCH` only) |
+| 0x79 | `RADIO_BIG_STATUS` | G, S | none | 44 | 1-5 |  | GET u32 datagrams, payload bytes, sum of payload bytes as little-endian u32 words, sequence numbers missed, out of order, wrong source, large datagrams to other ports; u16 shortest, longest; u32 highest sequence; u8 flags (1 sink on, 2 buffer lent now), 0; u16 lent capacity; source filter IPv4 in network order. SET u8 1 on 0 off, optional source filter IPv4 in network order (0 any): clears the counters (build: `DSPI_RADIO_BENCH` only) |
+| 0x7A | `RADIO_RSA_BENCH` | G, S | none | 40 | 1 |  | SET u8 op (1 RSA sign, 2 RSA-OAEP unwrap, 3 AES-CBC over 32 x 1,408 B) starts it as a background job (steps capped at 100 us). GET u8 state (0 idle, 1 running, 2 done, 3 failed), op, result matches the build's bench vector, unwrap error; u32 wall us, CPU us in steps, steps; u16 worst step us, worst gap between step starts us; u32 units, main-loop passes; AES bytes/s, AES ns per 1,408 B, sum of the first decrypted 1,408 B as little-endian u32 words (key 00..0F, IV 0, input bytes 0..255 repeating) (build: `defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)` only) |
 
 <!-- VC:END DIAG -->
 
@@ -2576,10 +2578,12 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | PSYBASS_ORIGINAL | [`FX.PSYBASS_ORIGINAL`](#13-fx-0x08) | `0x0845` |  |
 | PWM_LEVEL | [`OUTPUT.PWM_LEVEL`](#9-output-0x04) | `0x0415` |  |
 | PWM_PIN_AVAIL | [`OUTPUT.PWM_PIN_AVAIL`](#9-output-0x04) | `0x0414` |  |
+| RADIO_BIG_STATUS | [`DIAG.RADIO_BIG_STATUS`](#18-diag-0xf0) | `0xF079` | `DSPI_RADIO_BENCH` |
 | RADIO_BUS_PAUSE | [`DIAG.RADIO_BUS_PAUSE`](#18-diag-0xf0) | `0xF070` | `DSPI_RADIO_BENCH` |
 | RADIO_CTRL_ENABLE | [`DIAG.RADIO_CTRL_ENABLE`](#18-diag-0xf0) | `0xF075` | `DSPI_RADIO_BENCH` |
 | RADIO_NET_RENEW | [`DIAG.RADIO_NET_RENEW`](#18-diag-0xf0) | `0xF077` | `DSPI_RADIO_BENCH` |
 | RADIO_POLL_PEAKS | [`DIAG.RADIO_POLL_PEAKS`](#18-diag-0xf0) | `0xF076` | `DSPI_RADIO_BENCH` |
+| RADIO_RSA_BENCH | [`DIAG.RADIO_RSA_BENCH`](#18-diag-0xf0) | `0xF07A` | `defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)` |
 | RADIO_TCP_STATUS | [`DIAG.RADIO_TCP_STATUS`](#18-diag-0xf0) | `0xF078` | `DSPI_RADIO_BENCH` |
 | RADIO_UPLOAD_VERIFY | [`DIAG.RADIO_UPLOAD_VERIFY`](#18-diag-0xf0) | `0xF071` | `DSPI_RADIO_BENCH` |
 | RESTART | [`RADIO.RESTART`](#17a-radio-0x0d) | `0x0D13` | `DSPI_RADIO` |

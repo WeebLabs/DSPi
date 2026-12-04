@@ -40,7 +40,13 @@
 
 #define LOOP_PROF_ENUM_ENTRY(id, name) id,
 typedef enum { LOOP_PROF_SECTION_LIST(LOOP_PROF_ENUM_ENTRY) LOOP_PROF_SECTIONS } LoopProfSection;
-typedef enum { BG_JOB_LIST(LOOP_PROF_ENUM_ENTRY) BG_JOB_COUNT } BgJobId;
+// Bench-only jobs sit after the list so loop_prof.py job numbers never move.
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
+#define BG_JOB_BENCH_ENTRIES BG_JOB_AIRPLAY_RSA,
+#else
+#define BG_JOB_BENCH_ENTRIES
+#endif
+typedef enum { BG_JOB_LIST(LOOP_PROF_ENUM_ENTRY) BG_JOB_BENCH_ENTRIES BG_JOB_COUNT } BgJobId;
 #undef LOOP_PROF_ENUM_ENTRY
 
 #ifdef DSPI_LOOP_PROF

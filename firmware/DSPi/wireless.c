@@ -205,6 +205,52 @@ static void tcp_echo_listen(void) {
     net_tcp_listen(&s_tcp, 1, TCP_ECHO_PORT, &k_echo_ops, NULL, s_echo_tx, sizeof s_echo_tx);
 }
 const NetTcp *wireless_tcp(void) { return &s_tcp; }
+
+// Bench large-frame sink: the stage 2 receive path proven before the AirPlay source owns the arena.
+#define BIG_SINK_PORT 9u
+static _Alignas(4) uint8_t s_big_buf[1536];
+static WirelessBigSink s_big;   // wireless_init() turns it on
+
+static bool big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
+    (void)ctx, (void)n, (void)s;
+    WirelessBigSink *k = &s_big;
+    if (u->dport != BIG_SINK_PORT) {
+        k->other_port++;
+        return false;
+    }
+    if (k->peer && u->src != k->peer) {
+        k->wrong_src++;
+        return true;
+    }
+    const uint8_t *p = u->data;
+    uint32_t sum = 0, seq = u->len >= 4 ? net_be32(p) : 0;
+    for (uint16_t i = 0; i < u->len; i++) sum += (uint32_t)p[i] << (8u * (i & 3u));
+    if (k->dgrams && seq != k->last_seq + 1u) {
+        if ((int32_t)(seq - k->last_seq) > 0) k->gaps += seq - k->last_seq - 1u;
+        else k->reorder++;
+    }
+    if (!k->dgrams || (int32_t)(seq - k->last_seq) > 0) k->last_seq = seq;
+    k->dgrams++;
+    k->bytes += u->len;
+    k->sum += sum;
+    if (u->len < k->min_len) k->min_len = u->len;
+    if (u->len > k->max_len) k->max_len = u->len;
+    return true;
+}
+
+static void big_sink_poll(void) {
+    RadioSvc *s = &s_radio.svc;
+    if (s_big.on && s_radio.net.link && !s->big_buf) radio_svc_lend_big(s, s_big_buf, sizeof s_big_buf);
+    else if (!s_big.on && s->big_buf) radio_svc_take_big(s);
+}
+
+const WirelessBigSink *wireless_big_sink(void) { return &s_big; }
+void wireless_big_sink_config(bool on, uint32_t peer) {
+    memset(&s_big, 0, sizeof s_big);
+    s_big.on = on;
+    s_big.peer = peer;
+    s_big.min_len = 0xFFFFu;
+}
 #endif
 
 void wireless_init(void) {
@@ -215,6 +261,7 @@ void wireless_init(void) {
     s_inited = true;
 #ifdef DSPI_RADIO_BENCH
     usb_health_init();
+    wireless_big_sink_config(true, 0);
 #endif
     const RadioStoreRec *r = wireless_store();
     if (r && radio_country_ok(r->country)) memcpy(s_radio.country, r->country, 2);
@@ -226,6 +273,7 @@ void wireless_init(void) {
     net_tcp_init(&s_tcp, &s_radio.net);
 #ifdef DSPI_RADIO_BENCH
     tcp_echo_listen();
+    s_radio.net.on_big_udp = big_sink_udp;
 #endif
     radio_boot_restart(&s_radio, false);
 }
@@ -362,6 +410,9 @@ void wireless_poll(void) {
         return;
     }
     led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+#ifdef DSPI_RADIO_BENCH
+    big_sink_poll();
+#endif
     ctrl_radio_poll(&s_radio);
     net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
