@@ -31,6 +31,7 @@ DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
 RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
+RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG = 0x0D54, 0x0D55
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
 AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX".split()
@@ -936,6 +937,69 @@ def fmt_stream(d):
     return "\n".join(lines)
 
 
+# RADIO.BT_AUDIO_STATUS (layout: firmware/DSPi/vendor/pages/radio.def; names: radio/bt_host.h).
+BT_AF = [(1, "on"), (2, "leased"), (4, "ready"), (8, "connected"), (16, "encrypted"), (32, "streaming"),
+         (64, "no-memory"), (128, "bond-queued")]
+BT_HOST_STATES = ["IDLE", "CONFIG", "READY"]
+BT_HE = ["NONE", "CMD", "KEY_SIZE", "SECURITY", "PAIRING", "QUEUE", "L2CAP", "AVDTP"]
+BT_AV = ["IDLE", "CONFIGURED", "OPEN", "STREAMING"]
+BT_N = ["events", "acl_in", "acl_out", "cmds", "cmd_fails", "conns", "conn_rejects", "disconnects", "pairings",
+        "key_found", "key_missing", "pin_rejects", "l2_conns", "l2_rejects", "sdp_reqs", "av_signals", "av_rejects",
+        "reasm_drops", "queue_full", "acl_frags_out"]
+BT_DEPTHS = [20, 40, 60, 100, 150, 200, 300]
+
+
+def fmt_sbc(e):
+    """A2DP SBC codec element (4 bytes) in words."""
+    freq = {0x80: "16k", 0x40: "32k", 0x20: "44.1k", 0x10: "48k"}.get(e[0] & 0xF0, "?")
+    mode = {8: "mono", 4: "dual", 2: "stereo", 1: "joint"}.get(e[0] & 0x0F, "?")
+    blocks = {0x80: 4, 0x40: 8, 0x20: 12, 0x10: 16}.get(e[1] & 0xF0, "?")
+    sub = {8: 4, 4: 8}.get(e[1] & 0x0C, "?")
+    alloc = {2: "SNR", 1: "loudness"}.get(e[1] & 0x03, "?")
+    return f"{freq} {mode} {blocks} blocks {sub} subbands {alloc} bitpool {e[2]}..{e[3]}"
+
+
+def cmd_bt_audio(dev, setting):
+    if setting is not None:
+        cfg = {"off": 0, "on": 7, "hidden": 5}[setting]
+        dev.pset(RADIO_BT_CONFIG, bytes([cfg]))
+        for _ in range(50):
+            if not bytes(dev.pget(RADIO_BT_CONFIG, length=4))[1] & 1:
+                break
+            time.sleep(0.1)
+    c = bytes(dev.pget(RADIO_BT_CONFIG, length=4))
+    r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=168))
+    flags = " ".join(n for b, n in BT_AF if r[0] & b) or "off"
+    op = struct.unpack_from("<H", r, 4)[0]
+    print(f"bt audio   stored 0x{c[0]:02x} (1 on, 2 discoverable, 4 connectable){' (write queued)' if c[1] & 1 else ''}; "
+          f"live: {flags}; host {name_of(BT_HOST_STATES, r[1])}, last error {name_of(BT_HE, r[2])} "
+          f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
+    peer = ":".join(f"{b:02x}" for b in r[8:14])
+    print(f"link       phone {peer}, last disconnect reason 0x{r[14]:02x}, key size {r[15]}; AVDTP "
+          f"{name_of(BT_AV, r[16])}, L2CAP channels open {r[17]}")
+    if any(r[18:22]):
+        print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
+              f"(bitpool {r[23]})")
+    ok, bad, peak = struct.unpack_from("<3H", r, 26)
+    pk, by, gaps, frames, ferr, maxgap, late = struct.unpack_from("<7I", r, 32)
+    reorder, small, large, starts = struct.unpack_from("<4H", r, 60)
+    hist = struct.unpack_from("<6H", r, 68)
+    miss = struct.unpack_from("<7H", r, 80)
+    ev = struct.unpack_from("<7H", r, 94)
+    print(f"media      {pk} packets, {by} bytes, {gaps} missing, {reorder} reordered, sizes {small}..{large} B, "
+          f"{frames} SBC frames, {ferr} payload errors, {starts} starts; decode proofs {ok} good {bad} bad, "
+          f"last peak {peak}")
+    print(f"arrival    longest gap {maxgap / 1000:.1f} ms, worst lateness {late / 1000:.1f} ms; gaps "
+          f"<10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in hist)}")
+    print("depths     " + ", ".join(f"{d} ms: {m} late in {e} runs" for d, m, e in zip(BT_DEPTHS, miss, ev)))
+    rin, rout, chunks = struct.unpack_from("<3I", r, 108)
+    drops, ncount = struct.unpack_from("<2H", r, 120)
+    n = struct.unpack_from(f"<{ncount}H", r, 124)
+    print(f"ring       {rin} records in, {rout} out, {chunks} chunks, {drops} dropped")
+    print("counters   " + ", ".join(f"{name_of(BT_N, i)} {v}" for i, v in enumerate(n)))
+    return 0
+
+
 def cmd_airplay(dev, setting, clear=False, latency=None):
     if setting is not None:
         dev.pset(RADIO_AIRPLAY_CONFIG, bytes([1 if setting == "on" else 0]))
@@ -1027,6 +1091,9 @@ def main(argv=None):
     ap.add_argument("--mdns", action="store_true", help="mDNS responder state, host name and counters")
     ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off"],
                     help="AirPlay receiver status; on or off stores the enable first")
+    ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden"],
+                    help="Bluetooth audio sink status; on (discoverable, connectable), hidden (connectable only) "
+                         "or off stores the setting first")
     ap.add_argument("--path-prof", nargs="?", const=-1, type=int, metavar="MODE",
                     help="bench: large-frame and AES step split; MODE sets the A/B switches and clears")
     ap.add_argument("--renew", choices=["renew", "rebind", "expire"],
@@ -1050,6 +1117,8 @@ def main(argv=None):
             return cmd_usb(dev)
         if a.airplay is not None:
             return cmd_airplay(dev, a.airplay or None, a.clear, a.latency)
+        if a.bt_audio is not None:
+            return cmd_bt_audio(dev, a.bt_audio or None)
         if a.path_prof is not None:
             return cmd_path_prof(dev, None if a.path_prof < 0 else a.path_prof)
         if a.poll_peaks:

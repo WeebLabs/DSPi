@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "bt_hci.h"
+#include "bt_host.h"
 #include "bt_ring.h"
 #include "radio_bus.h"
 #include "radio_svc.h"
@@ -63,6 +64,23 @@ typedef enum { BT_ERROR_LIST(BT_ENUM_ENTRY) BT_ERROR_COUNT } BtError;
 // Bench capture hook: dir 0 host to controller, 1 controller to host.
 typedef void (*BtSnoopFn)(uint8_t dir, uint8_t type, const uint8_t *pkt, uint16_t n, uint32_t now_us);
 
+// Link mode: a Bluetooth host in a lease takes over the READY controller (bt_audio.c).
+#define BT_LINK_REC     1032u   // one ring record: header, ACL header and 1,021 B, rounded to 4
+#define BT_LINK_CHUNK   128u    // ring bytes moved per pass (two 64 B backplane transfers)
+
+typedef struct {
+    BtHost  *host;
+    BtHostOps ops;            // for the host's restart after each controller READY
+    uint8_t  scan;            // Write_Scan_Enable value the host runs with
+    uint8_t  rx_type;
+    uint16_t readies;         // BtCtl readies the host was started for
+    uint32_t rx_len, rx_got;  // payload of the record being read (0: none)
+    uint32_t tx_total, tx_done;   // record bytes staged in tx and written so far
+    uint32_t rx_recs, tx_recs, rx_drops, chunks;
+    _Alignas(4) uint8_t rx[BT_LINK_REC];
+    _Alignas(4) uint8_t tx[BT_LINK_REC];
+} BtLink;
+
 typedef struct {
     uint8_t  state;           // BtState
     uint8_t  step;            // BtStep in progress
@@ -92,6 +110,8 @@ typedef struct {
     const uint8_t *patch;
     uint32_t patch_len;
     BtSnoopFn snoop;
+    BtLink  *link;            // NULL: Phase 1 draining only
+    bool     rehci;           // the link went away: rerun the HCI script to drop its state
     BtRing   ring;
     BtHci    hci;
 } BtCtl;
@@ -104,5 +124,11 @@ void bt_ctl_stop(BtCtl *c);
 // One slice: bring-up work or one received HCI packet. Does nothing unless the bus, the
 // packet buffer and the service are all idle. mac is the Wi-Fi MAC; boot_ms its boot time.
 void bt_ctl_poll(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms);
+// Link mode on and off. The host starts (and restarts) at each READY; detaching resets the
+// controller through the HCI script so no connection or scan outlives the lease.
+void bt_ctl_attach(BtCtl *c, BtLink *l);
+void bt_ctl_detach(BtCtl *c);
+// Link work under way (a record half moved, or one waiting to go): the radio is not idle.
+bool bt_ctl_busy(const BtCtl *c);
 
 #endif // BT_CTL_H

@@ -92,9 +92,10 @@ uint8_t radio_store_finish(RadioStoreRec *r, uint8_t security, bool key_new) {
 }
 
 bool radio_store_factory(RadioStoreRec *r) {
-    if (!r->ctrl_enable && !r->airplay) return false;
+    if (!r->ctrl_enable && !r->airplay && !r->bt_cfg) return false;
     r->ctrl_enable = 0;
     r->airplay = 0;
+    r->bt_cfg = 0;
     return true;
 }
 

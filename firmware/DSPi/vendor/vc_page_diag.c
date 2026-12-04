@@ -15,6 +15,7 @@
 #include "radio/net_tcp.h"
 #endif
 #include "usb_health.h"
+#include "sbc_bench.h"
 #include "tusb.h"
 #endif
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
@@ -417,6 +418,26 @@ static VcResult diag_radio_rsa_get(VcCtx *c) {
 static VcResult diag_radio_rsa_set(VcCtx *c) {
     if (c->in[0] < AP_BENCH_SIGN || c->in[0] > AP_BENCH_AES) return VC_ERR_VALUE;
     return airplay_bench_start(c->in[0]) == 0 ? VC_OK : VC_ERR_STATE;
+}
+#endif
+
+#ifdef DSPI_RADIO_BENCH
+static VcResult diag_radio_sbc_get(VcCtx *c) {
+    const SbcBenchResult *r = sbc_bench_result();
+    vc_out_u8(c, 0, r->state);
+    vc_out_u8(c, 1, r->ok);
+    vc_out_u8(c, 2, r->passes);
+    vc_out_u8(c, 3, r->passes_done);
+    const uint32_t a[4] = { r->frames, r->cpu_us, r->steps, r->wall_us };
+    for (unsigned i = 0; i < 4; i++) vc_out_u32(c, (uint16_t)(4u + 4u * i), a[i]);
+    const uint16_t b[4] = { r->frame_min_us, r->frame_max_us, r->block_worst_us, r->step_worst_us };
+    for (unsigned i = 0; i < 4; i++) vc_out_u16(c, (uint16_t)(20u + 2u * i), b[i]);
+    vc_out_u32(c, 28, r->sum);
+    return VC_OK;
+}
+
+static VcResult diag_radio_sbc_set(VcCtx *c) {
+    return sbc_bench_start(c->in[0]) == 0 ? VC_OK : VC_ERR_STATE;
 }
 #endif
 

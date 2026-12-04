@@ -1,0 +1,429 @@
+/*
+ * bt_host.c: HCI part of the Bluetooth host (see bt_host.h): configuration script, command and
+ * ACL credits, connection accept, Secure Simple Pairing as NoInputNoOutput, link keys.
+ * Opcodes and events: Core Vol 4 Part E 7.x; sequence: research_bluetooth.md 1 and 2.
+ */
+#include "bt_host.h"
+#include "bt_hci.h"
+
+#include <string.h>
+
+#define OP_DISCONNECT       0x0406u
+#define OP_ACCEPT_CONN      0x0409u
+#define OP_REJECT_CONN      0x040Au
+#define OP_LINK_KEY_REPLY   0x040Bu
+#define OP_LINK_KEY_NEG     0x040Cu
+#define OP_PIN_NEG          0x040Eu
+#define OP_AUTH_REQ         0x0411u
+#define OP_SET_ENCRYPTION   0x0413u
+#define OP_IO_CAP_REPLY     0x042Bu
+#define OP_USER_CONFIRM     0x042Cu
+#define OP_DEF_LINK_POLICY  0x080Fu
+#define OP_EVENT_MASK       0x0C01u
+#define OP_LOCAL_NAME       0x0C13u
+#define OP_SCAN_ENABLE      0x0C1Au
+#define OP_COD              0x0C24u
+#define OP_INQ_SCAN_TYPE    0x0C43u
+#define OP_PAGE_SCAN_TYPE   0x0C47u
+#define OP_EIR              0x0C52u
+#define OP_SSP_MODE         0x0C56u
+#define OP_KEY_SIZE         0x1408u
+
+#define EVT_CONN_COMPLETE   0x03u
+#define EVT_CONN_REQUEST    0x04u
+#define EVT_DISCONNECTED    0x05u
+#define EVT_AUTH_COMPLETE   0x06u
+#define EVT_ENC_CHANGE      0x08u
+#define EVT_NOCP            0x13u
+#define EVT_PIN_REQUEST     0x16u
+#define EVT_LINK_KEY_REQ    0x17u
+#define EVT_LINK_KEY_NOTIFY 0x18u
+#define EVT_IO_CAP_REQUEST  0x31u
+#define EVT_USER_CONFIRM    0x33u
+#define EVT_SSP_COMPLETE    0x36u
+
+#define REASON_AUTH_FAIL    0x05u
+#define REASON_RESOURCES    0x0Du
+#define MIN_KEY_SIZE        7u
+#define COD_SPEAKER         0x240428u   // decision B9: rendering + audio, audio/video, loudspeaker
+#define IO_NO_IN_NO_OUT     0x03u
+#define AUTH_GENERAL_BOND   0x04u       // general bonding, no MITM (Just Works)
+
+static const uint8_t k_event_mask[8] = { 0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D };
+enum { S_MASK = 0, S_SSP, S_POLICY, S_COD, S_NAME, S_EIR, S_PAGE_TYPE, S_INQ_TYPE, S_COUNT };
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void note(BtHost *h, uint8_t err, uint16_t op, uint8_t status) {
+    h->err = err;
+    h->err_op = op;
+    h->err_status = status;
+}
+
+// Queue record: u16 length, then the packet.
+static bool q_put(BtHost *h, uint8_t *q, uint16_t *len, uint16_t cap, const uint8_t *a, uint16_t an,
+                  const uint8_t *b, uint16_t bn) {
+    if ((uint32_t)*len + 2u + an + bn > cap) {
+        h->n[BT_N_QUEUE_FULL]++;
+        note(h, BT_HE_QUEUE, 0, 0);
+        return false;
+    }
+    uint8_t *p = q + *len;
+    wr16(p, (uint16_t)(an + bn));
+    memcpy(p + 2, a, an);
+    if (bn) memcpy(p + 2 + an, b, bn);
+    *len = (uint16_t)(*len + 2u + an + bn);
+    return true;
+}
+
+static uint16_t q_pop(uint8_t *q, uint16_t *len, uint8_t *out, uint16_t cap) {
+    uint16_t n = rd16(q), rec = (uint16_t)(n + 2u);
+    if (n <= cap) memcpy(out, q + 2, n);
+    memmove(q, q + rec, (size_t)(*len - rec));
+    *len = (uint16_t)(*len - rec);
+    return n <= cap ? n : 0;
+}
+
+bool bt_host_cmd(BtHost *h, uint16_t op, const uint8_t *p, uint8_t n) {
+    uint8_t hdr[3] = { (uint8_t)op, (uint8_t)(op >> 8), n };
+    return q_put(h, h->cmdq, &h->cmdq_len, BT_CMDQ_BYTES, hdr, 3, p, n);
+}
+
+static void cmd_addr(BtHost *h, uint16_t op, const uint8_t addr[6], const uint8_t *extra, uint8_t n) {
+    uint8_t p[6 + 16];
+    memcpy(p, addr, 6);
+    if (n) memcpy(p + 6, extra, n);
+    bt_host_cmd(h, op, p, (uint8_t)(6u + n));
+}
+
+static void cmd_handle(BtHost *h, uint16_t op, uint8_t extra, bool has_extra) {
+    uint8_t p[3];
+    wr16(p, h->handle);
+    p[2] = extra;
+    bt_host_cmd(h, op, p, has_extra ? 3u : 2u);
+}
+
+// ---- L2CAP allocation: [u16 queue length][ACL header][L2CAP header][payload] ----
+
+uint8_t *bt_l2_alloc(BtHost *h, uint16_t cid, uint16_t n) {
+    uint32_t need = 2u + BT_ACL_HDR + BT_L2_HDR + n;
+    if (!h->connected || h->aclq_len + need > BT_ACLQ_BYTES) {
+        h->n[BT_N_QUEUE_FULL]++;
+        note(h, BT_HE_QUEUE, cid, 0);
+        return NULL;
+    }
+    uint8_t *p = h->aclq + h->aclq_len;
+    h->alloc_at = h->aclq_len;
+    wr16(p + 2 + BT_ACL_HDR + 2, cid);
+    return p + 2 + BT_ACL_HDR + BT_L2_HDR;
+}
+
+// Writes the headers; splits into ACL fragments when the PDU exceeds what the controller takes.
+void bt_l2_commit(BtHost *h, uint16_t n) {
+    uint8_t *p = h->aclq + h->alloc_at;
+    uint16_t pdu = (uint16_t)(BT_L2_HDR + n);
+    wr16(p + 2 + BT_ACL_HDR, n);
+    uint16_t frag = h->acl_mtu, k = (uint16_t)((pdu + frag - 1u) / frag);
+    uint32_t extra = (uint32_t)(k - 1u) * (2u + BT_ACL_HDR);
+    if (h->alloc_at + 2u + BT_ACL_HDR + pdu + extra > BT_ACLQ_BYTES) {
+        h->n[BT_N_QUEUE_FULL]++;
+        note(h, BT_HE_QUEUE, 0, 1);
+        return;
+    }
+    // Last fragment first, so each move goes toward the end over bytes already moved.
+    const uint8_t *src = p + 2 + BT_ACL_HDR;
+    for (uint16_t i = k; i-- > 0;) {
+        uint16_t off = (uint16_t)(i * frag), len = (uint16_t)(pdu - off < frag ? pdu - off : frag);
+        uint8_t *rec = p + (uint32_t)i * (2u + BT_ACL_HDR + frag);
+        memmove(rec + 2 + BT_ACL_HDR, src + off, len);
+        wr16(rec, (uint16_t)(BT_ACL_HDR + len));
+        wr16(rec + 2, (uint16_t)(h->handle | (i ? 0x1000u : 0x2000u)));
+        wr16(rec + 4, len);
+        if (i) h->n[BT_N_ACL_FRAGS_OUT]++;
+    }
+    h->aclq_len = (uint16_t)(h->alloc_at + (uint32_t)k * (2u + BT_ACL_HDR) + pdu);
+}
+
+// ---- script and transmit ----
+
+static uint16_t script_cmd(BtHost *h, uint8_t *o) {
+    uint16_t op = 0, n = 0;
+    uint8_t *p = o + 3;
+    char name[32];
+    switch (h->step) {
+    case S_MASK: op = OP_EVENT_MASK; memcpy(p, k_event_mask, 8); n = 8; break;
+    case S_SSP: op = OP_SSP_MODE; p[0] = 1; n = 1; break;
+    case S_POLICY: op = OP_DEF_LINK_POLICY; wr16(p, 0x0005u); n = 2; break;   // role switch, sniff
+    case S_COD: op = OP_COD; p[0] = (uint8_t)COD_SPEAKER; p[1] = (uint8_t)(COD_SPEAKER >> 8); p[2] = (uint8_t)(COD_SPEAKER >> 16); n = 3; break;
+    case S_NAME:
+    case S_EIR: {
+        memset(name, 0, sizeof name);
+        if (h->ops.name) h->ops.name(name);
+        name[31] = 0;
+        // The device name is empty until a user sets one; phones then list a blank entry.
+        if (!name[0]) memcpy(name, "DSPi", 4);   // same fallback as mDNS
+        uint8_t nl = (uint8_t)strlen(name);
+        if (h->step == S_NAME) {
+            op = OP_LOCAL_NAME;
+            n = 248;
+            memset(p, 0, n);
+            memcpy(p, name, nl);
+        } else {
+            op = OP_EIR;
+            n = 241;
+            memset(p, 0, n);
+            p[1] = (uint8_t)(nl + 1u);
+            p[2] = 0x09;   // complete local name
+            memcpy(p + 3, name, nl);
+            uint8_t *u = p + 3 + nl;
+            u[0] = 3;
+            u[1] = 0x03;   // complete list of 16-bit service UUIDs: Audio Sink
+            wr16(u + 2, 0x110Bu);
+        }
+        break;
+    }
+    case S_PAGE_TYPE: op = OP_PAGE_SCAN_TYPE; p[0] = 1; n = 1; break;   // interlaced
+    case S_INQ_TYPE: op = OP_INQ_SCAN_TYPE; p[0] = 1; n = 1; break;
+    default: return 0;
+    }
+    wr16(o, op);
+    o[2] = (uint8_t)n;
+    return (uint16_t)(3u + n);
+}
+
+bool bt_host_tx_due(const BtHost *h) {
+    if (h->aclq_len && h->acl_credits) return true;
+    if (h->waiting || !h->cmd_credits) return false;
+    return h->cmdq_len || h->state == BT_HOST_CONFIG || (h->state == BT_HOST_READY && h->scan != h->scan_set);
+}
+
+uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
+    if (!h->waiting && h->cmd_credits) {
+        uint16_t n = 0;
+        if (h->cmdq_len) {
+            n = q_pop(h->cmdq, &h->cmdq_len, out, cap);
+        } else if (h->state == BT_HOST_CONFIG && cap >= 3u + 248u) {
+            n = script_cmd(h, out);
+        } else if (h->state == BT_HOST_READY && h->scan != h->scan_set && cap >= 4u) {
+            wr16(out, OP_SCAN_ENABLE);
+            out[2] = 1;
+            out[3] = h->scan;
+            h->scan_set = h->scan;
+            n = 4;
+        }
+        if (n >= 3) {
+            h->waiting = true;
+            h->wait_op = rd16(out);
+            h->cmd_credits--;
+            h->n[BT_N_CMDS]++;
+            *type = BT_PKT_CMD;
+            return n;
+        }
+    }
+    if (h->aclq_len && h->acl_credits) {
+        uint16_t n = q_pop(h->aclq, &h->aclq_len, out, cap);
+        if (!n) return 0;
+        h->acl_credits--;
+        h->n[BT_N_ACL_OUT]++;
+        *type = BT_PKT_ACL;
+        return n;
+    }
+    return 0;
+}
+
+// ---- connection and security ----
+
+static void link_down(BtHost *h) {
+    bt_l2_reset(h);
+    h->connected = h->encrypted = h->auth_pending = false;
+    h->key_size = 0;
+    h->acl_credits = h->acl_credits_max;
+    h->aclq_len = 0;
+}
+
+static void security_done(BtHost *h, bool ok) {
+    h->auth_pending = false;
+    if (!ok) note(h, BT_HE_SECURITY, 0, 0);
+    bt_l2_security(h, ok);
+}
+
+bool bt_host_secure(BtHost *h) {
+    if (h->encrypted) return true;
+    if (!h->auth_pending) {
+        h->auth_pending = true;
+        cmd_handle(h, OP_AUTH_REQ, 0, false);
+    }
+    return false;
+}
+
+static uint16_t script_op(uint8_t step) {
+    static const uint16_t ops[S_COUNT] = { OP_EVENT_MASK, OP_SSP_MODE, OP_DEF_LINK_POLICY, OP_COD,
+                                           OP_LOCAL_NAME, OP_EIR, OP_PAGE_SCAN_TYPE, OP_INQ_SCAN_TYPE };
+    return step < S_COUNT ? ops[step] : 0u;
+}
+
+static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, uint8_t rn) {
+    if (status) {
+        h->n[BT_N_CMD_FAILS]++;
+        note(h, BT_HE_CMD, op, status);
+        if (op == OP_AUTH_REQ || op == OP_SET_ENCRYPTION || op == OP_KEY_SIZE) security_done(h, false);
+    } else if (op == OP_KEY_SIZE && rn >= 3) {
+        h->key_size = r[2];
+        if (h->key_size < MIN_KEY_SIZE) {
+            note(h, BT_HE_KEY_SIZE, op, h->key_size);
+            cmd_handle(h, OP_DISCONNECT, REASON_AUTH_FAIL, true);
+            security_done(h, false);
+        } else {
+            h->encrypted = true;
+            security_done(h, true);
+        }
+    }
+    if (h->state == BT_HOST_CONFIG && op == script_op(h->step)) {
+        if (++h->step >= S_COUNT) h->state = BT_HOST_READY;
+    }
+}
+
+static void event(BtHost *h, const uint8_t *e, uint16_t n) {
+    h->n[BT_N_EVENTS]++;
+    if (n < 2 || e[1] + 2u > n) return;
+    uint8_t code = e[0], len = e[1];
+    const uint8_t *q = e + 2;
+    switch (code) {
+    case HCI_EVT_CMD_COMPLETE:
+        if (len < 3) break;
+        h->cmd_credits = q[0];
+        if (rd16(q + 1) && h->waiting && rd16(q + 1) == h->wait_op) {
+            h->waiting = false;
+            cmd_done(h, rd16(q + 1), len >= 4 ? q[3] : 0, q + 4, (uint8_t)(len >= 4 ? len - 4 : 0));
+        }
+        break;
+    case HCI_EVT_CMD_STATUS:
+        if (len < 4) break;
+        h->cmd_credits = q[1];
+        if (rd16(q + 2) && h->waiting && rd16(q + 2) == h->wait_op) {
+            h->waiting = false;
+            cmd_done(h, rd16(q + 2), q[0], NULL, 0);
+        }
+        break;
+    case EVT_CONN_REQUEST: {
+        if (len < 10) break;
+        bool ok = q[9] == 0x01 && !h->connected && h->state == BT_HOST_READY;   // ACL, nobody else
+        uint8_t x = ok ? 0x01u : REASON_RESOURCES;   // accept: stay peripheral; reject: decision B10
+        cmd_addr(h, ok ? OP_ACCEPT_CONN : OP_REJECT_CONN, q, &x, 1);
+        if (!ok) h->n[BT_N_CONN_REJECTS]++;
+        break;
+    }
+    case EVT_CONN_COMPLETE:
+        if (len < 11 || q[9] != 0x01) break;
+        if (q[0] == 0) {
+            link_down(h);
+            h->connected = true;
+            h->handle = rd16(q + 1) & 0x0FFFu;
+            memcpy(h->peer, q + 3, 6);
+            h->disc_reason = 0;
+            h->n[BT_N_CONNS]++;
+        }
+        break;
+    case EVT_DISCONNECTED:
+        if (len < 4 || q[0] || !h->connected || (rd16(q + 1) & 0x0FFFu) != h->handle) break;
+        h->disc_reason = q[3];
+        h->n[BT_N_DISCONNECTS]++;
+        link_down(h);
+        break;
+    case EVT_AUTH_COMPLETE:
+        if (len < 3 || !h->connected) break;
+        if (q[0]) {
+            note(h, BT_HE_PAIRING, OP_AUTH_REQ, q[0]);
+            security_done(h, false);
+        } else if (h->auth_pending && !h->encrypted) {
+            cmd_handle(h, OP_SET_ENCRYPTION, 1, true);
+        }
+        break;
+    case EVT_ENC_CHANGE:
+        if (len < 4 || !h->connected) break;
+        if (q[0] || !q[3]) {
+            h->encrypted = false;
+            if (q[0]) security_done(h, false);
+        } else {
+            cmd_handle(h, OP_KEY_SIZE, 0, false);
+        }
+        break;
+    case EVT_NOCP:
+        for (uint8_t i = 0; len >= 1u + 4u * (i + 1u) && i < q[0]; i++) {
+            if ((rd16(q + 1 + 4 * i) & 0x0FFFu) != h->handle) continue;
+            uint16_t c = (uint16_t)(h->acl_credits + rd16(q + 3 + 4 * i));
+            h->acl_credits = (uint8_t)(c > h->acl_credits_max ? h->acl_credits_max : c);
+        }
+        break;
+    case EVT_PIN_REQUEST:   // decision B3: no legacy PIN pairing
+        if (len < 6) break;
+        h->n[BT_N_PIN_REJECTS]++;
+        cmd_addr(h, OP_PIN_NEG, q, NULL, 0);
+        break;
+    case EVT_LINK_KEY_REQ: {
+        if (len < 6) break;
+        uint8_t key[16];
+        if (h->ops.bond_find && h->ops.bond_find(h->ops.ctx, q, key)) {
+            h->n[BT_N_KEY_FOUND]++;
+            cmd_addr(h, OP_LINK_KEY_REPLY, q, key, 16);
+        } else {
+            h->n[BT_N_KEY_MISSING]++;
+            cmd_addr(h, OP_LINK_KEY_NEG, q, NULL, 0);
+        }
+        memset(key, 0, sizeof key);
+        break;
+    }
+    case EVT_LINK_KEY_NOTIFY:
+        if (len < 23) break;
+        h->n[BT_N_PAIRINGS]++;
+        if (h->ops.bond_new) h->ops.bond_new(h->ops.ctx, q, q + 6, q[22]);
+        break;
+    case EVT_IO_CAP_REQUEST: {
+        if (len < 6) break;
+        uint8_t x[3] = { IO_NO_IN_NO_OUT, 0x00, AUTH_GENERAL_BOND };
+        cmd_addr(h, OP_IO_CAP_REPLY, q, x, 3);
+        break;
+    }
+    case EVT_USER_CONFIRM:   // Just Works: nothing to show, nothing to compare
+        if (len < 6) break;
+        cmd_addr(h, OP_USER_CONFIRM, q, NULL, 0);
+        break;
+    case EVT_SSP_COMPLETE:
+        if (len >= 7 && q[0]) note(h, BT_HE_PAIRING, 0, q[0]);
+        break;
+    default:
+        break;
+    }
+}
+
+void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num) {
+    memset(h, 0, sizeof *h);
+    h->ops = *ops;
+    h->scan = scan;
+    h->scan_set = 0xFF;
+    h->cmd_credits = 1;
+    h->acl_mtu = acl_len ? acl_len : 27u;
+    if (h->acl_mtu > BT_ACLQ_BYTES / 2u) h->acl_mtu = BT_ACLQ_BYTES / 2u;
+    h->acl_credits_max = (uint8_t)(acl_num < BT_ACL_CREDITS_MAX ? (acl_num ? acl_num : 1u) : BT_ACL_CREDITS_MAX);
+    h->acl_credits = h->acl_credits_max;
+    h->l2_next_cid = 0x0040u;
+    h->state = BT_HOST_CONFIG;
+}
+
+void bt_host_set_scan(BtHost *h, uint8_t scan) { h->scan = scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE); }
+
+void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us) {
+    h->now_us = now_us;
+    if (type == BT_PKT_EVT) {
+        event(h, p, n);
+    } else if (type == BT_PKT_ACL && n >= BT_ACL_HDR && h->connected) {
+        uint16_t hd = rd16(p), len = rd16(p + 2);
+        if ((hd & 0x0FFFu) != h->handle || len + BT_ACL_HDR > n) return;
+        h->n[BT_N_ACL_IN]++;
+        bt_l2_acl(h, p, (uint16_t)(len + BT_ACL_HDR));
+    }
+}

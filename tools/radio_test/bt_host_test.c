@@ -1,0 +1,675 @@
+/*
+ * bt_host_test.c: scripted HCI traces through the Bluetooth host (bt_host.c, bt_l2cap.c, bt_sdp.c,
+ * bt_avdtp.c): configuration, connection, Just Works pairing and bonds, L2CAP with security,
+ * SDP with continuation, AVDTP signalling, media statistics, fragmentation both ways, fuzz.
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "bt_host.h"
+#include "bt_hci.h"
+#include "sbc_dec.h"
+#include "sbc_bench_frames.h"
+#include "test_util.h"
+
+static BtHost g_h;
+static uint8_t g_out[1100], g_type;
+static uint16_t g_n;
+static uint32_t g_now = 1000;
+static const uint8_t k_phone[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+static const uint8_t k_other[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+#define HANDLE 0x000Bu
+
+// ---- test bond store and callbacks ----
+static uint8_t g_bond_addr[6], g_bond_key[16], g_bond_type;
+static int g_bonds_new, g_have_bond, g_frames_seen;
+static uint8_t g_frame[SBC_FRAME_MAX];
+static uint16_t g_frame_len;
+
+static bool bond_find(void *ctx, const uint8_t a[6], uint8_t key[16]) {
+    (void)ctx;
+    if (!g_have_bond || memcmp(a, g_bond_addr, 6)) return false;
+    memcpy(key, g_bond_key, 16);
+    return true;
+}
+static void bond_new(void *ctx, const uint8_t a[6], const uint8_t key[16], uint8_t type) {
+    (void)ctx;
+    memcpy(g_bond_addr, a, 6);
+    memcpy(g_bond_key, key, 16);
+    g_bond_type = type;
+    g_have_bond = 1;
+    g_bonds_new++;
+}
+static void name(char out[32]) { strcpy(out, "DSPi Test"); }
+static void media_frame(void *ctx, const uint8_t *f, uint16_t n) {
+    (void)ctx;
+    memcpy(g_frame, f, n);
+    g_frame_len = n;
+    g_frames_seen++;
+}
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+
+static bool tx(void) {
+    g_n = bt_host_tx(&g_h, g_out, sizeof g_out, &g_type);
+    return g_n != 0;
+}
+
+static void evt(uint8_t code, const uint8_t *p, uint8_t n) {
+    uint8_t e[260];
+    e[0] = code;
+    e[1] = n;
+    memcpy(e + 2, p, n);
+    bt_host_rx(&g_h, BT_PKT_EVT, e, (uint16_t)(2u + n), g_now);
+}
+
+static void cc(uint16_t op, uint8_t status, const uint8_t *ret, uint8_t rn) {
+    uint8_t p[64] = { 1 };
+    wr16(p + 1, op);
+    p[3] = status;
+    if (rn) memcpy(p + 4, ret, rn);
+    evt(HCI_EVT_CMD_COMPLETE, p, (uint8_t)(4u + rn));
+}
+
+static void cs(uint16_t op, uint8_t status) {
+    uint8_t p[4] = { status, 1 };
+    wr16(p + 2, op);
+    evt(HCI_EVT_CMD_STATUS, p, 4);
+}
+
+// Next packet must be command op; answered with Command Complete or Status as the opcode takes.
+static void expect_cmd(uint16_t op, int line) {
+    bool got = tx();
+    CHECK(got && g_type == BT_PKT_CMD && rd16(g_out) == op, "line %d: want command 0x%04X, got type %d op 0x%04X",
+          line, op, got ? g_type : -1, got ? rd16(g_out) : 0);
+}
+#define EXPECT_CMD(op) expect_cmd(op, __LINE__)
+
+static void nocp(uint16_t n) {
+    uint8_t p[5] = { 1 };
+    wr16(p + 1, HANDLE);
+    wr16(p + 3, n);
+    evt(0x13, p, 5);
+}
+
+// Phone side: one L2CAP PDU on cid as ACL fragments of at most frag bytes.
+static void phone_pdu(uint16_t cid, const uint8_t *pl, uint16_t n, uint16_t frag) {
+    uint8_t pdu[1100], acl[1100];
+    wr16(pdu, n);
+    wr16(pdu + 2, cid);
+    memcpy(pdu + 4, pl, n);
+    uint16_t total = (uint16_t)(n + 4u);
+    for (uint16_t off = 0; off < total; off = (uint16_t)(off + frag)) {
+        uint16_t len = (uint16_t)(total - off < frag ? total - off : frag);
+        wr16(acl, (uint16_t)(HANDLE | (off ? 0x1000u : 0x2000u)));
+        wr16(acl + 2, len);
+        memcpy(acl + 4, pdu + off, len);
+        bt_host_rx(&g_h, BT_PKT_ACL, acl, (uint16_t)(4u + len), g_now);
+    }
+}
+
+// Host side: the next L2CAP PDU, reassembled from ACL packets; credits returned after each.
+static uint8_t g_pdu[2048];
+static uint16_t g_pdu_n, g_pdu_cid;
+static int g_acl_pkts;
+static bool host_pdu(void) {
+    uint16_t have = 0, want = 0;
+    g_acl_pkts = 0;
+    while (tx()) {
+        if (g_type != BT_PKT_ACL) {
+            CHECK(0, "unexpected command 0x%04X while waiting for ACL", rd16(g_out));
+            return false;
+        }
+        g_acl_pkts++;
+        CHECK((rd16(g_out) & 0x0FFFu) == HANDLE, "ACL handle");
+        uint16_t len = rd16(g_out + 2);
+        CHECK(len + 4u == g_n && len <= g_h.acl_mtu, "ACL length %u of %u (mtu %u)", len, g_n, g_h.acl_mtu);
+        bool first = (rd16(g_out) & 0x3000u) == 0x2000u;
+        CHECK(first == (have == 0), "packet boundary flags");
+        memcpy(g_pdu + have, g_out + 4, len);
+        have = (uint16_t)(have + len);
+        nocp(1);
+        if (have >= 4) want = (uint16_t)(rd16(g_pdu) + 4u);
+        if (want && have >= want) break;
+    }
+    if (!want || have != want) return false;
+    g_pdu_n = (uint16_t)(want - 4u);
+    g_pdu_cid = rd16(g_pdu + 2);
+    memmove(g_pdu, g_pdu + 4, g_pdu_n);
+    return true;
+}
+
+// ---- signalling helpers (phone side) ----
+static uint8_t g_ident = 0x10;
+static void sigcmd(uint8_t code, const uint8_t *d, uint16_t n) {
+    uint8_t s[300];
+    s[0] = code;
+    s[1] = g_ident++;
+    wr16(s + 2, n);
+    memcpy(s + 4, d, n);
+    phone_pdu(1, s, (uint16_t)(4u + n), 1021);
+}
+
+// Opens a channel from the phone: returns our CID (0 if refused). rcid is the phone's.
+static uint16_t open_chan(uint16_t psm, uint16_t rcid, uint16_t mtu) {
+    uint8_t d[12];
+    wr16(d, psm);
+    wr16(d + 2, rcid);
+    sigcmd(0x02, d, 4);
+    CHECK(host_pdu() && g_pdu_cid == 1 && g_pdu[0] == 0x03, "connection response");
+    uint16_t lcid = rd16(g_pdu + 4);
+    if (rd16(g_pdu + 8) != 0) return 0;
+    CHECK(rd16(g_pdu + 6) == rcid, "response echoes the phone CID");
+    CHECK(host_pdu() && g_pdu[0] == 0x04 && rd16(g_pdu + 4) == rcid, "our configuration request");
+    uint8_t our_ident = g_pdu[1];
+    uint16_t our_mtu = rd16(g_pdu + 4 + 4 + 2);
+    CHECK(our_mtu == (psm == BT_PSM_AVDTP && rcid == 0x0081 ? BT_L2_MTU_MEDIA : BT_L2_MTU_SIG), "our MTU %u", our_mtu);
+    // Phone's configuration request with an MTU option and a flush timeout hint.
+    wr16(d, lcid);
+    wr16(d + 2, 0);
+    d[4] = 0x01; d[5] = 2; wr16(d + 6, mtu);
+    d[8] = 0x82; d[9] = 2; wr16(d + 10, 0xFFFF);
+    sigcmd(0x04, d, 12);
+    CHECK(host_pdu() && g_pdu[0] == 0x05 && rd16(g_pdu + 4) == rcid && rd16(g_pdu + 8) == 0, "configuration accepted");
+    // Accept ours.
+    uint8_t r[6];
+    wr16(r, lcid);
+    wr16(r + 2, 0);
+    wr16(r + 4, 0);
+    uint8_t s[10] = { 0x05, our_ident };
+    wr16(s + 2, 6);
+    memcpy(s + 4, r, 6);
+    phone_pdu(1, s, 10, 1021);
+    return lcid;
+}
+
+static void config_script(void) {
+    static const uint16_t ops[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43 };
+    for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        EXPECT_CMD(ops[i]);
+        if (ops[i] == 0x0C13) CHECK(g_out[2] == 248 && !memcmp(g_out + 3, "DSPi Test", 10), "local name");
+        if (ops[i] == 0x0C52) CHECK(g_out[4] == 10 && g_out[5] == 0x09 && !memcmp(g_out + 6, "DSPi Test", 9) &&
+                                    g_out[15] == 3 && g_out[16] == 0x03 && rd16(g_out + 17) == 0x110B, "EIR");
+        if (ops[i] == 0x0C24) CHECK(g_out[3] == 0x28 && g_out[4] == 0x04 && g_out[5] == 0x24, "class of device");
+        CHECK(!tx(), "one command at a time");
+        cc(ops[i], 0, NULL, 0);
+    }
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 0x03, "discoverable and connectable");
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(g_h.state == BT_HOST_READY && !tx(), "ready, nothing more to send");
+}
+
+static void connect(const uint8_t addr[6]) {
+    uint8_t p[11];
+    memcpy(p, addr, 6);
+    p[6] = 0x28; p[7] = 0x04; p[8] = 0x5A;   // a phone
+    p[9] = 0x01;
+    evt(0x04, p, 10);
+    EXPECT_CMD(0x0409);
+    CHECK(!memcmp(g_out + 3, addr, 6) && g_out[9] == 0x01, "accept, stay peripheral");
+    cs(0x0409, 0);
+    uint8_t c[11] = { 0 };
+    wr16(c + 1, HANDLE);
+    memcpy(c + 3, addr, 6);
+    c[9] = 0x01;
+    evt(0x03, c, 11);
+    CHECK(g_h.connected && g_h.handle == HANDLE, "connected");
+}
+
+static void encrypt(uint8_t key_size) {
+    uint8_t e[4] = { 0 };
+    wr16(e + 1, HANDLE);
+    e[3] = 1;
+    evt(0x08, e, 4);
+    EXPECT_CMD(0x1408);
+    uint8_t r[3];
+    wr16(r, HANDLE);
+    r[2] = key_size;
+    cc(0x1408, 0, r, 3);
+}
+
+static void pairing(void) {
+    uint8_t p[23];
+    memcpy(p, k_phone, 6);
+    evt(0x17, p, 6);   // link key request: no bond yet
+    EXPECT_CMD(0x040C);
+    cc(0x040C, 0, p, 6);
+    evt(0x31, p, 6);   // IO capability request
+    EXPECT_CMD(0x042B);
+    CHECK(g_out[9] == 0x03 && g_out[10] == 0 && g_out[11] == 0x04, "NoInputNoOutput, general bonding");
+    cc(0x042B, 0, p, 6);
+    memset(p + 6, 0, 4);
+    evt(0x33, p, 10);   // user confirmation: Just Works
+    EXPECT_CMD(0x042C);
+    cc(0x042C, 0, p, 6);
+    uint8_t sp[7] = { 0 };
+    memcpy(sp + 1, k_phone, 6);
+    evt(0x36, sp, 7);
+    memcpy(p, k_phone, 6);
+    for (int i = 0; i < 16; i++) p[6 + i] = (uint8_t)(0xA0 + i);
+    p[22] = 0x04;   // unauthenticated combination key (P-192)
+    evt(0x18, p, 23);
+    CHECK(g_bonds_new == 1 && g_bond_type == 4 && g_bond_key[15] == 0xAF, "bond handed to the store");
+    uint8_t ac[3] = { 0 };
+    wr16(ac + 1, HANDLE);
+    evt(0x06, ac, 3);
+    CHECK(!tx(), "authentication the phone asked for needs nothing from us");
+    encrypt(16);
+    CHECK(g_h.encrypted && g_h.key_size == 16, "encrypted");
+}
+
+static void sdp_tests(uint16_t lcid) {
+    // ServiceSearchAttributeRequest: Audio Sink, every attribute, 48 bytes per reply.
+    uint8_t q[32] = { 0x06, 0x00, 0x01, 0, 0, 0x35, 0x03, 0x19, 0x11, 0x0B, 0x00, 0x30, 0x35, 0x05, 0x0A, 0x00,
+                      0x00, 0xFF, 0xFF, 0x00 };
+    uint8_t all[600];
+    uint16_t have = 0;
+    int parts = 0;
+    uint8_t cont[3] = { 0 };
+    for (;;) {
+        uint16_t cl = cont[0] ? 3u : 1u;
+        memcpy(q + 19, cont, cl);
+        q[3] = 0;
+        q[4] = (uint8_t)(14u + cl);
+        phone_pdu(lcid, q, (uint16_t)(19u + cl), 1021);
+        if (!host_pdu() || g_pdu[0] != 0x07) {
+            CHECK(0, "SSA reply part %d", parts);
+            return;
+        }
+        uint16_t cnt = be16(g_pdu + 5);
+        CHECK(cnt <= 0x30, "part within the byte limit");
+        memcpy(all + have, g_pdu + 7, cnt);
+        have = (uint16_t)(have + cnt);
+        parts++;
+        uint8_t *c = g_pdu + 7 + cnt;
+        if (c[0] == 0) break;
+        CHECK(c[0] == 2 && parts < 20, "continuation state");
+        memcpy(cont, c, 3);
+    }
+    CHECK(parts > 1, "continuation used (%d parts)", parts);
+    CHECK(all[0] == 0x35 && all[1] + 2u == have && all[2] == 0x35, "one record list (%u bytes)", have);
+    const uint8_t want_proto[] = { 0x19, 0x00, 0x19, 0x09, 0x01, 0x03 };
+    bool found = false;
+    for (uint16_t i = 0; i + sizeof want_proto <= have; i++) found |= !memcmp(all + i, want_proto, sizeof want_proto);
+    CHECK(found, "AVDTP 1.3 in the protocol list");
+    // ServiceSearchRequest for L2CAP: the SDP server and A2DP records.
+    uint8_t ss[] = { 0x02, 0x00, 0x02, 0x00, 0x08, 0x35, 0x03, 0x19, 0x01, 0x00, 0x00, 0x10, 0x00 };
+    phone_pdu(lcid, ss, sizeof ss, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x03 && be16(g_pdu + 5) == 2 && be16(g_pdu + 7) == 2 &&
+              g_pdu[12] == 0x00 && g_pdu[14] == 0x01 && g_pdu[16] == 0x01, "search: two handles");
+    // 128-bit form of the Device ID UUID.
+    uint8_t s128[] = { 0x02, 0x00, 0x03, 0x00, 0x16, 0x35, 0x11, 0x1C, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x10,
+                       0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB, 0x00, 0x05, 0x00 };
+    phone_pdu(lcid, s128, sizeof s128, 1021);
+    CHECK(host_pdu() && be16(g_pdu + 7) == 1 && g_pdu[12] == 0x02, "128-bit UUID search");
+    // ServiceAttributeRequest: Device ID vendor and product.
+    uint8_t sa[] = { 0x04, 0x00, 0x04, 0x00, 0x0E, 0x00, 0x01, 0x00, 0x02, 0x00, 0x40, 0x35, 0x05, 0x0A, 0x02,
+                     0x01, 0x02, 0x02, 0x00 };
+    phone_pdu(lcid, sa, sizeof sa, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x05 && be16(g_pdu + 5) == 14 && be16(g_pdu + 13) == 0x2E8B &&
+              be16(g_pdu + 19) == 0xFEAA, "Device ID vendor and product");
+    // Errors: unknown handle, bad continuation, truncated PDU.
+    sa[8] = 0x09;
+    phone_pdu(lcid, sa, sizeof sa, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x01 && be16(g_pdu + 5) == 0x0002, "invalid handle");
+    sa[8] = 0x02;
+    uint8_t sab[21];
+    memcpy(sab, sa, 18);
+    sab[18] = 2; sab[19] = 0x03; sab[20] = 0xE8;
+    sab[4] = 0x10;
+    phone_pdu(lcid, sab, sizeof sab, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x01 && be16(g_pdu + 5) == 0x0005, "invalid continuation");
+    uint8_t tr[] = { 0x06, 0x00, 0x05, 0x00, 0x20, 0x35 };
+    phone_pdu(lcid, tr, sizeof tr, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x01 && be16(g_pdu + 5) == 0x0004, "PDU size error");
+}
+
+// AVDTP command from the phone on the signalling channel; returns the reply's message type.
+static uint8_t g_label;
+static uint8_t av(uint16_t lcid, uint8_t sig, const uint8_t *d, uint16_t n) {
+    uint8_t p[64] = { (uint8_t)(g_label << 4), sig };
+    memcpy(p + 2, d, n);
+    phone_pdu(lcid, p, (uint16_t)(2u + n), 1021);
+    bool got = host_pdu();
+    CHECK(got && (g_pdu[0] >> 4) == g_label && g_pdu[1] == sig, "AVDTP reply to signal %u", sig);
+    g_label = (uint8_t)((g_label + 1u) & 15u);
+    return got ? (uint8_t)(g_pdu[0] & 3u) : 0xFF;
+}
+
+static uint16_t g_seq = 100;
+static uint32_t g_ts = 5000;
+static void media_packet(uint16_t lcid, int frames, uint16_t frag) {
+    uint8_t p[1100];
+    p[0] = 0x80; p[1] = 96;
+    p[2] = (uint8_t)(g_seq >> 8); p[3] = (uint8_t)g_seq;
+    p[4] = (uint8_t)(g_ts >> 24); p[5] = (uint8_t)(g_ts >> 16); p[6] = (uint8_t)(g_ts >> 8); p[7] = (uint8_t)g_ts;
+    memset(p + 8, 0x5A, 4);
+    p[12] = (uint8_t)frames;
+    for (int i = 0; i < frames; i++) memcpy(p + 13 + 119 * i, k_sbc_bench[i % SBC_BENCH_FRAMES], 119);
+    phone_pdu(lcid, p, (uint16_t)(13 + 119 * frames), frag);
+    g_seq++;
+    g_ts += 128u * (uint32_t)frames;
+}
+
+static void avdtp_tests(void) {
+    uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 672);
+    CHECK(sig != 0 && g_h.av.sig, "AVDTP signalling channel open");
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu[2] == 0x04 && g_pdu[3] == 0x08, "discover: SEID 1, audio sink");
+    uint8_t seid[1] = { 1 << 2 };
+    CHECK(av(sig, 0x02, seid, 1) == 2 && g_pdu_n == 12 && g_pdu[4] == 7 && g_pdu[8] == 0xFF && g_pdu[11] == 53,
+          "capabilities: SBC, bitpool up to 53");
+    uint8_t bad[1] = { 5 << 2 };
+    CHECK(av(sig, 0x02, bad, 1) == 3 && g_pdu[2] == 0x12, "bad SEID rejected");
+    CHECK(av(sig, 0x06, seid, 1) == 3, "open before configuration rejected");
+    uint8_t cfg[12] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+    cfg[9] = 0x14;   // 16 blocks, 8 subbands, but no allocation method chosen
+    CHECK(av(sig, 0x03, cfg, 12) == 3 && g_pdu[2] == 0x07 && g_pdu[3] == 0x29, "config without allocation rejected");
+    cfg[9] = 0x15;
+    cfg[11] = 64;
+    CHECK(av(sig, 0x03, cfg, 12) == 3, "bitpool 64 rejected");
+    cfg[11] = 53;
+    CHECK(av(sig, 0x03, cfg, 12) == 2 && g_h.av.state == BT_AV_CONFIGURED, "configured");
+    CHECK(av(sig, 0x03, cfg, 12) == 3 && g_pdu[3] == 0x13, "second configuration: in use");
+    CHECK(av(sig, 0x04, seid, 1) == 2 && g_pdu[8] == 0x21 && g_pdu[9] == 0x15, "get configuration");
+    CHECK(av(sig, 0x07, seid, 1) == 3, "start before open rejected");
+    CHECK(av(sig, 0x06, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "open");
+    uint16_t med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(med != 0 && g_h.av.media, "media channel open");
+    CHECK(av(sig, 0x0D, seid, 1) == 1, "delay report: general reject");
+    CHECK(av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING, "streaming");
+    // 7 frames per packet every 20.3 ms in two ACL fragments; packet 30 arrives 70 ms late,
+    // sequence number 40 is skipped, the rest are on time. 200 packets is about 4 s.
+    uint32_t prev = 0;
+    for (int i = 0; i < 200; i++) {
+        uint32_t due = 50000u + (uint32_t)i * 20317u;
+        g_now = due + (i == 30 ? 70000u : 0u) + (uint32_t)(i % 3) * 1000u;
+        if (g_now < prev + 500u) g_now = prev + 500u;   // a late packet holds back the ones behind it
+        prev = g_now;
+        if (i == 40) g_seq++;
+        if (i == 41) g_ts += 896;
+        media_packet(med, 7, 679);
+        CHECK(!tx(), "media needs no reply");
+    }
+    const BtMediaStats *m = &g_h.ms;
+    CHECK(m->packets == 200 && m->frames == 1400 && m->frame_errs == 0, "media counted: %u packets %u frames %u errors",
+          m->packets, m->frames, m->frame_errs);
+    CHECK(m->gaps == 1 && m->reorder == 0, "one sequence gap (%u)", m->gaps);
+    CHECK(m->smallest == 4u + 13u + 833u - 4u && m->largest == m->smallest, "packet sizes %u..%u", m->smallest, m->largest);
+    CHECK(m->worst_late_us >= 68000u && m->worst_late_us <= 72000u, "worst lateness %u us", m->worst_late_us);
+    CHECK(m->hyp_miss[0] == 3 && m->hyp_miss[1] == 2 && m->hyp_miss[2] == 1 && m->hyp_miss[3] == 0,
+          "late at 20, 40 and 60 ms (%u %u %u %u)", m->hyp_miss[0], m->hyp_miss[1], m->hyp_miss[2], m->hyp_miss[3]);
+    CHECK(m->hyp_ev[0] == 1 && m->hyp_ev[2] == 1 && m->hist[3] == 1 && m->hist[0] == 3 && m->hist[1] + m->hist[2] == 195,
+          "gap histogram %u %u %u %u", m->hist[0], m->hist[1], m->hist[2], m->hist[3]);
+    CHECK(m->last_hdr[0] == 0xBD && m->last_hdr[1] == 53, "SBC header seen: 0x%02X bitpool %u", m->last_hdr[0], m->last_hdr[1]);
+    CHECK(g_frames_seen >= 4 && g_frames_seen <= 5 && g_frame_len == 119, "decode proof once a second (%d)", g_frames_seen);
+    static SbcDec dec;
+    int32_t o0[128], o1[128];
+    CHECK(sbc_dec_frame(&dec, g_frame, g_frame_len, o0, o1) == 128, "proof frame decodes");
+    // A broken payload: frame count that does not match the bytes.
+    uint8_t junk[40] = { 0x80, 96, 0, 0 };
+    junk[12] = 3;
+    junk[13] = 0x9C;
+    junk[2] = (uint8_t)(g_seq >> 8);
+    junk[3] = (uint8_t)g_seq++;
+    phone_pdu(med, junk, sizeof junk, 1021);
+    CHECK(m->frame_errs == 1, "bad payload counted");
+    CHECK(av(sig, 0x09, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "suspend");
+    CHECK(av(sig, 0x08, seid, 1) == 2 && g_h.av.state == BT_AV_IDLE, "close");
+    uint8_t dr[4];
+    wr16(dr, med);
+    wr16(dr + 2, 0x0081);
+    sigcmd(0x06, dr, 4);
+    CHECK(host_pdu() && g_pdu[0] == 0x07 && !g_h.av.media, "media channel released");
+    CHECK(av(sig, 0x0A, seid, 1) == 2, "abort accepted");
+}
+
+static void second_phone(void) {
+    uint8_t p[10];
+    memcpy(p, k_other, 6);
+    p[6] = p[7] = p[8] = 0;
+    p[9] = 0x01;
+    evt(0x04, p, 10);
+    EXPECT_CMD(0x040A);
+    CHECK(g_out[9] == 0x0D, "second phone rejected: limited resources");
+    cs(0x040A, 0);
+}
+
+static void disconnect(void) {
+    uint8_t d[4] = { 0 };
+    wr16(d + 1, HANDLE);
+    d[3] = 0x13;
+    evt(0x05, d, 4);
+    CHECK(!g_h.connected && g_h.disc_reason == 0x13 && !g_h.av.sig && g_h.ch[0].state == BT_CH_FREE, "link down");
+}
+
+static void security_paths(void) {
+    // Bonded phone reconnects: the stored key answers; AVDTP waits for encryption.
+    connect(k_phone);
+    uint8_t p[6];
+    memcpy(p, k_phone, 6);
+    evt(0x17, p, 6);
+    EXPECT_CMD(0x040B);
+    CHECK(!memcmp(g_out + 9, g_bond_key, 16), "stored key sent");
+    cc(0x040B, 0, p, 6);
+    uint8_t d[4];
+    wr16(d, BT_PSM_AVDTP);
+    wr16(d + 2, 0x0090);
+    sigcmd(0x02, d, 4);
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    CHECK(host_pdu() && g_pdu[0] == 0x03 && rd16(g_pdu + 8) == 1 && rd16(g_pdu + 10) == 1, "pending: authentication");
+    uint8_t ac[3] = { 0 };
+    wr16(ac + 1, HANDLE);
+    evt(0x06, ac, 3);
+    EXPECT_CMD(0x0413);
+    cs(0x0413, 0);
+    encrypt(16);
+    CHECK(host_pdu() && g_pdu[0] == 0x03 && rd16(g_pdu + 8) == 0, "connection now accepted");
+    CHECK(host_pdu() && g_pdu[0] == 0x04, "and configuration begins");
+    disconnect();
+    // A key shorter than 7 bytes: disconnect and refuse the channel.
+    connect(k_phone);
+    sigcmd(0x02, d, 4);
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    CHECK(host_pdu() && rd16(g_pdu + 8) == 1, "pending");
+    evt(0x06, ac, 3);
+    EXPECT_CMD(0x0413);
+    cs(0x0413, 0);
+    encrypt(5);
+    EXPECT_CMD(0x0406);
+    CHECK(g_out[5] == 0x05, "disconnect: authentication failure");
+    cs(0x0406, 0);
+    CHECK(host_pdu() && rd16(g_pdu + 8) == 3, "security block");
+    disconnect();
+    // Legacy PIN pairing is refused.
+    connect(k_phone);
+    evt(0x16, p, 6);
+    EXPECT_CMD(0x040E);
+    cc(0x040E, 0, p, 6);
+    // Unknown PSM, echo, information, unknown signalling code.
+    wr16(d, 0x0017);
+    sigcmd(0x02, d, 4);
+    CHECK(host_pdu() && rd16(g_pdu + 8) == 2, "PSM not supported");
+    uint8_t e[3] = { 1, 2, 3 };
+    sigcmd(0x08, e, 3);
+    CHECK(host_pdu() && g_pdu[0] == 0x09 && g_pdu_n == 7 && g_pdu[6] == 3, "echo");
+    uint8_t it[2] = { 2, 0 };
+    sigcmd(0x0A, it, 2);
+    CHECK(host_pdu() && g_pdu[0] == 0x0B && rd16(g_pdu + 6) == 0 && g_pdu_n == 12, "extended features");
+    sigcmd(0x7E, e, 3);
+    CHECK(host_pdu() && g_pdu[0] == 0x01 && rd16(g_pdu + 4) == 0, "command not understood");
+    // ERTM asked for: counter-proposal of basic mode.
+    uint16_t lcid;
+    wr16(d, BT_PSM_SDP);
+    wr16(d + 2, 0x00A0);
+    sigcmd(0x02, d, 4);
+    CHECK(host_pdu() && rd16(g_pdu + 8) == 0, "SDP accepted");
+    lcid = rd16(g_pdu + 4);
+    CHECK(host_pdu() && g_pdu[0] == 0x04, "our configuration");
+    uint8_t cr[15] = { 0 };
+    wr16(cr, lcid);
+    cr[4] = 0x04; cr[5] = 9; cr[6] = 0x03;
+    sigcmd(0x04, cr, 15);
+    CHECK(host_pdu() && g_pdu[0] == 0x05 && rd16(g_pdu + 8) == 1 && g_pdu[10] == 0x04 && g_pdu[12] == 0, "basic mode only");
+    disconnect();
+}
+
+static void fragmentation_and_credits(void) {
+    connect(k_phone);
+    encrypt(16);
+    uint16_t lcid = open_chan(BT_PSM_SDP, 0x0050, 672);
+    g_h.acl_mtu = 27;   // force fragmentation of our replies
+    uint8_t q[] = { 0x06, 0x00, 0x09, 0x00, 0x0F, 0x35, 0x03, 0x19, 0x11, 0x0B, 0x01, 0x00, 0x35, 0x05, 0x0A,
+                    0x00, 0x00, 0xFF, 0xFF, 0x00 };
+    phone_pdu(lcid, q, sizeof q, 9);   // and of the request
+    CHECK(host_pdu() && g_pdu[0] == 0x07 && g_acl_pkts > 4, "reply in %d ACL packets", g_acl_pkts);
+    CHECK(g_h.n[BT_N_ACL_FRAGS_OUT] > 0, "fragments counted");
+    g_h.acl_mtu = 1021;
+    // Credits: three echo replies go out, the fourth waits for Number Of Completed Packets.
+    uint8_t e[2] = { 7, 7 };
+    for (int i = 0; i < 4; i++) sigcmd(0x08, e, 2);
+    int sent = 0;
+    while (tx()) sent++;
+    CHECK(sent == 3, "three ACL credits (%d sent)", sent);
+    nocp(2);
+    CHECK(tx() && !tx(), "one more after credits come back");
+    nocp(5);
+    CHECK(g_h.acl_credits == 3, "credits capped at 3");
+    disconnect();
+}
+
+static uint32_t g_rng = 99;
+static uint32_t rnd(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return g_rng;
+}
+
+static void drain(void) {
+    while (tx())
+        if (g_type == BT_PKT_ACL) nocp(1);
+        else cc(rd16(g_out), 0, NULL, 0), cs(rd16(g_out), 0);
+}
+
+// Opens a channel with no checks (the fuzz keeps one of each kind open most of the time).
+static void open_quiet(uint16_t psm, uint16_t rcid) {
+    uint8_t d[8];
+    wr16(d, psm);
+    wr16(d + 2, rcid);
+    sigcmd(0x02, d, 4);
+    drain();
+    for (unsigned i = 0; i < BT_L2_CHANS; i++) {
+        BtL2Chan *c = &g_h.ch[i];
+        if (c->state != BT_CH_CONFIG || c->rcid != rcid) continue;
+        wr16(d, c->lcid);
+        wr16(d + 2, 0);
+        sigcmd(0x04, d, 4);
+        uint8_t r[10] = { 0x05, 0x99, 6, 0 };
+        wr16(r + 4, c->lcid);
+        phone_pdu(1, r, 10, 1021);
+    }
+    drain();
+}
+
+static void fuzz(int rounds) {
+    uint8_t b[1100];
+    for (int r = 0; r < rounds; r++) {
+        if (!g_h.connected) {
+            uint8_t c[11] = { 0 };
+            wr16(c + 1, HANDLE);
+            memcpy(c + 3, k_phone, 6);
+            c[9] = 0x01;
+            evt(0x03, c, 11);
+            g_h.encrypted = true;
+            open_quiet(BT_PSM_SDP, 0x0040);
+            open_quiet(BT_PSM_AVDTP, 0x0041);
+            if (rnd() & 1) {   // a configured, open stream with its media channel
+                uint8_t cfg[12] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+                uint8_t sq[16] = { 0x00, 0x03 };
+                memcpy(sq + 2, cfg, 12);
+                uint16_t sig = g_h.av.sig ? g_h.ch[g_h.av.sig - 1].lcid : 0;
+                phone_pdu(sig, sq, 14, 1021);
+                uint8_t op[3] = { 0x10, 0x06, 1 << 2 };
+                phone_pdu(sig, op, 3, 1021);
+                drain();
+                open_quiet(BT_PSM_AVDTP, 0x0042);
+                uint8_t st[3] = { 0x20, 0x07, 1 << 2 };
+                phone_pdu(sig, st, 3, 1021);
+            }
+        }
+        int kind = (int)(rnd() % 6);
+        uint16_t n = (uint16_t)(rnd() % 300);
+        for (uint16_t i = 0; i < n; i++) b[i] = (uint8_t)rnd();
+        if (kind == 0) {   // raw event
+            bt_host_rx(&g_h, BT_PKT_EVT, b, n, g_now);
+        } else if (kind == 1) {   // raw ACL
+            if (n >= 2) wr16(b, (uint16_t)(HANDLE | (rnd() & 0x3000u)));
+            bt_host_rx(&g_h, BT_PKT_ACL, b, n, g_now);
+        } else if (kind == 2) {   // signalling command with a valid frame
+            sigcmd((uint8_t)(rnd() % 12), b, (uint16_t)(n % 40));
+        } else {   // payload on an open channel (SDP, AVDTP signalling or media)
+            for (unsigned i = 0; i < BT_L2_CHANS; i++)
+                if (g_h.ch[i].state == BT_CH_OPEN && (rnd() & 1)) phone_pdu(g_h.ch[i].lcid, b, n, (uint16_t)(1 + rnd() % 400));
+            if (kind == 5) {
+                uint8_t d[4] = { BT_PSM_AVDTP, 0, (uint8_t)rnd(), 0x00 };
+                sigcmd(0x02, d, 4);
+            }
+        }
+        g_now += rnd() % 50000u;
+        drain();
+        if (rnd() % 50 == 0) disconnect();
+    }
+}
+
+// An unset device name reads back empty; the controller must still get a non-empty name and EIR.
+static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
+static void empty_name(void) {
+    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0 };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43 };
+    for (unsigned i = 0; i < sizeof ops_seq / sizeof ops_seq[0]; i++) {
+        EXPECT_CMD(ops_seq[i]);
+        if (ops_seq[i] == 0x0C13) CHECK(!memcmp(g_out + 3, "DSPi", 5), "empty name: local name falls back");
+        if (ops_seq[i] == 0x0C52) CHECK(g_out[4] == 5 && g_out[5] == 0x09 && !memcmp(g_out + 6, "DSPi", 4) &&
+                                        g_out[10] == 3 && g_out[11] == 0x03 && rd16(g_out + 12) == 0x110B,
+                                        "empty name: EIR carries the fallback");
+        cc(ops_seq[i], 0, NULL, 0);
+    }
+}
+
+int main(int argc, char **argv) {
+    BtHostOps ops = { bond_find, bond_new, name, media_frame, NULL, 0xFEAA, 0x0110 };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    CHECK(g_h.acl_credits == 3, "ACL credits capped at three");
+    config_script();
+    connect(k_phone);
+    second_phone();
+    pairing();
+    uint16_t lcid = open_chan(BT_PSM_SDP, 0x0040, 672);
+    CHECK(lcid >= 0x0040, "SDP channel");
+    sdp_tests(lcid);
+    avdtp_tests();
+    disconnect();
+    security_paths();
+    fragmentation_and_credits();
+    bt_host_set_scan(&g_h, BT_SCAN_PAGE);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 0x02, "connectable only");
+    cc(0x0C1A, 0, NULL, 0);
+    fuzz(argc > 1 ? atoi(argv[1]) : 20000);
+    printf("fuzz: media packets %u, SDP requests %u, AVDTP signals %u\n", g_h.ms.packets, g_h.n[BT_N_SDP_REQS],
+           g_h.n[BT_N_AV_SIGNALS]);
+    printf("bt_host: counters events %u acl in %u out %u commands %u fails %u l2 rejects %u av rejects %u\n",
+           g_h.n[BT_N_EVENTS], g_h.n[BT_N_ACL_IN], g_h.n[BT_N_ACL_OUT], g_h.n[BT_N_CMDS], g_h.n[BT_N_CMD_FAILS],
+           g_h.n[BT_N_L2_REJECTS], g_h.n[BT_N_AV_REJECTS]);
+    empty_name();   // last: it re-initialises the shared host
+    return test_summary("bt_host_test");
+}

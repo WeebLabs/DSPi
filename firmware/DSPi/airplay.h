@@ -26,6 +26,7 @@ void airplay_config(bool enabled);   // the stored enable, at init and after eac
 void airplay_poll(void);             // each wireless pass while the radio is UP
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);
+bool airplay_leased(void);   // the arena tail is AirPlay's (Bluetooth audio leases the same span)
 void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
 // Jitter ring and stream statistics (RADIO.AIRPLAY_STREAM): which 0 this session, 1 every session.
 void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which);

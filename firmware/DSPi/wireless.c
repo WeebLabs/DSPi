@@ -4,6 +4,7 @@
  * Design: "Wireless (radio) subsystem" in Documentation/current_architecture.md.
  */
 #include "wireless.h"
+#include "bt_audio.h"
 #include "radio/radio_pio_bus.h"
 #include "radio/radio_port.h"
 #include "radio/radio_store.h"
@@ -44,7 +45,7 @@
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
-       OP_FACTORY = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80 };
+       OP_FACTORY = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200 };
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -61,7 +62,7 @@ static bool      s_led_on;
 static bool      s_led_pending;       // our gpioout ioctl is in flight
 static uint32_t  s_led_next_us;
 static uint32_t  s_poll_worst_us;
-static uint8_t   s_ops;               // OP_*
+static uint16_t  s_ops;               // OP_*
 static uint8_t   s_stage;             // STAGE_*
 static uint8_t   s_op_enable;
 static char      s_op_country[2];
@@ -74,6 +75,7 @@ static uint16_t  s_op_port;
 #if defined(DSPI_RADIO_AIRPLAY)
 static uint8_t   s_op_airplay;
 #endif
+static uint8_t   s_op_bt;
 #ifdef DSPI_RADIO_BENCH
 static bool      s_led_gap_long;      // double blink: the next off period is the long one
 #endif
@@ -314,6 +316,8 @@ void wireless_init(void) {
     airplay_init(&s_radio, &s_tcp, &s_mdns);   // after the hooks it chains in front of
     airplay_config(r && r->airplay);
 #endif
+    bt_audio_init(&s_radio);
+    bt_audio_config(r ? r->bt_cfg : 0);
     radio_boot_restart(&s_radio, false);
 }
 
@@ -477,6 +481,7 @@ void wireless_poll(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_poll();
 #endif
+    bt_audio_poll();
     net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
@@ -538,7 +543,7 @@ uint8_t wireless_wifi_commit(uint8_t security) {
     return VC_OK;
 }
 
-static uint8_t queue_op(uint8_t op) {
+static uint8_t queue_op(uint16_t op) {
     if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
     s_ops |= op;
     return VC_OK;
@@ -546,7 +551,7 @@ static uint8_t queue_op(uint8_t op) {
 
 uint8_t wireless_wifi_forget(bool all) {
     // Forgetting everything supersedes the settings queued before it.
-    if (all && s_inited) s_ops &= (uint8_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL | OP_AIRPLAY);
+    if (all && s_inited) s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND);
     return queue_op(all ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -564,8 +569,8 @@ uint8_t wireless_wifi_enable_set(bool on) {
 // Decision D2: keep the network and bonds, switch wireless control off. Writes only on a change.
 void wireless_factory_reset(void) {
     const RadioStoreRec *r = wireless_store();
-    if ((r && (r->ctrl_enable || r->airplay)) || (s_ops & (OP_CTRL | OP_AIRPLAY))) {
-        s_ops &= (uint8_t)~(OP_CTRL | OP_AIRPLAY);
+    if ((r && (r->ctrl_enable || r->airplay || r->bt_cfg)) || (s_ops & (OP_CTRL | OP_AIRPLAY | OP_BT))) {
+        s_ops &= (uint16_t)~(OP_CTRL | OP_AIRPLAY | OP_BT);
         s_ops |= OP_FACTORY;
     }
 }
@@ -586,7 +591,7 @@ bool wireless_store_take(void) {
 
 void wireless_store_write(void) {
     RadioStoreRec *n = STAGE_REC;
-    uint8_t ops = s_ops;
+    uint16_t ops = s_ops;
     if (ops & OP_FORGET_ALL) radio_store_forget(n, true);
     if (ops & OP_FORGET) radio_store_forget(n, false);
     if (ops & OP_COUNTRY) memcpy(n->country, s_op_country, 2);
@@ -598,6 +603,8 @@ void wireless_store_write(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     if (ops & OP_AIRPLAY) n->airplay = s_op_airplay;
 #endif
+    if (ops & OP_BT) n->bt_cfg = s_op_bt;
+    if (ops & OP_BOND) bt_audio_bond_apply(n);
     if (ops & OP_FACTORY) radio_store_factory(n);
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
@@ -617,6 +624,7 @@ void wireless_store_write(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_config(r && r->airplay);
 #endif
+    bt_audio_config(r ? r->bt_cfg : 0);
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;
     if (memcmp(cc, s_radio.country, 2) != 0) {
@@ -653,11 +661,11 @@ bool wireless_led_on(void) { return s_radio.state == RADIO_STATE_UP && s_led_on;
 uint32_t wireless_poll_worst_us(void) { return s_poll_worst_us; }
 
 uint8_t wireless_ctrl_config_set(uint8_t bits, uint16_t port) {
-    if (bits & (uint8_t)~(RADIO_CTRL_UDP | RADIO_CTRL_BLE)) return VC_ERR_VALUE;
+    if (bits & (uint16_t)~(RADIO_CTRL_UDP | RADIO_CTRL_BLE)) return VC_ERR_VALUE;
     if (port && port < 1024u) return VC_ERR_VALUE;
     s_op_ctrl = bits;
     s_op_port = port;
-    s_ops &= (uint8_t)~OP_FACTORY;   // the later request wins
+    s_ops &= (uint16_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_CTRL);
 }
 
@@ -677,12 +685,26 @@ uint16_t wireless_ctrl_pending(void) { return (uint16_t)((s_ops & OP_CTRL) ? 0x1
 #if defined(DSPI_RADIO_AIRPLAY)
 uint8_t wireless_airplay_set(bool on) {
     s_op_airplay = on;
-    s_ops &= (uint8_t)~OP_FACTORY;   // the later request wins
+    s_ops &= (uint16_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_AIRPLAY);
 }
 
 uint16_t wireless_airplay_pending(void) { return (uint16_t)((s_ops & OP_AIRPLAY) ? 0x100u | s_op_airplay : 0u); }
 #endif
+
+uint8_t wireless_bt_set(uint8_t cfg) {
+    if (cfg & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
+    s_op_bt = cfg;
+    s_ops &= (uint16_t)~OP_FACTORY;   // the later request wins
+    return queue_op(OP_BT);
+}
+
+uint16_t wireless_bt_pending(void) {
+    return (uint16_t)(((s_ops & OP_BT) ? 0x100u | s_op_bt : 0u) | ((s_ops & OP_BOND) ? 0x200u : 0u));
+}
+
+// A bond from pairing: bt_audio.c keeps it in its lease until the write takes it.
+uint8_t wireless_bt_bond_queue(void) { return queue_op(OP_BOND); }
 
 #ifdef DSPI_RADIO_BENCH
 uint8_t wireless_ctrl_enable_set(uint8_t bits) {

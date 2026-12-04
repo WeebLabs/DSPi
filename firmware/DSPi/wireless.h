@@ -52,7 +52,12 @@ uint8_t wireless_wifi_commit(uint8_t security);
 uint8_t wireless_wifi_forget(bool all);
 uint8_t wireless_wifi_country_set(const char cc[2]);
 uint8_t wireless_wifi_enable_set(bool on);
-const RadioStoreRec *wireless_store(void);   // the stored record in flash, NULL when none
+const RadioStoreRec *wireless_store(void);
+// RADIO.BT_CONFIG: queue a bt_cfg write (BT_CFG_* bits); pending: 0x100 | queued value, plus
+// 0x200 while a bond from pairing waits for its write.
+uint8_t wireless_bt_set(uint8_t cfg);
+uint16_t wireless_bt_pending(void);
+uint8_t wireless_bt_bond_queue(void);   // the stored record in flash, NULL when none
 uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
 void wireless_factory_reset(void);           // decision D2; safe before wireless_init()
 uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);

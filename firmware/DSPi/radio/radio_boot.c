@@ -826,7 +826,7 @@ bool radio_boot_idle(const RadioBoot *rb) {
     const RadioSvc *s = &rb->svc;
     return rb->state == RADIO_STATE_UP && s->rx_phase == RADIO_RX_IDLE && !s->rx_held && !s->big_held && !s->tx_eth_len &&
            s->ioctl_state == RADIO_IOCTL_IDLE && !(rb->bus.status & RADIO_ST_F2_PKT_AVAIL) && !s->bt_irq &&
-           !s->quiesced && !radio_svc_pause_running(s) && rb->bt.state != BT_STATE_BOOTING && !rb->bt.rx_pending &&
+           !s->quiesced && !radio_svc_pause_running(s) && rb->bt.state != BT_STATE_BOOTING && !rb->bt.rx_pending && !bt_ctl_busy(&rb->bt) &&
            rb->wifi.state != WIFI_ST_JOINING && !wifi_scan_busy(&rb->scan);
 }
 

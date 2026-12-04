@@ -110,3 +110,55 @@ int bt_ring_recv(BtRing *r, RadioBus *b, uint8_t *buf, uint16_t cap, uint8_t *ty
     *n = (uint16_t)len;
     return 1;
 }
+
+int bt_ring_rx_peek(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]) {
+    uint32_t in = 0, out = r->b2h_out;
+    int e = radio_bp_read32(b, r->base + BT_RING_B2H_IN, &in);
+    if (e < 0) return e;
+    if (bad_index(in)) {
+        r->faults++;
+        return RADIO_ERR_FRAME;
+    }
+    uint32_t used = bt_ring_used(in, out);
+    if (used == 0) return 0;
+    if (used >= BT_RING_REC_HDR) e = radio_bp_read(b, r->base + BT_RING_B2H + out, hdr, BT_RING_REC_HDR);
+    if (e < 0) return e;
+    uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16);
+    if (used < BT_RING_REC_HDR || BT_RING_REC_HDR + round4(len) > used) {
+        r->faults++;
+        e = consume(r, b, in);
+        return e < 0 ? e : RADIO_ERR_FRAME;
+    }
+    return 1;
+}
+
+int bt_ring_rx_part(BtRing *r, RadioBus *b, uint32_t off, uint8_t *dst, uint32_t n) {
+    return ring_xfer(b, false, r->base + BT_RING_B2H, (r->b2h_out + BT_RING_REC_HDR + off) & MASK, dst, n);
+}
+
+int bt_ring_rx_skip(BtRing *r, RadioBus *b, uint32_t len) {
+    return consume(r, b, (r->b2h_out + BT_RING_REC_HDR + round4(len)) & MASK);
+}
+
+int bt_ring_tx_room(BtRing *r, RadioBus *b, uint32_t total) {
+    uint32_t out = 0;
+    int e = radio_bp_read32(b, r->base + BT_RING_H2B_OUT, &out);
+    if (e < 0) return e;
+    if (bad_index(out)) {
+        r->faults++;
+        return RADIO_ERR_FRAME;
+    }
+    return total <= bt_ring_space(r->h2b_in, out) ? 1 : 0;
+}
+
+int bt_ring_tx_part(BtRing *r, RadioBus *b, uint32_t off, const uint8_t *src, uint32_t n) {
+    return ring_xfer(b, true, r->base + BT_RING_H2B, (r->h2b_in + off) & MASK, (uint8_t *)(uintptr_t)src, n);
+}
+
+int bt_ring_tx_publish(BtRing *r, RadioBus *b, uint32_t total) {
+    uint16_t in = (uint16_t)((r->h2b_in + total) & MASK);
+    int e = radio_bp_write32(b, r->base + BT_RING_H2B_IN, in);
+    if (e < 0) return e;
+    r->h2b_in = in;
+    return bt_ring_doorbell(r, b);
+}

@@ -55,6 +55,7 @@ void bt_ctl_start(BtCtl *c, uint32_t now) {
     c->state = BT_STATE_BOOTING;
     c->t0_us = now;
     c->rx_pending = false;
+    c->rehci = false;   // a full bring-up resets the controller anyway
     BT_DIAG(c->patch_ms = c->start_ms = c->fw_ready_ms = c->hci_ms = 0;)
     bt_hci_start(&c->hci, (const uint8_t[6]){ 0 });   // no stale controller facts while booting
     c->hci.state = BT_HCI_IDLE;
@@ -154,8 +155,12 @@ static int patch_unit(BtCtl *c, uint8_t *buf, RadioBus *b, bool *done) {
 
 // ---- HCI over the ring ----
 
-static void snoop(BtCtl *c, uint8_t dir, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now) {
-    if (c->snoop) c->snoop(dir, type, p, n, now);
+// Link keys never reach a capture: blanked in place, after the packet was sent or handled.
+static void snoop(BtCtl *c, uint8_t dir, uint8_t type, uint8_t *p, uint16_t n, uint32_t now) {
+    if (!c->snoop) return;
+    if (type == BT_PKT_CMD && n >= 25 && p[0] == 0x0B && p[1] == 0x04) memset(p + 9, 0, 16);
+    if (type == BT_PKT_EVT && n >= 24 && p[0] == 0x18) memset(p + 8, 0, 16);
+    c->snoop(dir, type, p, n, now);
 }
 
 // Receives and dispatches at most one packet. Returns a bus error or 0/1 packets.
@@ -176,7 +181,7 @@ static int rx_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
     c->rx_pending = r == 1;
     c->next_check_us = now + (c->hci.waiting ? RX_POLL_US : RX_BACKSTOP_US);
     if (r != 1) return r;
-    const uint8_t *p = radio_pkt + BT_RING_REC_HDR;
+    uint8_t *p = radio_pkt + BT_RING_REC_HDR;
     snoop(c, 1, type, p, n, now);
     if (type == BT_PKT_EVT) bt_hci_event(&c->hci, p, n);
     return 1;
@@ -213,6 +218,117 @@ static int hci_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
     if (h->waiting && after(now, c->deadline_us) && c->polls >= MIN_POLLS)
         fail(c, BT_E_HCI_TIMEOUT, h->opcode);
     return r == 1 ? U_MORE : U_WAIT;
+}
+
+// ---- link mode: chunked ring I/O for the host in the lease ----
+
+static uint32_t round4(uint32_t n) { return (n + 3u) & ~3u; }
+
+static int ack_irq(BtCtl *c, RadioSvc *svc) {
+    if (!svc->bt_irq) return 0;
+    uint32_t v = 0;
+    svc->bt_irq = false;
+    (void)c;
+    BT_DIAG(c->irq_wakes++;)
+    int r = radio_bp_read32(svc->bus, BT_REG_SDIO_INT, &v);
+    if (r >= 0 && (v & BT_SDIO_INT_FC)) r = radio_bp_write32(svc->bus, BT_REG_SDIO_INT, BT_SDIO_INT_FC);
+    return r < 0 ? r : 1;
+}
+
+// At most one chunk of bus work per call: a write, a read, or a look at the receive ring.
+static int link_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
+    BtLink *l = c->link;
+    RadioBus *b = svc->bus;
+    int r;
+    if (l->readies != c->readies) {
+        bt_host_init(l->host, &l->ops, l->scan, c->hci.info.acl_len, c->hci.info.acl_num);
+        l->readies = c->readies;
+        l->rx_len = l->tx_total = 0;
+    }
+    if (!l->tx_total && bt_host_tx_due(l->host)) {
+        uint8_t type = 0;
+        uint16_t n = bt_host_tx(l->host, l->tx + BT_RING_REC_HDR, BT_LINK_REC - BT_RING_REC_HDR, &type);
+        if (n) {
+            l->tx[0] = (uint8_t)n;
+            l->tx[1] = (uint8_t)(n >> 8);
+            l->tx[2] = 0;
+            l->tx[3] = type;
+            memset(l->tx + BT_RING_REC_HDR + n, 0, round4(n) - n);
+            l->tx_total = BT_RING_REC_HDR + round4(n);
+            l->tx_done = 0;
+        }
+    }
+    if (l->tx_total) {
+        if (l->tx_done == 0) {
+            r = bt_ring_tx_room(&c->ring, b, l->tx_total);
+            if (r <= 0) goto rx;   // full: the controller drains it; receive meanwhile
+        }
+        uint32_t k = l->tx_total - l->tx_done < BT_LINK_CHUNK ? l->tx_total - l->tx_done : BT_LINK_CHUNK;
+        r = bt_ring_tx_part(&c->ring, b, l->tx_done, l->tx + l->tx_done, k);
+        if (r < 0) return r;
+        l->chunks++;
+        l->tx_done += k;
+        if (l->tx_done < l->tx_total) return 1;
+        r = bt_ring_tx_publish(&c->ring, b, l->tx_total);
+        if (r < 0) return r;
+        l->tx_recs++;
+        uint16_t n = (uint16_t)(l->tx[0] | (l->tx[1] << 8));
+        snoop(c, 0, l->tx[3], l->tx + BT_RING_REC_HDR, n, now);
+        l->tx_total = 0;
+        return 1;
+    }
+rx:
+    if (!l->rx_len) {
+        r = ack_irq(c, svc);
+        if (r < 0) return r;
+        if (!r && !c->rx_pending && (int32_t)(now - c->next_check_us) < 0) return 0;
+        r = bt_ring_rx_peek(&c->ring, b, l->rx);
+        c->rx_pending = r == 1;
+        c->next_check_us = now + (l->host->connected ? RX_POLL_US : RX_BACKSTOP_US);
+        if (r != 1) return r;
+        uint32_t len = (uint32_t)l->rx[0] | ((uint32_t)l->rx[1] << 8) | ((uint32_t)l->rx[2] << 16);
+        if (BT_RING_REC_HDR + round4(len) > BT_LINK_REC || len == 0) {
+            l->rx_drops++;
+            return bt_ring_rx_skip(&c->ring, b, len);
+        }
+        l->rx_type = l->rx[3];
+        l->rx_len = len;
+        l->rx_got = 0;
+        return 1;
+    }
+    uint32_t want = round4(l->rx_len), k = want - l->rx_got < BT_LINK_CHUNK ? want - l->rx_got : BT_LINK_CHUNK;
+    r = bt_ring_rx_part(&c->ring, b, l->rx_got, l->rx + BT_RING_REC_HDR + l->rx_got, k);
+    if (r < 0) return r;
+    l->chunks++;
+    l->rx_got += k;
+    if (l->rx_got < want) return 1;
+    r = bt_ring_rx_skip(&c->ring, b, l->rx_len);
+    if (r < 0) return r;
+    uint16_t n = (uint16_t)l->rx_len;
+    l->rx_len = 0;
+    l->rx_recs++;
+    c->rx_pending = true;   // more may be queued behind it
+    bt_host_rx(l->host, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
+    snoop(c, 1, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
+    return 1;
+}
+
+void bt_ctl_attach(BtCtl *c, BtLink *l) {
+    l->readies = (uint16_t)(c->readies - 1u);   // the host starts at the next READY pass
+    l->rx_len = l->tx_total = 0;
+    c->link = l;
+}
+
+bool bt_ctl_busy(const BtCtl *c) {
+    const BtLink *l = c->link;
+    return c->rehci || (l && c->state == BT_STATE_READY &&
+                        (l->rx_len || l->tx_total || l->readies != c->readies || bt_host_tx_due(l->host)));
+}
+
+void bt_ctl_detach(BtCtl *c) {
+    if (!c->link) return;
+    c->link = NULL;
+    if (c->state == BT_STATE_READY) c->rehci = true;
 }
 
 // ---- bring-up ----
@@ -368,7 +484,21 @@ void bt_ctl_poll(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms
         !radio_ioctl_idle(svc) || !radio_pkt_free(svc) || radio_svc_pause_running(svc))
         return;
     uint32_t t0 = now_of(b);
-    if (c->state == BT_STATE_READY) {
+    if (c->state == BT_STATE_READY && c->rehci) {
+        c->rehci = false;
+        c->state = BT_STATE_BOOTING;
+        go(c, BT_STEP_HCI, t0);
+        bt_hci_start(&c->hci, mac);
+        c->next_check_us = t0;
+    } else if (c->state == BT_STATE_READY && c->link) {
+        BtLink *l = c->link;
+        if (!l->tx_total && !l->rx_len && !svc->bt_irq && !c->rx_pending && !after(t0, c->next_check_us) &&
+            (l->readies == c->readies && !bt_host_tx_due(l->host)))
+            return;
+        BT_DIAG(c->slices++;)
+        int r = link_unit(c, svc, t0);
+        if (r < 0 && r != RADIO_ERR_FRAME) c->bus_errors++;
+    } else if (c->state == BT_STATE_READY) {
         // Steady state: drain what the controller sends. Nothing is sent in Phase 1.
         if (!svc->bt_irq && !c->rx_pending && !after(t0, c->next_check_us)) return;
         BT_DIAG(c->slices++;)

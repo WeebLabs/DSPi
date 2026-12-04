@@ -1,0 +1,285 @@
+/*
+ * bt_avdtp.c: AVDTP acceptor of the Bluetooth host (see bt_host.h): one SBC sink endpoint,
+ * stream signalling, and media packet statistics (no playout yet).
+ * Protocol: AVDTP 1.3 and A2DP 1.3; research_bluetooth.md 5 and 6.
+ */
+#include "bt_host.h"
+#include "sbc_dec.h"
+
+#include <string.h>
+
+enum { SIG_DISCOVER = 0x01, SIG_GET_CAPS, SIG_SET_CONFIG, SIG_GET_CONFIG, SIG_RECONFIG, SIG_OPEN, SIG_START,
+       SIG_CLOSE, SIG_SUSPEND, SIG_ABORT, SIG_SECURITY, SIG_GET_ALL_CAPS, SIG_DELAY_REPORT };
+enum { MSG_CMD = 0, MSG_GEN_REJECT, MSG_ACCEPT, MSG_REJECT };
+enum { E_BAD_ACP_SEID = 0x12, E_SEP_IN_USE = 0x13, E_UNSUPPORTED_CONFIG = 0x29, E_BAD_STATE = 0x31 };
+#define SEID          1u
+#define CAT_TRANSPORT 0x01u
+#define CAT_CODEC     0x07u
+#define PROOF_US      1000000u
+#define RELOCK_US     5000000u
+
+static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0xFF, 0xFF, 2, BT_SBC_MAX_BITPOOL };
+static const uint16_t k_hyp_ms[BT_HYP] = { 20, 40, 60, 100, 150, 200, 300 };
+static const uint16_t k_gap_ms[BT_GAP_BINS - 1] = { 10, 20, 50, 100, 200 };
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static bool one_bit(uint8_t v) { return v && !(v & (v - 1u)); }
+
+static void rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, const uint8_t *d, uint16_t n) {
+    if (!h->av.sig) return;
+    uint8_t *p = bt_l2_alloc(h, h->ch[h->av.sig - 1u].rcid, (uint16_t)(2u + n));
+    if (!p) return;
+    p[0] = (uint8_t)(label << 4 | msg);
+    p[1] = sig;
+    if (n) memcpy(p + 2, d, n);
+    bt_l2_commit(h, (uint16_t)(2u + n));
+    if (msg != MSG_ACCEPT) {
+        h->n[BT_N_AV_REJECTS]++;
+        h->err = BT_HE_AVDTP;
+        h->err_status = sig;
+    }
+}
+
+static void reject1(BtHost *h, uint8_t label, uint8_t sig, uint8_t a, uint8_t b, bool two) {
+    uint8_t d[2] = { a, b };
+    rsp(h, label, sig, MSG_REJECT, two ? d : d + 1, two ? 2u : 1u);
+}
+
+// SBC information element: one choice in every field, bitpools within what we offered.
+static bool sbc_ok(const uint8_t *s) {
+    return one_bit(s[0] & 0xF0u) && one_bit(s[0] & 0x0Fu) && one_bit(s[1] & 0xF0u) && one_bit(s[1] & 0x0Cu) &&
+           one_bit(s[1] & 0x03u) && s[2] >= 2u && s[3] <= BT_SBC_MAX_BITPOOL && s[2] <= s[3];
+}
+
+static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat) {
+    *cat = 0;
+    if (n < 2 || (d[0] >> 2) != SEID) return E_BAD_ACP_SEID;
+    if (h->av.state != BT_AV_IDLE) return E_SEP_IN_USE;
+    const uint8_t *sbc = NULL;
+    for (uint16_t o = 2; o + 2u <= n; o = (uint16_t)(o + 2u + d[o + 1])) {
+        if (o + 2u + d[o + 1] > n) return E_UNSUPPORTED_CONFIG;
+        if (d[o] == CAT_CODEC) {
+            *cat = CAT_CODEC;
+            if (d[o + 1] != 6 || d[o + 2] != 0x00 || d[o + 3] != 0x00 || !sbc_ok(d + o + 4)) return E_UNSUPPORTED_CONFIG;
+            sbc = d + o + 4;
+        } else if (d[o] != CAT_TRANSPORT) {
+            *cat = d[o];
+            return E_UNSUPPORTED_CONFIG;
+        }
+    }
+    if (!sbc) return E_UNSUPPORTED_CONFIG;
+    h->av.int_seid = (uint8_t)(d[1] >> 2);
+    memcpy(h->av.sbc, sbc, 4);
+    h->av.state = BT_AV_CONFIGURED;
+    return 0;
+}
+
+static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
+    if (n < 2) return;
+    uint8_t label = p[0] >> 4, type = (uint8_t)((p[0] >> 2) & 3u), msg = p[0] & 3u, sig = p[1] & 0x3Fu;
+    if (msg != MSG_CMD) return;   // we send no commands, so answers are not ours
+    h->n[BT_N_AV_SIGNALS]++;
+    if (type != 0) {   // fragmented commands: nothing this endpoint takes is that long
+        rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
+        return;
+    }
+    const uint8_t *d = p + 2;
+    uint16_t dn = (uint16_t)(n - 2u);
+    bool seid_ok = dn >= 1 && (d[0] >> 2) == SEID;
+    uint8_t st = h->av.state, e, cat;
+    switch (sig) {
+    case SIG_DISCOVER: {
+        uint8_t info[2] = { (uint8_t)(SEID << 2 | (st != BT_AV_IDLE ? 2u : 0u)), 0x08 };   // audio, sink
+        rsp(h, label, sig, MSG_ACCEPT, info, 2);
+        break;
+    }
+    case SIG_GET_CAPS:
+    case SIG_GET_ALL_CAPS:
+        if (seid_ok) rsp(h, label, sig, MSG_ACCEPT, k_caps, sizeof k_caps);
+        else reject1(h, label, sig, 0, E_BAD_ACP_SEID, false);
+        break;
+    case SIG_SET_CONFIG:
+        e = set_config(h, d, dn, &cat);
+        if (e) reject1(h, label, sig, cat, e, true);
+        else rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+        break;
+    case SIG_GET_CONFIG:
+        if (seid_ok && st != BT_AV_IDLE) {
+            uint8_t c[10];
+            memcpy(c, k_caps, 6);
+            memcpy(c + 6, h->av.sbc, 4);
+            rsp(h, label, sig, MSG_ACCEPT, c, sizeof c);
+        } else {
+            reject1(h, label, sig, 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, false);
+        }
+        break;
+    case SIG_RECONFIG:
+        reject1(h, label, sig, CAT_CODEC, seid_ok ? E_UNSUPPORTED_CONFIG : E_BAD_ACP_SEID, true);
+        break;
+    case SIG_OPEN:
+        if (seid_ok && st == BT_AV_CONFIGURED) {
+            h->av.state = BT_AV_OPEN;
+            rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+        } else {
+            reject1(h, label, sig, 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, false);
+        }
+        break;
+    case SIG_START:
+        if (seid_ok && st == BT_AV_OPEN && h->av.media) {
+            h->av.state = BT_AV_STREAMING;
+            h->av.timed = false;
+            h->av.last_us = 0;
+            h->av.proof_us = h->now_us - PROOF_US;
+            h->av.hyp_prev = 0;
+            h->ms.starts++;
+            rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+        } else {
+            reject1(h, label, sig, dn ? d[0] : 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, true);
+        }
+        break;
+    case SIG_SUSPEND:
+        if (seid_ok && st == BT_AV_STREAMING) {
+            h->av.state = BT_AV_OPEN;
+            rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+        } else {
+            reject1(h, label, sig, dn ? d[0] : 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, true);
+        }
+        break;
+    case SIG_CLOSE:
+        if (seid_ok && (st == BT_AV_OPEN || st == BT_AV_STREAMING)) {
+            h->av.state = BT_AV_IDLE;   // the peer then releases the media channel
+            rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+        } else {
+            reject1(h, label, sig, 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, false);
+        }
+        break;
+    case SIG_ABORT:
+        h->av.state = BT_AV_IDLE;
+        rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+        break;
+    default:   // security control, delay report (not offered) and anything newer
+        rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
+        break;
+    }
+}
+
+static uint32_t rate_of(uint8_t f) {
+    return f & 0x80u ? 16000u : f & 0x40u ? 32000u : f & 0x20u ? 44100u : 48000u;
+}
+
+static void timing(BtHost *h, uint32_t ts) {
+    BtAvdtp *a = &h->av;
+    BtMediaStats *m = &h->ms;
+    uint32_t now = h->now_us;
+    if (a->last_us) {
+        uint32_t gap = now - a->last_us;
+        unsigned b = 0;
+        while (b < BT_GAP_BINS - 1u && gap >= k_gap_ms[b] * 1000u) b++;
+        m->hist[b]++;
+        if (gap > m->max_gap_us) m->max_gap_us = gap;
+    }
+    a->last_us = now ? now : 1u;
+    if (!a->timed) {
+        a->timed = true;
+        a->ts0 = ts;
+        a->t0_us = now;
+        a->rate = rate_of(a->sbc[0]);
+        a->late_min = 0;
+        return;
+    }
+    // Lateness against the earliest-arrival line of RTP time; each depth judged per packet.
+    uint32_t media_us = (uint32_t)((uint64_t)(ts - a->ts0) * 1000000u / a->rate);
+    int32_t l = (int32_t)((now - a->t0_us) - media_us);
+    if (l < a->late_min) a->late_min = l;
+    int64_t dl = (int64_t)l - a->late_min;
+    if (dl > (int64_t)RELOCK_US) {   // a timestamp jump, not lateness: start a new line
+        a->timed = false;
+        return;
+    }
+    uint32_t late = (uint32_t)dl;
+    if (late > m->worst_late_us) m->worst_late_us = late;
+    for (unsigned i = 0; i < BT_HYP; i++) {
+        uint8_t bit = (uint8_t)(1u << i);
+        if (late > k_hyp_ms[i] * 1000u) {
+            m->hyp_miss[i]++;
+            if (!(a->hyp_prev & bit)) m->hyp_ev[i]++;
+            a->hyp_prev |= bit;
+        } else {
+            a->hyp_prev &= (uint8_t)~bit;
+        }
+    }
+}
+
+static void media(BtHost *h, const uint8_t *p, uint16_t n) {
+    BtAvdtp *a = &h->av;
+    BtMediaStats *m = &h->ms;
+    m->packets++;
+    m->bytes += n;
+    if (!m->smallest || n < m->smallest) m->smallest = n;
+    if (n > m->largest) m->largest = n;
+    uint16_t hl = (uint16_t)(12u + 4u * (p[0] & 0x0Fu));
+    if (n < 13 || (p[0] & 0xC0u) != 0x80u || n < hl + 1u) {
+        m->frame_errs++;
+        return;
+    }
+    if (p[0] & 0x10u) {   // RTP header extension
+        if (n < hl + 4u) return;
+        hl = (uint16_t)(hl + 4u + 4u * be16(p + hl + 2));
+        if (n < hl + 1u) {
+            m->frame_errs++;
+            return;
+        }
+    }
+    uint16_t seq = be16(p + 2);
+    if (a->seq_ok) {
+        int16_t d = (int16_t)(seq - (uint16_t)(a->seq + 1u));
+        if (d < 0) {
+            m->reorder++;
+            return;
+        }
+        m->gaps += (uint16_t)d;
+    }
+    a->seq = seq;
+    a->seq_ok = true;
+    if (a->state == BT_AV_STREAMING) timing(h, be32(p + 4));
+    // SBC payload: a count of frames, then the frames, all with the stream's one header.
+    const uint8_t *f = p + hl + 1;
+    uint16_t fn = (uint16_t)(n - hl - 1u), cnt = p[hl] & 0x0Fu;
+    SbcHdr sh;
+    int len = sbc_parse_header(f, fn, &sh);
+    if (len <= 0 || (uint32_t)len * cnt != fn) {
+        m->frame_errs++;
+        return;
+    }
+    m->frames += cnt;
+    memcpy(m->last_hdr, f + 1, 3);
+    if (a->state == BT_AV_STREAMING && h->ops.media_frame && h->now_us - a->proof_us >= PROOF_US) {
+        a->proof_us = h->now_us;
+        h->ops.media_frame(h->ops.ctx, f, (uint16_t)len);
+    }
+}
+
+void bt_av_open(BtHost *h, uint8_t idx) {
+    if (h->ch[idx].role == BT_ROLE_AV_SIG) h->av.sig = (uint8_t)(idx + 1u);
+    else h->av.media = (uint8_t)(idx + 1u);
+    if (h->ch[idx].role == BT_ROLE_AV_MEDIA) h->av.seq_ok = false;
+}
+
+void bt_av_closed(BtHost *h, uint8_t idx) {
+    if (h->av.sig == idx + 1u) {
+        uint8_t m = h->av.media;
+        bt_av_reset(h);
+        if (m) bt_l2_disconnect(h, (uint8_t)(m - 1u));
+    } else if (h->av.media == idx + 1u) {
+        h->av.media = 0;
+        if (h->av.state == BT_AV_STREAMING || h->av.state == BT_AV_OPEN) h->av.state = BT_AV_IDLE;
+    }
+}
+
+void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n) {
+    if (h->av.sig == idx + 1u) signal(h, p, n);
+    else if (h->av.media == idx + 1u) media(h, p, n);
+}
+
+void bt_av_reset(BtHost *h) { memset(&h->av, 0, sizeof h->av); }

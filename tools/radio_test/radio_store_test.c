@@ -35,7 +35,8 @@ static void test_layout(void) {
     CHECK(sizeof(RadioStoreRec) == 384, "record is 384 bytes");
     CHECK(offsetof(RadioStoreRec, wifi) == 12 && offsetof(RadioStoreRec, country) == 112 &&
           offsetof(RadioStoreRec, bonds) == 132 && offsetof(RadioStoreRec, ctrl_port) == 340 &&
-          offsetof(RadioStoreRec, airplay) == 342 && offsetof(RadioStoreRec, reserved) == 343,
+          offsetof(RadioStoreRec, airplay) == 342 && offsetof(RadioStoreRec, bt_cfg) == 343 &&
+          offsetof(RadioStoreRec, reserved) == 344,
           "v1 field offsets");
     RadioStoreRec r;
     radio_store_defaults(&r);
@@ -153,6 +154,9 @@ static void test_factory_forget(void) {
     CHECK(!radio_store_factory(&a), "D2: a second reset changes nothing");
     a.airplay = 1;
     CHECK(radio_store_factory(&a) && a.airplay == 0, "D2: AirPlay off");
+    a.bt_cfg = 0x07;
+    CHECK(radio_store_factory(&a) && a.bt_cfg == 0 && memcmp(a.bonds, r.bonds, sizeof r.bonds) == 0,
+          "D2: Bluetooth audio off, bonds kept");
     RadioStoreRec b = r;
     radio_store_forget(&b, false);
     CHECK(b.wifi.ssid_len == 0 && b.wifi.key_len == 0 && b.wifi.key[0] == 0 && memcmp(b.country, "GB", 2) == 0 &&

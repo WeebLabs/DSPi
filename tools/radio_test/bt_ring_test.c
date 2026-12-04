@@ -259,6 +259,53 @@ static void test_contract(void) {
     CHECK(F.violations == 1, "write into the B2H ring flagged");
 }
 
+// Chunked I/O (bt_ctl.c link mode): a 1,021 B ACL record read and written 128 B at a time.
+static void test_chunked(void) {
+    fresh();
+    static uint8_t pkt[1100], got[1100], rec[1100];
+    uint8_t hdr[4];
+    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 0, "chunked: empty");
+    preset(0, 3500);   // the record wraps
+    fill(pkt, 1021, 9);
+    fake_bt_queue(&F, BT_PKT_ACL, pkt, 1021);
+    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 1 && hdr[3] == BT_PKT_ACL && (hdr[0] | hdr[1] << 8) == 1021, "peek");
+    uint32_t want = 1024, off = 0;
+    while (off < want) {
+        uint32_t k = want - off < 128 ? want - off : 128;
+        CHECK(bt_ring_rx_part(&R, &B, off, got + off, k) == RADIO_OK, "part at %u", off);
+        CHECK(R.b2h_out == 3500, "read index unmoved until the skip");
+        off += k;
+    }
+    CHECK(memcmp(got, pkt, 1021) == 0, "payload intact across the wrap");
+    CHECK(bt_ring_rx_skip(&R, &B, 1021) == RADIO_OK && R.b2h_out == (3500 + 4 + 1024) % 4096 &&
+          ram32(0x200C) == R.b2h_out, "skip publishes the read index");
+    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 0, "empty again");
+    // Transmit: header and 1,021 B staged, written in parts, then published.
+    preset(3800, 0);
+    rec[0] = (uint8_t)(1021 & 0xFF);
+    rec[1] = (uint8_t)(1021 >> 8);
+    rec[2] = 0;
+    rec[3] = BT_PKT_ACL;
+    fill(rec + 4, 1021, 11);
+    memset(rec + 4 + 1021, 0, 3);
+    uint32_t total = 4 + 1024;
+    CHECK(bt_ring_tx_room(&R, &B, total) == 1, "room");
+    for (off = 0; off < total; off += 128) {
+        uint32_t k = total - off < 128 ? total - off : 128;
+        CHECK(bt_ring_tx_part(&R, &B, off, rec + off, k) == RADIO_OK, "tx part");
+        CHECK(ram32(0x2000) == 3800, "write index unmoved until publish");
+    }
+    CHECK(bt_ring_tx_publish(&R, &B, total) == RADIO_OK && R.h2b_in == (3800 + total) % 4096 &&
+          ram32(0x2000) == R.h2b_in, "published");
+    bool same = true;
+    for (uint32_t i = 0; i < total; i++) same &= F.ram[BASE + BT_RING_H2B + (3800 + i) % 4096] == rec[i];
+    CHECK(same, "record in the ring across the wrap");
+    // Full: the controller has not read; a second record does not fit.
+    set_ram32(0x2004, 3800);
+    R.h2b_in = (uint16_t)((3800 + 3100) % 4096);
+    CHECK(bt_ring_tx_room(&R, &B, total) == 0, "no room");
+}
+
 int main(void) {
     test_index_math();
     test_send_wrap();
@@ -267,6 +314,7 @@ int main(void) {
     test_ring_full_b2h();
     test_host_ctrl();
     test_contract();
+    test_chunked();
     fake_free(&F);
     return test_summary("bt_ring_test");
 }

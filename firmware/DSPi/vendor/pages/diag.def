@@ -108,3 +108,9 @@ VC_CMD(0x7A, RADIO_RSA_BENCH, diag_radio_rsa_get, diag_radio_rsa_set,
 VC_CMD(0x7B, RADIO_PATH_PROF, diag_radio_prof_get, diag_radio_prof_set,
        NONE, 52, 1, 1, 0, 0, "GET u32 large frames; u16 last and worst us for the checks and checksums, the datagram hook, the whole frame; u8 mode, 0; u16 0; u16 AES bench: worst unit first in its step us, worst later unit us, worst packet-boundary work us, steps past 100 us; u16 mDNS last and worst us, mDNS length at the worst, TCP worst us, TCP length at the worst, AirPlay datagram worst us, AirPlay step worst us with no stream playing, and while one plays; u8 path tags of the worst wireless pass (1 mDNS, 2 TCP, 4 AirPlay datagram, 8 large frame), power-save query state (1 asked, 2 read, 3 failed); u16 0; i32 power-save mode read back. SET u8 mode (1 byte-wise checksum, 2 byte-wise sink sum, 4 AES estimate without the boundary work, 8 one-block AES units; 16 asks the radio for its power-save mode): clears the frame times; the AES fields restart with each RADIO_RSA_BENCH run")
 #endif
+
+#ifdef DSPI_RADIO_BENCH
+// SBC decode timing (sbc_bench.c, bluetooth_audio_subplan.md stage 1): 44.1 kHz joint stereo, 8 x 16, bitpool 53.
+VC_CMD(0x7C, RADIO_SBC_BENCH, diag_radio_sbc_get, diag_radio_sbc_set,
+       NONE, 32, 1, 1, 0, 0, "SET u8 passes over the 24 bench frames (0 means 1) starts the decode as a background job, one SBC block per unit and steps capped at 100 us. GET u8 state (0 idle, 1 running, 2 done), PCM checksum matched the host decode on every pass, passes asked, passes done; u32 frames, CPU us inside units, steps, wall us; u16 fastest frame us, slowest frame us, worst block us, worst step us; u32 checksum of the last pass")
+#endif

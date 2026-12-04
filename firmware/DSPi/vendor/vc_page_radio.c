@@ -6,6 +6,7 @@
 #include "notify.h"
 #include "radio/ctrl_radio.h"
 #include "radio/net_mdns.h"
+#include "bt_audio.h"
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 _Static_assert(AIRPLAY_STATUS_LEN == 92u, "RADIO.AIRPLAY_STATUS length");
@@ -341,6 +342,25 @@ static VcResult radio_restart_set(VcCtx *c) {
     (void)c;
     wireless_restart(false);
     return VC_OK;
+}
+
+static VcResult radio_bt_audio_status_get(VcCtx *c) {
+    bt_audio_status(c->out);
+    return VC_OK;
+}
+
+static VcResult radio_bt_config_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    uint16_t q = wireless_bt_pending();
+    vc_out_u8(c, 0, r ? r->bt_cfg : 0);
+    vc_out_u8(c, 1, (uint8_t)(((q & 0x100u) ? 1u : 0u) | ((q & 0x200u) ? 2u : 0u)));
+    vc_out_u8(c, 2, (uint8_t)q);
+    return VC_OK;
+}
+
+static VcResult radio_bt_config_set(VcCtx *c) {
+    if (c->in[0] & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
+    return (VcResult)wireless_bt_set(c->in[0]);
 }
 
 #define VC_PAGE_DEF "pages/radio.def"

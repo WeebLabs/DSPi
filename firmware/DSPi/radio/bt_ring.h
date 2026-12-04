@@ -62,4 +62,18 @@ int bt_ring_send(BtRing *r, RadioBus *b, uint8_t type, const uint8_t *pkt, uint1
 // empty, or a negative error. A record over cap is skipped and counted in drops.
 int bt_ring_recv(BtRing *r, RadioBus *b, uint8_t *buf, uint16_t cap, uint8_t *type, uint16_t *n);
 
+// Chunked record I/O for records too long for one pass (bt_ctl.c link mode). The read index
+// moves only in bt_ring_rx_skip() and the write index only in bt_ring_tx_publish(), so a record
+// abandoned half way is simply read again, or overwritten, by whoever comes next.
+// Header of the record at the read index into hdr: 1 when one is there, 0 when empty.
+int bt_ring_rx_peek(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]);
+// n payload bytes from payload offset off of that record (both multiples of 4).
+int bt_ring_rx_part(BtRing *r, RadioBus *b, uint32_t off, uint8_t *dst, uint32_t n);
+int bt_ring_rx_skip(BtRing *r, RadioBus *b, uint32_t len);   // len: the payload length
+// 1 when total record bytes fit the host-to-Bluetooth ring now, else 0.
+int bt_ring_tx_room(BtRing *r, RadioBus *b, uint32_t total);
+// n record bytes (header included, multiple of 4) at record offset off.
+int bt_ring_tx_part(BtRing *r, RadioBus *b, uint32_t off, const uint8_t *src, uint32_t n);
+int bt_ring_tx_publish(BtRing *r, RadioBus *b, uint32_t total);
+
 #endif // BT_RING_H

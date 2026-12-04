@@ -231,7 +231,8 @@ if (DSPI_RADIO)
     set(RADIO_SOURCES radio/radio_bus.c radio/radio_sdpcm.c radio/radio_svc.c radio/radio_boot.c
                       radio/bt_ring.c radio/bt_hci.c radio/bt_ctl.c radio/wifi_join.c radio/wifi_scan.c radio/radio_store.c
                       radio/net_ip.c radio/net_tcp.c radio/net_dhcp.c radio/net_mdns.c radio/ctrl_wire.c radio/ctrl_radio.c
-                      radio/radio_pio_bus.c radio/radio_port.c wireless.c vendor/vc_page_radio.c)
+                      radio/radio_pio_bus.c radio/radio_port.c radio/sbc_dec.c radio/bt_host.c radio/bt_l2cap.c
+                      radio/bt_sdp.c radio/bt_avdtp.c wireless.c bt_audio.c vendor/vc_page_radio.c)
     target_sources(DSPi PRIVATE ${RADIO_SOURCES} radio/radio_blob.S ${RADIO_BLOBS})
     set_source_files_properties(radio/radio_blob.S PROPERTIES
         COMPILE_OPTIONS "-Wa,-I${RADIO_BLOB_DIR}" OBJECT_DEPENDS "${RADIO_BLOBS}")
@@ -260,7 +261,7 @@ if (DSPI_RADIO)
     endif()
     if (DSPI_RADIO_BENCH)
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_BENCH=1)
-        target_sources(DSPi PRIVATE radio/bt_snoop.c usb_health.c)
+        target_sources(DSPi PRIVATE radio/bt_snoop.c usb_health.c sbc_bench.c)
         if (AIRPLAY_KEY_H)
             target_sources(DSPi PRIVATE airplay_bench.c)
         endif()

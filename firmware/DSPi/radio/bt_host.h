@@ -1,0 +1,147 @@
+/*
+ * bt_host.h: Bluetooth Classic host above bt_ctl.c (SDK-free, no bus, no clock of its own):
+ * HCI events and commands, one ACL link, L2CAP basic mode, SDP server, AVDTP SBC sink.
+ * Everything here lives in a lease; packets in through bt_host_rx(), out through bt_host_tx().
+ * Design: current_architecture.md "Bluetooth audio"; plan: wifi_bluetooth/bluetooth_audio_subplan.md.
+ */
+#ifndef BT_HOST_H
+#define BT_HOST_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define BT_ACL_HDR          4u
+#define BT_L2_HDR           4u
+#define BT_CMDQ_BYTES       192u
+#define BT_ACLQ_BYTES       1200u    // one full-size ACL packet plus signalling replies
+#define BT_ACL_CREDITS_MAX  3u       // decision B5: never more than three ACL packets out
+#define BT_L2_CHANS         5u
+#define BT_L2_REASM         1024u    // one L2CAP PDU of up to BT_L2_MTU_MEDIA, header included
+#define BT_L2_MTU_SIG       672u     // SDP and AVDTP signalling
+#define BT_L2_MTU_MEDIA     1000u
+#define BT_SDP_SCRATCH      512u     // a whole SDP reply, before continuation slicing
+#define BT_GAP_BINS         6u       // arrival gaps: under 10, 20, 50, 100, 200 ms, and longer
+#define BT_HYP              7u       // hypothetical depths: 20, 40, 60, 100, 150, 200, 300 ms
+#define BT_SBC_MAX_BITPOOL  53u
+
+#define BT_PSM_SDP          0x0001u
+#define BT_PSM_AVDTP        0x0019u
+
+// Host states and errors. Values reach hosts (RADIO.BT_AUDIO_STATUS): append only.
+enum { BT_HOST_IDLE = 0, BT_HOST_CONFIG, BT_HOST_READY };
+enum { BT_HE_NONE = 0, BT_HE_CMD, BT_HE_KEY_SIZE, BT_HE_SECURITY, BT_HE_PAIRING, BT_HE_QUEUE, BT_HE_L2CAP,
+       BT_HE_AVDTP };
+// AVDTP stream states (RADIO.BT_AUDIO_STATUS). Append only.
+enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
+// Scan enable bits, as Write_Scan_Enable takes them.
+#define BT_SCAN_INQUIRY     0x01u    // discoverable
+#define BT_SCAN_PAGE        0x02u    // connectable
+
+typedef struct {
+    // Bond store (radio record). find copies the key and returns true; new records a fresh one.
+    bool (*bond_find)(void *ctx, const uint8_t addr[6], uint8_t key[16]);
+    void (*bond_new)(void *ctx, const uint8_t addr[6], const uint8_t key[16], uint8_t type);
+    void (*name)(char out[32]);
+    // Once a second while streaming: the first SBC frame of a media packet (decode proof).
+    void (*media_frame)(void *ctx, const uint8_t *frame, uint16_t n);
+    void *ctx;
+    uint16_t did_product, did_version;   // Device ID record
+} BtHostOps;
+
+typedef struct {
+    uint16_t lcid, rcid, psm, rmtu;   // rmtu: largest SDU the peer takes
+    uint8_t  state;                   // BT_CH_*
+    uint8_t  cfg;                     // BT_CFG_* bits
+    uint8_t  ident;                   // of the peer's Connection Request, while its reply waits
+    uint8_t  role;                    // BT_ROLE_*
+} BtL2Chan;
+enum { BT_CH_FREE = 0, BT_CH_SECURITY, BT_CH_CONFIG, BT_CH_OPEN };
+enum { BT_CFG_SENT = 1, BT_CFG_OURS_OK = 2, BT_CFG_THEIRS_OK = 4 };
+enum { BT_ROLE_NONE = 0, BT_ROLE_SDP, BT_ROLE_AV_SIG, BT_ROLE_AV_MEDIA };
+
+// Counters (RADIO.BT_AUDIO_STATUS, by index). Append only.
+enum {
+    BT_N_EVENTS = 0, BT_N_ACL_IN, BT_N_ACL_OUT, BT_N_CMDS, BT_N_CMD_FAILS, BT_N_CONNS, BT_N_CONN_REJECTS,
+    BT_N_DISCONNECTS, BT_N_PAIRINGS, BT_N_KEY_FOUND, BT_N_KEY_MISSING, BT_N_PIN_REJECTS, BT_N_L2_CONNS,
+    BT_N_L2_REJECTS, BT_N_SDP_REQS, BT_N_AV_SIGNALS, BT_N_AV_REJECTS, BT_N_REASM_DROPS, BT_N_QUEUE_FULL,
+    BT_N_ACL_FRAGS_OUT, BT_N_COUNT
+};
+
+typedef struct {
+    uint32_t packets, bytes, gaps, frames, frame_errs;
+    uint32_t max_gap_us, worst_late_us;   // late: against the earliest-arrival line of RTP time
+    uint16_t reorder, smallest, largest, starts;
+    uint16_t hist[BT_GAP_BINS];
+    uint16_t hyp_miss[BT_HYP], hyp_ev[BT_HYP];   // packets later than each depth; runs of them
+    uint16_t proofs_ok, proofs_bad, proof_peak;  // decode proof; peak in PCM16 units
+    uint8_t  last_hdr[3];                        // SBC header bytes 1 to 3 of the newest frame
+} BtMediaStats;
+
+typedef struct {
+    uint8_t  state;          // BT_AV_*
+    uint8_t  int_seid;
+    uint8_t  sbc[4];         // configured SBC information element
+    uint8_t  sig, media;     // channel index + 1, 0 none
+    // media tracking
+    bool     seq_ok, timed;
+    uint16_t seq;
+    uint8_t  hyp_prev;       // bit per depth: the previous packet was late at that depth
+    uint32_t ts0, t0_us, last_us, proof_us, rate;
+    int32_t  late_min;
+} BtAvdtp;
+
+typedef struct {
+    BtHostOps ops;
+    uint8_t  state, step;    // BT_HOST_*, config script step
+    uint8_t  scan, scan_set; // wanted and last written Write_Scan_Enable (0xFF never)
+    bool     waiting;        // a command is out
+    uint8_t  cmd_credits, acl_credits, acl_credits_max;
+    uint16_t wait_op, acl_mtu;   // acl_mtu: largest ACL payload the controller takes
+    uint8_t  err;            // BT_HE_* of the last problem
+    uint8_t  err_status;     // HCI status or protocol detail behind it
+    uint16_t err_op;
+    // The one ACL link.
+    bool     connected, encrypted, auth_pending;
+    uint8_t  peer[6];        // least significant byte first, as HCI carries it
+    uint8_t  key_size, disc_reason;
+    uint16_t handle;
+    uint16_t cmdq_len, aclq_len, alloc_at;   // alloc_at: queue offset of the PDU being built
+    uint16_t n[BT_N_COUNT];
+    BtL2Chan ch[BT_L2_CHANS];
+    uint8_t  l2_ident;
+    uint16_t l2_next_cid;
+    uint16_t reasm_len, reasm_want;   // bytes held, whole PDU length (header included)
+    BtAvdtp  av;
+    BtMediaStats ms;
+    uint32_t now_us;         // arrival time of the packet being handled (bt_host_rx caller)
+    uint8_t  cmdq[BT_CMDQ_BYTES];
+    uint8_t  aclq[BT_ACLQ_BYTES];
+    uint8_t  reasm[BT_L2_REASM];
+    uint8_t  sdp[BT_SDP_SCRATCH];
+} BtHost;
+
+// Starts the configuration script. acl_len and acl_num as Read_Buffer_Size reported them.
+void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num);
+void bt_host_set_scan(BtHost *h, uint8_t scan);
+// One HCI packet from the controller (event or ACL), received at now_us.
+void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us);
+// Next packet the credits allow: copied to out (cap bytes), its HCI type in *type. 0 when none.
+uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type);
+bool bt_host_tx_due(const BtHost *h);
+
+// Internal, between the bt_*.c files of the host.
+bool bt_host_cmd(BtHost *h, uint16_t op, const uint8_t *p, uint8_t n);
+bool bt_host_secure(BtHost *h);   // true when the link is encrypted; else starts pairing
+uint8_t *bt_l2_alloc(BtHost *h, uint16_t cid, uint16_t n);   // payload space, NULL when full
+void bt_l2_commit(BtHost *h, uint16_t n);                    // n <= the allocated length
+void bt_l2_acl(BtHost *h, const uint8_t *p, uint16_t n);
+void bt_l2_reset(BtHost *h);
+void bt_l2_security(BtHost *h, bool ok);
+void bt_l2_disconnect(BtHost *h, uint8_t idx);
+void bt_sdp_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
+void bt_av_open(BtHost *h, uint8_t idx);
+void bt_av_closed(BtHost *h, uint8_t idx);
+void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
+void bt_av_reset(BtHost *h);
+
+#endif // BT_HOST_H
