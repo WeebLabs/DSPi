@@ -74,6 +74,8 @@ int wireless_pause_start(uint8_t fn, uint16_t hold_ms);
 uint8_t wireless_ctrl_enable_set(uint8_t bits);   // queues a ctrl_enable write (VcResult)
 void wireless_net_force(uint8_t what);           // dhcp_force(): 1 renew, 2 rebind, 3 expire
 const BtSnoop *wireless_bt_snoop(void);   // HCI capture since the last radio restart
+struct NetTcp;
+const struct NetTcp *wireless_tcp(void);   // the bench echo connection (DIAG.RADIO_TCP_STATUS)
 
 // wireless_poll() peaks by the phase in force at the call's start (DIAG.RADIO_POLL_PEAKS).
 enum { WPHASE_BT_BRINGUP = 0, WPHASE_WIFI_IDLE, WPHASE_CONNECTING, WPHASE_JOINED, WPHASE_SCAN, WPHASE_COUNT };

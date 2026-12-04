@@ -11,6 +11,9 @@
 #include "wirecap.h"
 #ifdef DSPI_RADIO_BENCH
 #include "wireless.h"
+#ifdef DSPI_RADIO_BENCH
+#include "radio/net_tcp.h"
+#endif
 #include "usb_health.h"
 #include "tusb.h"
 #endif
@@ -323,6 +326,22 @@ static VcResult diag_radio_net_renew_set(VcCtx *c) {
     wireless_net_force(c->in[0]);
     return VC_OK;
 }
+
+static VcResult diag_radio_tcp_get(VcCtx *c) {
+    const NetTcp *t = wireless_tcp();
+    const uint8_t b[4] = { t->state, t->flags, t->retries, t->why };
+    memcpy(c->out, b, sizeof b);
+    vc_out_u16(c, 4, t->lport);
+    vc_out_u16(c, 6, t->pport);
+    vc_out_u32(c, 8, t->pip);
+    vc_out_u16(c, 12, t->swnd);
+    vc_out_u16(c, 14, t->txl);
+    vc_out_u16(c, 16, t->rto_ms);
+    vc_out_u16(c, 18, t->mss);
+    memcpy(c->out + 20, &t->st, sizeof t->st);
+    return VC_OK;
+}
+_Static_assert(sizeof(NetTcpStats) == 24, "DIAG.RADIO_TCP_STATUS carries 12 counters");
 #endif
 
 #define VC_PAGE_DEF "pages/diag.def"

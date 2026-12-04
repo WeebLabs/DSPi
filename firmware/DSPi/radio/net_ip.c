@@ -11,6 +11,7 @@
 #define ETH_ARP    0x0806u
 #define IP_ICMP    1u
 #define IP_UDP     17u
+#define IP_TCP     6u
 #define ARP_LEN    28u
 #define IP_BCAST   0xFFFFFFFFu
 
@@ -118,6 +119,15 @@ int RADIO_UDP_RAM(net_udp_send)(NetIf *n, RadioSvc *s, const uint8_t *dmac, uint
     return radio_eth_send(s, (uint16_t)(NET_UDP_OFF + plen));
 }
 
+int net_ip_send(NetIf *n, RadioSvc *s, const uint8_t dmac[6], uint32_t dst, uint8_t proto, uint16_t l4len) {
+    uint8_t *eth = radio_eth_tx_buf(s);
+    if (!eth) return RADIO_ERR_BUSY;
+    if ((uint32_t)NET_ETH_HDR + NET_IP_HDR + l4len > RADIO_ETH_MAX) return RADIO_ERR_ARG;
+    ip_header(n, eth + NET_ETH_HDR, n->ip, dst, proto, (uint16_t)(NET_IP_HDR + l4len));
+    eth_header(n, eth, dmac, ETH_IPV4);
+    return radio_eth_send(s, (uint16_t)(NET_ETH_HDR + NET_IP_HDR + l4len));
+}
+
 int net_arp_request(NetIf *n, RadioSvc *s, uint32_t spa, uint32_t tpa) {
     uint8_t *eth = radio_eth_tx_buf(s);
     if (!eth) return RADIO_ERR_BUSY;
@@ -220,6 +230,7 @@ static bool RADIO_UDP_RAM(ip_rx)(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t h
     // Unconfigured, only a DHCP reply is wanted.
     if (cut) n->st.oversize++;
     else if (ip[9] == IP_ICMP && n->ip) return icmp_rx(n, s, eth, ihl, tot, src, dst);
+    else if (ip[9] == IP_TCP && n->ip && dst == n->ip && n->on_tcp) return n->on_tcp(n->tcp_ctx, n, s, eth, ihl, tot, src);
     return false;
 }
 

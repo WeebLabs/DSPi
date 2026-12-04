@@ -1607,6 +1607,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.USB_HEALTH` | 0xF0 | 0x74 | none | 52 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_CTRL_ENABLE` | 0xF0 | 0x75 | none | 1 | `DSPI_RADIO_BENCH`, USB only |  |
 | `DIAG.RADIO_POLL_PEAKS` | 0xF0 | 0x76 | none | 60 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_TCP_STATUS` | 0xF0 | 0x78 | none | 44 | `DSPI_RADIO_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

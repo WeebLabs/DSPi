@@ -40,6 +40,9 @@ typedef struct {
 } NetUdpRx;
 // Returns true when the datagram was taken (otherwise it counts as dropped).
 typedef bool (*NetUdpFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, const NetUdpRx *u);
+// A TCP segment to our address, complete in the buffer, header checksum already checked.
+typedef bool (*NetTcpFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, uint8_t *eth, uint16_t ihl,
+                         uint16_t tot, uint32_t src);
 // IPv4 multicast frames (destination MAC 01:00:5E), routed past net_eth_rx by radio_boot.c.
 typedef void (*NetEthFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
 
@@ -57,6 +60,8 @@ typedef struct NetIf {
     void    *udp_ctx;
     NetEthFn on_mcast;       // Phase 5 discovery: mDNS and IGMP
     void    *mcast_ctx;
+    NetTcpFn on_tcp;         // net_tcp.c; bound address only
+    void    *tcp_ctx;
 } NetIf;
 
 void net_init(NetIf *n, const uint8_t mac[6]);
@@ -83,6 +88,9 @@ static inline void net_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8);
 // UDP: payload already at eth + NET_UDP_OFF. dmac NULL is broadcast.
 int net_udp_send(NetIf *n, struct RadioSvc *s, const uint8_t *dmac, uint32_t src, uint32_t dst,
                  uint16_t sport, uint16_t dport, uint16_t plen);
+// IPv4 to a unicast peer: the protocol header and payload (l4len bytes) are already at
+// eth + 34. Fills the IP and Ethernet headers and queues the frame.
+int net_ip_send(NetIf *n, struct RadioSvc *s, const uint8_t dmac[6], uint32_t dst, uint8_t proto, uint16_t l4len);
 // ARP request from us: spa 0 is a probe, spa == tpa an announce. Broadcast.
 int net_arp_request(NetIf *n, struct RadioSvc *s, uint32_t spa, uint32_t tpa);
 

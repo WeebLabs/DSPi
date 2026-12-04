@@ -9,6 +9,7 @@
 #include "radio/radio_store.h"
 #include "radio/ctrl_radio.h"
 #include "radio/net_mdns.h"
+#include "radio/net_tcp.h"
 #include "config.h"
 #include "flash_storage.h"
 #include "notify.h"
@@ -33,6 +34,8 @@
 #define STAGE_TIMEOUT_US    10000000u // an uncommitted settings stage is wiped after this
 #define SCAN_HOLD_US        10000000u // finished scan results are dropped this long after the scan ends
 #define IDLE_POLL_US        1000u     // idle radio: timers are served this late at most
+#define TCP_TICK_US         1000u
+#define TCP_TICK_LATE_US    10000u    // past this a busy pass serves TCP timers too
 #define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
 #define LED_DEFER_MAX_US    100000u   // ...but never for longer than this
 
@@ -44,6 +47,8 @@ enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
 static RadioBoot s_radio;
 static NetMdns   s_mdns;
+static NetTcp    s_tcp;
+static uint32_t  s_tcp_tick;
 uint32_t         wireless_due_us;
 #ifdef DSPI_RADIO_BENCH
 uint32_t         wireless_passes;
@@ -184,6 +189,24 @@ static void join_apply(const RadioStoreRec *r, uint32_t now) {
     wifi_join_set(&s_radio.wifi, c, r ? r->wifi_enable != 0 : true, now);
 }
 
+#ifdef DSPI_RADIO_BENCH
+// Bench TCP echo on port 7 (tools/radio/tcp_echo_check.py): proves net_tcp.c on hardware.
+#define TCP_ECHO_PORT 7u
+static uint8_t s_echo_tx[1024];
+static bool echo_accept(void *ctx, uint32_t ip, uint16_t port) { (void)ctx, (void)ip, (void)port; return true; }
+static uint16_t echo_recv(void *ctx, NetTcp *t, const uint8_t *d, uint16_t n) { (void)ctx; return net_tcp_write(t, d, n); }
+static uint16_t echo_space(void *ctx) { (void)ctx; return net_tcp_tx_free(&s_tcp); }
+static void echo_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
+    (void)ctx, (void)why;
+    if (ev == TCP_EV_PEER_FIN) net_tcp_close(t);
+}
+static const NetTcpOps k_echo_ops = { echo_accept, echo_recv, echo_space, echo_event };
+static void tcp_echo_listen(void) {
+    net_tcp_listen(&s_tcp, 1, TCP_ECHO_PORT, &k_echo_ops, NULL, s_echo_tx, sizeof s_echo_tx);
+}
+const NetTcp *wireless_tcp(void) { return &s_tcp; }
+#endif
+
 void wireless_init(void) {
     radio_boot_init(&s_radio, &radio_pio_ops, NULL, radio_port_blobs());
 #ifdef DSPI_RADIO_BENCH
@@ -200,6 +223,10 @@ void wireless_init(void) {
     ctrl_radio_config(r);
     net_mdns_init(&s_mdns, &s_radio.net, k_mdns_txt);
     mdns_config();
+    net_tcp_init(&s_tcp, &s_radio.net);
+#ifdef DSPI_RADIO_BENCH
+    tcp_echo_listen();
+#endif
     radio_boot_restart(&s_radio, false);
 }
 
@@ -210,6 +237,7 @@ void wireless_restart(bool verify) {
     bt_snoop_clear(&s_snoop);
 #endif
     net_mdns_radio_reset(&s_mdns);
+    net_tcp_drop(&s_tcp);
     radio_boot_restart(&s_radio, verify);
 }
 
@@ -274,6 +302,29 @@ static void store_notify(void) {
     notify_push_radio(0, w->state, w->reason);
 }
 
+// TCP timers and window updates, each millisecond in a pass with little else in it.
+static void tcp_timers(uint32_t t0, bool busy) {
+    int32_t late = (int32_t)(t0 - s_tcp_tick);
+    if (s_tcp.state == TCP_CLOSED) s_tcp_tick = t0;   // fresh, so the next connection's first tick is not wrapped
+    if (s_tcp.state == TCP_CLOSED || late < 0 || (busy && late < (int32_t)TCP_TICK_LATE_US)) return;
+    s_tcp_tick = t0 + TCP_TICK_US;
+    net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, time_us_32());
+}
+
+#ifdef DSPI_RADIO_BENCH
+#define PASS_SNAP &snap
+static void pass_end(uint32_t t0, uint32_t dt, const PollSnap *snap) {
+    if (dt > s_poll_worst_us) s_poll_worst_us = dt;
+    poll_peak(snap, t0, dt);
+}
+#else
+#define PASS_SNAP NULL
+static void pass_end(uint32_t t0, uint32_t dt, const void *snap) {
+    (void)t0, (void)snap;
+    if (dt > s_poll_worst_us) s_poll_worst_us = dt;
+}
+#endif
+
 void wireless_poll(void) {
 #ifdef DSPI_RADIO_BENCH
     PollSnap snap;
@@ -294,6 +345,16 @@ void wireless_poll(void) {
     s_radio.wifi.hold = s_ops != 0 || wifi_scan_busy(&s_radio.scan);
     store_notify();
     bool was_up = s_radio.state == RADIO_STATE_UP;
+    if (was_up && s_tcp.state != TCP_CLOSED && net_tcp_owed(&s_tcp)) {
+        // A segment built here goes out next pass: building and sending in one pass would add
+        // their worst cases (current_architecture.md "TCP (AirPlay stage 1)").
+        uint16_t segs = s_tcp.st.segs_out;
+        net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, t0);
+        if (s_tcp.st.segs_out != segs) {
+            pass_end(t0, time_us_32() - t0, PASS_SNAP);
+            return;
+        }
+    }
     if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
     if (!was_up) {
         s_led_on = true;              // the boot's last gpioout lit it
@@ -304,12 +365,10 @@ void wireless_poll(void) {
     ctrl_radio_poll(&s_radio);
     net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    if (radio_boot_idle(&s_radio)) wireless_due_us = time_us_32() + IDLE_POLL_US;
-    uint32_t dt = time_us_32() - t0;
-    if (dt > s_poll_worst_us) s_poll_worst_us = dt;
-#ifdef DSPI_RADIO_BENCH
-    poll_peak(&snap, t0, dt);
-#endif
+    tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    if (radio_boot_idle(&s_radio) && !net_tcp_owed(&s_tcp))
+        wireless_due_us = time_us_32() + IDLE_POLL_US;
+    pass_end(t0, time_us_32() - t0, PASS_SNAP);
 }
 
 void wireless_flash_quiesce(void) {

@@ -1,0 +1,174 @@
+# AirPlay 1 (RAOP) Receiver: Sub-plan
+
+*Written 2026-12-04 on branch `wifi-bluetooth` (HEAD 851cf66). Brings AirPlay forward ahead of the Bluetooth audio phases. Replaces Phase 11 of `implementation_plan.md` and pulls in the parts of Phase 6 (wireless source, jitter ring, arena share) and Phase 10 (TCP) that AirPlay needs. Where this file and `implementation_plan.md` disagree, this file wins for AirPlay.*
+
+Tags: **[M]** measured, **[S]** from a named source or the code, **[E]** estimate.
+
+## 1. Conclusions in plain terms
+
+- **Receive path.** Frames larger than the 640 B packet buffer go into a second 1,504 B buffer that exists only while AirPlay is the selected input, carved from the input capture arena. Everything else keeps using the 640 B buffer exactly as today. No permanent RAM is added.
+- **Buffer depth.** The audio is stored as decrypted ALAC (about 900 B per 8 ms packet on average, 1,412 B at worst) and decoded just before it plays. From the arena alone the RP2040 holds about **42 to 61 ms** (worst case to typical music) and the RP2350 about **158 to 243 ms**. Neither holds 200 ms in the worst case. The RP2040 cannot hold 200 ms without new RAM: it falls three to five times short, so with the arrival stalls measured at the Mac (155 and 181 ms, about one a minute) it would drop out for 100 to 140 ms about once a minute. A 30 KB buffer on RP2040 (proposal P1) and a 9 KB one on RP2350 (P2) would make 200 ms hold in the worst case.
+- **Dropouts.** When a stall outlasts the buffer, the input plays silence for the missing time and then carries on with the packets that are still due. The pipeline is never reset for this, so output slots stay aligned and recovery is immediate.
+- **RSA-2048 connection delay.** Two private-key operations run at every connect and at every resume after a pause, because iOS opens a new connection with a new challenge and a new key each time [M, transcripts]. Estimated **0.6 to 1.4 s each on the RP2040** and **0.1 to 0.25 s on the RP2350** [E]. The user waits about 1.5 to 3.6 s on the RP2040 and 0.25 to 0.65 s on the RP2350 after pressing play or resume. Whether iOS tolerates that wait is unknown and is the first thing to test (stage 0).
+- **Totals.** Permanent RAM about 150 B (TCP plus the AirPlay switch and mDNS record), the rest in the arena while AirPlay is selected. Flash about 20 to 25 KB. Steady CPU while playing about 10 to 19 % of core 0 on the RP2040 and 3 to 5 % on the RP2350 [E].
+- **Decisions for the user** are collected in section 9.
+
+## 2. Build order
+
+Each stage ends in host tests (ASan and UBSan, `tools/radio_test/run.sh`) and, where it can, a Pico W check. RP2350 builds compile at every stage.
+
+| # | Stage | Host test | Pico W check | Needs the user |
+|---|---|---|---|---|
+| 0 | iPhone tolerance experiments with `raop_stub.py` (no firmware) | none | none | yes, iPhone |
+| 1 | TCP (`net_tcp.c`) | handshake to close, retransmit, windows, RST, fuzz | bench echo, 100 connections, idle hold, refusal | no |
+| 2 | Large-frame receive path | frames 640 to 1,500 B through the fake radio | Mac sends 1,472 B UDP datagrams to a bench sink port | no |
+| 3 | RSA-2048 and AES-128-CBC, key header | vectors from the Mac's `openssl` | bench command times one RSA operation and AES throughput | no |
+| 4 | RTSP and `_raop._tcp` record | replays of the stub transcripts | iPhone lists DSPi, connects, audio counted and discarded | yes, iPhone |
+| 5 | RTP receive, resend requests, jitter ring, arrival statistics | loss, reorder, stall, resend, flush | iPhone session: loss, reorder and stall lengths measured at the board | yes, iPhone |
+| 6 | ALAC decoder | vectors decoded from captured iPhone packets | bench command times one packet decode | no |
+| 7 | Wireless input source, rate change, clock tracking | estimator against simulated clocks and stalls | iPhone to loopback capture, alignment check after switches | yes, iPhone |
+| 8 | Volume | dB mapping | iPhone volume moves DSPi volume | yes |
+| 9 | `RADIO.AIRPLAY_STATUS` and Console hand-off | layout | `radio_status.py --airplay` | no |
+
+**Why this order.** Stage 0 costs no firmware and can kill or reshape the RSA work, which is the largest UX risk. RSA moves ahead of RTSP (the expected order had it after) because RTSP cannot be tested against an iPhone without it, and because its measured time on the Pico W decides whether RP2040 AirPlay is worth finishing. The large receive path comes before RTSP because it is testable from the Mac alone. Stage 5 measures how audio really arrives at the board's radio before any decoder exists, which settles the buffer depth question (section 4) with board numbers instead of Mac numbers. The source glue (stage 7) touches shared code and the alignment rule, so it comes once everything feeding it is proven. It can be built in parallel against a synthetic tone in the ring.
+
+**Stage 0 detail.** Four stub options, each one iPhone run: `--options-delay 1.5` (Apple-Response sent 1.5 s late), `--announce-delay 1.5`, `--bad-response` (a wrong signature), and `--txt md=0` (no artwork). If iOS ignores a wrong Apple-Response, the signing operation can be skipped and the RP2040 connect delay halves. If it refuses a 1.5 s delay, the RP2040 needs core 1 for RSA (proposal P4) or loses AirPlay. Artwork matters because with `md=0,1,2` the iPhone sent 75 KB and 180 KB JPEG bodies over RTSP during playback [M].
+
+## 3. Receive path for packets up to about 1,450 B
+
+An audio frame on the radio bus is at most 18 (SDPCM, pad, BDC) + 14 + 20 + 8 + 12 + 1,412 = 1,484 B [M payload sizes, S headers]. It fits one Ethernet MTU, so IP fragmentation is not involved. Today `radio_svc` reads at most 640 B of any frame into `radio_pkt` and drains the rest to the sink, so the bus already reads every large frame in full. Only the destination changes.
+
+| Option | RAM | Effect on existing users of the 640 B buffer | Verdict |
+|---|---|---|---|
+| A. Grow `radio_pkt` to 1,504 B permanently | +864 B permanent `.bss`. Exceeds the 372 B left in the 2,048 B wireless budget, so it needs a budget raise to about 2.6 KB | None break. DHCP replies are no longer cut, ICMP answers full-size pings, TCP could offer MSS 1,460. Credit and flood rules unchanged. Every user's buffer is bigger for no gain outside AirPlay | Not recommended unless P1 is taken anyway |
+| B. Borrowed 1,504 B buffer in the arena while AirPlay is selected | 0 permanent. 1,504 B of the arena (about 8 ms of RP2040 depth) | None. Frames of 640 B or less use `radio_pkt` as today. A larger frame is read into the borrowed buffer, held one pass like `rx_held`, and offered only to the RTP consumer, which copies the payload into the ring. Replies never go out of the borrowed buffer, so ioctls, DHCP, control, mDNS and TCP are untouched. With no buffer lent, large frames are cut and dropped exactly as today | **Recommended** |
+| C. Read straight into the ring in stages | 0. About 40 B more of `radio_pkt` held during the read | Small frames unchanged. A large frame needs a second held header read (IP, UDP, RTP, about 12 µs of wire time with the CPU waiting [E]) before the payload segment can be pointed at the ring. `radio_svc` then has to understand UDP ports, and the UDP checksum is verified after the payload lands | Fallback if RP2040 needs the last 8 ms |
+
+How B works in `radio_svc.c`. `radio_svc_lend_big(s, buf, cap)` and `radio_svc_take_big(s)` set and clear a pointer and capacity (6 B in `RadioSvc`, the only permanent cost). In `rx_data()` a frame longer than `RADIO_PKT_BYTES` becomes `KIND_BIG` when a buffer is lent and the Ethernet filter accepts it. `rx_go()` reads the body into the lent buffer. Completion sets a held flag, and the next pass calls `on_big(ctx, eth, len)`. The one-frame-per-pass rule, the credit reserve, the 20 ms TX drop and the quiesce path are unchanged: a held big frame counts as "packet held" in `radio_boot_idle()` and blocks the next read exactly as `rx_held` does. The lend is withdrawn on deselect, radio restart and link loss.
+
+Flood safety. The RTP consumer drops anything not from the RTSP peer's address and the two negotiated ports before touching the payload, and counts it.
+
+## 4. Buffering budget
+
+**What has to be covered.** The Mac saw two stalls of 155 and 181 ms in about 2 minutes, with arrivals up to 128 to 200 ms behind real time [M]. Add up to 45 ms of flash blackout during which nothing is serviced [S, current_architecture.md], though a flash write already fades the output. Target: 200 ms of audio held. One ALAC packet is 352 frames, 7.98 ms. 200 ms is 25.06 packets.
+
+**Bytes for 200 ms.**
+
+| Stored as | Per packet | 200 ms |
+|---|---|---|
+| Decoded 16-bit stereo PCM | 1,408 B | 35,280 B |
+| ALAC, typical music | about 900 B (mean 837 to 958 B [M]) | about 22,550 B |
+| ALAC, worst case (incompressible, escape frames) | 1,412 B [M, 1,424 B payloads less the 12 B RTP header] | 35,385 B |
+
+ALAC storage is recommended: same worst case as PCM, about 36 % deeper on typical music, and decryption and decoding happen off the receive path. Packets go into a byte ring in arrival order with a 64-entry index by sequence number (256 B), so a late resend is still played in order.
+
+**Where the memory comes from.** While AirPlay is the selected input it owns the input capture arena: 12,288 B on RP2040 and 32,768 B on RP2350 [S, `input_capture_arena.h`]. The whole union is free then. Plan 2.2's 19 KB was the share sized for the slowest codec, not a limit. Fixed AirPlay use of the arena:
+
+| Item | Bytes |
+|---|---|
+| RTSP parser state and line buffer | 512 |
+| RTSP reply buffer (TCP send buffer; the Apple-Response reply is about 600 B) | 768 |
+| AES round keys and IV | 192 |
+| RAOP, RTP, estimator state and counters | 256 |
+| Packet index | 256 |
+| Borrowed receive buffer (option B) | 1,504 |
+| ALAC decode: two int32 x 352 channel buffers; the 16-bit output overwrites the first in place, so it doubles as the staged packet | 2,816 |
+| **Fixed total** | **6,304** |
+
+RSA scratch (about 2 KB [E]) overlays the empty ring, because the ANNOUNCE reply waits for the key unwrap and no audio arrives before RECORD.
+
+**Depth each platform holds** (ring plus the one staged decoded packet, 8 ms):
+
+| Platform | Ring | Worst case (1,412 B/packet) | Typical (900 B/packet) |
+|---|---|---|---|
+| RP2040, arena only | 5,984 B | 4.2 packets + 1 = **42 ms** | 6.6 + 1 = **61 ms** |
+| RP2040, option C instead of B | 7,488 B | 50 ms | 75 ms |
+| RP2040 + P1 (30,720 B more) | 36,704 B | 26 + 1 = **216 ms** | 330 ms |
+| RP2350, arena only | 26,464 B | 18.7 + 1 = **158 ms** | 243 ms |
+| RP2350 + P2 (9,216 B more) | 35,680 B | 25.3 + 1 = **210 ms** | 325 ms |
+
+**RP2040 plainly cannot hold 200 ms from the arena.** It holds about 42 to 61 ms. **RP2350 holds 200 ms on typical music but not on incompressible passages** (158 ms).
+
+**What is really free (from the current ELFs, `check_ram_placement.py`, 2026-12-04).** RP2040 radio: 87,488 B of main RAM unallocated (`.data` 80,576, `.bss` 85,696 with the arena). RP2350 radio: 145,644 B. Nothing allocates heap at run time. So P1 and P2 fit physically. They are budget decisions, not hardware limits.
+
+**What the user hears.** The ring targets a fill of most of its depth (a fixed target, say 75 %, trimmed by the estimator). A stall shorter than the fill is inaudible. A longer stall empties the ring: the input plays silence from that moment, with a 2 ms fade at each edge. When packets arrive again, each is played at its own due time: those whose time has passed are discarded, and play resumes with the first packet still due. Latency stays fixed and no pipeline reset happens, so slot alignment is untouched. Expected effect on the RP2040 with the Mac's stall pattern: a gap of about 100 to 140 ms roughly once a minute [E]. RP2350 arena-only: inaudible for those two stalls on typical music, a short gap only if a long stall meets an incompressible passage. A FLUSH (pause or skip) empties the ring on purpose.
+
+**Resend requests.** A gap in sequence numbers sends one type-85 request on the control port at once and one more after 30 ms if still missing [S, research_codecs_airplay.md 8]. Resends only help with loss, not with stalls, and none were requested in the Mac sessions [M].
+
+## 5. CPU
+
+Both platforms run at 307.2 MHz in this firmware [S, `main.c` `core0_init()`: VCO 1,536 MHz / 5 / 1; the RP2040's earlier 192 MHz setting is only a step before the voltage is raised]. "Step" below means one slice of main-loop work. Slices are kept at or under about 100 µs, the radio step target, through `BgJob` (`bg_job.h`) checking `bg_out_of_time()` before each unit.
+
+| Work | Rate | RP2040 | RP2350 | Unit and slicing |
+|---|---|---|---|---|
+| Receive and RTP checks | 125 frames/s | 1.3 to 1.9 % (100 to 150 µs a frame [E], the Phase 4 UDP deliver pass is 85 to 94 µs [M]) | under 1 % | One frame per pass, as today. The UDP checksum over 1.4 KB is about 16 µs [E] |
+| AES-128-CBC decrypt | about 113 KB/s | 5 to 10 % (about 1.9 MB/s scaled from CycloneCRYPTO's 0.79 MB/s at 125 MHz [S, E]) | 1 to 2 % [E] | One 16 B block is about 8 µs on RP2040 [E]. A step decrypts up to about 10 blocks |
+| ALAC decode | 125 packets/s | 3 to 7 % (10 to 20 MHz [E, research]) | 1 to 2 % (3 to 5 MHz [E]) | 260 to 520 µs a packet on RP2040 [E], so a step decodes 64 samples of one channel, or unmixes, then yields |
+| Estimator, playout copy | 44.1 kHz | under 0.5 % | under 0.5 % | Producer poll, as the other sources |
+| RTSP OPTIONS keepalive | every 2 s [M] | negligible | negligible | Inside the radio pass |
+| **Steady total** | | **about 10 to 19 %** | **about 3 to 5 %** | |
+
+**RSA-2048 per private operation [E].** Scaled benchmarks give 1.22 s (BearSSL i15, 7.8 s at 48 MHz on an M0+ [S, research]) and 1.35 s (CycloneCRYPTO RSA-1024 416 ms at 125 MHz, times 8 for the doubled key [S, E]) at 307.2 MHz. A count for a sliding-window CRT exponentiation without constant-time protection (the key is public, so side channels do not matter): 2 x 1,280 Montgomery products of 1,024 bits, each 32 rows of about 7 µs, gives about 0.6 s. So **0.6 to 1.4 s on the RP2040**. The M33 has a single-cycle 32 x 32 to 64-bit multiply, about 6 times fewer cycles per word product: **0.1 to 0.25 s on the RP2350**.
+
+**Slicing.** One unit is one row of a Montgomery product (about 7 µs RP2040 [E]). A step runs rows until `bg_out_of_time()`, about 12 rows in 100 µs. While RSA runs, each main-loop pass grows from about 26 µs (38,450 passes/s idle [M]) to about 126 µs, so RSA gets about 79 % of core 0 and the wall time is about 1.27 times the CPU time. Audio deliveries still run at every delivery point in every pass.
+
+**Connection delay the user sees [E].**
+
+| Event | RSA operations | RP2040 | RP2350 |
+|---|---|---|---|
+| First connect | Apple-Response sign, key unwrap | 1.5 to 3.6 s | 0.25 to 0.65 s |
+| Resume after pause (new connection, new challenge, new ANNOUNCE [M]) | both again | 1.5 to 3.6 s | 0.25 to 0.65 s |
+| Track skip without pause (FLUSH only [M]) | none | prefill only, under 0.1 s | under 0.1 s |
+| If stage 0 shows iOS ignores the Apple-Response | unwrap only | 0.8 to 1.8 s | 0.13 to 0.32 s |
+
+Plus the prefill to the ring target. The ANNOUNCE reply is sent only once the key is unwrapped. The OPTIONS reply carrying Apple-Response waits for the signature. TCP acknowledges both requests at once, so the sender sees a slow server, not a dead one.
+
+## 6. RAM plan
+
+| Region | Use | Bytes | Against |
+|---|---|---|---|
+| Permanent `.bss` | TCP: one connection, listener table, counters | about 120 (measured in stage 1) | 372 B left of 2,048 |
+| Permanent `.bss` | Borrowed-buffer pointer in `RadioSvc` | 6 | same |
+| Permanent `.bss` | AirPlay switch, `_raop` record state in `NetMdns` | about 24 | same |
+| Arena (AirPlay selected only) | Section 4 table plus the ring | 12,288 / 32,768 | arena size, unchanged |
+| Flash | TCP 3 KB, RTSP 5, RSA and bignum 3, AES 1 plus 4 KB tables, ALAC 4, RTP, ring and source 4, mDNS record 1, key about 1.2 [E] | about 20 to 25 KB | 2 MB / 4 MB, radio images at 601 KB and 774 KB [M] |
+| `.data` | nothing new | 0 | 1,552 B (RP2040) and 1,520 B (RP2350) of headroom [M] |
+
+**Proposals (each needs the user's decision).**
+
+- **P1. RP2040 AirPlay ring extension, 30,720 B of `.bss` on radio builds with AirPlay.** Gain: 42 ms becomes 216 ms worst case, so the Mac's stall pattern becomes inaudible. Cost: free RAM 87,488 to 56,768 B. No-RAM alternative: accept 42 to 61 ms and the gaps described in section 4.
+- **P2. RP2350 extension, 9,216 B.** Gain: 158 ms becomes 210 ms worst case. Free RAM 145,644 to 136,428 B. No-RAM alternative: 158 ms worst, 243 ms typical, which likely covers most real listening.
+- **P3. RAM-resident hot loops** (AES block, Rice decode, Montgomery row; about 1.2 KB of `.data`, tables stay in flash). Gain unknown: these loops are small enough to stay in the 16 KB XIP cache. Only if stage 3 and 6 measurements show misses. No-RAM alternative: flash, as everything else.
+- **P4. RSA on core 1 when it is idle (no EQ worker).** Gain: RSA at full core speed, no main-loop slowdown, about 20 % less wall time. Cost: about 1.5 KB of RAM-resident code (core 1 code must not run from flash, `check_ram_placement.py` B2) plus a handshake. No-RAM alternative: sliced `BgJob` on core 0 as above. Only worth it if stage 0 shows iOS gives up during the delay.
+
+## 7. Integration notes
+
+- **Source glue (stage 7).** Plan Phase 6 items 1, 2 and 4: enum rework with `INPUT_SOURCE_AIRPLAY` 8, arena owner `INPUT_ARENA_WIRELESS`, switch branches, `perform_rate_change(44100, ...)`, completion through the source's own prefill handshake and never a shortcut past `complete_pipeline_reset()` (hard constraint), the 0.67 and 1 ms latency options barred, producer poll in `pipeline_service_producer()`, flash bracket branch (leave the radio running, poll not run during the blackout, complete through the prefill handshake). Name table per decision D3.
+- **Clock tracking.** The estimator fits the lower envelope of (arrival time minus RTP time) over an 8 to 16 s window. Stalls only make arrivals late, never early, so the envelope ignores them. Its slope feeds `input_servo_apply(actual_freq, -1)`, seeded with `input_servo_seed()` at the first lock.
+- **mDNS.** A second service, `_raop._tcp`, instance `<12 hex MAC>@<device name>`, port 5000, advertised only while AirPlay is the selected input and Wi-Fi is joined, with a goodbye on deselect. The host A record is served while either service is on. TXT: `txtvers=1 ch=2 cn=0,1 et=0,1 md=0 pw=false sr=44100 ss=16 sv=false tp=UDP vn=65537 vs=105.1 da=true sf=0x4 am=DSPi1,1`, about 125 B against the 128 B `MDNS_TXT_MAX`.
+- **Volume.** `volume: -30.0 .. 0.0` dB, -144 is mute, to `update_user_volume()` (stage 8).
+- **TCP use by RTSP.** One connection on port 5000, MSS 536, window up to 1,072 B. Bodies above the parser's need (artwork, DMAP metadata) are discarded as they stream, by `Content-Length`. OPTIONS arrives every 2 s [M], so a 60 s idle timeout is ample.
+
+## 8. Risks and open questions
+
+1. **iOS tolerance of slow RSA** (stage 0). If iOS gives up before 2 to 4 s, RP2040 AirPlay needs P4 or is dropped.
+2. **Arrival at the board.** The stall figures are from the Mac's Wi-Fi. The Pico W's radio, power save off, may be better or worse (stage 5 measures it).
+3. **Radio buffering across the 45 ms blackout.** About 6 frames (8 KB) must wait in the radio. Unmeasured.
+4. **ALAC test vectors.** macOS `afconvert` writes ALAC with 4,096-frame packets, not RAOP's 352. Vectors come from captured iPhone packets, decrypted on the Mac with the bench key and decoded by a host build of the same decoder checked against `afconvert` on re-wrapped CAF files [E, to confirm].
+5. **Artwork and metadata.** Advertising `md=0` should stop the 75 to 180 KB JPEG bodies (stage 0 confirms).
+6. **AirPlay 1 lifetime.** Apple broke it twice in 18 months [S, research].
+7. **RP2040 core 0 headroom.** 10 to 19 % for AirPlay on top of the heaviest DSP preset is unmeasured (decision D11's 15 % headroom rule).
+
+## 9. Decisions for the user
+
+| # | Decision | Recommendation |
+|---|---|---|
+| A1 | **Whether the AirPort Express key may be committed to the repo or shipped in firmware.** It is not in the repo. | Keep it out of the repo. Builds take it from a path given at configure time (below). Shipping it in release firmware is a legal question for the product owner |
+| A2 | P1, RP2040 30 KB ring extension | Take it if RP2040 AirPlay is to be usable on music. Otherwise RP2040 AirPlay is a demo |
+| A3 | P2, RP2350 9 KB extension | Optional. Decide after stage 5 board measurements |
+| A4 | P3, RAM-resident loops | Not now |
+| A5 | P4, RSA on core 1 | Only if stage 0 says so |
+| A6 | Receive path option B (borrowed arena buffer) | Yes |
+| A7 | Stage 0 iPhone runs | Needed before stage 3 starts |
+
+**How the build takes the key.** `-DDSPI_AIRPLAY_KEY=/path/to/key.pem` at configure time. A stdlib-only script (`tools/airplay_key/gen_key_header.py`) parses the PEM (PKCS#1 or PKCS#8), checks p x q = n and the CRT parameters, and writes `airplay_key.h` into the build directory with n, p, q, dp, dq, qinv and the precomputed Montgomery constants (about 1.2 KB of flash). With no path given, `DSPI_RADIO_AIRPLAY` is off, no AirPlay code is compiled and `_raop._tcp` is never advertised. The build directories are untracked but not ignored, so `.gitignore` should gain `build-*/` (or the header pattern) before any commit. The key file and the header must never be committed.

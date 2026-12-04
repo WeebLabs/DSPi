@@ -89,4 +89,7 @@ VC_CMD(0x76, RADIO_POLL_PEAKS, diag_radio_peaks_get, diag_radio_peaks_set,
 // DHCP timer bench hook: lease renewal and expiry without waiting for the lease.
 VC_CMD(0x77, RADIO_NET_RENEW, VC_NONE, diag_radio_net_renew_set,
        NONE, 0, 1, 1, VC_F_USB_ONLY, 0, "SET u8 1 renew now (T1), 2 rebind now (T2), 3 expire the lease now; ignored without a lease")
+// TCP connection state and counters (radio/net_tcp.h); the bench echo listens on port 7.
+VC_CMD(0x78, RADIO_TCP_STATUS, diag_radio_tcp_get, VC_NONE,
+       NONE, 44, 0, 0, 0, 0, "u8 state (TcpState), flags, retries, last end reason; u16 our port, peer port; u32 peer IPv4; u16 peer window, send buffer bytes, retransmit timeout ms, send MSS; u16 segments in, out, retransmits, bad, accepted, refused, to closed port, RSTs in, RSTs out, out-of-order dropped, timeouts, 0")
 #endif

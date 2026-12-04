@@ -450,7 +450,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 1 | 19 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
-| 0xF0 | `DIAG` | 1 | 28 | Bench and diagnostic commands with no stability promise |
+| 0xF0 | `DIAG` | 1 | 29 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -2099,6 +2099,7 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x75 | `RADIO_CTRL_ENABLE` | G, S | none | 1 | 1 | USB_ONLY, DEFERRED, FLASH | u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write (build: `DSPI_RADIO_BENCH` only) |
 | 0x76 | `RADIO_POLL_PEAKS` | G, S0 | none | 60 | 0 |  | u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears, with the UDP control worst dispatch time (build: `DSPI_RADIO_BENCH` only) |
 | 0x77 | `RADIO_NET_RENEW` | S | none | - | 1 | USB_ONLY | SET u8 1 renew now (T1), 2 rebind now (T2), 3 expire the lease now; ignored without a lease (build: `DSPI_RADIO_BENCH` only) |
+| 0x78 | `RADIO_TCP_STATUS` | G | none | 44 | - |  | u8 state (TcpState), flags, retries, last end reason; u16 our port, peer port; u32 peer IPv4; u16 peer window, send buffer bytes, retransmit timeout ms, send MSS; u16 segments in, out, retransmits, bad, accepted, refused, to closed port, RSTs in, RSTs out, out-of-order dropped, timeouts, 0 (build: `DSPI_RADIO_BENCH` only) |
 
 <!-- VC:END DIAG -->
 
@@ -2579,6 +2580,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | RADIO_CTRL_ENABLE | [`DIAG.RADIO_CTRL_ENABLE`](#18-diag-0xf0) | `0xF075` | `DSPI_RADIO_BENCH` |
 | RADIO_NET_RENEW | [`DIAG.RADIO_NET_RENEW`](#18-diag-0xf0) | `0xF077` | `DSPI_RADIO_BENCH` |
 | RADIO_POLL_PEAKS | [`DIAG.RADIO_POLL_PEAKS`](#18-diag-0xf0) | `0xF076` | `DSPI_RADIO_BENCH` |
+| RADIO_TCP_STATUS | [`DIAG.RADIO_TCP_STATUS`](#18-diag-0xf0) | `0xF078` | `DSPI_RADIO_BENCH` |
 | RADIO_UPLOAD_VERIFY | [`DIAG.RADIO_UPLOAD_VERIFY`](#18-diag-0xf0) | `0xF071` | `DSPI_RADIO_BENCH` |
 | RESTART | [`RADIO.RESTART`](#17a-radio-0x0d) | `0x0D13` | `DSPI_RADIO` |
 | REVERT | [`CS.REVERT`](#15-cs-0x0a) | `0x0A19` |  |
