@@ -61,7 +61,7 @@ for lb in 16 32; do
     "$WORK/ap_crypto_test$lb" || status=1
 done
 
-echo "== ap_recv_test (AirPlay RTSP and RTP over net_tcp.c; fuzz: 3000 conversations)"
+echo "== ap_recv_test (AirPlay RTSP, RTP and the jitter ring over net_tcp.c; fuzz: 300 streams, 3000 conversations)"
 python3 -I "$HERE/ap_recv_vectors.py" "$KEY" "$WORK/ap_recv_vectors.h" "$WORK"
 cc "${CFLAGS[@]}" -I"$WORK" -o "$WORK/ap_recv_test" "$HERE/ap_recv_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c"
 "$WORK/ap_recv_test" 3000 || status=1

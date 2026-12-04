@@ -81,10 +81,16 @@ void net_eth_rx_big(NetIf *n, struct RadioSvc *s, const uint8_t *eth, uint16_t l
 // Bench split of net_eth_rx_big() in bus-clock us (DIAG.RADIO_PATH_PROF): checks and checksums,
 // then the hook. mode NET_BIG_PROF_BYTES brings back the byte-wise checksum for an A/B.
 enum { NET_BIG_PROF_BYTES = 0x01, NET_BIG_PROF_SINK_BYTES = 0x02 };
+// Handlers that ran in a pass (NetBigProf.tag); the worst pass's set is kept as worst_tag.
+enum { NET_TAG_MDNS = 0x01, NET_TAG_TCP = 0x02, NET_TAG_AP_UDP = 0x04, NET_TAG_BIG = 0x08, NET_TAG_AP_TX = 0x10,
+       NET_TAG_AP_PLAY = 0x20 };
 typedef struct {
     uint32_t frames;
     uint16_t csum_us, csum_worst, cb_us, cb_worst, total_us, total_worst;
-    uint8_t  mode;
+    uint8_t  mode, tag, worst_tag, pm_state;   // pm_state: 1 asked, 2 read, 3 failed
+    uint16_t mdns_worst, mdns_len, tcp_worst, tcp_len, ap_udp_worst, ap_tx_worst;
+    int32_t  pm;                                // WLC_GET_PM: 0 off, 1 PM1, 2 PM2
+    uint16_t ap_play_worst, mdns_last;
 } NetBigProf;
 extern NetBigProf net_big_prof;
 #endif

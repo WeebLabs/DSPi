@@ -69,6 +69,8 @@ typedef struct {
     bool       started;
     int16_t    bit;           // exponent bit cursor
     uint32_t   units;         // product rows and control steps run
+    uint16_t   est_ctl;       // widest control step so far this operation (rows are re-measured per step)
+    uint16_t   worst_ctl, worst_row;   // widest unit of each kind this operation, us
     ApSha1     sha;           // OAEP
     uint8_t    seed[AP_SHA1_LEN];
     uint8_t    key_out[16];   // the unwrapped AES key once DONE

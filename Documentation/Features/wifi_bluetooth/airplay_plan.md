@@ -1,6 +1,6 @@
 # AirPlay 1 (RAOP) Receiver: Sub-plan
 
-*Written 2026-12-04 on branch `wifi-bluetooth` (HEAD 851cf66). Updated 2026-12-04 with the stage 2 and 3 measurements from the Pico W (tagged [M]). Brings AirPlay forward ahead of the Bluetooth audio phases. Replaces Phase 11 of `implementation_plan.md` and pulls in the parts of Phase 6 (wireless source, jitter ring, arena share) and Phase 10 (TCP) that AirPlay needs. Where this file and `implementation_plan.md` disagree, this file wins for AirPlay.*
+*Written 2026-12-04 on branch `wifi-bluetooth` (HEAD 851cf66). Updated 2026-12-04 with the stage 2 and 3 measurements from the Pico W (tagged [M]), and again with the stage 5 result. Brings AirPlay forward ahead of the Bluetooth audio phases. Replaces Phase 11 of `implementation_plan.md` and pulls in the parts of Phase 6 (wireless source, jitter ring, arena share) and Phase 10 (TCP) that AirPlay needs. Where this file and `implementation_plan.md` disagree, this file wins for AirPlay.*
 
 Tags: **[M]** measured, **[S]** from a named source or the code, **[E]** estimate.
 
@@ -43,6 +43,8 @@ Each stage ends in host tests (ASan and UBSan, `tools/radio_test/run.sh`) and, w
 - Not tested: both delays in one connection (the real 2.8 to 3.1 s on the RP2040).
 
 **Stage 4 result (2026-12-04) [M].** Built without the iPhone check: the RTSP receiver, `_raop._tcp`, the enable and the status (part of stage 9 brought forward), all in a lease on the input capture arena. Against the Mac client `tools/airplay_probe/raop_client.py` on the Pico W the connect (first OPTIONS to RECORD) took 3.4 to 3.6 s, so the untested "both delays in one connection" case above is now the real one. The iPhone run is still owed. Details: "AirPlay receiver (stage 4)" in `Documentation/current_architecture.md`.
+
+**Stage 5 result (2026-12-04) [M].** Built and tested with the Mac client in iPhone mode (bursts of three, syncs, RTSP and mDNS traffic during audio) and fault injection; the iPhone run is still owed. The ring lives in the stage 4 lease: 4,080 B on RP2040 (default latency 27 ms) and 20,464 B on RP2350 (171 ms). The plan's 5,984 B RP2040 ring assumed AirPlay owns the whole 12,288 B arena as the selected input, which only happens in stage 7. Today the selected input (USB or I2S) keeps the first 4,096 B, so the lease has 8,192 B, of which `ApLease` takes 4,112 B. Board arrival times say how deep the ring must be. Real iPhone arrivals replayed on the host (67 s) missed 7 packets at 100 ms, 1 at 150 ms and none from 200 ms; a 60 s board stream with 1 % loss and stalls of 50, 100 and 200 ms missed 22 at 100 ms and 6 at 200 ms, most of them the injected stall. At 27 ms the RP2040 missed 3.5 % of that stream (148 packets overflowed the 4-packet ring during stall bursts) and 1.5 % of a clean one. This supports P1 for usable RP2040 playback and suggests P2 is optional (171 ms already clears the replayed iPhone session). Steady streaming costs about 27 % of RP2040 core 0 from flash, derived from the main-loop pass rate (the job, mostly AES, measures 9.4 %; the rest is the radio receive path and polling). The Mac client paced 2,268 ppm slow before this stage, which inflated the stage 4 lateness figure. Details: "AirPlay jitter ring (stage 5)" in `Documentation/current_architecture.md`.
 
 ## 3. Receive path for packets up to about 1,450 B
 

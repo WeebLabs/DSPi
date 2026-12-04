@@ -321,6 +321,20 @@ static VcResult radio_airplay_status_get(VcCtx *c) {
     airplay_status(c->out);
     return VC_OK;
 }
+
+static VcResult radio_airplay_stream_get(VcCtx *c) {
+    if (c->addr > 1) return VC_ERR_VALUE;
+    airplay_stream(c->out, (uint8_t)c->addr);
+    return VC_OK;
+}
+
+static VcResult radio_airplay_stream_set(VcCtx *c) {
+    uint8_t f = c->in[0];
+    uint16_t ms = c->in_len >= 3 ? (uint16_t)(c->in[1] | c->in[2] << 8) : 0u;
+    if (f & ~3u || ((f & 2u) && (c->in_len < 3 || (ms && (ms < 20u || ms > 2000u))))) return VC_ERR_VALUE;
+    airplay_stream_clear((f & 2u) != 0, ms);
+    return VC_OK;
+}
 #endif
 
 static VcResult radio_restart_set(VcCtx *c) {

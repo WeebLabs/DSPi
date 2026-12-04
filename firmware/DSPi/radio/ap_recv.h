@@ -1,8 +1,7 @@
 /*
- * ap_recv.h: AirPlay 1 receiver core, stage 4 (SDK-free, flash only): RTSP session over net_tcp.c,
- * the Apple-Challenge signature and the AES key unwrap as sliced RSA work, and RTP arrival
- * statistics with a once-a-second proof of the key. No audio is decoded or played.
- * Design: "AirPlay receiver (stage 4)" in Documentation/current_architecture.md.
+ * ap_recv.h: AirPlay 1 receiver core (SDK-free, flash only): RTSP over net_tcp.c, sliced RSA for the
+ * Apple-Response and the key unwrap, and the RTP jitter ring with resends and a simulated consumer.
+ * Design: "AirPlay receiver (stage 4)" and "AirPlay jitter ring (stage 5)" in current_architecture.md.
  */
 #ifndef AP_RECV_H
 #define AP_RECV_H
@@ -17,17 +16,25 @@
 #define AP_PORT_AUDIO    6000u
 #define AP_PORT_CONTROL  6001u
 #define AP_PORT_TIMING   6002u
-#define AP_LINE_MAX      512u    // one header or SDP line; also where a reply is built
+#define AP_LINE_MAX      384u    // one header or SDP line (a=rsaaeskey is 356); also where a reply is built
 #define AP_KEY_B64_MAX   352u    // a=rsaaeskey: 344 characters for RSA-2048
 #define AP_CHAL_B64_MAX  32u     // Apple-Challenge: 24 characters for 16 bytes
-#define AP_TX_BYTES      1024u   // TCP send buffer: the longest reply (OPTIONS with Apple-Response) is about 560 B
+#define AP_TX_BYTES      768u    // TCP send buffer: the longest reply (OPTIONS with Apple-Response) is about 560 B
 #define AP_BIG_BYTES     1536u   // large-frame buffer lent to the radio service
 #define AP_GAP_BINS      6u      // arrival gaps: under 10, 20, 50, 100, 200 ms, and longer
+#define AP_FRAMES        352u    // frames per ALAC packet
+#define AP_IDX           64u     // sequence index of the ring (a power of two)
+#define AP_HYP           7u      // hypothetical depths: 40, 60, 100, 150, 200, 250, 300 ms
+#define AP_FILL_BINS     8u      // ring fill in packets: 0, 1, 2, 3-4, 5-8, 9-16, 17-32, more
+#define AP_RESENDS       4u      // resend ranges in flight
+#define AP_STEP_CAP_US   100u    // airplay_plan.md: no step past about 100 us
 
 // Session states. Values reach hosts (RADIO.AIRPLAY_STATUS): append only.
 enum { AP_ST_IDLE = 0, AP_ST_CONNECTED, AP_ST_ANNOUNCED, AP_ST_SETUP, AP_ST_RECORD };
 // Last error (RADIO.AIRPLAY_STATUS). Append only.
 enum { AP_E_NONE = 0, AP_E_REQUEST, AP_E_METHOD, AP_E_STATE, AP_E_CHALLENGE, AP_E_KEY, AP_E_UNWRAP, AP_E_TX };
+// Background unit kinds, for the worst step of each (RADIO.AIRPLAY_STREAM). Append only.
+enum { AP_U_RSA = 0, AP_U_BEGIN, AP_U_REPLY, AP_U_PLAY, AP_U_AES, AP_U_COUNT };
 
 typedef struct {
     uint32_t packets, bytes, gaps;          // RTP on the audio port; gaps: sequence numbers never seen
@@ -35,8 +42,8 @@ typedef struct {
     uint32_t worst_late_us;                 // worst arrival against the earliest-arrival line of RTP time
     uint16_t reorder, largest;              // reorder: a sequence number behind the newest
     uint16_t hist[AP_GAP_BINS];
-    uint16_t control, timing, foreign;      // sync and timing packets (ignored); datagrams from others
-    uint16_t proofs_ok, proofs_bad;         // decrypted ALAC headers that looked right, or did not
+    uint16_t control, timing, foreign;      // control-port and timing-port packets; datagrams from others
+    uint16_t proofs_ok, proofs_bad;         // once a second: a decrypted ALAC header that looked right, or did not
 } ApRtpStats;
 
 typedef struct {
@@ -50,6 +57,59 @@ typedef struct {
     uint8_t  state, err;
 } ApInfo;
 
+// Stream counters (summed into the cumulative copy at each session end). Append only: hosts read them by index.
+enum {
+    AP_S_ARRIVED = 0, AP_S_STORED, AP_S_PLAYED, AP_S_MISSED, AP_S_UNDERRUNS, AP_S_LATE, AP_S_DUP, AP_S_OVERFLOW,
+    AP_S_STALE, AP_S_DEC_LATE, AP_S_DECRYPTED, AP_S_RS_REQ, AP_S_RS_ASKED, AP_S_RS_GOT, AP_S_RS_USEFUL, AP_S_SYNC,
+    AP_S_STARTS, AP_S_FILL0,
+    AP_S_HYP_MISS0 = AP_S_FILL0 + AP_FILL_BINS,
+    AP_S_HYP_EV0 = AP_S_HYP_MISS0 + AP_HYP,
+    AP_S_COUNT = AP_S_HYP_EV0 + AP_HYP
+};
+// Extremes: longest underrun (packets), ring bytes and packets, sync lead (us), sender latency (frames).
+enum { AP_X_RUN = 0, AP_X_BYTES, AP_X_PKTS, AP_X_LEAD, AP_X_SLAT, AP_X_COUNT };
+typedef struct {
+    uint32_t n[AP_S_COUNT];
+    int32_t  max[AP_X_COUNT], min[AP_X_COUNT];   // INT32_MIN and INT32_MAX while unseen
+    int32_t  ppm_x100;                           // sender clock against the board's, 0.01 ppm
+} ApStreamStats;
+
+typedef struct {
+    uint16_t first, count;
+    uint32_t sent_us;
+    uint8_t  tries;                         // 0 owed, 1 sent once, 2 sent twice
+} ApResend;
+
+// Jitter ring and simulated consumer. Records (arrival order): ApRec then the payload, padded to 4 bytes.
+typedef struct {
+    bool     on, playing, locked, ppm_ref;
+    uint16_t cap, head, tail, used;          // byte ring in ApRecv.u
+    uint16_t idx[AP_IDX];                    // record offset by sequence number mod AP_IDX
+    uint64_t have, dec;                      // slots holding a record, and those decrypted
+    uint16_t play_seq, newest;               // next slot due; newest sequence number stored or seen
+    bool     newest_ok, flush_ok;
+    uint16_t flush_seq;                      // after FLUSH: older packets are stale
+    uint32_t play_ts;                        // RTP time of play_seq
+    uint32_t lat_us;                         // fixed latency of this stream
+    uint32_t map_t, map_ts;                  // anchor: board time and RTP time of the stream's first packet
+    int32_t  base;                           // timeline: the arrival floor, rising at most 200 ppm
+    uint32_t base_t;
+    uint16_t proc, raw;                      // next record to take in, and how many wait
+    int32_t  ref_base;                       // ppm reference
+    uint32_t ref_t, last_rx, start_t;
+    uint16_t run;                            // current underrun length (packets)
+    bool     run_on;
+    uint8_t  hyp_miss_prev;                  // bit per depth: the last retired packet was missed
+    uint16_t hyp_seq;                        // oldest packet not yet judged at the hypothetical depths
+    uint8_t  hyp[AP_IDX];                    // best lateness per packet, 2 ms units, 0xFF none
+    uint16_t dec_seq, dec_blk;               // packet being decrypted and blocks done
+    bool     dec_busy;
+    uint8_t  dec_iv[16];
+    uint32_t proof_due;
+    ApResend rs[AP_RESENDS];
+    uint16_t rs_seq;                         // our resend request sequence number
+} ApStream;
+
 typedef struct {
     // Set by the owner before ap_recv_start().
     NetTcp        *tcp;
@@ -57,43 +117,71 @@ typedef struct {
     const ApRsaKey *key;
     uint32_t     (*now_us)(void);
     void         (*kick)(void);           // work for ap_recv_step() is waiting
+    // Sends a datagram from AP_PORT_CONTROL to the peer; false while the radio cannot take it.
+    bool         (*send_ctl)(const uint8_t *p, uint16_t n, uint32_t ip, uint16_t port, const uint8_t mac[6]);
+    uint8_t       *u;                     // shared region: RSA scratch until RECORD, then the ring
+    uint16_t       u_cap;
+    uint16_t       lat_ms;                // fixed latency of the next stream, 0 for the ring's own default
     // RTSP intake
     uint8_t  rq, method, rflags, rsa_op;
     uint16_t line_len, chal_len, key_len;
     uint32_t body_left, cseq, t_first;
     bool     conn_first;                    // t_first holds this connection's first request
+    uint8_t  rpart;                         // reply built in parts, one per step
+    uint16_t ctl_port;                      // the peer's control port (SETUP Transport)
+    uint8_t  peer_mac[6];
     char     line[AP_LINE_MAX];
     char     chal[AP_CHAL_B64_MAX];
-    char     keyb64[AP_KEY_B64_MAX];
     uint8_t  iv[16], aes_key[16];
-    bool     have_key, have_iv, key_ready, proof_owed;
-    uint8_t  pad;
-    // RTP
+    bool     have_key, have_iv, key_ready;
+    bool     sess_live;                     // sess counts a session not yet added to cum
+    // RTP (stage 4 statistics)
     uint16_t last_seq;
     bool     seq_valid, anchored;
-    uint32_t last_us, ts0, t_anchor, t_rsa0, proof_due;
+    uint32_t last_us, ts0, t_anchor, t_rsa0;
     int64_t  d_min;                         // earliest arrival minus RTP time since the anchor, us
-    uint8_t  proof[16], proof_iv[16];
     ApRtpStats rtp;
     ApInfo   info;
+    uint16_t unit_worst[AP_U_COUNT];
+    uint32_t job_us, steps;                 // background time and steps since the last clear
+    uint16_t steps_over;                    // steps past AP_STEP_CAP_US
+    uint32_t flush_rq;                      // FLUSH RTP-Info seq, with bit 31 set when given
+    ApStream st;
+    ApStreamStats sess, cum;                // this (or the last) session, and every earlier one
     // Crypto
     ApRsa    rsa;
     ApAes128 aes;
-    ap_limb  io[AP_IO_LIMBS];
-    ApRsaWork work;
     // Buffers the owner hands on: TCP send buffer and the large-frame buffer.
     _Alignas(4) uint8_t tx[AP_TX_BYTES];
     _Alignas(4) uint8_t big[AP_BIG_BYTES];
 } ApRecv;
 
-// Clears the session (not the owner's fields) and listens on AP_PORT_RTSP in TCP slot 0.
+// RSA scratch at ApRecv.u until RECORD: the key text, the 256-byte block and the work.
+typedef struct {
+    ApRsaWork work;
+    ap_limb   io[AP_IO_LIMBS];
+    char      keyb64[AP_KEY_B64_MAX];
+} ApRsaScratch;
+
+// Clears the session (not the owner's fields) and listens on AP_PORT_RTSP in TCP slot 0. u must be
+// 4-byte aligned and at least sizeof(ApRsaScratch); what lies past the scratch need is ring.
 void ap_recv_start(ApRecv *a);
 // Stops listening (aborting any connection). The struct may be reused once this returns.
 void ap_recv_stop(ApRecv *a);
 // NetIf UDP datagram (small or large frame). Returns false when the port is not AirPlay's.
 bool ap_recv_udp(ApRecv *a, const NetUdpRx *u);
-// Background work: RSA slices, reply building, the key proof. Returns true when none is left.
+// Background work: RSA slices, replies, the consumer, resend requests, decryption. True when none is left.
 bool ap_recv_step(ApRecv *a, uint32_t deadline_us);
 bool ap_recv_busy(const ApRecv *a);
+// True when timed work (a packet due, a resend) is waiting at now: the owner then kicks the job.
+bool ap_recv_due(const ApRecv *a, uint32_t now);
+// Zeroes every counter, the cumulative ones included.
+void ap_recv_clear(ApRecv *a);
+// The latency a stream gets with lat_ms 0, from the ring size.
+uint16_t ap_recv_default_ms(const ApRecv *a);
+// Packets in the ring now.
+uint16_t ap_recv_ring_pkts(const ApRecv *a);
+// The session's statistics (cum false) or every session's, the live one included (cum true).
+void ap_recv_stats(const ApRecv *a, bool cum, ApStreamStats *out);
 
 #endif // AP_RECV_H

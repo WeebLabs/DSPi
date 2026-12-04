@@ -30,7 +30,7 @@ DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
-RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS = 0x0D43, 0x0D44
+RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
 AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX".split()
@@ -860,14 +860,97 @@ def fmt_airplay(d, c):
     return "\n".join(lines)
 
 
-def cmd_airplay(dev, setting):
+# RADIO.AIRPLAY_STREAM counters, by index (radio/ap_recv.h AP_S_*).
+AS_NAMES = ["arrived", "stored", "played", "missed", "underruns", "late", "dup", "overflow", "stale", "dec_late",
+            "decrypted", "rs_req", "rs_asked", "rs_got", "rs_useful", "sync", "starts"]
+AS_FILL_BINS = ["0", "1", "2", "3-4", "5-8", "9-16", "17-32", ">32"]
+AS_DEPTHS = [40, 60, 100, 150, 200, 250, 300]
+AS_UNITS = ["RSA", "begin", "reply part", "consumer", "AES"]
+AS_EXT = ["run", "bytes", "pkts", "lead_us", "sender_latency"]
+PKT_MS = 352 / 44.1
+
+
+def get_airplay_stream(dev, which):
+    """RADIO.AIRPLAY_STREAM (layout: firmware/DSPi/vendor/pages/radio.def): which 0 session, 1 every session."""
+    r = bytes(dev.pget(RADIO_AIRPLAY_STREAM, addr=which, length=240))
+    count = struct.unpack_from("<H", r, 2)[0]
+    d = dict(flags=r[0], which=r[1])
+    d.update(zip(["ring_bytes", "lat_ms", "lat_set", "lat_default", "used_now", "pkts_now"],
+                 struct.unpack_from("<6H", r, 4)))
+    d["unit_worst"] = list(struct.unpack_from("<5H", r, 16))
+    d["ppm"] = struct.unpack_from("<i", r, 28)[0] / 100
+    mx = struct.unpack_from("<5i", r, 32)
+    mn = struct.unpack_from("<5i", r, 52)
+    d["max"] = dict(zip(AS_EXT, mx))
+    d["min"] = dict(zip(AS_EXT, mn))
+    n = struct.unpack_from(f"<{count}I", r, 72)
+    d.update(zip(AS_NAMES, n))
+    k = len(AS_NAMES)
+    d["fill"] = list(n[k:k + 8])
+    d["hyp_miss"] = list(n[k + 8:k + 15])
+    d["hyp_ev"] = list(n[k + 15:k + 22])
+    end = 72 + 4 * count
+    d["job_us"], d["steps"], d["steps_over"] = struct.unpack_from("<IIH", r, end)
+    return d
+
+
+def ext(d, key, scale=1.0, unit=""):
+    lo, hi = d["min"][key], d["max"][key]
+    if hi == -2 ** 31:
+        return "none"
+    return f"{lo * scale:.1f} to {hi * scale:.1f}{unit}" if scale != 1.0 else f"{lo} to {hi}{unit}"
+
+
+def fmt_hyp(d):
+    out = [f"{'depth ms':>9s} {'missed pkts':>12s} {'missed ms':>10s} {'events':>7s} {'of pkts':>8s}"]
+    total = d["played"] + d["missed"]
+    for ms, m, e in zip(AS_DEPTHS, d["hyp_miss"], d["hyp_ev"]):
+        out.append(f"{ms:9d} {m:12d} {m * PKT_MS:10.0f} {e:7d} {total:8d}")
+    return "\n".join(out)
+
+
+def fmt_stream(d):
+    f = " ".join(n for b, n in ((1, "leased"), (2, "ring-on"), (4, "playing"), (8, "locked"), (16, "key")) if d["flags"] & b)
+    total = d["played"] + d["missed"]
+    lines = [
+        f"{'session' if d['which'] == 0 else 'all sessions'}: {f or 'no lease'}",
+        f"ring       {d['ring_bytes']} B; latency {d['lat_ms']} ms in use, set {d['lat_set'] or 'default'}, default "
+        f"{d['lat_default']} ms; now {d['used_now']} B in {d['pkts_now']} packets; peak {ext(d, 'bytes', unit=' B')}, "
+        f"{ext(d, 'pkts', unit=' packets')}",
+        f"fill       packets when one falls due {'/'.join(AS_FILL_BINS)}: {'/'.join(str(x) for x in d['fill'])}",
+        f"consumer   {d['played']} played, {d['missed']} missed ({d['missed'] * PKT_MS:.0f} ms), {d['underruns']} underruns, "
+        f"longest {d['max']['run'] if d['max']['run'] > 0 else 0} packets "
+        f"({max(d['max']['run'], 0) * PKT_MS:.0f} ms); decrypted late {d['dec_late']}; starts {d['starts']}",
+        f"packets    {d['arrived']} arrived, {d['stored']} stored, {d['late']} late, {d['dup']} duplicate, "
+        f"{d['overflow']} overflow, {d['stale']} stale, {d['decrypted']} decrypted",
+        f"resends    {d['rs_req']} requests for {d['rs_asked']} packets, {d['rs_got']} received, {d['rs_useful']} useful",
+        f"sync       {d['sync']} packets, lead over arrivals {ext(d, 'lead_us', 0.001, ' ms')}, sender latency "
+        f"{ext(d, 'sender_latency', unit=' frames')}; sender clock {d['ppm']:+.2f} ppm",
+        f"steps      worst us: " + ", ".join(f"{n} {v}" for n, v in zip(AS_UNITS, d["unit_worst"])) +
+        f"; {d['steps']} steps, {d['job_us'] / 1e6:.2f} s in all, {d['steps_over']} past 100 us (since the last clear)",
+        "hypothetical depths (from arrival times alone; a packet misses a depth when it arrives later than that):",
+        fmt_hyp(d),
+    ]
+    if total:
+        lines.insert(4, f"           {100 * d['missed'] / total:.2f} % of {total} packet slots missed")
+    return "\n".join(lines)
+
+
+def cmd_airplay(dev, setting, clear=False, latency=None):
     if setting is not None:
         dev.pset(RADIO_AIRPLAY_CONFIG, bytes([1 if setting == "on" else 0]))
         for _ in range(50):
             if not get_airplay_config(dev)["flags"] & 1:
                 break
             time.sleep(0.1)
+    if clear or latency is not None:
+        bits = (1 if clear else 0) | (2 if latency is not None else 0)
+        dev.pset(RADIO_AIRPLAY_STREAM, struct.pack("<BH", bits, latency or 0))
     print(fmt_airplay(get_airplay(dev), get_airplay_config(dev)))
+    for which in (0, 1):
+        print(fmt_stream(get_airplay_stream(dev, which)))
+    if clear:
+        print("cleared")
     return 0
 
 
@@ -875,7 +958,7 @@ def cmd_path_prof(dev, mode):
     """Bench split of the large-frame path and the AES bench job (DIAG.RADIO_PATH_PROF)."""
     if mode is not None:
         dev.pset(DIAG_PATH_PROF, bytes([mode]))
-    r = bytes(dev.pget(DIAG_PATH_PROF, length=28))
+    r = bytes(dev.pget(DIAG_PATH_PROF, length=52))
     frames = struct.unpack_from("<I", r, 0)[0]
     t = struct.unpack_from("<6H", r, 4)
     a = struct.unpack_from("<4H", r, 20)
@@ -884,6 +967,15 @@ def cmd_path_prof(dev, mode):
           f"whole last {t[4]} worst {t[5]} us")
     print(f"aes bench  worst unit first in a step {a[0]} us, later unit {a[1]} us, packet boundary {a[2]} us, "
           f"steps past 100 us: {a[3]}")
+    h = struct.unpack_from("<8H", r, 28)
+    tags = " ".join(n for b, n in ((1, "mDNS"), (2, "TCP"), (4, "AirPlay-UDP"), (8, "large-frame")) if r[44] & b)
+    print(f"paths      mDNS last {h[0]} worst {h[1]} us (at {h[2]} B), TCP worst {h[3]} us (at {h[4]} B), "
+          f"AirPlay datagram worst {h[5]} us")
+    print(f"airplay    worst job step {h[6]} us with no stream playing, {h[7]} us while one plays")
+    print(f"worst pass delivered: {tags or 'none of these'}")
+    pm = struct.unpack_from("<i", r, 48)[0]
+    pst = {0: "not asked (MODE | 16 asks)", 1: "asked", 2: f"PM{pm}", 3: "query failed"}.get(r[45], str(r[45]))
+    print(f"power save {pst}")
     return 0
 
 
@@ -939,7 +1031,10 @@ def main(argv=None):
                     help="bench: large-frame and AES step split; MODE sets the A/B switches and clears")
     ap.add_argument("--renew", choices=["renew", "rebind", "expire"],
                     help="bench: force a DHCP renewal, rebind or expiry now and wait for the lease")
-    ap.add_argument("--clear", action="store_true", help="with --poll-peaks: clear them after reading")
+    ap.add_argument("--clear", action="store_true",
+                    help="with --poll-peaks: clear them after reading; with --airplay: clear every AirPlay counter")
+    ap.add_argument("--latency", type=int, metavar="MS",
+                    help="with --airplay: fixed latency of the next stream (0 the ring's default, else 20 to 2000)")
     ap.add_argument("--scan", nargs="?", const="", metavar="SSID",
                     help="scan for Wi-Fi networks; an SSID also probes for that (hidden) network")
     ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "d2", "forget", "all"],
@@ -954,7 +1049,7 @@ def main(argv=None):
         if a.usb:
             return cmd_usb(dev)
         if a.airplay is not None:
-            return cmd_airplay(dev, a.airplay or None)
+            return cmd_airplay(dev, a.airplay or None, a.clear, a.latency)
         if a.path_prof is not None:
             return cmd_path_prof(dev, None if a.path_prof < 0 else a.path_prof)
         if a.poll_peaks:

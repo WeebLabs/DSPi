@@ -19,6 +19,7 @@ struct NetMdns;
 enum { AIRPLAY_F_ENABLED = 0x01, AIRPLAY_F_LEASED = 0x02, AIRPLAY_F_LENT = 0x04, AIRPLAY_F_KEY = 0x08,
        AIRPLAY_F_ADVERTISED = 0x10, AIRPLAY_F_NO_ARENA = 0x20 };
 #define AIRPLAY_STATUS_LEN 92u
+#define AIRPLAY_STREAM_LEN 240u
 
 void airplay_init(struct RadioBoot *rb, struct NetTcp *t, struct NetMdns *m);
 void airplay_config(bool enabled);   // the stored enable, at init and after each settings write
@@ -26,6 +27,10 @@ void airplay_poll(void);             // each wireless pass while the radio is UP
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);
 void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
+// Jitter ring and stream statistics (RADIO.AIRPLAY_STREAM): which 0 this session, 1 every session.
+void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which);
+// Zeroes the AirPlay counters; with set_latency, ms (0 the default) applies from the next stream.
+void airplay_stream_clear(bool set_latency, uint16_t ms);
 // The RSA key, shared with the bench so the key tables are linked once.
 const ApRsaKey *airplay_key(void);
 

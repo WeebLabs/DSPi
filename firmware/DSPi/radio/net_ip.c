@@ -326,6 +326,7 @@ void net_eth_rx_big(NetIf *n, RadioSvc *s, const uint8_t *eth, uint16_t len) {
 #ifdef DSPI_RADIO_BENCH
     uint32_t t2 = radio_svc_now(s);
     NetBigProf *b = &net_big_prof;
+    b->tag |= NET_TAG_BIG;
     b->frames++;
     prof_put(&b->csum_us, &b->csum_worst, t1 - t0);
     prof_put(&b->cb_us, &b->cb_worst, t2 - t1);

@@ -18,6 +18,7 @@ enum { OP_SIGN = 1, OP_OAEP };
 enum { PH_REDUCE = 0, PH_TABLE, PH_EXP, PH_EXP_DONE, PH_CRT, PH_MUL, PH_OAEP, PH_MGF, PH_CHECK };
 
 static const ap_limb k_one[N] = { 1 };
+#define AP_RSA_CTL_EST_US 40u   // first guess for a control step, raised to the widest seen
 // SHA-1 of the empty label (RFC 8017 7.1.2, lHash).
 static const uint8_t k_lhash[AP_SHA1_LEN] = { 0xDA, 0x39, 0xA3, 0xEE, 0x5E, 0x6B, 0x4B, 0x0D, 0x32, 0x55,
                                               0xBF, 0xEF, 0x95, 0x60, 0x18, 0x90, 0xAF, 0xD8, 0x07, 0x09 };
@@ -343,6 +344,8 @@ static int begin(ApRsa *r, uint8_t op) {
     r->prod = false;
     r->err = AP_RSA_E_NONE;
     r->units = 0;
+    r->est_ctl = AP_RSA_CTL_EST_US;
+    r->worst_ctl = r->worst_row = 0;
     memset(r->key_out, 0, sizeof r->key_out);
     return AP_RSA_E_NONE;
 }
@@ -361,15 +364,24 @@ int ap_rsa_sign_begin(ApRsa *r, const uint8_t *msg, uint16_t len) {
 int ap_rsa_oaep_begin(ApRsa *r) { return begin(r, OP_OAEP); }
 
 int ap_rsa_step(ApRsa *r, uint32_t deadline_us) {
-    uint32_t est = 0;
-    while (r->state == AP_RSA_BUSY) {
+    uint32_t est_row = 0;
+    for (bool first = true; r->state == AP_RSA_BUSY; first = false) {
+        bool row = r->prod;
+        // A control step can cost ten rows (SHA-1, carries): its estimate outlives the step.
+        if (!first && (int32_t)(r->now_us() + (row ? est_row : r->est_ctl) - deadline_us) >= 0) break;
         uint32_t t0 = r->now_us();
-        if (r->prod) prod_row(r);
+        if (row) prod_row(r);
         else control(r);
         r->units++;
-        uint32_t t1 = r->now_us();
-        if (t1 - t0 > est) est = t1 - t0;
-        if ((int32_t)(t1 + est - deadline_us) >= 0) break;
+        uint32_t d = r->now_us() - t0;
+        uint16_t d16 = (uint16_t)(d > 0xFFFFu ? 0xFFFFu : d);
+        if (row) {
+            if (d > est_row) est_row = d;
+            if (d16 > r->worst_row) r->worst_row = d16;
+        } else {
+            if (d16 > r->est_ctl) r->est_ctl = d16;
+            if (d16 > r->worst_ctl) r->worst_ctl = d16;
+        }
     }
     return r->state;
 }

@@ -373,13 +373,20 @@ static VcResult diag_radio_prof_get(VcCtx *c) {
     vc_out_u16(c, 24, r->edge_worst);
     vc_out_u16(c, 26, r->over_100);
 #endif
+    const uint16_t h[8] = { b->mdns_last, b->mdns_worst, b->mdns_len, b->tcp_worst, b->tcp_len, b->ap_udp_worst,
+                            b->ap_tx_worst, b->ap_play_worst };
+    for (unsigned i = 0; i < 8; i++) vc_out_u16(c, (uint16_t)(28u + 2u * i), h[i]);
+    vc_out_u8(c, 44, b->worst_tag);
+    vc_out_u8(c, 45, b->pm_state);
+    vc_out_u32(c, 48, (uint32_t)b->pm);
     return VC_OK;
 }
 
 static VcResult diag_radio_prof_set(VcCtx *c) {
-    if (c->in[0] & ~0x0Fu) return VC_ERR_VALUE;
+    if (c->in[0] & ~0x1Fu) return VC_ERR_VALUE;
     memset(&net_big_prof, 0, sizeof net_big_prof);
-    net_big_prof.mode = c->in[0];
+    net_big_prof.mode = (uint8_t)(c->in[0] & 0x0Fu);
+    if (c->in[0] & 0x10u) net_big_prof.pm_state = 1;
     return VC_OK;
 }
 

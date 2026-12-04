@@ -1,7 +1,8 @@
 /*
  * ap_recv_test.c: the AirPlay receiver core (ap_recv.c) over the real net_tcp.c and net_ip.c, one
- * RTSP client simulated by hand: iPhone-shaped sessions, malformed input, link loss, and a fuzz loop.
+ * RTSP client simulated by hand: sessions, malformed input, link loss, the jitter ring, and fuzz loops.
  *   ap_recv_test [fuzz conversations]   (default 3,000)
+ *   ap_recv_test --replay FILE CAP LAT_MS   (arrivals "A us seq ts len" from a capture: the counters)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,16 @@ static uint16_t pport = 49152;
 
 static uint32_t now_us = 1000;
 static int kicks;
+// The shared region: RSA scratch, then the ring. RP2040 gets 4,064 B, RP2350 20,448 B.
+#define U_RP2040 4080u   // ring bytes on target (ApLease 4,112 B)
+#define U_RP2350 20464u
+static _Alignas(8) uint8_t ubuf[U_RP2350];
+static uint16_t ucap = U_RP2040;
+static uint16_t lat_ms;
+typedef struct { uint16_t first, n; uint32_t at; } RsReq;
+static RsReq rsq[4096];
+static int rsq_n, bad_ctl;
+static bool send_ctl_fn(const uint8_t *p, uint16_t n, uint32_t ip, uint16_t port, const uint8_t mac[6]);
 static uint32_t clock_fn(void) { return now_us; }
 static void kick_fn(void) { kicks++; }
 
@@ -79,6 +90,12 @@ static void setup(void) {
     A.key = &ap_airplay_key;
     A.now_us = clock_fn;
     A.kick = kick_fn;
+    A.send_ctl = send_ctl_fn;
+    A.u = ubuf;
+    A.u_cap = ucap;
+    A.lat_ms = lat_ms;
+    memset(ubuf, 0xA5, sizeof ubuf);
+    rsq_n = bad_ctl = 0;
     ap_recv_start(&A);
     set_now(1000);
 }
@@ -386,14 +403,18 @@ static void test_session(void) {
     CHECK(r->hist[0] == 300 && r->max_gap_us <= 8000, "8 ms arrivals in the first bin (max %u us)", r->max_gap_us);
     CHECK(r->worst_late_us > 23000 && r->worst_late_us < 25000, "worst lateness is the reordered packet, 3 frames (%u us)",
           r->worst_late_us);
-    // A packet 30 ms late, then the bad-header proof.
+    // A packet 30 ms late, then a second of packets with a bad header: the proof catches it.
     set_now(now_us + 38000);
     rtp(AP_PORT_AUDIO, PEER_IP, seq++, 300u * 352u, apv_good, 100);
+    pump();   // arrival statistics are taken in by the job
     CHECK(r->worst_late_us >= 29000 && r->hist[2] == 1, "late packet seen (%u us)", r->worst_late_us);
-    set_now(now_us + 1100000);
-    rtp(AP_PORT_AUDIO, PEER_IP, seq++, 301u * 352u, apv_bad, 100);
-    pump();
-    CHECK(r->proofs_bad == 1, "a wrong header is caught");
+    t = now_us;
+    for (int i = 0; i < 150; i++) {
+        set_now(t + (uint32_t)((uint64_t)i * 352u * 1000000u / 44100u));
+        rtp(AP_PORT_AUDIO, PEER_IP, seq++, (301u + (uint32_t)i) * 352u, apv_bad, 100);
+        pump();
+    }
+    CHECK(r->proofs_bad >= 1, "a wrong header is caught");
 
     // Pause: FLUSH then TEARDOWN; resume: a new connection.
     CHECK(req(simple("FLUSH", cs++, "")) && has("200 OK"), "pause FLUSH");
@@ -500,8 +521,6 @@ static void test_second_client_and_link(void) {
     CHECK(poll() && (o.fl & F_RST) && T.lst[0].ops == NULL, "stop: RST, no listener");
 }
 
-// ---- fuzz: an iPhone session with bytes changed, cut and resegmented ----
-
 static uint32_t rs = 4242;
 static uint32_t rnd32(void) {
     rs ^= rs << 13;
@@ -509,6 +528,428 @@ static uint32_t rnd32(void) {
     rs ^= rs << 5;
     return rs;
 }
+
+// ---- stage 5: the jitter ring, the simulated consumer and resends ----
+
+static bool send_ctl_fn(const uint8_t *p, uint16_t n, uint32_t ip, uint16_t port, const uint8_t mac[6]) {
+    if (n == 8 && p[0] == 0x80 && p[1] == 0xD5 && ip == PEER_IP && port == 51132 && memcmp(mac, PEER, 6) == 0 &&
+        rsq_n < (int)(sizeof rsq / sizeof rsq[0])) {
+        rsq[rsq_n].first = (uint16_t)(p[4] << 8 | p[5]);
+        rsq[rsq_n].n = (uint16_t)(p[6] << 8 | p[7]);
+        rsq[rsq_n].at = now_us;
+        rsq_n++;
+    } else {
+        bad_ctl++;
+    }
+    return true;
+}
+
+static void udp_raw(uint16_t dport, const uint8_t *d, uint16_t n) {
+    static uint8_t f[2048];
+    memcpy(f + 42, d, n);
+    deliver(f, t_udp(f, MAC, PEER, PEER_IP, IP, 53000, dport, n));
+}
+
+static uint16_t pkt(uint8_t *d, uint16_t seq, uint32_t ts, uint16_t plen) {
+    d[0] = 0x80;
+    d[1] = 0x60;
+    t_put16(d + 2, seq);
+    t_put32(d + 4, ts);
+    t_put32(d + 8, 0x12345678u);
+    for (uint16_t i = 0; i < plen; i++) d[12 + i] = i < 32 ? apv_good[i] : (uint8_t)i;
+    return (uint16_t)(12 + plen);
+}
+
+#define NP_MAX 10000
+#define LOST   0xFFFFFFFFu
+#define LEAD_FRAMES 1984u   // packets arrive about 45 ms ahead of the sender's sync "now"
+static struct {
+    int n;
+    uint16_t seq0;
+    uint32_t ts0;
+    uint32_t arr[NP_MAX];   // arrival, us after the start, or LOST
+    uint8_t dup[NP_MAX];
+    uint32_t answer_us;     // resend replies this long after a request, 0 none
+    uint32_t tail_us;
+    double rate;            // sender clock against ours (arrivals scale by it)
+    bool sync;
+    uint32_t flush_at;      // FLUSH (RTP-Info seq flush_seq) at this time, 0 none
+    uint16_t flush_seq;
+    uint32_t chal_at;       // OPTIONS with Apple-Challenge at this time, 0 none
+    uint32_t garbage;       // fuzz: odds in 1000 of a junk control datagram each tick
+} sc;
+static int order[NP_MAX];
+static struct { uint16_t seq; uint32_t at; } pend[8192];
+static int pend_n;
+static uint16_t plen_of(int i) { return (uint16_t)(700 + (i * 97) % 300); }
+static uint32_t pkt_us(int i) { return (uint32_t)((uint64_t)(uint32_t)i * 352u * 1000000u / 44100u); }
+static uint32_t S5(unsigned i) { return A.sess.n[i]; }
+
+static void sc_reset(int n, uint32_t tail_us) {
+    memset(&sc, 0, sizeof sc);
+    sc.n = n;
+    sc.seq0 = 1000;
+    sc.ts0 = 5000;
+    sc.tail_us = tail_us;
+    sc.rate = 1.0;
+    sc.sync = true;
+    for (int i = 0; i < n; i++) sc.arr[i] = pkt_us(i);
+}
+
+static int cmp_arr(const void *x, const void *y) {
+    int a = *(const int *)x, b = *(const int *)y;
+    if (sc.arr[a] != sc.arr[b]) return sc.arr[a] < sc.arr[b] ? -1 : 1;
+    return a - b;
+}
+
+static void send_audio(int i) {
+    static uint8_t d[1600];
+    udp_raw(AP_PORT_AUDIO, d, pkt(d, (uint16_t)(sc.seq0 + i), sc.ts0 + 352u * (uint32_t)i, plen_of(i)));
+}
+
+static void send_resent(int i) {
+    static uint8_t d[1600];
+    d[0] = 0x80;
+    d[1] = 0xD6;
+    t_put16(d + 2, 1);
+    udp_raw(AP_PORT_CONTROL, d, (uint16_t)(4 + pkt(d + 4, (uint16_t)(sc.seq0 + i), sc.ts0 + 352u * (uint32_t)i, plen_of(i))));
+}
+
+static void send_sync(bool first, uint32_t t) {
+    uint8_t d[20] = { first ? 0x90 : 0x80, 0xD4, 0, 7 };
+    uint32_t now_ts = sc.ts0 + (uint32_t)((double)t * 0.0441 / sc.rate) - LEAD_FRAMES;
+    t_put32(d + 4, now_ts - 77175u);
+    t_put32(d + 8, 0xE0000000u + t / 1000u);
+    t_put32(d + 16, now_ts);
+    udp_raw(AP_PORT_CONTROL, d, 20);
+}
+
+// A request sent without pump(): its reply is taken as the stream runs.
+static void send_req_inline(const char *r) {
+    build(pport, p_seq, p_ack, F_ACK | F_PSH, (const uint8_t *)r, (uint16_t)strlen(r));
+    if (deliver(fr, fr_len)) take();
+    p_seq += (uint32_t)strlen(r);
+}
+
+static void check_ring(const char *where) {
+    const ApStream *s = &A.st;
+    CHECK(s->used <= s->cap && s->cap <= A.u_cap && (s->used == 0) == (s->have == 0 && s->raw == 0) &&
+              (s->dec & ~s->have) == 0,
+          "%s: ring consistent (used %u cap %u)", where, s->used, s->cap);
+}
+
+static void stream_run(void) {
+    for (int i = 0; i < sc.n; i++) order[i] = i;
+    qsort(order, (size_t)sc.n, sizeof order[0], cmp_arr);
+    uint32_t t0 = now_us, last = 0;
+    for (int i = 0; i < sc.n; i++)
+        if (sc.arr[i] != LOST && sc.arr[i] > last) last = sc.arr[i];
+    int k = 0, seen = rsq_n;
+    uint32_t next_sync = 0;
+    bool first_sync = true, flushed = false, chal = false;
+    pend_n = 0;
+    for (uint32_t t = 0; t <= last + sc.tail_us; t += 500) {
+        set_now(t0 + t);
+        while (k < sc.n && sc.arr[order[k]] <= t) {
+            send_audio(order[k]);
+            if (sc.dup[order[k]]) send_audio(order[k]);
+            k++;
+        }
+        if (sc.sync && t >= next_sync && t <= last) {
+            send_sync(first_sync, t);
+            first_sync = false;
+            next_sync += 1000000u;
+        }
+        if (sc.flush_at && !flushed && t >= sc.flush_at) {
+            char ex[64];
+            snprintf(ex, sizeof ex, "RTP-Info: seq=%u;rtptime=0\r\n", sc.flush_seq);
+            send_req_inline(simple("FLUSH", cs++, ex));
+            flushed = true;
+        }
+        if (sc.chal_at && !chal && t >= sc.chal_at) {
+            char ex[96];
+            snprintf(ex, sizeof ex, "Apple-Challenge: %s\r\n", apv_chal);
+            send_req_inline(simple("OPTIONS", cs++, ex));
+            chal = true;
+        }
+        if (sc.garbage && rnd32() % 1000u < sc.garbage) {
+            uint8_t g[64];
+            uint16_t gn = (uint16_t)(rnd32() % sizeof g);
+            for (uint16_t j = 0; j < gn; j++) g[j] = (uint8_t)rnd32();
+            if (gn > 1) g[1] = (uint8_t)(rnd32() & 1 ? 0xD6 : 0xD4);
+            udp_raw((uint16_t)(AP_PORT_AUDIO + rnd32() % 2), g, gn);
+        }
+        for (int j = 0; j < pend_n;) {
+            if ((int32_t)(now_us - pend[j].at) >= 0) {
+                int i = (uint16_t)(pend[j].seq - sc.seq0);
+                if (i < sc.n) send_resent(i);
+                pend[j] = pend[--pend_n];
+            } else {
+                j++;
+            }
+        }
+        while (poll()) take();
+        for (int g = 0; g < 64 && ap_recv_busy(&A); g++) ap_recv_step(&A, now_us + 100);
+        while (poll()) take();
+        for (; seen < rsq_n; seen++)
+            for (uint16_t q = 0; sc.answer_us && q < rsq[seen].n && pend_n < (int)(sizeof pend / sizeof pend[0]); q++) {
+                pend[pend_n].seq = (uint16_t)(rsq[seen].first + q);
+                pend[pend_n].at = now_us + sc.answer_us;
+                pend_n++;
+            }
+        check_ring("stream");
+    }
+}
+
+static void s5_begin(uint16_t cap, uint16_t lat) {
+    ucap = cap;
+    lat_ms = lat;
+    setup();
+    pport++;
+    cs = 0;
+    to_record();
+    rsq_n = 0;
+}
+
+static void expect_hyp(const unsigned want[AP_HYP], const char *what) {
+    for (unsigned k = 0; k < AP_HYP; k++) {
+        uint32_t got = S5(AP_S_HYP_MISS0 + k);
+        CHECK(got + 1u >= want[k] && got <= want[k] + 1u, "%s: depth %u misses %u (want %u)", what, k, got, want[k]);
+    }
+}
+
+static void test_stream_steady(void) {
+    // RP2040 ring, default latency, small jitter, syncs: everything plays.
+    s5_begin(U_RP2040, 0);
+    sc_reset(1000, 6000000u);
+    for (int i = 0; i < sc.n; i++) sc.arr[i] += (uint32_t)(i * 7919) % 3000u;
+    stream_run();
+    printf("RP2040 ring %u B: default latency %u ms, peak %d B in %d packets\n", A.st.cap, ap_recv_default_ms(&A),
+           A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
+    CHECK(S5(AP_S_STARTS) == 1 && S5(AP_S_ARRIVED) == 1000 && S5(AP_S_STORED) == 1000 && S5(AP_S_PLAYED) == 1000,
+          "steady: 1000 stored and played (stored %u played %u)", S5(AP_S_STORED), S5(AP_S_PLAYED));
+    CHECK(S5(AP_S_MISSED) == 0 && S5(AP_S_UNDERRUNS) == 0 && S5(AP_S_LATE) == 0 && S5(AP_S_OVERFLOW) == 0 &&
+          S5(AP_S_DEC_LATE) == 0, "steady: no miss %u, underrun %u, late %u, overflow %u, decrypt late %u",
+          S5(AP_S_MISSED), S5(AP_S_UNDERRUNS), S5(AP_S_LATE), S5(AP_S_OVERFLOW), S5(AP_S_DEC_LATE));
+    CHECK(S5(AP_S_DECRYPTED) == 1000 && A.rtp.proofs_ok >= 7 && A.rtp.proofs_bad == 0, "steady: all decrypted, proofs %u",
+          A.rtp.proofs_ok);
+    CHECK(S5(AP_S_SYNC) == 8 && A.sess.min[AP_X_SLAT] == 77175 && A.sess.max[AP_X_SLAT] == 77175, "syncs %u, sender latency %d",
+          S5(AP_S_SYNC), A.sess.max[AP_X_SLAT]);
+    CHECK(!A.st.playing && A.st.used == 0 && A.sess.max[AP_X_BYTES] <= (int32_t)A.st.cap, "stream ended, ring empty");
+    CHECK(rsq_n == 0 && bad_ctl == 0, "no resend requests (%d)", rsq_n);
+    unsigned zero[AP_HYP] = { 0 };
+    expect_hyp(zero, "steady");
+    uint32_t fill = 0;
+    for (unsigned b = 0; b < AP_FILL_BINS; b++) fill += S5(AP_S_FILL0 + b);
+    CHECK(fill == 1000 && S5(AP_S_FILL0) == 0, "fill histogram sampled once a packet (%u)", fill);
+
+    // RP2350 ring, iPhone-like bursts of three: still nothing lost.
+    s5_begin(U_RP2350, 0);
+    sc_reset(1000, 6000000u);
+    for (int i = 0; i < sc.n; i++) sc.arr[i] = pkt_us(i - i % 3);
+    stream_run();
+    printf("RP2350 ring %u B: default latency %u ms, peak %d B in %d packets\n", A.st.cap, ap_recv_default_ms(&A),
+           A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
+    CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_MISSED) == 0 && S5(AP_S_OVERFLOW) == 0, "bursts: all played (missed %u)",
+          S5(AP_S_MISSED));
+}
+
+static void test_stream_loss(void) {
+    unsigned ten[AP_HYP] = { 10, 10, 10, 10, 10, 10, 10 };
+    // 1% loss, nobody answers: two requests each, ten one-packet underruns.
+    s5_begin(U_RP2350, 100);
+    sc_reset(1000, 6000000u);
+    for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
+    stream_run();
+    CHECK(S5(AP_S_PLAYED) == 990 && S5(AP_S_MISSED) == 10 && S5(AP_S_UNDERRUNS) == 10 && A.sess.max[AP_X_RUN] == 1,
+          "loss: played %u missed %u underruns %u longest %d", S5(AP_S_PLAYED), S5(AP_S_MISSED), S5(AP_S_UNDERRUNS),
+          A.sess.max[AP_X_RUN]);
+    CHECK(S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_ASKED) == 20 && S5(AP_S_RS_GOT) == 0, "loss: 20 requests (%u)", S5(AP_S_RS_REQ));
+    CHECK(rsq_n == 20 && rsq[0].first == sc.seq0 + 37 && rsq[0].n == 1 && rsq[1].first == sc.seq0 + 37 &&
+          rsq[1].at - rsq[0].at >= 30000u && rsq[1].at - rsq[0].at <= 31000u, "loss: request, then one more 30 ms later");
+    expect_hyp(ten, "loss");
+    CHECK(S5(AP_S_HYP_EV0) == 10 && S5(AP_S_HYP_EV0 + 6) == 10, "loss: ten events at every depth");
+
+    // Answered after 5 ms: nothing missed, one request each.
+    s5_begin(U_RP2350, 100);
+    sc_reset(1000, 6000000u);
+    for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
+    sc.answer_us = 5000;
+    stream_run();
+    CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_REQ) == 10 && S5(AP_S_RS_GOT) == 10 &&
+          S5(AP_S_RS_USEFUL) == 10, "resend: played %u, requests %u, got %u, useful %u", S5(AP_S_PLAYED), S5(AP_S_RS_REQ),
+          S5(AP_S_RS_GOT), S5(AP_S_RS_USEFUL));
+    unsigned zero[AP_HYP] = { 0 };
+    expect_hyp(zero, "resend");
+
+    // Answered after 150 ms with 100 ms of latency: both copies come too late.
+    s5_begin(U_RP2350, 100);
+    sc_reset(1000, 6000000u);
+    for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
+    sc.answer_us = 150000;
+    stream_run();
+    CHECK(S5(AP_S_MISSED) == 10 && S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_GOT) == 20 && S5(AP_S_RS_USEFUL) == 0 &&
+          S5(AP_S_LATE) == 20, "late resends: missed %u, requests %u, got %u, useful %u, late %u", S5(AP_S_MISSED),
+          S5(AP_S_RS_REQ), S5(AP_S_RS_GOT), S5(AP_S_RS_USEFUL), S5(AP_S_LATE));
+    unsigned want[AP_HYP] = { 10, 10, 10, 10, 0, 0, 0 };   // best copy about 158 ms late
+    expect_hyp(want, "late resends");
+}
+
+static void test_stream_reorder_dup(void) {
+    s5_begin(U_RP2350, 100);
+    sc_reset(1000, 6000000u);
+    for (int i = 10; i + 1 < sc.n; i += 50) sc.arr[i] = pkt_us(i + 1) + 2000u;
+    for (int i = 5; i < sc.n; i += 10) sc.dup[i] = 1;
+    stream_run();
+    CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_MISSED) == 0 && S5(AP_S_DUP) == 100, "reorder and dup: played %u, dup %u",
+          S5(AP_S_PLAYED), S5(AP_S_DUP));
+    CHECK(S5(AP_S_RS_REQ) == 20, "reorder: one request each, none repeated (%u)", S5(AP_S_RS_REQ));
+}
+
+static void test_stream_stall(void) {
+    // Packets 300 to 424 (a second) all arrive with 425: what was due meanwhile is late.
+    s5_begin(U_RP2350, 150);
+    sc_reset(1000, 6000000u);
+    for (int i = 300; i < 425; i++) sc.arr[i] = pkt_us(425);
+    stream_run();
+    CHECK(S5(AP_S_LATE) == 107 && S5(AP_S_MISSED) == 107 && S5(AP_S_UNDERRUNS) == 1 && A.sess.max[AP_X_RUN] == 107 &&
+          S5(AP_S_OVERFLOW) == 0, "stall: late %u missed %u underruns %u longest %d overflow %u", S5(AP_S_LATE),
+          S5(AP_S_MISSED), S5(AP_S_UNDERRUNS), A.sess.max[AP_X_RUN], S5(AP_S_OVERFLOW));
+    unsigned want[AP_HYP];
+    for (unsigned k = 0; k < AP_HYP; k++) {
+        static const unsigned d[AP_HYP] = { 40, 60, 100, 150, 200, 250, 300 };
+        want[k] = 0;
+        for (int i = 300; i < 425; i++)
+            if ((pkt_us(425) - pkt_us(i)) / 2000u * 2u > d[k]) want[k]++;
+    }
+    expect_hyp(want, "stall");
+    CHECK(S5(AP_S_HYP_EV0) == 1 && S5(AP_S_HYP_EV0 + 6) == 1, "stall: one event at each depth");
+
+    // The RP2040 ring through the same stall, at its default latency.
+    s5_begin(U_RP2040, 0);
+    sc_reset(1000, 6000000u);
+    for (int i = 300; i < 425; i++) sc.arr[i] = pkt_us(425);
+    stream_run();
+    CHECK(S5(AP_S_MISSED) >= 120 && S5(AP_S_UNDERRUNS) == 1 && S5(AP_S_PLAYED) + S5(AP_S_MISSED) == 1000,
+          "RP2040 stall: missed %u, overflow %u", S5(AP_S_MISSED), S5(AP_S_OVERFLOW));
+}
+
+static void test_stream_flush(void) {
+    s5_begin(U_RP2350, 100);
+    sc_reset(1000, 6000000u);
+    for (int i = 500; i < 600; i++) sc.arr[i] = i < 503 ? pkt_us(500) + 1000u : LOST;
+    for (int i = 600; i < sc.n; i++) sc.arr[i] = pkt_us(i + 100);
+    sc.flush_at = pkt_us(500);
+    sc.flush_seq = (uint16_t)(sc.seq0 + 600);
+    stream_run();
+    CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_STALE) == 3 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_REQ) == 0,
+          "flush: starts %u stale %u missed %u requests %u", S5(AP_S_STARTS), S5(AP_S_STALE), S5(AP_S_MISSED), S5(AP_S_RS_REQ));
+    CHECK(S5(AP_S_PLAYED) >= 880 && S5(AP_S_PLAYED) <= 900 && A.info.flushes == 1, "flush: played %u", S5(AP_S_PLAYED));
+}
+
+static void test_stream_wrap_and_clock(void) {
+    // Sequence and RTP time wrap, 24 s (the anchor moves twice), 1% loss answered, sender 100 ppm fast.
+    s5_begin(U_RP2350, 100);
+    sc_reset(3000, 6000000u);
+    sc.seq0 = 65000;
+    sc.ts0 = 0xFFFFFFFFu - 352u * 200u;
+    sc.rate = 1.0 - 100e-6;
+    for (int i = 0; i < sc.n; i++) sc.arr[i] = (uint32_t)((double)pkt_us(i) * sc.rate);
+    for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
+    sc.answer_us = 5000;
+    stream_run();
+    CHECK(S5(AP_S_PLAYED) == 3000 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_USEFUL) == 30,
+          "wrap: played %u missed %u useful %u", S5(AP_S_PLAYED), S5(AP_S_MISSED), S5(AP_S_RS_USEFUL));
+    CHECK(A.sess.ppm_x100 > 9000 && A.sess.ppm_x100 < 11000, "sender clock +100 ppm (%d.%02d)", A.sess.ppm_x100 / 100,
+          A.sess.ppm_x100 % 100);
+    CHECK(A.sess.min[AP_X_LEAD] > 40000 && A.sess.max[AP_X_LEAD] < 50000, "sync lead about 45 ms (%d to %d us)",
+          A.sess.min[AP_X_LEAD], A.sess.max[AP_X_LEAD]);
+
+    // A sender 150 ppm slow: the timeline floor rises with it, nothing is late.
+    s5_begin(U_RP2350, 40);
+    sc_reset(3000, 6000000u);
+    sc.rate = 1.0 + 150e-6;
+    for (int i = 0; i < sc.n; i++) sc.arr[i] = (uint32_t)((double)pkt_us(i) * sc.rate);
+    stream_run();
+    CHECK(S5(AP_S_PLAYED) == 3000 && S5(AP_S_MISSED) == 0 && S5(AP_S_HYP_MISS0) == 0, "slow sender: played %u missed %u",
+          S5(AP_S_PLAYED), S5(AP_S_MISSED));
+    CHECK(A.sess.ppm_x100 < -14000 && A.sess.ppm_x100 > -16000, "sender clock -150 ppm (%d.%02d)", A.sess.ppm_x100 / 100,
+          -A.sess.ppm_x100 % 100);
+}
+
+static void test_stream_challenge_and_depths(void) {
+    // A signature mid-stream borrows the ring; the stream comes back and the signature is right.
+    s5_begin(U_RP2350, 100);
+    sc_reset(600, 6000000u);
+    sc.chal_at = pkt_us(300);
+    rx_n = 0;
+    stream_run();
+    char want[400];
+    snprintf(want, sizeof want, "Apple-Response: %s\r\n", apv_resp);
+    CHECK(next_reply() && has(want), "mid-stream signature correct");
+    CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_MISSED) == 0 && S5(AP_S_PLAYED) >= 580, "mid-stream signature: starts %u played %u",
+          S5(AP_S_STARTS), S5(AP_S_PLAYED));
+
+    // Lateness by design: every 50th packet late by 50 to 320 ms. Each depth misses what exceeds it.
+    s5_begin(U_RP2350, 100);
+    sc_reset(1050, 6000000u);
+    static const uint32_t late[7] = { 50, 80, 120, 170, 220, 270, 320 };
+    for (int i = 25, j = 0; i < sc.n; i += 50, j++) sc.arr[i] += late[j % 7] * 1000u;
+    stream_run();
+    unsigned want_h[AP_HYP] = { 21, 18, 15, 12, 9, 6, 3 };
+    expect_hyp(want_h, "depths");
+    CHECK(S5(AP_S_MISSED) == 15 && S5(AP_S_LATE) == 15, "depths: at 100 ms, %u missed", S5(AP_S_MISSED));
+
+    // Statistics: the session merges into the cumulative copy at its end; clear zeroes both.
+    ApStreamStats c;
+    ap_recv_stats(&A, true, &c);
+    CHECK(c.n[AP_S_PLAYED] == S5(AP_S_PLAYED), "cumulative includes the live session");
+    net_tcp_drop(&T);
+    ap_recv_stats(&A, true, &c);
+    CHECK(c.n[AP_S_PLAYED] == S5(AP_S_PLAYED) && !A.sess_live, "session added once at its end");
+    ap_recv_clear(&A);
+    ap_recv_stats(&A, true, &c);
+    CHECK(c.n[AP_S_PLAYED] == 0 && A.sess.n[AP_S_PLAYED] == 0 && A.info.job_worst_us == 0, "clear");
+}
+
+static void fuzz_stream(long n) {
+    long played = 0, missed = 0;
+    for (long r = 0; r < n; r++) {
+        uint16_t cap = rnd32() & 1 ? U_RP2040 : (uint16_t)((2400u + rnd32() % (U_RP2350 - 2400u)) & ~3u);
+        s5_begin(cap, (uint16_t)(rnd32() % 3 ? 0 : 20 + rnd32() % 300));
+        sc_reset(200 + (int)(rnd32() % 300), rnd32() % 2 ? 0 : 6000000u);
+        sc.seq0 = (uint16_t)rnd32();
+        sc.ts0 = rnd32();
+        sc.sync = rnd32() & 1;
+        sc.answer_us = rnd32() % 3 ? (rnd32() % 200u) * 1000u : 0;
+        sc.garbage = rnd32() % 4 ? 0 : 50;
+        unsigned loss = rnd32() % 60, reord = rnd32() % 60, dupo = rnd32() % 30;
+        for (int i = 0; i < sc.n; i++) {
+            uint32_t x = rnd32() % 1000u;
+            if (x < loss) sc.arr[i] = LOST;
+            else if (x < loss + reord) sc.arr[i] += rnd32() % 400000u;
+            sc.dup[i] = rnd32() % 1000u < dupo;
+        }
+        if (rnd32() % 4 == 0) {
+            int a = (int)(rnd32() % (uint32_t)sc.n), b = a + (int)(rnd32() % 200);
+            for (int i = a; i < b && i < sc.n; i++)
+                if (sc.arr[i] != LOST) sc.arr[i] = pkt_us(b);
+        }
+        if (rnd32() % 8 == 0) {
+            sc.flush_at = pkt_us((int)(rnd32() % (uint32_t)sc.n));
+            sc.flush_seq = (uint16_t)(sc.seq0 + rnd32() % (uint32_t)sc.n);
+        }
+        if (rnd32() % 16 == 0) sc.chal_at = pkt_us((int)(rnd32() % (uint32_t)sc.n));
+        stream_run();
+        CHECK(A.sess.max[AP_X_BYTES] <= (int32_t)A.st.cap, "fuzz stream %ld: ring within its size", r);
+        played += S5(AP_S_PLAYED);
+        missed += S5(AP_S_MISSED);
+    }
+    printf("fuzz: %ld streams, %ld packets played, %ld missed\n", n, played, missed);
+}
+
+// ---- fuzz: an iPhone session with bytes changed, cut and resegmented ----
+
 
 static void fuzz(long n) {
     static char script[8192];
@@ -556,11 +997,52 @@ static void fuzz(long n) {
     printf("fuzz: %ld conversations, %ld requests answered\n", n, replies);
 }
 
+// Real arrival times through the ring: what a ring of CAP bytes at LAT_MS (0 its default) would count.
+static int replay(const char *path, uint16_t cap, uint16_t lat) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 2;
+    s5_begin(cap, lat);
+    sc_reset(0, 6000000u);
+    for (int i = 0; i < NP_MAX; i++) sc.arr[i] = LOST;
+    unsigned long t, seq, ts, len;
+    int first = 1;
+    while (fscanf(f, "A %lu %lu %lu %lu\n", &t, &seq, &ts, &len) == 4) {
+        if (first) {
+            sc.seq0 = (uint16_t)seq;
+            sc.ts0 = (uint32_t)ts;
+            first = 0;
+        }
+        int i = (uint16_t)(seq - sc.seq0);
+        if (i < NP_MAX && sc.arr[i] == LOST) sc.arr[i] = (uint32_t)t;
+        if (i + 1 > sc.n && i < NP_MAX) sc.n = i + 1;
+    }
+    fclose(f);
+    stream_run();
+    printf("replay %s: ring %u B, latency %u ms: %u packets, %u played, %u missed in %u underruns (longest %d), "
+           "%u late, %u overflow, %u decrypted late\n", path, A.st.cap, lat ? lat : ap_recv_default_ms(&A),
+           S5(AP_S_ARRIVED), S5(AP_S_PLAYED), S5(AP_S_MISSED), S5(AP_S_UNDERRUNS), A.sess.max[AP_X_RUN] < 0 ? 0 : A.sess.max[AP_X_RUN], S5(AP_S_LATE),
+           S5(AP_S_OVERFLOW), S5(AP_S_DEC_LATE));
+    static const unsigned d[AP_HYP] = { 40, 60, 100, 150, 200, 250, 300 };
+    for (unsigned k = 0; k < AP_HYP; k++)
+        printf("  depth %3u ms: %5u packets missed in %4u events\n", d[k], S5(AP_S_HYP_MISS0 + k), S5(AP_S_HYP_EV0 + k));
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && strcmp(argv[1], "--replay") == 0)
+        return replay(argv[2], (uint16_t)atoi(argv[3]), (uint16_t)atoi(argv[4]));
     long n = argc > 1 ? atol(argv[1]) : 3000;
     test_session();
     test_malformed();
     test_second_client_and_link();
+    test_stream_steady();
+    test_stream_loss();
+    test_stream_reorder_dup();
+    test_stream_stall();
+    test_stream_flush();
+    test_stream_wrap_and_clock();
+    test_stream_challenge_and_depths();
+    fuzz_stream(n / 10);
     fuzz(n);
     fake_free(&F);
     return test_summary("ap_recv_test");

@@ -594,7 +594,20 @@ static bool mcast_rx(NetMdns *m, NetIf *n, RadioSvc *s, const uint8_t *eth, uint
 }
 
 void net_mdns_eth_rx(void *ctx, NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len) {
+#ifdef DSPI_RADIO_BENCH
+    uint32_t t0 = radio_svc_now(s);
+#endif
     if (!mcast_rx(ctx, n, s, eth, have, len)) n->st.dropped++;
+#ifdef DSPI_RADIO_BENCH
+    uint32_t us = radio_svc_now(s) - t0;
+    NetBigProf *b = &net_big_prof;
+    b->tag |= NET_TAG_MDNS;
+    b->mdns_last = (uint16_t)(us > 0xFFFFu ? 0xFFFFu : us);
+    if (b->mdns_last > b->mdns_worst) {
+        b->mdns_worst = b->mdns_last;
+        b->mdns_len = len;
+    }
+#endif
 }
 
 // ---- send ----

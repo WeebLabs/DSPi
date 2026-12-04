@@ -169,6 +169,7 @@ static void poll_peak(const PollSnap *a, uint32_t t0, uint32_t dt) {
     if (!a->led_pending && s_led_pending) f |= WPF_LED;
     if (rb->bt.slices != a->bt_slices) f |= WPF_BT;
     uint32_t used = (uint32_t)rb->pass_us[0] + rb->pass_us[1] + rb->pass_us[2];
+    net_big_prof.worst_tag = net_big_prof.tag;
     k->worst_us = d;
     memcpy(k->seg_us, rb->pass_us, sizeof rb->pass_us);
     k->seg_us[3] = (uint16_t)(d > used ? d - used : 0);
@@ -398,6 +399,25 @@ static void tcp_timers(uint32_t t0, bool busy) {
 }
 
 #ifdef DSPI_RADIO_BENCH
+#define WLC_GET_PM 85u
+
+// DIAG.RADIO_PATH_PROF mode 0x10 reads the radio's power-save mode once (state 1 asked, 4 in flight).
+static void pm_query(void) {
+    NetBigProf *b = &net_big_prof;
+    RadioSvc *s = &s_radio.svc;
+    if (b->pm_state == 1 && !s_led_pending && radio_ioctl_idle(s)) {
+        if (radio_ioctl_start(s, WLC_GET_PM, false, NULL, 0, 4) == RADIO_OK) b->pm_state = 4;
+    } else if (b->pm_state == 4) {
+        uint16_t n = 0;
+        int32_t st = 0;
+        int r = radio_ioctl_poll(s, &n, &st);
+        if (r == RADIO_PENDING) return;
+        if (r == RADIO_OK && n >= 4) memcpy(&b->pm, radio_pkt, 4);
+        else b->pm = r;
+        b->pm_state = r == RADIO_OK && n >= 4 ? 2 : 3;
+    }
+}
+
 #define PASS_SNAP &snap
 static void pass_end(uint32_t t0, uint32_t dt, const PollSnap *snap) {
     if (dt > s_poll_worst_us) s_poll_worst_us = dt;
@@ -415,6 +435,7 @@ void wireless_poll(void) {
 #ifdef DSPI_RADIO_BENCH
     PollSnap snap;
     poll_snap(&snap);   // before t0, so the bench bookkeeping stays out of the measured time
+    net_big_prof.tag = 0;
 #endif
     uint32_t t0 = time_us_32();
     uint32_t xfers = s_radio.bus.transfers;
@@ -450,6 +471,7 @@ void wireless_poll(void) {
     led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
 #ifdef DSPI_RADIO_BENCH
     big_sink_poll();
+    pm_query();
 #endif
     ctrl_radio_poll(&s_radio);
 #if defined(DSPI_RADIO_AIRPLAY)

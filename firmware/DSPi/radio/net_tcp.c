@@ -439,7 +439,26 @@ static void take_data(NetTcp *t, uint8_t fl, uint32_t seq, const uint8_t *data, 
     }
 }
 
+static bool tcp_rx(void *ctx, NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t ihl, uint16_t tot, uint32_t src);
+
 bool net_tcp_rx(void *ctx, NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t ihl, uint16_t tot, uint32_t src) {
+#ifdef DSPI_RADIO_BENCH
+    uint32_t t0 = radio_svc_now(s);
+    bool r = tcp_rx(ctx, n, s, eth, ihl, tot, src);
+    uint32_t us = radio_svc_now(s) - t0;
+    NetBigProf *b = &net_big_prof;
+    b->tag |= NET_TAG_TCP;
+    if (us > b->tcp_worst) {
+        b->tcp_worst = (uint16_t)(us > 0xFFFFu ? 0xFFFFu : us);
+        b->tcp_len = tot;
+    }
+    return r;
+#else
+    return tcp_rx(ctx, n, s, eth, ihl, tot, src);
+#endif
+}
+
+static bool tcp_rx(void *ctx, NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t ihl, uint16_t tot, uint32_t src) {
     NetTcp *t = ctx;
     uint8_t *h = eth + NET_ETH_HDR + ihl;
     uint16_t tl = (uint16_t)(tot - ihl);

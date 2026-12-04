@@ -13,7 +13,6 @@
 #include "radio/radio_boot.h"
 #include "airplay_key.h"
 
-#define AP_STEP_US 100u   // airplay_plan.md: no crypto step past about 100 us
 
 // The lease starts past every member of the inputs it coexists with.
 #if PICO_RP2350
@@ -32,7 +31,11 @@ typedef struct {
     NetUdpFn prev_big;
     void    *prev_big_ctx;
 } ApLease;
-_Static_assert(AP_LEASE_OFF + sizeof(ApLease) <= sizeof(InputCaptureArena), "AirPlay lease fits the arena");
+// The rest of the arena is the shared region: RSA scratch until RECORD, then the jitter ring.
+#define AP_U_OFF ((AP_LEASE_OFF + sizeof(ApLease) + 3u) & ~(size_t)3u)
+#define AP_U_CAP (sizeof(InputCaptureArena) - AP_U_OFF)
+_Static_assert(AP_U_OFF + sizeof(ApRsaScratch) <= sizeof(InputCaptureArena), "AirPlay lease and RSA scratch fit the arena");
+_Static_assert(AP_U_CAP <= 0xFFFFu, "ring offsets are 16 bits");
 
 // The public half of the AirPlay service record. md=0: no metadata wanted.
 static const char k_raop_txt[] = "txtvers=1\nch=2\ncn=0,1\net=0,1\nek=1\nmd=0\npw=false\nsm=false\nsr=44100\nss=16\n"
@@ -46,6 +49,7 @@ static RadioBoot *s_rb;
 static NetTcp    *s_tcp;
 static NetMdns   *s_mdns;
 static bool       s_enabled;
+static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the ring's default
 
 static ApLease *lease(void) { return (ApLease *)(void *)((uint8_t *)&input_capture_arena + AP_LEASE_OFF); }
 
@@ -64,14 +68,44 @@ static void kick(void) { bg_job_start(&s_job); }
 static void name_fn(char out[32]) { device_name_get(out); }
 
 static bool job_step(void *ctx, uint32_t deadline_us) {
-    uint32_t dl = time_us_32() + AP_STEP_US;
+    uint32_t dl = time_us_32() + AP_STEP_CAP_US;
     if ((int32_t)(deadline_us - dl) < 0) dl = deadline_us;
+#ifdef DSPI_RADIO_BENCH
+    const ApRecv *a = ctx;
+    uint32_t t0 = time_us_32();
+    bool done = ap_recv_step(ctx, dl);
+    uint32_t el = time_us_32() - t0;
+    uint16_t *w = a->st.playing ? &net_big_prof.ap_play_worst : &net_big_prof.ap_tx_worst;
+    if (el > *w) *w = (uint16_t)(el > 0xFFFFu ? 0xFFFFu : el);
+    return done;
+#else
     return ap_recv_step(ctx, dl);
+#endif
+}
+
+static bool send_ctl(const uint8_t *p, uint16_t len, uint32_t ip, uint16_t port, const uint8_t mac[6]) {
+    RadioSvc *s = &s_rb->svc;
+    NetIf *n = &s_rb->net;
+    uint8_t *e = radio_eth_tx_buf(s);
+    if (!e || len > RADIO_ETH_MAX - NET_UDP_OFF) return false;
+    memcpy(e + NET_UDP_OFF, p, len);
+    return net_udp_send(n, s, mac, n->ip, ip, AP_PORT_CONTROL, port, len) == RADIO_OK;
 }
 
 static bool on_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     ApLease *l = ctx;
+#ifdef DSPI_RADIO_BENCH
+    uint32_t t0 = time_us_32();
+    bool mine = ap_recv_udp(&l->core, u);
+    uint32_t el = time_us_32() - t0;
+    if (mine) {
+        net_big_prof.tag |= NET_TAG_AP_UDP;
+        if (el > net_big_prof.ap_udp_worst) net_big_prof.ap_udp_worst = (uint16_t)(el > 0xFFFFu ? 0xFFFFu : el);
+        return true;
+    }
+#else
     if (ap_recv_udp(&l->core, u)) return true;
+#endif
     return l->prev_udp ? l->prev_udp(l->prev_udp_ctx, n, s, u) : false;
 }
 
@@ -90,6 +124,10 @@ static void lease_take(void) {
     a->key = &ap_airplay_key;
     a->now_us = now_us;
     a->kick = kick;
+    a->send_ctl = send_ctl;
+    a->u = (uint8_t *)&input_capture_arena + AP_U_OFF;
+    a->u_cap = (uint16_t)AP_U_CAP;
+    a->lat_ms = s_latency_ms;
     ap_recv_start(a);
     l->prev_udp = n->on_udp;
     l->prev_udp_ctx = n->udp_ctx;
@@ -143,6 +181,7 @@ void airplay_poll(void) {
     // The bench sink's buffer, if lent, gives way to the lease's.
     RadioSvc *s = &s_rb->svc;
     if (s_rb->net.link && s->big_buf != s_ap->big) radio_svc_lend_big(s, s_ap->big, AP_BIG_BYTES);
+    if (ap_recv_due(s_ap, time_us_32())) bg_job_start(&s_job);
 }
 
 void airplay_arena_claim(InputArenaOwner owner) {
@@ -195,6 +234,44 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
         put32(out + 88, a->last_us ? (time_us_32() - a->last_us) / 1000u : 0xFFFFFFFFu);
     }
     out[0] = f;
-    put16(out + 84, (uint16_t)sizeof(ApLease));
+    put16(out + 84, (uint16_t)(sizeof(InputCaptureArena) - AP_LEASE_OFF));
     put16(out + 86, (uint16_t)AP_LEASE_OFF);
+}
+
+// Layout in pages/radio.def (AIRPLAY_STREAM). which: 0 this session, 1 every session.
+void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which) {
+    memset(out, 0, AIRPLAY_STREAM_LEN);
+    const ApRecv *a = s_ap;
+    out[1] = which;
+    put16(out + 2, AP_S_COUNT);
+    put16(out + 4, (uint16_t)AP_U_CAP);
+    put16(out + 8, s_latency_ms);
+    if (!a) return;
+    const ApStream *st = &a->st;
+    out[0] = (uint8_t)(1u | (st->on ? 2u : 0u) | (st->playing ? 4u : 0u) | (st->locked ? 8u : 0u) |
+                       (a->key_ready ? 16u : 0u));
+    put16(out + 6, (uint16_t)(st->playing ? st->lat_us / 1000u : 0u));
+    put16(out + 10, ap_recv_default_ms(a));
+    put16(out + 12, st->used);
+    put16(out + 14, ap_recv_ring_pkts(a));
+    _Static_assert(AP_U_COUNT == 5 && AP_X_COUNT == 5, "AIRPLAY_STREAM layout");
+    memcpy(out + 16, a->unit_worst, sizeof a->unit_worst);
+    ApStreamStats x;
+    ap_recv_stats(a, which != 0, &x);
+    put32(out + 28, (uint32_t)x.ppm_x100);
+    memcpy(out + 32, x.max, sizeof x.max);
+    memcpy(out + 52, x.min, sizeof x.min);
+    _Static_assert(72u + 4u * AP_S_COUNT + 12u == AIRPLAY_STREAM_LEN, "AIRPLAY_STREAM length");
+    memcpy(out + 72, x.n, sizeof x.n);
+    put32(out + 228, a->job_us);
+    put32(out + 232, a->steps);
+    put16(out + 236, a->steps_over);
+}
+
+void airplay_stream_clear(bool set_latency, uint16_t ms) {
+    if (set_latency) {
+        s_latency_ms = ms;
+        if (s_ap) s_ap->lat_ms = ms;
+    }
+    if (s_ap) ap_recv_clear(s_ap);
 }
