@@ -6,6 +6,10 @@
 #include "notify.h"
 #include "radio/ctrl_radio.h"
 #include "radio/net_mdns.h"
+#if defined(DSPI_RADIO_AIRPLAY)
+#include "airplay.h"
+_Static_assert(AIRPLAY_STATUS_LEN == 92u, "RADIO.AIRPLAY_STATUS length");
+#endif
 #include "hardware/timer.h"
 
 static VcResult radio_status_get(VcCtx *c) {
@@ -250,8 +254,8 @@ static VcResult radio_mdns_status_get(VcCtx *c) {
     memset(c->out + 4, 0, MDNS_LABEL_MAX);
     net_mdns_label(m, n->mac, (char *)c->out + 4);
     vc_out_u16(c, 20, m->port);
-    vc_out_u8(c, 22, m->pend);
-    vc_out_u8(c, 23, m->lg_ans);
+    vc_out_u8(c, 22, (uint8_t)(m->pend & 0x7Fu));   // host and _dspi records only, as before AirPlay
+    vc_out_u8(c, 23, (uint8_t)(m->lg_ans & 0x7Fu));
     net_put32(c->out + 24, m->state >= MDNS_PROBE ? m->ip : 0);
     int32_t next = (int32_t)(m->due - time_us_32());
     bool timed = m->state == MDNS_PROBE || m->state == MDNS_ANNOUNCE || m->pend;
@@ -297,6 +301,27 @@ static VcResult radio_ctrl_status_get(VcCtx *c) {
     vc_out_u16(c, 38, (uint16_t)notify_consumer_drops[NOTIFY_CONSUMER_UDP]);
     return VC_OK;
 }
+
+#if defined(DSPI_RADIO_AIRPLAY)
+static VcResult radio_airplay_config_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    uint16_t q = wireless_airplay_pending();
+    vc_out_u8(c, 0, r ? r->airplay : 0);
+    vc_out_u8(c, 1, (uint8_t)((q ? 1u : 0u) | (r && r->airplay ? 2u : 0u)));
+    vc_out_u8(c, 2, (uint8_t)q);
+    return VC_OK;
+}
+
+static VcResult radio_airplay_config_set(VcCtx *c) {
+    if (c->in[0] > 1) return VC_ERR_VALUE;
+    return (VcResult)wireless_airplay_set(c->in[0] != 0);
+}
+
+static VcResult radio_airplay_status_get(VcCtx *c) {
+    airplay_status(c->out);
+    return VC_OK;
+}
+#endif
 
 static VcResult radio_restart_set(VcCtx *c) {
     (void)c;

@@ -77,6 +77,18 @@ void net_eth_rx(void *ctx, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint
 // on_big_udp, everything else is dropped. Nothing is ever sent in reply.
 void net_eth_rx_big(NetIf *n, struct RadioSvc *s, const uint8_t *eth, uint16_t len);
 
+#ifdef DSPI_RADIO_BENCH
+// Bench split of net_eth_rx_big() in bus-clock us (DIAG.RADIO_PATH_PROF): checks and checksums,
+// then the hook. mode NET_BIG_PROF_BYTES brings back the byte-wise checksum for an A/B.
+enum { NET_BIG_PROF_BYTES = 0x01, NET_BIG_PROF_SINK_BYTES = 0x02 };
+typedef struct {
+    uint32_t frames;
+    uint16_t csum_us, csum_worst, cb_us, cb_worst, total_us, total_worst;
+    uint8_t  mode;
+} NetBigProf;
+extern NetBigProf net_big_prof;
+#endif
+
 // RFC 1071. net_sum adds bytes to a running 32-bit sum; net_csum folds and complements it.
 uint32_t net_sum(const uint8_t *p, uint32_t n, uint32_t acc);
 uint16_t net_csum(uint32_t acc);

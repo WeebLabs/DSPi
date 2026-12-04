@@ -30,6 +30,15 @@ DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
+RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS = 0x0D43, 0x0D44
+DIAG_PATH_PROF = 0xF07B
+AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
+AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX".split()
+AP_FLAGS = ((0x01, "on"), (0x02, "leased"), (0x04, "lent"), (0x08, "key"), (0x10, "advertised"),
+            (0x20, "no-arena"))
+AP_FIELDS = ("packets bytes gaps reorder largest max_gap_us hist worst_late_us sign_us unwrap_us connect_us "
+             "proofs_ok proofs_bad requests bad sessions flushes control timing foreign volume_cdb discarded "
+             "job_worst_us refused lease_bytes lease_off since_ms").split()
 MDNS_STATES = "OFF JOIN PROBE ANNOUNCE ON BYE".split()
 MDNS_RECORDS = "A NSEC(host) PTR SRV TXT NSEC(instance) PTR(meta)".split()
 MDNS_COUNTERS = ("queries answered responses legacy known limited probes conflicts malformed igmp_queries "
@@ -815,6 +824,69 @@ def fmt_join_step(step, joined):
     return name_of(names, step & 0x7F) + ("(out)" if step & 0x80 else "")
 
 
+def get_airplay(dev):
+    """RADIO.AIRPLAY_STATUS as a dict (layout: firmware/DSPi/vendor/pages/radio.def)."""
+    r = bytes(dev.pget(RADIO_AIRPLAY_STATUS, length=92))
+    v = list(struct.unpack_from("<3IHHI", r, 8)) + [list(struct.unpack_from("<6H", r, 28))]
+    v += list(struct.unpack_from("<4I", r, 40)) + list(struct.unpack_from("<9Hh", r, 56))
+    v += [struct.unpack_from("<I", r, 76)[0]] + list(struct.unpack_from("<4H", r, 80)) + [struct.unpack_from("<I", r, 88)[0]]
+    d = dict(zip(AP_FIELDS, v))
+    d.update(flags=r[0], state=r[1], err=r[2], peer=".".join(str(b) for b in r[4:8]))
+    return d
+
+
+def get_airplay_config(dev):
+    r = bytes(dev.pget(RADIO_AIRPLAY_CONFIG, length=4))
+    return {"stored": r[0], "flags": r[1], "queued": r[2]}
+
+
+def fmt_airplay(d, c):
+    on = " ".join(n for b, n in AP_FLAGS if d["flags"] & b) or "off"
+    lines = [f"airplay    stored {'on' if c['stored'] else 'off'}{' (write queued)' if c['flags'] & 1 else ''}; "
+             f"live: {on}; session {name_of(AP_STATES, d['state'])}, last error {name_of(AP_ERRORS, d['err'])}, "
+             f"peer {d['peer']}",
+             f"rtsp       {d['requests']} requests, {d['bad']} bad, {d['sessions']} sessions, {d['flushes']} flushes, "
+             f"{d['refused']} second clients refused, volume {d['volume_cdb'] / 100:.2f} dB, "
+             f"{d['discarded']} body bytes dropped",
+             f"crypto     sign {d['sign_us'] / 1000:.1f} ms, unwrap {d['unwrap_us'] / 1000:.1f} ms, connect "
+             f"{d['connect_us'] / 1000:.1f} ms, key proofs {d['proofs_ok']} good {d['proofs_bad']} bad, "
+             f"worst step {d['job_worst_us']} us",
+             f"rtp        {d['packets']} packets, {d['bytes']} bytes, {d['gaps']} missing, {d['reorder']} reordered, "
+             f"largest {d['largest']} B; control {d['control']}, timing {d['timing']}, foreign {d['foreign']}",
+             f"arrival    longest gap {d['max_gap_us'] / 1000:.1f} ms, worst lateness {d['worst_late_us'] / 1000:.1f} ms; "
+             f"gaps <10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in d['hist'])}; last packet "
+             f"{'never' if d['since_ms'] == 0xFFFFFFFF else str(d['since_ms']) + ' ms ago'}",
+             f"memory     lease {d['lease_bytes']} B at arena offset {d['lease_off']}"]
+    return "\n".join(lines)
+
+
+def cmd_airplay(dev, setting):
+    if setting is not None:
+        dev.pset(RADIO_AIRPLAY_CONFIG, bytes([1 if setting == "on" else 0]))
+        for _ in range(50):
+            if not get_airplay_config(dev)["flags"] & 1:
+                break
+            time.sleep(0.1)
+    print(fmt_airplay(get_airplay(dev), get_airplay_config(dev)))
+    return 0
+
+
+def cmd_path_prof(dev, mode):
+    """Bench split of the large-frame path and the AES bench job (DIAG.RADIO_PATH_PROF)."""
+    if mode is not None:
+        dev.pset(DIAG_PATH_PROF, bytes([mode]))
+    r = bytes(dev.pget(DIAG_PATH_PROF, length=28))
+    frames = struct.unpack_from("<I", r, 0)[0]
+    t = struct.unpack_from("<6H", r, 4)
+    a = struct.unpack_from("<4H", r, 20)
+    print(f"mode       {r[16]:#04x} (1 byte-wise checksum, 2 byte-wise sink sum, 4 old AES estimate, 8 one-block AES units)")
+    print(f"frames     {frames}: checks+checksums last {t[0]} worst {t[1]} us, hook last {t[2]} worst {t[3]} us, "
+          f"whole last {t[4]} worst {t[5]} us")
+    print(f"aes bench  worst unit first in a step {a[0]} us, later unit {a[1]} us, packet boundary {a[2]} us, "
+          f"steps past 100 us: {a[3]}")
+    return 0
+
+
 def cmd_poll_peaks(dev, clear):
     """Bench wireless_poll() peaks per phase and the context of the overall worst call."""
     r = dev.pget(DIAG_POLL_PEAKS, length=60)
@@ -861,6 +933,10 @@ def main(argv=None):
     ap.add_argument("--net", action="store_true",
                     help="DHCP lease and IP counters; with --restart also wait for a lease after each restart")
     ap.add_argument("--mdns", action="store_true", help="mDNS responder state, host name and counters")
+    ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off"],
+                    help="AirPlay receiver status; on or off stores the enable first")
+    ap.add_argument("--path-prof", nargs="?", const=-1, type=int, metavar="MODE",
+                    help="bench: large-frame and AES step split; MODE sets the A/B switches and clears")
     ap.add_argument("--renew", choices=["renew", "rebind", "expire"],
                     help="bench: force a DHCP renewal, rebind or expiry now and wait for the lease")
     ap.add_argument("--clear", action="store_true", help="with --poll-peaks: clear them after reading")
@@ -877,6 +953,10 @@ def main(argv=None):
                     [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
         if a.usb:
             return cmd_usb(dev)
+        if a.airplay is not None:
+            return cmd_airplay(dev, a.airplay or None)
+        if a.path_prof is not None:
+            return cmd_path_prof(dev, None if a.path_prof < 0 else a.path_prof)
         if a.poll_peaks:
             return cmd_poll_peaks(dev, a.clear)
         if a.restart:

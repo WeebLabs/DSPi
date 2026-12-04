@@ -10,8 +10,10 @@
 #include "net_ip.h"
 
 #define MDNS_GROUP        0xE00000FBu   // 224.0.0.251
-#define MDNS_TXT_MAX      128u          // encoded TXT bytes; keeps the largest response well inside the buffer
+#define MDNS_TXT_MAX      160u          // encoded TXT bytes per service; keeps the largest response inside the buffer
+#define MDNS_TXT_PAIR_MAX 232u          // both services' TXTs together: an announcement of every record must fit
 #define MDNS_LABEL_MAX    16u           // "dspi-xxxx-NNN" and its NUL
+#define MDNS_RLABEL_MAX   52u           // AirPlay instance "<12 hex MAC>@<name up to 32>-NNN" and its NUL
 
 // Values reach hosts (RADIO.MDNS_STATUS): append only.
 typedef enum {
@@ -23,9 +25,10 @@ typedef enum {
     MDNS_BYE,           // goodbye (TTL 0) owed, then OFF
 } MdnsState;
 
-// Record bits, also the order records are written in.
-enum { MR_A = 0x01, MR_HNSEC = 0x02, MR_PTR = 0x04, MR_SRV = 0x08, MR_TXT = 0x10, MR_INSEC = 0x20, MR_META = 0x40 };
-#define MDNS_RECORDS 7u
+// Record bits, also the order records are written in. MR_R* are the AirPlay (_raop._tcp) service.
+enum { MR_A = 0x01, MR_HNSEC = 0x02, MR_PTR = 0x04, MR_SRV = 0x08, MR_TXT = 0x10, MR_INSEC = 0x20, MR_META = 0x40,
+       MR_RPTR = 0x80, MR_RSRV = 0x100, MR_RTXT = 0x200, MR_RNSEC = 0x400, MR_RMETA = 0x800 };
+#define MDNS_RECORDS 12u
 
 // Counters for RADIO.MDNS_STATUS, wrapping u16.
 typedef struct {
@@ -43,19 +46,28 @@ typedef struct {
     uint16_t tx_lost;      // sends that found no buffer or credit within the retry window
 } MdnsStats;
 
+// The device name for the AirPlay instance label, NUL padded (input_source_names.h device_name_get).
+typedef void (*MdnsNameFn)(char out[32]);
+
 typedef struct NetMdns {
-    // Configuration (net_mdns_config).
+    // Configuration (net_mdns_config, net_mdns_raop).
     const char *txt;       // TXT items separated by '\n', in flash
+    const char *rtxt;      // the same for _raop._tcp
+    MdnsNameFn rname;
     uint16_t port;         // SRV port: the UDP control port
-    bool     want;         // advertise: UDP control is on
+    uint16_t rport;        // _raop._tcp SRV port (RTSP)
+    bool     want;         // advertise _dspi._udp: UDP control is on
+    bool     want_raop;    // advertise _raop._tcp: AirPlay is listening
     uint8_t  state;        // MdnsState
     uint8_t  count;        // probes or announcements sent in this state
     uint8_t  suffix;       // conflicts so far: 0 is "dspi-xxxx", n is "dspi-xxxx-(n+1)"
-    uint8_t  pend;         // multicast answers owed (MR_*)
     uint8_t  igmp;         // membership reports owed
     uint8_t  mc;           // radio multicast list (MC_* in net_mdns.c)
-    uint8_t  lg_ans;       // legacy reply answers owed, 0 when none
     uint8_t  lg_qn;        // legacy question: name id
+    uint16_t pend;         // multicast answers owed (MR_*)
+    uint16_t lg_ans;       // legacy reply answers owed, 0 when none
+    uint16_t recs;         // records probed or announced for the services wanted then
+    uint16_t bye;          // records owed a goodbye after one service was switched off
     uint16_t lg_qt;        // legacy question: type
     uint16_t lg_port, lg_id;
     uint8_t  lg_mac[6];
@@ -71,6 +83,9 @@ typedef struct NetMdns {
 void net_mdns_init(NetMdns *m, NetIf *n, const char *txt);
 // want: UDP control is on. Turning it off sends goodbyes while an address is held.
 void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now);
+// _raop._tcp, advertised while want; txt and name as for net_mdns_init. Either service alone
+// keeps the host name; the last one off sends the goodbyes and leaves the group.
+void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNameFn name, uint32_t now);
 // The radio restarted: its multicast list is empty and its ioctl engine was reset.
 void net_mdns_radio_reset(NetMdns *m);
 // Once per radio pass while UP. busy: this pass already did bus work, so sends wait (briefly).
@@ -79,5 +94,7 @@ void net_mdns_poll(NetMdns *m, NetIf *n, struct RadioSvc *s, uint32_t now, bool 
 void net_mdns_eth_rx(void *ctx, NetIf *n, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
 // The host label in use ("dspi-xxxx" or "dspi-xxxx-N"), NUL terminated. Returns its length.
 uint8_t net_mdns_label(const NetMdns *m, const uint8_t mac[6], char out[MDNS_LABEL_MAX]);
+// The AirPlay instance label ("2CCF679FA7E8@DSPi"), NUL terminated. Returns its length.
+uint8_t net_mdns_raop_label(const NetMdns *m, const uint8_t mac[6], char out[MDNS_RLABEL_MAX]);
 
 #endif // NET_MDNS_H

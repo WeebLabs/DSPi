@@ -15,7 +15,13 @@ typedef struct {
     uint16_t worst_step_us, worst_gap_us;   // gap: between the starts of consecutive steps
     uint32_t units, passes;
     uint32_t aes_bytes_per_s, aes_ns_per_1408, aes_check;
+    // DIAG.RADIO_PATH_PROF: worst AES unit first in its step (cold XIP) and later, worst
+    // packet-boundary work (refill and check), steps past 100 us.
+    uint16_t unit_first_worst, unit_worst, edge_worst, over_100;
 } ApBenchResult;
+
+// DIAG.RADIO_PATH_PROF mode bits for the AES job (net_ip.h holds the others).
+enum { AP_BENCH_MODE_OLD_EST = 0x04, AP_BENCH_MODE_UNIT1 = 0x08 };
 
 int airplay_bench_start(uint8_t op);   // 0, or -1 when busy or op is unknown
 const ApBenchResult *airplay_bench_result(void);

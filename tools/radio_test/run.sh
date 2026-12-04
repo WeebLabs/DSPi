@@ -25,7 +25,7 @@ CRYPTO=("$RADIO/ap_rsa.c" "$RADIO/ap_sha1.c" "$RADIO/ap_aes.c")
 KEY="${DSPI_AIRPLAY_KEY:-$RADIO/airplay_key.pem}"
 
 echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
-for f in "${SRCS[@]}" "${CRYPTO[@]}"; do
+for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
@@ -60,6 +60,11 @@ for lb in 16 32; do
     cc "${CFLAGS[@]}" -DAP_LIMB_BITS=$lb -I"$WORK" -o "$WORK/ap_crypto_test$lb" "$HERE/ap_crypto_test.c" "${CRYPTO[@]}"
     "$WORK/ap_crypto_test$lb" || status=1
 done
+
+echo "== ap_recv_test (AirPlay RTSP and RTP over net_tcp.c; fuzz: 3000 conversations)"
+python3 -I "$HERE/ap_recv_vectors.py" "$KEY" "$WORK/ap_recv_vectors.h" "$WORK"
+cc "${CFLAGS[@]}" -I"$WORK" -o "$WORK/ap_recv_test" "$HERE/ap_recv_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c"
+"$WORK/ap_recv_test" 3000 || status=1
 
 BLOBS=""
 for d in "$ROOT/build-rp2040-radio/DSPi/radio_blobs" "$ROOT/build-rp2350-radio/DSPi/radio_blobs"; do

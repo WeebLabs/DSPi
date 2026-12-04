@@ -20,6 +20,9 @@
 #include "radio/bt_snoop.h"
 #include "usb_health.h"
 #endif
+#if defined(DSPI_RADIO_AIRPLAY)
+#include "airplay.h"
+#endif
 
 #include "hardware/timer.h"
 
@@ -41,7 +44,7 @@
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
-       OP_FACTORY = 0x20, OP_CTRL = 0x40 };
+       OP_FACTORY = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80 };
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -68,6 +71,9 @@ static bool      s_scan_hold;         // the scan table holds the region (with o
 static uint32_t  s_scan_until;
 static uint8_t   s_op_ctrl;
 static uint16_t  s_op_port;
+#if defined(DSPI_RADIO_AIRPLAY)
+static uint8_t   s_op_airplay;
+#endif
 #ifdef DSPI_RADIO_BENCH
 static bool      s_led_gap_long;      // double blink: the next off period is the long one
 #endif
@@ -96,6 +102,7 @@ _Static_assert(TRANSIENT_RADIO_SCAN_TAB - TRANSIENT_RADIO_SCAN_SSID >= 33u &&
 _Static_assert(CTRL_WIRE_VERSION == 1u, "TXT wire= follows CTRL_WIRE_VERSION");
 static const char k_mdns_txt[] = "txtvers=1\nwire=1\nvc=" MDNS_STR(VC_PROTOCOL_MAJOR) "\nplat=" MDNS_PLAT
     "\nfw=" MDNS_STR(FW_VERSION_MAJOR) "." MDNS_STR(FW_VERSION_MINOR) "." MDNS_STR(FW_VERSION_PATCH) MDNS_BETA;
+_Static_assert(sizeof k_mdns_txt <= 72u, "the DSPi TXT shares MDNS_TXT_PAIR_MAX with AirPlay's (airplay.c)");
 
 // Advertise exactly while UDP control is on, on the port it listens on.
 static void mdns_config(void) {
@@ -211,6 +218,29 @@ const NetTcp *wireless_tcp(void) { return &s_tcp; }
 static _Alignas(4) uint8_t s_big_buf[1536];
 static WirelessBigSink s_big;   // wireless_init() turns it on
 
+typedef uint32_t __attribute__((may_alias)) sink_u32a;
+
+// Sum of the payload as little-endian u32 words from its start, read as aligned words. The last
+// aligned word may extend past the payload, never past the lent buffer.
+static uint32_t sink_sum(const uint8_t *p, uint16_t n) {
+    uint32_t sum = 0, i = 0;
+    unsigned k = (uintptr_t)p & 3u;
+    if (!k) {
+        for (const sink_u32a *w = (const sink_u32a *)(const void *)p; i + 4u <= n; i += 4u) sum += *w++;
+    } else {
+        const sink_u32a *w = (const sink_u32a *)(const void *)(p - k);
+        unsigned sh = 8u * k;
+        uint32_t lo = *w++;
+        for (; i + 4u <= n; i += 4u) {
+            uint32_t hi = *w++;
+            sum += (lo >> sh) | (hi << (32u - sh));
+            lo = hi;
+        }
+    }
+    for (; i < n; i++) sum += (uint32_t)p[i] << (8u * (i & 3u));
+    return sum;
+}
+
 static bool big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     (void)ctx, (void)n, (void)s;
     WirelessBigSink *k = &s_big;
@@ -224,7 +254,11 @@ static bool big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     }
     const uint8_t *p = u->data;
     uint32_t sum = 0, seq = u->len >= 4 ? net_be32(p) : 0;
-    for (uint16_t i = 0; i < u->len; i++) sum += (uint32_t)p[i] << (8u * (i & 3u));
+    if (net_big_prof.mode & NET_BIG_PROF_SINK_BYTES) {
+        for (uint16_t i = 0; i < u->len; i++) sum += (uint32_t)p[i] << (8u * (i & 3u));
+    } else {
+        sum = sink_sum(p, u->len);
+    }
     if (k->dgrams && seq != k->last_seq + 1u) {
         if ((int32_t)(seq - k->last_seq) > 0) k->gaps += seq - k->last_seq - 1u;
         else k->reorder++;
@@ -241,7 +275,7 @@ static bool big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
 static void big_sink_poll(void) {
     RadioSvc *s = &s_radio.svc;
     if (s_big.on && s_radio.net.link && !s->big_buf) radio_svc_lend_big(s, s_big_buf, sizeof s_big_buf);
-    else if (!s_big.on && s->big_buf) radio_svc_take_big(s);
+    else if (!s_big.on && s->big_buf == s_big_buf) radio_svc_take_big(s);
 }
 
 const WirelessBigSink *wireless_big_sink(void) { return &s_big; }
@@ -274,6 +308,10 @@ void wireless_init(void) {
 #ifdef DSPI_RADIO_BENCH
     tcp_echo_listen();
     s_radio.net.on_big_udp = big_sink_udp;
+#endif
+#if defined(DSPI_RADIO_AIRPLAY)
+    airplay_init(&s_radio, &s_tcp, &s_mdns);   // after the hooks it chains in front of
+    airplay_config(r && r->airplay);
 #endif
     radio_boot_restart(&s_radio, false);
 }
@@ -414,6 +452,9 @@ void wireless_poll(void) {
     big_sink_poll();
 #endif
     ctrl_radio_poll(&s_radio);
+#if defined(DSPI_RADIO_AIRPLAY)
+    airplay_poll();
+#endif
     net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
@@ -483,7 +524,7 @@ static uint8_t queue_op(uint8_t op) {
 
 uint8_t wireless_wifi_forget(bool all) {
     // Forgetting everything supersedes the settings queued before it.
-    if (all && s_inited) s_ops &= (uint8_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL);
+    if (all && s_inited) s_ops &= (uint8_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL | OP_AIRPLAY);
     return queue_op(all ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -501,8 +542,8 @@ uint8_t wireless_wifi_enable_set(bool on) {
 // Decision D2: keep the network and bonds, switch wireless control off. Writes only on a change.
 void wireless_factory_reset(void) {
     const RadioStoreRec *r = wireless_store();
-    if ((r && r->ctrl_enable) || (s_ops & OP_CTRL)) {
-        s_ops &= (uint8_t)~OP_CTRL;
+    if ((r && (r->ctrl_enable || r->airplay)) || (s_ops & (OP_CTRL | OP_AIRPLAY))) {
+        s_ops &= (uint8_t)~(OP_CTRL | OP_AIRPLAY);
         s_ops |= OP_FACTORY;
     }
 }
@@ -532,6 +573,9 @@ void wireless_store_write(void) {
         n->ctrl_enable = s_op_ctrl;
         n->ctrl_port = s_op_port;
     }
+#if defined(DSPI_RADIO_AIRPLAY)
+    if (ops & OP_AIRPLAY) n->airplay = s_op_airplay;
+#endif
     if (ops & OP_FACTORY) radio_store_factory(n);
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
@@ -548,6 +592,9 @@ void wireless_store_write(void) {
     if (err) printf("radio: settings write failed\n");
     ctrl_radio_config(r);
     mdns_config();
+#if defined(DSPI_RADIO_AIRPLAY)
+    airplay_config(r && r->airplay);
+#endif
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;
     if (memcmp(cc, s_radio.country, 2) != 0) {
@@ -604,6 +651,16 @@ uint8_t wireless_ctrl_token_set(const uint8_t tok[8]) {
 }
 
 uint16_t wireless_ctrl_pending(void) { return (uint16_t)((s_ops & OP_CTRL) ? 0x100u | s_op_ctrl : 0u); }
+
+#if defined(DSPI_RADIO_AIRPLAY)
+uint8_t wireless_airplay_set(bool on) {
+    s_op_airplay = on;
+    s_ops &= (uint8_t)~OP_FACTORY;   // the later request wins
+    return queue_op(OP_AIRPLAY);
+}
+
+uint16_t wireless_airplay_pending(void) { return (uint16_t)((s_ops & OP_AIRPLAY) ? 0x100u | s_op_airplay : 0u); }
+#endif
 
 #ifdef DSPI_RADIO_BENCH
 uint8_t wireless_ctrl_enable_set(uint8_t bits) {

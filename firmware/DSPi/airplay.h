@@ -1,0 +1,32 @@
+/*
+ * airplay.h: AirPlay receiver glue (DSPI_RADIO_AIRPLAY builds): the arena lease, the background
+ * job, the radio hooks and discovery around radio/ap_recv.c. Main loop only.
+ * Design: "AirPlay receiver (stage 4)" in Documentation/current_architecture.md.
+ */
+#ifndef AIRPLAY_H
+#define AIRPLAY_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "input_capture_arena.h"
+#include "radio/ap_rsa.h"
+
+struct RadioBoot;
+struct NetTcp;
+struct NetMdns;
+
+// RADIO.AIRPLAY_STATUS flags.
+enum { AIRPLAY_F_ENABLED = 0x01, AIRPLAY_F_LEASED = 0x02, AIRPLAY_F_LENT = 0x04, AIRPLAY_F_KEY = 0x08,
+       AIRPLAY_F_ADVERTISED = 0x10, AIRPLAY_F_NO_ARENA = 0x20 };
+#define AIRPLAY_STATUS_LEN 92u
+
+void airplay_init(struct RadioBoot *rb, struct NetTcp *t, struct NetMdns *m);
+void airplay_config(bool enabled);   // the stored enable, at init and after each settings write
+void airplay_poll(void);             // each wireless pass while the radio is UP
+// input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
+void airplay_arena_claim(InputArenaOwner owner);
+void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
+// The RSA key, shared with the bench so the key tables are linked once.
+const ApRsaKey *airplay_key(void);
+
+#endif // AIRPLAY_H

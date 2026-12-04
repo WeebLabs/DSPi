@@ -252,7 +252,7 @@ if (DSPI_RADIO)
             DEPENDS ${AIRPLAY_KEY_TOOL} ${DSPI_AIRPLAY_KEY}
             COMMENT "Generating the AirPlay key header"
             VERBATIM)
-        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c ${AIRPLAY_KEY_H})
+        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c airplay.c ${AIRPLAY_KEY_H})
         target_include_directories(DSPi PRIVATE ${AIRPLAY_GEN_DIR})
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1)
     else()

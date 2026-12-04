@@ -32,7 +32,8 @@ typedef struct {
     uint8_t   token[8];
     uint8_t   bonds[RADIO_STORE_BONDS][RADIO_STORE_BOND_LEN];
     uint16_t  ctrl_port;     // UDP control port, 0 = CTRL_WIRE_PORT_DEFAULT (Phase 4)
-    uint8_t   reserved[42];
+    uint8_t   airplay;       // 1: the AirPlay receiver is on (stage 4); older records read 0
+    uint8_t   reserved[41];
 } RadioStoreRec;
 
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");
@@ -52,7 +53,7 @@ bool radio_store_key_part(RadioStoreRec *r, uint8_t half, const uint8_t *p, uint
 // Turns staged settings into a storable network. key_new: a key was sent in this stage, so
 // 64 hex digits become a PMK. Returns WIFI_R_NONE or WIFI_R_BAD_CONFIG; r is changed only on success.
 uint8_t radio_store_finish(RadioStoreRec *r, uint8_t security, bool key_new);
-// Decision D2: factory reset keeps credentials and bonds and turns wireless control off.
+// Decision D2: factory reset keeps credentials and bonds and turns wireless control and AirPlay off.
 // Returns true when the record changed.
 bool radio_store_factory(RadioStoreRec *r);
 // all false: forget the Wi-Fi network only; true: every radio setting back to defaults.

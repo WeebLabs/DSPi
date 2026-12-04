@@ -39,20 +39,31 @@
 #define RECORDS_MAX     48u       // records examined per packet; a 622 B frame holds fewer
 
 enum { MC_MAY = 0x01, MC_OK = 0x02, MC_BUSY = 0x04, MC_ADD = 0x08, MC_DEFEND = 0x10 };
-enum { NM_NONE = 0, NM_HOST, NM_INST, NM_SVC, NM_META, NM_UDP, NM_LOCAL };
-enum { L_OTHER = 0, L_ME, L_DSPI, L_UDP, L_LOCAL, L_SVCS, L_DNSSD };
-#define PAT2(a, b)       ((a) << 3 | (b))
-#define PAT3(a, b, c)    (PAT2(a, b) << 3 | (c))
-#define PAT4(a, b, c, d) (PAT3(a, b, c) << 3 | (d))
-#define ALL_RECORDS      (MR_A | MR_HNSEC | MR_PTR | MR_SRV | MR_TXT | MR_INSEC | MR_META)
-#define SHARED           (MR_PTR | MR_META)
-#define GOODBYE          (MR_A | MR_PTR | MR_SRV | MR_TXT | MR_META)
+enum { NM_NONE = 0, NM_HOST, NM_INST, NM_SVC, NM_META, NM_RINST, NM_RSVC, NM_UDP, NM_TCP, NM_LOCAL };
+enum { L_OTHER = 0, L_ME, L_DSPI, L_UDP, L_LOCAL, L_SVCS, L_DNSSD, L_RME, L_RAOP, L_TCP };
+#define PAT2(a, b)       ((a) << 4 | (b))
+#define PAT3(a, b, c)    (PAT2(a, b) << 4 | (c))
+#define PAT4(a, b, c, d) (PAT3(a, b, c) << 4 | (d))
+#define HOST_RECS        (MR_A | MR_HNSEC)
+#define DSPI_RECS        (MR_PTR | MR_SRV | MR_TXT | MR_INSEC | MR_META)
+#define RAOP_RECS        (MR_RPTR | MR_RSRV | MR_RTXT | MR_RNSEC | MR_RMETA)
+#define SHARED           (MR_PTR | MR_META | MR_RPTR | MR_RMETA)
+#define TTL_LONG         (MR_PTR | MR_TXT | MR_META | MR_RPTR | MR_RTXT | MR_RMETA)
+#define GOODBYE          (MR_A | MR_PTR | MR_SRV | MR_TXT | MR_META | MR_RPTR | MR_RSRV | MR_RTXT | MR_RMETA)
 
 static const uint8_t k_group_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB };
-static const uint8_t k_rname[MDNS_RECORDS] = { NM_HOST, NM_HOST, NM_SVC, NM_INST, NM_INST, NM_INST, NM_META };
-static const uint8_t k_rtype[MDNS_RECORDS] = { T_A, T_NSEC, T_PTR, T_SRV, T_TXT, T_NSEC, T_PTR };
+static const uint8_t k_rname[MDNS_RECORDS] = { NM_HOST, NM_HOST, NM_SVC, NM_INST, NM_INST, NM_INST, NM_META,
+                                               NM_RSVC, NM_RINST, NM_RINST, NM_RINST, NM_META };
+static const uint8_t k_rtype[MDNS_RECORDS] = { T_A, T_NSEC, T_PTR, T_SRV, T_TXT, T_NSEC, T_PTR,
+                                               T_PTR, T_SRV, T_TXT, T_NSEC, T_PTR };
 
 static bool after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
+static bool wanted(const NetMdns *m) { return m->want || m->want_raop; }
+
+// Records of the services wanted now; the host name serves either.
+static uint16_t active(const NetMdns *m) {
+    return (uint16_t)((wanted(m) ? HOST_RECS : 0u) | (m->want ? DSPI_RECS : 0u) | (m->want_raop ? RAOP_RECS : 0u));
+}
 
 // RFC 1071 in flash: calling net_sum() would keep its RAM copy linked (current_architecture.md "RAM tiers").
 static uint16_t csum(const uint8_t *p, uint32_t n, uint32_t acc) {
@@ -62,7 +73,7 @@ static uint16_t csum(const uint8_t *p, uint32_t n, uint32_t acc) {
     return (uint16_t)~acc;
 }
 
-static uint32_t ttl_of(unsigned i) { return ((MR_PTR | MR_TXT | MR_META) >> i) & 1u ? TTL_SHARED : TTL_HOST; }
+static uint32_t ttl_of(unsigned i) { return (TTL_LONG >> i) & 1u ? TTL_SHARED : TTL_HOST; }
 
 static uint32_t rnd(const NetIf *n, uint32_t now) {
     uint32_t x = now ^ ((uint32_t)n->mac[3] << 24 | (uint32_t)n->mac[4] << 16 | (uint32_t)n->mac[5] << 8) ^ n->ip_id;
@@ -80,6 +91,33 @@ uint8_t net_mdns_label(const NetMdns *m, const uint8_t mac[6], char out[MDNS_LAB
     out[7] = hex[mac[5] >> 4];
     out[8] = hex[mac[5] & 15];
     uint8_t k = 9;
+    if (m->suffix) {
+        unsigned v = m->suffix + 1u;
+        out[k++] = '-';
+        if (v >= 100) out[k++] = (char)('0' + v / 100);
+        if (v >= 10) out[k++] = (char)('0' + v / 10 % 10);
+        out[k++] = (char)('0' + v % 10);
+    }
+    out[k] = 0;
+    return k;
+}
+
+uint8_t net_mdns_raop_label(const NetMdns *m, const uint8_t mac[6], char out[MDNS_RLABEL_MAX]) {
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t k = 0;
+    for (int i = 0; i < 6; i++) {
+        out[k++] = hex[mac[i] >> 4];
+        out[k++] = hex[mac[i] & 15];
+    }
+    out[k++] = '@';
+    char name[32];
+    memset(name, 0, sizeof name);
+    if (m->rname) m->rname(name);
+    uint8_t nl = 0;
+    while (nl < sizeof name && name[nl]) nl++;
+    if (!nl) memcpy(name, "DSPi", nl = 4);
+    memcpy(out + k, name, nl);
+    k = (uint8_t)(k + nl);
     if (m->suffix) {
         unsigned v = m->suffix + 1u;
         out[k++] = '-';
@@ -122,8 +160,9 @@ static uint16_t txt_len(const char *t) {
 typedef struct {
     const uint8_t *d;
     uint16_t len;
-    uint8_t  me_len;
+    uint8_t  me_len, rme_len;   // rme_len 0 while _raop._tcp is not advertised
     char     me[MDNS_LABEL_MAX];
+    char     rme[MDNS_RLABEL_MAX];   // lower case: received labels are folded before the compare
 } Rd;
 
 typedef struct {
@@ -149,6 +188,11 @@ static uint8_t lab_class(const Rd *r, const uint8_t *p, uint8_t n) {
     if (lab_eq(p, n, "local", 5)) return L_LOCAL;
     if (lab_eq(p, n, "_services", 9)) return L_SVCS;
     if (lab_eq(p, n, "_dns-sd", 7)) return L_DNSSD;
+    if (r->rme_len) {
+        if (lab_eq(p, n, r->rme, r->rme_len)) return L_RME;
+        if (lab_eq(p, n, "_raop", 5)) return L_RAOP;
+        if (lab_eq(p, n, "_tcp", 4)) return L_TCP;
+    }
     return L_OTHER;
 }
 
@@ -180,7 +224,7 @@ static int name_at(const Rd *r, uint16_t off, uint16_t *end) {
         if (labels < 4) {
             uint8_t k = lab_class(r, r->d + p + 1, c);
             if (!k) known = false;
-            pat = (uint16_t)(pat << 3 | k);
+            pat = (uint16_t)(pat << 4 | k);
         }
         labels++;
         p = (uint16_t)(p + 1u + c);
@@ -191,6 +235,8 @@ static int name_at(const Rd *r, uint16_t off, uint16_t *end) {
     case PAT4(L_ME, L_DSPI, L_UDP, L_LOCAL):   return NM_INST;
     case PAT3(L_DSPI, L_UDP, L_LOCAL):         return NM_SVC;
     case PAT4(L_SVCS, L_DNSSD, L_UDP, L_LOCAL): return NM_META;
+    case PAT4(L_RME, L_RAOP, L_TCP, L_LOCAL):  return NM_RINST;
+    case PAT3(L_RAOP, L_TCP, L_LOCAL):         return NM_RSVC;
     default:                                   return NM_NONE;
     }
 }
@@ -211,52 +257,68 @@ static bool rr_at(const Rd *r, uint16_t *off, Rr *x) {
     return true;
 }
 
-static bool txt_same(const NetMdns *m, const Rd *r, const Rr *x) {
+static bool txt_same(const char *txt, const Rd *r, const Rr *x) {
     uint8_t t[MDNS_TXT_MAX];
-    uint8_t k = txt_put(m->txt, t);
+    uint8_t k = txt_put(txt, t);
     return x->rdlen == k && memcmp(r->d + x->rd, t, k) == 0;
 }
 
+static uint16_t srv_same(const Rd *r, const Rr *x, uint16_t port, uint16_t bit) {
+    uint16_t e;
+    const uint8_t *d = r->d + x->rd;
+    return x->rdlen >= 7 && net_be32(d) == 0 && net_be16(d + 4) == port &&
+           name_at(r, (uint16_t)(x->rd + 6u), &e) == NM_HOST ? bit : 0;
+}
+
 // The record bit when x is identical to one of ours (name, type, class and data), else 0.
-static uint8_t rec_same(const NetMdns *m, const NetIf *n, const Rd *r, const Rr *x) {
+static uint16_t rec_same(const NetMdns *m, const NetIf *n, const Rd *r, const Rr *x) {
     if ((x->cls & 0x7FFFu) != CLASS_IN) return 0;
     const uint8_t *d = r->d + x->rd;
     uint16_t e;
+    int to;
     switch (x->name) {
     case NM_HOST:
         return x->type == T_A && x->rdlen == 4 && net_be32(d) == n->ip ? MR_A : 0;
     case NM_SVC:
         return x->type == T_PTR && name_at(r, x->rd, &e) == NM_INST ? MR_PTR : 0;
+    case NM_RSVC:
+        return x->type == T_PTR && name_at(r, x->rd, &e) == NM_RINST ? MR_RPTR : 0;
     case NM_META:
-        return x->type == T_PTR && name_at(r, x->rd, &e) == NM_SVC ? MR_META : 0;
+        if (x->type != T_PTR) return 0;
+        to = name_at(r, x->rd, &e);
+        return to == NM_SVC ? MR_META : to == NM_RSVC ? MR_RMETA : 0;
     case NM_INST:
-        if (x->type == T_SRV)
-            return x->rdlen >= 7 && net_be32(d) == 0 && net_be16(d + 4) == m->port &&
-                   name_at(r, (uint16_t)(x->rd + 6u), &e) == NM_HOST ? MR_SRV : 0;
-        return x->type == T_TXT && txt_same(m, r, x) ? MR_TXT : 0;
+        if (x->type == T_SRV) return srv_same(r, x, m->port, MR_SRV);
+        return x->type == T_TXT && txt_same(m->txt, r, x) ? MR_TXT : 0;
+    case NM_RINST:
+        if (x->type == T_SRV) return srv_same(r, x, m->rport, MR_RSRV);
+        return x->type == T_TXT && txt_same(m->rtxt, r, x) ? MR_RTXT : 0;
     default:
         return 0;
     }
 }
 
-static uint8_t answer_bits(int nm, uint16_t type) {
+static uint16_t answer_bits(int nm, uint16_t type) {
     switch (nm) {
-    case NM_HOST: return type == T_A ? MR_A : type == T_ANY ? (MR_A | MR_HNSEC) : MR_HNSEC;
-    case NM_INST: return type == T_SRV ? MR_SRV : type == T_TXT ? MR_TXT : type == T_ANY ? (MR_SRV | MR_TXT) : MR_INSEC;
-    case NM_SVC:  return type == T_PTR || type == T_ANY ? MR_PTR : 0;
-    case NM_META: return type == T_PTR || type == T_ANY ? MR_META : 0;
-    default:      return 0;
+    case NM_HOST:  return type == T_A ? MR_A : type == T_ANY ? (MR_A | MR_HNSEC) : MR_HNSEC;
+    case NM_INST:  return type == T_SRV ? MR_SRV : type == T_TXT ? MR_TXT : type == T_ANY ? (MR_SRV | MR_TXT) : MR_INSEC;
+    case NM_RINST: return type == T_SRV ? MR_RSRV : type == T_TXT ? MR_RTXT : type == T_ANY ? (MR_RSRV | MR_RTXT) : MR_RNSEC;
+    case NM_SVC:   return type == T_PTR || type == T_ANY ? MR_PTR : 0;
+    case NM_RSVC:  return type == T_PTR || type == T_ANY ? MR_RPTR : 0;
+    case NM_META:  return type == T_PTR || type == T_ANY ? (MR_META | MR_RMETA) : 0;
+    default:       return 0;
     }
 }
 
 // Records a response carries beyond the answers (RFC 6763 12).
-static uint8_t additional(uint8_t ans) {
-    uint8_t a = 0;
+static uint16_t additional(uint16_t ans) {
+    uint16_t a = 0;
     if (ans & MR_PTR) a |= MR_SRV | MR_TXT | MR_INSEC | MR_A | MR_HNSEC;
-    if (ans & MR_SRV) a |= MR_A | MR_HNSEC;
+    if (ans & MR_RPTR) a |= MR_RSRV | MR_RTXT | MR_RNSEC | MR_A | MR_HNSEC;
+    if (ans & (MR_SRV | MR_RSRV)) a |= MR_A | MR_HNSEC;
     if (ans & MR_A) a |= MR_HNSEC;
     if (ans & MR_HNSEC) a |= MR_A;
-    return (uint8_t)(a & ~ans);
+    return (uint16_t)(a & ~ans);
 }
 
 static void probe_again(NetMdns *m, const NetIf *n, uint32_t now, uint32_t wait) {
@@ -264,6 +326,7 @@ static void probe_again(NetMdns *m, const NetIf *n, uint32_t now, uint32_t wait)
     m->count = 0;
     m->pend = 0;
     m->lg_ans = 0;
+    m->recs = active(m);
     m->ip = n->ip;
     m->due = now + wait;
 }
@@ -285,11 +348,19 @@ static int rr_cmp(const Rd *r, const Rr *x, uint16_t type, const uint8_t *rd, ui
     return x->rdlen == rdlen ? 0 : x->rdlen > rdlen ? 1 : -1;
 }
 
+// A unique name of ours: 0 host, 1 control instance, 2 AirPlay instance, -1 not one (or not advertised).
+static int unique_of(const NetMdns *m, uint8_t name) {
+    if (name == NM_HOST) return 0;
+    if (name == NM_INST && m->want) return 1;
+    if (name == NM_RINST && m->want_raop) return 2;
+    return -1;
+}
+
 // Another host probes for our name while we probe: the lexicographically later data wins. Our
-// lowest record is A for the host name and TXT for the instance; theirs is the lowest of each.
+// lowest record is A for the host name and TXT for each instance; theirs is the lowest of each.
 static void tiebreak(NetMdns *m, const NetIf *n, const Rd *r, uint16_t off, uint16_t count, uint32_t now) {
-    Rr best[2];
-    bool have[2] = { false, false };
+    Rr best[3];
+    bool have[3] = { false, false, false };
     memset(best, 0, sizeof best);
     for (uint16_t i = 0; i < count && i < RECORDS_MAX; i++) {
         Rr x;
@@ -297,8 +368,8 @@ static void tiebreak(NetMdns *m, const NetIf *n, const Rd *r, uint16_t off, uint
             m->st.malformed++;
             return;
         }
-        if (x.name != NM_HOST && x.name != NM_INST) continue;
-        int k = x.name == NM_INST;
+        int k = unique_of(m, x.name);
+        if (k < 0) continue;
         if (!have[k] || (x.cls & 0x7FFFu) < (best[k].cls & 0x7FFFu) ||
             ((x.cls & 0x7FFFu) == (best[k].cls & 0x7FFFu) && x.type < best[k].type)) {
             best[k] = x;
@@ -307,57 +378,67 @@ static void tiebreak(NetMdns *m, const NetIf *n, const Rd *r, uint16_t off, uint
     }
     uint8_t a[4], t[MDNS_TXT_MAX];
     net_put32(a, n->ip);
-    uint8_t tl = txt_put(m->txt, t);
-    bool lose = (have[0] && rr_cmp(r, &best[0], T_A, a, 4) > 0) || (have[1] && rr_cmp(r, &best[1], T_TXT, t, tl) > 0);
+    bool lose = have[0] && rr_cmp(r, &best[0], T_A, a, 4) > 0;
+    for (int k = 1; k < 3 && !lose; k++) {
+        if (!have[k]) continue;
+        uint8_t tl = txt_put(k == 1 ? m->txt : m->rtxt, t);
+        lose = rr_cmp(r, &best[k], T_TXT, t, tl) > 0;
+    }
     if (lose) probe_again(m, n, now, LOSE_WAIT_US);
 }
 
-static void query(NetMdns *m, NetIf *n, const Rd *r, const NetUdpRx *u, const uint16_t c[4], uint32_t now) {
-    uint16_t off = DNS_HDR, e = 0, qt = 0;
-    uint8_t ans = 0, qn = 0;
+#define CSUM_DONE 0xFFFFFFFFu   // a UDP checksum of zero: none to check
+
+// ps: the UDP checksum's starting sum, checked once a question turns out to be ours. False when it fails.
+static bool query(NetMdns *m, NetIf *n, const Rd *r, const NetUdpRx *u, const uint16_t c[4], uint32_t ps,
+                  uint32_t now) {
+    uint16_t off = DNS_HDR, e = 0, qt = 0, ans = 0, act = active(m);
+    uint8_t qn = 0;
     bool probe = false;
     for (uint16_t i = 0; i < c[0] && i < RECORDS_MAX; i++) {
         int nm = name_at(r, off, &e);
         if (nm < 0 || e + 4u > r->len) {
             m->st.malformed++;
-            return;
+            return true;
         }
         uint16_t type = net_be16(r->d + e), cls = net_be16(r->d + e + 2) & 0x7FFFu;
         off = (uint16_t)(e + 4u);
         if (cls != CLASS_IN && cls != CLASS_ANY) continue;
-        uint8_t b = answer_bits(nm, type);
+        uint16_t b = (uint16_t)(answer_bits(nm, type) & act);
         if (b && !qn) {
             qn = (uint8_t)nm;
             qt = type;
         }
         ans |= b;
-        if (type == T_ANY && c[2] && (nm == NM_HOST || nm == NM_INST)) probe = true;
+        if (type == T_ANY && c[2] && unique_of(m, (uint8_t)nm) >= 0) probe = true;
     }
+    if (!ans && !probe) return true;
+    if (ps != CSUM_DONE && csum(u->data - NET_UDP_HDR, (uint32_t)u->len + NET_UDP_HDR, ps) != 0) return false;
     // Known answers: a record the querier already holds with at least half its TTL left is not sent.
     for (uint16_t i = 0; i < c[1] && i < RECORDS_MAX; i++) {
         Rr x;
         if (!rr_at(r, &off, &x)) {
             m->st.malformed++;
-            return;
+            return true;
         }
-        uint8_t b = rec_same(m, n, r, &x);
+        uint16_t b = rec_same(m, n, r, &x);
         if (b && x.ttl >= ttl_of((unsigned)__builtin_ctz(b)) / 2u) {
             if (ans & b) m->st.known++;
-            ans = (uint8_t)(ans & ~b);
+            ans = (uint16_t)(ans & ~b);
         }
     }
     if (probe && m->state == MDNS_PROBE) {
         tiebreak(m, n, r, off, c[2], now);
-        return;
+        return true;
     }
-    if (!ans) return;
+    if (!ans) return true;
     m->st.answered++;
-    if (m->state != MDNS_ON) return;
+    if (m->state != MDNS_ON) return true;
     if (u->sport != NET_PORT_MDNS) {
         // Legacy unicast (RFC 6762 6.7): one owed reply at a time; a newer query waits for a resend.
         if (m->lg_ans) {
             m->st.tx_lost++;
-            return;
+            return true;
         }
         m->lg_ans = ans;
         m->lg_qn = qn;
@@ -366,7 +447,7 @@ static void query(NetMdns *m, NetIf *n, const Rd *r, const NetUdpRx *u, const ui
         m->lg_port = u->sport;
         m->lg_id = net_be16(r->d);
         memcpy(m->lg_mac, u->smac, 6);
-        return;
+        return true;
     }
     // Shared answers wait 20 to 120 ms so several responders do not collide (RFC 6762 6).
     if (probe) {
@@ -376,6 +457,7 @@ static void query(NetMdns *m, NetIf *n, const Rd *r, const NetUdpRx *u, const ui
         m->due = now + ((ans & SHARED) ? 20000u + rnd(n, now) % 100001u : 0u);
     }
     m->pend |= ans;
+    return true;
 }
 
 // Another responder's records: any use of our name while probing, or different data for a record
@@ -396,7 +478,7 @@ static void response(NetMdns *m, NetIf *n, const Rd *r, const uint16_t c[4], uin
             m->st.malformed++;
             return;
         }
-        if ((x.name != NM_HOST && x.name != NM_INST) || x.ttl == 0 || (x.cls & 0x7FFFu) != CLASS_IN) continue;
+        if (unique_of(m, x.name) < 0 || x.ttl == 0 || (x.cls & 0x7FFFu) != CLASS_IN) continue;
         if (m->state == MDNS_PROBE) {
             name_lost(m, n, now);
             return;
@@ -416,7 +498,7 @@ static bool igmp_rx(NetMdns *m, NetIf *n, const NetUdpRx *u, uint32_t now) {
         return false;
     }
     uint32_t g = net_be32(u->data + 4);
-    if (u->data[0] != IGMP_QUERY || (g && g != MDNS_GROUP) || !(m->mc & MC_OK) || !m->want) return true;
+    if (u->data[0] != IGMP_QUERY || (g && g != MDNS_GROUP) || !(m->mc & MC_OK) || !wanted(m)) return true;
     m->st.igmp_queries++;
     // Max response time in tenths of a second: v1 sends 0 (10 s), v3 codes from 128 are floating point.
     uint32_t code = u->data[1];
@@ -429,17 +511,31 @@ static bool igmp_rx(NetMdns *m, NetIf *n, const NetUdpRx *u, uint32_t now) {
     return true;
 }
 
-// Any name of ours, compressed or not, holds our host label or "_dspi" literally; a question for the
-// meta query holds "_services". Most traffic on a busy network holds none and is not parsed.
+// Any name of ours, compressed or not, holds our host label, "_dspi" or (AirPlay) "_raop" or its
+// instance label literally; a meta query holds "_services". A response matters only for a unique
+// name, so other AirPlay receivers' announcements are not parsed. Most traffic is not parsed.
 static bool mentions_us(const Rd *r, bool query) {
     for (uint16_t i = DNS_HDR; i + 1u < r->len; i++) {
         uint8_t c = r->d[i];
-        if ((c != r->me_len && c != 5u && c != 9u) || i + 1u + c > r->len) continue;
-        if (lab_eq(r->d + i + 1, c, r->me, r->me_len) || lab_eq(r->d + i + 1, c, "_dspi", 5) ||
-            (query && lab_eq(r->d + i + 1, c, "_services", 9)))
+        if ((c != r->me_len && c != 5u && c != 9u && (!r->rme_len || c != r->rme_len)) || i + 1u + c > r->len)
+            continue;
+        const uint8_t *p = r->d + i + 1;
+        if (lab_eq(p, c, r->me, r->me_len) || (r->rme_len && lab_eq(p, c, r->rme, r->rme_len)))
+            return true;
+        if (query && (lab_eq(p, c, "_dspi", 5) || lab_eq(p, c, "_services", 9) ||
+                      (r->rme_len && lab_eq(p, c, "_raop", 5))))
             return true;
     }
     return false;
+}
+
+static void rd_labels(Rd *r, const NetMdns *m, const NetIf *n) {
+    r->me_len = net_mdns_label(m, n->mac, r->me);
+    r->rme_len = 0;
+    if (!m->want_raop) return;
+    r->rme_len = net_mdns_raop_label(m, n->mac, r->rme);
+    for (uint8_t i = 0; i < r->rme_len; i++)
+        if (r->rme[i] >= 'A' && r->rme[i] <= 'Z') r->rme[i] = (char)(r->rme[i] + 32);
 }
 
 // p, ulen and ps: the UDP header, its length and pseudo-header sum, checked only once a packet concerns us.
@@ -453,7 +549,7 @@ static bool dns_rx(NetMdns *m, NetIf *n, const NetUdpRx *u, const uint8_t *p, ui
     Rd r;
     r.d = u->data;
     r.len = u->len;
-    r.me_len = net_mdns_label(m, n->mac, r.me);
+    rd_labels(&r, m, n);
     uint16_t flags = net_be16(u->data + 2);
     const uint16_t c[4] = { net_be16(u->data + 4), net_be16(u->data + 6), net_be16(u->data + 8), net_be16(u->data + 10) };
     bool resp = (flags & 0x8000u) != 0;
@@ -461,9 +557,12 @@ static bool dns_rx(NetMdns *m, NetIf *n, const NetUdpRx *u, const uint8_t *p, ui
     if (flags & 0x7800u) return true;   // opcode not QUERY: ignored (RFC 6762 18.3)
     if (resp && u->sport != NET_PORT_MDNS) return true;   // RFC 6762 6: ignored
     if (!mentions_us(&r, !resp)) return true;
-    if (net_be16(p + 6) && csum(p, ulen, ps) != 0) return false;
-    if (resp) response(m, n, &r, c, now);
-    else query(m, n, &r, u, c, now);
+    if (resp) {
+        if (net_be16(p + 6) && csum(p, ulen, ps) != 0) return false;
+        response(m, n, &r, c, now);
+    } else {
+        return query(m, n, &r, u, c, net_be16(p + 6) ? ps : CSUM_DONE, now);
+    }
     return true;
 }
 
@@ -504,8 +603,9 @@ typedef struct {
     uint8_t *d;           // DNS message start
     uint16_t pos;
     uint16_t at[NM_LOCAL + 1];   // compression targets by name id, 0 when not yet written
-    uint8_t  me_len;
+    uint8_t  me_len, rme_len;
     char     me[MDNS_LABEL_MAX];
+    char     rme[MDNS_RLABEL_MAX];
 } Wr;
 
 static void put_label(Wr *w, const char *s, uint8_t n) {
@@ -528,7 +628,10 @@ static void put_name(Wr *w, uint8_t id) {
             w->d[w->pos++] = 0;
             return;
         case NM_UDP:  put_label(w, "_udp", 4); id = NM_LOCAL; break;
+        case NM_TCP:  put_label(w, "_tcp", 4); id = NM_LOCAL; break;
         case NM_SVC:  put_label(w, "_dspi", 5); id = NM_UDP; break;
+        case NM_RSVC: put_label(w, "_raop", 5); id = NM_TCP; break;
+        case NM_RINST: put_label(w, w->rme, w->rme_len); id = NM_RSVC; break;
         case NM_META:
             put_label(w, "_services", 9);
             put_label(w, "_dns-sd", 7);
@@ -567,6 +670,25 @@ static void put_rr(Wr *w, const NetMdns *m, const NetIf *n, unsigned i, uint32_t
     w->pos = (uint16_t)(w->pos + 10u);
     uint16_t rd = w->pos;
     switch (1u << i) {
+    case MR_RPTR:
+        put_name(w, NM_RINST);
+        break;
+    case MR_RSRV:
+        memset(w->d + w->pos, 0, 4);
+        net_put16(w->d + w->pos + 4, m->rport);
+        w->pos = (uint16_t)(w->pos + 6u);
+        put_name(w, NM_HOST);
+        break;
+    case MR_RTXT:
+        w->pos = (uint16_t)(w->pos + txt_put(m->rtxt, w->d + w->pos));
+        break;
+    case MR_RNSEC:
+        put_name(w, NM_RINST);
+        put_bytes(w, insec, sizeof insec);
+        break;
+    case MR_RMETA:
+        put_name(w, NM_RSVC);
+        break;
     case MR_A:
         net_put32(w->d + w->pos, n->ip);
         w->pos = (uint16_t)(w->pos + 4u);
@@ -602,13 +724,14 @@ static void wr_start(Wr *w, const NetMdns *m, const NetIf *n, uint8_t *d, uint16
     memset(w, 0, sizeof *w);
     w->d = d;
     w->me_len = net_mdns_label(m, n->mac, w->me);
+    w->rme_len = net_mdns_raop_label(m, n->mac, w->rme);   // goodbyes need it after AirPlay is off
     memset(d, 0, DNS_HDR);
     net_put16(d, id);
     net_put16(d + 2, flags);
     w->pos = DNS_HDR;
 }
 
-static uint16_t put_records(Wr *w, const NetMdns *m, const NetIf *n, uint8_t set, uint32_t ttl_cap, bool flush) {
+static uint16_t put_records(Wr *w, const NetMdns *m, const NetIf *n, uint16_t set, uint32_t ttl_cap, bool flush) {
     uint16_t k = 0;
     for (unsigned i = 0; i < MDNS_RECORDS; i++) {
         if (!((set >> i) & 1u)) continue;
@@ -680,21 +803,26 @@ static bool send_igmp(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth) {
 static bool send_probe(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth) {
     Wr w;
     wr_start(&w, m, n, eth + NET_UDP_OFF, 0, 0);
-    // Questions for both unique names, type ANY. No QU bit: only multicast reaches this responder.
-    for (uint8_t id = NM_HOST; id <= NM_INST; id++) {
-        put_name(&w, id);
+    // Questions for each unique name, type ANY. No QU bit: only multicast reaches this responder.
+    static const uint8_t ids[3] = { NM_HOST, NM_INST, NM_RINST };
+    uint16_t q = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        if (unique_of(m, ids[i]) < 0) continue;
+        put_name(&w, ids[i]);
         net_put16(w.d + w.pos, T_ANY);
         net_put16(w.d + w.pos + 2, CLASS_IN);
         w.pos = (uint16_t)(w.pos + 4u);
+        q++;
     }
-    net_put16(w.d + 4, 2);
-    net_put16(w.d + 8, put_records(&w, m, n, MR_A | MR_SRV | MR_TXT, TTL_SHARED, false));
+    net_put16(w.d + 4, q);
+    uint16_t auth = (uint16_t)((MR_A | MR_SRV | MR_TXT | MR_RSRV | MR_RTXT) & active(m));
+    net_put16(w.d + 8, put_records(&w, m, n, auth, TTL_SHARED, false));
     if (!sent_ok(m, send_udp(n, s, eth, k_group_mac, MDNS_GROUP, NET_PORT_MDNS, w.pos))) return false;
     m->st.probes++;
     return true;
 }
 
-static bool send_response(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth, uint8_t ans, uint8_t add, uint32_t ttl_cap) {
+static bool send_response(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t ans, uint16_t add, uint32_t ttl_cap) {
     Wr w;
     wr_start(&w, m, n, eth + NET_UDP_OFF, 0, 0x8400u);
     net_put16(w.d + 6, put_records(&w, m, n, ans, ttl_cap, true));
@@ -716,7 +844,7 @@ static bool send_legacy(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth) {
     w.pos = (uint16_t)(w.pos + 4u);
     net_put16(w.d + 4, 1);
     net_put16(w.d + 6, put_records(&w, m, n, m->lg_ans, TTL_LEGACY, false));
-    net_put16(w.d + 10, put_records(&w, m, n, additional(m->lg_ans), TTL_LEGACY, false));
+    net_put16(w.d + 10, put_records(&w, m, n, (uint16_t)(additional(m->lg_ans) & active(m)), TTL_LEGACY, false));
     m->lg_ans = 0;
     if (!sent_ok(m, send_udp(n, s, eth, m->lg_mac, m->lg_ip, m->lg_port, w.pos))) return false;
     m->st.legacy++;
@@ -727,18 +855,18 @@ static bool send_legacy(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth) {
 static bool send_owed(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth, uint32_t now) {
     uint16_t now16 = (uint16_t)(now >> 10);
     uint16_t floor = (m->mc & MC_DEFEND) ? DEFEND_UNITS : LIMIT_UNITS;
-    uint8_t ok = 0;
+    uint16_t ok = 0;
     for (unsigned i = 0; i < MDNS_RECORDS; i++)
-        if ((uint16_t)(now16 - m->sent[i]) >= floor) ok |= (uint8_t)(1u << i);
-    uint8_t ans = m->pend & ok;
+        if ((uint16_t)(now16 - m->sent[i]) >= floor) ok |= (uint16_t)(1u << i);
+    uint16_t ans = m->pend & ok;
     if (ans != m->pend) {
         m->st.limited++;
         m->due = now + HOLD_US;
     }
     if (!ans) return false;
-    m->pend = (uint8_t)(m->pend & ~ans);
+    m->pend = (uint16_t)(m->pend & ~ans);
     if (!m->pend) m->mc &= (uint8_t)~MC_DEFEND;
-    return send_response(m, n, s, eth, ans, (uint8_t)(additional(ans) & ok), TTL_SHARED);
+    return send_response(m, n, s, eth, ans, (uint16_t)(additional(ans) & ok & active(m)), TTL_SHARED);
 }
 
 // ---- control ----
@@ -750,24 +878,53 @@ void net_mdns_init(NetMdns *m, NetIf *n, const char *txt) {
     n->mcast_ctx = m;
 }
 
+static void reprobe(NetMdns *m, uint32_t now) {
+    m->state = MDNS_PROBE;
+    m->count = 0;
+    m->pend = 0;
+    m->lg_ans = 0;
+    m->recs = active(m);
+    m->due = now;
+}
+
+// One service switched while the other stays: records it adds are probed and announced again, records
+// it drops get a goodbye once announced. Both off is the BYE state in net_mdns_poll().
+static void services_changed(NetMdns *m, uint16_t was, uint32_t now) {
+    uint16_t now_set = active(m);
+    if (m->state < MDNS_PROBE || m->state > MDNS_ON || !wanted(m) || now_set == was) return;
+    if (m->state != MDNS_PROBE) m->bye |= (uint16_t)(was & ~now_set & GOODBYE);
+    m->pend &= now_set;
+    m->lg_ans &= now_set;
+    if (now_set & ~was) reprobe(m, now);
+    else m->recs = now_set;
+}
+
 void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now) {
+    uint16_t was = active(m);
     m->want = want;
+    services_changed(m, was, now);
     if (port == m->port) return;
     m->port = port;
     // A new SRV port while advertising: probe and announce again.
-    if (m->state >= MDNS_PROBE && m->state <= MDNS_ON) {
-        m->state = MDNS_PROBE;
-        m->count = 0;
-        m->pend = 0;
-        m->lg_ans = 0;
-        m->due = now;
-    }
+    if (m->state >= MDNS_PROBE && m->state <= MDNS_ON) reprobe(m, now);
+}
+
+void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNameFn name, uint32_t now) {
+    uint16_t was = active(m);
+    m->rtxt = txt && txt_len(txt) <= MDNS_TXT_MAX && txt_len(txt) + txt_len(m->txt) <= MDNS_TXT_PAIR_MAX ? txt : "";
+    m->rname = name;
+    m->want_raop = want;
+    services_changed(m, was, now);
+    if (port == m->rport) return;
+    m->rport = port;
+    if (m->want_raop && m->state >= MDNS_PROBE && m->state <= MDNS_ON) reprobe(m, now);
 }
 
 void net_mdns_radio_reset(NetMdns *m) {
     m->mc = 0;
     m->state = MDNS_OFF;
-    m->pend = m->lg_ans = m->igmp = 0;
+    m->pend = m->lg_ans = m->bye = 0;
+    m->igmp = 0;
 }
 
 // The radio's multicast list: mDNS and all-hosts while wanted, empty otherwise (research_wifi.md 3.2).
@@ -781,8 +938,8 @@ static void mc_list(NetMdns *m, RadioSvc *s, uint32_t now, bool busy) {
         else m->due = now + RETRY_US;
         return;
     }
-    bool add = m->want && !(m->mc & MC_OK);
-    bool clear = !m->want && (m->mc & MC_MAY) && m->state <= MDNS_JOIN;   // after any goodbye
+    bool add = wanted(m) && !(m->mc & MC_OK);
+    bool clear = !wanted(m) && (m->mc & MC_MAY) && m->state <= MDNS_JOIN;   // after any goodbye
     if ((!add && !clear) || busy || !after(now, m->due) || !radio_ioctl_idle(s) || !radio_svc_spare_credit(s)) return;
     uint8_t v[16] = { 0 };
     if (add) {
@@ -799,18 +956,19 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
     bool up = n->link && n->ip;
     if (!up) m->mc &= (uint8_t)~MC_OK;
     if (up || (m->mc & MC_BUSY)) mc_list(m, s, now, busy);
-    n->mc_on = m->want && (m->mc & MC_OK);
+    n->mc_on = wanted(m) && (m->mc & MC_OK);
     if (!up) {
         m->state = MDNS_OFF;   // a new link or address is probed afresh (RFC 6762 8.3)
-        m->pend = m->lg_ans = m->igmp = 0;
+        m->pend = m->lg_ans = m->bye = 0;
+        m->igmp = 0;
         return;
     }
     switch (m->state) {
     case MDNS_OFF:
-        if (m->want) m->state = MDNS_JOIN;
+        if (wanted(m)) m->state = MDNS_JOIN;
         return;
     case MDNS_JOIN:
-        if (!m->want) m->state = MDNS_OFF;
+        if (!wanted(m)) m->state = MDNS_OFF;
         else if (m->mc & MC_OK) {
             probe_again(m, n, now, rnd(n, now) % PROBE_GAP_US);
             m->igmp = 2;
@@ -820,10 +978,12 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
     case MDNS_BYE:
         break;
     default:
-        if (!m->want) {
+        if (!wanted(m)) {
             // Nothing was announced while probing, so nothing to withdraw.
             m->state = m->state == MDNS_PROBE ? MDNS_OFF : MDNS_BYE;
-            m->pend = m->lg_ans = m->igmp = 0;
+            m->pend = m->lg_ans = 0;
+            m->igmp = 0;
+            m->bye = (uint16_t)((m->bye | m->recs) & GOODBYE);
             if (m->state == MDNS_OFF) return;
         } else if (n->ip != m->ip) {
             probe_again(m, n, now, 0);
@@ -834,7 +994,14 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
     uint8_t *eth = radio_eth_tx_buf(s);
     if (!eth) return;
     if (m->state == MDNS_BYE) {
-        if (!busy && send_response(m, n, s, eth, GOODBYE, 0, 0)) m->state = MDNS_OFF;
+        if (!busy && send_response(m, n, s, eth, m->bye, 0, 0)) {
+            m->state = MDNS_OFF;
+            m->bye = 0;
+        }
+        return;
+    }
+    if (m->bye && !busy && m->state != MDNS_PROBE) {
+        if (send_response(m, n, s, eth, m->bye, 0, 0)) m->bye = 0;
         return;
     }
     bool timed = after(now, m->due) && (!busy || after(now, m->due + DEFER_MAX_US));
@@ -848,7 +1015,7 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
         m->count = 0;
     }
     if (m->state == MDNS_ANNOUNCE && timed) {
-        if (send_response(m, n, s, eth, ALL_RECORDS, 0, TTL_SHARED)) m->count++;
+        if (send_response(m, n, s, eth, m->recs, 0, TTL_SHARED)) m->count++;
         m->due = now + ANNOUNCE_GAP_US;
         if (m->count >= 2) m->state = MDNS_ON;
         return;

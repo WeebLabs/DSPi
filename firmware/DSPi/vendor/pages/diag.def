@@ -102,3 +102,9 @@ VC_CMD(0x79, RADIO_BIG_STATUS, diag_radio_big_get, diag_radio_big_set,
 VC_CMD(0x7A, RADIO_RSA_BENCH, diag_radio_rsa_get, diag_radio_rsa_set,
        NONE, 40, 1, 1, 0, 0, "SET u8 op (1 RSA sign, 2 RSA-OAEP unwrap, 3 AES-CBC over 32 x 1,408 B) starts it as a background job (steps capped at 100 us). GET u8 state (0 idle, 1 running, 2 done, 3 failed), op, result matches the build's bench vector, unwrap error; u32 wall us, CPU us in steps, steps; u16 worst step us, worst gap between step starts us; u32 units, main-loop passes; AES bytes/s, AES ns per 1,408 B, sum of the first decrypted 1,408 B as little-endian u32 words (key 00..0F, IV 0, input bytes 0..255 repeating)")
 #endif
+
+#ifdef DSPI_RADIO_BENCH
+// Time split of the large-frame path and of the AES bench job, with switches back to the older code for an A/B.
+VC_CMD(0x7B, RADIO_PATH_PROF, diag_radio_prof_get, diag_radio_prof_set,
+       NONE, 28, 1, 1, 0, 0, "GET u32 large frames; u16 last and worst us for the checks and checksums, the datagram hook, the whole frame; u8 mode, 0; u16 0; u16 AES bench: worst unit first in its step us, worst later unit us, worst packet-boundary work us, steps past 100 us. SET u8 mode (1 byte-wise checksum, 2 byte-wise sink sum, 4 AES estimate without the boundary work, 8 one-block AES units): clears the frame times; the AES fields restart with each RADIO_RSA_BENCH run")
+#endif

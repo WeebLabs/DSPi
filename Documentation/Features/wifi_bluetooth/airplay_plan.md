@@ -42,6 +42,8 @@ Each stage ends in host tests (ASan and UBSan, `tools/radio_test/run.sh`) and, w
 - `--txt md=0`: no JPEG bodies were sent. The firmware advertises `md=0`.
 - Not tested: both delays in one connection (the real 2.8 to 3.1 s on the RP2040).
 
+**Stage 4 result (2026-12-04) [M].** Built without the iPhone check: the RTSP receiver, `_raop._tcp`, the enable and the status (part of stage 9 brought forward), all in a lease on the input capture arena. Against the Mac client `tools/airplay_probe/raop_client.py` on the Pico W the connect (first OPTIONS to RECORD) took 3.4 to 3.6 s, so the untested "both delays in one connection" case above is now the real one. The iPhone run is still owed. Details: "AirPlay receiver (stage 4)" in `Documentation/current_architecture.md`.
+
 ## 3. Receive path for packets up to about 1,450 B
 
 An audio frame on the radio bus is at most 18 (SDPCM, pad, BDC) + 14 + 20 + 8 + 12 + 1,412 = 1,484 B [M payload sizes, S headers]. It fits one Ethernet MTU, so IP fragmentation is not involved. Today `radio_svc` reads at most 640 B of any frame into `radio_pkt` and drains the rest to the sink, so the bus already reads every large frame in full. Only the destination changes.

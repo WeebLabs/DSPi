@@ -245,15 +245,62 @@ void RADIO_UDP_RAM(net_eth_rx)(void *ctx, RadioSvc *s, uint8_t *eth, uint16_t ha
     if (!used) n->st.dropped++;
 }
 
-// RFC 1071 in flash: calling net_sum() would keep its RAM copy linked (current_architecture.md "RAM tiers").
-static uint16_t big_csum(const uint8_t *p, uint32_t n, uint32_t acc) {
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "big_csum sums little-endian words"
+#endif
+typedef uint32_t __attribute__((may_alias)) net_u32a;
+
+#ifdef DSPI_RADIO_BENCH
+NetBigProf net_big_prof;
+
+static uint16_t big_csum_bytes(const uint8_t *p, uint32_t n, uint32_t acc) {
     for (; n >= 2; p += 2, n -= 2) acc += (uint32_t)((p[0] << 8) | p[1]);
     if (n) acc += (uint32_t)p[0] << 8;
     while (acc >> 16) acc = (acc & 0xFFFFu) + (acc >> 16);
     return (uint16_t)~acc;
 }
+#endif
+
+// RFC 1071 in flash (net_sum() would keep its RAM copy linked: current_architecture.md "RAM tiers").
+// Aligned words with carry, summed little-endian: from an even start the folded sum is byte-swapped.
+static uint16_t big_csum(const uint8_t *p, uint32_t n, uint32_t acc) {
+#ifdef DSPI_RADIO_BENCH
+    if (net_big_prof.mode & NET_BIG_PROF_BYTES) return big_csum_bytes(p, n, acc);
+#endif
+    bool swap = !((uintptr_t)p & 1u);
+    uint64_t s = 0;
+    for (; n && ((uintptr_t)p & 3u); p++, n--) s += (uint32_t)*p << (8u * ((uintptr_t)p & 1u));
+    const net_u32a *w = (const net_u32a *)(const void *)p;
+    for (; n >= 16u; n -= 16u, w += 4) {
+        s += w[0];
+        s += w[1];
+        s += w[2];
+        s += w[3];
+    }
+    for (; n >= 4u; n -= 4u) s += *w++;
+    for (p = (const uint8_t *)w; n; p++, n--) s += (uint32_t)*p << (8u * ((uintptr_t)p & 1u));
+    s = (s & 0xFFFFFFFFu) + (s >> 32);
+    s = (s & 0xFFFFFFFFu) + (s >> 32);
+    uint32_t v = (uint32_t)s;
+    v = (v & 0xFFFFu) + (v >> 16);
+    v = (v & 0xFFFFu) + (v >> 16);
+    if (swap) v = ((v & 0xFFu) << 8) | (v >> 8);
+    acc += v;
+    while (acc >> 16) acc = (acc & 0xFFFFu) + (acc >> 16);
+    return (uint16_t)~acc;
+}
+
+#ifdef DSPI_RADIO_BENCH
+static void prof_put(uint16_t *last, uint16_t *worst, uint32_t us) {
+    *last = (uint16_t)(us > 0xFFFFu ? 0xFFFFu : us);
+    if (*last > *worst) *worst = *last;
+}
+#endif
 
 void net_eth_rx_big(NetIf *n, RadioSvc *s, const uint8_t *eth, uint16_t len) {
+#ifdef DSPI_RADIO_BENCH
+    uint32_t t0 = radio_svc_now(s), t1 = t0;
+#endif
     const uint8_t *ip = eth + NET_ETH_HDR;
     bool used = false;
     if (n->link && n->ip && n->on_big_udp && len >= NET_ETH_HDR + NET_IP_HDR + NET_UDP_HDR &&
@@ -269,8 +316,19 @@ void net_eth_rx_big(NetIf *n, RadioSvc *s, const uint8_t *eth, uint16_t len) {
             (net_be16(u + 6) == 0 || big_csum(u, ulen, pseudo_sum(src, dst, IP_UDP, ulen)) == 0)) {
             NetUdpRx r = { src, dst, net_be16(u), net_be16(u + 2), eth + 6, u + NET_UDP_HDR,
                            (uint16_t)(ulen - NET_UDP_HDR), false };
+#ifdef DSPI_RADIO_BENCH
+            t1 = radio_svc_now(s);
+#endif
             used = n->on_big_udp(n->big_ctx, n, s, &r);
         }
     }
     if (!used) n->st.dropped++;
+#ifdef DSPI_RADIO_BENCH
+    uint32_t t2 = radio_svc_now(s);
+    NetBigProf *b = &net_big_prof;
+    b->frames++;
+    prof_put(&b->csum_us, &b->csum_worst, t1 - t0);
+    prof_put(&b->cb_us, &b->cb_worst, t2 - t1);
+    prof_put(&b->total_us, &b->total_worst, t2 - t0);
+#endif
 }

@@ -61,6 +61,10 @@ uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);
 uint8_t wireless_ctrl_config_set(uint8_t bits, uint16_t port);
 uint8_t wireless_ctrl_token_set(const uint8_t tok[8]);
 uint16_t wireless_ctrl_pending(void);   // 0x100 | bits while a config write is queued
+#if defined(DSPI_RADIO_AIRPLAY)
+uint8_t wireless_airplay_set(bool on);       // queues the stored AirPlay enable (VcResult)
+uint16_t wireless_airplay_pending(void);     // 0x100 | enable while that write is queued
+#endif
 const WifiScanEntry *wireless_scan_table(void);   // NULL unless scan results are held
 
 // main.c LP_FLASH_SETS: take (as FLASH owner), prepare, write (releases), complete.

@@ -43,6 +43,15 @@ VC_CMD(0x41, CTRL_TOKEN, VC_NONE, radio_ctrl_token_set,
        NONE, 0, 8, 8, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET only: the 8-byte wireless control token; all zero removes it. Never readable")
 VC_CMD(0x42, CTRL_STATUS, radio_ctrl_status_get, VC_NONE,
        NONE, 40, 0, 0, 0, 0, "u8 flags (1 UDP on, 2 token provisioned, 4 peer registered, 8 address bound), wire version; u16 port; u8[4] peer IP; u16 peer port, peer ms left; u16 datagrams, dispatched, malformed, bad token, rate limited, disabled, deduplicated, busy, replies lost, notifications, DISCOVER replies, worst dispatch us, its command ID, notifications dropped")
+#endif
+#if defined(DSPI_RADIO_AIRPLAY)
+// AirPlay receiver (stage 4): RTSP and RTP statistics, no audio yet. Fields: current_architecture.md "AirPlay receiver (stage 4)".
+VC_CMD(0x43, AIRPLAY_CONFIG, radio_airplay_config_get, radio_airplay_config_set,
+       NONE, 4, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "GET u8 stored enable (0 or 1), flags (1 write queued, 2 receiver on), queued enable, 0. SET u8 0 or 1: store the AirPlay enable; the receiver follows once it is written")
+VC_CMD(0x44, AIRPLAY_STATUS, radio_airplay_status_get, VC_NONE,
+       NONE, 92, 0, 0, 0, 0, "u8 flags (1 on, 2 working memory leased, 4 large-frame buffer lent, 8 session key ready, 16 advertised, 32 on but the input in use leaves no memory), session state (0 idle, 1 connected, 2 announced, 3 set up, 4 recording), last error, 0; u8[4] peer IP; u32 RTP packets, bytes, sequence gaps; u16 reordered, largest datagram; u32 longest arrival gap us; u16[6] arrival gaps under 10, 20, 50, 100, 200 ms and longer; u32 worst lateness us, last signature us, last key unwrap us, connect us (first request to RECORD); u16 key proofs good, bad, requests, bad requests, sessions, flushes, control-port packets, timing-port packets, foreign datagrams; i16 volume (0.01 dB); u32 body bytes discarded; u16 worst background step us, second connections refused, lease bytes, lease offset; u32 ms since the last audio packet (0xFFFFFFFF none). Little-endian")
+#endif
+#ifdef DSPI_RADIO
 // Bluetooth controller. Step, error and HCI error numbers: radio/bt_ctl.h, radio/bt_hci.h.
 VC_CMD(0x50, BT_STATUS, radio_bt_status_get, VC_NONE,
        NONE, 92, 0, 0, 0, 0, "u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, manufacturer, LMP subver, ACL len, ACL num, LE len; u8 LE num, SCO len; u16 SCO num; u8[8] features, LE features; u16 patch ms, start ms; u32 power-on to ready ms; u16 HW errors, ring faults, starts, readies, failure detail, opcode; u32 events, commands, ring base; u16 worst start ms, ring drops; u32 worst poll us; u16 patch end to firmware ready ms, HCI init ms, interrupt wakes, bus errors. Timing fields are zero outside bench builds")

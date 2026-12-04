@@ -207,9 +207,8 @@ static uint16_t enc_name(uint8_t *o, const char *dotted) {
     return t.n;
 }
 
-static uint16_t enc_txt(uint8_t *o) {
+static uint16_t enc_txt_of(uint8_t *o, const char *p) {
     uint16_t k = 0;
-    const char *p = TXT;
     while (*p) {
         const char *e = strchr(p, '\n');
         size_t len = e ? (size_t)(e - p) : strlen(p);
@@ -221,6 +220,8 @@ static uint16_t enc_txt(uint8_t *o) {
     }
     return k;
 }
+
+static uint16_t enc_txt(uint8_t *o) { return enc_txt_of(o, TXT); }
 
 static bool query(const char *name, uint16_t type) {
     Msg m;
@@ -907,6 +908,156 @@ static void test_txt_limit(void) {
     CHECK(M.txt[0] == 0, "over-long TXT replaced by an empty one");
 }
 
+// ---- AirPlay (_raop._tcp) ----
+
+static const char RTXT[] = "txtvers=1\nch=2\ncn=0,1\net=0,1\nek=1\nmd=0\npw=false\nsm=false\nsr=44100\nss=16\nsv=false\n"
+                           "tp=UDP\nvn=65537\nvs=105.1\nda=true\nsf=0x4\nfv=76400.10\nam=DSPi1,1";
+static char g_name[33] = "Living Room";
+static void name_fn(char o[32]) { memcpy(o, g_name, 32); }
+#define RINST "2CCF679FA7E8@Living Room._raop._tcp.local"
+
+// Runs to ON after a configuration change, then lets the per-record limit pass.
+static void settle(void) {
+    int p, a, r;
+    to_on(&p, &a, &r);
+    for (int i = 0; i < 1200; i++) poll_at(T + 1000, false);
+}
+
+static void test_raop(void) {
+    char lab[MDNS_RLABEL_MAX];
+    setup();
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    CHECK(net_mdns_raop_label(&M, MAC, lab) == 24 && strcmp(lab, "2CCF679FA7E8@Living Room") == 0, "raop label %s", lab);
+    join();
+    Dec x;
+    CHECK(run_until_mdns(300000) && out_mdns(&x) && x.qd == 3 && x.ns == 5, "probe: 3 names, 5 authority (qd %u ns %u)",
+          x.qd, x.ns);
+    CHECK(strcasecmp(x.q[2].name, RINST) == 0 && x.q[2].type == 255, "probe asks for the AirPlay instance");
+    int ann = 0;
+    for (int i = 0; i < 4000 && M.state != MDNS_ON; i++) {
+        if (!poll_at(T + 1000, false) || is_igmp() || out[44] == 0) continue;
+        CHECK(out_mdns(&x) && x.an == 12, "announcement: all 12 records (%u, %u B)", x.an, out_len);
+        ann++;
+    }
+    CHECK(ann == 2, "two announcements");
+    const DRec *r = find(&x, 0, 12, "_raop._tcp.local", 12);
+    CHECK(r && strcasecmp(r->rname, RINST) == 0, "RPTR to the instance");
+    r = find(&x, 0, 12, RINST, 33);
+    CHECK(r && t_get16(out + 42 + r->rd + 4) == 5000 && strcasecmp(r->rname, "dspi-a7e8.local") == 0, "RSRV port 5000");
+    uint8_t tx[200];
+    uint16_t tl = enc_txt_of(tx, RTXT);
+    r = find(&x, 0, 12, RINST, 16);
+    CHECK(r && r->rdlen == tl && memcmp(out + 42 + r->rd, tx, tl) == 0, "RTXT carries md=0 keys (%u B)", tl);
+    CHECK(find(&x, 0, 12, RINST, 47) && find(&x, 0, 12, "_dspi._udp.local", 12), "RNSEC, DSPi records too");
+    for (int i = 0; i < 1200; i++) poll_at(T + 1000, false);
+
+    // Browse and resolve, case-insensitive.
+    query("_raop._tcp.local", 12);
+    CHECK(M.pend == MR_RPTR, "RPTR owed");
+    CHECK(run_until_frame(130000) && out_mdns(&x) && x.an == 1 && x.ar == 5, "RPTR + 5 additional (an %u ar %u)", x.an, x.ar);
+    CHECK(find(&x, 1, 6, RINST, 33) && find(&x, 1, 6, RINST, 16) && find(&x, 1, 6, "dspi-a7e8.local", 1),
+          "additional: RSRV, RTXT, A");
+    CHECK(!find(&x, 1, 6, "dspi-a7e8._dspi._udp.local", 33), "no DSPi records in an AirPlay answer");
+    for (int i = 0; i < 1100; i++) poll_at(T + 1000, false);
+    query("2ccf679fa7e8@LIVING ROOM._RAOP._tcp.local", 33);
+    CHECK(run_until_frame(10000) && out_mdns(&x) && find(&x, 0, x.an, RINST, 33), "SRV by any case, unique: no delay");
+    for (int i = 0; i < 1100; i++) poll_at(T + 1000, false);
+    query("_services._dns-sd._udp.local", 12);
+    CHECK(run_until_frame(130000) && out_mdns(&x) && x.an == 2, "meta: both services (%u)", x.an);
+
+    // Not ours: another receiver's announcement and a query for its instance, even with a bad
+    // checksum, are taken without parsing; a bad checksum on a query for us is dropped.
+    for (int i = 0; i < 1100; i++) poll_at(T + 1000, false);
+    uint8_t f[300];
+    Msg o;
+    m_hdr(&o, 0, 0x8400, 0, 1, 0, 0);
+    m_rr(&o, "Other@Den._raop._tcp.local", 33, 0x8001, 120, (const uint8_t *)"\0\0\0\0\x13\x88\0", 7);
+    memcpy(f + 42, o.b, o.n);
+    uint16_t fl = t_udp(f, MCMAC, PEER, PEER_IP, GROUP, 5353, 5353, o.n);
+    uint32_t d0 = RB.net.st.dropped, k0 = M.st.conflicts;
+    CHECK(deliver_frame(f, fl) && M.st.conflicts == k0 && M.state == MDNS_ON, "other receiver's SRV: no conflict");
+    m_hdr(&o, 0, 0, 1, 0, 0, 0);
+    m_q(&o, "Other@Den._raop._tcp.local", 33, 1);
+    memcpy(f + 42, o.b, o.n);
+    fl = t_udp(f, MCMAC, PEER, PEER_IP, GROUP, 5353, 5353, o.n);
+    f[40] ^= 0x55;   // the UDP checksum
+    CHECK(deliver_frame(f, fl) && RB.net.st.dropped == d0 && M.pend == 0, "query for another instance: taken, unanswered");
+    m_hdr(&o, 0, 0, 1, 0, 0, 0);
+    m_q(&o, "_raop._tcp.local", 12, 1);
+    memcpy(f + 42, o.b, o.n);
+    fl = t_udp(f, MCMAC, PEER, PEER_IP, GROUP, 5353, 5353, o.n);
+    f[40] ^= 0x55;   // the UDP checksum
+    deliver_frame(f, fl);
+    CHECK(RB.net.st.dropped == d0 + 1 && M.pend == 0, "bad checksum on our browse: dropped");
+
+    // AirPlay off while UDP control stays on: goodbye for its records, the rest stays ON.
+    uint16_t c0 = M.st.answered;
+    net_mdns_raop(&M, false, 5000, RTXT, name_fn, T);
+    CHECK(poll_at(T + 1000, false) && out_mdns(&x) && x.an == 4, "AirPlay goodbye: 4 records (%u)", x.an);
+    bool zero = true;
+    for (int i = 0; i < x.an; i++) zero &= x.r[i].ttl == 0 && strstr(x.r[i].name, "dspi-a7e8.local") == NULL;
+    CHECK(zero && find(&x, 0, 4, "_raop._tcp.local", 12), "TTL 0, host records kept");
+    CHECK(M.state == MDNS_ON, "DSPi stays announced");
+    query("_raop._tcp.local", 12);
+    CHECK(M.st.answered == c0 && M.pend == 0, "AirPlay no longer answered");
+    // Back on: probe again for the AirPlay name.
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    CHECK(M.state == MDNS_PROBE, "AirPlay on again: probing");
+    settle();
+
+    // AirPlay alone: the host name and _raop records only.
+    setup();
+    net_mdns_config(&M, false, PORT, T);
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    join();
+    CHECK(run_until_mdns(300000) && out_mdns(&x) && x.qd == 2 && x.ns == 3, "AirPlay alone: probe 2 names");
+    ann = 0;
+    for (int i = 0; i < 4000 && M.state != MDNS_ON; i++)
+        if (poll_at(T + 1000, false) && !is_igmp() && out[44] && out_mdns(&x)) ann = x.an;
+    CHECK(ann == 7 && !find(&x, 0, 7, "_dspi._udp.local", 12), "announce 7 records, no _dspi");
+    for (int i = 0; i < 1200; i++) poll_at(T + 1000, false);
+    c0 = M.st.answered;
+    query("_dspi._udp.local", 12);
+    CHECK(M.st.answered == c0, "_dspi not answered while UDP control is off");
+    net_mdns_raop(&M, false, 5000, RTXT, name_fn, T);
+    CHECK(poll_at(T + 1000, false) && out_mdns(&x) && x.an == 5 && M.state == MDNS_OFF, "last service off: full goodbye");
+
+    // A name change renames the instance; a conflict on it renames with a suffix.
+    setup();
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    join();
+    Msg m;
+    uint8_t rd[8] = { 0, 0, 0, 0, 0x13, 0x88, 0, 0 };
+    m_hdr(&m, 0, 0x8400, 0, 1, 0, 0);
+    m_rr(&m, RINST, 33, 0x8001, 120, rd, 8);
+    deliver(m.b, m.n, PEER_IP, 5353, PEER);
+    CHECK(M.suffix == 1 && net_mdns_raop_label(&M, MAC, lab) && strcmp(lab, "2CCF679FA7E8@Living Room-2") == 0,
+          "AirPlay name lost while probing: %s", lab);
+    // Largest names and both TXTs at the pair limit: the full announcement fits the frame.
+    static char big1[200], big2[200];
+    memset(big1, 'a', MDNS_TXT_PAIR_MAX / 2 - 1);
+    big1[MDNS_TXT_PAIR_MAX / 2 - 1] = 0;
+    memset(big2, 'b', MDNS_TXT_PAIR_MAX - MDNS_TXT_PAIR_MAX / 2 - 1);
+    big2[MDNS_TXT_PAIR_MAX - MDNS_TXT_PAIR_MAX / 2 - 1] = 0;
+    memset(g_name, 'n', 32);
+    setup();
+    net_mdns_init(&M, &RB.net, big1);
+    net_mdns_config(&M, true, PORT, T);
+    net_mdns_raop(&M, true, 5000, big2, name_fn, T);
+    M.suffix = 254;
+    CHECK(M.rtxt == big2, "pair at the limit accepted");
+    join();
+    uint16_t most = 0;
+    for (int i = 0; i < 4000 && M.state != MDNS_ON; i++)
+        if (poll_at(T + 1000, false) && out_len > most) most = out_len;
+    CHECK(M.state == MDNS_ON && most <= RADIO_ETH_MAX && out_mdns(&x) && x.an == 12, "largest announcement fits (%u B)", most);
+    big2[MDNS_TXT_PAIR_MAX - MDNS_TXT_PAIR_MAX / 2 - 1] = 'b';
+    big2[MDNS_TXT_PAIR_MAX - MDNS_TXT_PAIR_MAX / 2] = 0;
+    net_mdns_raop(&M, true, 5000, big2, name_fn, T);
+    CHECK(M.rtxt[0] == 0, "pair over the limit: AirPlay TXT dropped");
+    memcpy(g_name, "Living Room", 12);
+}
+
 // ---- fuzz ----
 
 static uint32_t rs = 12345;
@@ -947,7 +1098,9 @@ static void fuzz_one(Msg *base, int mode) {
 
 static void fuzz(long n) {
     bring_up();
-    Msg base[6];
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    settle();
+    Msg base[8];
     uint8_t rd[64], ip[4];
     t_put32(ip, IP);
     uint16_t k = enc_name(rd, "DSPi-a7e8._dspi._udp.local");
@@ -969,9 +1122,14 @@ static void fuzz(long n) {
     m_q(&base[4], "_services._dns-sd._udp.local", 12, 1);
     m_hdr(&base[5], 0, 0, 1, 0, 0, 0);
     m_q(&base[5], "dspi-a7e8.local", 28, 1);
+    m_hdr(&base[6], 0, 0, 2, 0, 0, 0);
+    m_q(&base[6], "_raop._tcp.local", 12, 1);
+    m_q(&base[6], RINST, 255, 1);
+    m_hdr(&base[7], 0, 0x8400, 0, 1, 0, 0);
+    m_rr(&base[7], RINST, 16, 0x8001, 4500, rd, 3);
     long frames = 0, bad = 0;
     for (long i = 0; i < n; i++) {
-        fuzz_one(&base[rnd32() % 6], (int)(rnd32() % 5));
+        fuzz_one(&base[rnd32() % 8], (int)(rnd32() % 5));
         // Every so often let the responder send, and check what it sends.
         if ((i & 63) == 0) {
             for (int j = 0; j < 30; j++) {
@@ -1007,6 +1165,7 @@ int main(int argc, char **argv) {
     test_filter();
     test_malformed();
     test_txt_limit();
+    test_raop();
     fuzz(n);
     fake_free(&F);
     return test_summary("net_mdns_test");

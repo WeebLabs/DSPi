@@ -7,6 +7,8 @@
 #include <string.h>
 #include "bg_job.h"
 #include "wireless.h"
+#include "airplay.h"
+#include "radio/net_ip.h"
 #include "radio/ap_aes.h"
 #include "radio/ap_rsa.h"
 #define AP_KEY_BENCH_VECTORS
@@ -38,18 +40,25 @@ static void aes_fill(void) {
     memset(s_iv, 0, sizeof s_iv);
 }
 
-// One unit is AES_UNIT_BLK blocks; only the decrypt calls count toward the AES rate. The estimate
-// restarts each step: the first unit of a step pays the XIP misses, later ones run warm.
+static void put_worst(uint16_t *w, uint32_t us) {
+    if (us > *w) *w = us > 0xFFFFu ? 0xFFFFu : (uint16_t)us;
+}
+
+// One unit is AES_UNIT_BLK blocks (one in mode UNIT1); only the decrypt calls count toward the AES
+// rate. The estimate restarts each step and covers the packet-boundary work unless mode OLD_EST.
 static bool aes_step(uint32_t deadline_us) {
+    uint8_t mode = net_big_prof.mode;
+    uint16_t blk = (mode & AP_BENCH_MODE_UNIT1) ? 1u : AES_UNIT_BLK;
     uint32_t est = 0;
+    bool first = true;
     do {
         uint32_t t0 = time_us_32();
-        ap_aes128_cbc_dec(&s_scr.aes.k, s_iv, s_scr.aes.buf + 16u * s_aes_blk, AES_UNIT_BLK);
-        uint32_t el = time_us_32() - t0;
+        ap_aes128_cbc_dec(&s_scr.aes.k, s_iv, s_scr.aes.buf + 16u * s_aes_blk, blk);
+        uint32_t t1 = time_us_32(), el = t1 - t0;
         s_aes_cpu += el;
-        if (el > est) est = el;
         s_res.units++;
-        s_aes_blk += AES_UNIT_BLK;
+        s_aes_blk += blk;
+        bool end = false;
         if (s_aes_blk >= AES_PKT / 16u) {
             if (s_aes_pkt == 0) {
                 uint32_t sum = 0;
@@ -59,9 +68,16 @@ static bool aes_step(uint32_t deadline_us) {
                 s_res.aes_check = sum;
             }
             s_aes_blk = 0;
-            if (++s_aes_pkt >= AES_PKTS) return true;
-            aes_fill();
+            if (++s_aes_pkt >= AES_PKTS) end = true;
+            else aes_fill();
+            put_worst(&s_res.edge_worst, time_us_32() - t1);
         }
+        uint32_t unit = time_us_32() - t0;
+        put_worst(first ? &s_res.unit_first_worst : &s_res.unit_worst, unit);
+        first = false;
+        if (end) return true;
+        uint32_t e = (mode & AP_BENCH_MODE_OLD_EST) ? el : unit;
+        if (e > est) est = e;
     } while (!bg_out_of_time(deadline_us, est));
     return false;
 }
@@ -101,6 +117,7 @@ static bool bench_step(void *ctx, uint32_t deadline_us) {
     s_res.cpu_us += el;
     s_res.steps++;
     if (el > s_res.worst_step_us) s_res.worst_step_us = el > 0xFFFFu ? 0xFFFFu : (uint16_t)el;
+    if (el > STEP_US && s_res.over_100 < 0xFFFFu) s_res.over_100++;
     if (done) finish(t1);
     return done;
 }
@@ -119,7 +136,7 @@ int airplay_bench_start(uint8_t op) {
         s_aes_cpu = 0;
         aes_fill();
     } else {
-        ap_rsa_init(&s_rsa, &ap_airplay_key, &s_scr.w, s_io, now_us);
+        ap_rsa_init(&s_rsa, airplay_key(), &s_scr.w, s_io, now_us);
         int e = op == AP_BENCH_SIGN ? ap_rsa_sign_begin(&s_rsa, ap_key_bench_msg, sizeof ap_key_bench_msg)
                                     : (memcpy(ap_rsa_bytes(&s_rsa), ap_key_bench_oaep, AP_RSA_BYTES),
                                        ap_rsa_oaep_begin(&s_rsa));

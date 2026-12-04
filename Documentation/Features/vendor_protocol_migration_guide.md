@@ -1586,6 +1586,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.MDNS_STATUS` | 0x0D | 0x31 | none | 56 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_CONFIG` | 0x0D | 0x40 | none | 8 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_STATUS` | 0x0D | 0x42 | none | 40 | `DSPI_RADIO` |  |
+| `RADIO.AIRPLAY_CONFIG` | 0x0D | 0x43 | none | 4 | `defined(DSPI_RADIO_AIRPLAY)` |  |
+| `RADIO.AIRPLAY_STATUS` | 0x0D | 0x44 | none | 92 | `defined(DSPI_RADIO_AIRPLAY)` |  |
 | `RADIO.BT_STATUS` | 0x0D | 0x50 | none | 92 | `DSPI_RADIO` |  |
 | `DIAG.CLOCK_DIAG` | 0xF0 | 0x10 | none | var | `DSPI_CLOCK_DIAG` | `ClockDiagPacket`. 226 on RP2040, 248 on RP2350 |
 | `DIAG.LOOPBACK_STATS` | 0xF0 | 0x20 | none | 8 | `DSPI_LOOPBACK` |  |
@@ -1610,6 +1612,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.RADIO_TCP_STATUS` | 0xF0 | 0x78 | none | 44 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_BIG_STATUS` | 0xF0 | 0x79 | none | 44 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_RSA_BENCH` | 0xF0 | 0x7A | none | 40 | `defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)` |  |
+| `DIAG.RADIO_PATH_PROF` | 0xF0 | 0x7B | none | 28 | `DSPI_RADIO_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

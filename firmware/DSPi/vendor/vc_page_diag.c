@@ -360,6 +360,29 @@ static VcResult diag_radio_big_get(VcCtx *c) {
     return VC_OK;
 }
 
+static VcResult diag_radio_prof_get(VcCtx *c) {
+    const NetBigProf *b = &net_big_prof;
+    vc_out_u32(c, 0, b->frames);
+    const uint16_t t[6] = { b->csum_us, b->csum_worst, b->cb_us, b->cb_worst, b->total_us, b->total_worst };
+    for (unsigned i = 0; i < 6; i++) vc_out_u16(c, (uint16_t)(4u + 2u * i), t[i]);
+    vc_out_u8(c, 16, b->mode);
+#if defined(DSPI_RADIO_AIRPLAY)
+    const ApBenchResult *r = airplay_bench_result();
+    vc_out_u16(c, 20, r->unit_first_worst);
+    vc_out_u16(c, 22, r->unit_worst);
+    vc_out_u16(c, 24, r->edge_worst);
+    vc_out_u16(c, 26, r->over_100);
+#endif
+    return VC_OK;
+}
+
+static VcResult diag_radio_prof_set(VcCtx *c) {
+    if (c->in[0] & ~0x0Fu) return VC_ERR_VALUE;
+    memset(&net_big_prof, 0, sizeof net_big_prof);
+    net_big_prof.mode = c->in[0];
+    return VC_OK;
+}
+
 static VcResult diag_radio_big_set(VcCtx *c) {
     if (c->in[0] > 1 || (c->in_len != 1 && c->in_len != 5)) return VC_ERR_VALUE;
     uint32_t peer = c->in_len == 5 ? (uint32_t)c->in[1] << 24 | (uint32_t)c->in[2] << 16 | (uint32_t)c->in[3] << 8 | c->in[4] : 0;
