@@ -30,6 +30,7 @@ enum { BT_AF2_SELECTED = 0x01, BT_AF2_LOCKED = 0x02, BT_AF2_INJECTING = 0x04, BT
 void bt_audio_init(struct RadioBoot *rb);
 void bt_audio_config(uint8_t cfg);   // the stored bt_cfg, at init and after each settings write
 void bt_audio_poll(bool busy);       // each wireless pass while the radio is UP; busy: it already did work
+bool bt_audio_poll_due(uint32_t now); // false: bt_audio_poll() would change nothing at now
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void bt_audio_arena_claim(InputArenaOwner owner);
 bool bt_audio_leased(void);
@@ -44,8 +45,8 @@ void bt_audio_deselect(void);
 bool bt_audio_locked(void);          // playout ready or running: the S/PDIF "locked" of this input
 extern volatile bool bt_audio_live;  // the same, for RAM callers (siggen pump, producer check)
 extern volatile bool bt_audio_on_input;   // selected: the playout holds the arena
-// Decode and delivery share of core 0 (1 s window), added into cpu0_load by the RAM pipeline; 0 unless live.
-extern volatile uint8_t bt_audio_cpu_pct;
+// Decode, delivery and servo share of core 0 (1 s window), Q8 percent, added into cpu0_load; 0 unless live.
+extern volatile uint16_t bt_audio_cpu_q8;
 uint32_t bt_audio_rate(void);        // the stream's rate, 0 when none
 void bt_audio_deliver(void);         // a delivery point: decodes ahead, then pulls up to slot 0's target
 void bt_audio_seed_servo(void);      // at lock, outputs stopped: the trim the estimate holds
@@ -55,6 +56,14 @@ void bt_audio_servo(void);           // each pass while playing; ticks on INPUT_
 // DIAG.BT_INJECT: stored tone frames played as a phone would send them.
 int bt_audio_inject_set(uint8_t mode, int16_t ppm, uint8_t jitter_ms, uint16_t stall_ms);
 void bt_audio_inject_get(uint8_t out[16]);
+#endif
+
+#ifdef DSPI_BT_PROF
+// DIAG.BT_PROF: core 0 time per bucket since the last reset (radio/bt_prof.h), BTP_PAGE
+// buckets per read from bucket `first` (wValue).
+#define BT_PROF_LEN 256u
+void bt_prof_reset(void);
+void bt_prof_read(uint8_t out[BT_PROF_LEN], uint16_t first);
 #endif
 
 #endif // BT_AUDIO_H

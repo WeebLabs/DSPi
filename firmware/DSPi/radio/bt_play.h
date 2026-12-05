@@ -83,6 +83,8 @@ void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us
 uint32_t bt_play_pullable(const BtPlay *p, uint32_t n);
 // Once a pass: closes an estimator window when one is due. Returns true when the trim changed.
 bool bt_play_tick(BtPlay *p, uint32_t now_us);
+// True when bt_play_tick() at now_us would close a window.
+bool bt_play_tick_due(const BtPlay *p, uint32_t now_us);
 
 // Queued audio: frames ahead of the stage, plus the stage and the frame being decoded.
 uint32_t bt_play_fill_samples(const BtPlay *p);
@@ -96,10 +98,10 @@ static inline bool bt_play_wants_decode(const BtPlay *p) {
     return p->state != BT_PLAY_IDLE && (p->cur_busy || p->frames) && BT_PLAY_STG - bt_play_stage_count(p) >= SBC_MAX_SB &&
            (p->state != BT_PLAY_FILL || bt_play_ready(p));
 }
-// Decode and delivery permille as the whole percent added into cpu0_load, rounded, at most 100.
-static inline uint8_t bt_play_cpu_pct(uint16_t permille) {
-    uint32_t pct = (permille + 5u) / 10u;
-    return (uint8_t)(pct > 100u ? 100u : pct);
+// Bluetooth share permille as the Q8 percent added into cpu0_load (25600 = 100 %), rounded, at most 100 %.
+static inline uint16_t bt_play_cpu_q8(uint16_t permille) {
+    uint32_t q8 = ((uint32_t)permille * 128u + 2u) / 5u;
+    return (uint16_t)(q8 > 25600u ? 25600u : q8);
 }
 
 #endif // BT_PLAY_H

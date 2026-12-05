@@ -4,6 +4,7 @@
  */
 #include "net_dhcp.h"
 #include "net_ip.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -229,6 +230,26 @@ static int send_msg(NetIf *n, RadioSvc *s, uint8_t type) {
     if (d->state == DHCP_RENEWING)
         return net_udp_send(n, s, d->server_mac, ci, d->server, NET_PORT_DHCPC, NET_PORT_DHCPS, len);
     return net_udp_send(n, s, NULL, ci, 0xFFFFFFFFu, NET_PORT_DHCPC, NET_PORT_DHCPS, len);
+}
+
+// True whenever dhcp_poll() could act now; net_poll() keeps n->sec current only once a second passes.
+bool RADIO_HOT_RAM(dhcp_due)(const NetIf *n, uint32_t now) {
+    const NetDhcp *d = &n->dhcp;
+    switch (d->state) {
+    case DHCP_BOUND:
+        return d->step < DHCP_ANNOUNCES ? due(now, d->t_us) : reached(n, d->t1);
+    case DHCP_RENEWING:
+        return reached(n, d->t2) || reached(n, d->expire) || due(now, d->t_us);
+    case DHCP_REBINDING:
+        return reached(n, d->expire) || due(now, d->t_us);
+    case DHCP_SELECTING:
+    case DHCP_REQUESTING:
+    case DHCP_PROBING:
+    case DHCP_DECLINED:
+        return due(now, d->t_us);
+    default:
+        return false;
+    }
 }
 
 void dhcp_poll(NetIf *n, RadioSvc *s, uint32_t now) {

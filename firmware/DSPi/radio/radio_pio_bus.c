@@ -1,10 +1,11 @@
 /*
  * radio_pio_bus.c: RadioBusOps on PIO1 SM0 with one DMA channel, polled, no IRQ.
  * Little-endian 32-bit word mode: DMA moves memory words as stored and the PIO shifts
- * each MSB first (research_bus.md 2.2). Runs from flash on the Core 0 main loop only.
+ * each MSB first (research_bus.md 2.2). Core 0 main loop only; the transfer ops run from RAM.
  */
 #include "radio_pio_bus.h"
 #include "radio_port.h"
+#include "radio_ram.h"
 
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
@@ -95,7 +96,7 @@ static void op_attach(void *ctx) {
 
 // X and Y go through the FIFO because they exceed set's 5-bit immediate. Each out
 // leaves the OSR empty; a pull would be a no-op on a full OSR while autopull is on.
-static void op_begin(void *ctx, uint32_t cmd, uint32_t tx_bytes, uint32_t rx_bytes) {
+static void RADIO_HOT_RAM(op_begin)(void *ctx, uint32_t cmd, uint32_t tx_bytes, uint32_t rx_bytes) {
     (void)ctx;
     PIO p = RADIO_PIO;
     const uint sm = RADIO_PIO_SM;
@@ -114,24 +115,24 @@ static void op_begin(void *ctx, uint32_t cmd, uint32_t tx_bytes, uint32_t rx_byt
     pio_sm_set_enabled(p, sm, true);
 }
 
-static void op_tx(void *ctx, const void *src, uint32_t bytes) {
+static void RADIO_HOT_RAM(op_tx)(void *ctx, const void *src, uint32_t bytes) {
     (void)ctx;
     dma_channel_configure(RADIO_DMA_CH, &s_cfg_tx, &RADIO_PIO->txf[RADIO_PIO_SM], src,
                           bytes / 4u, true);
 }
 
-static void op_rx(void *ctx, void *dst, uint32_t bytes) {
+static void RADIO_HOT_RAM(op_rx)(void *ctx, void *dst, uint32_t bytes) {
     (void)ctx;
     dma_channel_configure(RADIO_DMA_CH, dst ? &s_cfg_rx : &s_cfg_sink, dst ? dst : &s_sink,
                           &RADIO_PIO->rxf[RADIO_PIO_SM], bytes / 4u, true);
 }
 
-static bool op_busy(void *ctx) {
+static bool RADIO_HOT_RAM(op_busy)(void *ctx) {
     (void)ctx;
     return dma_channel_is_busy(RADIO_DMA_CH);
 }
 
-static void op_end(void *ctx) {
+static void RADIO_HOT_RAM(op_end)(void *ctx) {
     (void)ctx;
     gpio_put(RADIO_PIN_CS, 1);
     s_cs_high_us = time_us_32();
@@ -155,7 +156,7 @@ static bool op_irq_line(void *ctx) {
     return gpio_get(RADIO_PIN_DATA);
 }
 
-static uint32_t op_now_us(void *ctx) {
+static uint32_t RADIO_HOT_RAM(op_now_us)(void *ctx) {
     (void)ctx;
     return time_us_32();
 }

@@ -11,6 +11,7 @@
 #include "radio/ap_recv.h"
 #include "radio/net_mdns.h"
 #include "radio/radio_boot.h"
+#include "radio/radio_ram.h"
 #include "airplay_key.h"
 #include "bt_audio.h"
 
@@ -54,7 +55,7 @@ static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the
 
 static ApLease *lease(void) { return (ApLease *)(void *)((uint8_t *)&input_capture_arena + AP_LEASE_OFF); }
 
-static bool fits(InputArenaOwner o) {
+static inline bool fits(InputArenaOwner o) {
 #if PICO_RP2350
     return o == INPUT_ARENA_USB || o == INPUT_ARENA_ADAT;
 #else
@@ -185,7 +186,12 @@ void airplay_poll(void) {
     if (ap_recv_due(s_ap, time_us_32())) bg_job_start(&s_job);
 }
 
-bool airplay_leased(void) { return s_ap != NULL; }
+bool RADIO_HOT_RAM(airplay_leased)(void) { return s_ap != NULL; }
+
+// A held lease counts as always due (an AirPlay session keeps every pass); otherwise only lease_take.
+bool RADIO_HOT_RAM(airplay_due)(void) {
+    return s_enabled && (s_ap || (fits(input_arena_get_owner()) && !bt_audio_leased()));
+}
 
 void airplay_arena_claim(InputArenaOwner owner) {
     if (s_ap && !fits(owner)) lease_end();

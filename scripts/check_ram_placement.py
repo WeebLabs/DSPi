@@ -31,8 +31,9 @@ RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
 # Raise deliberately and record the measured numbers in current_architecture.md
 # "Memory Layout" (history of every raise is there).
 DATA_BUDGET = {"rp2040": 82128, "rp2350": 118448}
-# Radio builds only: the SBC decoder's RAM set, exactly its measured .data cost.
-RADIO_DATA_EXTRA = {"rp2040": 2784, "rp2350": 1360}
+# Radio builds only: the SBC decoder's RAM set plus the radio hot path ("Radio hot path in RAM"),
+# exactly their measured .data cost in the largest radio variant.
+RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {
@@ -223,6 +224,35 @@ LOOPBACK_EXTRA = [
     ("lb_driver_xfer_cb", True),
 ]
 
+# Radio builds only: the poll gate, the Bluetooth link step and the decode slice ("Radio hot path in RAM").
+RADIO_EXTRA = [
+    ("wireless_poll", False),
+    ("radio_boot_up_pass", False),
+    ("radio_boot_wifi_due", False),
+    ("radio_boot_idle", False),
+    ("net_mdns_due", False),
+    ("bt_audio_poll_due", False),
+    ("ctrl_radio_due", False),
+    ("bt_ctl_poll", False),
+    ("link_unit", True),
+    ("bt_ring_rx_peek", False),
+    ("bt_ring_rx_part", False),
+    ("bt_ring_rx_skip", False),
+    ("radio_bus_start_declared", False),
+    ("radio_bus_poll", False),
+    ("bt_audio_deliver", False),
+    ("decode_ahead", True),
+    ("bt_play_decode_step", False),
+    ("slot_fill_at_target", False),
+    ("bt_play_pull", False),
+    ("bt_play_pullable", False),
+    ("k_win8", False),
+]
+# RP2040 radio builds only: the Thumb-1 decoder's 8-subband stereo block (C builds keep it in flash).
+RADIO_RP2040_EXTRA = [
+    ("sbc_dec_block16", False),
+]
+
 # PWM output library: checked only once the image links it (any audio_pwm_* symbol), so an
 # image without PWM output reports one INFO line instead of a FAIL per entry.
 PWM_EXTRA = [
@@ -300,11 +330,13 @@ def is_loopback(path):
 def is_radio(path):
     return "-radio" in path.lower()
 
-def hot_list(platform, loopback):
+def hot_list(platform, loopback, radio):
     entries = list(COMMON)
     entries += RP2350_EXTRA if platform == "rp2350" else RP2040_EXTRA
     if loopback:
         entries += LOOPBACK_EXTRA
+    if radio:
+        entries += RADIO_EXTRA + (RADIO_RP2040_EXTRA if platform == "rp2040" else [])
     return entries
 
 def run(cmd):
@@ -437,7 +469,7 @@ def check_elf(elf, baseline):
 
     syms = load_symbols(elf)
     funcs, starts = parse_disasm(elf)
-    entries = hot_list(platform, loopback)
+    entries = hot_list(platform, loopback, radio)
     if any(s["name"].startswith(PWM_MARKER) for s in syms):
         entries += PWM_EXTRA + (PWM_RP2040_EXTRA if platform == "rp2040" else [])
         pwm_note = "PWM library linked: %d PWM entries checked" % len(PWM_EXTRA)

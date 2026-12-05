@@ -102,6 +102,11 @@ void ctrl_radio_poll(RadioBoot *rb) {
     ctrl_wire_poll(&s_cw, &k_ops, &c);
 }
 
+bool RADIO_HOT_RAM(ctrl_radio_due)(const RadioBoot *rb, uint32_t now) {
+    if (!s_cw.has_peer) return false;
+    return !rb->net.ip || (int32_t)(now - s_cw.peer_until) >= 0 || notify_has_pending_for(NOTIFY_CONSUMER_UDP);
+}
+
 const CtrlWire *ctrl_radio_state(void) { return &s_cw; }
 
 #ifdef DSPI_RADIO_BENCH

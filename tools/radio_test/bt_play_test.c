@@ -163,7 +163,13 @@ static Res run(const Sim *s) {
             }
             prefilled = true;
         }
-        bt_play_tick(p, (uint32_t)t);
+        {   // the poll gate skips bt_audio_poll() unless bt_play_tick_due(): a skipped tick must be a no-op
+            bool due = bt_play_tick_due(p, (uint32_t)t);
+            uint32_t w0 = p->win_t;
+            bt_play_tick(p, (uint32_t)t);
+            if (due != (p->win_t != w0))
+                CHECK(false, "bt_play_tick_due() matches a window close at %llu us", (unsigned long long)t);
+        }
         if (t - servo_t >= 75000u) {   // input_servo.c slews 0.5 ppm a tick toward the command
             servo_t = t;
             double d = p->ppm - our_ppm;
@@ -343,11 +349,11 @@ int main(int argc, char **argv) {
         CHECK(prev == 0 && max_step <= MAX_STEP, "drain ends in a fade (step %d)", max_step);
         CHECK(p->st.played >= 39, "queued audio played (%u)", p->st.played);
     }
-    {   // the share added into cpu0_load: rounded permille, never past 100
-        const uint16_t in[] = { 0, 4, 5, 183, 994, 995, 1000, 1500, 0xFFFF };
-        const uint8_t want[] = { 0, 0, 1, 18, 99, 100, 100, 100, 100 };
+    {   // the share added into cpu0_load: Q8 percent (25.6 per permille, rounded), never past 100 %
+        const uint16_t in[] = { 0, 1, 2, 5, 183, 999, 1000, 1500, 0xFFFF };
+        const uint16_t want[] = { 0, 26, 51, 128, 4685, 25574, 25600, 25600, 25600 };
         for (unsigned i = 0; i < sizeof in / sizeof in[0]; i++)
-            CHECK(bt_play_cpu_pct(in[i]) == want[i], "cpu pct of %u permille is %u", in[i], bt_play_cpu_pct(in[i]));
+            CHECK(bt_play_cpu_q8(in[i]) == want[i], "cpu q8 of %u permille is %u", in[i], bt_play_cpu_q8(in[i]));
     }
     return test_summary("bt_play_test");
 }

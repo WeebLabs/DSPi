@@ -3,6 +3,7 @@
  * Sequence: research_bus.md 1.3, 2.6, 3.4, 3.5, 4.1 to 4.4, then research_wifi.md 1.3.
  */
 #include "radio_boot.h"
+#include "bt_prof.h"
 #include "radio_ram.h"
 
 #include <string.h>
@@ -781,32 +782,53 @@ void radio_boot_stop(RadioBoot *rb) {
     rb->step = RADIO_STEP_NONE;
 }
 
+// True when the Wi-Fi share of an UP pass could act: every input its pollers read is covered.
+bool RADIO_HOT_RAM(radio_boot_wifi_due)(const RadioBoot *rb, uint32_t now) {
+    return rb->svc.ioctl_state != RADIO_IOCTL_IDLE || rb->scan.out || wifi_scan_busy(&rb->scan) ||
+           wifi_join_due(&rb->wifi, now) || net_due(&rb->net, rb->wifi.state == WIFI_ST_JOINED, now) ||
+           (!rb->net.link && rb->svc.big_buf);
+}
+
+static RADIO_COLD void wifi_pass(RadioBoot *rb, uint32_t now) {
+    // A scan waits out a join attempt; the join holds its next attempt while a scan runs.
+    bool quiet = !rb->svc.quiesced && !radio_svc_pause_running(&rb->svc);
+    if (quiet) wifi_scan_poll(&rb->scan, &rb->svc, rb->wifi.state != WIFI_ST_JOINING, now);
+    wifi_join_poll(&rb->wifi, &rb->svc, now);
+    net_poll(&rb->net, &rb->svc, rb->wifi.state == WIFI_ST_JOINED, now);
+    if (!rb->net.link && rb->svc.big_buf) radio_svc_take_big(&rb->svc);   // link loss withdraws the lend
+}
+
+bool RADIO_HOT_RAM(radio_boot_up_pass)(RadioBoot *rb, bool hk) {
+    uint32_t t0 = now_us(rb);
+    uint32_t xfers = rb->bus.transfers, f2 = rb->svc.stats.f2_rx;
+    BTP(uint32_t btp_t = time_us_32(); bt_prof.bus_ctx = BTP_CTX_SVC;)
+    radio_svc_poll(&rb->svc);
+    BTP(bt_prof.bus_ctx = BTP_CTX_OTHER; btp_add(BTP_SVC, time_us_32() - btp_t);)
+    uint32_t now = now_us(rb);
+    bool rx = rb->svc.stats.f2_rx != f2;
+    if (hk || rx || radio_boot_wifi_due(rb, now)) wifi_pass(rb, now);
+#ifdef DSPI_RADIO_BENCH
+    uint32_t t_wifi = now_us(rb);
+#endif
+    // Wi-Fi work first: a pass that already spent this long, or (once READY) used the bus, leaves
+    // a timed ring check for the next (current_architecture.md). An interrupt is served at once:
+    // its line stays high until the ring is read, so deferring it would starve Bluetooth.
+    bool bus_used = rb->bus.transfers != xfers && rb->bt.state == BT_STATE_READY && !rb->svc.bt_irq;
+    BTP(btp_mark(BTP_P_WIFI);)
+    if (now_us(rb) - t0 < RADIO_BT_AFTER_SVC_US && !bus_used)
+        bt_ctl_poll(&rb->bt, &rb->svc, rb->mac, rb->boot_ms);
+    BTP(btp_mark(BTP_P_BT);)
+#ifdef DSPI_RADIO_BENCH
+    rb->pass_us[0] = (uint16_t)(now - t0);
+    rb->pass_us[1] = (uint16_t)(t_wifi - now);
+    rb->pass_us[2] = (uint16_t)(now_us(rb) - t_wifi);
+#endif
+    return rx;
+}
+
 RadioState radio_boot_poll(RadioBoot *rb) {
     if (rb->state == RADIO_STATE_UP) {
-        uint32_t t0 = now_us(rb);
-        uint32_t xfers = rb->bus.transfers;
-        radio_svc_poll(&rb->svc);
-        uint32_t now = now_us(rb);
-        // A scan waits out a join attempt; the join holds its next attempt while a scan runs.
-        bool quiet = !rb->svc.quiesced && !radio_svc_pause_running(&rb->svc);
-        if (quiet) wifi_scan_poll(&rb->scan, &rb->svc, rb->wifi.state != WIFI_ST_JOINING, now);
-        wifi_join_poll(&rb->wifi, &rb->svc, now);
-        net_poll(&rb->net, &rb->svc, rb->wifi.state == WIFI_ST_JOINED, now);
-        if (!rb->net.link && rb->svc.big_buf) radio_svc_take_big(&rb->svc);   // link loss withdraws the lend
-#ifdef DSPI_RADIO_BENCH
-        uint32_t t_wifi = now_us(rb);
-#endif
-        // Wi-Fi work first: a pass that already spent this long, or (once READY) used the bus, leaves
-        // a timed ring check for the next (current_architecture.md). An interrupt is served at once:
-        // its line stays high until the ring is read, so deferring it would starve Bluetooth.
-        bool bus_used = rb->bus.transfers != xfers && rb->bt.state == BT_STATE_READY && !rb->svc.bt_irq;
-        if (now_us(rb) - t0 < RADIO_BT_AFTER_SVC_US && !bus_used)
-            bt_ctl_poll(&rb->bt, &rb->svc, rb->mac, rb->boot_ms);
-#ifdef DSPI_RADIO_BENCH
-        rb->pass_us[0] = (uint16_t)(now - t0);
-        rb->pass_us[1] = (uint16_t)(t_wifi - now);
-        rb->pass_us[2] = (uint16_t)(now_us(rb) - t_wifi);
-#endif
+        radio_boot_up_pass(rb, true);
         return RADIO_STATE_UP;
     }
     if (rb->state != RADIO_STATE_BOOTING || rb->svc.quiesced) return (RadioState)rb->state;
@@ -822,7 +844,7 @@ RadioState radio_boot_poll(RadioBoot *rb) {
     return (RadioState)rb->state;
 }
 
-bool radio_boot_idle(const RadioBoot *rb) {
+bool RADIO_HOT_RAM(radio_boot_idle)(const RadioBoot *rb) {
     const RadioSvc *s = &rb->svc;
     return rb->state == RADIO_STATE_UP && s->rx_phase == RADIO_RX_IDLE && !s->rx_held && !s->big_held && !s->tx_eth_len &&
            s->ioctl_state == RADIO_IOCTL_IDLE && !(rb->bus.status & RADIO_ST_F2_PKT_AVAIL) && !s->bt_irq &&

@@ -134,12 +134,10 @@ static bool bt_prefilling = false;
 #define BT_PREFILL_CLEAR()   (bt_prefilling = false)
 #define SRC_IS_BT(src)       ((src) == INPUT_SOURCE_BLUETOOTH)
 
-// The one flash entry the RAM-pinned producer paths use for Bluetooth, so they share one
-// veneer.  noinline keeps it out of the RAM callers.
-static void __attribute__((noinline)) bt_input_hook(bool deliver) {
-    if (deliver) {
-        bt_audio_deliver();
-    } else if (bt_audio_on_input) {
+// Flash entry for the RAM-pinned reset path; noinline keeps it out of the RAM callers.
+// Delivery itself (bt_audio_deliver) is RAM-resident and called directly.
+static void __attribute__((noinline)) bt_input_release(void) {
+    if (bt_audio_on_input) {
         bt_audio_deselect();
         bt_prefilling = false;
     }
@@ -413,7 +411,7 @@ static void RADIO_LOOP_RAM(stop_foreign_input_receivers)(uint8_t keep) {
     }
 #endif
 #if DSPI_RADIO
-    if (keep != INPUT_SOURCE_BLUETOOTH) bt_input_hook(false);
+    if (keep != INPUT_SOURCE_BLUETOOTH) bt_input_release();
 #endif
 }
 
@@ -1309,7 +1307,7 @@ static void RADIO_LOOP_RAM(pipeline_service_producer)(bool lock_gated) {
         spdif_input_poll();
 #if DSPI_RADIO
     } else if (active_input_source == INPUT_SOURCE_BLUETOOTH) {
-        bt_input_hook(true);
+        bt_audio_deliver();
 #endif
 #if PICO_RP2350
     } else if (active_input_source == INPUT_SOURCE_ADAT) {

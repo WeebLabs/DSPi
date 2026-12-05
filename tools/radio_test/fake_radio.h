@@ -162,6 +162,7 @@ typedef struct FakeRadio {
     bool bt_ignore_bdaddr;      // 0xFC01 accepted but not applied
     bool bt_stall_h2b;          // doorbells do not consume the host-to-Bluetooth ring
     uint32_t bt_corrupt_b2h_at; // B2H in index made unaligned after this many events
+    bool bt_no_fc;              // records reach the ring without raising the ring interrupt
     const uint8_t *expect_btfw; // the patch the firmware-ready check compares against
     uint32_t expect_btfw_len;
     // Bluetooth state.
@@ -176,6 +177,7 @@ typedef struct FakeRadio {
     int bt_npages;
     // Bluetooth records.
     uint32_t bt_doorbells, bt_host_ctrl_writes, bt_patch_writes, bt_cmds, bt_events, bt_h2b_recs;
+    uint32_t bt_b2h_in_reads;   // host reads of the B2H write index
     FakeBtRec bt_h2b[FAKE_BT_LOG];
 
     // Host data frames (Ethernet). The hook sees every frame; the last one is kept.

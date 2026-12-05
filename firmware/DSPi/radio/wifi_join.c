@@ -3,6 +3,7 @@
  * Sequence: research_wifi.md 1.6; outcomes 1.8; reconnect 1.9.
  */
 #include "wifi_join.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -400,6 +401,22 @@ static bool poll_cleanup(WifiJoin *w, RadioSvc *s) {
     if (radio_ioctl_idle(s) && radio_ioctl_start(s, WLC_DISASSOC, true, NULL, 0, 0) == RADIO_OK)
         w->step = J_DISASSOC | WJ_OUT;
     return true;
+}
+
+// wifi_join_poll() could act now. JOINING and WAIT_RADIO are short and always polled.
+bool RADIO_HOT_RAM(wifi_join_due)(const WifiJoin *w, uint32_t now) {
+    if (w->orphan || w->leave) return true;
+    switch (w->state) {
+    case WIFI_ST_WAIT_RADIO:
+    case WIFI_ST_JOINING:
+        return true;
+    case WIFI_ST_RETRY_WAIT:
+        return after(now, w->t_us);
+    case WIFI_ST_JOINED:
+        return (w->step & WJ_OUT) || w->outcome != WIFI_R_NONE || after(now, w->t_us);
+    default:
+        return false;
+    }
 }
 
 void wifi_join_poll(WifiJoin *w, RadioSvc *s, uint32_t now) {

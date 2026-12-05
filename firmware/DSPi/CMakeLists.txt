@@ -274,6 +274,16 @@ if (DSPI_RADIO)
     endif()
 endif()
 
+# DSPI_BT_PROF (bench instrumentation): core 0 time split of Bluetooth playback (radio/bt_prof.h),
+# read through DIAG.BT_PROF. Builds without it are byte-identical.
+option(DSPI_BT_PROF "Build the Bluetooth core 0 time profiler (DIAG.BT_PROF); needs DSPI_RADIO" OFF)
+if (DSPI_BT_PROF)
+    if (NOT DSPI_RADIO)
+        message(FATAL_ERROR "DSPI_BT_PROF needs DSPI_RADIO")
+    endif()
+    target_compile_definitions(DSPi PRIVATE DSPI_BT_PROF=1)
+endif()
+
 # DSPI_EQ_PROF (bench instrumentation, RP2350): DWT cycle totals around every
 # dsp_cascade_block() call, read through DIAG.EQ_PROF (eq_prof.h). Release builds leave it OFF.
 option(DSPI_EQ_PROF "Build the EQ cascade cycle profiler (DIAG.EQ_PROF)" OFF)

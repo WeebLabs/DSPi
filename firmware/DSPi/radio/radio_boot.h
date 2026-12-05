@@ -153,6 +153,11 @@ void radio_boot_stop(RadioBoot *rb);
 // The one per-pass entry: a boot slice while booting; once UP the service, one Wi-Fi join
 // or scan step, one IP step, then one Bluetooth slice when time is left.
 RadioState radio_boot_poll(RadioBoot *rb);
+// One UP pass (state must be UP). The Wi-Fi share runs when hk is set, a frame arrived or it is
+// due; the rest is radio_boot_poll's. Returns true when the service read a frame.
+bool radio_boot_up_pass(RadioBoot *rb, bool hk);
+// True when the Wi-Fi share of an UP pass could act at now.
+bool radio_boot_wifi_due(const RadioBoot *rb, uint32_t now);
 // True when UP with nothing in flight, nothing pending in the radio's last status word, and
 // no join, scan or Bluetooth bring-up running: only timers and the IRQ line can make work.
 bool radio_boot_idle(const RadioBoot *rb);

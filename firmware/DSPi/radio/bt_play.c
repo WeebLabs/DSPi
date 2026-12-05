@@ -3,6 +3,8 @@
  * an underrun keeps the playout level; only a trim or a refill moves it (sub-plan section 14).
  */
 #include "bt_play.h"
+#include "bt_prof.h"
+#include "radio_ram.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -40,10 +42,13 @@ uint16_t bt_play_capacity_frames(const BtPlay *p, uint16_t flen) {
     return (uint16_t)(c ? c - 1u : 0u);   // one record lost to a wrap at worst
 }
 
-uint32_t bt_play_fill_samples(const BtPlay *p) {
+// Inlined so the RAM-resident pull reads it without a call into flash.
+static inline __attribute__((always_inline)) uint32_t fill_smp(const BtPlay *p) {
     uint32_t cur = p->cur_busy ? (uint32_t)(p->dec.h.blocks - p->dec.block) * p->sub : 0u;
     return (uint32_t)p->frames * p->spf + bt_play_stage_count(p) + cur;
 }
+
+uint32_t bt_play_fill_samples(const BtPlay *p) { return fill_smp(p); }
 
 void bt_play_start(BtPlay *p, uint32_t rate, uint16_t spf, uint32_t now_us) {
     ring_clear(p);
@@ -162,14 +167,14 @@ static void pay_debt(BtPlay *p) {
     }
 }
 
-static uint32_t queued_smp(const BtPlay *p) {
-    uint32_t q = bt_play_fill_samples(p);
+static inline __attribute__((always_inline)) uint32_t queued_smp(const BtPlay *p) {
+    uint32_t q = fill_smp(p);
     return q > p->skip ? q - p->skip : 0u;
 }
 
 // Trim to top while playing: the stage's next samples fade out in place, the rest of the stage and
 // the oldest frames go, and what is decoded next fades in.
-static void do_cut(BtPlay *p) {
+static RADIO_COLD void do_cut(BtPlay *p) {
     uint16_t m = bt_play_stage_count(p);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
     for (uint16_t i = 0; i < m; i++) {
@@ -237,7 +242,7 @@ static int16_t sat16(int32_t q31) {
 }
 
 // Out of UNDER or REFILL once the frames allow it; a fade-in follows.
-static void try_resume(BtPlay *p) {
+static RADIO_COLD void try_resume(BtPlay *p) {
     uint8_t was = p->state;
     pay_debt(p);
     if (p->state == BT_PLAY_UNDER) {
@@ -261,40 +266,10 @@ static void try_resume(BtPlay *p) {
     }
 }
 
-bool bt_play_decode_step(BtPlay *p) {
-    if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) try_resume(p);
-    if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return false;   // stale audio would play ahead of the debt
-    if (p->cut && (bt_play_stage_count(p) >= BT_PLAY_FADE || (!p->cur_busy && !p->frames))) do_cut(p);
-    if (!bt_play_wants_decode(p)) return false;
-    if (!p->cur_busy) {   // the header, CRC and allocation are a step of their own
-        uint16_t n;
-        const uint8_t *f = ring_peek(p, &n);
-        if (!f) return false;
-        memcpy(p->cur, f, n);
-        ring_pop(p, n);
-        if (sbc_dec_begin(&p->dec, p->cur, n) < 0) {
-            p->st.bad++;
-            return true;
-        }
-        p->cur_busy = true;
-        p->sub = p->dec.h.subbands;
-        p->st.played++;
-        return true;
-    }
-    // Skipped samples follow an underrun, after which the history starts from silence anyway.
-    while (p->skip >= p->sub && sbc_dec_skip_block(&p->dec)) p->skip -= p->sub;
-    // Nothing to skip or fade: the block goes straight into the stage (a whole block never wraps).
-    if (!p->skip && !p->fade_in && !(p->swr & (p->sub - 1u))) {
-        if (!sbc_dec_block16(&p->dec, p->stg[p->swr & (BT_PLAY_STG - 1u)])) {
-            p->cur_busy = false;
-            return true;
-        }
-        p->swr = (uint16_t)(p->swr + p->sub);
-        if (p->dec.block >= p->dec.h.blocks) p->cur_busy = false;
-        return true;
-    }
+// A block with a skip or fade pending, or one that does not start a stage slot: through Q31.
+static bool decode_block_slow(BtPlay *p) {
     int32_t o0[SBC_MAX_SB], o1[SBC_MAX_SB];
-    if (!sbc_dec_block(&p->dec, o0, o1)) {
+    if (!BTP_DEC_BLOCK(sbc_dec_block(&p->dec, o0, o1))) {
         p->cur_busy = false;
         return true;
     }
@@ -321,13 +296,58 @@ bool bt_play_decode_step(BtPlay *p) {
     return true;
 }
 
-static void note_fill(BtPlay *p) {
-    uint16_t fr = (uint16_t)(bt_play_fill_samples(p) / p->spf);
+// Nothing to skip or fade: the block goes straight into the stage (a whole block never wraps).
+static inline bool decode_block_fast(BtPlay *p) {
+    if (!BTP_DEC_BLOCK(sbc_dec_block16(&p->dec, p->stg[p->swr & (BT_PLAY_STG - 1u)]))) {
+        p->cur_busy = false;
+        return true;
+    }
+    p->swr = (uint16_t)(p->swr + p->sub);
+    if (p->dec.block >= p->dec.h.blocks) p->cur_busy = false;
+    return true;
+}
+
+static inline bool block_needs_slow(const BtPlay *p) { return p->skip || p->fade_in || (p->swr & (p->sub - 1u)); }
+
+// Entered whenever a skip is pending (skip >= sub implies skip), so the skip loop lives here too.
+static RADIO_COLD bool decode_block_cold(BtPlay *p) {
+    // Skipped samples follow an underrun, after which the history starts from silence anyway.
+    while (p->skip >= p->sub && sbc_dec_skip_block(&p->dec)) p->skip -= p->sub;
+    return block_needs_slow(p) ? decode_block_slow(p) : decode_block_fast(p);
+}
+
+// The frame begin and the plain block run from RAM: each decode slice would start cold in flash.
+bool RADIO_HOT_RAM(bt_play_decode_step)(BtPlay *p) {
+    if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) try_resume(p);
+    if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return false;   // stale audio would play ahead of the debt
+    if (p->cut && (bt_play_stage_count(p) >= BT_PLAY_FADE || (!p->cur_busy && !p->frames))) do_cut(p);
+    if (!bt_play_wants_decode(p)) return false;
+    if (!p->cur_busy) {   // the header, CRC and allocation are a step of their own
+        uint16_t n;
+        const uint8_t *f = ring_peek(p, &n);
+        if (!f) return false;
+        memcpy(p->cur, f, n);
+        ring_pop(p, n);
+        if (BTP_DEC_BEGIN(sbc_dec_begin(&p->dec, p->cur, n)) < 0) {
+            p->st.bad++;
+            return true;
+        }
+        p->cur_busy = true;
+        p->sub = p->dec.h.subbands;
+        p->st.played++;
+        return true;
+    }
+    return block_needs_slow(p) ? decode_block_cold(p) : decode_block_fast(p);
+}
+
+static inline __attribute__((always_inline)) void note_fill(BtPlay *p) {
+    uint16_t fr = (uint16_t)(fill_smp(p) / p->spf);
     if (fr < p->st.fill_min) p->st.fill_min = fr;
 }
 
 // take samples from the stage (decoding only if it runs dry), fading to zero from fade_from on.
-static uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t fade_from) {
+// Inlined into both pulls: the RAM one passes no fade, which drops the divide loop.
+static inline __attribute__((always_inline)) uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t fade_from) {
     uint32_t out = 0;
     while (out < take) {
         if (!bt_play_stage_count(p)) {
@@ -348,18 +368,46 @@ static uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t 
     return out;
 }
 
-uint32_t bt_play_pullable(const BtPlay *p, uint32_t n) {
+static RADIO_COLD uint32_t pullable_cold(const BtPlay *p, uint32_t n) {
     if (p->state == BT_PLAY_UNDER)   // silence while it is owed; a resume waits for a decode step
         return p->debt < 0 || (uint32_t)p->frames * p->spf <= (uint32_t)p->debt ? n : 0u;
-    if (p->state == BT_PLAY_REFILL) return bt_play_fill_samples(p) >= p->depth ? 0u : n;
-    if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return n;
+    if (p->state == BT_PLAY_REFILL) return fill_smp(p) >= p->depth ? 0u : n;
+    return n;
+}
+
+uint32_t RADIO_HOT_RAM(bt_play_pullable)(const BtPlay *p, uint32_t n) {
+    if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return pullable_cold(p, n);
     if (queued_smp(p) < n + BT_PLAY_FADE) return n;   // an underrun: the little left plays out faded
     uint32_t st = bt_play_stage_count(p);
     return st < n ? st : n;
 }
 
-void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
+// The tail of a pull that came up short: an underrun (owed silence) when under, then the silence.
+static RADIO_COLD void pull_end(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t out, bool under) {
+    if (under) {   // underrun (or the end of a suspended stream): owe the silence
+        uint32_t cut = queued_smp(p);   // what the fade-out passed over still counts as played
+        ring_clear(p);
+        stage_clear(p);
+        p->skip = 0;
+        p->debt = -(int32_t)cut;
+        if (!p->ending) p->st.under_events++;
+        p->state = p->ending ? BT_PLAY_IDLE : BT_PLAY_UNDER;
+        p->ending = false;
+    }
+    uint32_t sil = n - out;
+    if (sil) {
+        memset(l + out, 0, sil * sizeof *l);
+        memset(r + out, 0, sil * sizeof *r);
+        if (p->state == BT_PLAY_UNDER) p->debt += (int32_t)sil;
+        if (p->state != BT_PLAY_IDLE) p->st.under_samples += sil;
+        p->st.silence_samples += sil;
+    }
+}
+
+// Every pull other than a plain one while running: state changes, cuts, starved tails, silence.
+static RADIO_COLD void pull_cold(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
     uint32_t out = 0;
+    bool under = false;
     if (p->state == BT_PLAY_FILL) {
         p->state = BT_PLAY_RUN;
         p->win_t = now_us;
@@ -381,30 +429,27 @@ void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us
         }
         out = play(p, l, r, take, fade_from);
         note_fill(p);
-        if (starved || out < n) {   // underrun (or the end of a suspended stream): owe the silence
-            uint32_t cut = queued_smp(p);   // what the fade-out passed over still counts as played
-            ring_clear(p);
-            stage_clear(p);
-            p->skip = 0;
-            p->debt = -(int32_t)cut;
-            if (!p->ending) p->st.under_events++;
-            p->state = p->ending ? BT_PLAY_IDLE : BT_PLAY_UNDER;
-            p->ending = false;
-        }
+        under = starved || out < n;
     }
-    uint32_t sil = n - out;
-    if (sil) {
-        memset(l + out, 0, sil * sizeof *l);
-        memset(r + out, 0, sil * sizeof *r);
-        if (p->state == BT_PLAY_UNDER) p->debt += (int32_t)sil;
-        if (p->state != BT_PLAY_IDLE) p->st.under_samples += sil;
-        p->st.silence_samples += sil;
+    pull_end(p, l, r, n, out, under);
+}
+
+// RAM: a running stream with enough queued for the whole pull and no fade. Anything else is cold.
+void RADIO_HOT_RAM(bt_play_pull)(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
+    if (p->state != BT_PLAY_RUN || p->cut || queued_smp(p) < n + BT_PLAY_FADE) {
+        pull_cold(p, l, r, n, now_us);
+        return;
     }
+    uint32_t out = play(p, l, r, n, UINT32_MAX);
+    note_fill(p);
+    if (out < n) pull_end(p, l, r, n, out, true);
 }
 
 // ---- clock estimate ----
 
 static float clampf(float v, float lim) { return v > lim ? lim : v < -lim ? -lim : v; }
+
+bool RADIO_HOT_RAM(bt_play_tick_due)(const BtPlay *p, uint32_t now_us) { return now_us - p->win_t >= WIN_US; }
 
 // An underrun leaves the level where it was, so its window still counts; a trim or refill does not.
 bool bt_play_tick(BtPlay *p, uint32_t now_us) {

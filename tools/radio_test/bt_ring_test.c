@@ -279,7 +279,16 @@ static void test_chunked(void) {
     CHECK(memcmp(got, pkt, 1021) == 0, "payload intact across the wrap");
     CHECK(bt_ring_rx_skip(&R, &B, 1021) == RADIO_OK && R.b2h_out == (3500 + 4 + 1024) % 4096 &&
           ram32(0x200C) == R.b2h_out, "skip publishes the read index");
+    CHECK(R.b2h_in == R.b2h_out, "the peek's write index shows nothing queued behind the record");
     CHECK(bt_ring_rx_peek(&R, &B, hdr) == 0, "empty again");
+    // Two records behind one peek: the write index it read still shows the second after the skip.
+    fake_bt_queue(&F, BT_PKT_ACL, pkt, 100);
+    fake_bt_queue(&F, BT_PKT_ACL, pkt, 100);
+    fake_advance(&F, 1.0);
+    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 1 && bt_ring_rx_skip(&R, &B, 100) == RADIO_OK && R.b2h_in != R.b2h_out,
+          "second record known queued without another index read");
+    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 1 && bt_ring_rx_skip(&R, &B, 100) == RADIO_OK && R.b2h_in == R.b2h_out,
+          "both taken");
     // Transmit: header and 1,021 B staged, written in parts, then published.
     preset(3800, 0);
     rec[0] = (uint8_t)(1021 & 0xFF);

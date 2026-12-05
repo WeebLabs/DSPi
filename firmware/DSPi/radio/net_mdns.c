@@ -4,6 +4,7 @@
  */
 #include "net_mdns.h"
 #include "radio_svc.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -963,6 +964,19 @@ static void mc_list(NetMdns *m, RadioSvc *s, uint32_t now, bool busy) {
     }
     if (radio_iovar_set(s, "mcast_list", v, add ? 16u : 4u) != RADIO_OK) return;
     m->mc |= (uint8_t)(MC_BUSY | (add ? MC_ADD | MC_MAY : 0));
+}
+
+// Errs towards true: false means net_mdns_poll() would change and send nothing. Only the
+// steady states (advertising, or off with nothing to withdraw) can be false.
+bool RADIO_HOT_RAM(net_mdns_due)(const NetMdns *m, const NetIf *n, uint32_t now) {
+    bool up = n->link && n->ip, want = wanted(m);
+    if (m->mc & MC_BUSY) return true;
+    if (m->state == MDNS_ON) {
+        if (!up || !want || !(m->mc & MC_OK) || !n->mc_on || n->ip != m->ip || m->bye || m->lg_ans) return true;
+        return (m->pend && after(now, m->due)) || (m->igmp && after(now, m->igmp_due));
+    }
+    return m->state != MDNS_OFF || (want && up) || (m->mc & (MC_OK | MC_MAY)) || n->mc_on || m->pend || m->lg_ans ||
+           m->bye || m->igmp;
 }
 
 void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {

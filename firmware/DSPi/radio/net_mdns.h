@@ -90,6 +90,8 @@ void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNa
 void net_mdns_radio_reset(NetMdns *m);
 // Once per radio pass while UP. busy: this pass already did bus work, so sends wait (briefly).
 void net_mdns_poll(NetMdns *m, NetIf *n, struct RadioSvc *s, uint32_t now, bool busy);
+// True when net_mdns_poll() could act at now (timers, owed answers, list or state changes).
+bool net_mdns_due(const NetMdns *m, const NetIf *n, uint32_t now);
 // NetIf.on_mcast (ctx is the NetMdns): an IPv4 multicast frame, mDNS or IGMP.
 void net_mdns_eth_rx(void *ctx, NetIf *n, struct RadioSvc *s, uint8_t *eth, uint16_t have, uint16_t len);
 // The host label in use ("dspi-xxxx" or "dspi-xxxx-N"), NUL terminated. Returns its length.

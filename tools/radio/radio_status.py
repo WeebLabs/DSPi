@@ -29,6 +29,7 @@ SCAN_CIPHER = ((0x01, "TKIP"), (0x02, "AES"))
 DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF071, 0xF072, 0xF074
 DIAG_USB_EP0_STATE = 0xF07D
 DIAG_BT_INJECT = 0xF07E
+DIAG_BT_PROF = 0xF07F
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
@@ -201,8 +202,9 @@ def check_pages(dev, need_diag_cmds=()):
     for cid in need_diag_cmds:
         gets, sets = pages.get(DIAG_PAGE, (frozenset(), frozenset()))
         if (cid & 0xFF) not in gets | sets:
+            opt = "DSPI_BT_PROF" if cid == DIAG_BT_PROF else "the radio bench option"
             raise SystemExit(f"DIAG command 0x{cid:04X} is absent: not a bench build "
-                             "(configure with the radio bench option and flash that build)")
+                             f"(configure with {opt} and flash that build)")
 
 
 def wait_boot(dev, attempts_before, timeout_s):
@@ -1033,7 +1035,7 @@ def fmt_bt_play(r):
         f"faults     {under} underruns ({under_ms} ms), {late} late frames dropped, {over} overflow drops, "
         f"{trim} frames trimmed, {bad} bad frames; silence played {sil_ms} ms",
         f"frames     {rx} received, {dec} decoded; output peak {peak} (PCM16, last second)",
-        f"cpu        decode and delivery {cpu / 10:.1f} % of the last second; worst decode slice {wdec} us, "
+        f"cpu        decode, delivery and servo {cpu / 10:.1f} % of the last second; worst decode slice {wdec} us, "
         f"worst delivery {wdel} us; {waits} deliveries waited for decode, {inl} decoded inline",
     ])
 
@@ -1132,6 +1134,171 @@ def cmd_poll_peaks(dev, clear):
     return 0
 
 
+# DIAG.BT_PROF buckets in wire order: (name, parent or None, label). Nesting: current_architecture.md
+# "Bluetooth core 0 time profiler (bench)". BT_PROF_NOTES are subsets shown under a line, never subtracted.
+BT_PROF_BUCKETS = (
+    ("POLL", None, "wireless poll"),
+    ("POLL_IDLE", "POLL", "polls with no bus transaction"),
+    ("SVC", "P_WIFI", "radio service"),
+    ("BUS_OTHER", "POLL", "gSPI waits in the regions below"),
+    ("BUS_BT", "CTL", "gSPI waits, Bluetooth ring"),
+    ("BUS_IRQ", "SVC", "gSPI waits, interrupt check"),
+    ("BUS_SVC", "SVC", "gSPI waits, rest of service"),
+    ("CTL", "P_BT", "Bluetooth link step"),
+    ("HOST_RX", "CTL", "HCI/ACL, L2CAP, AVDTP receive"),
+    ("STORE", "HOST_RX", "frame ring store"),
+    ("HOST_TX", "CTL", "HCI send build"),
+    ("SNOOP", "CTL", "bench HCI capture"),
+    ("EST", "P_BTAUDIO", "clock estimate"),
+    ("SERVO", None, "clock servo"),
+    ("DELIVER", None, "delivery"),
+    ("INJECT", "DELIVER", "bench injector"),
+    ("AHEAD", "DELIVER", "decode-ahead slices"),
+    ("PULL", "DELIVER", "pull and copy"),
+    ("PIPE", "DELIVER", "DSP pipeline (not Bluetooth)"),
+    ("DEC_BEGIN", "AHEAD", "SBC frame begin"),
+    ("DEC_UNPACK", "AHEAD", "SBC block unpack"),
+    ("DEC_SYNTH", "AHEAD", "SBC block synthesis"),
+    ("DEC_INLINE", "PULL", "SBC decode inside the pull"),
+    ("P_BENCH", "POLL", "bench: snapshot, USB health, sink, peaks"),
+    ("P_PRE", "POLL", "gate; stage, scan, notify, TCP owed if due"),
+    ("P_WIFI", "POLL", "radio service; Wi-Fi, IP/DHCP when due"),
+    ("P_BT", "POLL", "Bluetooth link poll and its gate"),
+    ("P_LED", "POLL", "tail gate (full polls), LED heartbeat"),
+    ("P_CTRL", "POLL", "UDP control poll"),
+    ("P_AIRPLAY", "POLL", "AirPlay poll"),
+    ("P_BTAUDIO", "POLL", "Bluetooth audio poll"),
+    ("P_MDNS", "POLL", "mDNS poll"),
+    ("P_TAIL", "POLL", "gate, TCP timers, idle check"),
+    ("POLL_DEC", "POLL", "polls after a decode slice or pull"),
+    ("IDLE_CTL", "POLL", "link step inside polls with no bus transaction"),
+    ("POLL_LIGHT", "POLL", "light polls: housekeeping not due, skipped"),
+    ("DLV_RAM", "DELIVER", "deliveries that never left RAM (no pull)"),
+    ("RX_IRQ", "CTL", "ring interrupts acknowledged, ring bit set"),
+    ("RX_SAFE", "CTL", "safety ring checks (no interrupt pending)"),
+    ("RX_SAFE_HIT", "CTL", "safety checks that found a record"),
+    ("METER", None, "core 0 meter shares at read time (not a bucket)"),
+)
+# The P_LED to P_MDNS regions run only in full polls (housekeeping due); light polls file the gate in P_TAIL.
+BT_PROF_NOTES = ("POLL_IDLE", "POLL_DEC", "IDLE_CTL", "POLL_LIGHT", "BUS_OTHER", "DLV_RAM", "RX_IRQ", "RX_SAFE",
+                 "RX_SAFE_HIT")
+BT_PROF_REGIONS = tuple(n for n, _, _ in BT_PROF_BUCKETS if n.startswith("P_"))
+BT_PROF_META = ("METER",)   # filled at read time: radio share, Bluetooth share (Q8 percent), cpu0_load
+BT_PROF_PAGE = 24           # buckets per DIAG.BT_PROF reply
+BT_PROF_PROBE_CYCLES = 40   # estimated cost of one timed interval (two timer reads and the bucket update)
+
+
+def cmd_bt_prof(dev, seconds):
+    """Bench core 0 time split of Bluetooth playback (DIAG.BT_PROF): clear, wait, read, print."""
+    dev.pset(DIAG_BT_PROF)
+    time.sleep(seconds)
+    pages = [bytes(dev.pget(DIAG_BT_PROF, addr=0, length=256))]
+    for first in range(BT_PROF_PAGE, pages[0][12], BT_PROF_PAGE):
+        pages.append(bytes(dev.pget(DIAG_BT_PROF, addr=first, length=256)))
+    print(fmt_bt_prof(pages))
+    return 0
+
+
+def fmt_bt_prof(pages):
+    r = pages[0]
+    win_us, passes, hz = struct.unpack_from("<3I", r, 0)
+    n, esz, flags = r[12], r[13], r[14]
+    if n != len(BT_PROF_BUCKETS) or esz != 10:
+        raise ProtocolError(f"DIAG.BT_PROF reports {n} buckets of {esz} B, this tool knows "
+                            f"{len(BT_PROF_BUCKETS)} of 10 B")
+    raw = {}
+    for p in pages:
+        first = p[15]
+        for j in range(min(BT_PROF_PAGE, n - first)):
+            raw[first + j] = struct.unpack_from("<IIH", p, 16 + 10 * j)
+    b = {name: raw[i] for i, (name, _, _) in enumerate(BT_PROF_BUCKETS)}
+    parent = {name: par for name, par, _ in BT_PROF_BUCKETS}
+    label = {name: lab for name, _, lab in BT_PROF_BUCKETS}
+    kids = {}
+    for name, par, _ in BT_PROF_BUCKETS:
+        if par and name not in BT_PROF_NOTES:
+            kids.setdefault(par, []).append(name)
+    win = max(win_us, 1)
+
+    def depth(name):
+        return 0 if parent[name] is None else 1 + depth(parent[name])
+
+    order = []
+
+    def walk(name):
+        order.append(name)
+        order.extend(k for k in BT_PROF_NOTES if parent[k] == name)
+        for k in kids.get(name, ()):
+            walk(k)
+
+    for name, par, _ in BT_PROF_BUCKETS:
+        if par is None and name not in BT_PROF_META:
+            walk(name)
+    fl = " ".join(t for m, t in ((1, "bench-capture"), (2, "BT-live"), (4, "injector")) if flags & m)
+    out = [f"window     {win_us / 1e6:.3f} s, clk_sys {hz / 1e6:.1f} MHz, flags {fl or 'none'}",
+           f"{'bucket (indented: inside the line it sits under)':46s} {'calls':>9s} {'total us':>11s} {'% core0':>8s} "
+           f"{'excl %':>7s} {'avg us':>9s} {'worst us':>9s}"]
+    for name in order:
+        calls, us, worst = b[name]
+        ex = "" if name in BT_PROF_NOTES else \
+            f"{100.0 * (us - sum(b[k][1] for k in kids.get(name, ()))) / win:7.2f}"
+        tag = "  " * depth(name) + label[name]
+        out.append(f"{tag:46s} {calls:9d} {us:11d} {100.0 * us / win:8.2f} {ex:>7s} "
+                   f"{us / calls if calls else 0.0:9.2f} {worst:9d}")
+    top = b["POLL"][1] + b["SERVO"][1] + b["DELIVER"][1]
+    out.append(f"passes     {passes} main-loop passes, {passes * 1e6 / win:.0f}/s; wireless polls "
+               f"{b['POLL'][0] * 1e6 / win:.0f}/s, {b['POLL_IDLE'][0] * 1e6 / win:.0f}/s of them with no bus transaction")
+    out.append(f"accounted  {100.0 * top / win:.2f} % (poll + servo + delivery); Bluetooth alone (less the DSP "
+               f"pipeline) {100.0 * (top - b['PIPE'][1]) / win:.2f} %")
+    out.append(f"remainder  {100.0 * (win - top) / win:.2f} % of core 0 in no bucket (USB, the rest of the main "
+               "loop, interrupts, waiting)")
+    out.append(f"cpu meter  decode-ahead + pull = {100.0 * (b['AHEAD'][1] + b['PULL'][1]) / win:.2f} %, the "
+               "intervals bt_audio_cpu_q8 sums with the servo ticks (SERVO also holds the checks that tick nothing)")
+    rq8, bq8, load = b["METER"]
+    out.append(f"meter now  cpu0_load {load} %; radio share {rq8 / 256:.2f} % (against wireless poll "
+               f"{100.0 * b['POLL'][1] / win:.2f} % above), Bluetooth share {bq8 / 256:.2f} %; last 1 s window at the read")
+    frames = b["DEC_BEGIN"][0]
+    if frames:
+        f = [b[k][1] / frames for k in ("DEC_BEGIN", "DEC_UNPACK", "DEC_SYNTH")]
+        out.append(f"decode     {frames} frames begun ahead: {sum(f):.1f} us per frame in the decoder (begin "
+                   f"{f[0]:.1f}, unpack {f[1]:.1f}, synthesis {f[2]:.1f}); {b['DEC_INLINE'][0]} decoder calls inline")
+    polls = b["POLL"][0]
+    if polls:
+        def per(name):
+            return (b[name][1] - sum(b[k][1] for k in kids.get(name, ()))) / polls
+        rest = (b["POLL"][1] - sum(b[k][1] for k in BT_PROF_REGIONS)) / polls
+        out.append("per poll   exclusive us per wireless poll: " +
+                   ", ".join(f"{k[2:].lower()} {per(k):.1f}" for k in BT_PROF_REGIONS) +
+                   f"; poll remainder {rest:.2f} (bench bookkeeping is not paid by release builds)")
+        dn, dus = b["POLL_DEC"][0], b["POLL_DEC"][1]
+        on, ous = polls - dn, b["POLL"][1] - dus
+        out.append(f"cold check {dn} polls after a decode slice or pull avg {dus / dn if dn else 0.0:.1f} us; "
+                   f"{on} other polls avg {ous / on if on else 0.0:.1f} us")
+        ln, lus = b["POLL_LIGHT"][0], b["POLL_LIGHT"][1]
+        fn, fus = polls - ln, b["POLL"][1] - lus
+        out.append(f"gate       {ln} light polls avg {lus / ln if ln else 0.0:.1f} us; {fn} full polls "
+                   f"avg {fus / fn if fn else 0.0:.1f} us")
+        idle = b["POLL_IDLE"][0]
+        if idle:
+            ic = b["IDLE_CTL"]
+            out.append(f"idle polls {idle} avg {b['POLL_IDLE'][1] / idle:.1f} us; {ic[0]} of them ran a link step "
+                       f"(avg {ic[1] / ic[0] if ic[0] else 0.0:.1f} us of link step each)")
+    dc, dr = b["DELIVER"], b["DLV_RAM"]
+    if dc[0]:
+        out.append(f"delivery   {dr[0]} of {dc[0]} calls returned from RAM (avg {dr[1] / dr[0] if dr[0] else 0.0:.2f} us, "
+                   f"worst {dr[2]} us); the rest pulled or ran the injector")
+    ri, rs, rh, hrx = b["RX_IRQ"][0], b["RX_SAFE"][0], b["RX_SAFE_HIT"][0], b["HOST_RX"][0]
+    if ri or rs:
+        out.append(f"ring gate  {ri} interrupts with the ring bit for {hrx} records received; {rs} safety checks "
+                   f"({rs * 1e6 / win:.0f}/s, avg {b['RX_SAFE'][1] / rs if rs else 0.0:.1f} us), {rh} of them found a "
+                   "record the interrupt had not announced yet")
+    probes = sum(b[k][0] for k in b if k not in BT_PROF_NOTES + BT_PROF_META) + b["DEC_UNPACK"][0]   # a block also marks its midpoint
+    if hz:
+        out.append(f"overhead   about {100.0 * probes * BT_PROF_PROBE_CYCLES / hz * 1e6 / win:.2f} % of core 0: "
+                   f"{probes} timed intervals at ~{BT_PROF_PROBE_CYCLES} cycles each (estimate)")
+    return "\n".join(out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--watch", nargs="?", const=1.0, type=float, metavar="SECONDS")
@@ -1157,6 +1324,9 @@ def main(argv=None):
                     help="bench: Bluetooth tone injector (Bluetooth must be the input); 0 stops, 1 starts at "
                          "44.1 kHz, 2 at 48 kHz, 3 and 4 the same in an iPhone's arrival pattern; jitter and stall "
                          "in ms, the sender clock in ppm")
+    ap.add_argument("--bt-prof", nargs="?", const=10.0, type=float, metavar="SECONDS",
+                    help="bench (DSPI_BT_PROF builds): clear the Bluetooth core 0 time split, wait SECONDS "
+                         "(default 10), then print it")
     ap.add_argument("--path-prof", nargs="?", const=-1, type=int, metavar="MODE",
                     help="bench: large-frame and AES step split; MODE sets the A/B switches and clears "
                          "(16 also reads the power-save mode and btc_mode)")
@@ -1178,6 +1348,7 @@ def main(argv=None):
         check_pages(dev, [DIAG_BUS_PAUSE] if a.pause_test else [DIAG_UPLOAD_VERIFY] if a.verify else
                     [DIAG_USB_HEALTH] if a.usb else [DIAG_POLL_PEAKS] if a.poll_peaks else
                     [DIAG_NET_RENEW] if a.renew else [DIAG_BT_INJECT] if a.bt_inject is not None else
+                    [DIAG_BT_PROF] if a.bt_prof is not None else
                     [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
         if a.usb:
             return cmd_usb(dev)
@@ -1187,6 +1358,8 @@ def main(argv=None):
             return cmd_bt_audio(dev, a.bt_audio or None)
         if a.bt_inject is not None:
             return cmd_bt_inject(dev, a.bt_inject or None)
+        if a.bt_prof is not None:
+            return cmd_bt_prof(dev, a.bt_prof)
         if a.path_prof is not None or a.btc_mode is not None:
             m = None if a.path_prof is None or a.path_prof < 0 else a.path_prof
             return cmd_path_prof(dev, m, a.btc_mode)

@@ -53,6 +53,11 @@ echo "== net_dhcp_test";    "$WORK/net_dhcp_test" || status=1
 echo "== net_mdns_test (fuzz: 200000 packets)"; "$WORK/net_mdns_test" 200000 || status=1
 echo "== ctrl_wire_test (fuzz: 200000 datagrams)"; "$WORK/ctrl_wire_test" 200000 || status=1
 echo "== radio_big_test";   "$WORK/radio_big_test" || status=1
+# The same join and lease runs with the poll gate's pass: the Wi-Fi share only when radio_boot_wifi_due().
+for t in wifi_join_test net_dhcp_test; do
+    cc "${CFLAGS[@]}" -DRADIO_TEST_GATED -o "$WORK/${t}_gated" "$HERE/$t.c" "$HERE/fake_radio.c" "${SRCS[@]}"
+    echo "== ${t} (gated)"; "$WORK/${t}_gated" || status=1
+done
 
 echo "== bt_host_test (Bluetooth host over scripted HCI traces; fuzz: 20000 rounds)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_host_test" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"

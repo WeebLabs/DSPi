@@ -36,7 +36,8 @@ typedef struct {
     uint32_t host_ctrl;   // shadow of BT_REG_HOST_CTRL
     uint16_t h2b_in;      // host write index (the radio only reads it)
     uint16_t b2h_out;     // host read index
-    uint16_t faults;      // indexes or record lengths that made no sense
+    uint16_t b2h_in;      // radio write index as last read: records known to be queued
+    uint16_t faults;     // indexes or record lengths that made no sense
     uint16_t drops;       // received records too large for the caller's buffer
 } BtRing;
 

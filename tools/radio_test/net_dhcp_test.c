@@ -45,8 +45,20 @@ static struct {
 
 static uint32_t now32(void) { return (uint32_t)F.now; }
 
+#ifdef RADIO_TEST_GATED
+static unsigned g_gate_passes, g_gate_idle;   // UP passes, and those whose Wi-Fi share was not due at entry
+#endif
+
 static void up_pass(void) {
     double t0 = F.now;
+#ifdef RADIO_TEST_GATED
+    // The gated pass (wireless_poll() between housekeeping runs): the Wi-Fi share only when due.
+    if (RB.state == RADIO_STATE_UP) {
+        g_gate_passes++;
+        g_gate_idle += !radio_boot_wifi_due(&RB, now32());
+        radio_boot_up_pass(&RB, false);
+    } else
+#endif
     radio_boot_poll(&RB);
     if (F.now - t0 > g_worst_up) g_worst_up = F.now - t0;
     fake_advance(&F, PASS_US);
@@ -572,6 +584,9 @@ int main(void) {
     free(syn_fw);
     free(syn_clm);
     free(syn_nvram);
+#ifdef RADIO_TEST_GATED
+    printf("gate: Wi-Fi share not due at entry in %u of %u UP passes\n", g_gate_idle, g_gate_passes);
+#endif
     return test_summary("net_dhcp_test");
 }
 #endif

@@ -49,6 +49,8 @@ void dhcp_rx(struct NetIf *n, const uint8_t *eth, const uint8_t *msg, uint16_t h
 void dhcp_arp_seen(struct NetIf *n, uint32_t spa, const uint8_t *sha, uint32_t tpa, uint32_t now_us);
 // Timers and at most one frame sent per call.
 void dhcp_poll(struct NetIf *n, struct RadioSvc *s, uint32_t now_us);
+// dhcp_poll() could act now (a send, a timeout or a lease time reached). n->sec as net_poll() left it.
+bool dhcp_due(const struct NetIf *n, uint32_t now_us);
 // Bench: 1 renew now (T1), 2 rebind now (T2), 3 expire now.
 void dhcp_force(struct NetIf *n, uint8_t what);
 // Builds a DHCP message (BOOTP fixed part and options) at msg. Returns its length.

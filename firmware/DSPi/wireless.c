@@ -4,6 +4,7 @@
  * Design: "Wireless (radio) subsystem" in Documentation/current_architecture.md.
  */
 #include "wireless.h"
+#include "audio_pipeline.h"
 #include "bt_audio.h"
 #include "radio/radio_pio_bus.h"
 #include "radio/radio_port.h"
@@ -11,6 +12,7 @@
 #include "radio/ctrl_radio.h"
 #include "radio/net_mdns.h"
 #include "radio/net_tcp.h"
+#include "radio/radio_ram.h"
 #include "config.h"
 #include "flash_storage.h"
 #include "notify.h"
@@ -57,6 +59,9 @@ uint32_t         wireless_due_us;
 #ifdef DSPI_RADIO_BENCH
 uint32_t         wireless_passes;
 #endif
+volatile uint16_t wireless_cpu_q8;
+uint32_t         wireless_cpu_win_us;
+static uint32_t  s_cpu_us;            // wireless_poll() time in the open window
 static bool      s_inited;            // flash writes at boot precede wireless_init()
 static bool      s_led_on;
 static bool      s_led_pending;       // our gpioout ioctl is in flight
@@ -136,7 +141,7 @@ typedef struct {
     uint16_t bt_slices;
 } PollSnap;
 
-static void poll_snap(PollSnap *p) {
+static RADIO_COLD void poll_snap(PollSnap *p) {
     const RadioBoot *rb = &s_radio;
     uint8_t w = rb->wifi.state;
     p->st = rb->svc.stats;
@@ -440,19 +445,137 @@ static void pm_query(void) {
 }
 
 #define PASS_SNAP &snap
-static void pass_end(uint32_t t0, uint32_t dt, const PollSnap *snap) {
+typedef PollSnap PassSnap;
+static RADIO_COLD void pass_end(uint32_t t0, uint32_t dt, const PollSnap *snap) {
     if (dt > s_poll_worst_us) s_poll_worst_us = dt;
     poll_peak(snap, t0, dt);
 }
 #else
 #define PASS_SNAP NULL
+typedef void PassSnap;
 static void pass_end(uint32_t t0, uint32_t dt, const void *snap) {
     (void)t0, (void)snap;
     if (dt > s_poll_worst_us) s_poll_worst_us = dt;
 }
 #endif
 
-void wireless_poll(void) {
+// The poll gate ("Wireless poll gate" in current_architecture.md): each *_due() must be true
+// whenever its part could act, so a pass that skips housekeeping changes nothing it would have.
+static bool RADIO_HOT_RAM(pre_due)(uint32_t t0) {
+    const WifiJoin *w = &s_radio.wifi;
+    bool scan = wifi_scan_busy(&s_radio.scan);
+    return ((s_stage & (STAGE_OPEN | STAGE_COMMITTED)) == STAGE_OPEN && (int32_t)(t0 - s_stage_until) >= 0) ||
+           (s_scan_hold && (scan || (int32_t)(t0 - s_scan_until) >= 0)) || w->hold != (s_ops != 0 || scan) ||
+           (uint16_t)(((w->state << 8) | w->reason) + 1u) != s_note;
+}
+
+static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
+    const RadioSvc *s = &s_radio.svc;
+    if (s_led_pending || (int32_t)(now - s_led_next_us) >= 0 || s->ioctl_state != RADIO_IOCTL_IDLE) return true;
+#ifdef DSPI_RADIO_BENCH
+    uint8_t pm = net_big_prof.pm_state;
+    if (pm == 1 || pm == 4 || pm == 5 || pm == 6) return true;
+    if ((s_big.on && s_radio.net.link && !s->big_buf) || (!s_big.on && s->big_buf == s_big_buf)) return true;
+#endif
+#if defined(DSPI_RADIO_AIRPLAY)
+    if (airplay_due()) return true;
+#endif
+    return ctrl_radio_due(&s_radio, now) || bt_audio_poll_due(now) || net_mdns_due(&s_mdns, &s_radio.net, now);
+}
+
+// Returns true when it built a TCP segment, which ends the pass.
+static RADIO_COLD bool pre_pass(uint32_t t0) {
+    if ((s_stage & (STAGE_OPEN | STAGE_COMMITTED)) == STAGE_OPEN && (int32_t)(t0 - s_stage_until) >= 0)
+        stage_drop();
+    if (s_scan_hold) {
+        if (wifi_scan_busy(&s_radio.scan)) s_scan_until = t0 + SCAN_HOLD_US;
+        else if ((int32_t)(t0 - s_scan_until) >= 0) scan_drop();
+    }
+    s_radio.wifi.hold = s_ops != 0 || wifi_scan_busy(&s_radio.scan);
+    store_notify();
+    if (s_radio.state == RADIO_STATE_UP && s_tcp.state != TCP_CLOSED && net_tcp_owed(&s_tcp)) {
+        // A segment built here goes out next pass: building and sending in one pass would add
+        // their worst cases (current_architecture.md "TCP (AirPlay stage 1)").
+        uint16_t segs = s_tcp.st.segs_out;
+        net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, t0);
+        return s_tcp.st.segs_out != segs;
+    }
+    return false;
+}
+
+static RADIO_COLD void boot_pass(uint32_t t0) {
+    if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
+    s_led_on = true;              // the boot's last gpioout lit it
+    s_led_next_us = t0 + LED_HALF_PERIOD_US;
+}
+
+static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *snap) {
+    led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    BTP(btp_mark(BTP_P_LED);)
+#ifdef DSPI_RADIO_BENCH
+    big_sink_poll();
+    pm_query();
+#endif
+    BTP(btp_mark(BTP_P_BENCH);)
+    ctrl_radio_poll(&s_radio);
+    BTP(btp_mark(BTP_P_CTRL);)
+#if defined(DSPI_RADIO_AIRPLAY)
+    airplay_poll();
+    BTP(btp_mark(BTP_P_AIRPLAY);)
+#endif
+    bt_audio_poll(s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    BTP(btp_mark(BTP_P_BTAUDIO);)
+    net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
+                  s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    BTP(btp_mark(BTP_P_MDNS);)
+    tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    if (radio_boot_idle(&s_radio) && !net_tcp_owed(&s_tcp))
+        wireless_due_us = time_us_32() + IDLE_POLL_US;
+    BTP(btp_mark(BTP_P_TAIL);)
+    pass_end(t0, time_us_32() - t0, snap);
+}
+
+// Closes the radio share's window; from wireless_tick(), so it runs whether or not anything polls.
+RADIO_COLD void wireless_cpu_window(void) {
+    uint32_t now = time_us_32();
+    uint32_t q8 = (uint32_t)((uint64_t)s_cpu_us * 25600u / (now - wireless_cpu_win_us));
+    wireless_cpu_q8 = (uint16_t)(q8 > 25600u ? 25600u : q8);
+    s_cpu_us = 0;
+    wireless_cpu_win_us = now;
+    cpu0_load_idle_publish();
+}
+
+static void poll_body(void);
+#ifdef DSPI_BT_PROF
+// POLL_IDLE: a call that started no bus transaction, so the cost of polling more often shows.
+// POLL_DEC: a call with a decode slice or pull since the last one, to tell XIP eviction from work.
+void RADIO_HOT_RAM(wireless_poll)(void) {
+    BtProfBucket *ctl = &bt_prof.b[BTP_CTL];
+    uint32_t t = time_us_32(), x = s_radio.bus.transfers, ctl_n = ctl->calls, ctl_us = ctl->us;
+    uint32_t dec = bt_prof.b[BTP_AHEAD].calls + bt_prof.b[BTP_PULL].calls;
+    bool after_dec = dec != bt_prof.dec_seen;
+    bt_prof.dec_seen = dec;
+    bt_prof.poll_mark = t;
+    bt_prof.light = false;
+    poll_body();
+    btp_mark(BTP_P_BENCH);   // pass_end()
+    uint32_t dt = time_us_32() - t;
+    s_cpu_us += dt;          // the meter takes the POLL interval
+    btp_add(BTP_POLL, dt);
+    if (after_dec) btp_add(BTP_POLL_DEC, dt);
+    if (bt_prof.light) btp_add(BTP_POLL_LIGHT, dt);
+    if (s_radio.bus.transfers != x) return;
+    btp_add(BTP_POLL_IDLE, dt);
+    if (ctl->calls != ctl_n) btp_add(BTP_IDLE_CTL, ctl->us - ctl_us);
+}
+#else
+void RADIO_HOT_RAM(wireless_poll)(void) {
+    uint32_t t = time_us_32();
+    poll_body();
+    s_cpu_us += time_us_32() - t;
+}
+#endif
+static void RADIO_HOT_RAM(poll_body)(void) {
 #ifdef DSPI_RADIO_BENCH
     PollSnap snap;
     poll_snap(&snap);   // before t0, so the bench bookkeeping stays out of the measured time
@@ -464,46 +587,29 @@ void wireless_poll(void) {
 #ifdef DSPI_RADIO_BENCH
     usb_health_poll(t0);
 #endif
-    if ((s_stage & (STAGE_OPEN | STAGE_COMMITTED)) == STAGE_OPEN && (int32_t)(t0 - s_stage_until) >= 0)
-        stage_drop();
-    if (s_scan_hold) {
-        if (wifi_scan_busy(&s_radio.scan)) s_scan_until = t0 + SCAN_HOLD_US;
-        else if ((int32_t)(t0 - s_scan_until) >= 0) scan_drop();
-    }
-    s_radio.wifi.hold = s_ops != 0 || wifi_scan_busy(&s_radio.scan);
-    store_notify();
-    bool was_up = s_radio.state == RADIO_STATE_UP;
-    if (was_up && s_tcp.state != TCP_CLOSED && net_tcp_owed(&s_tcp)) {
-        // A segment built here goes out next pass: building and sending in one pass would add
-        // their worst cases (current_architecture.md "TCP (AirPlay stage 1)").
-        uint16_t segs = s_tcp.st.segs_out;
-        net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, t0);
-        if (s_tcp.st.segs_out != segs) {
-            pass_end(t0, time_us_32() - t0, PASS_SNAP);
-            return;
-        }
-    }
-    if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
-    if (!was_up) {
-        s_led_on = true;              // the boot's last gpioout lit it
-        s_led_next_us = t0 + LED_HALF_PERIOD_US;
+    BTP(btp_mark(BTP_P_BENCH);)
+    bool up = s_radio.state == RADIO_STATE_UP;
+    // An open TCP connection keeps every pass on the full path (its timers and window updates).
+    bool hk = !up || s_tcp.state != TCP_CLOSED || pre_due(t0);
+    if (hk && pre_pass(t0)) {
+        BTP(btp_mark(BTP_P_PRE);)
+        pass_end(t0, time_us_32() - t0, PASS_SNAP);
         return;
     }
-    led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-#ifdef DSPI_RADIO_BENCH
-    big_sink_poll();
-    pm_query();
-#endif
-    ctrl_radio_poll(&s_radio);
-#if defined(DSPI_RADIO_AIRPLAY)
-    airplay_poll();
-#endif
-    bt_audio_poll(s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
-                  s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    if (radio_boot_idle(&s_radio) && !net_tcp_owed(&s_tcp))
-        wireless_due_us = time_us_32() + IDLE_POLL_US;
+    BTP(btp_mark(BTP_P_PRE);)
+    if (!up) {
+        boot_pass(t0);
+        return;
+    }
+    bool rx = radio_boot_up_pass(&s_radio, hk);
+    if (hk || rx || s_tcp.state != TCP_CLOSED || tail_due(time_us_32())) {
+        tail_pass(t0, xfers, PASS_SNAP);
+        return;
+    }
+    // Light pass: tcp_timers() with no connection, and the idle test (TCP owes nothing while closed).
+    s_tcp_tick = t0;
+    if (radio_boot_idle(&s_radio)) wireless_due_us = time_us_32() + IDLE_POLL_US;
+    BTP(bt_prof.light = true; btp_mark(BTP_P_TAIL);)
     pass_end(t0, time_us_32() - t0, PASS_SNAP);
 }
 

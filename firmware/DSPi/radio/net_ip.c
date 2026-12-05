@@ -64,6 +64,11 @@ void net_poll(NetIf *n, RadioSvc *s, bool link, uint32_t now) {
     if (n->link) dhcp_poll(n, s, now);
 }
 
+// net_poll() would act: the link changes, a second passes on the lease clock, or DHCP is due.
+bool RADIO_HOT_RAM(net_due)(const NetIf *n, bool link, uint32_t now) {
+    return link != n->link || now - n->sec_us >= 1000000u || (n->link && dhcp_due(n, now));
+}
+
 static bool RADIO_UDP_RAM(for_us)(const NetIf *n, const uint8_t *eth) {
     return memcmp(eth, k_bcast, 6) == 0 || memcmp(eth, n->mac, 6) == 0;
 }

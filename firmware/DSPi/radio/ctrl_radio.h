@@ -15,6 +15,8 @@ void ctrl_radio_init(RadioBoot *rb);
 void ctrl_radio_config(const RadioStoreRec *r);
 // Each UP pass: peer expiry and one notification datagram.
 void ctrl_radio_poll(RadioBoot *rb);
+// True when ctrl_radio_poll() could act at now: a peer to expire or drop, or a notification queued.
+bool ctrl_radio_due(const RadioBoot *rb, uint32_t now);
 const CtrlWire *ctrl_radio_state(void);
 #ifdef DSPI_RADIO_BENCH
 void ctrl_radio_worst_clear(void);   // with the poll peaks (DIAG.RADIO_POLL_PEAKS SET)

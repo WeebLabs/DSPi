@@ -12,6 +12,7 @@
 #include "radio/radio_boot.h"
 #include "radio/radio_port.h"
 #include "radio/radio_store.h"
+#include "radio/bt_prof.h"
 
 void wireless_claim_pio(void);       // first in core0_init(): before any PIO1 program loads
 void wireless_claim_dma(void);       // right after usb_sound_card_init()
@@ -24,14 +25,23 @@ extern uint32_t wireless_due_us;
 extern uint32_t wireless_passes;     // main-loop passes, for DIAG.RADIO_POLL_PEAKS
 #endif
 
+// Radio share of core 0: wireless_poll() time over the last 1 s window, Q8 percent (25600 = 100 %),
+// added into cpu0_load. The window closes in wireless_tick(), so it reaches 0 when nothing polls.
+extern volatile uint16_t wireless_cpu_q8;
+extern uint32_t wireless_cpu_win_us;   // start of the open window
+void wireless_cpu_window(void);
+
 // Once per main-loop pass. Inline so an idle radio costs a few instructions in main()'s own
 // cache lines, not a call into flash-resident code that evicts the loop's XIP lines.
 static inline void wireless_tick(void) {
 #ifdef DSPI_RADIO_BENCH
     wireless_passes++;
 #endif
+    BTP(bt_prof.passes++;)
+    uint32_t now = time_us_32();
     // The data pin is the radio's IRQ line while no transfer runs; idle means none does.
-    if ((int32_t)(time_us_32() - wireless_due_us) >= 0 || gpio_get(RADIO_PIN_DATA)) wireless_poll();
+    if ((int32_t)(now - wireless_due_us) >= 0 || gpio_get(RADIO_PIN_DATA)) wireless_poll();
+    if (now - wireless_cpu_win_us >= 1000000u) wireless_cpu_window();
 }
 
 // flash_program_staged() and preset_delete() bracket every erase and program with these.

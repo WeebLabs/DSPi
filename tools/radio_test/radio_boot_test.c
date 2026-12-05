@@ -747,6 +747,123 @@ static void test_bt_stagger(void) {
     CHECK(F.violations == 0, "stagger: no violations (%s)", F.first_violation);
 }
 
+// ---- link mode ring gate: interrupt-driven receive, safety poll, sends never gated ----
+
+static BtHost g_lh;
+static BtLink g_link;
+
+// Link mode on a READY controller, the host forced to connected and idle (no script, no scan change).
+static void link_connected(void) {
+    bt_setup(&g_blobs);
+    boot(false);
+    CHECK(bt_run(3e6), "link gate: Bluetooth READY");
+    memset(&g_link, 0, sizeof g_link);
+    g_link.host = &g_lh;
+    bt_ctl_attach(&RB.bt, &g_link);
+    for (int n = 0; n < 100 && g_link.readies != RB.bt.readies; n++) pass();
+    CHECK(g_link.readies == RB.bt.readies, "link gate: host started");
+    g_link.tx_total = 0;
+    g_link.tx_stage = LINK_TX_ROOM;
+    g_lh.state = BT_HOST_READY;
+    g_lh.waiting = false;
+    g_lh.cmd_credits = 1;
+    g_lh.scan = g_lh.scan_set = 0;
+    g_lh.connected = true;
+    g_lh.handle = 0x000B;
+    passes(200);
+}
+
+// One ACL packet of an iPhone SBC media packet's size, on a channel nobody opened.
+static void link_queue_acl(void) {
+    static uint8_t p[965];
+    memset(p, 0x5A, sizeof p);
+    p[0] = 0x0B; p[1] = 0x20;                          // handle 0x000B, first automatically flushable
+    p[2] = (uint8_t)(sizeof p - 4); p[3] = (uint8_t)((sizeof p - 4) >> 8);
+    p[4] = (uint8_t)(sizeof p - 8); p[5] = (uint8_t)((sizeof p - 8) >> 8);
+    p[6] = 0x41; p[7] = 0x00;
+    fake_bt_queue(&F, 2, p, sizeof p);
+}
+
+// Passes until `want` records have been received in total; the simulated time it took.
+static double link_wait_recs(uint32_t want, double max_us) {
+    double t0 = F.now;
+    while (g_link.rx_recs < want && F.now - t0 < max_us) pass();
+    return F.now - t0;
+}
+
+static void test_bt_link_gate(void) {
+    link_connected();
+
+    // Connected and idle: the ring is read only by the safety poll.
+    uint32_t r0 = F.bt_b2h_in_reads;
+    double s0 = F.now;
+    passes(12500);
+    double rate = (F.bt_b2h_in_reads - r0) / ((F.now - s0) / 1e6);
+    CHECK(rate > 150.0 && rate < 260.0, "link gate: idle connected ring reads %.0f/s (safety poll only)", rate);
+
+    // A stream at an iPhone's packet rate: every packet taken on its interrupt, quickly.
+    uint32_t recs = g_link.rx_recs, h2b = F.bt_h2b_recs;
+    r0 = F.bt_b2h_in_reads;
+    s0 = F.now;
+    double worst = 0;
+    for (int k = 0; k < 86; k++) {
+        link_queue_acl();
+        double dt = link_wait_recs(recs + 1u + (uint32_t)k, 20000.0);
+        if (dt > worst) worst = dt;
+        while (F.now - s0 < 23220.0 * (k + 1)) pass();
+    }
+    double per = (double)(F.bt_b2h_in_reads - r0) / 86.0;
+    CHECK(g_link.rx_recs == recs + 86u && g_lh.n[BT_N_ACL_IN] >= 86u, "link gate: 86 packets received (%u)",
+          g_link.rx_recs - recs);
+    CHECK(worst < 3000.0, "link gate: worst receive %.0f us on the interrupt", worst);
+    CHECK(per < 7.0, "link gate: %.1f ring index reads per packet", per);
+    CHECK(F.bt_h2b_recs == h2b, "link gate: the stream sent nothing");
+
+    // Records queued behind one interrupt follow at once: the index read covers them, no safety wait.
+    recs = g_link.rx_recs;
+    passes(100);
+    link_queue_acl();
+    link_queue_acl();
+    link_queue_acl();
+    double dt = link_wait_recs(recs + 3u, 20000.0);
+    CHECK(g_link.rx_recs == recs + 3u && dt < 4500.0, "link gate: three queued records in %.0f us", dt);
+
+    // Missed interrupts: records arrive with the ring bit never raised, each within the safety bound.
+    F.bt_no_fc = true;
+    worst = 0;
+    for (int k = 0; k < 40; k++) {
+        recs = g_link.rx_recs;
+        fake_advance(&F, 777.0 * (k % 9));
+        link_queue_acl();
+        dt = link_wait_recs(recs + 1u, 50000.0);
+        CHECK(g_link.rx_recs == recs + 1u, "link gate: missed interrupt %d still received", k);
+        if (dt > worst) worst = dt;
+    }
+    CHECK(worst > 3000.0 && worst < 5000.0 + 2500.0, "link gate: worst receive %.0f us with no interrupt", worst);
+
+    // Sends are never gated, and the reply to one is read within RX_POLL_US with no interrupt.
+    passes(100);
+    r0 = F.bt_b2h_in_reads;
+    int n;
+    for (n = 0; F.bt_b2h_in_reads == r0 && n < 1000; n++) pass();   // just after a safety check
+    h2b = F.bt_h2b_recs;
+    bt_host_set_scan(&g_lh, BT_SCAN_PAGE);
+    n = 0;
+    while (F.bt_h2b_recs == h2b && n++ < 50) pass();
+    CHECK(F.bt_h2b_recs == h2b + 1u && n <= 4, "link gate: the command went out in %d passes", n);
+    CHECK(g_lh.waiting, "link gate: the host waits for the reply");
+    double t0 = F.now;
+    while (g_lh.waiting && F.now - t0 < 20000.0) pass();
+    CHECK(!g_lh.waiting && F.now - t0 < 500.0 + 500.0 + 1000.0, "link gate: reply in %.0f us with no interrupt",
+          F.now - t0);
+    F.bt_no_fc = false;
+    CHECK(RB.bt.bus_errors == 0 && RB.bt.ring.faults == 0 && g_link.rx_drops == 0, "link gate: no ring errors");
+    CHECK(F.violations == 0, "link gate: no violations (%s)", F.first_violation);
+    printf("link gate: idle %.0f ring reads/s, %.1f per packet, worst %.0f us without the interrupt\n", rate, per,
+           worst);
+    bt_ctl_detach(&RB.bt);
+}
+
 typedef void (*BtInject)(void);
 static uint8_t g_bt_bad[8192];
 static void bi_none(void) {}
@@ -927,6 +1044,7 @@ int main(int argc, char **argv) {
     test_bt_ok(&syn, "synthetic Bluetooth");
     test_bt_irq_line();
     test_bt_stagger();
+    test_bt_link_gate();
     test_bt_faults();
     test_bt_restart_each_step();
     test_bt_main_loop_gap(&syn, "Bluetooth with main-loop stalls");

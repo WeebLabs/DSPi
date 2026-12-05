@@ -450,7 +450,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 1 | 24 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
-| 0xF0 | `DIAG` | 1 | 35 | Bench and diagnostic commands with no stability promise |
+| 0xF0 | `DIAG` | 1 | 36 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -2111,6 +2111,7 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x7C | `RADIO_SBC_BENCH` | G, S | none | 32 | 1 |  | SET u8 passes over the 24 bench frames (0 means 1) starts the decode as a background job, one SBC block per unit and steps capped at 100 us. GET u8 state (0 idle, 1 running, 2 done), PCM checksum matched the host decode on every pass, passes asked, passes done; u32 frames, CPU us inside units, steps, wall us; u16 fastest frame us, slowest frame us, worst block us, worst step us; u32 checksum of the last pass (build: `DSPI_RADIO_BENCH` only) |
 | 0x7D | `USB_EP0_STATE` | G | none | 32 | - |  | u32 SETUPs the USB IRQ saw (queued or not), SETUPs queued, EP0 STALLs armed, SIE_STATUS, INTE; u16 EP0 IN, OUT buffer control; u32 EP_STALL_ARM bits 0-1, bit 8 USB IRQ enabled in the NVIC, bit 9 stack events waiting; u8[4] bmRequestType, bRequest, wValue of the request at the last EP0 STALL (build: `DSPI_RADIO_BENCH` only) |
 | 0x7E | `BT_INJECT` | G, S | none | 16 | 6 |  | SET u8 mode (0 stop: the queue plays out as after a suspend; 1 start at 44.1 kHz; 2 start at 48 kHz; 3 and 4 the same in an iPhone's measured pattern of 8-frame packets, jitter and stall unused), u8 jitter ms (each packet late by up to this), i16 sender clock ppm, u16 stall ms (every 10 s the packets of this long are held, then sent at once). Needs Bluetooth as the input. GET u8 mode, jitter ms; i16 ppm; u16 stall ms, 0; u32 packets sent, packet period ns (build: `DSPI_RADIO_BENCH` only) |
+| 0x7F | `BT_PROF` | G, S0 | index | 256 | 0 |  | GET wValue first bucket: u32 us since the last clear, main-loop passes since it, clk_sys Hz; u8 buckets (41), bytes per bucket (10), flags (1 bench HCI capture built in, 2 Bluetooth live, 4 injector running), first bucket in this reply; then up to 24 buckets from it, each u32 calls, u32 total us, u16 worst us, in this order: wireless poll, its polls that started no bus transaction, radio service, waited gSPI transactions elsewhere, in the Bluetooth link step, in the interrupt check, elsewhere in the radio service, Bluetooth link step, HCI receive, frame ring store, HCI send build, HCI capture, clock estimate, servo, delivery, injector, decode-ahead slices, pull and copy, pipeline, SBC frame begin, block unpack, block synthesis, decode inside the pull, then the wireless poll regions: bench bookkeeping, settings and TCP owed, radio service with Wi-Fi and IP, Bluetooth link poll, LED, UDP control, AirPlay, Bluetooth audio poll, mDNS, TCP timers and idle check; then polls after a decode or pull, link step time in polls with no bus transaction, light polls that skipped housekeeping, deliveries that never left RAM; then Bluetooth ring interrupts acknowledged with the ring bit set (time: the acknowledgement), link ring checks with no interrupt or record pending (the safety poll, time: the check), those of them that found a record (calls only); last the core 0 meter at read time (calls: radio share, total: Bluetooth share, both Q8 percent of the last 1 s window; worst: cpu0_load). A zero-length SET clears and restarts the window (build: `DSPI_BT_PROF` only) |
 
 <!-- VC:END DIAG -->
 
@@ -2454,6 +2455,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | BT_AUDIO_STATUS | [`RADIO.BT_AUDIO_STATUS`](#17a-radio-0x0d) | `0x0D54` | `DSPI_RADIO` |
 | BT_CONFIG | [`RADIO.BT_CONFIG`](#17a-radio-0x0d) | `0x0D55` | `DSPI_RADIO` |
 | BT_INJECT | [`DIAG.BT_INJECT`](#18-diag-0xf0) | `0xF07E` | `DSPI_RADIO_BENCH` |
+| BT_PROF | [`DIAG.BT_PROF`](#18-diag-0xf0) | `0xF07F` | `DSPI_BT_PROF` |
 | BT_SNOOP_READ | [`DIAG.BT_SNOOP_READ`](#18-diag-0xf0) | `0xF072` | `DSPI_RADIO_BENCH` |
 | BT_STATUS | [`RADIO.BT_STATUS`](#17a-radio-0x0d) | `0x0D50` | `DSPI_RADIO` |
 | BUFFER_STATS | [`SYS.BUFFER_STATS`](#6-sys-0x01) | `0x0142` |  |

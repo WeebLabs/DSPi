@@ -24,6 +24,7 @@ enum { AIRPLAY_F_ENABLED = 0x01, AIRPLAY_F_LEASED = 0x02, AIRPLAY_F_LENT = 0x04,
 void airplay_init(struct RadioBoot *rb, struct NetTcp *t, struct NetMdns *m);
 void airplay_config(bool enabled);   // the stored enable, at init and after each settings write
 void airplay_poll(void);             // each wireless pass while the radio is UP
+bool airplay_due(void);              // false: airplay_poll() would change nothing
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);
 bool airplay_leased(void);   // the arena tail is AirPlay's (Bluetooth audio leases the same span)

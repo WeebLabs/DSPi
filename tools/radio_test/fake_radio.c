@@ -316,7 +316,7 @@ static void bt_deliver(FakeRadio *f) {
         }
         in = (in + rec) & RING_MASK;
         wr32(rb + 0x2008, in);
-        f->sdio_int |= 0x20u;
+        if (!f->bt_no_fc) f->sdio_int |= 0x20u;
         f->bt_events++;
         list_pop(&f->bq);
         if (f->bt_corrupt_b2h_at && f->bt_events == f->bt_corrupt_b2h_at) {
@@ -590,6 +590,7 @@ static void bp_read(FakeRadio *f, uint32_t a, uint8_t *d, uint32_t len) {
     if (a < FAKE_RAM_SIZE) {
         if (a + len > FAKE_RAM_SIZE) violation(f, "RAM read past the end");
         else memcpy(d, f->ram + a, len);
+        if (ring_live(f) && a == f->bt_ring_base + 0x2008u) f->bt_b2h_in_reads++;
         return;
     }
     if (is_bt_mem(a)) {

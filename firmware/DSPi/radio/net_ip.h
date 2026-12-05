@@ -69,6 +69,8 @@ typedef struct NetIf {
 void net_init(NetIf *n, const uint8_t mac[6]);
 // Link state from Wi-Fi each pass: every rise restarts DHCP, every fall drops the address.
 void net_poll(NetIf *n, struct RadioSvc *s, bool link, uint32_t now_us);
+// net_poll() with these arguments would act now (cheap; the radio pass skips it otherwise).
+bool net_due(const NetIf *n, bool link, uint32_t now_us);
 void net_link_down(NetIf *n);
 // RadioSvc callbacks (ctx is the NetIf).
 bool net_eth_filter(void *ctx, const uint8_t *eth, uint16_t avail, uint16_t len);

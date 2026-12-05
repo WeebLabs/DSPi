@@ -3,6 +3,7 @@
  * Protocol: Documentation/Features/wifi_bluetooth/research_bus.md sections 2.9 and 5.
  */
 #include "radio_svc.h"
+#include "bt_prof.h"
 #include "radio_ram.h"
 
 #include <string.h>
@@ -169,12 +170,12 @@ int radio_ioctl_poll(RadioSvc *s, uint16_t *resp_len, int32_t *status) {
     }
 }
 
-bool radio_ioctl_idle(const RadioSvc *s) { return s->ioctl_state == RADIO_IOCTL_IDLE; }
+bool RADIO_HOT_RAM(radio_ioctl_idle)(const RadioSvc *s) { return s->ioctl_state == RADIO_IOCTL_IDLE; }
 
 // ---- Ethernet TX ----
 
 // A response arriving while a request waits takes radio_pkt back from a queued frame.
-bool radio_pkt_free(const RadioSvc *s) {
+bool RADIO_HOT_RAM(radio_pkt_free)(const RadioSvc *s) {
     uint8_t st = s->ioctl_state;
     return !pkt_owned(s) && s->rx_phase != RADIO_RX_TX && s->rx_phase != RADIO_RX_HDR &&
            st != RADIO_IOCTL_QUEUED && st != RADIO_IOCTL_SENDING && st != RADIO_IOCTL_DONE;
@@ -718,7 +719,9 @@ void radio_svc_poll(RadioSvc *s) {
         s->stats.credit_stalls++;
     }
     if (s->ioctl_state != RADIO_IOCTL_DONE && rx_start(s)) return;
+    BTP(uint8_t btp_c = bt_prof.bus_ctx; bt_prof.bus_ctx = BTP_CTX_IRQ;)
     irq_check(s, now);
+    BTP(bt_prof.bus_ctx = btp_c;)
 }
 
 // timeout_us bounds the wait for each next segment, so an interrupt that delays one

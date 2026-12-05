@@ -95,6 +95,7 @@ void wifi_join_radio_reset(WifiJoin *w, uint32_t now_us);
 void wifi_join_event(void *ctx, const RadioEvent *ev);
 // One step: issue or collect at most one ioctl. Does nothing while the engine is busy.
 void wifi_join_poll(WifiJoin *w, RadioSvc *s, uint32_t now_us);
+bool wifi_join_due(const WifiJoin *w, uint32_t now_us);   // wifi_join_poll() could act now
 // Checks a credential set as a host supplied it. Returns WIFI_R_NONE or WIFI_R_BAD_CONFIG.
 uint8_t wifi_creds_check(const WifiCreds *c);
 

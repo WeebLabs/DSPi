@@ -22,6 +22,9 @@
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
 #include "airplay_bench.h"
 #endif
+#ifdef DSPI_BT_PROF
+#include "bt_audio.h"
+#endif
 #ifdef DSPI_AC3_BENCH
 #include "ac3_bench.h"
 #include "dts_prof.h"
@@ -460,6 +463,19 @@ static VcResult diag_bt_inject_set(VcCtx *c) {
     uint16_t stall = (uint16_t)(c->in[4] | (c->in[5] << 8));
     if (c->in[0] > 4) return VC_ERR_VALUE;
     return bt_audio_inject_set(c->in[0], ppm, c->in[1], stall) == 0 ? VC_OK : VC_ERR_STATE;
+}
+#endif
+
+#ifdef DSPI_BT_PROF
+static VcResult diag_bt_prof_get(VcCtx *c) {
+    bt_prof_read(c->out, c->addr);
+    return VC_OK;
+}
+
+static VcResult diag_bt_prof_set(VcCtx *c) {
+    (void)c;
+    bt_prof_reset();
+    return VC_OK;
 }
 #endif
 

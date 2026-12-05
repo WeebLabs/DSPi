@@ -5,6 +5,7 @@
  */
 #include "bt_host.h"
 #include "bt_hci.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -195,7 +196,7 @@ static uint16_t script_cmd(BtHost *h, uint8_t *o) {
     return (uint16_t)(3u + n);
 }
 
-bool bt_host_tx_due(const BtHost *h) {
+bool RADIO_HOT_RAM(bt_host_tx_due)(const BtHost *h) {
     if (h->aclq_len && h->acl_credits) return true;
     if (h->waiting || !h->cmd_credits) return false;
     return h->cmdq_len || h->state == BT_HOST_CONFIG || (h->state == BT_HOST_READY && h->scan != h->scan_set);

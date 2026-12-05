@@ -6,12 +6,17 @@
 #define RADIO_RAM_H
 
 // Radio builds only. Same section scheme as __not_in_flash_func; plain builds stay byte-identical.
+// RADIO_HOT_RAM: the per-poll gate, link step and decode slice set ("Radio hot path in RAM").
 #if DSPI_RADIO
 #define RADIO_UDP_RAM(fn) __attribute__((section(".time_critical." #fn))) fn
 #define RADIO_SBC_RAM(name) __attribute__((section(".time_critical." #name))) name
+#define RADIO_HOT_RAM(fn) __attribute__((section(".time_critical." #fn))) fn
 #else
 #define RADIO_UDP_RAM(fn) fn
 #define RADIO_SBC_RAM(name) name
+#define RADIO_HOT_RAM(fn) fn
 #endif
+// Keeps a cold helper out of a RAM-placed caller (it would otherwise be inlined into RAM).
+#define RADIO_COLD __attribute__((noinline))
 
 #endif

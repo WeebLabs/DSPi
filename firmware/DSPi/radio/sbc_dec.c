@@ -4,6 +4,7 @@
  */
 #include "sbc_dec.h"
 #include "radio_ram.h"
+#include "bt_prof.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -20,6 +21,12 @@
 // RADIO_SBC_RAM marks the measured RAM set; widening it needs the radio RAM budget raised too.
 // SBC_COLD keeps a helper out of a RAM-placed caller, so paths phones do not use stay in flash.
 #define SBC_COLD __attribute__((noinline))
+// The Thumb-1 block path in RAM; on the C path its body would only call flash, so it stays there.
+#if SBC_ASM
+#define SBC_ASM_RAM(name) RADIO_SBC_RAM(name)
+#else
+#define SBC_ASM_RAM(name) name
+#endif
 
 #ifdef SBC_DEC_TEST_HOOK
 void (*sbc_dec_test_hook)(uint8_t blk, uint8_t ch, uint8_t sb, uint16_t q, int32_t s);
@@ -36,7 +43,7 @@ static const uint8_t RADIO_SBC_RAM(k_crc4)[16] = { 0x00, 0x1D, 0x3A, 0x27, 0x74,
 
 // round(2^(29+b) / (2^b - 1)) for the two-product path above 12 bits.
 #define RECIP(b) (uint32_t)(((1ull << (29 + (b))) + ((1ull << (b)) - 1) / 2) / ((1ull << (b)) - 1))
-static const uint32_t k_recip[4] = { RECIP(13), RECIP(14), RECIP(15), RECIP(16) };
+static const uint32_t RADIO_SBC_RAM(k_recip)[4] = { RECIP(13), RECIP(14), RECIP(15), RECIP(16) };
 
 // Q16 constants of the fast DCT: cos(pi/8), cos(3pi/8), 1/sqrt2, cos and sin of pi/16 and 3pi/16.
 #define C8_1 60547u
@@ -50,7 +57,7 @@ static const uint32_t k_recip[4] = { RECIP(13), RECIP(14), RECIP(15), RECIP(16) 
 // Synthesis window D = -M x the spec prototype (tables 12.23 and 12.24) in Q17, by output j and
 // block age c (doubled, so a run of 10 from 10 - head never wraps), with the sign of the history
 // value folded in. History keeps only the M distinct matrixing results; k_idx says which one.
-static const int32_t k_win8[8][20] = {
+static const int32_t RADIO_SBC_RAM(k_win8)[8][20] = {
     { 0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110,
       0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110 },
     { -164, -2206, -8419, -9288, -87016, -152452, 55771, -16063, 3667, -1870,
@@ -300,7 +307,7 @@ static uint32_t unpack(const SbcDec *d, unsigned ch, int32_t *s, unsigned n, Sbc
 #endif
 
 // Above 12 bits: n x r = hi 2^15 + lo carries 2^(29+b), rounded to 2^(sf+1+FS) by a shift of 16 or more.
-static int32_t dequant_wide(uint32_t q, uint32_t b, uint32_t sf) {
+static inline __attribute__((always_inline)) int32_t dequant_wide(uint32_t q, uint32_t b, uint32_t sf) {
     int32_t n = (int32_t)(2u * q + 1u) - (int32_t)((1u << b) - 1u);
     uint32_t r = k_recip[b - 13u], k = 28u - FS + b - sf;
     int32_t hi = n * (int32_t)(r >> 15), lo = n * (int32_t)(r & 0x7FFFu);
@@ -412,8 +419,10 @@ static SBC_COLD void synth(const SbcDec *d, const int32_t *w, const uint16_t *ro
     }
 }
 
-// One block into out0 and out1 (Q31), or into lr (PCM16 pairs) when out0 is NULL.
-static bool dec_block(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr) {
+// One block into out0 and out1 (Q31), or into lr (PCM16 pairs) when out0 is NULL. M and chs are
+// the header's subbands and channels, passed in so the RAM copy can fix them as constants.
+static inline __attribute__((always_inline)) bool dec_block_at(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr,
+                                                              uint8_t M, uint8_t chs) {
     const SbcHdr *h = &d->h;
     if (!d->p || d->block >= h->blocks) return false;
     int32_t s[SBC_MAX_CH][SBC_MAX_SB];
@@ -421,7 +430,6 @@ static bool dec_block(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr) {
     bits_fill(&r);
     r.acc <<= d->pos & 7u;
     r.nb -= d->pos & 7u;
-    uint8_t M = h->subbands, chs = h->channels;
     uint32_t wide;   // bit ch * 8 + sb: a sample of more than 12 bits, dequantised below
     if (M == 8) {
         wide = UNPACK(d, 0, s[0], 8u * chs, &r);
@@ -444,6 +452,7 @@ static bool dec_block(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr) {
             s[0][sb] = a + b;
             s[1][sb] = a - b;
         }
+    BTP(bt_prof.dec_mark = time_us_32();)   // unpack ends, synthesis starts (DEC_UNPACK / DEC_SYNTH)
     uint8_t hd = d->head = d->head ? (uint8_t)(d->head - 1u) : 9u;
 #if SBC_ASM
     if (M == 8) {   // a nonzero return: some value needs the history clamp
@@ -470,9 +479,18 @@ static bool dec_block(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr) {
     return true;
 }
 
+static SBC_COLD bool dec_block(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr) {
+    return dec_block_at(d, out0, out1, lr, d->h.subbands, d->h.channels);
+}
+
 bool sbc_dec_block(SbcDec *d, int32_t *out0, int32_t *out1) { return dec_block(d, out0, out1, NULL); }
 
-bool sbc_dec_block16(SbcDec *d, int16_t *lr) { return dec_block(d, NULL, NULL, lr); }
+// 8 subbands and two channels (the phone's stream) are a copy with both fixed, in RAM on Thumb-1
+// builds; the host tests run the same copy on the C path. Other modes go to dec_block().
+bool SBC_ASM_RAM(sbc_dec_block16)(SbcDec *d, int16_t *lr) {
+    if (d->h.subbands == 8 && d->h.channels == 2) return dec_block_at(d, NULL, NULL, lr, 8, 2);
+    return dec_block(d, NULL, NULL, lr);
+}
 
 
 bool sbc_dec_skip_block(SbcDec *d) {

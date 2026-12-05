@@ -13,6 +13,9 @@
 #endif
 #if defined(DSPI_RADIO)
 #include "bt_audio.h"
+#include "config.h"   // RADIO_LOOP_RAM
+#else
+#define RADIO_LOOP_RAM(fn) fn
 #endif
 #include <string.h>
 
@@ -53,7 +56,7 @@ void input_arena_release(InputArenaOwner owner) {
     if (arena_owner == owner) arena_owner = INPUT_ARENA_FREE;
 }
 
-InputArenaOwner input_arena_get_owner(void) {
+InputArenaOwner RADIO_LOOP_RAM(input_arena_get_owner)(void) {
     return arena_owner;
 }
 

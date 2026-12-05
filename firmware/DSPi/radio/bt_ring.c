@@ -3,6 +3,7 @@
  * Protocol: research_bus.md 6.4.
  */
 #include "bt_ring.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -21,20 +22,20 @@ int bt_ring_reset(BtRing *r, RadioBus *b, uint32_t base) {
     return RADIO_OK;
 }
 
-int bt_ring_host_ctrl(BtRing *r, RadioBus *b, uint32_t set, uint32_t clear) {
+int RADIO_HOT_RAM(bt_ring_host_ctrl)(BtRing *r, RadioBus *b, uint32_t set, uint32_t clear) {
     uint32_t v = (r->host_ctrl | set) & ~clear;
     int e = radio_bp_write32(b, BT_REG_HOST_CTRL, v);
     if (e >= 0) r->host_ctrl = v;
     return e;
 }
 
-int bt_ring_doorbell(BtRing *r, RadioBus *b) {
+int RADIO_HOT_RAM(bt_ring_doorbell)(BtRing *r, RadioBus *b) {
     return bt_ring_host_ctrl(r, b, r->host_ctrl & BT_HOST_DATA_VALID ? 0u : BT_HOST_DATA_VALID,
                              r->host_ctrl & BT_HOST_DATA_VALID);
 }
 
 // len bytes (multiple of 4) at ring offset off of the ring starting at ring, split at the end.
-static int ring_xfer(RadioBus *b, bool wr, uint32_t ring, uint32_t off, uint8_t *p, uint32_t len) {
+static int RADIO_HOT_RAM(ring_xfer)(RadioBus *b, bool wr, uint32_t ring, uint32_t off, uint8_t *p, uint32_t len) {
     uint32_t first = BT_RING_SIZE - off < len ? BT_RING_SIZE - off : len;
     int e = wr ? radio_bp_write(b, ring + off, p, first) : radio_bp_read(b, ring + off, p, first);
     if (e < 0 || first == len) return e;
@@ -66,7 +67,7 @@ int bt_ring_send(BtRing *r, RadioBus *b, uint8_t type, const uint8_t *pkt, uint1
 }
 
 // Read index published and doorbell rung: the radio may reuse the space.
-static int consume(BtRing *r, RadioBus *b, uint32_t out) {
+static int RADIO_HOT_RAM(consume)(BtRing *r, RadioBus *b, uint32_t out) {
     int e = radio_bp_write32(b, r->base + BT_RING_B2H_OUT, out);
     if (e < 0) return e;
     r->b2h_out = (uint16_t)out;
@@ -81,6 +82,7 @@ int bt_ring_recv(BtRing *r, RadioBus *b, uint8_t *buf, uint16_t cap, uint8_t *ty
         r->faults++;
         return RADIO_ERR_FRAME;
     }
+    r->b2h_in = (uint16_t)in;
     uint32_t used = bt_ring_used(in, out);
     if (used == 0) return 0;
     if (used >= BT_RING_REC_HDR) e = radio_bp_read(b, r->base + BT_RING_B2H + out, buf, BT_RING_REC_HDR);
@@ -111,7 +113,7 @@ int bt_ring_recv(BtRing *r, RadioBus *b, uint8_t *buf, uint16_t cap, uint8_t *ty
     return 1;
 }
 
-int bt_ring_rx_peek(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]) {
+int RADIO_HOT_RAM(bt_ring_rx_peek)(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]) {
     uint32_t in = 0, out = r->b2h_out;
     int e = radio_bp_read32(b, r->base + BT_RING_B2H_IN, &in);
     if (e < 0) return e;
@@ -119,6 +121,7 @@ int bt_ring_rx_peek(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]) {
         r->faults++;
         return RADIO_ERR_FRAME;
     }
+    r->b2h_in = (uint16_t)in;
     uint32_t used = bt_ring_used(in, out);
     if (used == 0) return 0;
     if (used >= BT_RING_REC_HDR) e = radio_bp_read(b, r->base + BT_RING_B2H + out, hdr, BT_RING_REC_HDR);
@@ -132,11 +135,11 @@ int bt_ring_rx_peek(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]) {
     return 1;
 }
 
-int bt_ring_rx_part(BtRing *r, RadioBus *b, uint32_t off, uint8_t *dst, uint32_t n) {
+int RADIO_HOT_RAM(bt_ring_rx_part)(BtRing *r, RadioBus *b, uint32_t off, uint8_t *dst, uint32_t n) {
     return ring_xfer(b, false, r->base + BT_RING_B2H, (r->b2h_out + BT_RING_REC_HDR + off) & MASK, dst, n);
 }
 
-int bt_ring_rx_skip(BtRing *r, RadioBus *b, uint32_t len) {
+int RADIO_HOT_RAM(bt_ring_rx_skip)(BtRing *r, RadioBus *b, uint32_t len) {
     return consume(r, b, (r->b2h_out + BT_RING_REC_HDR + round4(len)) & MASK);
 }
 

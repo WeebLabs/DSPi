@@ -28,6 +28,7 @@ static const uint32_t GROUP = 0xE00000FBu;
 static const uint16_t PORT = 43715;
 
 static uint32_t T;   // test clock, us
+static uint32_t g_gate_polls, g_gate_skips;
 static uint8_t out[RADIO_PKT_BYTES];
 static uint16_t out_len;
 
@@ -75,7 +76,19 @@ static bool poll_at(uint32_t t, bool busy) {
     set_time(t);
     RB.svc.tx_eth_len = 0;
     out_len = 0;
+    // The poll gate's promise: a pass net_mdns_due() turns down would change and send nothing.
+    bool due = net_mdns_due(&M, &RB.net, T);
+    NetMdns m0;
+    memcpy(&m0, &M, sizeof M);
+    bool mc0 = RB.net.mc_on;
+    uint8_t io0 = RB.svc.ioctl_state;
     net_mdns_poll(&M, &RB.net, &RB.svc, T, busy);
+    g_gate_polls++;
+    if (!due) {
+        g_gate_skips++;
+        CHECK(!memcmp(&m0, &M, sizeof M) && mc0 == RB.net.mc_on && io0 == RB.svc.ioctl_state && !RB.svc.tx_eth_len,
+              "gate: a poll net_mdns_due() declined changed state or sent (state %u)", M.state);
+    }
     if (!RB.svc.tx_eth_len) return false;
     out_len = (uint16_t)(RB.svc.tx_eth_len - RADIO_ETH_OFF);
     memcpy(out, radio_pkt + RADIO_ETH_OFF, out_len);
@@ -1168,5 +1181,7 @@ int main(int argc, char **argv) {
     test_raop();
     fuzz(n);
     fake_free(&F);
+    printf("gate: net_mdns_due() declined %u of %u polls, each a no-op\n", g_gate_skips, g_gate_polls);
+    CHECK(g_gate_skips > 0 && g_gate_skips < g_gate_polls, "gate: both outcomes exercised");
     return test_summary("net_mdns_test");
 }

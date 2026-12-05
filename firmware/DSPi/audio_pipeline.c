@@ -34,8 +34,7 @@
 #include "output_latency.h"
 #if DSPI_RADIO
 #include "bt_audio.h"
-#else
-#define bt_audio_cpu_pct 0
+#include "wireless.h"
 #endif
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
@@ -101,6 +100,23 @@ int32_t *const input_bufs[NUM_INPUT_CHANNELS] = { buf_l, buf_r };
 // Measures busy_us / budget_us where budget = sample_count / sample_rate.
 // Immune to bursty delivery (SPDIF RX DMA delivers 192-sample blocks every ~4ms).
 static uint32_t cpu0_load_q8 = 0;         // EMA in Q8 fixed point (0-25600 = 0-100%)
+
+#if DSPI_RADIO
+// Main-loop work outside the packet meter, Q8 percent, summed before the one rounding.
+static inline uint32_t cpu0_shares_q8(void) {
+    return ((uint32_t)spdif_decode_cpu_pct << 8) + bt_audio_cpu_q8 + wireless_cpu_q8;
+}
+
+void cpu0_load_idle_publish(void) {
+    static uint32_t seen;
+    uint32_t n = limiter_packet_count();
+    if (n == seen) {
+        uint32_t load = (cpu0_shares_q8() + 128u) >> 8;
+        global_status.cpu0_load = (uint8_t)(load > 100u ? 100u : load);
+    }
+    seen = n;
+}
+#endif
 
 // Buffer statistics watermark tracking
 uint16_t buffer_stats_sequence = 0;
@@ -1228,11 +1244,17 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             if (inst_q8 > 25600) inst_q8 = 25600;  // cap at 100%
             cpu0_load_q8 = cpu0_load_q8 - (cpu0_load_q8 >> 3) + (inst_q8 >> 3);
         }
-        uint32_t load = (cpu0_load_q8 + 128) >> 8;
-#if PICO_RP2350 || DSPI_RADIO
-        // AC-3 / DTS decode and Bluetooth decode and delivery run on the main loop, outside this packet meter.
-        load += spdif_decode_cpu_pct + bt_audio_cpu_pct;
+#if DSPI_RADIO
+        // AC-3 / DTS decode, Bluetooth decode and delivery, and the radio poll run outside this meter.
+        uint32_t load = (cpu0_load_q8 + cpu0_shares_q8() + 128) >> 8;
         if (load > 100u) load = 100u;
+#else
+        uint32_t load = (cpu0_load_q8 + 128) >> 8;
+#if PICO_RP2350
+        // AC-3 / DTS decode runs on the main loop, outside this packet meter.
+        load += spdif_decode_cpu_pct;
+        if (load > 100u) load = 100u;
+#endif
 #endif
         global_status.cpu0_load = (uint8_t)load;
     }
@@ -1682,7 +1704,7 @@ bool get_slot_consumer_fill_frames(uint slot, uint32_t *frames) {
     return slot_ring_fill(slot, frames);
 }
 
-bool slot_fill_at_target(uint slot) {
+bool RADIO_LOOP_RAM(slot_fill_at_target)(uint slot) {
     uint32_t fill;
     return slot_ring_fill(slot, &fill) && fill >= output_ring_target_frames;
 }

@@ -28,6 +28,11 @@ uint8_t active_input_channel_count(void);
 // Reset CPU load metering state — called on audio gap detection
 void pipeline_reset_cpu_metering(void);
 
+#if DSPI_RADIO
+// Once per radio share window: with no packet since the last call, publishes cpu0_load as the shares alone.
+void cpu0_load_idle_publish(void);
+#endif
+
 // ---------------------------------------------------------------------------
 // Preset/reset mute envelope: observation and control
 //

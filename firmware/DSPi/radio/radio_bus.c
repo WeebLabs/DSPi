@@ -3,6 +3,8 @@
  * Protocol: Documentation/Features/wifi_bluetooth/research_bus.md sections 2 and 3.
  */
 #include "radio_bus.h"
+#include "bt_prof.h"
+#include "radio_ram.h"
 
 #include <string.h>
 
@@ -34,14 +36,14 @@ void radio_bus_reset_link(RadioBus *b) {
     b->rx_queued = 0;
 }
 
-static void bus_abort(RadioBus *b) {
+static RADIO_COLD void bus_abort(RadioBus *b) {
     b->ops->abort(b->ctx);
     b->state = RADIO_BUS_IDLE;
     b->nseg = 0;
     b->seg_i = 0;
 }
 
-int radio_bus_start_declared(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n,
+int RADIO_HOT_RAM(radio_bus_start_declared)(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n,
                              uint16_t rx_declared) {
     if (b->state != RADIO_BUS_IDLE) return RADIO_ERR_BUSY;
     bool write = (cmd & 0x80000000u) != 0;
@@ -91,7 +93,7 @@ int radio_bus_start(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n) 
 
 // Segment cursor: seg_i == nseg issues the undeclared remainder, nseg + 1 the status
 // word, nseg + 2 ends the transaction.
-RadioBusState radio_bus_poll(RadioBus *b) {
+RadioBusState RADIO_HOT_RAM(radio_bus_poll)(RadioBus *b) {
     if (b->state != RADIO_BUS_RUN) return (RadioBusState)b->state;
     const RadioBusOps *o = b->ops;
     for (;;) {
@@ -143,7 +145,7 @@ void radio_bus_resume(RadioBus *b) {
     radio_bus_poll(b);
 }
 
-int radio_bus_wait(RadioBus *b, uint32_t timeout_us) {
+int RADIO_HOT_RAM(radio_bus_wait)(RadioBus *b, uint32_t timeout_us) {
     uint32_t t0 = now_us(b);
     for (;;) {
         RadioBusState st = radio_bus_poll(b);
@@ -156,7 +158,7 @@ int radio_bus_wait(RadioBus *b, uint32_t timeout_us) {
     }
 }
 
-int radio_bus_finish(RadioBus *b) {
+int RADIO_HOT_RAM(radio_bus_finish)(RadioBus *b) {
     if (b->state != RADIO_BUS_DONE)
         return b->state == RADIO_BUS_IDLE ? RADIO_ERR_ARG : RADIO_ERR_BUSY;
     b->state = RADIO_BUS_IDLE;
@@ -183,8 +185,20 @@ int radio_bus_quiesce(RadioBus *b, uint32_t timeout_us) {
     }
 }
 
-static int run_sync(RadioBus *b, uint32_t cmd, const RadioSeg *seg) {
-    int r = radio_bus_start(b, cmd, seg, 1);
+#ifdef DSPI_BT_PROF
+// Every synchronous transaction is CPU-waited, so its whole time lands in one BUS_* bucket.
+static int run_sync_body(RadioBus *b, uint32_t cmd, const RadioSeg *seg);
+static int RADIO_HOT_RAM(run_sync)(RadioBus *b, uint32_t cmd, const RadioSeg *seg) {
+    uint32_t t = time_us_32();
+    int r = run_sync_body(b, cmd, seg);
+    btp_add(BTP_BUS_OTHER + bt_prof.bus_ctx, time_us_32() - t);
+    return r;
+}
+static int RADIO_HOT_RAM(run_sync_body)(RadioBus *b, uint32_t cmd, const RadioSeg *seg) {
+#else
+static int RADIO_HOT_RAM(run_sync)(RadioBus *b, uint32_t cmd, const RadioSeg *seg) {
+#endif
+    int r = radio_bus_start_declared(b, cmd, seg, 1, 0);
     if (r < 0) return r;
     r = radio_bus_wait(b, SYNC_TIMEOUT_US);
     if (r < 0) return r;
@@ -203,7 +217,7 @@ int radio_reg_read(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint32
     return r;
 }
 
-int radio_reg_write(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint32_t val) {
+int RADIO_HOT_RAM(radio_reg_write)(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint32_t val) {
     if (len != 1 && len != 2 && len != 4) return RADIO_ERR_ARG;
     uint32_t w = val & len_mask(len);
     if (b->swap16) w = rot16(w);
@@ -211,7 +225,7 @@ int radio_reg_write(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint3
     return run_sync(b, radio_cmd(true, fn, addr, len), &s);
 }
 
-int radio_bp_set_window(RadioBus *b, uint32_t addr) {
+int RADIO_HOT_RAM(radio_bp_set_window)(RadioBus *b, uint32_t addr) {
     uint32_t base = addr & ~(RADIO_WINDOW_SIZE - 1u);
     if (base == b->window) return RADIO_OK;
     for (uint32_t i = 0; i < 3; i++) {
@@ -228,7 +242,7 @@ int radio_bp_set_window(RadioBus *b, uint32_t addr) {
     return RADIO_OK;
 }
 
-static int bp_xfer(RadioBus *b, bool write, uint32_t addr, uint8_t *p, uint32_t len) {
+static int RADIO_HOT_RAM(bp_xfer)(RadioBus *b, bool write, uint32_t addr, uint8_t *p, uint32_t len) {
     if (((addr | len) & 3u) || !aligned4(p)) return RADIO_ERR_ARG;
     while (len) {
         uint32_t room = RADIO_WINDOW_SIZE - (addr & (RADIO_WINDOW_SIZE - 1u));
@@ -247,22 +261,22 @@ static int bp_xfer(RadioBus *b, bool write, uint32_t addr, uint8_t *p, uint32_t 
     return RADIO_OK;
 }
 
-int radio_bp_read(RadioBus *b, uint32_t addr, void *dst, uint32_t len) {
+int RADIO_HOT_RAM(radio_bp_read)(RadioBus *b, uint32_t addr, void *dst, uint32_t len) {
     return bp_xfer(b, false, addr, dst, len);
 }
 
-int radio_bp_write(RadioBus *b, uint32_t addr, const void *src, uint32_t len) {
+int RADIO_HOT_RAM(radio_bp_write)(RadioBus *b, uint32_t addr, const void *src, uint32_t len) {
     return bp_xfer(b, true, addr, (uint8_t *)(uintptr_t)src, len);
 }
 
-int radio_bp_read32(RadioBus *b, uint32_t addr, uint32_t *val) {
+int RADIO_HOT_RAM(radio_bp_read32)(RadioBus *b, uint32_t addr, uint32_t *val) {
     uint32_t w = 0;
     int r = bp_xfer(b, false, addr, (uint8_t *)&w, 4);
     *val = w;
     return r;
 }
 
-int radio_bp_write32(RadioBus *b, uint32_t addr, uint32_t val) {
+int RADIO_HOT_RAM(radio_bp_write32)(RadioBus *b, uint32_t addr, uint32_t val) {
     return bp_xfer(b, true, addr, (uint8_t *)&val, 4);
 }
 
