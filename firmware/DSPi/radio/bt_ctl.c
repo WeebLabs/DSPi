@@ -244,10 +244,11 @@ static int link_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
         bt_host_init(l->host, &l->ops, l->scan, c->hci.info.acl_len, c->hci.info.acl_num);
         l->readies = c->readies;
         l->rx_len = l->tx_total = 0;
+        l->rx_stage = l->tx_stage = 0;
     }
     if (!l->tx_total && bt_host_tx_due(l->host)) {
         uint8_t type = 0;
-        uint16_t n = bt_host_tx(l->host, l->tx + BT_RING_REC_HDR, BT_LINK_REC - BT_RING_REC_HDR, &type);
+        uint16_t n = bt_host_tx(l->host, l->tx + BT_RING_REC_HDR, BT_LINK_TX - BT_RING_REC_HDR, &type);
         if (n) {
             l->tx[0] = (uint8_t)n;
             l->tx[1] = (uint8_t)(n >> 8);
@@ -256,32 +257,61 @@ static int link_unit(BtCtl *c, RadioSvc *svc, uint32_t now) {
             memset(l->tx + BT_RING_REC_HDR + n, 0, round4(n) - n);
             l->tx_total = BT_RING_REC_HDR + round4(n);
             l->tx_done = 0;
+            l->tx_stage = LINK_TX_ROOM;
         }
     }
     if (l->tx_total) {
-        if (l->tx_done == 0) {
+        if (l->tx_stage == LINK_TX_ROOM) {
             r = bt_ring_tx_room(&c->ring, b, l->tx_total);
-            if (r <= 0) goto rx;   // full: the controller drains it; receive meanwhile
+            if (r < 0) return r;
+            if (r > 0) {
+                l->tx_stage = LINK_TX_WRITE;
+                return 1;
+            }
+            // full: the controller drains it; receive meanwhile
+        } else if (l->tx_stage == LINK_TX_WRITE) {
+            uint32_t k = l->tx_total - l->tx_done < BT_LINK_CHUNK ? l->tx_total - l->tx_done : BT_LINK_CHUNK;
+            r = bt_ring_tx_part(&c->ring, b, l->tx_done, l->tx + l->tx_done, k);
+            if (r < 0) return r;
+            l->chunks++;
+            l->tx_done += k;
+            if (l->tx_done == l->tx_total) l->tx_stage = LINK_TX_PUBLISH;
+            return 1;
+        } else {
+            r = bt_ring_tx_publish(&c->ring, b, l->tx_total);
+            if (r < 0) return r;
+            l->tx_recs++;
+            uint16_t n = (uint16_t)(l->tx[0] | (l->tx[1] << 8));
+            snoop(c, 0, l->tx[3], l->tx + BT_RING_REC_HDR, n, now);
+            l->tx_total = 0;
+            l->tx_stage = LINK_TX_ROOM;
+            return 1;
         }
-        uint32_t k = l->tx_total - l->tx_done < BT_LINK_CHUNK ? l->tx_total - l->tx_done : BT_LINK_CHUNK;
-        r = bt_ring_tx_part(&c->ring, b, l->tx_done, l->tx + l->tx_done, k);
+    }
+    if (l->rx_len && l->rx_stage == LINK_RX_SKIP) {
+        r = bt_ring_rx_skip(&c->ring, b, l->rx_len);
         if (r < 0) return r;
-        l->chunks++;
-        l->tx_done += k;
-        if (l->tx_done < l->tx_total) return 1;
-        r = bt_ring_tx_publish(&c->ring, b, l->tx_total);
-        if (r < 0) return r;
-        l->tx_recs++;
-        uint16_t n = (uint16_t)(l->tx[0] | (l->tx[1] << 8));
-        snoop(c, 0, l->tx[3], l->tx + BT_RING_REC_HDR, n, now);
-        l->tx_total = 0;
+        l->rx_stage = LINK_RX_DISPATCH;
+        c->rx_pending = true;   // more may be queued behind it
         return 1;
     }
-rx:
+    if (l->rx_len && l->rx_stage == LINK_RX_DISPATCH) {
+        uint16_t n = (uint16_t)l->rx_len;
+        l->rx_len = 0;
+        l->rx_stage = LINK_RX_READ;
+        l->rx_recs++;
+        bt_host_rx(l->host, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
+        snoop(c, 1, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
+        return 1;
+    }
     if (!l->rx_len) {
         r = ack_irq(c, svc);
         if (r < 0) return r;
         if (!r && !c->rx_pending && (int32_t)(now - c->next_check_us) < 0) return 0;
+        if (r > 0) {   // the interrupt acknowledged: the ring check is next pass's work
+            c->rx_pending = true;
+            return 1;
+        }
         r = bt_ring_rx_peek(&c->ring, b, l->rx);
         c->rx_pending = r == 1;
         c->next_check_us = now + (l->host->connected ? RX_POLL_US : RX_BACKSTOP_US);
@@ -294,6 +324,7 @@ rx:
         l->rx_type = l->rx[3];
         l->rx_len = len;
         l->rx_got = 0;
+        l->rx_stage = LINK_RX_READ;
         return 1;
     }
     uint32_t want = round4(l->rx_len), k = want - l->rx_got < BT_LINK_CHUNK ? want - l->rx_got : BT_LINK_CHUNK;
@@ -301,21 +332,14 @@ rx:
     if (r < 0) return r;
     l->chunks++;
     l->rx_got += k;
-    if (l->rx_got < want) return 1;
-    r = bt_ring_rx_skip(&c->ring, b, l->rx_len);
-    if (r < 0) return r;
-    uint16_t n = (uint16_t)l->rx_len;
-    l->rx_len = 0;
-    l->rx_recs++;
-    c->rx_pending = true;   // more may be queued behind it
-    bt_host_rx(l->host, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
-    snoop(c, 1, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
+    if (l->rx_got == want) l->rx_stage = LINK_RX_SKIP;
     return 1;
 }
 
 void bt_ctl_attach(BtCtl *c, BtLink *l) {
     l->readies = (uint16_t)(c->readies - 1u);   // the host starts at the next READY pass
     l->rx_len = l->tx_total = 0;
+    l->rx_stage = l->tx_stage = 0;
     c->link = l;
 }
 

@@ -106,11 +106,23 @@ VC_CMD(0x7A, RADIO_RSA_BENCH, diag_radio_rsa_get, diag_radio_rsa_set,
 #ifdef DSPI_RADIO_BENCH
 // Time split of the large-frame path and of the AES bench job, with switches back to the older code for an A/B.
 VC_CMD(0x7B, RADIO_PATH_PROF, diag_radio_prof_get, diag_radio_prof_set,
-       NONE, 52, 1, 1, 0, 0, "GET u32 large frames; u16 last and worst us for the checks and checksums, the datagram hook, the whole frame; u8 mode, 0; u16 0; u16 AES bench: worst unit first in its step us, worst later unit us, worst packet-boundary work us, steps past 100 us; u16 mDNS last and worst us, mDNS length at the worst, TCP worst us, TCP length at the worst, AirPlay datagram worst us, AirPlay step worst us with no stream playing, and while one plays; u8 path tags of the worst wireless pass (1 mDNS, 2 TCP, 4 AirPlay datagram, 8 large frame), power-save query state (1 asked, 2 read, 3 failed); u16 0; i32 power-save mode read back. SET u8 mode (1 byte-wise checksum, 2 byte-wise sink sum, 4 AES estimate without the boundary work, 8 one-block AES units; 16 asks the radio for its power-save mode): clears the frame times; the AES fields restart with each RADIO_RSA_BENCH run")
+       NONE, 56, 1, 2, 0, 0, "GET u32 large frames; u16 last and worst us for the checks and checksums, the datagram hook, the whole frame; u8 mode, 0; u16 0; u16 AES bench: worst unit first in its step us, worst later unit us, worst packet-boundary work us, steps past 100 us; u16 mDNS last and worst us, mDNS length at the worst, TCP worst us, TCP length at the worst, AirPlay datagram worst us, AirPlay step worst us with no stream playing, and while one plays; u8 path tags of the worst wireless pass (1 mDNS, 2 TCP, 4 AirPlay datagram, 8 large frame), power-save query state (1 asked, 2 read, 3 failed); u16 0; i32 power-save mode read back; i32 btc_mode (Bluetooth coexistence) read back. SET u8 mode (1 byte-wise checksum, 2 byte-wise sink sum, 4 AES estimate without the boundary work, 8 one-block AES units; 16 asks the radio for its power-save mode and btc_mode; 32 writes btc_mode from the second byte first, then reads both): clears the frame times; the AES fields restart with each RADIO_RSA_BENCH run")
 #endif
 
 #ifdef DSPI_RADIO_BENCH
 // SBC decode timing (sbc_bench.c, bluetooth_audio_subplan.md stage 1): 44.1 kHz joint stereo, 8 x 16, bitpool 53.
 VC_CMD(0x7C, RADIO_SBC_BENCH, diag_radio_sbc_get, diag_radio_sbc_set,
        NONE, 32, 1, 1, 0, 0, "SET u8 passes over the 24 bench frames (0 means 1) starts the decode as a background job, one SBC block per unit and steps capped at 100 us. GET u8 state (0 idle, 1 running, 2 done), PCM checksum matched the host decode on every pass, passes asked, passes done; u32 frames, CPU us inside units, steps, wall us; u16 fastest frame us, slowest frame us, worst block us, worst step us; u32 checksum of the last pass")
+#endif
+
+#ifdef DSPI_RADIO_BENCH
+// EP0 wedge study: SETUP drops by a full event queue, EP0 STALLs, and the live controller state.
+VC_CMD(0x7D, USB_EP0_STATE, diag_usb_ep0_get, VC_NONE,
+       NONE, 32, 0, 0, 0, 0, "u32 SETUPs the USB IRQ saw (queued or not), SETUPs queued, EP0 STALLs armed, SIE_STATUS, INTE; u16 EP0 IN, OUT buffer control; u32 EP_STALL_ARM bits 0-1, bit 8 USB IRQ enabled in the NVIC, bit 9 stack events waiting; u8[4] bmRequestType, bRequest, wValue of the request at the last EP0 STALL")
+#endif
+
+#ifdef DSPI_RADIO_BENCH
+// Bluetooth playout without a phone: stored tone frames (radio/sbc_tone_frames.h) paced as a phone sends them.
+VC_CMD(0x7E, BT_INJECT, diag_bt_inject_get, diag_bt_inject_set,
+       NONE, 16, 6, 6, 0, 0, "SET u8 mode (0 stop: the queue plays out as after a suspend; 1 start at 44.1 kHz; 2 start at 48 kHz; 3 and 4 the same in an iPhone's measured pattern of 8-frame packets, jitter and stall unused), u8 jitter ms (each packet late by up to this), i16 sender clock ppm, u16 stall ms (every 10 s the packets of this long are held, then sent at once). Needs Bluetooth as the input. GET u8 mode, jitter ms; i16 ppm; u16 stall ms, 0; u32 packets sent, packet period ns")
 #endif

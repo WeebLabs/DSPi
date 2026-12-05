@@ -33,6 +33,11 @@ static bool unit(void) {
         if (sbc_dec_begin(&s_dec, k_sbc_bench[s_frame], SBC_BENCH_FRAME_LEN) != SBC_BENCH_FRAME_LEN) return true;
         s_in_frame = true;
         s_frame_us = 0;
+    } else if (s_frame & 1u) {   // odd frames through the PCM16 path (sbc_test --bench-header does the same)
+        int16_t lr[2 * SBC_MAX_SB];
+        more = sbc_dec_block16(&s_dec, lr);
+        for (unsigned i = 0; more && i < SBC_MAX_SB; i++)
+            s_sum += (uint32_t)(int32_t)lr[2 * i] * 3u + (uint32_t)(int32_t)lr[2 * i + 1];
     } else {
         more = sbc_dec_block(&s_dec, o0, o1);
         for (unsigned i = 0; more && i < SBC_MAX_SB; i++) s_sum += (uint32_t)o0[i] * 3u + (uint32_t)o1[i];

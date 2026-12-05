@@ -1,6 +1,6 @@
 /*
  * bt_avdtp.c: AVDTP acceptor of the Bluetooth host (see bt_host.h): one SBC sink endpoint,
- * stream signalling, and media packet statistics (no playout yet).
+ * stream signalling, media packet statistics, and the frames handed to playout (bt_play.c).
  * Protocol: AVDTP 1.3 and A2DP 1.3; research_bluetooth.md 5 and 6.
  */
 #include "bt_host.h"
@@ -15,10 +15,12 @@ enum { E_BAD_ACP_SEID = 0x12, E_SEP_IN_USE = 0x13, E_UNSUPPORTED_CONFIG = 0x29, 
 #define SEID          1u
 #define CAT_TRANSPORT 0x01u
 #define CAT_CODEC     0x07u
-#define PROOF_US      1000000u
 #define RELOCK_US     5000000u
+#define LEAK_US       5000u      // the line rises 1 us and may fall 5 us per this long (200 and 1000 ppm)
+#define WIN_US        1000000u
 
-static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0xFF, 0xFF, 2, BT_SBC_MAX_BITPOOL };
+// 44.1 and 48 kHz only (A2DP makes both mandatory for a sink); the pipeline runs neither 16 nor 32 kHz.
+static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0x3F, 0xFF, 2, BT_SBC_MAX_BITPOOL };
 static const uint16_t k_hyp_ms[BT_HYP] = { 20, 40, 60, 100, 150, 200, 300 };
 static const uint16_t k_gap_ms[BT_GAP_BINS - 1] = { 10, 20, 50, 100, 200 };
 
@@ -46,9 +48,9 @@ static void reject1(BtHost *h, uint8_t label, uint8_t sig, uint8_t a, uint8_t b,
     rsp(h, label, sig, MSG_REJECT, two ? d : d + 1, two ? 2u : 1u);
 }
 
-// SBC information element: one choice in every field, bitpools within what we offered.
+// SBC information element: one choice in every field, rate and bitpools within what we offered.
 static bool sbc_ok(const uint8_t *s) {
-    return one_bit(s[0] & 0xF0u) && one_bit(s[0] & 0x0Fu) && one_bit(s[1] & 0xF0u) && one_bit(s[1] & 0x0Cu) &&
+    return one_bit(s[0] & 0xF0u) && !(s[0] & 0xC0u) && one_bit(s[0] & 0x0Fu) && one_bit(s[1] & 0xF0u) && one_bit(s[1] & 0x0Cu) &&
            one_bit(s[1] & 0x03u) && s[2] >= 2u && s[3] <= BT_SBC_MAX_BITPOOL && s[2] <= s[3];
 }
 
@@ -130,7 +132,6 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
             h->av.state = BT_AV_STREAMING;
             h->av.timed = false;
             h->av.last_us = 0;
-            h->av.proof_us = h->now_us - PROOF_US;
             h->av.hyp_prev = 0;
             h->ms.starts++;
             rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
@@ -164,11 +165,11 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     }
 }
 
-static uint32_t rate_of(uint8_t f) {
-    return f & 0x80u ? 16000u : f & 0x40u ? 32000u : f & 0x20u ? 44100u : 48000u;
-}
+static const uint32_t k_rates[4] = { 16000u, 32000u, 44100u, 48000u };
 
-static void timing(BtHost *h, uint32_t ts) {
+// Media time is counted in SBC samples, not RTP time: phones differ in RTP units and send a burst at
+// start. lost: packets missing just before this one, assumed to be as long as it.
+static void timing(BtHost *h, uint32_t ts, uint16_t smp, uint16_t lost, uint32_t rate) {
     BtAvdtp *a = &h->av;
     BtMediaStats *m = &h->ms;
     uint32_t now = h->now_us;
@@ -180,20 +181,39 @@ static void timing(BtHost *h, uint32_t ts) {
         if (gap > m->max_gap_us) m->max_gap_us = gap;
     }
     a->last_us = now ? now : 1u;
+    if (a->timed && !lost && a->smp_prev) {
+        uint32_t q = (uint32_t)(((uint64_t)(ts - a->ts_prev) << 8) / a->smp_prev);
+        m->rtp_q8 = (uint16_t)(q > 0xFFFFu ? 0xFFFFu : q);
+    }
+    a->ts_prev = ts;
+    a->smp_prev = smp;
     if (!a->timed) {
         a->timed = true;
-        a->ts0 = ts;
-        a->t0_us = now;
-        a->rate = rate_of(a->sbc[0]);
-        a->late_min = 0;
+        a->pos = smp;
+        a->t0_us = a->floor_t = a->win_t = now;
+        a->late_min = a->win_min[0] = a->win_min[1] = 0;
         return;
     }
-    // Lateness against the earliest-arrival line of RTP time; each depth judged per packet.
-    uint32_t media_us = (uint32_t)((uint64_t)(ts - a->ts0) * 1000000u / a->rate);
+    a->pos += (uint32_t)lost * smp;
+    uint32_t media_us = (uint32_t)((uint64_t)a->pos * 1000000u / rate);
+    a->pos += smp;
     int32_t l = (int32_t)((now - a->t0_us) - media_us);
-    if (l < a->late_min) a->late_min = l;
+    if (now - a->win_t >= WIN_US) {   // two one-second buckets: the line's target is their minimum
+        a->win_t = now;
+        a->win_min[1] = a->win_min[0];
+        a->win_min[0] = l;
+    }
+    if (l < a->win_min[0]) a->win_min[0] = l;
+    int32_t target = a->win_min[0] < a->win_min[1] ? a->win_min[0] : a->win_min[1];
+    uint32_t up = (now - a->floor_t) / LEAK_US;
+    a->floor_t += up * LEAK_US;
+    int64_t line = a->late_min;
+    if (target > line) line = target < line + up ? target : line + up;
+    else line = target > line - 5 * (int64_t)up ? target : line - 5 * (int64_t)up;
+    a->late_min = (int32_t)line;
     int64_t dl = (int64_t)l - a->late_min;
-    if (dl > (int64_t)RELOCK_US) {   // a timestamp jump, not lateness: start a new line
+    if (dl < 0) dl = 0;
+    if (dl > (int64_t)RELOCK_US) {   // seconds behind: a stall the phone never reported, start a new line
         a->timed = false;
         return;
     }
@@ -231,7 +251,7 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
             return;
         }
     }
-    uint16_t seq = be16(p + 2);
+    uint16_t seq = be16(p + 2), lost = 0;
     if (a->seq_ok) {
         int16_t d = (int16_t)(seq - (uint16_t)(a->seq + 1u));
         if (d < 0) {
@@ -239,10 +259,10 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
             return;
         }
         m->gaps += (uint16_t)d;
+        lost = (uint16_t)d;
     }
     a->seq = seq;
     a->seq_ok = true;
-    if (a->state == BT_AV_STREAMING) timing(h, be32(p + 4));
     // SBC payload: a count of frames, then the frames, all with the stream's one header.
     const uint8_t *f = p + hl + 1;
     uint16_t fn = (uint16_t)(n - hl - 1u), cnt = p[hl] & 0x0Fu;
@@ -254,10 +274,9 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
     }
     m->frames += cnt;
     memcpy(m->last_hdr, f + 1, 3);
-    if (a->state == BT_AV_STREAMING && h->ops.media_frame && h->now_us - a->proof_us >= PROOF_US) {
-        a->proof_us = h->now_us;
-        h->ops.media_frame(h->ops.ctx, f, (uint16_t)len);
-    }
+    if (a->state == BT_AV_STREAMING)
+        timing(h, be32(p + 4), (uint16_t)(cnt * sh.blocks * sh.subbands), lost, k_rates[sh.freq & 3u]);
+    if (a->state == BT_AV_STREAMING && h->ops.media) h->ops.media(h->ops.ctx, f, (uint16_t)len, (uint8_t)cnt);
 }
 
 void bt_av_open(BtHost *h, uint8_t idx) {

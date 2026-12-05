@@ -32,6 +32,11 @@
 #include "matrix_mix.h"
 #include "loopback.h"   // DSPI_LOOPBACK slot-0 capture tap (self-guarded; empty otherwise)
 #include "output_latency.h"
+#if DSPI_RADIO
+#include "bt_audio.h"
+#else
+#define bt_audio_cpu_pct 0
+#endif
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_pwm_multi.h"
@@ -1224,9 +1229,9 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
             cpu0_load_q8 = cpu0_load_q8 - (cpu0_load_q8 >> 3) + (inst_q8 >> 3);
         }
         uint32_t load = (cpu0_load_q8 + 128) >> 8;
-#if PICO_RP2350
-        // AC-3 / DTS decode runs on the main loop, outside this packet meter.
-        load += spdif_decode_cpu_pct;
+#if PICO_RP2350 || DSPI_RADIO
+        // AC-3 / DTS decode and Bluetooth decode and delivery run on the main loop, outside this packet meter.
+        load += spdif_decode_cpu_pct + bt_audio_cpu_pct;
         if (load > 100u) load = 100u;
 #endif
         global_status.cpu0_load = (uint8_t)load;
@@ -1853,6 +1858,9 @@ void RADIO_LOOP_RAM(siggen_pump)(void) {
          spdif_input_get_state() == SPDIF_INPUT_LOCKED) ||
         (active_input_source == INPUT_SOURCE_I2S &&
          i2s_input_get_state() == I2S_INPUT_RUNNING);
+#if DSPI_RADIO
+    streaming = streaming || (active_input_source == INPUT_SOURCE_BLUETOOTH && bt_audio_live);
+#endif
     if (streaming) return;
 
     // Bounded top-up per call to keep the main loop responsive; the loop

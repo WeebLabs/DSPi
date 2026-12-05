@@ -405,19 +405,36 @@ static void tcp_timers(uint32_t t0, bool busy) {
 #ifdef DSPI_RADIO_BENCH
 #define WLC_GET_PM 85u
 
-// DIAG.RADIO_PATH_PROF mode 0x10 reads the radio's power-save mode once (state 1 asked, 4 in flight).
+// DIAG.RADIO_PATH_PROF mode 0x10 reads the radio's power-save mode, then btc_mode (Bluetooth
+// coexistence), once; a btc_mode to write goes first. States: 1 asked, 6 writing, 4 and 5 reading.
 static void pm_query(void) {
     NetBigProf *b = &net_big_prof;
     RadioSvc *s = &s_radio.svc;
     if (b->pm_state == 1 && !s_led_pending && radio_ioctl_idle(s)) {
-        if (radio_ioctl_start(s, WLC_GET_PM, false, NULL, 0, 4) == RADIO_OK) b->pm_state = 4;
+        if (b->btc_set >= 0) {
+            uint32_t v = (uint32_t)b->btc_set;
+            if (radio_iovar_set(s, "btc_mode", &v, 4) == RADIO_OK) b->pm_state = 6;
+        } else if (radio_ioctl_start(s, WLC_GET_PM, false, NULL, 0, 4) == RADIO_OK) {
+            b->pm_state = 4;
+        }
+        return;
+    }
+    if (b->pm_state != 4 && b->pm_state != 5 && b->pm_state != 6) return;
+    uint16_t n = 0;
+    int32_t st = 0;
+    int r = radio_ioctl_poll(s, &n, &st);
+    if (r == RADIO_PENDING) return;
+    if (b->pm_state == 6) {
+        b->btc_set = -1;
+        b->pm_state = r == RADIO_OK ? 1 : 3;
+        if (r != RADIO_OK) b->btc = r;
     } else if (b->pm_state == 4) {
-        uint16_t n = 0;
-        int32_t st = 0;
-        int r = radio_ioctl_poll(s, &n, &st);
-        if (r == RADIO_PENDING) return;
         if (r == RADIO_OK && n >= 4) memcpy(&b->pm, radio_pkt, 4);
         else b->pm = r;
+        b->pm_state = r == RADIO_OK && n >= 4 && radio_iovar_get(s, "btc_mode", 4) == RADIO_OK ? 5 : 3;
+    } else {
+        if (r == RADIO_OK && n >= 4) memcpy(&b->btc, radio_pkt, 4);
+        else b->btc = r;
         b->pm_state = r == RADIO_OK && n >= 4 ? 2 : 3;
     }
 }
@@ -481,7 +498,7 @@ void wireless_poll(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_poll();
 #endif
-    bt_audio_poll();
+    bt_audio_poll(s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);

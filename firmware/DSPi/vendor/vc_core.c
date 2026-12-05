@@ -95,7 +95,7 @@ static bool vc_addr_ok(uint8_t kind, uint16_t a, bool is_get) {
         case VC_A_PRESET:        return a < PRESET_SLOTS;
         case VC_A_CH_BAND:       return hi < NUM_CHANNELS;
         case VC_A_IN_OUT:        return hi < NUM_INPUT_CHANNELS && lo < NUM_OUTPUT_CHANNELS;
-        case VC_A_SOURCE:        return a <= INPUT_SOURCE_MAX;
+        case VC_A_SOURCE:        return a <= INPUT_SOURCE_LAST;
         case VC_A_SPDIF_RX:      return a < SPDIF_RX_NUM_INPUTS;
         case VC_A_I2S_PAIR:      return a < I2S_RX_MAX_PAIRS;
         case VC_A_ROLE:          return a <= 1;

@@ -8,8 +8,10 @@
 // Radio builds only. Same section scheme as __not_in_flash_func; plain builds stay byte-identical.
 #if DSPI_RADIO
 #define RADIO_UDP_RAM(fn) __attribute__((section(".time_critical." #fn))) fn
+#define RADIO_SBC_RAM(name) __attribute__((section(".time_critical." #name))) name
 #else
 #define RADIO_UDP_RAM(fn) fn
+#define RADIO_SBC_RAM(name) name
 #endif
 
 #endif

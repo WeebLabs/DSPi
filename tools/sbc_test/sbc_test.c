@@ -4,6 +4,7 @@
  *   sbc_test                      every configuration through the reference encoder and decoder
  *   sbc_test --ffmpeg F.sbc D.s16 O.s16 CH   ffmpeg-encoded F, ffmpeg's decode D, original O
  *   sbc_test --bench-header OUT   writes the bench frames header for DIAG.SBC_BENCH
+ *   sbc_test --digest             only the matrix, then its output digest (run.sh compares builds)
  *
  * The firmware decoder must match the reference exactly on everything parsed (header, CRC,
  * scale factors, joint flags, bit allocation, every quantised sample) and within a PCM
@@ -20,7 +21,8 @@
 
 #define MAX_FRAMES 400
 
-static SbcDec g_dec;
+static SbcDec g_dec, g_dec16;
+static uint32_t g_digest = 2166136261u;   // FNV-1a over every matrix output: SBC_WIDE must match
 static uint16_t g_q[16][2][8];
 static int32_t g_s[16][2][8];
 static void hook(uint8_t blk, uint8_t ch, uint8_t sb, uint16_t q, int32_t s) {
@@ -71,6 +73,8 @@ static double run_cfg(const SbcRefCfg *c, int frames, double *codec_snr, double 
     sbc_ref_enc_init(&e, c);
     sbc_ref_dec_init(&rd);
     sbc_dec_reset(&g_dec);
+    sbc_dec_reset(&g_dec16);
+    int bad16 = 0;
     Acc fx = { 0, 0, 0 }, cd = { 0, 0, 0 };
     uint8_t fr[SBC_FRAME_MAX + 8];
     for (int f = 0; f < frames; f++) {
@@ -110,7 +114,25 @@ static double run_cfg(const SbcRefCfg *c, int frames, double *codec_snr, double 
                 }
         CHECK(bad == 0, "parse mismatch %d in frame %d (cfg f%d b%d m%d a%d s%d bp%d)", bad, f, c->freq, B,
               c->mode, c->alloc, M, c->bitpool);
+        // The PCM16 path is the Q31 one rounded half up and saturated, mono doubled.
+        int16_t lr[2 * SBC_MAX_SB];
+        CHECK(sbc_dec_begin(&g_dec16, fr, (uint16_t)len) == len, "PCM16 decoder begin");
+        for (int b = 0; sbc_dec_block16(&g_dec16, lr); b++)
+            for (int i = 0; i < M; i++) {
+                const int32_t q[2] = { o0[f * spf + b * M + i], o1[f * spf + b * M + i] };
+                for (int ch = 0; ch < 2; ch++) {
+                    int32_t v = ((q[chs == 2 ? ch : 0] >> 15) + 1) >> 1;
+                    bad16 += lr[2 * i + ch] != (v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+                }
+            }
+        for (int i = 0; i < spf; i++)
+            for (int ch = 0; ch < chs; ch++) {
+                uint32_t v = (uint32_t)(ch ? o1 : o0)[f * spf + i];
+                for (int k = 0; k < 4; k++) g_digest = (g_digest ^ ((v >> (8 * k)) & 0xFFu)) * 16777619u;
+            }
     }
+    CHECK(bad16 == 0, "PCM16 path differs in %d samples (cfg f%d b%d m%d a%d s%d bp%d)", bad16, c->freq, B, c->mode,
+          c->alloc, M, c->bitpool);
     // Fixed against float on the PCM16 scale, after the first frame (both start from silence).
     for (int i = spf; i < n; i++)
         for (int ch = 0; ch < chs; ch++) {
@@ -171,6 +193,7 @@ static void matrix(void) {
                         }
     printf("matrix: %d configurations, worst fixed vs float %.1f dB, worst max error %.3f LSB16, best codec SNR %.1f dB\n",
            cfgs, worst_fx, worst_max, best_codec);
+    printf("matrix digest 0x%08X (SBC_WIDE %d)\n", g_digest, SBC_WIDE);
 }
 
 // The common phone stream: 44.1 kHz joint stereo, 8 subbands, 16 blocks, loudness, bitpool 53.
@@ -317,12 +340,19 @@ static int bench_header(const char *out) {
     uint8_t fr[FRAMES][119];
     sbc_dec_reset(&g_dec);
     uint32_t sum = 0;
-    for (int f = 0; f < FRAMES; f++) {
+    for (int f = 0; f < FRAMES; f++) {   // odd frames through the PCM16 path, as sbc_bench.c does
         int len = sbc_ref_encode(&e, pcm + f * 256, fr[f]);
         if (len != 119) return 1;
         int32_t o0[128], o1[128];
-        if (sbc_dec_frame(&g_dec, fr[f], 119, o0, o1) != 128) return 1;
-        for (int i = 0; i < 128; i++) sum += (uint32_t)o0[i] * 3u + (uint32_t)o1[i];
+        int16_t lr[16];
+        if (!(f & 1)) {
+            if (sbc_dec_frame(&g_dec, fr[f], 119, o0, o1) != 128) return 1;
+            for (int i = 0; i < 128; i++) sum += (uint32_t)o0[i] * 3u + (uint32_t)o1[i];
+            continue;
+        }
+        if (sbc_dec_begin(&g_dec, fr[f], 119) != 119) return 1;
+        while (sbc_dec_block16(&g_dec, lr))
+            for (int i = 0; i < 8; i++) sum += (uint32_t)(int32_t)lr[2 * i] * 3u + (uint32_t)(int32_t)lr[2 * i + 1];
     }
     FILE *f = fopen(out, "w");
     if (!f) return 1;
@@ -342,10 +372,48 @@ static int bench_header(const char *out) {
     return 0;
 }
 
+// Bench tone (DIAG.BT_INJECT): 24 frames that loop seamlessly, 70 cycles in 3,072 samples (1004.88 Hz)
+// at -6 dBFS on both channels. The encoder runs one lap first so the emitted lap starts warm.
+static int tone_header(const char *out) {
+    enum { FRAMES = 24, N = FRAMES * 128 };
+    SbcRefCfg c = { 2, 16, 3, 0, 8, 53 };
+    SbcRefEnc e;
+    sbc_ref_enc_init(&e, &c);
+    static int16_t pcm[N * 2];
+    for (int i = 0; i < N; i++) {
+        int16_t s = (int16_t)lround(0.5 * 32767.0 * sin(2 * M_PI * 70.0 * i / N));
+        pcm[2 * i] = pcm[2 * i + 1] = s;
+    }
+    uint8_t fr[FRAMES][119];
+    for (int lap = 0; lap < 2; lap++)
+        for (int f = 0; f < FRAMES; f++)
+            if (sbc_ref_encode(&e, pcm + f * 256, fr[f]) != 119) return 1;
+    FILE *f = fopen(out, "w");
+    if (!f) return 1;
+    fprintf(f, "// Generated by tools/sbc_test (sbc_test --tone-header): %d SBC frames that loop seamlessly,\n"
+               "// 70 cycles of 1004.88 Hz at -6 dBFS on both channels, 44.1 kHz joint stereo, bitpool 53. Do not edit.\n"
+               "#define SBC_TONE_FRAMES %d\n#define SBC_TONE_FRAME_LEN 119\n"
+               "static const uint8_t k_sbc_tone[SBC_TONE_FRAMES][SBC_TONE_FRAME_LEN] = {\n", FRAMES, FRAMES);
+    for (int k = 0; k < FRAMES; k++) {
+        fprintf(f, "    {");
+        for (int i = 0; i < 119; i++) fprintf(f, "%s0x%02X", i ? (i % 16 ? ", " : ",\n     ") : "", fr[k][i]);
+        fprintf(f, "},\n");
+    }
+    fprintf(f, "};\n");
+    fclose(f);
+    printf("tone header: %d frames\n", FRAMES);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     sbc_dec_test_hook = hook;
+    if (argc == 3 && !strcmp(argv[1], "--tone-header")) return tone_header(argv[2]);
     if (argc == 6 && !strcmp(argv[1], "--ffmpeg")) return ffmpeg_case(argv[2], argv[3], argv[4], atoi(argv[5]));
     if (argc == 3 && !strcmp(argv[1], "--bench-header")) return bench_header(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--digest")) {
+        matrix();
+        return test_summary("sbc_test --digest");
+    }
     matrix();
     phone_case();
     errors_and_fuzz(argc > 1 ? atoi(argv[1]) : 20000);

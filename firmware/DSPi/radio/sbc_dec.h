@@ -1,6 +1,6 @@
 /*
- * sbc_dec.h: SBC decoder (A2DP 1.3 appendix B), 32-bit fixed point with no 64-bit products, so
- * one implementation serves the RP2040 and the RP2350. SDK-free; decodes one block per call.
+ * sbc_dec.h: SBC decoder (A2DP 1.3 appendix B), 32-bit fixed point. SBC_WIDE (RP2350) uses
+ * 64-bit products with bit-identical output. SDK-free; decodes one block per call.
  * Design: current_architecture.md "Bluetooth audio"; plan: wifi_bluetooth/bluetooth_audio_subplan.md.
  */
 #ifndef SBC_DEC_H
@@ -8,6 +8,14 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#ifndef SBC_WIDE
+#if defined(PICO_RP2350) && PICO_RP2350
+#define SBC_WIDE 1
+#else
+#define SBC_WIDE 0
+#endif
+#endif
 
 #define SBC_SYNC          0x9Cu
 #define SBC_MAX_SB        8u
@@ -31,7 +39,7 @@ typedef struct {
 } SbcHdr;
 
 typedef struct {
-    int32_t  v[SBC_MAX_CH][10][2 * SBC_MAX_SB];   // synthesis history, 10 blocks per channel
+    int32_t  v[SBC_MAX_CH][SBC_MAX_SB][10];   // synthesis history: the M distinct matrixing values by slot
     uint8_t  head;        // history slot of the newest block
     SbcHdr   h;
     uint8_t  join;        // bit sb: subband sb is joint coded in this frame
@@ -40,6 +48,7 @@ typedef struct {
     uint8_t  sf[SBC_MAX_CH][SBC_MAX_SB];
     const uint8_t *p;     // frame being decoded; must stay valid until its last block
     uint16_t pos;         // bit position of the next audio sample
+    uint16_t blkbits;     // audio bits per block in this frame
 } SbcDec;
 
 // Parses and checks a frame header. Returns the frame length (bytes) or an SBC_E_* value.
@@ -52,6 +61,10 @@ int sbc_dec_begin(SbcDec *d, const uint8_t *p, uint16_t n);
 // Decodes the next block: h.subbands samples per channel into out0 and out1 (out1 unused for
 // mono), Q31 full scale. Returns false once every block of the frame is done.
 bool sbc_dec_block(SbcDec *d, int32_t *out0, int32_t *out1);
+// The same as M pairs (left, right) of PCM16, rounded half up and saturated; mono doubled.
+bool sbc_dec_block16(SbcDec *d, int16_t *lr);
+// Passes over the next block without synthesis (the history is left as it was). False at the end.
+bool sbc_dec_skip_block(SbcDec *d);
 // Whole frame. Returns samples per channel (blocks x subbands) or an SBC_E_* value.
 int sbc_dec_frame(SbcDec *d, const uint8_t *p, uint16_t n, int32_t *out0, int32_t *out1);
 

@@ -27,6 +27,10 @@
 #define INPUT_ARENA_ALIGN        4096u
 #define INPUT_ARENA_I2S_PAIRS    1u
 #define INPUT_ARENA_I2S_WORDS    1024u
+#if defined(DSPI_RADIO)
+// Radio builds: one more alignment step for the Bluetooth playout ring (200 ms) and the AirPlay ring.
+#define INPUT_ARENA_WIRELESS_BYTES 16384u
+#endif
 #endif
 #define INPUT_ARENA_SPDIF_WORDS  3072u
 #if PICO_RP2350
@@ -67,9 +71,15 @@ typedef union {
     uint32_t i2s_ring[INPUT_ARENA_I2S_PAIRS][INPUT_ARENA_I2S_WORDS];
     InputArenaSpdif spdif;
     usb_audio_slot_t usb_slots[USB_RING_SLOTS];
+#ifdef INPUT_ARENA_WIRELESS_BYTES
+    uint8_t wireless[INPUT_ARENA_WIRELESS_BYTES];   // sizes the arena only; the leases index it by offset
+#endif
 } __attribute__((aligned(INPUT_ARENA_ALIGN))) InputCaptureArena;
 _Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= sizeof(InputArenaSpdif),
                "USB ring slots must not grow the arena");
+#ifdef INPUT_ARENA_WIRELESS_BYTES
+_Static_assert(sizeof(InputCaptureArena) == INPUT_ARENA_WIRELESS_BYTES, "radio arena size");
+#endif
 
 extern InputCaptureArena input_capture_arena;
 
@@ -79,6 +89,7 @@ typedef enum {
     INPUT_ARENA_I2S,
     INPUT_ARENA_ADAT,
     INPUT_ARENA_USB,
+    INPUT_ARENA_WIRELESS,   // Bluetooth playout (bt_audio.c) while Bluetooth is the input
 } InputArenaOwner;
 
 // Claim panics unless the arena is free or already held by the same owner:

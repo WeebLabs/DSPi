@@ -33,7 +33,7 @@ static uint16_t pport = 49152;
 static uint32_t now_us = 1000;
 static int kicks;
 // The shared region: RSA scratch, then the ring. RP2040 gets 4,064 B, RP2350 20,448 B.
-#define U_RP2040 4080u   // ring bytes on target (ApLease 4,112 B)
+#define U_RP2040 8176u   // ring bytes on target (radio arena 16,384 B, ApLease 4,112 B)
 #define U_RP2350 20464u
 static _Alignas(8) uint8_t ubuf[U_RP2350];
 static uint16_t ucap = U_RP2040;
@@ -830,7 +830,7 @@ static void test_stream_stall(void) {
     sc_reset(1000, 6000000u);
     for (int i = 300; i < 425; i++) sc.arr[i] = pkt_us(425);
     stream_run();
-    CHECK(S5(AP_S_MISSED) >= 120 && S5(AP_S_UNDERRUNS) == 1 && S5(AP_S_PLAYED) + S5(AP_S_MISSED) == 1000,
+    CHECK(S5(AP_S_MISSED) >= 110 && S5(AP_S_UNDERRUNS) == 1 && S5(AP_S_PLAYED) + S5(AP_S_MISSED) == 1000,
           "RP2040 stall: missed %u, overflow %u", S5(AP_S_MISSED), S5(AP_S_OVERFLOW));
 }
 

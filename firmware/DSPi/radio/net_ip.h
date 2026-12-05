@@ -91,6 +91,8 @@ typedef struct {
     uint16_t mdns_worst, mdns_len, tcp_worst, tcp_len, ap_udp_worst, ap_tx_worst;
     int32_t  pm;                                // WLC_GET_PM: 0 off, 1 PM1, 2 PM2
     uint16_t ap_play_worst, mdns_last;
+    int32_t  btc;                               // btc_mode read back with pm (Bluetooth coexistence)
+    int16_t  btc_set;                           // btc_mode to write before the reads, -1 none
 } NetBigProf;
 extern NetBigProf net_big_prof;
 #endif

@@ -31,6 +31,8 @@ RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
 # Raise deliberately and record the measured numbers in current_architecture.md
 # "Memory Layout" (history of every raise is there).
 DATA_BUDGET = {"rp2040": 82128, "rp2350": 118448}
+# Radio builds only: the SBC decoder's RAM set, exactly its measured .data cost.
+RADIO_DATA_EXTRA = {"rp2040": 2784, "rp2350": 1360}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {
@@ -618,7 +620,7 @@ def check_elf(elf, baseline):
     else:
         lines.append("  baseline unavailable for platform %s" % platform)
 
-    budget = DATA_BUDGET[platform]
+    budget = DATA_BUDGET[platform] + (RADIO_DATA_EXTRA[platform] if radio else 0)
     if data > budget:
         lines.append("  FAIL  .data %d exceeds budget %d" % (data, budget))
         fails += 1

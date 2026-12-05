@@ -122,3 +122,132 @@ The arena lease and its synchronous end in `input_arena_claim()` (`airplay_arena
 - **SBC accuracy:** within 97.4 dB of a float decoder over 736 configs, at most 1 LSB16; about 80 dB against ffmpeg's s16 decoder [M, host].
 - **On the board:** host READY with scan 3 written, 9 commands, none failed; steady poll peak 158 µs (93 µs before); 45 s USB loopback with zero residual [M].
 - **Open:** during `radio_status.py --restart 3 --bt` the board stopped answering vendor requests on EP0. Not yet explained; it must be found before stage 5. Pairing and streaming from a phone are not yet measured.
+
+## 11. Fixes before stage 5
+
+*Added 2026-12-04.*
+
+- **Lateness statistics:** media time now counts SBC samples, not RTP time, and the arrival line follows the earliest arrival of the last two 1 s windows with slew limits (+200, -1,000 ppm). A start burst no longer drags the line down; the iPhone figure of 4,999 ms came from that. Host test `burst_then_steady` in `bt_host_test.c`: worst 102 ms against a 90 ms stall, the 150 and 300 ms rows never miss [M, host].
+- **Step time:** the HCI link does one bus step per pass, and the decode proof runs only in a pass without bus traffic. Idle poll peak with the host READY: 156 µs [M]. The streaming peak (435 µs before) is not yet measured: it needs the phone.
+- **SBC speed:** fast DCT matrixing, half-size history and a two-product Q17 window: 372 µs per frame against 762 µs on the same board (12.8 % of one RP2040 core), 101.3 dB against float [M]. The decoder shrank from 1,336 to 696 B, so the RP2040 lease is 6,632 B with 1,560 B spare [S].
+- **EP0 wedge:** still open. The bench build counts SETUPs at the IRQ and EP0 STALLs (`DIAG.USB_EP0_STATE` 0xF07D, readable over UDP); one reproduction without a phone did not wedge [M].
+
+## 12. Playback design: Bluetooth as an input source
+
+*Added 2026-12-04, before the stage 5 code.*
+
+**The source it mirrors: S/PDIF input.** Bluetooth is a non-USB source with its own sample clock that the board tracks by trimming the system PLL. S/PDIF input is the one existing source of that kind on both platforms (ADAT slave mode is RP2350 only, I2S slave mode adds a receiver restart Bluetooth does not need). So Bluetooth takes S/PDIF's place in every handshake: "locked" is "a stream is playing from a prefilled ring", "signal loss" is "the phone suspended, closed or dropped the link and the ring has drained". Lock runs S/PDIF's drain, prefill and synchronized start; loss runs S/PDIF's `prepare_pipeline_reset()`. Where S/PDIF suspends its receiver (flash, type switch, preset load) Bluetooth has no receiver to stop and relies on the same lock handshake to restart the outputs.
+
+**Two things S/PDIF does not have.** Bluetooth audio arrives in bursts, so it cannot be pushed into the pipeline as it arrives. It is pulled, like the signal generator's pump: a delivery tops slot 0's ring up to its target from decoded PCM. The clock servo therefore steers on the Bluetooth ring's fill, not on the output ring's. And a short gap in arrivals (an underrun) plays faded silence through the normal delivery, so every slot keeps receiving the same blocks and nothing is reset.
+
+| Site (`main.c` unless named) | S/PDIF does | Bluetooth does |
+|---|---|---|
+| `stop_foreign_input_receivers()` | stops RX when not kept | ends playout and releases the arena when not kept |
+| Switch handler, leaving the source | `spdif_input_stop()`, `perform_rate_change()` to the next source's rate (defer for I2S, ADAT, S/PDIF) | same, with `bt_audio_deselect()` in place of the stop (trim back to nominal) |
+| Switch handler, entering | `spdif_input_start()`, outputs stay muted until lock | `bt_audio_select()` (claims the arena), muted until a stream plays |
+| Boot branch (`core0_init`) | start RX after `prepare_pipeline_reset()` | none: only the switch handler writes the source, and the radio starts later |
+| Lock branch (`input_service_handshakes`) | locked, mute held, hold elapsed, seed ready: rate check, drain, seed VCXO, prefill | playing, same gates: rate check, drain, seed VCXO from the estimator, prefill |
+| Prefill completion | slot 0 at target: `enable_outputs_in_sync()`, release DAC mute | same |
+| Loss branch | RELOCKING: `prepare_pipeline_reset()` | not playing (suspend drained, close, link loss): `prepare_pipeline_reset()` |
+| Delivery (`pipeline_service_producer`) | `spdif_input_poll()` pushes what arrived | `bt_audio_deliver()` pulls up to the slot 0 target |
+| Servo (`input_service_servos`) | `input_servo_apply(rate, slot 0)` while unmuted | `input_servo_apply(rate from ring fill, no output slot)` while unmuted |
+| `perform_rate_change()` skip of `complete_pipeline_reset()` | while `spdif_prefilling` | while `bt_prefilling` too |
+| Deferred rate change handler | `defer` false | `defer` false (S/PDIF's value) |
+| `complete_pipeline_reset()` Phase 4 | mute release deferred to the lock handshake | same (added to the guard) |
+| `pipeline_producer_is_streaming()` | locked | playing |
+| `prepare_flash_write_operation()` | RX suspended for the blackout | nothing to suspend (radio is quiesced by the flash primitives) |
+| `complete_flash_write_operation_full()` | no reset, lock handshake restarts | same |
+| Preset load, bulk apply, no output change | no reset, lock handshake restarts | same |
+| Factory reset, type switch, pin change | `complete_pipeline_reset()`, RX restarted, relock | `complete_pipeline_reset()`, then the lock handshake (still playing) |
+| Pin hot-swap, I2S and ADAT restarts, clock-mode flips | S/PDIF or source-specific | not applicable |
+| `decode_floor_service()` | S/PDIF only | not applicable |
+| `apply_mck_policy()`, LG Sound Sync, IEC 61937 service | I2S / S/PDIF only | not applicable |
+| `siggen_pump()` (`audio_pipeline.c`) | refuses while locked | refuses while playing |
+| `active_input_channel_count()` | 2 (or 6 decoded) | 2 |
+| Default channel names (`usb_audio.c`) | "SPDIF L/R" | "BT L/R" |
+| `output_latency.c` stream-only options | allowed | barred (pulled, like USB) |
+| `usb_audio.c` host volume, mute, feedback, ring gates | "not USB" | "not USB" (unchanged) |
+| `vc_page_input.c` `INPUT.SOURCE` SET | valid, selectable | valid and selectable in radio builds while `RADIO.BT_CONFIG` is on |
+| `INPUT.STATUS` | measured S/PDIF rate, trim | rate 0 (field means S/PDIF), trim |
+| `vc_core.c` source address check, source names | 0..6 | 0..7 in radio builds (name slot 7 already exists) |
+| Pin layer (`vc_pins.c`), Control Surfaces source noun | pins per block | no pins; the CS noun keeps 0..6 (Bluetooth not selectable from a control) |
+| `RADIO.BT_CONFIG` off | n/a | refused while Bluetooth is the source or queued (as an input block switch) |
+
+**Memory.** The Bluetooth host's lease moves to the tail of the arena. While Bluetooth is the selected input it owns the arena (`INPUT_ARENA_WIRELESS`), so the span below the lease holds the playout state, decoder, PCM staging and the frame ring. The 8,192 B limit existed only so the lease could live beside the RP2040 I2S ring and the USB slots of a running input; once Bluetooth is selected no other receiver runs and `input_arena_claim()` panics on any other owner, so the whole arena is usable. Another source's switch first deselects Bluetooth (`stop_foreign_input_receivers()`) and only then claims.
+
+**Arrivals.** iPhones send about 400 ms of audio at stream start. The ring does not drop it: when the ring cannot take a whole record, the link stops reading the controller's ring (the controller holds data over the air, decision B5), for at most 200 ms at a time. The servo then slowly drains the phone's backlog toward its setpoint.
+
+## 13. Results of stage 5
+
+*Added 2026-12-04.*
+
+**What landed.** Bluetooth is input source 7 in radio builds, wired at every site in the table of section 12. The playout (`radio/bt_play.c`) keeps whole SBC frames in the arena, decodes a block at a time into a 128-frame PCM16 stage and hands the pipeline exactly what it pulls. The clock follows the phone through the input servo and the system PLL. Detail and the per-event alignment table: "Bluetooth playout (stage 5)" in `current_architecture.md`.
+
+**Where the build differs from section 12.**
+
+- Start bursts and backlogs are not held back in the controller. The link keeps reading, and fill beyond the depth is cut at the next pull: fade out over 64 samples, drop the oldest frames down to the depth, fade back in. Holding data in the controller would have left the latency at whatever the phone's burst made it, and the slow drain would have needed the servo to run hundreds of ppm off for seconds.
+- A boot branch exists after all. A stored source of 7 at boot runs `prepare_pipeline_reset()` and `bt_audio_select()`, so the lock handshake starts the outputs once a stream plays.
+- The sink offers 44.1 and 48 kHz only. 16 and 32 kHz configurations are refused, since the output path has no such rates.
+- Every gap (underrun, cut, stream start) resets the decoder's synthesis history. Without it the first frame after a gap spliced onto stale filter state, which the host tests caught as a step of up to 3,349 against a tone slope of 2,343.
+
+**Depth.** 92 ms at 44.1 kHz and 82 ms at 48 kHz on RP2040 (46 frames of bitpool 53), 150 ms on RP2350 (215 frames).
+
+**Measured** with the bench injector on the Pico W: clean 60 s captures at both rates, faded underruns at 250 ms stalls, decode and delivery 25 to 27 % of core 0, worst delivery about 0.7 ms. Not measured: a real phone, RP2350, the wire-capture rig.
+
+## 14. Playout with a real iPhone
+
+*Added 2026-12-04.*
+
+**What the phone showed.** On the Pico W the iPhone stream dropped out about 57 times per 10 s. The main loop fell from about 28,600 passes/s (USB) to 3,600 to 4,200, decode and delivery took 27 % of core 0, the worst decode step was 159 µs and the worst delivery 687 µs. The clock estimator used no windows at all, so the trim stayed at 0. Over 1,276 packets the arrival gaps were 565 under 10 ms, 192 under 20, 328 under 50, 175 under 100 and 16 under 200, longest 123.5 ms. The phone sends 8-frame packets and opens the link every 10 to 80 ms, or 115 to 140 ms one time in ten, then sends every queued packet about 3 ms apart. Replaying that history against ideal playouts gives about 20 underruns per 10 s at 100 ms and 0.23 at 150 ms.
+
+**Causes.**
+
+- Decode ran inside the wireless poll, which forced a radio poll every pass while playing, and delivery decoded inline whenever the 128-sample stage ran dry. One delivery could hold several cold-flash blocks, hence 687 µs.
+- The depth (ring less 40 ms, 92 ms) plus a trim to it on every start burst left an effective lateness tolerance of about 69 ms against a phone whose gaps reach 140 ms.
+- The underrun fade discarded the queued samples without accounting for them, so the line moved with every underrun, and every underrun spoiled the estimator window it fell in. With 5 underruns a second no window ever survived.
+
+**Fixes.**
+
+- Decode runs ahead of delivery in `decode_ahead()`, in slices of up to 80 µs (one SBC block or one frame begin per step, each predicted from the last). Delivery is a copy. When the stage is short, delivery waits while slot 0 still holds a block and decodes inline only when the output would starve. The radio is polled at its normal cadence again.
+- Whole skipped blocks after an underrun go through `sbc_dec_skip_block()` (bit allocation only, no synthesis).
+- Depth comes from the ring and the packet size: top is the ring less 2 frames, capped at 150 ms plus a packet; depth is top less one packet; a trim only above top plus 2 frames. RP2040 plays at 104 ms with the phone's packets.
+- `debt` is signed. The discarded queue becomes a credit, so an underrun never moves the line, and play resumes as soon as the debt is paid. Underruns no longer spoil estimator windows; only cuts, refills and overflows do.
+- The bench injector gained the phone's pattern (`DIAG.BT_INJECT` modes 3 and 4) and the host test gained the same model.
+
+**Results, phone-pattern injector, 30 s.** 14,300 to 14,600 passes/s (idle with Bluetooth selected 27,250), decode and delivery 25 %, 1.9 steps per slice, 4.6 % of slices over 100 µs, worst slice 207 µs (a single cold step), worst delivery 514 µs from 8 to 13 inline decodes per 30 s, about 13 underruns per 10 s, estimator 34 of 37 windows used. The SBC decode itself costs 389 µs per frame on this part with blocks up to 133 µs cold, so 100 µs slices cannot be guaranteed from flash.
+
+**Host model, phone pattern, 600 s.** Old playout at 92 ms: 19 underruns per 10 s, 6.7 % silence, trim stuck at 0. New playout on the RP2040 ring (104 ms): 18 to 21 per 10 s, 2 to 3 % silence, trim within 1 ppm. New playout with a 150 ms ring: 0.
+
+**Depth on RP2040.** 104 ms is not enough for an iPhone; about 150 ms is. Options, with the 5,712 B ring:
+
+| Option | Frame | Depth at 44.1 kHz | Bit rate |
+|---|---|---|---|
+| Bitpool 53 (now) | 119 B | 104 ms | 328 kbps |
+| Max bitpool 45 | 103 B | about 122 ms | 285 kbps |
+| Max bitpool 41 | 95 B | about 133 ms | 262 kbps |
+| Max bitpool 37 | 87 B | about 145 ms | 242 kbps |
+| Max bitpool 35 | 83 B | about 154 ms | 229 kbps (A2DP middle quality) |
+
+A fixed-stride ring without length headers and wrap waste gains about 2 frames; dropping the 224 B current-frame copy about 1.9 more; together about 116 ms at bitpool 53. 150 ms at bitpool 53 needs about 1.9 KB more arena (1.4 KB with both format changes), about 25 ms per extra KB. None of these is implemented.
+
+**Coexistence.** The CYW43439 reads back `btc_mode` 1 (from its NVRAM) and Wi-Fi power save PM0. `DIAG.RADIO_PATH_PROF` can now read and write `btc_mode` (`radio_status.py --btc-mode N`). The effect of a change on a phone stream is unmeasured, so nothing is changed.
+
+**RAM-pinned callers.** The producer and deselect branches go through one flash helper, `bt_input_hook()`, so they share one veneer: `.data` -48 B on RP2040, -16 B on RP2350. `siggen_pump()` keeps its inline flag load because it runs every pass.
+
+## 15. Faster SBC decode and its RAM set
+
+*Added 2026-12-05.*
+
+**What landed.** The decoder was rewritten for the M0+ (3 fractional bits, an 8-bit history split so each window tap stays in 32 bits, single-product dequantisation, a rounding `mul16()`), with Thumb-1 kernels for the two-channel window, the 8-point DCT and the unpack in `radio/sbc_dec_m0.S`, and a PCM16 output path the playout stores straight into its stage. A measured 2,784 B RAM set (`RADIO_SBC_RAM()`) holds the kernels, the frame begin and bit allocation and four small tables; radio builds get that much more `.data` budget. Decode slices are 60 µs. Detail, tables and the placement trade-off: "SBC decoder speed and RAM placement" in `current_architecture.md`.
+
+**Results (Pico W).** Bench 208 to 210 µs per frame (369 before), 7.2 % of one core. Phone-pattern injector: decode and delivery 17 to 19 % of core 0 (25 % before), worst decode slice 97 to 108 µs with at most one slice over 100 µs per run, worst delivery 93 µs in steady running, no inline decode after stream start, worst radio poll 245 to 272 µs. Accuracy 97.4 dB against float, at most 1.0 LSB16.
+
+**Still open.** The phone-pattern injector underruns about 16 times per 10 s on RP2040 before and after this work: the depth (section 14) is the limit, not the decoder. Not measured: a real phone with the new decoder, RP2350.
+
+## 16. A bigger arena for 200 ms on RP2040
+
+*Added 2026-12-05.*
+
+**What landed.** RP2040 radio builds grow the input capture arena by one 4,096 B alignment step, 12,288 to 16,384 B, and `BT_PLAY_DEPTH_MS` rises from 150 to 200. The RP2040 ring becomes 9,808 B (80 frames), so the depth is 200 ms at 44.1 kHz and 186 ms at 48 kHz, where the ring is the limit. RP2350 keeps its arena and plays at 200 ms. The AirPlay jitter ring grows with it (8,176 B, default latency 63 ms). Plain builds are byte-identical. None of the buffer trims or ring-format changes in the RAM survey were made. Detail: "Input Capture Arena" and "Bluetooth playout" in `current_architecture.md`.
+
+**Results (Pico W) [M].** `.bss` +4,096 B in every RP2040 radio build, `.data` unchanged, free RAM 80,268 B in `build-rp2040-radio`. Phone-pattern injector, 60 s per mode: 0 underruns in modes 3 and 4, against 94 and 115 (15.7 and 19.2 per 10 s) at 104 and 96 ms on the previous build. Not measured: a real phone at 200 ms.

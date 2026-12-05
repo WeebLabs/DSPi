@@ -41,11 +41,13 @@ static void bond_new(void *ctx, const uint8_t a[6], const uint8_t key[16], uint8
     g_bonds_new++;
 }
 static void name(char out[32]) { strcpy(out, "DSPi Test"); }
-static void media_frame(void *ctx, const uint8_t *f, uint16_t n) {
+static int g_media_pkts;
+static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
     (void)ctx;
-    memcpy(g_frame, f, n);
-    g_frame_len = n;
-    g_frames_seen++;
+    memcpy(g_frame, f, flen);
+    g_frame_len = flen;
+    g_frames_seen += cnt;
+    g_media_pkts++;
 }
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -357,13 +359,49 @@ static void media_packet(uint16_t lcid, int frames, uint16_t frag) {
     g_ts += 128u * (uint32_t)frames;
 }
 
+// An iPhone-like start: 400 ms of audio in a 25 ms burst, then a packet each 20.3 ms with up to 25 ms of
+// jitter and RTP time in units unrelated to samples. Only a 90 ms stall and the jitter should count.
+static void burst_then_steady(uint16_t sig, uint16_t med, const uint8_t *seid) {
+    CHECK(av(sig, 0x09, seid, 1) == 2, "suspend before the burst run");
+    CHECK(av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING, "streaming again");
+    memset(&g_h.ms, 0, sizeof g_h.ms);
+    uint32_t t0 = g_now + 1000u, prev = 0, ts = 77;
+    for (int i = 0; i < 1000; i++) {
+        uint32_t t;
+        if (i < 20) {
+            t = t0 + (uint32_t)i * 1250u;
+        } else {
+            uint32_t due = t0 + 400000u + (uint32_t)(i - 20) * 20317u;
+            t = due + (uint32_t)((i * 7919) % 26) * 1000u + (i == 500 ? 90000u : 0u);
+        }
+        if (t < prev + 300u) t = prev + 300u;
+        prev = t;
+        g_now = t;
+        g_ts = ts;
+        media_packet(med, 7, 679);
+        ts += 7;   // one tick per SBC frame, as some senders count
+    }
+    const BtMediaStats *m = &g_h.ms;
+    CHECK(m->packets == 1000 && m->frame_errs == 0, "burst run counted (%u)", m->packets);
+    CHECK(m->worst_late_us >= 85000u && m->worst_late_us <= 115000u, "burst run worst lateness %u us", m->worst_late_us);
+    CHECK(m->hyp_ev[1] == 1 && m->hyp_miss[1] <= 4, "40 ms: only the stall (%u in %u runs)", m->hyp_miss[1], m->hyp_ev[1]);
+    CHECK(m->hyp_ev[2] == 1 && m->hyp_miss[4] == 0 && m->hyp_miss[6] == 0,
+          "60 ms late once, 150 and 300 ms never (%u %u %u)", m->hyp_ev[2], m->hyp_miss[4], m->hyp_miss[6]);
+    uint32_t late26 = 0;
+    for (unsigned i = 0; i < BT_HYP; i++) late26 += m->hyp_miss[i];
+    CHECK(m->hyp_miss[0] >= 120u && m->hyp_miss[0] <= 200u, "20 ms: the 21 to 25 ms jitter, about 5 in 26 (%u late)", m->hyp_miss[0]);
+    CHECK(m->rtp_q8 == 2u, "RTP ticks per sample seen as 7/896 (Q8 %u)", m->rtp_q8);
+    printf("burst run: worst %u us, late at 20/40/60/100/150 ms: %u %u %u %u %u, total %u\n", m->worst_late_us,
+           m->hyp_miss[0], m->hyp_miss[1], m->hyp_miss[2], m->hyp_miss[3], m->hyp_miss[4], late26);
+}
+
 static void avdtp_tests(void) {
     uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 672);
     CHECK(sig != 0 && g_h.av.sig, "AVDTP signalling channel open");
     CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu[2] == 0x04 && g_pdu[3] == 0x08, "discover: SEID 1, audio sink");
     uint8_t seid[1] = { 1 << 2 };
-    CHECK(av(sig, 0x02, seid, 1) == 2 && g_pdu_n == 12 && g_pdu[4] == 7 && g_pdu[8] == 0xFF && g_pdu[11] == 53,
-          "capabilities: SBC, bitpool up to 53");
+    CHECK(av(sig, 0x02, seid, 1) == 2 && g_pdu_n == 12 && g_pdu[4] == 7 && g_pdu[8] == 0x3F && g_pdu[11] == 53,
+          "capabilities: SBC at 44.1 and 48 kHz, bitpool up to 53");
     uint8_t bad[1] = { 5 << 2 };
     CHECK(av(sig, 0x02, bad, 1) == 3 && g_pdu[2] == 0x12, "bad SEID rejected");
     CHECK(av(sig, 0x06, seid, 1) == 3, "open before configuration rejected");
@@ -374,6 +412,9 @@ static void avdtp_tests(void) {
     cfg[11] = 64;
     CHECK(av(sig, 0x03, cfg, 12) == 3, "bitpool 64 rejected");
     cfg[11] = 53;
+    cfg[8] = 0x41;   // 32 kHz: not offered
+    CHECK(av(sig, 0x03, cfg, 12) == 3 && g_pdu[3] == 0x29, "32 kHz rejected");
+    cfg[8] = 0x21;
     CHECK(av(sig, 0x03, cfg, 12) == 2 && g_h.av.state == BT_AV_CONFIGURED, "configured");
     CHECK(av(sig, 0x03, cfg, 12) == 3 && g_pdu[3] == 0x13, "second configuration: in use");
     CHECK(av(sig, 0x04, seid, 1) == 2 && g_pdu[8] == 0x21 && g_pdu[9] == 0x15, "get configuration");
@@ -407,10 +448,14 @@ static void avdtp_tests(void) {
     CHECK(m->hyp_ev[0] == 1 && m->hyp_ev[2] == 1 && m->hist[3] == 1 && m->hist[0] == 3 && m->hist[1] + m->hist[2] == 195,
           "gap histogram %u %u %u %u", m->hist[0], m->hist[1], m->hist[2], m->hist[3]);
     CHECK(m->last_hdr[0] == 0xBD && m->last_hdr[1] == 53, "SBC header seen: 0x%02X bitpool %u", m->last_hdr[0], m->last_hdr[1]);
-    CHECK(g_frames_seen >= 4 && g_frames_seen <= 5 && g_frame_len == 119, "decode proof once a second (%d)", g_frames_seen);
+    CHECK(g_media_pkts == 200 && g_frames_seen == 1400 && g_frame_len == 119, "every packet to playout (%d packets, %d frames)",
+          g_media_pkts, g_frames_seen);
     static SbcDec dec;
     int32_t o0[128], o1[128];
-    CHECK(sbc_dec_frame(&dec, g_frame, g_frame_len, o0, o1) == 128, "proof frame decodes");
+    CHECK(sbc_dec_frame(&dec, g_frame, g_frame_len, o0, o1) == 128, "handed frames decode");
+    g_seq--;   // the last packet again: a duplicate never reaches playout
+    media_packet(med, 7, 679);
+    CHECK(m->reorder == 1 && g_media_pkts == 200, "duplicate dropped (%u)", m->reorder);
     // A broken payload: frame count that does not match the bytes.
     uint8_t junk[40] = { 0x80, 96, 0, 0 };
     junk[12] = 3;
@@ -419,6 +464,7 @@ static void avdtp_tests(void) {
     junk[3] = (uint8_t)g_seq++;
     phone_pdu(med, junk, sizeof junk, 1021);
     CHECK(m->frame_errs == 1, "bad payload counted");
+    burst_then_steady(sig, med, seid);
     CHECK(av(sig, 0x09, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "suspend");
     CHECK(av(sig, 0x08, seid, 1) == 2 && g_h.av.state == BT_AV_IDLE, "close");
     uint8_t dr[4];
@@ -646,7 +692,7 @@ static void empty_name(void) {
 }
 
 int main(int argc, char **argv) {
-    BtHostOps ops = { bond_find, bond_new, name, media_frame, NULL, 0xFEAA, 0x0110 };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110 };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.acl_credits == 3, "ACL credits capped at three");
     config_script();

@@ -1,0 +1,437 @@
+/*
+ * bt_play.c: see bt_play.h. Timing rules: a frame is late while silence already played covers it, so
+ * an underrun keeps the playout level; only a trim or a refill moves it (sub-plan section 14).
+ */
+#include "bt_play.h"
+
+#include <stddef.h>
+#include <string.h>
+
+#define WIN_US      1000000u
+#define SKIP_WINS   2u
+#define REF_WINS    3u
+#define FILL_ALPHA  0.125f
+#define KP          16.0f      // ppm per ms of fill error
+#define KI          0.1f       // ppm per ms per second
+
+static uint32_t ms_to_smp(const BtPlay *p, uint32_t ms) { return (uint32_t)((uint64_t)ms * p->rate / 1000u); }
+
+bool bt_play_init(BtPlay *p, uint8_t *ring, uint32_t len) {
+    if (len < 16u * (BT_PLAY_FRAME_MAX + 2u)) return false;
+    memset(p, 0, sizeof *p);
+    p->ring = ring;
+    p->cap = (uint16_t)(len > 0xFFF0u ? 0xFFF0u : len);
+    return true;
+}
+
+static void ring_clear(BtPlay *p) { p->head = p->tail = p->used = p->frames = 0; }
+
+// The synthesis history goes too: frames after a gap would otherwise splice onto stale filter state.
+static void stage_clear(BtPlay *p) {
+    p->srd = p->swr = 0;
+    p->cur_busy = false;
+    p->fade_in = BT_PLAY_FADE;
+    p->fade_pos = 0;
+    sbc_dec_reset(&p->dec);
+}
+
+uint16_t bt_play_capacity_frames(const BtPlay *p, uint16_t flen) {
+    uint32_t c = p->cap / (flen + 2u);
+    return (uint16_t)(c ? c - 1u : 0u);   // one record lost to a wrap at worst
+}
+
+uint32_t bt_play_fill_samples(const BtPlay *p) {
+    uint32_t cur = p->cur_busy ? (uint32_t)(p->dec.h.blocks - p->dec.block) * p->sub : 0u;
+    return (uint32_t)p->frames * p->spf + bt_play_stage_count(p) + cur;
+}
+
+void bt_play_start(BtPlay *p, uint32_t rate, uint16_t spf, uint32_t now_us) {
+    ring_clear(p);
+    stage_clear(p);
+    p->rate = rate ? rate : 44100u;
+    p->spf = spf ? spf : 128u;
+    p->depth = p->top = p->pkt = 0;   // set by the first packet
+    p->flen = 0;
+    p->debt = 0;
+    p->skip = 0;
+    p->ending = p->cut = false;
+    p->state = BT_PLAY_FILL;
+    p->win_t = now_us;
+    p->win_max = 0;
+    p->win_any = false;
+    p->win_bad = false;
+    p->win_skip = SKIP_WINS;
+    p->ref_n = 0;
+    p->st.fill_min = 0xFFFFu;
+    p->st.fill_max = 0;
+}
+
+void bt_play_end(BtPlay *p) {
+    if (p->state == BT_PLAY_FILL || p->state == BT_PLAY_REFILL || p->state == BT_PLAY_UNDER) bt_play_stop(p);
+    else if (p->state != BT_PLAY_IDLE) p->ending = true;
+}
+
+void bt_play_stop(BtPlay *p) {
+    ring_clear(p);
+    stage_clear(p);
+    p->state = BT_PLAY_IDLE;
+    p->ending = p->cut = false;
+}
+
+void bt_play_forget_trim(BtPlay *p) { p->integ = p->ppm = 0.0f; }
+
+// ---- frame ring ----
+
+static bool ring_put(BtPlay *p, const uint8_t *f, uint16_t n) {
+    uint16_t need = (uint16_t)(n + 2u);
+    if (!p->used) p->head = p->tail = 0;
+    if (!p->used || p->tail > p->head) {
+        if ((uint32_t)p->cap - p->tail < need) {
+            uint16_t waste = (uint16_t)(p->cap - p->tail);
+            if (p->head < need) return false;
+            if (waste >= 2u) p->ring[p->tail] = p->ring[p->tail + 1u] = 0;
+            p->used = (uint16_t)(p->used + waste);
+            p->tail = 0;
+        }
+    } else if ((uint32_t)p->head - p->tail < need) {
+        return false;
+    }
+    p->ring[p->tail] = (uint8_t)n;
+    p->ring[p->tail + 1u] = (uint8_t)(n >> 8);
+    memcpy(p->ring + p->tail + 2u, f, n);
+    p->tail = (uint16_t)(p->tail + need);
+    if (p->tail == p->cap) p->tail = 0;
+    p->used = (uint16_t)(p->used + need);
+    p->frames++;
+    return true;
+}
+
+// The oldest record, or NULL. ring_pop() releases it.
+static const uint8_t *ring_peek(BtPlay *p, uint16_t *n) {
+    if (!p->frames) return NULL;
+    for (int i = 0; i < 2; i++) {
+        uint16_t left = (uint16_t)(p->cap - p->head);
+        uint16_t len = left >= 2u ? (uint16_t)(p->ring[p->head] | p->ring[p->head + 1u] << 8) : 0u;
+        if (len) {
+            *n = len;
+            return p->ring + p->head + 2u;
+        }
+        p->used = (uint16_t)(p->used - left);
+        p->head = 0;
+    }
+    return NULL;   // unreachable while the ring is consistent
+}
+
+static void ring_pop(BtPlay *p, uint16_t n) {
+    p->head = (uint16_t)(p->head + n + 2u);
+    if (p->head == p->cap) p->head = 0;
+    p->used = (uint16_t)(p->used - n - 2u);
+    p->frames--;
+    if (!p->frames) ring_clear(p);
+}
+
+static void drop_oldest(BtPlay *p) {
+    uint16_t n;
+    if (ring_peek(p, &n)) ring_pop(p, n);
+}
+
+// The deepest playout the ring holds with BT_PLAY_TOP_ROOM frames to spare, at most
+// BT_PLAY_DEPTH_MS of lateness. A packet on time lands at top; one later than depth underruns.
+static void set_levels(BtPlay *p, uint16_t flen, uint8_t cnt) {
+    p->flen = flen;
+    p->pkt = (uint32_t)cnt * p->spf;
+    uint32_t capf = bt_play_capacity_frames(p, flen);
+    uint32_t top = capf > BT_PLAY_TOP_ROOM ? (capf - BT_PLAY_TOP_ROOM) * p->spf : p->spf;
+    uint32_t ceil = ms_to_smp(p, BT_PLAY_DEPTH_MS) + p->pkt;
+    p->top = top < ceil ? top : ceil;
+    p->depth = p->top > 2u * p->pkt ? p->top - p->pkt : p->top / 2u;
+}
+
+static void rebase(BtPlay *p) {   // the playout level moved: measure the reference again, keep the trim
+    p->win_skip = SKIP_WINS;
+    p->ref_n = 0;
+    p->win_bad = true;
+}
+
+// Frames whose time already went by in silence are late: the oldest go first.
+static void pay_debt(BtPlay *p) {
+    while (p->state == BT_PLAY_UNDER && p->debt >= (int32_t)p->spf && p->frames) {
+        drop_oldest(p);
+        p->debt -= (int32_t)p->spf;
+        p->st.late++;
+    }
+}
+
+static uint32_t queued_smp(const BtPlay *p) {
+    uint32_t q = bt_play_fill_samples(p);
+    return q > p->skip ? q - p->skip : 0u;
+}
+
+// Trim to top while playing: the stage's next samples fade out in place, the rest of the stage and
+// the oldest frames go, and what is decoded next fades in.
+static void do_cut(BtPlay *p) {
+    uint16_t m = bt_play_stage_count(p);
+    if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
+    for (uint16_t i = 0; i < m; i++) {
+        int16_t *s = p->stg[(uint16_t)(p->srd + i) & (BT_PLAY_STG - 1u)];
+        int32_t g = (int32_t)(m - i - 1u);
+        s[0] = (int16_t)(s[0] * g / (int32_t)m);
+        s[1] = (int16_t)(s[1] * g / (int32_t)m);
+    }
+    p->swr = (uint16_t)(p->srd + m);
+    p->cur_busy = false;
+    p->skip = 0;
+    sbc_dec_reset(&p->dec);
+    while (p->frames && bt_play_fill_samples(p) > p->top) {
+        drop_oldest(p);
+        p->st.trimmed++;
+    }
+    p->fade_in = BT_PLAY_FADE;
+    p->fade_pos = 0;
+    p->cut = false;
+    rebase(p);
+}
+
+void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint32_t now_us) {
+    (void)now_us;
+    if (p->state == BT_PLAY_IDLE || p->ending || !flen || flen > BT_PLAY_FRAME_MAX || !cnt) return;
+    if (!p->flen || (uint32_t)cnt * p->spf > p->pkt) set_levels(p, flen, cnt);
+    for (uint8_t i = 0; i < cnt; i++, f += flen) {
+        p->st.pushed++;
+        while (!ring_put(p, f, flen)) {
+            if (!p->frames) return;
+            if (p->state != BT_PLAY_RUN) stage_clear(p);   // nothing plays yet: no splice onto older audio
+            drop_oldest(p);
+            p->st.overflow++;
+            p->win_bad = true;
+            if (p->state == BT_PLAY_RUN) p->cut = true;   // done at the next decode step or pull
+        }
+    }
+    pay_debt(p);
+    uint32_t fill = bt_play_fill_samples(p);
+    if (p->state == BT_PLAY_RUN && fill > p->top + BT_PLAY_TOP_ROOM * p->spf) p->cut = true;
+    if (p->state == BT_PLAY_FILL && p->frames > 1u && fill - p->spf >= p->top) {   // keep the newest top's worth
+        stage_clear(p);
+        fill = bt_play_fill_samples(p);
+        while (p->frames > 1u && fill - p->spf >= p->top) {
+            drop_oldest(p);
+            p->st.trimmed++;
+            fill -= p->spf;
+        }
+    }
+    if (p->state == BT_PLAY_RUN) {
+        uint32_t q = queued_smp(p);
+        if (q > p->win_max) p->win_max = q;
+        p->win_any = true;
+        uint16_t fr = (uint16_t)(q / p->spf);
+        if (fr > p->st.fill_max) p->st.fill_max = fr;
+    }
+}
+
+// ---- decode and pull ----
+
+static int16_t sat16(int32_t q31) {
+    int32_t v = (q31 >> 15) + 1;   // round to PCM16
+    v >>= 1;
+    return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
+
+// Out of UNDER or REFILL once the frames allow it; a fade-in follows.
+static void try_resume(BtPlay *p) {
+    uint8_t was = p->state;
+    pay_debt(p);
+    if (p->state == BT_PLAY_UNDER) {
+        if (p->debt > (int32_t)p->depth) {   // the phone is not catching up: start a fresh fill
+            p->debt = 0;
+            p->state = BT_PLAY_REFILL;
+            rebase(p);
+        } else if (p->frames && p->debt >= 0 && p->debt < (int32_t)p->spf) {   // below 0 resumes too early
+            p->skip = (uint32_t)p->debt;
+            p->debt = 0;
+            p->state = BT_PLAY_RUN;
+        }
+    }
+    if (p->state == BT_PLAY_REFILL && bt_play_fill_samples(p) >= p->depth) {
+        p->state = BT_PLAY_RUN;
+        rebase(p);
+    }
+    if (p->state == BT_PLAY_RUN && was != BT_PLAY_RUN) {
+        p->fade_in = BT_PLAY_FADE;
+        p->fade_pos = 0;
+    }
+}
+
+bool bt_play_decode_step(BtPlay *p) {
+    if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) try_resume(p);
+    if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return false;   // stale audio would play ahead of the debt
+    if (p->cut && (bt_play_stage_count(p) >= BT_PLAY_FADE || (!p->cur_busy && !p->frames))) do_cut(p);
+    if (!bt_play_wants_decode(p)) return false;
+    if (!p->cur_busy) {   // the header, CRC and allocation are a step of their own
+        uint16_t n;
+        const uint8_t *f = ring_peek(p, &n);
+        if (!f) return false;
+        memcpy(p->cur, f, n);
+        ring_pop(p, n);
+        if (sbc_dec_begin(&p->dec, p->cur, n) < 0) {
+            p->st.bad++;
+            return true;
+        }
+        p->cur_busy = true;
+        p->sub = p->dec.h.subbands;
+        p->st.played++;
+        return true;
+    }
+    // Skipped samples follow an underrun, after which the history starts from silence anyway.
+    while (p->skip >= p->sub && sbc_dec_skip_block(&p->dec)) p->skip -= p->sub;
+    // Nothing to skip or fade: the block goes straight into the stage (a whole block never wraps).
+    if (!p->skip && !p->fade_in && !(p->swr & (p->sub - 1u))) {
+        if (!sbc_dec_block16(&p->dec, p->stg[p->swr & (BT_PLAY_STG - 1u)])) {
+            p->cur_busy = false;
+            return true;
+        }
+        p->swr = (uint16_t)(p->swr + p->sub);
+        if (p->dec.block >= p->dec.h.blocks) p->cur_busy = false;
+        return true;
+    }
+    int32_t o0[SBC_MAX_SB], o1[SBC_MAX_SB];
+    if (!sbc_dec_block(&p->dec, o0, o1)) {
+        p->cur_busy = false;
+        return true;
+    }
+    bool mono = p->dec.h.channels == 1;
+    for (uint8_t i = 0; i < p->sub; i++) {
+        if (p->skip) {
+            p->skip--;
+            continue;
+        }
+        int32_t a = sat16(o0[i]), b = mono ? a : sat16(o1[i]);
+        if (p->fade_in) {
+            int32_t g = (int32_t)p->fade_pos + 1;
+            a = a * g / (int32_t)BT_PLAY_FADE;
+            b = b * g / (int32_t)BT_PLAY_FADE;
+            p->fade_pos++;
+            p->fade_in--;
+        }
+        int16_t *s = p->stg[p->swr & (BT_PLAY_STG - 1u)];
+        s[0] = (int16_t)a;
+        s[1] = (int16_t)b;
+        p->swr++;
+    }
+    if (p->dec.block >= p->dec.h.blocks) p->cur_busy = false;
+    return true;
+}
+
+static void note_fill(BtPlay *p) {
+    uint16_t fr = (uint16_t)(bt_play_fill_samples(p) / p->spf);
+    if (fr < p->st.fill_min) p->st.fill_min = fr;
+}
+
+// take samples from the stage (decoding only if it runs dry), fading to zero from fade_from on.
+static uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t fade_from) {
+    uint32_t out = 0;
+    while (out < take) {
+        if (!bt_play_stage_count(p)) {
+            if (!bt_play_decode_step(p)) break;
+            continue;
+        }
+        int16_t *s = p->stg[p->srd++ & (BT_PLAY_STG - 1u)];
+        int32_t a = s[0], b = s[1];
+        if (out >= fade_from) {
+            int32_t g = (int32_t)(take - out - 1u), d = (int32_t)(take - fade_from);
+            a = a * g / d;
+            b = b * g / d;
+        }
+        l[out] = (int16_t)a;
+        r[out] = (int16_t)b;
+        out++;
+    }
+    return out;
+}
+
+uint32_t bt_play_pullable(const BtPlay *p, uint32_t n) {
+    if (p->state == BT_PLAY_UNDER)   // silence while it is owed; a resume waits for a decode step
+        return p->debt < 0 || (uint32_t)p->frames * p->spf <= (uint32_t)p->debt ? n : 0u;
+    if (p->state == BT_PLAY_REFILL) return bt_play_fill_samples(p) >= p->depth ? 0u : n;
+    if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return n;
+    if (queued_smp(p) < n + BT_PLAY_FADE) return n;   // an underrun: the little left plays out faded
+    uint32_t st = bt_play_stage_count(p);
+    return st < n ? st : n;
+}
+
+void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
+    uint32_t out = 0;
+    if (p->state == BT_PLAY_FILL) {
+        p->state = BT_PLAY_RUN;
+        p->win_t = now_us;
+        p->win_max = 0;
+        p->win_any = false;
+    }
+    if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) {
+        if (p->ending) bt_play_stop(p);
+        else try_resume(p);
+    }
+    if (p->state == BT_PLAY_RUN && p->cut) do_cut(p);
+    if (p->state == BT_PLAY_RUN) {
+        uint32_t avail = queued_smp(p);
+        uint32_t take = n, fade_from = UINT32_MAX;
+        bool starved = avail < n + BT_PLAY_FADE;
+        if (starved) {   // what is left plays with a fade-out over its tail
+            take = avail < n ? avail : n;
+            fade_from = take > BT_PLAY_FADE ? take - BT_PLAY_FADE : 0u;
+        }
+        out = play(p, l, r, take, fade_from);
+        note_fill(p);
+        if (starved || out < n) {   // underrun (or the end of a suspended stream): owe the silence
+            uint32_t cut = queued_smp(p);   // what the fade-out passed over still counts as played
+            ring_clear(p);
+            stage_clear(p);
+            p->skip = 0;
+            p->debt = -(int32_t)cut;
+            if (!p->ending) p->st.under_events++;
+            p->state = p->ending ? BT_PLAY_IDLE : BT_PLAY_UNDER;
+            p->ending = false;
+        }
+    }
+    uint32_t sil = n - out;
+    if (sil) {
+        memset(l + out, 0, sil * sizeof *l);
+        memset(r + out, 0, sil * sizeof *r);
+        if (p->state == BT_PLAY_UNDER) p->debt += (int32_t)sil;
+        if (p->state != BT_PLAY_IDLE) p->st.under_samples += sil;
+        p->st.silence_samples += sil;
+    }
+}
+
+// ---- clock estimate ----
+
+static float clampf(float v, float lim) { return v > lim ? lim : v < -lim ? -lim : v; }
+
+// An underrun leaves the level where it was, so its window still counts; a trim or refill does not.
+bool bt_play_tick(BtPlay *p, uint32_t now_us) {
+    if (now_us - p->win_t < WIN_US) return false;
+    p->win_t = now_us;
+    bool playing = (p->state == BT_PLAY_RUN || p->state == BT_PLAY_UNDER) && !p->ending;
+    bool ok = playing && p->win_any && !p->win_bad;
+    float f = ok ? (float)p->win_max * 1000.0f / (float)p->rate : 0.0f;
+    p->win_max = 0;
+    p->win_any = false;
+    p->win_bad = false;
+    if (playing) p->st.windows++;
+    if (!ok) return false;
+    if (p->win_skip) {
+        p->win_skip--;
+        return false;
+    }
+    p->st.windows_used++;
+    if (p->ref_n < REF_WINS) {   // the level this stream settled at is the one to hold
+        p->ref_ms = p->ref_n ? p->ref_ms + (f - p->ref_ms) / (float)(p->ref_n + 1u) : f;
+        p->fill_ms = p->ref_ms;
+        p->ref_n++;
+        return false;
+    }
+    p->fill_ms += FILL_ALPHA * (f - p->fill_ms);
+    float e = p->fill_ms - p->ref_ms;
+    p->integ = clampf(p->integ + KI * e, (float)BT_PLAY_TRIM_MAX);
+    p->ppm = clampf(KP * e + p->integ, (float)BT_PLAY_TRIM_MAX);
+    return true;
+}

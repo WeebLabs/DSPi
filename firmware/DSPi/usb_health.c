@@ -9,6 +9,7 @@
 #include "device/dcd.h"
 #include "hardware/structs/usb.h"
 #include "hardware/watchdog.h"
+#include "hardware/irq.h"
 
 #define SAVE_PERIOD_US  250000u
 #define WEDGE_SETUPS    8u          // SETUPs queued with none reaching the request handler...
@@ -55,6 +56,33 @@ void __real_usbd_control_set_complete_callback(void *fp);
 void __wrap_usbd_control_set_complete_callback(void *fp) {
     s_h.served++;
     __real_usbd_control_set_complete_callback(fp);
+}
+
+// Linked with --wrap=dcd_event_handler and --wrap=dcd_edpt_stall: a SETUP the stack's full event
+// queue drops shows as setup_irqs above setups, which leaves its skip counter one high for good.
+void __real_dcd_event_handler(dcd_event_t const *event, bool in_isr);
+void __wrap_dcd_event_handler(dcd_event_t const *event, bool in_isr) {
+    if (event->event_id == DCD_EVENT_SETUP_RECEIVED) s_h.setup_irqs++;
+    __real_dcd_event_handler(event, in_isr);
+}
+
+void __real_dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr);
+void __wrap_dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
+    if ((ep_addr & 0x7Fu) == 0) {
+        s_h.ep0_stalls++;
+        memcpy(s_h.stall_setup, (const void *)usb_dpram->setup_packet, 8);
+    }
+    __real_dcd_edpt_stall(rhport, ep_addr);
+}
+
+void usb_health_ep0_state(uint8_t out[32]) {
+    uint32_t w[7] = {
+        s_h.setup_irqs, s_h.setups, s_h.ep0_stalls, usb_hw->sie_status, usb_hw->inte,
+        (usb_dpram->ep_buf_ctrl[0].in & 0xFFFFu) | (usb_dpram->ep_buf_ctrl[0].out << 16),
+        usb_hw->ep_stall_arm | (irq_is_enabled(USBCTRL_IRQ) ? 0x100u : 0u) | (tud_task_event_ready() ? 0x200u : 0u),
+    };
+    memcpy(out, w, sizeof w);
+    memcpy(out + 28, s_h.stall_setup, 4);   // bmRequestType, bRequest, wValue
 }
 
 static uint32_t sat8(uint32_t v) { return v > 255u ? 255u : v; }

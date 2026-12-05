@@ -66,7 +66,13 @@ typedef void (*BtSnoopFn)(uint8_t dir, uint8_t type, const uint8_t *pkt, uint16_
 
 // Link mode: a Bluetooth host in a lease takes over the READY controller (bt_audio.c).
 #define BT_LINK_REC     1032u   // one ring record: header, ACL header and 1,021 B, rounded to 4
+#define BT_LINK_TX      608u    // what the host sends: ring header, ACL header, acl_mtu (at most BT_ACLQ_BYTES / 2)
+_Static_assert(BT_LINK_TX >= 4u + BT_ACL_HDR + BT_ACLQ_BYTES / 2u && BT_LINK_TX >= 4u + 3u + 255u, "host packets fit tx");
 #define BT_LINK_CHUNK   128u    // ring bytes moved per pass (two 64 B backplane transfers)
+// A received record is read, then released to the controller, then handed to the host, each in a
+// pass of its own; a send is checked for room, written, then published the same way.
+enum { LINK_RX_READ = 0, LINK_RX_SKIP, LINK_RX_DISPATCH };
+enum { LINK_TX_ROOM = 0, LINK_TX_WRITE, LINK_TX_PUBLISH };
 
 typedef struct {
     BtHost  *host;
@@ -76,9 +82,10 @@ typedef struct {
     uint16_t readies;         // BtCtl readies the host was started for
     uint32_t rx_len, rx_got;  // payload of the record being read (0: none)
     uint32_t tx_total, tx_done;   // record bytes staged in tx and written so far
+    uint8_t  rx_stage, tx_stage;  // LINK_RX_*, LINK_TX_*: one bus step per pass
     uint32_t rx_recs, tx_recs, rx_drops, chunks;
     _Alignas(4) uint8_t rx[BT_LINK_REC];
-    _Alignas(4) uint8_t tx[BT_LINK_REC];
+    _Alignas(4) uint8_t tx[BT_LINK_TX];
 } BtLink;
 
 typedef struct {

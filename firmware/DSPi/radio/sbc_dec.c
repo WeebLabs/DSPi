@@ -1,12 +1,25 @@
 /*
- * sbc_dec.c: see sbc_dec.h. Numbers: subband values carry 10 fractional bits of a 16-bit PCM
- * step (at most 2^27 after joint stereo), so every product below fits 32 bits on an M0+.
+ * sbc_dec.c: see sbc_dec.h. Number formats, cycle budget and RAM set: current_architecture.md
+ * "SBC decoder speed and RAM placement". Every bound below assumes the history clamp VMAX.
  */
 #include "sbc_dec.h"
+#include "radio_ram.h"
 
+#include <stddef.h>
 #include <string.h>
 
-#define FRAC 10   // fractional bits of subband and history values
+#define FS 3                     // fractional bits of subband and history values (PCM16 LSB = 8)
+#define VMAX ((1 << 20) - 1)     // history clamp: 2^12 x sum |D| over 10 taps stays under 2^31
+#define OFRAC (FS + 9)           // window sums: Q17 window, less the 8 bits split off the history
+// Cortex-M0+ firmware runs the matrixing and window from sbc_dec_m0.S (its shifts follow FS).
+#if defined(__ARM_ARCH_6M__) && !SBC_WIDE && !defined(SBC_DEC_TEST_HOOK)
+#define SBC_ASM 1
+#else
+#define SBC_ASM 0
+#endif
+// RADIO_SBC_RAM marks the measured RAM set; widening it needs the radio RAM budget raised too.
+// SBC_COLD keeps a helper out of a RAM-placed caller, so paths phones do not use stay in flash.
+#define SBC_COLD __attribute__((noinline))
 
 #ifdef SBC_DEC_TEST_HOOK
 void (*sbc_dec_test_hook)(uint8_t blk, uint8_t ch, uint8_t sb, uint16_t q, int32_t s);
@@ -14,83 +27,80 @@ void (*sbc_dec_test_hook)(uint8_t blk, uint8_t ch, uint8_t sb, uint16_t q, int32
 
 // Loudness offsets per sampling frequency (A2DP spec 12.6.3).
 static const int8_t k_off4[4][4] = { { -1, 0, 0, 0 }, { -2, 0, 0, 1 }, { -2, 0, 0, 1 }, { -2, 0, 0, 1 } };
-static const int8_t k_off8[4][8] = { { -2, 0, 0, 0, 0, 0, 0, 1 }, { -3, 0, 0, 0, 0, 0, 1, 2 },
+static const int8_t RADIO_SBC_RAM(k_off8)[4][8] = { { -2, 0, 0, 0, 0, 0, 0, 1 }, { -3, 0, 0, 0, 0, 0, 1, 2 },
                                      { -4, 0, 0, 0, 0, 0, 1, 2 }, { -4, 0, 0, 0, 0, 0, 1, 2 } };
 
-// round(2^(29+b) / (2^b - 1)): dequantising divides by the level count with one product.
+// CRC-8 (polynomial 0x1D) of one nibble shifted through, for four bits at a time.
+static const uint8_t RADIO_SBC_RAM(k_crc4)[16] = { 0x00, 0x1D, 0x3A, 0x27, 0x74, 0x69, 0x4E, 0x53,
+                                    0xE8, 0xF5, 0xD2, 0xCF, 0x9C, 0x81, 0xA6, 0xBB };
+
+// round(2^(29+b) / (2^b - 1)) for the two-product path above 12 bits.
 #define RECIP(b) (uint32_t)(((1ull << (29 + (b))) + ((1ull << (b)) - 1) / 2) / ((1ull << (b)) - 1))
-static const uint32_t k_recip[17] = {
-    0, 0, RECIP(2), RECIP(3), RECIP(4), RECIP(5), RECIP(6), RECIP(7), RECIP(8), RECIP(9),
-    RECIP(10), RECIP(11), RECIP(12), RECIP(13), RECIP(14), RECIP(15), RECIP(16),
-};
+static const uint32_t k_recip[4] = { RECIP(13), RECIP(14), RECIP(15), RECIP(16) };
 
-// Matrixing rows cos((i + 0.5) m pi / M) in Q15, only the distinct rows m (sbc_dec_block()
-// rebuilds the rest by symmetry) and only half of each row: even m are symmetric in i,
-// odd m antisymmetric.
-static const int16_t k_cos8[7][4] = {
-    { 23170, -23170, -23170, 23170 },   // m 4
-    { 18205, -32138, 6393, 27246 },     // m 5
-    { 12540, -30274, 30274, -12540 },   // m 6
-    { 6393, -18205, 27246, -32138 },    // m 7
-    { -27246, 6393, 32138, 18205 },     // m 13
-    { -30274, -12540, 12540, 30274 },   // m 14
-    { -32138, -27246, -18205, -6393 },  // m 15
-};
-static const int16_t k_cos4[3][2] = {
-    { 23170, -23170 },   // m 2
-    { 12540, -30274 },   // m 3
-    { -30274, -12540 },  // m 7
-};
+// Q16 constants of the fast DCT: cos(pi/8), cos(3pi/8), 1/sqrt2, cos and sin of pi/16 and 3pi/16.
+#define C8_1 60547u
+#define C8_3 25080u
+#define R2 46341u
+#define C16_1 64277u
+#define S16_1 12785u
+#define C16_3 54491u
+#define S16_3 36410u
 
-// Synthesis window D = -M x the spec prototype (tables 12.23 and 12.24), Q14, with the
-// residual in Q29 (_lo tables); Q14 alone holds fixed vs float to about 87 dB.
-static const int16_t k_win4[40] = {
-         0,    -35,    -98,   -179,   -251,   -255,   -122,    201,
-      -715,  -1339,  -1892,  -2110,  -1696,   -402,   1889,   5089,
-     -8886, -12779, -16164, -18470, -19288, -18470, -16164, -12779,
-      8886,   5089,   1889,   -402,  -1696,  -2110,  -1892,  -1339,
-       715,    201,   -122,   -255,   -251,   -179,    -98,    -35,
+// Synthesis window D = -M x the spec prototype (tables 12.23 and 12.24) in Q17, by output j and
+// block age c (doubled, so a run of 10 from 10 - head never wraps), with the sign of the history
+// value folded in. History keeps only the M distinct matrixing results; k_idx says which one.
+static const int32_t k_win8[8][20] = {
+    { 0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110,
+      0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110 },
+    { -164, -2206, -8419, -9288, -87016, -152452, 55771, -16063, 3667, -1870,
+      -164, -2206, -8419, -9288, -87016, -152452, 55771, -16063, 3667, -1870 },
+    { -360, -2091, -10966, -3066, -102315, -147591, 40973, -17009, 1730, -1548,
+      -360, -2091, -10966, -3066, -102315, -147591, 40973, -17009, 1730, -1548 },
+    { -582, -1695, -13366, 5155, -116598, -139738, 27378, -16677, 187, -1195,
+      -582, -1695, -13366, 5155, -116598, -139738, 27378, -16677, 187, -1195 },
+    { 0, -946, 0, 15352, 0, -129252, 0, -15364, 0, -864,
+      0, -946, 0, 15352, 0, -129252, 0, -15364, 0, -864 },
+    { 1195, 187, 16677, 27378, 139738, -116598, -5155, -13366, 1695, -582,
+      1195, 187, 16677, 27378, 139738, -116598, -5155, -13366, 1695, -582 },
+    { 1548, 1730, 17009, 40973, 147591, -102315, 3066, -10966, 2091, -360,
+      1548, 1730, 17009, 40973, 147591, -102315, 3066, -10966, 2091, -360 },
+    { 1870, 3667, 16063, 55771, 152452, -87016, 9288, -8419, 2206, -164,
+      1870, 3667, 16063, 55771, 152452, -87016, 9288, -8419, 2206, -164 },
 };
-static const int16_t k_win8[80] = {
-         0,    -21,    -45,    -73,   -108,   -149,   -194,   -234,
-      -264,   -276,   -261,   -212,   -118,     23,    216,    458,
-      -742,  -1052,  -1371,  -1671,  -1921,  -2085,  -2126,  -2008,
-     -1696,  -1161,   -383,    644,   1919,   3422,   5122,   6971,
-     -8913, -10877, -12789, -14575, -16157, -17467, -18449, -19057,
-    -19262, -19057, -18449, -17467, -16157, -14575, -12789, -10877,
-      8913,   6971,   5122,   3422,   1919,    644,   -383,  -1161,
-     -1696,  -2008,  -2126,  -2085,  -1921,  -1671,  -1371,  -1052,
-       742,    458,    216,     23,   -118,   -212,   -261,   -276,
-      -264,   -234,   -194,   -149,   -108,    -73,    -45,    -21,
+static const int32_t k_win4[4][20] = {
+    { 0, 2012, -5722, 13567, -71090, 154306, 71090, 13567, 5722, 2012,
+      0, 2012, -5722, 13567, -71090, 154306, 71090, 13567, 5722, 2012 },
+    { -281, -2041, -10716, -3215, -102230, -147759, 40709, -16879, 1604, -1433,
+      -281, -2041, -10716, -3215, -102230, -147759, 40709, -16879, 1604, -1433 },
+    { 0, -978, 0, 15111, 0, -129309, 0, -15139, 0, -782,
+      0, -978, 0, 15111, 0, -129309, 0, -15139, 0, -782 },
+    { 1433, 1604, 16879, 40709, 147759, -102230, 3215, -10716, 2041, -281,
+      1433, 1604, 16879, 40709, 147759, -102230, 3215, -10716, 2041, -281 },
 };
+// Byte offsets of the history rows output j reads (index x 40): even slots then odd slots, for an
+// even head and an odd head. The rows are the M distinct matrixing values; see matrix(). Output M/2
+// has zero window taps at even block ages: HALF marks it, with the first slot that is not zero.
+#define HALF(k0) 0x8000u | (4u * (k0))
+static const uint16_t RADIO_SBC_RAM(k_rows8)[2][16] = {
+    { 0, 0, 40, 160, 80, 200, 120, 240, 280 + 4, HALF(1), 120, 240, 80, 200, 40, 160 },
+    { 0, 0, 160, 40, 200, 80, 240, 120, 280, HALF(0), 240, 120, 200, 80, 160, 40 } };
+static const uint16_t k_rows4[2][8] = { { 0, 0, 40, 80, 120 + 4, HALF(1), 40, 80 },
+                                                       { 0, 0, 80, 40, 120, HALF(0), 80, 40 } };
 
-static const int16_t k_win4_lo[40] = {
-         0,  -5350,   7468,  -5123, -15560,  -2277,  -9115, -14804,
-     -8005, -15011, -13122,   4544,   4564,   3396,  -4564, -12086,
-     -7891,   9072,  13753,   3503,  -8179,   3503,  13753,   9072,
-      7891, -12086,  -4564,   3396,   4564,   4544, -13122, -15011,
-      8005, -14804,  -9115,  -2277, -15560,  -5123,   7468,  -5350,
-};
-static const int16_t k_win8_lo[80] = {
-         0,  15642,    285,   9988,    237, -13509,  15895,   6705,
-     10028,   8560, -14060,   3732,  -8100,  14299,   7653,  12506,
-      6511, -14124,   6252,   6377,  15207,  11714,  -3240,   6071,
-      9760,    651,  -8703,  10523,  -1720,   8964, -11256,  12000,
-      7947,    715, -13165,   7457,  15374,  -7648,   5131,  15138,
-     10005,  15138,   5131,  -7648,  15374,   7457, -13165,    715,
-     -7947,  12000, -11256,   8964,  -1720,  10523,  -8703,    651,
-      9760,   6071,  -3240,  11714,  15207,   6377,   6252, -14124,
-     -6511,  12506,   7653,  14299,  -8100,   3732, -14060,   8560,
-     10028,   6705,  15895, -13509,    237,   9988,    285,  15642,
-};
-
-// a * c >> 15 and a * c >> 14 for |a| < 2^30 without a 64-bit product (Cortex-M0+).
-static inline int32_t mul15(int32_t a, int32_t c) { return (a >> 15) * c + (((a & 0x7FFF) * c) >> 15); }
-static inline int32_t mul14(int32_t a, int32_t c) { return (a >> 14) * c + (((a & 0x3FFF) * c) >> 14); }
+#if SBC_WIDE
+// a x c / 2^16 rounded, through a 64-bit product (M33 SMULL); bit-exact with the split form below.
+static inline int32_t mul16(int32_t a, uint32_t c) { return (int32_t)(((int64_t)a * (int32_t)c + 0x8000) >> 16); }
+#else
+// a x c / 2^16 rounded, for |a| < 2^30 and c < 2^16, without a 64-bit product (Cortex-M0+).
+static inline int32_t mul16(int32_t a, uint32_t c) {
+    return (a >> 16) * (int32_t)c + (int32_t)((((uint32_t)a & 0xFFFFu) * c + 0x8000u) >> 16);
+}
+#endif
 
 static uint8_t nch(uint8_t mode) { return mode == SBC_MODE_MONO ? 1u : 2u; }
 
-int sbc_parse_header(const uint8_t *p, uint16_t n, SbcHdr *h) {
+SBC_COLD int sbc_parse_header(const uint8_t *p, uint16_t n, SbcHdr *h) {
     if (n < 4) return SBC_E_SHORT;
     if (p[0] != SBC_SYNC) return SBC_E_SYNC;
     h->freq = (uint8_t)(p[1] >> 6);
@@ -110,35 +120,13 @@ int sbc_parse_header(const uint8_t *p, uint16_t n, SbcHdr *h) {
     return len > n ? SBC_E_SHORT : (int)len;
 }
 
-// Reads n (at most 16) bits at *pos from a frame of len bytes, most significant first.
-static uint32_t getbits(const uint8_t *p, uint16_t len, uint16_t *pos, uint8_t n) {
-    uint32_t i = *pos >> 3, w;
-    if (i + 2u < len) {
-        w = ((uint32_t)p[i] << 16) | ((uint32_t)p[i + 1] << 8) | p[i + 2];
-    } else {
-        w = (uint32_t)p[i] << 16;
-        if (i + 1u < len) w |= (uint32_t)p[i + 1] << 8;
-    }
-    uint32_t v = (w << (8u + (*pos & 7u))) >> (32u - n);
-    *pos = (uint16_t)(*pos + n);
-    return v;
-}
-
-static uint8_t crc8(uint8_t crc, uint32_t v, uint8_t nbits) {
-    while (nbits--) {
-        uint8_t in = (uint8_t)((v >> nbits) & 1u);
-        uint8_t top = (uint8_t)(crc >> 7);
-        crc = (uint8_t)(crc << 1);
-        if (top ^ in) crc ^= 0x1Du;
-    }
-    return crc;
-}
-
-// Bit allocation (A2DP spec 12.6.3) for one channel, or for both together in stereo modes.
-static void allocate(SbcDec *d, uint8_t ch0, uint8_t nchs) {
+// Bit allocation (A2DP spec 12.6.3) for one channel, or for both together in stereo modes. The
+// slice count comes from a histogram of need values, updated as the slice moves down.
+static void RADIO_SBC_RAM(allocate)(SbcDec *d, uint8_t ch0, uint8_t nchs) {
     const SbcHdr *h = &d->h;
     uint8_t sbs = h->subbands;
     int8_t need[2][8];
+    uint8_t hist[21] = { 0 };   // need -5 .. 15
     int maxneed = 0;
     for (uint8_t k = 0; k < nchs; k++)
         for (uint8_t s = 0; s < sbs; s++) {
@@ -152,20 +140,19 @@ static void allocate(SbcDec *d, uint8_t ch0, uint8_t nchs) {
                 b = l > 0 ? l / 2 : l;
             }
             need[k][s] = (int8_t)b;
+            hist[b + 5]++;
             if (b > maxneed) maxneed = b;
         }
-    int bitcount = 0, slicecount = 0, bitslice = maxneed + 1;
+#define HIST(v) ((v) >= -5 && (v) <= 15 ? hist[(v) + 5] : 0)
+    // in: needs in [bitslice + 2, bitslice + 15], each worth one bit of this slice.
+    int bitcount = 0, slicecount = 0, bitslice = maxneed + 1, in = 0;
     do {
         bitslice--;
         bitcount += slicecount;
-        slicecount = 0;
-        for (uint8_t k = 0; k < nchs; k++)
-            for (uint8_t s = 0; s < sbs; s++) {
-                int b = need[k][s];
-                if (b > bitslice + 1 && b < bitslice + 16) slicecount++;
-                else if (b == bitslice + 1) slicecount += 2;
-            }
+        in += HIST(bitslice + 2) - HIST(bitslice + 16);
+        slicecount = in + 2 * HIST(bitslice + 1);
     } while (bitcount + slicecount < h->bitpool && bitslice > -32);
+#undef HIST
     if (bitcount + slicecount == h->bitpool) {
         bitcount += slicecount;
         bitslice--;
@@ -209,118 +196,288 @@ void sbc_dec_reset(SbcDec *d) {
     d->p = NULL;
 }
 
-int sbc_dec_begin(SbcDec *d, const uint8_t *p, uint16_t n) {
+int RADIO_SBC_RAM(sbc_dec_begin)(SbcDec *d, const uint8_t *p, uint16_t n) {
     d->p = NULL;
     int len = sbc_parse_header(p, n, &d->h);
     if (len < 0) return len;
     const SbcHdr *h = &d->h;
-    uint16_t pos = 32, flen = h->len;
-    uint8_t crc = crc8(0x0Fu, ((uint32_t)p[1] << 8) | p[2], 16);
-    d->join = 0;
-    if (h->mode == SBC_MODE_JOINT) {
-        uint32_t j = getbits(p, flen, &pos, h->subbands);
-        crc = crc8(crc, j, h->subbands);
-        for (uint8_t s = 0; s + 1u < h->subbands; s++)
-            if (j & (1u << (h->subbands - 1u - s))) d->join |= (uint8_t)(1u << s);
+    // Everything the CRC covers is whole nibbles: header bytes 1 and 2, joint flags, scale factors.
+    uint8_t crc = 0x0Fu;
+    for (unsigned i = 1; i <= 2; i++) {
+        crc = (uint8_t)(crc << 4) ^ k_crc4[(crc >> 4) ^ (p[i] >> 4)];
+        crc = (uint8_t)(crc << 4) ^ k_crc4[(crc >> 4) ^ (p[i] & 15u)];
     }
-    for (uint8_t ch = 0; ch < h->channels; ch++)
-        for (uint8_t s = 0; s < h->subbands; s++) {
-            uint8_t v = (uint8_t)getbits(p, flen, &pos, 4);
-            d->sf[ch][s] = v;
-            crc = crc8(crc, v, 4);
+    unsigned jn = h->mode == SBC_MODE_JOINT ? h->subbands / 4u : 0u;   // nibbles of joint flags
+    unsigned nibs = jn + h->channels * h->subbands, nib = 8;           // nib: index into the frame
+    d->join = 0;
+    for (unsigned i = 0; i < nibs; i++, nib++) {
+        uint8_t v = (uint8_t)((nib & 1u) ? p[nib >> 1] & 15u : p[nib >> 1] >> 4);
+        crc = (uint8_t)(crc << 4) ^ k_crc4[(crc >> 4) ^ v];
+        if (i < jn) {   // subband s is bit M - 1 - s of the field, the last subband never joint
+            for (unsigned b = 0; b < 4; b++)
+                if (v & (8u >> b)) d->join |= (uint8_t)(1u << (4u * i + b));
+        } else {
+            unsigned k = i - jn;
+            d->sf[k / h->subbands][k % h->subbands] = v;
         }
+    }
+    d->join &= (uint8_t)((1u << (h->subbands - 1u)) - 1u);
     if (crc != p[3]) return SBC_E_CRC;
     if (h->mode < SBC_MODE_STEREO) {
         for (uint8_t ch = 0; ch < h->channels; ch++) allocate(d, ch, 1);
     } else {
         allocate(d, 0, 2);
     }
+    uint16_t bb = 0;
+    for (uint8_t ch = 0; ch < h->channels; ch++)
+        for (uint8_t s = 0; s < h->subbands; s++) bb = (uint16_t)(bb + d->bits[ch][s]);
+    d->blkbits = bb;
     d->p = p;
-    d->pos = pos;
+    d->pos = (uint16_t)(nib * 4u);
     d->block = 0;
     return len;
 }
 
-// Subband value of quantised sample q: 2^(sf+1) ((2q + 1) / (2^b - 1) - 1), FRAC fraction bits.
-static int32_t dequant(uint32_t q, uint8_t b, uint8_t sf) {
+// Bit reader for one block: acc holds nb bits, most significant first. Bytes past the frame read 0.
+// sbc_unpack_m0() relies on this layout.
+typedef struct {
+    uint32_t acc;
+    uint32_t nb;
+    const uint8_t *p, *end;
+} SbcBits;
+
+static inline void bits_fill(SbcBits *r) {
+    uint32_t w = 0, left = (uint32_t)(r->end - r->p);
+    if (left >= 2u) w = ((uint32_t)r->p[0] << 8) | r->p[1];
+    else if (left) w = (uint32_t)r->p[0] << 8;
+    r->acc |= w << (16u - r->nb);
+    r->nb += 16u;
+    r->p += left < 2u ? left : 2u;
+}
+
+// { 2 F, (2 - 2^b) F } with F = round(2^30 / (2^b - 1)): 2^(sf+1) ((2q + 1) / (2^b - 1) - 1)
+// is (q 2F + (2 - 2^b) F) / 2^(29 - sf - FS), the sum within 2^30 although q 2F may wrap.
+#define LVL(b) (((1u << 30) + ((1u << (b)) - 1u) / 2u) / ((1u << (b)) - 1u))
+#define DQ(b) { 2u * LVL(b), (uint32_t)(2 - (1 << (b))) * LVL(b) }
+static const uint32_t RADIO_SBC_RAM(k_dq)[13][2] = { { 0, 0 }, { 0, 0 }, DQ(2), DQ(3), DQ(4), DQ(5), DQ(6),
+                                                     DQ(7), DQ(8), DQ(9), DQ(10), DQ(11), DQ(12) };
+_Static_assert(FS == 3, "sbc_dec_m0.S shifts by 25 - sf and saturates at 15 + OFRAC");
+_Static_assert(offsetof(SbcDec, sf) == offsetof(SbcDec, bits) + 16, "sbc_unpack_m0() reads sf at bits + 16");
+_Static_assert(sizeof(((SbcDec *)0)->v[0]) == 320, "sbc_window2_m0() finds channel 1 320 B on");
+
+#if SBC_ASM
+uint32_t sbc_unpack_m0(const uint8_t *bits, int32_t *s, unsigned n, SbcBits *br, const uint32_t *dq);
+#define UNPACK(d, ch, s, n, r) sbc_unpack_m0((d)->bits[ch], (s), (n), (r), k_dq[0])
+#else
+#define UNPACK(d, ch, s, n, r) unpack((d), (ch), (s), (n), (r))
+// n samples of channels ch onwards, dequantised up to 12 bits; above that s[i] keeps the raw
+// sample and bit i of the result is set (sbc_unpack_m0() is the same, sample for sample).
+static uint32_t unpack(const SbcDec *d, unsigned ch, int32_t *s, unsigned n, SbcBits *r) {
+    const uint8_t *bits = d->bits[ch], *sf = d->sf[ch];
+    uint32_t wide = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t b = bits[i], q = 0, v = 0;
+        if (b) {
+            if (r->nb < b) bits_fill(r);
+            q = r->acc >> (32u - b);
+            r->acc <<= b;
+            r->nb -= b;
+            if (b <= 12u) {
+                v = (uint32_t)((((int32_t)(q * k_dq[b][0] + k_dq[b][1]) >> (28u - FS - sf[i])) + 1) >> 1);
+            } else {
+                v = q;
+                wide |= 1u << i;
+            }
+        }
+        s[i] = (int32_t)v;
+#ifdef SBC_DEC_TEST_HOOK
+        if (sbc_dec_test_hook && b <= 12u)
+            sbc_dec_test_hook(d->block, (uint8_t)(ch + i / d->h.subbands), (uint8_t)(i % d->h.subbands), (uint16_t)q, (int32_t)v);
+#endif
+    }
+    return wide;
+}
+#endif
+
+// Above 12 bits: n x r = hi 2^15 + lo carries 2^(29+b), rounded to 2^(sf+1+FS) by a shift of 16 or more.
+static int32_t dequant_wide(uint32_t q, uint32_t b, uint32_t sf) {
     int32_t n = (int32_t)(2u * q + 1u) - (int32_t)((1u << b) - 1u);
-    uint32_t r = k_recip[b];
+    uint32_t r = k_recip[b - 13u], k = 28u - FS + b - sf;
     int32_t hi = n * (int32_t)(r >> 15), lo = n * (int32_t)(r & 0x7FFFu);
-    int s = 28 - FRAC + b - sf;   // the product carries 2^(29+b); the result 2^(sf+1+FRAC)
-    int32_t v = s >= 15 ? hi >> (s - 15) : hi * (1 << (15 - s));
-    return s < 31 ? v + (lo >> s) : v;
+    return (hi + (lo >> 15) + (int32_t)(1u << (k - 16u))) >> (k - 15u);
 }
 
 static int32_t q31(int32_t x) {
-    const int32_t lim = (1 << (15 + FRAC)) - 1;
+    const int32_t lim = (1 << (15 + OFRAC)) - 1;
     if (x > lim) x = lim;
     if (x < -lim - 1) x = -lim - 1;
-    return x * (1 << (16 - FRAC));
+    return x * (1 << (16 - OFRAC));
 }
 
-// Matrixing into history slot v (2M values), then the 10-tap window into out (M samples).
-static void synth(SbcDec *d, uint8_t ch, const int32_t *s, int32_t *out) {
-    uint8_t M = d->h.subbands;
-    int32_t *v = d->v[ch][d->head];
+#if SBC_ASM
+void sbc_window_m0(const int32_t (*hv)[10], const int32_t *w, const uint16_t *rows, int32_t *out, unsigned m);
+uint32_t sbc_dct8_m0(const int32_t *s, int32_t *col);
+void sbc_window2_m0(const int32_t (*hv)[10], const int32_t *w, const uint16_t *rows, int32_t *out0, int32_t *out1,
+                    unsigned m);
+#endif
+
+// Q31 to PCM16, rounded half up and saturated (the playout's conversion).
+static inline int16_t pcm16(int32_t x) {
+    int32_t v = ((x >> 15) + 1) >> 1;
+    return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
+
+// [-2^20, 2^20): the range sbc_dct8_m0() tests with x ^ (x >> 31).
+static inline int32_t vclamp(int32_t x) { return x > VMAX ? VMAX : x < -VMAX - 1 ? -VMAX - 1 : x; }
+
+// Four-point DCT-II y[m] = sum s[i] cos((2i + 1) m pi / 8) from p = s0 + s3, s1 + s2 and q the
+// differences.
+static void dct4(int32_t p0, int32_t p1, int32_t q0, int32_t q1, int32_t *y) {
+    y[0] = p0 + p1;
+    y[2] = mul16(p0 - p1, R2);
+    y[1] = mul16(q0, C8_1) + mul16(q1, C8_3);
+    y[3] = mul16(q0, C8_3) - mul16(q1, C8_1);
+}
+
+// One output: n taps two slots apart from row pa (with w), and as many from row pb (with w + 1).
+#if SBC_WIDE
+static int32_t taps(const int32_t *pa, const int32_t *pb, const int32_t *w, unsigned n) {
+    int64_t a = 0;
+    for (unsigned k = 0; k < 2 * n; k += 2) a += (int64_t)pa[k] * w[k] + (int64_t)pb[k + 1] * w[k + 1];
+    return (int32_t)(a >> 8);
+}
+#else
+// The history splits into x >> 8 and x & 255 so each product fits 32 bits; the sum is the same
+// floor(sum x w / 256) the wide form computes.
+static int32_t taps(const int32_t *pa, const int32_t *pb, const int32_t *w, unsigned n) {
+    int32_t ah = 0, al = 0;
+    for (unsigned k = 0; k < 2 * n; k += 2) {
+        int32_t x = pa[k], y = pb[k + 1];
+        ah += (x >> 8) * w[k] + (y >> 8) * w[k + 1];
+        al += (x & 255) * w[k] + (y & 255) * w[k + 1];
+    }
+    return ah + (al >> 8);
+}
+#endif
+
+// Matrixing V = DCT-II of the subbands at m = M/2 .. 5M/2 - 1; V has M distinct values up to
+// sign, so only those enter history slot head.
+static SBC_COLD void matrix(SbcDec *d, uint8_t ch, const int32_t *s) {
+    uint8_t M = d->h.subbands, hd = d->head;
+    int32_t (*hv)[10] = d->v[ch], y[4];
     if (M == 8) {
-        int32_t pp[4], qq[4], r[8];
-        for (int i = 0; i < 4; i++) {
-            pp[i] = s[i] + s[7 - i];
-            qq[i] = s[i] - s[7 - i];
-        }
-        for (int m = 0; m < 7; m++) {
-            const int16_t *c = k_cos8[m];
-            const int32_t *x = (m == 0 || m == 2 || m == 5) ? pp : qq;   // even m: 4, 6, 14
-            r[m] = mul15(x[0], c[0]) + mul15(x[1], c[1]) + mul15(x[2], c[2]) + mul15(x[3], c[3]);
-        }
-        r[7] = -(pp[0] + pp[1] + pp[2] + pp[3]);   // m 16: every cosine is -1
-        v[0] = r[0], v[1] = r[1], v[2] = r[2], v[3] = r[3], v[4] = 0;
-        v[5] = -r[3], v[6] = -r[2], v[7] = -r[1], v[8] = -r[0];
-        v[9] = r[4], v[10] = r[5], v[11] = r[6], v[12] = r[7], v[13] = r[6], v[14] = r[5], v[15] = r[4];
+        dct4(s[0] + s[7] + s[3] + s[4], s[1] + s[6] + s[2] + s[5], s[0] + s[7] - s[3] - s[4],
+             s[1] + s[6] - s[2] - s[5], y);
+        int32_t b0 = s[0] - s[7], b1 = s[1] - s[6], b2 = s[2] - s[5], b3 = s[3] - s[4];
+        int32_t y4 = mul16(b3, C16_3) + mul16(b0, S16_3), y7 = mul16(b0, C16_3) - mul16(b3, S16_3);
+        int32_t y5 = mul16(b2, C16_1) + mul16(b1, S16_1), y6 = mul16(b1, C16_1) - mul16(b2, S16_1);
+        int32_t z4 = y4 + y6, z7 = y7 + y5;
+        hv[0][hd] = vclamp(y[2]), hv[1][hd] = vclamp(y4 - y6), hv[2][hd] = vclamp(y[3]);
+        hv[3][hd] = vclamp(mul16(z7 - z4, R2)), hv[4][hd] = vclamp(y5 - y7), hv[5][hd] = vclamp(-y[1]);
+        hv[6][hd] = vclamp(-mul16(z7 + z4, R2)), hv[7][hd] = vclamp(-y[0]);
     } else {
-        int32_t p0 = s[0] + s[3], p1 = s[1] + s[2], q0 = s[0] - s[3], q1 = s[1] - s[2];
-        int32_t r2 = mul15(p0, k_cos4[0][0]) + mul15(p1, k_cos4[0][1]);
-        int32_t r3 = mul15(q0, k_cos4[1][0]) + mul15(q1, k_cos4[1][1]);
-        int32_t r7 = mul15(q0, k_cos4[2][0]) + mul15(q1, k_cos4[2][1]);
-        v[0] = r2, v[1] = r3, v[2] = 0, v[3] = -r3, v[4] = -r2, v[5] = r7, v[6] = -(p0 + p1), v[7] = r7;
+        dct4(s[0] + s[3], s[1] + s[2], s[0] - s[3], s[1] - s[2], y);
+        hv[0][hd] = vclamp(y[2]), hv[1][hd] = vclamp(y[3]), hv[2][hd] = vclamp(-y[1]), hv[3][hd] = vclamp(-y[0]);
     }
-    // x[j] = sum over the 10 newest blocks c of D[cM + j] * V_c[(c odd ? M : 0) + j].
-    const int16_t *w = M == 8 ? k_win8 : k_win4, *wl = M == 8 ? k_win8_lo : k_win4_lo;
-    uint32_t acc[SBC_MAX_SB] = { 0 }, lo[SBC_MAX_SB] = { 0 };
-    uint8_t slot = d->head;
-    for (uint8_t c = 0; c < 10; c++, w += M, wl += M) {
-        const int32_t *h = d->v[ch][slot] + ((c & 1u) ? M : 0u);
-        for (uint8_t j = 0; j < M; j++) {
-            acc[j] += (uint32_t)mul14(h[j], w[j]);
-            lo[j] += (uint32_t)mul15(h[j], wl[j]);
-        }
-        slot = slot == 9 ? 0 : (uint8_t)(slot + 1u);
-    }
-    for (uint8_t j = 0; j < M; j++) out[j] = q31((int32_t)acc[j] + ((int32_t)lo[j] >> 14));
 }
 
-bool sbc_dec_block(SbcDec *d, int32_t *out0, int32_t *out1) {
+// The 10-tap window over one channel's history into out (M outputs).
+static void window(const int32_t (*hv)[10], const int32_t *w, const uint16_t *rows, int32_t *out, uint8_t M) {
+#if SBC_ASM
+    sbc_window_m0(hv, w, rows, out, M);
+#else
+    static const int32_t zero[10];
+    const uint8_t *base = (const uint8_t *)hv;
+    for (uint8_t j = 0; j < M; j++, w += 20) {
+        const int32_t *pa = (const int32_t *)(const void *)(base + rows[2 * j]);
+        if (rows[2 * j + 1] & 0x8000u)   // five taps two slots apart: pb reads zeros at zero taps
+            out[j] = q31(taps(pa, zero, w + ((rows[2 * j + 1] & 0x7FFFu) >> 2), 5));
+        else
+            out[j] = q31(taps(pa, (const int32_t *)(const void *)(base + rows[2 * j + 1]), w, 5));
+    }
+#endif
+}
+
+// Window and output for the paths sbc_window2_m0() does not take (mono, or no asm).
+static SBC_COLD void synth(const SbcDec *d, const int32_t *w, const uint16_t *rows, int32_t *out0, int32_t *out1,
+                           int16_t *lr) {
+    uint8_t M = d->h.subbands, chs = d->h.channels;
+    int32_t o[SBC_MAX_CH][SBC_MAX_SB];
+    if (!out0) out0 = o[0], out1 = o[1];
+    window(d->v[0], w, rows, out0, M);
+    if (chs == 2) window(d->v[1], w, rows, out1, M);
+    for (uint8_t i = 0; lr && i < M; i++) {
+        lr[2 * i] = pcm16(out0[i]);
+        lr[2 * i + 1] = chs == 2 ? pcm16(out1[i]) : lr[2 * i];
+    }
+}
+
+// One block into out0 and out1 (Q31), or into lr (PCM16 pairs) when out0 is NULL.
+static bool dec_block(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr) {
     const SbcHdr *h = &d->h;
     if (!d->p || d->block >= h->blocks) return false;
     int32_t s[SBC_MAX_CH][SBC_MAX_SB];
-    for (uint8_t ch = 0; ch < h->channels; ch++)
-        for (uint8_t sb = 0; sb < h->subbands; sb++) {
-            uint8_t b = d->bits[ch][sb];
-            uint32_t q = b ? getbits(d->p, h->len, &d->pos, b) : 0;
-            s[ch][sb] = b ? dequant(q, b, d->sf[ch][sb]) : 0;
+    SbcBits r = { 0, 0, d->p + (d->pos >> 3), d->p + h->len };
+    bits_fill(&r);
+    r.acc <<= d->pos & 7u;
+    r.nb -= d->pos & 7u;
+    uint8_t M = h->subbands, chs = h->channels;
+    uint32_t wide;   // bit ch * 8 + sb: a sample of more than 12 bits, dequantised below
+    if (M == 8) {
+        wide = UNPACK(d, 0, s[0], 8u * chs, &r);
+    } else {
+        wide = UNPACK(d, 0, s[0], 4u, &r);
+        if (chs == 2) wide |= UNPACK(d, 1, s[1], 4u, &r) << 8;
+    }
+    for (unsigned i = 0; wide; i++, wide >>= 1)
+        if (wide & 1u) {
+            uint32_t ch = i >> 3, sb = i & 7u, q = (uint32_t)s[ch][sb];
+            s[ch][sb] = dequant_wide(q, d->bits[ch][sb], d->sf[ch][sb]);
 #ifdef SBC_DEC_TEST_HOOK
-            if (sbc_dec_test_hook) sbc_dec_test_hook(d->block, ch, sb, (uint16_t)q, s[ch][sb]);
+            if (sbc_dec_test_hook) sbc_dec_test_hook(d->block, (uint8_t)ch, (uint8_t)sb, (uint16_t)q, s[ch][sb]);
 #endif
         }
-    for (uint8_t sb = 0; d->join && sb < h->subbands; sb++)
-        if (d->join & (1u << sb)) {
+    d->pos = (uint16_t)(d->pos + d->blkbits);
+    for (uint32_t j = d->join, sb = 0; j; j >>= 1, sb++)
+        if (j & 1u) {
             int32_t a = s[0][sb], b = s[1][sb];
             s[0][sb] = a + b;
             s[1][sb] = a - b;
         }
-    d->head = d->head ? (uint8_t)(d->head - 1u) : 9u;
-    synth(d, 0, s[0], out0);
-    if (h->channels == 2) synth(d, 1, s[1], out1);
+    uint8_t hd = d->head = d->head ? (uint8_t)(d->head - 1u) : 9u;
+#if SBC_ASM
+    if (M == 8) {   // a nonzero return: some value needs the history clamp
+        for (uint8_t ch = 0; ch < chs; ch++)
+            if (sbc_dct8_m0(s[ch], &d->v[ch][0][hd]))
+                for (unsigned i = 0; i < 8; i++) d->v[ch][i][hd] = vclamp(d->v[ch][i][hd]);
+    } else
+#endif
+    {
+        matrix(d, 0, s[0]);
+        if (chs == 2) matrix(d, 1, s[1]);
+    }
+    // Slot k has block age (k - hd) mod 10; even slots are an even age exactly when hd is even.
+    const uint16_t *rows = M == 8 ? k_rows8[hd & 1u] : k_rows4[hd & 1u];
+    const int32_t *w = M == 8 ? &k_win8[0][10u - hd] : &k_win4[0][10u - hd];
+    d->block++;
+#if SBC_ASM
+    if (chs == 2) {   // both channels in one pass, to Q31 or PCM16
+        sbc_window2_m0(d->v[0], w, rows, out0 ? out0 : (int32_t *)(void *)lr, out0 ? out1 : NULL, M);
+        return true;
+    }
+#endif
+    synth(d, w, rows, out0, out1, lr);
+    return true;
+}
+
+bool sbc_dec_block(SbcDec *d, int32_t *out0, int32_t *out1) { return dec_block(d, out0, out1, NULL); }
+
+bool sbc_dec_block16(SbcDec *d, int16_t *lr) { return dec_block(d, NULL, NULL, lr); }
+
+
+bool sbc_dec_skip_block(SbcDec *d) {
+    if (!d->p || d->block >= d->h.blocks) return false;
+    d->pos = (uint16_t)(d->pos + d->blkbits);
     d->block++;
     return true;
 }

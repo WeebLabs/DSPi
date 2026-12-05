@@ -20,7 +20,7 @@
 // Fixed flash geometry: one spare entry beyond today's sources.
 #define INPUT_SOURCE_NAME_SLOTS  8
 
-_Static_assert(INPUT_SOURCE_MAX < INPUT_SOURCE_NAME_SLOTS,
+_Static_assert(INPUT_SOURCE_LAST < INPUT_SOURCE_NAME_SLOTS,
                "input source name table must cover every source");
 _Static_assert(NOTIFY_INPUT_SOURCE_NAME_LEN == INPUT_SOURCE_NAME_LEN &&
                DEVICE_NAME_LEN == INPUT_SOURCE_NAME_LEN,

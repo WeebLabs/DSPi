@@ -18,7 +18,16 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
    -DSBC_DEC_TEST_HOOK -I"$RADIO" -o "$WORK/sbc_test" "$HERE/sbc_test.c" "$HERE/sbc_ref.c" "$RADIO/sbc_dec.c" -lm
 status=0
 echo "== sbc_test (every configuration against the reference; fuzz: 20000 frames)"
-"$WORK/sbc_test" 20000 || status=1
+"$WORK/sbc_test" 20000 | tee "$WORK/narrow.log" || status=1
+
+# The RP2350 build (SBC_WIDE: 64-bit products) must give the same output, bit for bit.
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DSBC_WIDE=1 \
+   -DSBC_DEC_TEST_HOOK -I"$RADIO" -o "$WORK/sbc_test_wide" "$HERE/sbc_test.c" "$HERE/sbc_ref.c" "$RADIO/sbc_dec.c" -lm
+echo "== sbc_test, SBC_WIDE build: same matrix digest"
+"$WORK/sbc_test_wide" --digest | tee "$WORK/wide.log" || status=1
+n="$(grep -o 'digest 0x[0-9A-F]*' "$WORK/narrow.log")"
+w="$(grep -o 'digest 0x[0-9A-F]*' "$WORK/wide.log")"
+if [ -n "$n" ] && [ "$n" = "$w" ]; then echo "SBC_WIDE: identical ($n)"; else echo "FAIL SBC_WIDE: $w against $n"; status=1; fi
 
 FF="$(command -v ffmpeg || true)"
 if [ -z "$FF" ]; then

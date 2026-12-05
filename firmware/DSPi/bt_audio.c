@@ -1,58 +1,101 @@
 /*
  * bt_audio.c: see bt_audio.h. The host's working memory is a lease on the tail of the input
- * capture arena, the same span AirPlay leases, so only one of the two holds it at a time
+ * capture arena; while Bluetooth is the input, the playout holds the rest of the arena
  * ("Bluetooth audio" in current_architecture.md).
  */
 #include "bt_audio.h"
 
 #include <string.h>
 #include "config.h"
+#include "audio_input.h"
+#include "audio_pipeline.h"
+#include "dsp_pipeline.h"
+#include "input_servo.h"
 #include "input_source_names.h"
+#include "output_latency.h"
+#include "usb_audio.h"
 #include "usb_descriptors.h"
 #include "wireless.h"
+#include "radio/bt_play.h"
 #include "radio/radio_boot.h"
 #include "radio/sbc_dec.h"
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 #endif
-
-// Past every member of the inputs it coexists with: the AirPlay lease offset (airplay.c).
-#if PICO_RP2350
-#define BT_LEASE_OFF 8192u
-_Static_assert(sizeof(((InputCaptureArena *)0)->adat_ring) <= BT_LEASE_OFF, "ADAT ring reaches the Bluetooth lease");
-#else
-#define BT_LEASE_OFF 4096u
-_Static_assert(sizeof(((InputCaptureArena *)0)->i2s_ring) <= BT_LEASE_OFF, "I2S ring reaches the Bluetooth lease");
+#ifdef DSPI_RADIO_BENCH
+#include "pico/time.h"
+#include "radio/sbc_tone_frames.h"
 #endif
-_Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= BT_LEASE_OFF, "USB slots reach the Bluetooth lease");
 
 typedef struct {
     BtLink   link;
     BtHost   host;
-    SbcDec   dec;
-    uint8_t  proof[SBC_FRAME_MAX];
-    uint16_t proof_len;      // a frame waiting for (or in) its decode
-    bool     proof_busy;
-    uint16_t peak;
     bool     bond_pending;
     uint8_t  bond[RADIO_STORE_BOND_LEN];
 } BtLease;
-_Static_assert(BT_LEASE_OFF + sizeof(BtLease) <= sizeof(InputCaptureArena), "Bluetooth lease fits the arena");
+
+// The lease ends the arena, so the playout gets everything in front of it.
+#define BT_LEASE_OFF ((uint32_t)(sizeof(InputCaptureArena) - sizeof(BtLease)) & ~7u)
+// Past every member of the inputs it coexists with (and at least the AirPlay lease offset).
+#if PICO_RP2350
+_Static_assert(BT_LEASE_OFF >= 8192u, "ADAT ring reaches the Bluetooth lease");
+#else
+_Static_assert(BT_LEASE_OFF >= 4096u, "I2S ring reaches the Bluetooth lease");
+#endif
+_Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= BT_LEASE_OFF, "USB slots reach the Bluetooth lease");
+
+#ifdef DSPI_RADIO_BENCH
+typedef struct {
+    uint8_t  mode;                 // 0 off, 1 44.1 kHz, 2 48 kHz; 3 and 4 the same with the phone pattern
+    uint8_t  jitter_ms;
+    int16_t  ppm;
+    uint16_t stall_ms;             // every 10 s, packets held this long then sent at once
+    uint16_t ix;                   // next tone frame
+    uint32_t dur_ns, rng, sent;
+    uint64_t t0_us, ideal_ns, release_us;
+} BtInject;
+// Bench .bss, not the arena span, so bench builds keep the release ring size.
+static BtInject s_inj;
+static struct {
+    uint32_t slices, steps, long_slices;   // long: past 100 us
+    uint16_t worst_step;
+} s_dec;
+#endif
+
+// The playout's arena span while Bluetooth is the input (INPUT_ARENA_WIRELESS).
+typedef struct {
+    BtPlay   play;
+    uint32_t win_us, cpu_us;       // decode and delivery time in the current second
+    uint32_t waits, inline_dec;    // deliveries that waited for decode, and those that had to decode
+    uint16_t cpu_permille, worst_dec_us, worst_deliver_us;
+    int16_t  peak, peak_shown;     // output peak (PCM16) this second and the last
+} BtSel;
+#define BT_SEL_RING_OFF ((sizeof(BtSel) + 7u) & ~7u)
+_Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_LEASE_OFF, "Bluetooth playout fits the arena");
+
+#define DECODE_SLICE_US 60u        // no further step past this, judged by the last: keeps slices under 100 us
+#define DECODE_START    32u        // stage room (samples) that starts a slice: fewer, longer slices
 
 // Bond record (radio record bonds[]): address, key, key type, sequence (0: empty slot), volume.
 enum { B_ADDR = 0, B_KEY = 6, B_TYPE = 22, B_SEQ = 23, B_VOL = 25 };
 
 static BtLease   *s_bt;       // the lease, NULL when none
+static BtSel     *s_sel;      // the playout, NULL unless Bluetooth is the input
 static RadioBoot *s_rb;
 static uint8_t    s_cfg;
+static uint16_t   s_starts;   // stream starts already followed
+volatile bool     bt_audio_live;
+volatile bool     bt_audio_on_input;
+volatile uint8_t  bt_audio_cpu_pct;
 
 static BtLease *lease(void) { return (BtLease *)(void *)((uint8_t *)&input_capture_arena + BT_LEASE_OFF); }
+static BtSel *sel_mem(void) { return (BtSel *)(void *)&input_capture_arena; }
 
 static bool fits(InputArenaOwner o) {
 #if PICO_RP2350
-    return o == INPUT_ARENA_USB || o == INPUT_ARENA_ADAT;
+    return o == INPUT_ARENA_USB || o == INPUT_ARENA_ADAT || o == INPUT_ARENA_WIRELESS;
 #else
-    return o == INPUT_ARENA_USB || o == INPUT_ARENA_I2S;
+    return o == INPUT_ARENA_USB || o == INPUT_ARENA_I2S || o == INPUT_ARENA_WIRELESS;
 #endif
 }
 
@@ -98,11 +141,55 @@ static void bond_new(void *ctx, const uint8_t addr[6], const uint8_t key[16], ui
 
 static void name_fn(char out[32]) { device_name_get(out); }
 
-static void media_frame(void *ctx, const uint8_t *f, uint16_t n) {
-    BtLease *l = ctx;
-    if (l->proof_busy || n > sizeof l->proof) return;
-    memcpy(l->proof, f, n);
-    l->proof_len = n;
+static uint32_t rate_of(const uint8_t sbc[4]) { return sbc[0] & 0x10u ? 48000u : 44100u; }
+static uint16_t spf_of(const uint8_t sbc[4]) {
+    uint8_t b = sbc[1] & 0x80u ? 4u : sbc[1] & 0x40u ? 8u : sbc[1] & 0x20u ? 12u : 16u;
+    return (uint16_t)(b * (sbc[1] & 0x08u ? 4u : 8u));
+}
+
+static bool injecting(const BtSel *s) {
+#ifdef DSPI_RADIO_BENCH
+    (void)s;
+    return s_inj.mode != 0;
+#else
+    (void)s;
+    return false;
+#endif
+}
+
+// Lock loss and deselect can leave no packet to republish cpu0_load without the share.
+static void cpu_share_clear(void) {
+    if (bt_audio_cpu_pct) global_status.cpu0_load = 0;
+    bt_audio_cpu_pct = 0;
+}
+
+static void refresh_live(void) {
+    bt_audio_live = s_sel && bt_play_ready(&s_sel->play);
+    if (!bt_audio_live) cpu_share_clear();
+}
+
+// Follows the phone's stream: a new start (re)starts the playout, a suspend or loss lets it drain.
+static void sync_stream(BtSel *s) {
+    if (injecting(s)) return;
+    BtPlay *p = &s->play;
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    if (h && h->av.state == BT_AV_STREAMING) {
+        if (h->ms.starts != s_starts) {
+            s_starts = h->ms.starts;
+            bt_play_start(p, rate_of(h->av.sbc), spf_of(h->av.sbc), time_us_32());
+        }
+    } else if (p->state != BT_PLAY_IDLE && !p->ending) {
+        bt_play_end(p);
+    }
+}
+
+static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
+    (void)ctx;
+    BtSel *s = s_sel;
+    if (!s || injecting(s)) return;
+    sync_stream(s);
+    bt_play_push(&s->play, f, flen, cnt, time_us_32());
+    refresh_live();
 }
 
 static void lease_take(void) {
@@ -114,13 +201,10 @@ static void lease_take(void) {
     o->bond_find = bond_find;
     o->bond_new = bond_new;
     o->name = name_fn;
-    o->media_frame = media_frame;
+    o->media = media;
     o->ctx = l;
     o->did_product = USB_PRODUCT_ID;
     o->did_version = FW_VERSION_PACKED;
-    l->proof_len = 0;
-    l->proof_busy = false;
-    l->peak = 0;
     l->bond_pending = false;
     memset(&l->host, 0, sizeof l->host);
     s_bt = l;
@@ -147,49 +231,247 @@ void bt_audio_config(uint8_t cfg) {
 
 bool bt_audio_leased(void) { return s_bt != NULL; }
 
-// One SBC block of the proof frame per pass (about 45 us on RP2040, sbc_bench.c).
-static void proof_step(BtLease *l) {
-    BtMediaStats *m = &l->host.ms;
-    if (!l->proof_busy) {
-        if (!l->proof_len) return;
-        sbc_dec_reset(&l->dec);
-        if (sbc_dec_begin(&l->dec, l->proof, l->proof_len) < 0) {
-            m->proofs_bad++;
-            l->proof_len = 0;
-            return;
-        }
-        l->proof_busy = true;
-        l->peak = 0;
-        return;
-    }
-    int32_t o0[SBC_MAX_SB], o1[SBC_MAX_SB];
-    if (sbc_dec_block(&l->dec, o0, o1)) {
-        for (unsigned i = 0; i < l->dec.h.subbands; i++) {
-            int32_t a = o0[i] >> 16, b = l->dec.h.channels == 2 ? o1[i] >> 16 : 0;
-            uint16_t pa = (uint16_t)(a < 0 ? -a : a), pb = (uint16_t)(b < 0 ? -b : b);
-            if (pa > l->peak) l->peak = pa;
-            if (pb > l->peak) l->peak = pb;
-        }
-        return;
-    }
-    m->proofs_ok++;
-    m->proof_peak = l->peak;
-    l->proof_busy = false;
-    l->proof_len = 0;
+#ifdef DSPI_RADIO_BENCH
+static uint32_t inj_rand(BtInject *j) {
+    j->rng ^= j->rng << 13;
+    j->rng ^= j->rng >> 17;
+    j->rng ^= j->rng << 5;
+    return j->rng;
 }
 
-void bt_audio_poll(void) {
+// Phone pattern: the link opens every 10 to 80 ms (one time in ten, 115 to 140 ms) and every
+// packet made since goes out at once; fitted to an iPhone's arrivals (sub-plan section 14).
+static uint32_t inj_open_gap_us(BtInject *j) {
+    uint32_t r = inj_rand(j);
+    return r % 10u ? 10000u + (r >> 8) % 70001u : 115000u + (r >> 8) % 25001u;
+}
+
+// Packets of tone frames at the phone's pace: 7 frames with jitter and periodic stalls as asked,
+// or 8 frames in the phone pattern.
+static void inject_step(BtSel *s) {
+    BtInject *j = &s_inj;
+    bool phone = j->mode >= 3;
+    uint64_t now = time_us_64();
+    for (int n = 0; n < 4 && now >= j->release_us; n++) {
+        if (phone && j->t0_us + j->ideal_ns / 1000u > j->release_us) {   // nothing made yet: next opening
+            j->release_us += inj_open_gap_us(j);
+            continue;
+        }
+        uint8_t left = phone ? 8u : 7u;
+        while (left) {
+            uint8_t k = (uint8_t)(SBC_TONE_FRAMES - j->ix < left ? SBC_TONE_FRAMES - j->ix : left);
+            bt_play_push(&s->play, k_sbc_tone[j->ix], SBC_TONE_FRAME_LEN, k, (uint32_t)now);
+            j->ix = (uint16_t)((j->ix + k) % SBC_TONE_FRAMES);
+            left = (uint8_t)(left - k);
+        }
+        j->sent++;
+        j->ideal_ns += j->dur_ns;
+        if (phone) continue;
+        uint64_t rel = j->t0_us + j->ideal_ns / 1000u;
+        if (j->jitter_ms) rel += inj_rand(j) % (j->jitter_ms * 1000u);
+        uint32_t in10 = (uint32_t)((j->ideal_ns / 1000000u) % 10000u);
+        if (j->stall_ms && in10 < j->stall_ms) rel += (uint64_t)(j->stall_ms - in10) * 1000u;
+        if (rel > j->release_us) j->release_us = rel;
+    }
+}
+#endif
+
+// Stream following and the estimator window; decode (and the bench injector) run at the delivery points.
+static void play_poll(BtSel *s) {
+    BtPlay *p = &s->play;
+    sync_stream(s);
+    uint32_t t = time_us_32();
+    bt_play_tick(p, t);
+    if (t - s->win_us >= 1000000u) {
+        s->cpu_permille = (uint16_t)(s->cpu_us / ((t - s->win_us) / 1000u));
+        bt_audio_cpu_pct = bt_audio_live ? bt_play_cpu_pct(s->cpu_permille) : 0u;
+        s->cpu_us = 0;
+        s->win_us = t;
+        s->peak_shown = s->peak;
+        s->peak = 0;
+    }
+    refresh_live();
+}
+
+void bt_audio_poll(bool busy) {
+    (void)busy;
     if (!(s_cfg & BT_CFG_ON)) return;
+    if (s_sel) play_poll(s_sel);
     if (!s_bt) {
         if (!fits(input_arena_get_owner()) || airplay_holds()) return;
         lease_take();
     }
-    proof_step(s_bt);
 }
 
 void bt_audio_arena_claim(InputArenaOwner owner) {
     if (s_bt && !fits(owner)) lease_end();
 }
+
+// ---- Bluetooth as the input source ----
+
+bool bt_audio_selectable(void) { return (s_cfg & BT_CFG_ON) != 0; }
+
+void bt_audio_select(void) {
+    if (s_sel) return;
+    input_arena_claim(INPUT_ARENA_WIRELESS);
+    BtSel *s = sel_mem();
+    memset(s, 0, sizeof *s);
+#ifdef DSPI_RADIO_BENCH
+    memset(&s_inj, 0, sizeof s_inj);
+    memset(&s_dec, 0, sizeof s_dec);
+#endif
+    bt_play_init(&s->play, (uint8_t *)s + BT_SEL_RING_OFF, BT_LEASE_OFF - BT_SEL_RING_OFF);
+    s->win_us = time_us_32();
+    s_sel = s;
+    bt_audio_on_input = true;
+    s_starts = s_bt ? (uint16_t)(s_bt->host.ms.starts - 1u) : 0u;   // a stream already running starts now
+    sync_stream(s);
+    refresh_live();
+}
+
+void bt_audio_deselect(void) {
+    if (!s_sel) return;
+    s_sel = NULL;
+    bt_audio_live = bt_audio_on_input = false;
+    cpu_share_clear();
+    input_arena_release(INPUT_ARENA_WIRELESS);
+    input_servo_reset();   // park the VCXO; no longer tracking
+}
+
+bool bt_audio_locked(void) {
+    refresh_live();
+    return bt_audio_live;
+}
+
+uint32_t bt_audio_rate(void) { return s_sel && s_sel->play.state != BT_PLAY_IDLE ? s_sel->play.rate : 0u; }
+
+// Steps while the stage has room. A slice's first step finds the decoder out of the XIP cache and
+// costs about twice a later one, so the next step is judged by the last, not the worst.
+static void decode_ahead(BtSel *s) {
+    BtPlay *p = &s->play;
+    if (!bt_play_wants_decode(p) || (p->state == BT_PLAY_RUN && BT_PLAY_STG - bt_play_stage_count(p) < DECODE_START)) return;
+    uint32_t t0 = time_us_32(), t = t0, unit = 0;
+    do {
+        if (!bt_play_decode_step(p)) break;
+        uint32_t t1 = time_us_32();
+        unit = t1 - t;
+#ifdef DSPI_RADIO_BENCH
+        s_dec.steps++;
+        if (t1 - t > s_dec.worst_step) s_dec.worst_step = (uint16_t)(t1 - t > 0xFFFFu ? 0xFFFFu : t1 - t);
+#endif
+        t = t1;
+    } while (t - t0 + unit <= DECODE_SLICE_US && bt_play_wants_decode(p));
+#ifdef DSPI_RADIO_BENCH
+    s_dec.slices++;
+    s_dec.long_slices += t - t0 > 100u;
+#endif
+    s->cpu_us += t - t0;
+    if (t - t0 > s->worst_dec_us) s->worst_dec_us = (uint16_t)(t - t0 > 0xFFFFu ? 0xFFFFu : t - t0);
+}
+
+// Pull model: the playout hands out what slot 0 needs, silence included, so the outputs never
+// starve while the input is locked (siggen_pump() paces the same way). Decode runs ahead in slices,
+// so a delivery copies; one the stage cannot cover waits unless slot 0 is about to run dry.
+void bt_audio_deliver(void) {
+    BtSel *s = s_sel;
+    if (!s) return;
+#ifdef DSPI_RADIO_BENCH
+    if (s_inj.mode) inject_step(s);
+#endif
+    decode_ahead(s);
+    if (!bt_audio_locked() || output_type_switch_in_progress || slot_fill_at_target(0)) return;
+    uint32_t min_frames, n = producer_block_bounds(&min_frames);
+    if (!n) return;
+    uint32_t k = bt_play_pullable(&s->play, n);
+    if (k < min_frames) {
+        uint32_t fill;
+        if (!output_rings_any_enabled() || (get_slot_consumer_fill_frames(0, &fill) && fill >= min_frames)) {
+            s->waits++;
+            return;
+        }
+        s->inline_dec++;
+    } else {
+        n = k;
+    }
+    uint32_t t0 = time_us_32();
+    int16_t l[48], r[48];
+    int16_t pk = s->peak;
+    for (uint32_t done = 0; done < n;) {
+        uint32_t k = n - done < 48u ? n - done : 48u;
+        bt_play_pull(&s->play, l, r, k, t0);
+        for (uint32_t i = 0; i < k; i++) {
+            int16_t a = l[i] < 0 ? (int16_t)-(l[i] + 1) : l[i], b = r[i] < 0 ? (int16_t)-(r[i] + 1) : r[i];
+            if (a > pk) pk = a;
+            if (b > pk) pk = b;
+#if PICO_RP2350
+            buf_l[done + i] = (float)l[i] * (1.0f / 32768.0f) * global_preamp_linear[0];
+            buf_r[done + i] = (float)r[i] * (1.0f / 32768.0f) * global_preamp_linear[1];
+#else
+            buf_l[done + i] = fast_mul_q28((int32_t)l[i] << 14, global_preamp_mul[0]);   // the S/PDIF scale
+            buf_r[done + i] = fast_mul_q28((int32_t)r[i] << 14, global_preamp_mul[1]);
+#endif
+        }
+        done += k;
+    }
+    s->peak = pk;
+    uint32_t dt = time_us_32() - t0;
+    s->cpu_us += dt;
+    if (dt > s->worst_deliver_us) s->worst_deliver_us = (uint16_t)(dt > 0xFFFFu ? 0xFFFFu : dt);
+    process_input_block(n);
+    refresh_live();
+}
+
+static float play_hz(const BtSel *s) { return (float)s->play.rate * (1.0f + s->play.ppm * 1e-6f); }
+
+void bt_audio_seed_servo(void) {
+    if (s_sel && s_sel->play.rate) input_servo_seed(play_hz(s_sel), s_sel->play.rate);
+}
+
+void bt_audio_servo(void) {
+    static uint32_t last_us;
+    if (!s_sel || !bt_audio_live || s_sel->play.rate != audio_state.freq) return;
+    if (input_servo_tick_due(&last_us)) input_servo_apply(play_hz(s_sel), -1);
+}
+
+#ifdef DSPI_RADIO_BENCH
+int bt_audio_inject_set(uint8_t mode, int16_t ppm, uint8_t jitter_ms, uint16_t stall_ms) {
+    BtSel *s = s_sel;
+    if (!s || mode > 4) return -1;
+    BtInject *j = &s_inj;
+    if (!mode) {
+        if (j->mode) bt_play_end(&s->play);
+        j->mode = 0;
+        return 0;
+    }
+    memset(j, 0, sizeof *j);
+    memset(&s_dec, 0, sizeof s_dec);   // a run's worst figures are its own
+    s->worst_dec_us = s->worst_deliver_us = 0;
+    s->waits = s->inline_dec = 0;
+    j->mode = mode;
+    j->ppm = ppm;
+    j->jitter_ms = jitter_ms;
+    j->stall_ms = stall_ms > 5000u ? 5000u : stall_ms;
+    uint32_t rate = mode == 2 || mode == 4 ? 48000u : 44100u;
+    j->dur_ns = (uint32_t)((mode >= 3 ? 8.0 : 7.0) * 128.0 * 1e9 / ((double)rate * (1.0 + ppm * 1e-6)));
+    j->rng = 0x9E3779B9u;
+    j->t0_us = j->release_us = time_us_64();
+    bt_play_start(&s->play, rate, 128, (uint32_t)j->t0_us);
+    return 0;
+}
+
+void bt_audio_inject_get(uint8_t out[16]) {
+    memset(out, 0, 16);
+    const BtSel *s = s_sel;
+    if (!s) return;
+    const BtInject *j = &s_inj;
+    out[0] = j->mode;
+    out[1] = j->jitter_ms;
+    memcpy(out + 2, &j->ppm, 2);
+    memcpy(out + 4, &j->stall_ms, 2);
+    memcpy(out + 8, &j->sent, 4);
+    memcpy(out + 12, &j->dur_ns, 4);
+}
+#endif
 
 void bt_audio_bond_apply(RadioStoreRec *n) {
     if (!s_bt || !s_bt->bond_pending) return;
@@ -253,9 +535,6 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         for (unsigned i = 0; i < BT_L2_CHANS; i++) out[17] += h->ch[i].state == BT_CH_OPEN;
         memcpy(out + 18, h->av.sbc, 4);
         memcpy(out + 22, m->last_hdr, 3);
-        put16(out + 26, m->proofs_ok);
-        put16(out + 28, m->proofs_bad);
-        put16(out + 30, m->proof_peak);
         const uint32_t a[7] = { m->packets, m->bytes, m->gaps, m->frames, m->frame_errs, m->max_gap_us, m->worst_late_us };
         for (unsigned i = 0; i < 7; i++) put32(out + 32 + 4 * i, a[i]);
         put16(out + 60, m->reorder);
@@ -275,4 +554,42 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         for (unsigned i = 0; i < BT_N_COUNT; i++) put16(out + 124 + 2 * i, h->n[i]);
     }
     out[0] = f;
+    const BtSel *s = s_sel;
+    if (!s) return;
+    const BtPlay *p = &s->play;
+    const BtPlayStats *st = &p->st;
+    uint32_t rate = p->rate ? p->rate : 44100u, spf = p->spf ? p->spf : 128u, fill = bt_play_fill_samples(p);
+    put16(out + 26, (uint16_t)st->played);
+    put16(out + 28, (uint16_t)st->bad);
+    put16(out + 30, (uint16_t)s->peak_shown);
+    out[168] = p->state;
+    out[169] = (uint8_t)(BT_AF2_SELECTED | (bt_audio_live ? BT_AF2_LOCKED : 0u) | (injecting(s) ? BT_AF2_INJECTING : 0u) |
+                         (p->ending ? BT_AF2_ENDING : 0u));
+    put16(out + 170, (uint16_t)(fill / spf));
+    put16(out + 172, st->fill_min == 0xFFFFu ? 0u : st->fill_min);
+    put16(out + 174, st->fill_max);
+    put16(out + 176, bt_play_capacity_frames(p, p->flen ? p->flen : 119u));
+    put16(out + 178, (uint16_t)(p->depth * 1000u / rate));
+    put16(out + 180, (uint16_t)((uint64_t)fill * 10000u / rate));
+    put16(out + 182, (uint16_t)(p->ref_ms * 10.0f));
+    const uint32_t a[8] = { st->under_events, (uint32_t)((uint64_t)st->under_samples * 1000u / rate), st->late,
+                            st->overflow, st->trimmed, st->pushed, st->played, st->bad };
+    for (unsigned i = 0; i < 8; i++) put32(out + 184 + 4 * i, a[i]);
+    put32(out + 216, (uint32_t)(int32_t)(p->ppm * 100.0f));
+    put16(out + 220, s->cpu_permille);
+    put16(out + 222, s->worst_dec_us);
+    put16(out + 224, s->worst_deliver_us);
+    put16(out + 226, (uint16_t)(p->fill_ms * 10.0f));
+    put32(out + 228, p->rate);
+    put32(out + 232, (uint32_t)((uint64_t)st->silence_samples * 1000u / rate));
+    put16(out + 236, (uint16_t)st->windows);
+    put16(out + 238, (uint16_t)st->windows_used);
+    put16(out + 240, (uint16_t)s->waits);
+    put16(out + 242, (uint16_t)s->inline_dec);
+#ifdef DSPI_RADIO_BENCH
+    put32(out + 244, s_dec.slices);
+    put32(out + 248, s_dec.steps);
+    put16(out + 252, (uint16_t)s_dec.long_slices);
+    put16(out + 254, s_dec.worst_step);
+#endif
 }

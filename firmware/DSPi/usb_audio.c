@@ -302,6 +302,10 @@ void get_default_channel_name(int ch, uint8_t input_source,
         } else if (input_source == INPUT_SOURCE_ADAT) {
             // ADAT lightpipe carries 8 discrete channels; number them like USB.
             snprintf(buf, PRESET_NAME_LEN, "ADAT %d", ch + 1);
+#if DSPI_RADIO
+        } else if (input_source == INPUT_SOURCE_BLUETOOTH) {
+            snprintf(buf, PRESET_NAME_LEN, "BT %c", (ch % 2 == 0) ? 'L' : 'R');
+#endif
         } else {  // USB (and any future per-channel source)
             snprintf(buf, PRESET_NAME_LEN, "USB %d", ch + 1);
         }

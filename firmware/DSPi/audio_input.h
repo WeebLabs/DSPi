@@ -21,9 +21,17 @@ typedef enum {
     INPUT_SOURCE_SPDIF2 = 4,   // Optional SPDIF input 2 (disabled until enabled by host)
     INPUT_SOURCE_SPDIF3 = 5,   // Optional SPDIF input 3 (disabled until enabled by host)
     INPUT_SOURCE_SPDIF4 = 6,   // Optional SPDIF input 4 (disabled until enabled by host)
+    INPUT_SOURCE_BLUETOOTH = 7,   // A2DP sink (DSPI_RADIO builds only; bt_audio.c)
 } InputSource;
 
-#define INPUT_SOURCE_MAX    INPUT_SOURCE_SPDIF4   // Highest valid value
+#define INPUT_SOURCE_MAX    INPUT_SOURCE_SPDIF4   // Highest wired input; S/PDIF index arithmetic ends here
+// Highest valid value. Bluetooth sits past INPUT_SOURCE_MAX so the S/PDIF block stays contiguous.
+#if DSPI_RADIO
+#define INPUT_SOURCE_LAST   INPUT_SOURCE_BLUETOOTH
+bool bt_audio_selectable(void);
+#else
+#define INPUT_SOURCE_LAST   INPUT_SOURCE_MAX
+#endif
 
 // Number of selectable SPDIF inputs. Input 0 (INPUT_SOURCE_SPDIF) is the
 // always-present one; inputs 1..3 (SPDIF2..SPDIF4) are optional and share the
@@ -216,7 +224,7 @@ static inline bool adat_slave_mode_active(void) {
 // Structurally valid input source value. ADAT (3) is structurally valid on
 // both platforms so presets round-trip; selectability is gated separately.
 static inline bool input_source_valid(uint8_t src) {
-    return src <= INPUT_SOURCE_MAX;
+    return src <= INPUT_SOURCE_LAST;
 }
 
 // True for any of the SPDIF inputs
@@ -271,6 +279,9 @@ static inline bool input_source_selectable(uint8_t src) {
 #endif
     }
     if (src == INPUT_SOURCE_I2S) return i2s_input_enabled != 0;
+#if DSPI_RADIO
+    if (src == INPUT_SOURCE_BLUETOOTH) return bt_audio_selectable();
+#endif
     if (!input_source_is_spdif(src)) return true;
     return spdif_input_enabled(spdif_index_for_source(src));
 }

@@ -16,6 +16,7 @@
 #endif
 #include "usb_health.h"
 #include "sbc_bench.h"
+#include "bt_audio.h"
 #include "tusb.h"
 #endif
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)
@@ -295,6 +296,11 @@ static VcResult diag_usb_health_get(VcCtx *c) {
     return VC_OK;
 }
 
+static VcResult diag_usb_ep0_get(VcCtx *c) {
+    usb_health_ep0_state(c->out);
+    return VC_OK;
+}
+
 static VcResult diag_radio_ctrl_get(VcCtx *c) {
     const RadioStoreRec *r = wireless_store();
     vc_out_u8(c, 0, r ? r->ctrl_enable : 0);
@@ -380,14 +386,16 @@ static VcResult diag_radio_prof_get(VcCtx *c) {
     vc_out_u8(c, 44, b->worst_tag);
     vc_out_u8(c, 45, b->pm_state);
     vc_out_u32(c, 48, (uint32_t)b->pm);
+    vc_out_u32(c, 52, (uint32_t)b->btc);
     return VC_OK;
 }
 
 static VcResult diag_radio_prof_set(VcCtx *c) {
-    if (c->in[0] & ~0x1Fu) return VC_ERR_VALUE;
+    if (c->in[0] & ~0x3Fu || ((c->in[0] & 0x20u) && c->in_len < 2)) return VC_ERR_VALUE;
     memset(&net_big_prof, 0, sizeof net_big_prof);
     net_big_prof.mode = (uint8_t)(c->in[0] & 0x0Fu);
-    if (c->in[0] & 0x10u) net_big_prof.pm_state = 1;
+    net_big_prof.btc_set = (c->in[0] & 0x20u) ? (int16_t)c->in[1] : -1;
+    if (c->in[0] & 0x30u) net_big_prof.pm_state = 1;
     return VC_OK;
 }
 
@@ -438,6 +446,20 @@ static VcResult diag_radio_sbc_get(VcCtx *c) {
 
 static VcResult diag_radio_sbc_set(VcCtx *c) {
     return sbc_bench_start(c->in[0]) == 0 ? VC_OK : VC_ERR_STATE;
+}
+#endif
+
+#ifdef DSPI_RADIO_BENCH
+static VcResult diag_bt_inject_get(VcCtx *c) {
+    bt_audio_inject_get(c->out);
+    return VC_OK;
+}
+
+static VcResult diag_bt_inject_set(VcCtx *c) {
+    int16_t ppm = (int16_t)(c->in[2] | (c->in[3] << 8));
+    uint16_t stall = (uint16_t)(c->in[4] | (c->in[5] << 8));
+    if (c->in[0] > 4) return VC_ERR_VALUE;
+    return bt_audio_inject_set(c->in[0], ppm, c->in[1], stall) == 0 ? VC_OK : VC_ERR_STATE;
 }
 #endif
 

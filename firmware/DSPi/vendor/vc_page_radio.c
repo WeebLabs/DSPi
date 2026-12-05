@@ -7,6 +7,7 @@
 #include "radio/ctrl_radio.h"
 #include "radio/net_mdns.h"
 #include "bt_audio.h"
+#include "audio_input.h"
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 _Static_assert(AIRPLAY_STATUS_LEN == 92u, "RADIO.AIRPLAY_STATUS length");
@@ -360,6 +361,10 @@ static VcResult radio_bt_config_get(VcCtx *c) {
 
 static VcResult radio_bt_config_set(VcCtx *c) {
     if (c->in[0] & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
+    // The input must leave Bluetooth before the sink goes off (the playout would lose its host).
+    if (!(c->in[0] & BT_CFG_ON) && (active_input_source == INPUT_SOURCE_BLUETOOTH ||
+                                    (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH)))
+        return VC_ERR_STATE;
     return (VcResult)wireless_bt_set(c->in[0]);
 }
 

@@ -18,6 +18,9 @@ typedef struct {
     uint8_t  last_setup[8];   // as on the wire: bmRequestType, bRequest, wValue, wIndex, wLength
     uint32_t mark_served, mark_setups, mark_us;   // EP0 wedge check
     uint32_t next_save_us;
+    uint32_t setup_irqs;      // SETUPs the IRQ handed to the stack, queued or not (wedge study)
+    uint32_t ep0_stalls;      // EP0 STALLs the stack armed (both directions count)
+    uint8_t  stall_setup[8];  // the request being handled at the last EP0 STALL
 } UsbHealth;
 
 // Previous boot's copy, from watchdog scratch 0 to 3. Nothing survives a power cycle.
@@ -31,5 +34,7 @@ void usb_health_poll(uint32_t now_us); // main loop: refresh the scratch copy, E
 bool usb_health_bus_bad(void);         // the stack reports not mounted, or suspended
 const UsbHealth *usb_health(void);
 const UsbHealthPrev *usb_health_prev(void);
+// DIAG.USB_EP0_STATE: the counters above plus the live EP0, SIE and NVIC state (32 B).
+void usb_health_ep0_state(uint8_t out[32]);
 
 #endif // USB_HEALTH_H

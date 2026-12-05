@@ -15,7 +15,7 @@ mkdir -p "$WORK"
 
 SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
       "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
-      "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/sbc_dec.c"
+      "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/sbc_dec.c" "$RADIO/bt_play.c"
       "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c")
 # The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -57,6 +57,10 @@ echo "== radio_big_test";   "$WORK/radio_big_test" || status=1
 echo "== bt_host_test (Bluetooth host over scripted HCI traces; fuzz: 20000 rounds)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_host_test" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
 "$WORK/bt_host_test" 20000 || status=1
+
+echo "== bt_play_test (playout against simulated phones; ring fuzz: 200000 operations)"
+cc "${CFLAGS[@]}" -o "$WORK/bt_play_test" "$HERE/bt_play_test.c" "$RADIO/sbc_dec.c" -lm
+"$WORK/bt_play_test" 200000 || status=1
 
 echo "== ap_crypto_test (vectors from $(command -v openssl), key $(basename "$KEY"))"
 python3 -I "$ROOT/tools/airplay_key/gen_key_header.py" "$KEY" "$WORK/airplay_key.h"

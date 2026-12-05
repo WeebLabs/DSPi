@@ -42,8 +42,8 @@ typedef struct {
     bool (*bond_find)(void *ctx, const uint8_t addr[6], uint8_t key[16]);
     void (*bond_new)(void *ctx, const uint8_t addr[6], const uint8_t key[16], uint8_t type);
     void (*name)(char out[32]);
-    // Once a second while streaming: the first SBC frame of a media packet (decode proof).
-    void (*media_frame)(void *ctx, const uint8_t *frame, uint16_t n);
+    // Each in-order media packet while streaming: cnt SBC frames of flen bytes, header checked.
+    void (*media)(void *ctx, const uint8_t *frames, uint16_t flen, uint8_t cnt);
     void *ctx;
     uint16_t did_product, did_version;   // Device ID record
 } BtHostOps;
@@ -69,12 +69,12 @@ enum {
 
 typedef struct {
     uint32_t packets, bytes, gaps, frames, frame_errs;
-    uint32_t max_gap_us, worst_late_us;   // late: against the earliest-arrival line of RTP time
+    uint32_t max_gap_us, worst_late_us;   // late: against the arrival line of SBC sample time
     uint16_t reorder, smallest, largest, starts;
     uint16_t hist[BT_GAP_BINS];
     uint16_t hyp_miss[BT_HYP], hyp_ev[BT_HYP];   // packets later than each depth; runs of them
-    uint16_t proofs_ok, proofs_bad, proof_peak;  // decode proof; peak in PCM16 units
     uint8_t  last_hdr[3];                        // SBC header bytes 1 to 3 of the newest frame
+    uint16_t rtp_q8;                             // RTP ticks per audio sample, Q8, last in-order pair
 } BtMediaStats;
 
 typedef struct {
@@ -86,8 +86,10 @@ typedef struct {
     bool     seq_ok, timed;
     uint16_t seq;
     uint8_t  hyp_prev;       // bit per depth: the previous packet was late at that depth
-    uint32_t ts0, t0_us, last_us, proof_us, rate;
-    int32_t  late_min;
+    uint16_t smp_prev;       // samples in the previous in-order packet
+    uint32_t pos, t0_us, last_us, ts_prev, floor_t, win_t;   // pos: samples since the anchor
+    int32_t  late_min;       // the arrival line: slew limited, so a start-up burst cannot drag it down
+    int32_t  win_min[2];     // earliest arrival in this and the previous second
 } BtAvdtp;
 
 typedef struct {

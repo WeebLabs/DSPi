@@ -27,6 +27,8 @@ SCAN_STATES = "IDLE WAITING RUNNING DONE FAILED".split()
 SCAN_SEC = ((0x02, "WPA"), (0x04, "WPA2"), (0x08, "WPA3"), (0x10, "802.1X"))
 SCAN_CIPHER = ((0x01, "TKIP"), (0x02, "AES"))
 DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF071, 0xF072, 0xF074
+DIAG_USB_EP0_STATE = 0xF07D
+DIAG_BT_INJECT = 0xF07E
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
@@ -796,6 +798,15 @@ def cmd_usb(dev):
     print(f"stack      {'mounted' if flags & 1 else 'NOT mounted'}, {'SUSPENDED' if flags & 2 else 'not suspended'}"
           f", {'ready' if flags & 4 else 'not ready'}")
     print(f"last reset {name_of(RESET_NAMES, prev_reset)}")
+    try:
+        e = dev.pget(DIAG_USB_EP0_STATE, length=32)
+        irqs, queued, stalls, sie, inte, bin_, bout, arm = struct.unpack_from("<5I2HI", e, 0)
+        print(f"ep0        SETUP IRQs {irqs}, queued {queued} ({irqs - queued} dropped by a full event queue), "
+              f"EP0 STALLs {stalls}, last stalled {fmt_setup(bytes(e[28:32]) + bytes(4))[:46]}")
+        print(f"           SIE_STATUS 0x{sie:08x} INTE 0x{inte:08x} EP0 IN 0x{bin_:04x} OUT 0x{bout:04x} "
+              f"STALL_ARM {arm & 3} USB IRQ {'on' if arm & 0x100 else 'OFF'} events {'waiting' if arm & 0x200 else 'none'}")
+    except Exception:
+        pass
     if not words[0]:
         print("previous   no copy (power-on, or the previous firmware kept none); nothing survives a power cycle")
         return 0
@@ -947,6 +958,8 @@ BT_N = ["events", "acl_in", "acl_out", "cmds", "cmd_fails", "conns", "conn_rejec
         "key_found", "key_missing", "pin_rejects", "l2_conns", "l2_rejects", "sdp_reqs", "av_signals", "av_rejects",
         "reasm_drops", "queue_full", "acl_frags_out"]
 BT_DEPTHS = [20, 40, 60, 100, 150, 200, 300]
+BT_PLAY = ["IDLE", "FILLING", "PLAYING", "UNDERRUN", "REFILLING"]
+BT_AF2 = [(1, "selected"), (2, "locked"), (4, "injector"), (8, "draining")]
 
 
 def fmt_sbc(e):
@@ -968,7 +981,7 @@ def cmd_bt_audio(dev, setting):
                 break
             time.sleep(0.1)
     c = bytes(dev.pget(RADIO_BT_CONFIG, length=4))
-    r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=168))
+    r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
     flags = " ".join(n for b, n in BT_AF if r[0] & b) or "off"
     op = struct.unpack_from("<H", r, 4)[0]
     print(f"bt audio   stored 0x{c[0]:02x} (1 on, 2 discoverable, 4 connectable){' (write queued)' if c[1] & 1 else ''}; "
@@ -980,15 +993,13 @@ def cmd_bt_audio(dev, setting):
     if any(r[18:22]):
         print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
               f"(bitpool {r[23]})")
-    ok, bad, peak = struct.unpack_from("<3H", r, 26)
     pk, by, gaps, frames, ferr, maxgap, late = struct.unpack_from("<7I", r, 32)
     reorder, small, large, starts = struct.unpack_from("<4H", r, 60)
     hist = struct.unpack_from("<6H", r, 68)
     miss = struct.unpack_from("<7H", r, 80)
     ev = struct.unpack_from("<7H", r, 94)
     print(f"media      {pk} packets, {by} bytes, {gaps} missing, {reorder} reordered, sizes {small}..{large} B, "
-          f"{frames} SBC frames, {ferr} payload errors, {starts} starts; decode proofs {ok} good {bad} bad, "
-          f"last peak {peak}")
+          f"{frames} SBC frames, {ferr} payload errors, {starts} starts")
     print(f"arrival    longest gap {maxgap / 1000:.1f} ms, worst lateness {late / 1000:.1f} ms; gaps "
           f"<10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in hist)}")
     print("depths     " + ", ".join(f"{d} ms: {m} late in {e} runs" for d, m, e in zip(BT_DEPTHS, miss, ev)))
@@ -997,6 +1008,47 @@ def cmd_bt_audio(dev, setting):
     n = struct.unpack_from(f"<{ncount}H", r, 124)
     print(f"ring       {rin} records in, {rout} out, {chunks} chunks, {drops} dropped")
     print("counters   " + ", ".join(f"{name_of(BT_N, i)} {v}" for i, v in enumerate(n)))
+    if len(r) >= 236 and r[169] & 1:
+        print(fmt_bt_play(r))
+    else:
+        print("playout    Bluetooth is not the input")
+    return 0
+
+
+def fmt_bt_play(r):
+    """Playout fields of RADIO.BT_AUDIO_STATUS (offset 168 on; 26 to 31 are its decode counts)."""
+    flags = " ".join(n for b, n in BT_AF2 if r[169] & b)
+    now, lo, hi, cap, depth, now10, ref10 = struct.unpack_from("<7H", r, 170)
+    under, under_ms, late, over, trim, rx, dec, bad = struct.unpack_from("<8I", r, 184)
+    ppm100 = struct.unpack_from("<i", r, 216)[0]
+    cpu, wdec, wdel, filt10 = struct.unpack_from("<4H", r, 220)
+    rate, sil_ms = struct.unpack_from("<2I", r, 228)
+    wins, used, waits, inl = struct.unpack_from("<4H", r, 236) if len(r) >= 244 else (0, 0, 0, 0)
+    peak = struct.unpack_from("<H", r, 30)[0]
+    return "\n".join([
+        f"playout    {name_of(BT_PLAY, r[168])} ({flags}) at {rate} Hz; fill now {now} frames ({now10 / 10:.1f} ms), "
+        f"lowest {lo}, highest {hi}, ring {cap} frames, depth {depth} ms",
+        f"clock      trim {ppm100 / 100:+.2f} ppm; filtered peak fill {filt10 / 10:.1f} ms against reference {ref10 / 10:.1f} ms; "
+        f"{used} of {wins} windows used",
+        f"faults     {under} underruns ({under_ms} ms), {late} late frames dropped, {over} overflow drops, "
+        f"{trim} frames trimmed, {bad} bad frames; silence played {sil_ms} ms",
+        f"frames     {rx} received, {dec} decoded; output peak {peak} (PCM16, last second)",
+        f"cpu        decode and delivery {cpu / 10:.1f} % of the last second; worst decode slice {wdec} us, "
+        f"worst delivery {wdel} us; {waits} deliveries waited for decode, {inl} decoded inline",
+    ])
+
+
+def cmd_bt_inject(dev, spec):
+    """DIAG.BT_INJECT: MODE[,JITTER_MS[,PPM[,STALL_MS]]]; mode 0 stops, 1 starts at 44.1 kHz, 2 at 48 kHz,
+    3 and 4 the same in the iPhone pattern."""
+    if spec is not None:
+        v = [int(x) for x in spec.split(",")] + [0, 0, 0]
+        dev.pset(DIAG_BT_INJECT, struct.pack("<BBhH", v[0], v[1], v[2], v[3]))
+    r = bytes(dev.pget(DIAG_BT_INJECT, length=16))
+    ppm, stall = struct.unpack_from("<hH", r, 2)
+    sent, dur = struct.unpack_from("<II", r, 8)
+    print(f"injector   mode {r[0]}, jitter {r[1]} ms, sender clock {ppm:+d} ppm, stall {stall} ms each 10 s; "
+          f"{sent} packets sent, period {dur / 1e6:.4f} ms")
     return 0
 
 
@@ -1018,11 +1070,17 @@ def cmd_airplay(dev, setting, clear=False, latency=None):
     return 0
 
 
-def cmd_path_prof(dev, mode):
-    """Bench split of the large-frame path and the AES bench job (DIAG.RADIO_PATH_PROF)."""
-    if mode is not None:
+def cmd_path_prof(dev, mode, btc=None):
+    """Bench split of the large-frame path and the AES bench job (DIAG.RADIO_PATH_PROF).
+    btc writes the radio's btc_mode (Bluetooth coexistence) first, then reads it back with the power-save mode."""
+    if btc is not None:
+        dev.pset(DIAG_PATH_PROF, bytes([(mode or 0) | 0x20, btc]))
+        time.sleep(0.3)
+    elif mode is not None:
         dev.pset(DIAG_PATH_PROF, bytes([mode]))
-    r = bytes(dev.pget(DIAG_PATH_PROF, length=52))
+    if mode is not None and mode & 0x10 or btc is not None:
+        time.sleep(0.3)
+    r = bytes(dev.pget(DIAG_PATH_PROF, length=56))
     frames = struct.unpack_from("<I", r, 0)[0]
     t = struct.unpack_from("<6H", r, 4)
     a = struct.unpack_from("<4H", r, 20)
@@ -1038,7 +1096,8 @@ def cmd_path_prof(dev, mode):
     print(f"airplay    worst job step {h[6]} us with no stream playing, {h[7]} us while one plays")
     print(f"worst pass delivered: {tags or 'none of these'}")
     pm = struct.unpack_from("<i", r, 48)[0]
-    pst = {0: "not asked (MODE | 16 asks)", 1: "asked", 2: f"PM{pm}", 3: "query failed"}.get(r[45], str(r[45]))
+    btc = struct.unpack_from("<i", r, 52)[0]
+    pst = {0: "not asked (MODE | 16 asks)", 1: "asked", 2: f"PM{pm}, btc_mode {btc}", 3: f"query failed ({pm}, {btc})"}.get(r[45], str(r[45]))
     print(f"power save {pst}")
     return 0
 
@@ -1094,8 +1153,15 @@ def main(argv=None):
     ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden"],
                     help="Bluetooth audio sink status; on (discoverable, connectable), hidden (connectable only) "
                          "or off stores the setting first")
+    ap.add_argument("--bt-inject", nargs="?", const="", metavar="MODE[,JITTER,PPM,STALL]",
+                    help="bench: Bluetooth tone injector (Bluetooth must be the input); 0 stops, 1 starts at "
+                         "44.1 kHz, 2 at 48 kHz, 3 and 4 the same in an iPhone's arrival pattern; jitter and stall "
+                         "in ms, the sender clock in ppm")
     ap.add_argument("--path-prof", nargs="?", const=-1, type=int, metavar="MODE",
-                    help="bench: large-frame and AES step split; MODE sets the A/B switches and clears")
+                    help="bench: large-frame and AES step split; MODE sets the A/B switches and clears "
+                         "(16 also reads the power-save mode and btc_mode)")
+    ap.add_argument("--btc-mode", type=int, metavar="N",
+                    help="bench: write the radio's btc_mode (Bluetooth coexistence), then read it back")
     ap.add_argument("--renew", choices=["renew", "rebind", "expire"],
                     help="bench: force a DHCP renewal, rebind or expiry now and wait for the lease")
     ap.add_argument("--clear", action="store_true",
@@ -1111,7 +1177,7 @@ def main(argv=None):
         dev = DspiDevice()
         check_pages(dev, [DIAG_BUS_PAUSE] if a.pause_test else [DIAG_UPLOAD_VERIFY] if a.verify else
                     [DIAG_USB_HEALTH] if a.usb else [DIAG_POLL_PEAKS] if a.poll_peaks else
-                    [DIAG_NET_RENEW] if a.renew else
+                    [DIAG_NET_RENEW] if a.renew else [DIAG_BT_INJECT] if a.bt_inject is not None else
                     [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
         if a.usb:
             return cmd_usb(dev)
@@ -1119,8 +1185,11 @@ def main(argv=None):
             return cmd_airplay(dev, a.airplay or None, a.clear, a.latency)
         if a.bt_audio is not None:
             return cmd_bt_audio(dev, a.bt_audio or None)
-        if a.path_prof is not None:
-            return cmd_path_prof(dev, None if a.path_prof < 0 else a.path_prof)
+        if a.bt_inject is not None:
+            return cmd_bt_inject(dev, a.bt_inject or None)
+        if a.path_prof is not None or a.btc_mode is not None:
+            m = None if a.path_prof is None or a.path_prof < 0 else a.path_prof
+            return cmd_path_prof(dev, m, a.btc_mode)
         if a.poll_peaks:
             return cmd_poll_peaks(dev, a.clear)
         if a.restart:

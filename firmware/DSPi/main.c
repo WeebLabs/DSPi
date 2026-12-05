@@ -70,6 +70,7 @@
 #include "wirecap.h"
 #if DSPI_RADIO
 #include "wireless.h"
+#include "bt_audio.h"
 #endif
 
 // Same stamp SYS.BUILD_INFO reports, embedded in the UF2's binary info
@@ -124,6 +125,30 @@ static void pwm_levels_take_pending(void);
 // to check this to avoid tearing down a SPDIF lock-acquisition prefill in
 // progress.
 static bool spdif_prefilling;
+
+// Bluetooth input (radio builds) runs the S/PDIF handshake with its own prefill flag; the macros keep
+// plain builds byte-identical ("Bluetooth audio" in current_architecture.md).
+#if DSPI_RADIO
+static bool bt_prefilling = false;
+#define BT_PREFILLING        bt_prefilling
+#define BT_PREFILL_CLEAR()   (bt_prefilling = false)
+#define SRC_IS_BT(src)       ((src) == INPUT_SOURCE_BLUETOOTH)
+
+// The one flash entry the RAM-pinned producer paths use for Bluetooth, so they share one
+// veneer.  noinline keeps it out of the RAM callers.
+static void __attribute__((noinline)) bt_input_hook(bool deliver) {
+    if (deliver) {
+        bt_audio_deliver();
+    } else if (bt_audio_on_input) {
+        bt_audio_deselect();
+        bt_prefilling = false;
+    }
+}
+#else
+#define BT_PREFILLING        false
+#define BT_PREFILL_CLEAR()   ((void)0)
+#define SRC_IS_BT(src)       false
+#endif
 
 // (Previously a sanitize_mck_multiplier_for_rate() helper lived here that
 // force-clamped 96 kHz × 256× to 128× because the old PIO-toggle MCK had
@@ -277,7 +302,7 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
     // correct (active_input_source is still the OLD source here, so
     // complete_pipeline_reset()'s own I2S guard could not fire) and avoids a
     // redundant drain for the runtime / bring-up I2S cases.
-    if (!spdif_prefilling && !defer_output_to_input_prefill) {
+    if (!spdif_prefilling && !BT_PREFILLING && !defer_output_to_input_prefill) {
         complete_pipeline_reset();
     }
 
@@ -386,6 +411,9 @@ static void RADIO_LOOP_RAM(stop_foreign_input_receivers)(uint8_t keep) {
         adat_input_stop();
         adat_prefilling = false;
     }
+#endif
+#if DSPI_RADIO
+    if (keep != INPUT_SOURCE_BLUETOOTH) bt_input_hook(false);
 #endif
 }
 
@@ -706,6 +734,7 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
         spdif_input_suspend();
         spdif_prefilling = false;
     }
+    BT_PREFILL_CLEAR();   // Bluetooth re-runs its lock handshake after the restart below
 
     // Suspend I2S input too: type switches can move BCK/LRCLK ownership
     // between PIO blocks and change the input's master/slave role.  Restart
@@ -1018,6 +1047,7 @@ static void process_pin_changes(uint8_t mask) {
         spdif_input_suspend();
         spdif_prefilling = false;
     }
+    BT_PREFILL_CLEAR();   // Bluetooth re-runs its lock handshake after the restart below
 
     // Disable every slot before mutating any pin — change_pin asserts !enabled.
     drain_and_disable_outputs();
@@ -1219,6 +1249,9 @@ bool pipeline_producer_is_streaming(void) {
     if (active_input_source == INPUT_SOURCE_USB && sync_started) return true;
     if (input_source_is_spdif(active_input_source) &&
         spdif_input_get_state() == SPDIF_INPUT_LOCKED) return true;
+#if DSPI_RADIO
+    if (active_input_source == INPUT_SOURCE_BLUETOOTH && bt_audio_live) return true;
+#endif
     if (active_input_source == INPUT_SOURCE_I2S &&
         i2s_input_get_state() == I2S_INPUT_RUNNING) return true;
 #if PICO_RP2350
@@ -1274,6 +1307,10 @@ static void RADIO_LOOP_RAM(pipeline_service_producer)(bool lock_gated) {
         usb_audio_drain_ring();
     } else if (input_source_is_spdif(active_input_source)) {
         spdif_input_poll();
+#if DSPI_RADIO
+    } else if (active_input_source == INPUT_SOURCE_BLUETOOTH) {
+        bt_input_hook(true);
+#endif
 #if PICO_RP2350
     } else if (active_input_source == INPUT_SOURCE_ADAT) {
         adat_input_poll();
@@ -1722,7 +1759,7 @@ static void complete_pipeline_reset(void) {
     // those two sources releasing early through this same path.
     if (!(preset_loading &&
           (active_input_source == INPUT_SOURCE_I2S ||
-           input_source_is_spdif(active_input_source) ||
+           input_source_is_spdif(active_input_source) || SRC_IS_BT(active_input_source) ||
            active_input_source == INPUT_SOURCE_ADAT))) {
         dac_hw_mute_release();
     }
@@ -1880,6 +1917,8 @@ static void prepare_flash_write_operation(void) {
         spdif_prefilling = false;
         spdif_suspended_for_flash = true;
     }
+    // Bluetooth has no receiver to stop (its frames wait in the playout); its lock handshake reruns.
+    BT_PREFILL_CLEAR();
 
     // For I2S: stop before the blackout too.  The ring DMA itself is
     // IRQ-less and would survive, but on resume the accumulated backlog
@@ -1965,8 +2004,8 @@ static void complete_flash_write_resume_inputs(void) {
 static void complete_flash_write_operation_full(void) {
     complete_flash_write_resume_inputs();
 
-    if (input_source_is_spdif(active_input_source)) {
-        // For SPDIF input the lock-acquisition prefill path owns the
+    if (input_source_is_spdif(active_input_source) || SRC_IS_BT(active_input_source)) {
+        // For SPDIF (and Bluetooth) input the lock-acquisition prefill path owns the
         // synchronized restart and the DAC mute release once RX re-locks; a
         // reset here would only be undone by it.  The hardware mute stays
         // asserted until then.
@@ -2182,6 +2221,11 @@ void core0_init() {
     if (input_source_is_spdif(active_input_source)) {
         prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
         spdif_input_start();
+#if DSPI_RADIO
+    } else if (active_input_source == INPUT_SOURCE_BLUETOOTH) {
+        prepare_pipeline_reset(PRESET_MUTE_SAMPLES);   // muted until the playout is ready
+        bt_audio_select();
+#endif
     } else if (active_input_source == INPUT_SOURCE_I2S) {
         // Defensive parity with the SPDIF branch.  In practice
         // apply_slot_to_live() defers the source via
@@ -2308,6 +2352,42 @@ static void input_service_handshakes(void) {
             pipeline_reset_cpu_metering();
         }
     }
+
+#if DSPI_RADIO
+    // Bluetooth: the S/PDIF flow, with "locked" meaning the playout holds its depth (or plays).
+    // Underruns inside a stream play faded silence and never get here; a drained suspend does.
+    else if (active_input_source == INPUT_SOURCE_BLUETOOTH) {
+        bool locked = bt_audio_locked();
+        if (locked && preset_loading && !bt_prefilling && dac_hw_mute_hold_elapsed()) {
+            uint32_t rate = bt_audio_rate();
+            if (rate && rate != audio_state.freq) {
+                pending_rate = rate;   // the S/PDIF way: the rate handler retunes, prefill waits
+                __dmb();
+                rate_change_pending = true;
+            }
+            drain_and_disable_outputs();
+            bt_audio_seed_servo();   // sys_clk steps while every output clock is stopped
+            preset_loading = false;
+            preset_mute_counter = 0;
+            bt_prefilling = true;
+        } else if (locked && preset_loading && !bt_prefilling) {
+            uint32_t floor_samples = samples_for_duration_ms(
+                audio_state.freq ? audio_state.freq : 48000u, PIPELINE_OP_MUTE_FLOOR_MS);
+            if (preset_mute_counter < floor_samples) preset_mute_counter = floor_samples;
+        }
+
+        if (bt_prefilling && slot_fill_at_target(0)) {
+            enable_outputs_in_sync();
+            bt_prefilling = false;
+            dac_hw_mute_release();   // this flow skips complete_pipeline_reset(), as S/PDIF's does
+        }
+
+        if (!locked && !preset_loading && !bt_prefilling) {
+            prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+            pipeline_reset_cpu_metering();
+        }
+    }
+#endif
 
 #if PICO_RP2350
     // ADAT input.  Both clock modes run the SPDIF-style
@@ -2442,6 +2522,11 @@ static void input_service_servos(void) {
         if (!preset_loading && !spdif_prefilling)
             spdif_input_update_clock_servo();
     }
+#if DSPI_RADIO
+    else if (active_input_source == INPUT_SOURCE_BLUETOOTH) {
+        if (!preset_loading && !bt_prefilling) bt_audio_servo();   // same hold as S/PDIF
+    }
+#endif
 #if PICO_RP2350
     else if (active_input_source == INPUT_SOURCE_ADAT) {
         adat_input_update_clock_servo();   // slave mode + LOCKED only
@@ -3278,6 +3363,7 @@ int main(void) {
                     spdif_prefilling = false;
                     suspended_spdif = true;
                 }
+                BT_PREFILL_CLEAR();   // its lock handshake reruns once preset_loading clears the way
 
                 // Same for I2S input: the loaded preset may change output
                 // types (input role re-election) and the flash blackout
@@ -3314,7 +3400,7 @@ int main(void) {
                 // Move the outputs to the loaded config (types, clocking, pins)
                 // in one transition; with nothing to move, finish as before.
                 if (!apply_restored_outputs(old_types)) {
-                    if (input_source_is_spdif(active_input_source)) {
+                    if (input_source_is_spdif(active_input_source) || SRC_IS_BT(active_input_source)) {
                         // SPDIF input: don't drain/re-enable the output pipeline.
                         // The rings hold muted samples queued by the preset-mute
                         // window; draining them would restart the outputs against
@@ -3465,6 +3551,7 @@ int main(void) {
                     spdif_prefilling = false;
                     suspended_spdif = true;
                 }
+                BT_PREFILL_CLEAR();   // its lock handshake reruns once preset_loading clears the way
 
                 // Same teardown for I2S input.  flash_factory_reset() queues a
                 // switch to USB, so the restart guard below normally skips;
@@ -3612,6 +3699,7 @@ int main(void) {
                 spdif_prefilling = false;
                 suspended_spdif = true;
             }
+            BT_PREFILL_CLEAR();
 
             // Same teardown for I2S input: the bulk payload can change
             // output types (role re-election), the BCK pin, the data pin
@@ -3655,7 +3743,7 @@ int main(void) {
                 }
 
                 if (!apply_restored_outputs(old_types)) {
-                    if (input_source_is_spdif(active_input_source)) {
+                    if (input_source_is_spdif(active_input_source) || SRC_IS_BT(active_input_source)) {
                         // SPDIF input: don't drain/re-enable the output pipeline.
                         // Same rationale as the preset_load_pending path.
                         reset_usb_feedback_loop();
@@ -3867,9 +3955,17 @@ int main(void) {
                 // takes this stop branch and the is-spdif start branch below:
                 // full stop/reset/start on the new input's GPIO, outputs
                 // muted until the new source locks.
-                if (input_source_is_spdif(old_source)) {
-                    spdif_input_stop();
-                    spdif_prefilling = false;
+                if (input_source_is_spdif(old_source) || SRC_IS_BT(old_source)) {
+#if DSPI_RADIO
+                    if (old_source == INPUT_SOURCE_BLUETOOTH) {
+                        bt_audio_deselect();   // playout stops, arena released, trim parked
+                        bt_prefilling = false;
+                    } else
+#endif
+                    {
+                        spdif_input_stop();
+                        spdif_prefilling = false;
+                    }
 
                     // Restore nominal output PIO dividers — the clock servo
                     // adjusts them during SPDIF input and they must be reset
@@ -3903,7 +3999,7 @@ int main(void) {
                     perform_rate_change(target_rate,
                                         new_source == INPUT_SOURCE_I2S ||
                                         new_source == INPUT_SOURCE_ADAT ||
-                                        input_source_is_spdif(new_source));
+                                        input_source_is_spdif(new_source) || SRC_IS_BT(new_source));
                     dsp_update_delay_samples((float)target_rate);
 
                     // Reset DSP state to prevent stale SPDIF data leaking
@@ -4027,6 +4123,10 @@ int main(void) {
                     spdif_input_start();
                     // Don't complete_pipeline_reset yet — output stays muted
                     // until SPDIF lock is acquired (input_service_handshakes)
+#if DSPI_RADIO
+                } else if (new_source == INPUT_SOURCE_BLUETOOTH) {
+                    bt_audio_select();   // muted until the playout is ready, as S/PDIF waits for lock
+#endif
                 } else if (new_source == INPUT_SOURCE_I2S) {
                     // Apply rate + MCK and start the input, but do NOT enable
                     // outputs here.  The mute is already engaged (the
