@@ -21,7 +21,12 @@ static const uint8_t MAC[6] = { 0x2C, 0xCF, 0x67, 0x9F, 0xA7, 0xE8 };
 static const uint8_t PEER[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
 static const uint8_t MCMAC[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB };
 static const uint8_t ALLMAC[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0x01 };
-static const char TXT[] = "txtvers=1\nwire=1\nvc=1\nplat=rp2040\nfw=1.1.7-beta3";
+// The firmware's split: a flash template ending in "sn=", and the USB serial (placeholder) appended.
+#define TXT_HEAD "txtvers=1\nwire=1\nvc=1\nplat=rp2040\nfw=1.1.7-beta3\nsn="
+#define SERIAL   "0123456789ABCDEF"
+static const char TXT_T[] = TXT_HEAD;
+static char SN[] = SERIAL;
+static const char TXT[] = TXT_HEAD SERIAL;   // what goes on the wire
 static const uint32_t IP = 0xC0A80120u;      // 192.168.1.32
 static const uint32_t PEER_IP = 0xC0A8010Au; // 192.168.1.10
 static const uint32_t GROUP = 0xE00000FBu;
@@ -66,7 +71,7 @@ static void setup(void) {
     n->dhcp.state = DHCP_BOUND;
     n->dhcp.addr = IP;
     n->dhcp.mask = 0xFFFFFF00u;
-    net_mdns_init(&M, n, TXT);
+    net_mdns_init(&M, n, TXT_T, SN);
     set_time(1000000);
     net_mdns_config(&M, true, PORT, T);
 }
@@ -381,11 +386,12 @@ static const uint8_t k_announce[] = {
     9, 'D', 'S', 'P', 'i', '-', 'a', '7', 'e', '8', 0xC0, 0x3C,
     // 95: SRV 0 0 43715 dspi-a7e8.local
     0xC0, 0x53, 0x00, 0x21, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xC3, 0xC0, 0x0C,
-    // 115: TXT, flush, 4500, 49 bytes
-    0xC0, 0x53, 0x00, 0x10, 0x80, 0x01, 0x00, 0x00, 0x11, 0x94, 0x00, 0x31,
+    // 115: TXT, flush, 4500, 69 bytes
+    0xC0, 0x53, 0x00, 0x10, 0x80, 0x01, 0x00, 0x00, 0x11, 0x94, 0x00, 0x45,
     9, 't', 'x', 't', 'v', 'e', 'r', 's', '=', '1', 6, 'w', 'i', 'r', 'e', '=', '1', 4, 'v', 'c', '=', '1',
     11, 'p', 'l', 'a', 't', '=', 'r', 'p', '2', '0', '4', '0',
     14, 'f', 'w', '=', '1', '.', '1', '.', '7', '-', 'b', 'e', 't', 'a', '3',
+    19, 's', 'n', '=', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
     // NSEC for the instance: TXT and SRV
     0xC0, 0x53, 0x00, 0x2F, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x09, 0xC0, 0x53, 0x00, 0x05, 0x00, 0x00, 0x80, 0x00, 0x40,
     // _services._dns-sd._udp.local PTR -> _dspi._udp.local
@@ -931,7 +937,7 @@ static void test_txt_limit(void) {
     memset(big, 'k', 126);
     big[126] = 0;
     setup();
-    net_mdns_init(&M, &RB.net, big);
+    net_mdns_init(&M, &RB.net, big, NULL);
     net_mdns_config(&M, true, PORT, T);
     join();
     int p, a, r;
@@ -943,8 +949,38 @@ static void test_txt_limit(void) {
     CHECK(run_until_frame(130000) && out_mdns(&x) && out_len < RADIO_ETH_MAX, "largest response fits (%u B)", out_len);
     memset(big, 'k', 199);
     big[199] = 0;
-    net_mdns_init(&M, &RB.net, big);
+    net_mdns_init(&M, &RB.net, big, NULL);
     CHECK(M.txt[0] == 0, "over-long TXT replaced by an empty one");
+}
+
+// The serial is appended at send time, and counts towards both TXT limits.
+static void test_txt_tail(void) {
+    bring_up();
+    memcpy(SN, "FEDCBA9876543210", 16);    // changed after announcing: the next send reads it
+    for (int i = 0; i < 1100; i++) poll_at(T + 1000, false);
+    query("dspi-a7e8._dspi._udp.local", 16);
+    Dec x;
+    CHECK(run_until_frame(130000) && out_mdns(&x), "TXT query answered");
+    const DRec *txt = find(&x, 0, 1, "dspi-a7e8._dspi._udp.local", 16);
+    uint8_t want[128];
+    uint16_t tl = enc_txt_of(want, TXT_HEAD "FEDCBA9876543210");
+    CHECK(txt && txt->rdlen == tl && tl == 69 && memcmp(out + 42 + txt->rd, want, tl) == 0,
+          "sn= carries the serial read at send time (%u B)", tl);
+    memcpy(SN, SERIAL, 16);
+
+    static char head[200];
+    memset(head, 'k', 150);
+    head[150] = 0;
+    net_mdns_init(&M, &RB.net, head, SN);
+    CHECK(M.txt[0] == 0 && M.txt_tail == NULL, "template alone fits, with the tail too long: empty TXT");
+    head[140] = 0;
+    net_mdns_init(&M, &RB.net, head, SN);
+    CHECK(M.txt == head && M.txt_tail == SN, "template and tail at %u B accepted", 141u + 16u);
+    static char rt[200];
+    memset(rt, 'r', MDNS_TXT_PAIR_MAX - 141 - 1);
+    rt[MDNS_TXT_PAIR_MAX - 141 - 1] = 0;
+    net_mdns_raop(&M, false, 5000, rt, NULL, T);
+    CHECK(M.rtxt[0] == 0, "pair limit counts the tail: AirPlay TXT dropped");
 }
 
 // ---- AirPlay (_raop._tcp) ----
@@ -1080,7 +1116,7 @@ static void test_raop(void) {
     big2[MDNS_TXT_PAIR_MAX - MDNS_TXT_PAIR_MAX / 2 - 1] = 0;
     memset(g_name, 'n', 32);
     setup();
-    net_mdns_init(&M, &RB.net, big1);
+    net_mdns_init(&M, &RB.net, big1, NULL);
     net_mdns_config(&M, true, PORT, T);
     net_mdns_raop(&M, true, 5000, big2, name_fn, T);
     M.suffix = 254;
@@ -1205,6 +1241,7 @@ int main(int argc, char **argv) {
     test_filter();
     test_malformed();
     test_txt_limit();
+    test_txt_tail();
     test_raop();
     fuzz(n);
     fake_free(&F);

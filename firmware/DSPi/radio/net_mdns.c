@@ -130,26 +130,37 @@ uint8_t net_mdns_raop_label(const NetMdns *m, const uint8_t mac[6], char out[MDN
     return k;
 }
 
-// TXT items separated by '\n' as length-prefixed strings. An empty set is one zero byte (RFC 6763 6.1).
-static uint8_t txt_put(const char *t, uint8_t *out) {
-    uint8_t k = 0;
-    while (*t) {
-        const char *e = t;
-        while (*e && *e != '\n') e++;
-        uint8_t len = (uint8_t)(e - t);
-        out[k] = len;
-        memcpy(out + k + 1, t, len);
-        k = (uint8_t)(k + 1u + len);
-        t = *e ? e + 1 : e;
+// TXT items (t then tail, one stream) separated by '\n' as length-prefixed strings. An empty set is
+// one zero byte (RFC 6763 6.1).
+static uint8_t txt_put(const char *t, const char *tail, uint8_t *out) {
+    uint8_t k = 0, at = 0;
+    bool open = false;
+    for (;;) {
+        char c = *t ? *t++ : tail && *tail ? *tail++ : '\0';
+        if (!c) break;
+        if (c == '\n' && open) {
+            open = false;
+            continue;
+        }
+        if (!open) {
+            at = k++;
+            out[at] = 0;
+            open = c != '\n';
+            if (!open) continue;
+        }
+        out[at]++;
+        out[k++] = (uint8_t)c;
     }
     if (!k) out[k++] = 0;
     return k;
 }
 
-static uint16_t txt_len(const char *t) {
+static uint16_t txt_len(const char *t, const char *tail) {
     uint16_t k = 0, item = 0;
-    for (; *t; t++) {
-        if (*t == '\n') item = 0;
+    for (;;) {
+        char c = *t ? *t++ : tail && *tail ? *tail++ : '\0';
+        if (!c) break;
+        if (c == '\n') item = 0;
         else if (++item > 255u) return 0xFFFFu;
         k++;
     }
@@ -258,9 +269,9 @@ static bool rr_at(const Rd *r, uint16_t *off, Rr *x) {
     return true;
 }
 
-static bool txt_same(const char *txt, const Rd *r, const Rr *x) {
+static bool txt_same(const char *txt, const char *tail, const Rd *r, const Rr *x) {
     uint8_t t[MDNS_TXT_MAX];
-    uint8_t k = txt_put(txt, t);
+    uint8_t k = txt_put(txt, tail, t);
     return x->rdlen == k && memcmp(r->d + x->rd, t, k) == 0;
 }
 
@@ -290,10 +301,10 @@ static uint16_t rec_same(const NetMdns *m, const NetIf *n, const Rd *r, const Rr
         return to == NM_SVC ? MR_META : to == NM_RSVC ? MR_RMETA : 0;
     case NM_INST:
         if (x->type == T_SRV) return srv_same(r, x, m->port, MR_SRV);
-        return x->type == T_TXT && txt_same(m->txt, r, x) ? MR_TXT : 0;
+        return x->type == T_TXT && txt_same(m->txt, m->txt_tail, r, x) ? MR_TXT : 0;
     case NM_RINST:
         if (x->type == T_SRV) return srv_same(r, x, m->rport, MR_RSRV);
-        return x->type == T_TXT && txt_same(m->rtxt, r, x) ? MR_RTXT : 0;
+        return x->type == T_TXT && txt_same(m->rtxt, NULL, r, x) ? MR_RTXT : 0;
     default:
         return 0;
     }
@@ -382,7 +393,7 @@ static void tiebreak(NetMdns *m, const NetIf *n, const Rd *r, uint16_t off, uint
     bool lose = have[0] && rr_cmp(r, &best[0], T_A, a, 4) > 0;
     for (int k = 1; k < 3 && !lose; k++) {
         if (!have[k]) continue;
-        uint8_t tl = txt_put(k == 1 ? m->txt : m->rtxt, t);
+        uint8_t tl = txt_put(k == 1 ? m->txt : m->rtxt, k == 1 ? m->txt_tail : NULL, t);
         lose = rr_cmp(r, &best[k], T_TXT, t, tl) > 0;
     }
     if (lose) probe_again(m, n, now, LOSE_WAIT_US);
@@ -694,7 +705,7 @@ static void put_rr(Wr *w, const NetMdns *m, const NetIf *n, unsigned i, uint32_t
         put_name(w, NM_HOST);
         break;
     case MR_RTXT:
-        w->pos = (uint16_t)(w->pos + txt_put(m->rtxt, w->d + w->pos));
+        w->pos = (uint16_t)(w->pos + txt_put(m->rtxt, NULL, w->d + w->pos));
         break;
     case MR_RNSEC:
         put_name(w, NM_RINST);
@@ -721,7 +732,7 @@ static void put_rr(Wr *w, const NetMdns *m, const NetIf *n, unsigned i, uint32_t
         put_name(w, NM_HOST);
         break;
     case MR_TXT:
-        w->pos = (uint16_t)(w->pos + txt_put(m->txt, w->d + w->pos));
+        w->pos = (uint16_t)(w->pos + txt_put(m->txt, m->txt_tail, w->d + w->pos));
         break;
     case MR_INSEC:
         put_name(w, NM_INST);
@@ -885,9 +896,11 @@ static bool send_owed(NetMdns *m, NetIf *n, RadioSvc *s, uint8_t *eth, uint32_t 
 
 // ---- control ----
 
-void net_mdns_init(NetMdns *m, NetIf *n, const char *txt) {
+void net_mdns_init(NetMdns *m, NetIf *n, const char *txt, const char *tail) {
     memset(m, 0, sizeof *m);
-    m->txt = txt_len(txt) <= MDNS_TXT_MAX ? txt : "";
+    bool fits = txt_len(txt, tail) <= MDNS_TXT_MAX;
+    m->txt = fits ? txt : "";
+    m->txt_tail = fits ? tail : NULL;
     n->on_mcast = net_mdns_eth_rx;
     n->mcast_ctx = m;
 }
@@ -925,7 +938,8 @@ void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now) {
 
 void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNameFn name, uint32_t now) {
     uint16_t was = active(m);
-    m->rtxt = txt && txt_len(txt) <= MDNS_TXT_MAX && txt_len(txt) + txt_len(m->txt) <= MDNS_TXT_PAIR_MAX ? txt : "";
+    m->rtxt = txt && txt_len(txt, NULL) <= MDNS_TXT_MAX &&
+              txt_len(txt, NULL) + txt_len(m->txt, m->txt_tail) <= MDNS_TXT_PAIR_MAX ? txt : "";
     m->rname = name;
     m->want_raop = want;
     services_changed(m, was, now);

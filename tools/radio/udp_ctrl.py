@@ -83,7 +83,7 @@ def set_busy(dev, cid, payload):
 # ---- commands --------------------------------------------------------------------------------------
 
 def cmd_discover(a):
-    r = discover(a.host or "255.255.255.255", a.port, a.wait)
+    r = discover(a.host, a.port, a.wait)
     for ip, p in r:
         print(ip, json.dumps(p))
     if not r:

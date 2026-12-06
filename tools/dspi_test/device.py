@@ -535,14 +535,39 @@ class UdpLink:
         return self.notes
 
 
-def discover(host="255.255.255.255", port=UDP_PORT_DEFAULT, wait_s=1.0):
-    """DISCOVER (no token). [(ip, parsed reply)]; empty when nothing answers."""
+def local_broadcasts():
+    """Directed broadcast address of each local IPv4 interface, from ifconfig or ip. [] when neither runs."""
+    import re
+    import subprocess
+    for cmd in (["ifconfig"], ["ip", "-4", "-o", "addr"]):
+        try:
+            text = subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        out = []
+        for m in re.finditer(r"(?:broadcast|Bcast:|brd)\s*(\d+\.\d+\.\d+\.\d+)", text):
+            if m.group(1) not in out and m.group(1) != "255.255.255.255":
+                out.append(m.group(1))
+        if out:
+            return out
+    return []
+
+
+def discover(host=None, port=UDP_PORT_DEFAULT, wait_s=1.0):
+    """DISCOVER (no token). [(ip, parsed reply)], one per address; empty when nothing answers. With no host
+    it goes to 255.255.255.255 and to each interface's directed broadcast: with a VPN up, macOS routes the
+    limited broadcast into the tunnel. Fields past the first 48 B are read only when the reply carries them."""
     import socket
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     seq = 0x5150
-    s.sendto(struct.pack("<BBH8sBBHHH", UDP_SYNC, UDP_DISCOVER, seq, bytes(8), 0, 0, 0, 0, 0), (host, port))
-    out = []
+    d = struct.pack("<BBH8sBBHHH", UDP_SYNC, UDP_DISCOVER, seq, bytes(8), 0, 0, 0, 0, 0)
+    for to in [host] if host else ["255.255.255.255"] + local_broadcasts():
+        try:
+            s.sendto(d, (to, port))
+        except OSError:
+            pass
+    out, seen = [], set()
     deadline = time.monotonic() + wait_s
     while True:
         left = deadline - time.monotonic()
@@ -553,11 +578,15 @@ def discover(host="255.255.255.255", port=UDP_PORT_DEFAULT, wait_s=1.0):
             d, a = s.recvfrom(2048)
         except socket.timeout:
             break
-        if len(d) >= 8 + 48 and d[0] == UDP_SYNC and d[1] == 0x90:
+        if len(d) >= 8 + 48 and d[0] == UDP_SYNC and d[1] == 0x90 and a[0] not in seen:
+            seen.add(a[0])
             p = d[8:]
-            out.append((a[0], {"wire": p[0], "platform": p[1], "version": tuple(p[2:6]), "vc_major": p[6],
-                               "flags": p[7], "mac": p[8:14].hex(":"), "port": struct.unpack_from("<H", p, 14)[0],
-                               "name": p[16:48].split(b"\0", 1)[0].decode(errors="replace"), "bytes": len(d)}))
+            r = {"wire": p[0], "platform": p[1], "version": tuple(p[2:6]), "vc_major": p[6],
+                 "flags": p[7], "mac": p[8:14].hex(":"), "port": struct.unpack_from("<H", p, 14)[0],
+                 "name": p[16:48].split(b"\0", 1)[0].decode(errors="replace"), "bytes": len(d)}
+            if len(p) >= 64:
+                r["serial"] = p[48:64].decode("ascii", errors="replace")
+            out.append((a[0], r))
     s.close()
     return out
 

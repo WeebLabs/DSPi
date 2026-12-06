@@ -52,6 +52,7 @@ typedef void (*MdnsNameFn)(char out[32]);
 typedef struct NetMdns {
     // Configuration (net_mdns_config, net_mdns_raop).
     const char *txt;       // TXT items separated by '\n', in flash
+    const char *txt_tail;  // appended to txt's last item (the serial, in RAM), or NULL
     const char *rtxt;      // the same for _raop._tcp
     MdnsNameFn rname;
     uint16_t port;         // SRV port: the UDP control port
@@ -80,7 +81,8 @@ typedef struct NetMdns {
 } NetMdns;
 
 // Installs the receive hook on n. txt: items "key=value" separated by '\n' (copied by reference).
-void net_mdns_init(NetMdns *m, NetIf *n, const char *txt);
+// tail (or NULL) is read at each send and appended to txt, so a runtime value needs no TXT buffer.
+void net_mdns_init(NetMdns *m, NetIf *n, const char *txt, const char *tail);
 // want: UDP control is on. Turning it off sends goodbyes while an address is held.
 void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now);
 // _raop._tcp, advertised while want; txt and name as for net_mdns_init. Either service alone

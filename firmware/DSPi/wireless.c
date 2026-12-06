@@ -17,6 +17,7 @@
 #include "flash_storage.h"
 #include "notify.h"
 #include "transient_region.h"
+#include "usb_descriptors.h"
 #include "vendor/vc_ctrl.h"
 #include "vendor/vc_core.h"
 #ifdef DSPI_RADIO_BENCH
@@ -110,8 +111,10 @@ _Static_assert(TRANSIENT_RADIO_SCAN_TAB - TRANSIENT_RADIO_SCAN_SSID >= 33u &&
 #endif
 _Static_assert(CTRL_WIRE_VERSION == 1u, "TXT wire= follows CTRL_WIRE_VERSION");
 static const char k_mdns_txt[] = "txtvers=1\nwire=1\nvc=" MDNS_STR(VC_PROTOCOL_MAJOR) "\nplat=" MDNS_PLAT
-    "\nfw=" MDNS_STR(FW_VERSION_MAJOR) "." MDNS_STR(FW_VERSION_MINOR) "." MDNS_STR(FW_VERSION_PATCH) MDNS_BETA;
-_Static_assert(sizeof k_mdns_txt <= 72u, "the DSPi TXT shares MDNS_TXT_PAIR_MAX with AirPlay's (airplay.c)");
+    "\nfw=" MDNS_STR(FW_VERSION_MAJOR) "." MDNS_STR(FW_VERSION_MINOR) "." MDNS_STR(FW_VERSION_PATCH) MDNS_BETA
+    "\nsn=";   // net_mdns appends the USB serial string here
+_Static_assert(sizeof k_mdns_txt + sizeof usb_descriptor_str_serial - 1u <= 72u,
+               "the DSPi TXT shares MDNS_TXT_PAIR_MAX with AirPlay's (airplay.c)");
 
 // Advertise exactly while UDP control is on, on the port it listens on.
 static void mdns_config(void) {
@@ -312,7 +315,7 @@ void wireless_init(void) {
     join_apply(r, time_us_32());
     ctrl_radio_init(&s_radio);
     ctrl_radio_config(r);
-    net_mdns_init(&s_mdns, &s_radio.net, k_mdns_txt);
+    net_mdns_init(&s_mdns, &s_radio.net, k_mdns_txt, usb_descriptor_str_serial);
     mdns_config();
     net_tcp_init(&s_tcp, &s_radio.net);
 #ifdef DSPI_RADIO_BENCH

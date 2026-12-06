@@ -20,7 +20,9 @@
 #define CTRL_WIRE_TOKEN_LEN     8u
 #define CTRL_WIRE_CHUNK_MAX     512u      // largest STORE.ALL_PARAMS_CHUNK payload either way
 #define CTRL_WIRE_SMALL_SET     64u       // VC_SET_MAX: copied off the packet buffer before dispatch
-#define CTRL_WIRE_DISCOVER_LEN  48u
+// DISCOVER reply payload. Fields are only appended, with CTRL_WIRE_VERSION unchanged: a host reads
+// the fields it knows by offset and ignores the rest (48 B before 2026-12-06).
+#define CTRL_WIRE_DISCOVER_LEN  64u
 #define CTRL_WIRE_PEER_US       10000000u // the notification peer expires 10 s after its last request
 #define CTRL_WIRE_LIMIT_US      10000000u // bad-token window
 #define CTRL_WIRE_LIMIT_BAD     8u        // bad tokens per source address per window

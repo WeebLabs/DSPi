@@ -43,7 +43,12 @@ static uint8_t s_set(uint8_t bReq, uint16_t wValue, uint16_t wIndex, const uint8
     return set_status;
 }
 static void s_get_done(void) { n_get_dones++; }
-static void s_discover(uint8_t out[CTRL_WIRE_DISCOVER_LEN]) { memset(out, 0x5A, CTRL_WIRE_DISCOVER_LEN); }
+// Placeholder serial, in the USB serial string's form: 16 upper-case hex characters, no NUL.
+static const char SERIAL[] = "0123456789ABCDEF";
+static void s_discover(uint8_t out[CTRL_WIRE_DISCOVER_LEN]) {
+    memset(out, 0x5A, CTRL_WIRE_DISCOVER_LEN);
+    memcpy(out + 48, SERIAL, 16);
+}
 static void s_peer(bool on) { peer_on += on ? 1 : -1; }
 static uint16_t s_peek(uint8_t *out, uint16_t max) {
     if (!notes_pending || max < sizeof note) return 0;
@@ -159,9 +164,14 @@ static void test_disabled(void) {
     CHECK(xsend(&w, &A, false, CW_GET, 3, TOKEN, 8, NULL, 0) == 1 && rstatus() == 0x09 && n_gets == 0,
           "token holder learns DISABLED");
     ctrl_wire_config(&w, &ops, true, 0, TOKEN);
-    CHECK(xsend(&w, &A, true, CW_DISCOVER, 4, NULL, 0, NULL, 0) == 1 && tx[1] == 0x90 && rlen() == 48 &&
-          tx[8] == CTRL_WIRE_VERSION && tx[15] == 3 && (tx[22] | tx[23] << 8) == CTRL_WIRE_PORT_DEFAULT,
-          "DISCOVER answered while enabled");
+    CHECK(xsend(&w, &A, true, CW_DISCOVER, 4, NULL, 0, NULL, 0) == 1 && tx[1] == 0x90 && rlen() == 64 &&
+          tx_len == CTRL_WIRE_REPLY_HDR + 64u, "DISCOVER answered while enabled, 64 B payload");
+    // A host that knows only the 48 B layout reads the first 48 bytes: same fields at the same offsets.
+    const uint8_t *p = tx + CTRL_WIRE_REPLY_HDR;
+    CHECK(CTRL_WIRE_VERSION == 1u && p[0] == 1 && p[1] == 0x5A && p[7] == 3 &&
+          (p[14] | p[15] << 8) == CTRL_WIRE_PORT_DEFAULT && p[16] == 0x5A && p[47] == 0x5A,
+          "old host: wire version 1 and the 48 B fields unchanged");
+    CHECK(memcmp(p + 48, SERIAL, 16) == 0, "new host: serial at 48, 16 ASCII characters");
 }
 
 static void test_reply_cap(void) {

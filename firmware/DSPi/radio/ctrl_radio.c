@@ -6,6 +6,7 @@
 #include "config.h"
 #include "input_source_names.h"
 #include "notify.h"
+#include "usb_descriptors.h"
 #include "vendor/vc_core.h"
 #include "wireless.h"
 
@@ -45,6 +46,9 @@ static void op_discover(uint8_t out[CTRL_WIRE_DISCOVER_LEN]) {
     memcpy(out + 8, wireless_radio()->mac, 6);
     _Static_assert(DEVICE_NAME_LEN == 32, "DISCOVER carries a 32-byte name");
     device_name_get((char *)out + 16);
+    _Static_assert(sizeof usb_descriptor_str_serial == 17 && CTRL_WIRE_DISCOVER_LEN == 64,
+                   "DISCOVER ends with the 16-character USB serial string");
+    memcpy(out + 48, usb_descriptor_str_serial, 16);
 }
 
 static void op_peer_active(bool on) { notify_consumer_set_active(NOTIFY_CONSUMER_UDP, on); }
