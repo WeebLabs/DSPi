@@ -887,11 +887,14 @@ static void op_begin(void *ctx, uint32_t cmd, uint32_t tx, uint32_t rx) {
     if (f->fn == 3) violation(f, "F3 access");
     f->now += f->op_us;
     f->seg_end = f->now + 32.0 / f->sck_mhz;
+    f->seg_issued = false;
 }
 
 static void seg_start(FakeRadio *f, const void *p, uint32_t bytes) {
     if (!f->in_txn) violation(f, "segment outside a transaction");
-    if (f->now < f->seg_end) violation(f, "segment issued while the previous one is moving");
+    // The command word is no DMA segment: the first segment may be armed while it shifts out.
+    if (f->seg_issued && f->now < f->seg_end) violation(f, "segment issued while the previous one is moving");
+    f->seg_issued = true;
     if ((uintptr_t)p & 3u) violation(f, "unaligned segment pointer");
     if (bytes == 0 || (bytes & 3u)) violation(f, "segment length %u", bytes);
     f->now += f->op_us;
@@ -937,7 +940,7 @@ static void op_rx(void *ctx, void *dst, uint32_t bytes) {
 static bool op_busy(void *ctx) {
     FakeRadio *f = ctx;
     f->now += f->spin_us;
-    return f->in_txn && f->now < f->seg_end;
+    return f->in_txn && f->seg_issued && f->now < f->seg_end;
 }
 
 static void op_end(void *ctx) {

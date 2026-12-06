@@ -666,7 +666,7 @@ static void advance(RadioSvc *s, uint32_t now) {
 
 static void irq_check(RadioSvc *s, uint32_t now) {
     RadioBus *b = s->bus;
-    if (!b->ops->irq_line(b->ctx) && !after(now, s->last_irq_check_us + RADIO_IRQ_BACKSTOP_US)) return;
+    if (!b->ops->irq_line(b->ctx) && !after(now, radio_svc_backstop_us(s))) return;
     s->last_irq_check_us = now;
     uint32_t v = 0;
     if (radio_reg_read(b, RADIO_FN_BUS, RADIO_F0_INT_STATUS, 2, &v) < 0) return;
@@ -676,7 +676,7 @@ static void irq_check(RadioSvc *s, uint32_t now) {
 }
 
 void radio_svc_poll(RadioSvc *s) {
-    if (s->quiesced) return;
+    if (s->quiesced || s->bus->lease) return;   // nothing it does can use the bus before the holder collects
     RadioBus *b = s->bus;
     uint32_t now = now_us(s);
     if ((s->ioctl_state == RADIO_IOCTL_QUEUED || s->ioctl_state == RADIO_IOCTL_WAIT) &&
@@ -724,6 +724,16 @@ void radio_svc_poll(RadioSvc *s) {
     BTP(bt_prof.bus_ctx = btp_c;)
 }
 
+// Mirrors radio_svc_poll(): each term is a branch there that can act. RAM, as every UP pass asks it.
+bool RADIO_HOT_RAM(radio_svc_due)(const RadioSvc *s, uint32_t now) {
+    const RadioBus *b = s->bus;
+    if (s->quiesced || b->lease) return false;
+    return s->ioctl_state == RADIO_IOCTL_QUEUED || s->ioctl_state == RADIO_IOCTL_WAIT || s->rx_phase != RADIO_RX_IDLE ||
+           s->rx_held || s->big_held || radio_svc_pause_running(s) || s->tx_eth_len ||
+           (s->ioctl_state != RADIO_IOCTL_DONE && (b->status & RADIO_ST_F2_PKT_AVAIL)) || b->ops->irq_line(b->ctx) ||
+           (int32_t)(now - radio_svc_backstop_us(s)) >= 0;
+}
+
 // timeout_us bounds the wait for each next segment, so an interrupt that delays one
 // re-arm does not abort the transfer.
 int radio_svc_quiesce(RadioSvc *s, uint32_t timeout_us) {
@@ -731,6 +741,8 @@ int radio_svc_quiesce(RadioSvc *s, uint32_t timeout_us) {
     uint32_t t0 = now_us(s);
     uint8_t seg = b->seg_i, phase = s->rx_phase;
     s->quiesced = true;
+    // A leased read never belongs to the service (rx_phase stays IDLE): end it here, its holder collects.
+    if (b->lease) return radio_bus_lease_settle(b, timeout_us);
     while (s->rx_phase != RADIO_RX_IDLE) {
         uint32_t now = now_us(s);
 #ifdef DSPI_RADIO_BENCH

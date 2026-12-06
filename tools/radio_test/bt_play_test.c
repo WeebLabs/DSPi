@@ -49,12 +49,68 @@ typedef struct {
     double ppm_avg;             // our clock over the last third of the run
     int max_step, mismatches, compared;
     uint32_t depth, inline_dec, waits;
+    uint32_t misaligned;        // blocks sent down the slow path only because the stage was off a block boundary
+    uint32_t takes, take_diff;  // pulls served by bt_play_take(), and those that differed from bt_play_pull()
 } Res;
 
 static uint8_t g_mem[40000];
 static BtPlay g_play;
 #define PLAY_INIT(p, len) bt_play_init(p, g_mem, (len) - (uint32_t)sizeof(BtPlay))
 static int16_t g_hist[PERIOD];
+
+static BtPlay g_twin;
+static uint64_t g_takes, g_pulls;
+
+static int32_t ref_mul_q28(int32_t a, int32_t b);
+
+// The firmware's delivery (deliver_pull()): bt_play_take() and a copy straight from the stage when it
+// covers the pull, else bt_play_pull(). Each take is checked against bt_play_pull() on a copy of the
+// playout, followed by the delivery's old per-sample scale and peak: same input samples, same state.
+static void deliver(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now, Res *res) {
+    memcpy(&g_twin, p, sizeof *p);
+    g_pulls++;
+    int32_t rd = bt_play_take(p, n);
+    if (rd < 0) {
+        if (memcmp(&g_twin, p, sizeof *p) != 0) res->take_diff++;
+        bt_play_pull(p, l, r, n, now);
+        return;
+    }
+    int16_t l2[BLOCK], r2[BLOCK];
+    int32_t ql[BLOCK], qr[BLOCK];
+    float fl[BLOCK], fr[BLOCK];
+    bt_play_pull(&g_twin, l2, r2, n, now);
+    const int32_t gq = (1 << 28) + (int32_t)(n * 4099u), pk0 = (int32_t)(n * 61u);
+    const float gf = 0.5f + (float)n / 64.0f;
+    int32_t pq = bt_play_copy_q28(p, rd, n, ql, qr, gq, gq - 77, pk0);
+    int32_t pf = bt_play_copy_f32(p, rd, n, fl, fr, gf, gf * 0.75f, pk0);
+    int16_t pk = (int16_t)pk0;
+    bool same = memcmp(&g_twin, p, sizeof *p) == 0;
+    for (uint32_t i = 0; i < n; i++) {
+        l[i] = p->stg[((uint32_t)rd + i) & (BT_PLAY_STG - 1u)][0];
+        r[i] = p->stg[((uint32_t)rd + i) & (BT_PLAY_STG - 1u)][1];
+        int16_t a = l2[i] < 0 ? (int16_t)-(l2[i] + 1) : l2[i], b = r2[i] < 0 ? (int16_t)-(r2[i] + 1) : r2[i];
+        if (a > pk) pk = a;
+        if (b > pk) pk = b;
+        same = same && l[i] == l2[i] && r[i] == r2[i] && ql[i] == ref_mul_q28(l2[i] * 16384, gq) &&
+               qr[i] == ref_mul_q28(r2[i] * 16384, gq - 77) && fl[i] == (float)l2[i] * (1.0f / 32768.0f) * gf &&
+               fr[i] == (float)r2[i] * (1.0f / 32768.0f) * (gf * 0.75f);
+    }
+    res->takes++;
+    g_takes++;
+    if (!same || pq != pk || pf != pk) res->take_diff++;
+}
+
+// fast_mul_q28() as dsp_pipeline.c has it (RP2040), the reference for bt_play_q28().
+static int32_t ref_mul_q28(int32_t a, int32_t b) {
+    int32_t ah = a >> 16;
+    uint32_t al = a & 0xFFFF;
+    int32_t bh = b >> 16;
+    uint32_t bl = b & 0xFFFF;
+    int32_t high = ah * bh;
+    int32_t mid1 = ah * bl;
+    int32_t mid2 = al * bh;
+    return high * 16 + ((mid1 + mid2) >> 12);   // high << 4, spelled without the shift of a negative
+}
 
 static Res run(const Sim *s) {
     BtPlay *p = &g_play;
@@ -119,7 +175,10 @@ static Res run(const Sim *s) {
             bt_play_start(p, rate, 128, (uint32_t)t);
             last_event = n_out;
         }
-        for (int i = 0; i < STEPS && bt_play_wants_decode(p) && bt_play_decode_step(p); i++) {
+        for (int i = 0; i < STEPS && bt_play_wants_decode(p); i++) {
+            bool off = p->cur_busy && !p->skip && !p->fade_in && (p->swr & (p->sub - 1u));
+            if (!bt_play_decode_step(p)) break;
+            res.misaligned += off;
         }
         // Device side as bt_audio_deliver(): outputs start once the playout is ready, then pull to
         // keep the target, copying what the stage holds and waiting unless the outputs run low.
@@ -137,7 +196,7 @@ static Res run(const Sim *s) {
                     res.inline_dec++;
                     n = BLOCK;
                 }
-                bt_play_pull(p, l, r, n, (uint32_t)t);
+                deliver(p, l, r, n, (uint32_t)t, &res);
                 uint32_t sig = p->st.under_events + p->st.late + p->st.overflow + p->st.trimmed + p->st.silence_samples;
                 if (sig != ev_sig) {
                     if (getenv("BTDBG")) printf("    t %.3f s: under %u late %u over %u trim %u sil %u fill %u state %d\n", t * 1e-6,
@@ -189,6 +248,9 @@ static Res run(const Sim *s) {
     res.fill_end_ms = p->fill_ms;
     res.ref_ms = p->ref_ms;
     res.depth = p->depth;
+    CHECK(res.misaligned == 0, "stage back on a block boundary after cuts and skips (%u blocks off it)", res.misaligned);
+    CHECK(res.take_diff == 0 && res.takes > 0, "take matches the pull sample for sample (%u of %u takes differ)",
+          res.take_diff, res.takes);
     return res;
 }
 
@@ -348,6 +410,18 @@ int main(int argc, char **argv) {
         CHECK(p->state == BT_PLAY_IDLE, "suspend drains to IDLE");
         CHECK(prev == 0 && max_step <= MAX_STEP, "drain ends in a fade (step %d)", max_step);
         CHECK(p->st.played >= 39, "queued audio played (%u)", p->st.played);
+    }
+    printf("deliveries: %llu of %llu pulls served by bt_play_take(), each checked against bt_play_pull()\n",
+           (unsigned long long)g_takes, (unsigned long long)g_pulls);
+    CHECK(g_takes * 2u > g_pulls, "most deliveries take straight from the stage");
+    {   // bt_play_q28() is fast_mul_q28(s << 14, g) bit for bit: every PCM16 sample, gains -12 to +12 dB and edges
+        const int32_t g[] = { 0, 1, -1, 0xFFFF, 0x10000, 1 << 28, (1 << 28) + 12345, 67372036, 536870912,
+                              1065134144, 1073741823, -(1 << 28), 0x7FFF0000 / 64 };
+        uint32_t bad = 0;
+        for (unsigned i = 0; i < sizeof g / sizeof g[0]; i++)
+            for (int32_t v = -32768; v <= 32767; v++)
+                bad += bt_play_q28(v, g[i]) != ref_mul_q28(v * 16384, g[i]);
+        CHECK(bad == 0, "bt_play_q28 matches fast_mul_q28 (%u differ)", bad);
     }
     {   // the share added into cpu0_load: Q8 percent (25.6 per permille, rounded), never past 100 %
         const uint16_t in[] = { 0, 1, 2, 5, 183, 999, 1000, 1500, 0xFFFF };

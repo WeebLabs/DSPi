@@ -34,6 +34,7 @@ void radio_bus_reset_link(RadioBus *b) {
     b->seg_i = 0;
     b->rx_declared = 0;
     b->rx_queued = 0;
+    b->lease = RADIO_LEASE_NONE;
 }
 
 static RADIO_COLD void bus_abort(RadioBus *b) {
@@ -43,11 +44,11 @@ static RADIO_COLD void bus_abort(RadioBus *b) {
     b->seg_i = 0;
 }
 
-int RADIO_HOT_RAM(radio_bus_start_declared)(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n,
-                             uint16_t rx_declared) {
-    if (b->state != RADIO_BUS_IDLE) return RADIO_ERR_BUSY;
+// raw: the one rx segment also takes the F1 pad and the status word (radio_bus_lease_read()).
+static int RADIO_HOT_RAM(start_core)(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n,
+                                     uint16_t rx_declared, bool raw) {
     bool write = (cmd & 0x80000000u) != 0;
-    bool pad = !write && ((cmd >> 28) & 3u) == RADIO_FN_BP;
+    bool pad = !raw && !write && ((cmd >> 28) & 3u) == RADIO_FN_BP;
     if ((uint32_t)n + (pad ? 1u : 0u) > RADIO_SEG_MAX) return RADIO_ERR_ARG;
 
     uint32_t tx = 0, rx = 0;
@@ -82,9 +83,15 @@ int RADIO_HOT_RAM(radio_bus_start_declared)(RadioBus *b, uint32_t cmd, const Rad
     b->cmd = cmd;
     b->state = RADIO_BUS_RUN;
     b->transfers++;
-    b->ops->begin(b->ctx, b->swap16 ? rot16(cmd) : cmd, tx, decl + (b->status_on ? 4u : 0u));
+    b->ops->begin(b->ctx, b->swap16 ? rot16(cmd) : cmd, tx, decl + (b->status_on && !raw ? 4u : 0u));
     radio_bus_poll(b);
     return RADIO_PENDING;
+}
+
+int RADIO_HOT_RAM(radio_bus_start_declared)(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n,
+                             uint16_t rx_declared) {
+    if (b->state != RADIO_BUS_IDLE || b->lease) return RADIO_ERR_BUSY;
+    return start_core(b, cmd, segs, n, rx_declared, false);
 }
 
 int radio_bus_start(RadioBus *b, uint32_t cmd, const RadioSeg *segs, uint8_t n) {
@@ -117,7 +124,7 @@ RadioBusState RADIO_HOT_RAM(radio_bus_poll)(RadioBus *b) {
             }
         } else if (i == b->nseg + 1) {
             b->seg_i++;
-            if (b->status_on) o->rx(b->ctx, &b->status_buf, 4);
+            if (b->status_on && !b->lease) o->rx(b->ctx, &b->status_buf, 4);   // a leased read has it
         } else {
             o->end(b->ctx);
             if (b->status_on) b->status = b->status_buf;
@@ -128,7 +135,7 @@ RadioBusState RADIO_HOT_RAM(radio_bus_poll)(RadioBus *b) {
 }
 
 int radio_bus_append_rx(RadioBus *b, void *dst, uint16_t len) {
-    if (b->state != RADIO_BUS_HELD) return RADIO_ERR_BUSY;
+    if (b->state != RADIO_BUS_HELD || b->lease) return RADIO_ERR_BUSY;
     if (len == 0 || (len & 3u) || (dst && !aligned4(dst)) || b->nseg >= RADIO_SEG_MAX ||
         (uint32_t)b->rx_queued + len > b->rx_declared)
         return RADIO_ERR_ARG;
@@ -139,7 +146,7 @@ int radio_bus_append_rx(RadioBus *b, void *dst, uint16_t len) {
 }
 
 void radio_bus_resume(RadioBus *b) {
-    if (b->state != RADIO_BUS_HELD) return;
+    if (b->state != RADIO_BUS_HELD || b->lease) return;
     b->seg[b->seg_i - 1].hold = 0;
     b->state = RADIO_BUS_RUN;
     radio_bus_poll(b);
@@ -159,6 +166,7 @@ int RADIO_HOT_RAM(radio_bus_wait)(RadioBus *b, uint32_t timeout_us) {
 }
 
 int RADIO_HOT_RAM(radio_bus_finish)(RadioBus *b) {
+    if (b->lease) return RADIO_ERR_BUSY;
     if (b->state != RADIO_BUS_DONE)
         return b->state == RADIO_BUS_IDLE ? RADIO_ERR_ARG : RADIO_ERR_BUSY;
     b->state = RADIO_BUS_IDLE;
@@ -170,6 +178,7 @@ int RADIO_HOT_RAM(radio_bus_finish)(RadioBus *b) {
 }
 
 int radio_bus_quiesce(RadioBus *b, uint32_t timeout_us) {
+    if (b->lease) return RADIO_ERR_BUSY;
     uint32_t t0 = now_us(b);
     for (;;) {
         RadioBusState st = radio_bus_poll(b);
@@ -183,6 +192,47 @@ int radio_bus_quiesce(RadioBus *b, uint32_t timeout_us) {
             return RADIO_ERR_TIMEOUT;
         }
     }
+}
+
+// Callers hold the configured bus (status word on, 32-bit mode), as every link step does.
+int RADIO_HOT_RAM(radio_bus_lease_read)(RadioBus *b, uint8_t who, uint32_t addr, uint32_t *buf, uint32_t n) {
+    uint32_t off = addr & (RADIO_WINDOW_SIZE - 1u);
+    if (b->state != RADIO_BUS_IDLE || b->lease) return RADIO_ERR_BUSY;
+    if (n > RADIO_WINDOW_SIZE - off) n = RADIO_WINDOW_SIZE - off;
+    if (n > RADIO_F1_MAX) n = RADIO_F1_MAX;
+    if (addr - off != b->window || !n || (addr & 3u)) return RADIO_ERR_ARG;
+    RadioSeg s = { buf, (uint16_t)(RADIO_F1_PAD_BYTES + n + 4u), 1, 0 };
+    b->lease = who;   // first: radio_bus_poll() then leaves the status word to the segment
+    b->lease_t0 = (uint16_t)now_us(b);
+    int r = start_core(b, radio_cmd(false, RADIO_FN_BP, off | BP_ACCESS_32, n), &s, 1, 0, true);
+    if (r < 0) {
+        b->lease = RADIO_LEASE_NONE;
+        return r;
+    }
+    return (int)n;
+}
+
+int RADIO_HOT_RAM(radio_bus_lease_collect)(RadioBus *b, uint8_t who, uint32_t timeout_us) {
+    if (b->lease != who) return RADIO_ERR_ARG;
+    if (radio_bus_poll(b) == RADIO_BUS_RUN) {
+        if ((uint16_t)(now_us(b) - b->lease_t0) < timeout_us) return RADIO_PENDING;
+        bus_abort(b);
+    }
+    b->lease = RADIO_LEASE_NONE;
+    if (b->state == RADIO_BUS_DONE) b->status = ((const uint32_t *)b->seg[0].ptr)[b->seg[0].len / 4u - 1u];
+    int r = radio_bus_finish(b);   // IDLE here means aborted
+    return r == RADIO_ERR_ARG ? RADIO_ERR_TIMEOUT : r;
+}
+
+int radio_bus_lease_settle(RadioBus *b, uint32_t timeout_us) {
+    uint32_t t0 = now_us(b);
+    while (b->lease && radio_bus_poll(b) == RADIO_BUS_RUN) {
+        if (now_us(b) - t0 > timeout_us) {
+            bus_abort(b);
+            return RADIO_ERR_TIMEOUT;
+        }
+    }
+    return RADIO_OK;
 }
 
 #ifdef DSPI_BT_PROF
@@ -217,7 +267,7 @@ int radio_reg_read(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint32
     return r;
 }
 
-int RADIO_HOT_RAM(radio_reg_write)(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint32_t val) {
+int radio_reg_write(RadioBus *b, uint32_t fn, uint32_t addr, uint32_t len, uint32_t val) {
     if (len != 1 && len != 2 && len != 4) return RADIO_ERR_ARG;
     uint32_t w = val & len_mask(len);
     if (b->swap16) w = rot16(w);
@@ -265,7 +315,7 @@ int RADIO_HOT_RAM(radio_bp_read)(RadioBus *b, uint32_t addr, void *dst, uint32_t
     return bp_xfer(b, false, addr, dst, len);
 }
 
-int RADIO_HOT_RAM(radio_bp_write)(RadioBus *b, uint32_t addr, const void *src, uint32_t len) {
+int radio_bp_write(RadioBus *b, uint32_t addr, const void *src, uint32_t len) {
     return bp_xfer(b, true, addr, (uint8_t *)(uintptr_t)src, len);
 }
 

@@ -220,6 +220,84 @@ static void test_async_and_timeout(void) {
     CHECK(F.violations == 0, "no contract violations (%s)", F.first_violation);
 }
 
+// A leased read is one segment and runs across passes. While it is held nothing else may start,
+// finish, quiesce or move the window, and every refusal leaves the read and the radio untouched.
+static void test_lease(void) {
+    configured();
+    _Alignas(4) uint32_t buf[(RADIO_F1_PAD_BYTES + 64u + 4u) / 4u + 1u];
+    uint32_t v = 0, a = 0x00068600u;
+    for (int i = 0; i < 256; i++) F.ram[a + i] = (uint8_t)(i * 5 + 1);
+    radio_bp_read32(&B, a, &v);   // window at the ring's
+    CHECK(radio_bus_lease_read(&B, RADIO_LEASE_BT, 0x18000000u, buf, 64) == RADIO_ERR_ARG, "outside the window rejected");
+    CHECK(radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 0) == RADIO_ERR_ARG, "empty read rejected");
+    CHECK(radio_bus_lease_read(&B, RADIO_LEASE_BT, a + 2, buf, 8) == RADIO_ERR_ARG, "unaligned address rejected");
+    CHECK(B.state == RADIO_BUS_IDLE && !B.lease && !F.in_txn, "rejected reads start nothing");
+
+    radio_bp_read32(&B, 0x0006FFE0u, &v);
+    CHECK(radio_bus_lease_read(&B, RADIO_LEASE_BT, 0x0006FFE0u, buf, 64) == 32, "clamped to the window end");
+    while (radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_PENDING) fake_advance(&F, 10);
+    CHECK(memcmp((uint8_t *)buf + RADIO_F1_PAD_BYTES, F.ram + 0x0006FFE0u, 32) == 0, "clamped read's data");
+    radio_bp_read32(&B, a, &v);
+    uint32_t t0 = F.txns, segs = 0;
+    CHECK(radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 68) == 64, "leased read started, clamped to 64 bytes");
+    CHECK(B.lease == RADIO_LEASE_BT && B.state == RADIO_BUS_RUN && F.txns == t0 + 1 && B.nseg == 1, "one segment, leased");
+    _Alignas(4) uint8_t junk[8];
+    RadioSeg s = { junk, 8, 1, 0 };
+    uint32_t t1 = F.txns;
+    CHECK(radio_reg_read(&B, RADIO_FN_BUS, RADIO_F0_TEST_RO, 4, &v) == RADIO_ERR_BUSY, "register read refused");
+    CHECK(radio_reg_write(&B, RADIO_FN_BUS, RADIO_F0_TEST_RW, 4, 1) == RADIO_ERR_BUSY, "register write refused");
+    CHECK(radio_bp_read32(&B, 0x18000000u, &v) == RADIO_ERR_BUSY && B.window != 0x18000000u, "window change refused");
+    CHECK(radio_bus_start(&B, radio_cmd(false, RADIO_FN_BUS, 0x14, 4), &s, 1) == RADIO_ERR_BUSY, "start refused");
+    CHECK(radio_f2_read_start(&B, 8, junk, 8) == RADIO_ERR_BUSY, "F2 read refused");
+    CHECK(radio_bus_finish(&B) == RADIO_ERR_BUSY, "finish refused");
+    CHECK(radio_bus_quiesce(&B, 10) == RADIO_ERR_BUSY, "bus quiesce refused");
+    CHECK(radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 8) == RADIO_ERR_BUSY, "a second leased read refused");
+    CHECK(F.txns == t1 && B.lease == RADIO_LEASE_BT && B.state == RADIO_BUS_RUN && F.aborts == 0, "the read untouched");
+    for (; radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_PENDING && segs < 100; segs++) fake_advance(&F, 10);
+    CHECK(segs > 0 && B.lease == RADIO_LEASE_NONE && B.state == RADIO_BUS_IDLE, "collected after %u checks", segs);
+    CHECK(memcmp((uint8_t *)buf + RADIO_F1_PAD_BYTES, F.ram + a, 64) == 0, "data after the pad");
+    CHECK(B.status == buf[(RADIO_F1_PAD_BYTES + 64u) / 4u], "status word taken from the segment's end");
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_ERR_ARG, "nothing left to collect");
+    CHECK(radio_reg_read(&B, RADIO_FN_BUS, RADIO_F0_TEST_RO, 4, &v) == RADIO_OK && v == RADIO_TEST_PATTERN, "bus free again");
+
+    // A status error, a hung read that times out, a drop and a settle.
+    radio_bp_read32(&B, a, &v);   // back to the ring's window, lost to the refused change
+    uint32_t e0 = B.status_errors;
+    F.force_status = RADIO_ST_HOST_ERR;
+    radio_bp_read32(&B, a, &v);   // takes the forced bit: the window is right, the read is not leased
+    CHECK(B.status_errors == e0 + 1, "status error counted on a plain read");
+    radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 16);
+    buf[(RADIO_F1_PAD_BYTES + 16u) / 4u] |= RADIO_ST_HOST_ERR;   // the status word as the DMA left it
+    fake_advance(&F, 100);
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_ERR_STATUS && B.status_errors == e0 + 2 &&
+          !B.lease, "status error returned and the lease given back");
+    uint32_t ab = F.aborts;
+    radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 64);
+    F.seg_end = F.now + 1e9;   // the DMA never finishes
+    fake_advance(&F, 1000);
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_PENDING, "still pending inside the timeout");
+    fake_advance(&F, 1500);
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_ERR_TIMEOUT && F.aborts == ab + 1 && !B.lease &&
+          B.state == RADIO_BUS_IDLE && !F.in_txn, "hung read aborted at the timeout");
+    radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 64);
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 0) == RADIO_ERR_TIMEOUT && !B.lease && B.state == RADIO_BUS_IDLE &&
+          !F.in_txn && F.aborts == ab + 2, "a zero timeout drops a running read");
+    radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 64);
+    CHECK(radio_bus_lease_settle(&B, 1000) == RADIO_OK && B.state == RADIO_BUS_DONE && B.lease == RADIO_LEASE_BT &&
+          !F.in_txn, "settle runs it to the end, CS high, lease kept");
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_OK, "collected after the settle");
+    radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 64);
+    F.seg_end = F.now + 1e9;
+    CHECK(radio_bus_lease_settle(&B, 300) == RADIO_ERR_TIMEOUT && B.state == RADIO_BUS_IDLE && B.lease == RADIO_LEASE_BT,
+          "settle aborts a hung read and keeps the lease");
+    CHECK(radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_ERR_TIMEOUT && !B.lease, "the holder sees the abort");
+    radio_bus_lease_read(&B, RADIO_LEASE_BT, a, buf, 64);
+    radio_bus_reset_link(&B);
+    CHECK(!B.lease && B.state == RADIO_BUS_IDLE, "a link reset clears the lease");
+    F.in_txn = false;   // the power cycle a reset stands for
+    CHECK(F.violations == 0, "no contract violations (%s)", F.first_violation);
+}
+
 int main(void) {
     test_cmd_word();
     test_swap_mode();
@@ -228,6 +306,7 @@ int main(void) {
     test_status();
     test_held();
     test_async_and_timeout();
+    test_lease();
     fake_free(&F);
     return test_summary("radio_bus_test");
 }

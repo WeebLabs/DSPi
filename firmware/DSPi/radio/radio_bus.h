@@ -109,16 +109,22 @@ typedef struct RadioBus {
     bool      status_on;     // a status word ends every transaction
     uint8_t   state;         // RadioBusState
     uint8_t   nseg, seg_i;
+    uint8_t   lease;         // RADIO_LEASE_*: the holder of a transaction left running across passes
     uint16_t  rx_declared;   // rx bytes promised to begin(), status excluded
     uint16_t  rx_queued;
+    uint16_t  lease_t0;      // start of the leased transaction, low 16 bits of now_us
     uint32_t  cmd;
     RadioSeg  seg[RADIO_SEG_MAX];
     uint32_t  transfers;     // transactions started
     uint32_t  status_errors; // status words with RADIO_ST_UNDERFLOW, OVERFLOW or HOST_ERR
 } RadioBus;
 
+// While a lease is held, every start (window writes included), finish and quiesce by anyone else
+// returns RADIO_ERR_BUSY (current_architecture.md "Bluetooth payload reads without waiting").
+enum { RADIO_LEASE_NONE = 0, RADIO_LEASE_BT };
+
 void radio_bus_init(RadioBus *b, const RadioBusOps *ops, void *ctx);
-// After a power cycle: 16-bit swapped mode, no status word, window unknown.
+// After a power cycle: 16-bit swapped mode, no status word, window unknown, no lease.
 void radio_bus_reset_link(RadioBus *b);
 
 // Asynchronous transaction. segs hold tx segments then rx segments; the status segment is
@@ -136,6 +142,17 @@ int  radio_bus_wait(RadioBus *b, uint32_t timeout_us);
 int  radio_bus_finish(RadioBus *b);
 // Finishes whatever is in flight (a HELD transaction is resumed with a discard).
 int  radio_bus_quiesce(RadioBus *b, uint32_t timeout_us);
+
+// Leased backplane read at addr inside the cached window, left running: n bytes cut to 64 and to the
+// window end. buf takes RADIO_F1_PAD_BYTES + 64 + 4 bytes; the DMA writes pad, data and status in one
+// run, so nothing re-arms it. Returns the data bytes started or an error.
+int  radio_bus_lease_read(RadioBus *b, uint8_t who, uint32_t addr, uint32_t *buf, uint32_t n);
+// RADIO_PENDING while it moves. Otherwise the lease is returned with RADIO_OK, RADIO_ERR_STATUS, or
+// RADIO_ERR_TIMEOUT when it was aborted or still ran timeout_us (at most 65535) after its start.
+// A timeout of 0 drops it: aborted if still running, results discarded by the holder.
+int  radio_bus_lease_collect(RadioBus *b, uint8_t who, uint32_t timeout_us);
+// Flash-write bracket: runs the leased read to its end, or aborts it after timeout_us. The holder collects.
+int  radio_bus_lease_settle(RadioBus *b, uint32_t timeout_us);
 
 // Synchronous helpers. Each spins at most one short transaction (about 25 us at 38.4 MHz).
 // len 1, 2 or 4; F0 registers on RADIO_FN_BUS, F1 registers (0x1000x) on RADIO_FN_BP.

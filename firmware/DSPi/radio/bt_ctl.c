@@ -21,6 +21,7 @@
 #define RX_POLL_US        500u        // ring check cadence while a command or credit is owed
 #define RX_SAFETY_US      5000u       // link mode, connected: bounds a missed ring interrupt
 #define RX_BACKSTOP_US    10000u      // ring check cadence otherwise, IRQ or not
+#define LEASE_TIMEOUT_US  2000u       // a leased read is one DMA run of about 36 us; past this it hung
 
 enum { U_MORE = 0, U_WAIT };
 
@@ -371,13 +372,33 @@ static int RADIO_HOT_RAM(link_unit)(BtCtl *c, RadioSvc *svc, uint32_t now) {
         l->rx_stage = LINK_RX_READ;
         return 1;
     }
-    uint32_t want = round4(l->rx_len), k = want - l->rx_got < BT_LINK_CHUNK ? want - l->rx_got : BT_LINK_CHUNK;
-    r = bt_ring_rx_part(&c->ring, b, l->rx_got, l->rx + BT_RING_REC_HDR + l->rx_got, k);
+    r = bt_ring_rx_part_start(&c->ring, b, l->rx_got, c->xfer, round4(l->rx_len) - l->rx_got);
     if (r < 0) return r;
-    l->chunks++;
-    l->rx_got += k;
-    if (l->rx_got == want) l->rx_stage = LINK_RX_SKIP;
+    BTP(bt_prof.b[BTP_XFER_START].calls++;)
+    c->xfer_n = (uint32_t)r;
     return 1;
+}
+
+void RADIO_HOT_RAM(bt_ctl_collect)(BtCtl *c, RadioBus *b) {
+    BtLink *l = c->link;
+    // Only link mode leases the bus. A controller that left READY drops the read.
+    bool live = l && c->state == BT_STATE_READY;
+    int r = radio_bus_lease_collect(b, RADIO_LEASE_BT, live ? LEASE_TIMEOUT_US : 0u);
+    if (r == RADIO_PENDING || !live) return;
+    if (r < 0) {   // the next pass reads the same bytes again
+        c->bus_errors++;
+        return;
+    }
+    uint32_t n = c->xfer_n / 4u, got = l->rx_got;
+    const uint32_t *src = c->xfer + RADIO_F1_PAD_BYTES / 4u;
+    uint32_t *dst = (uint32_t *)(void *)(l->rx + BT_RING_REC_HDR + got);
+    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+    got += 4u * n;
+    l->rx_got = got;
+    if (got == round4(l->rx_len)) {
+        l->rx_stage = LINK_RX_SKIP;
+        l->chunks += (got + BT_LINK_CHUNK - 1u) / BT_LINK_CHUNK;   // as many as 128 B steps once moved
+    }
 }
 
 void bt_ctl_attach(BtCtl *c, BtLink *l) {
@@ -387,14 +408,10 @@ void bt_ctl_attach(BtCtl *c, BtLink *l) {
     c->link = l;
 }
 
-bool RADIO_HOT_RAM(bt_ctl_busy)(const BtCtl *c) {
-    const BtLink *l = c->link;
-    return c->rehci || (l && c->state == BT_STATE_READY &&
-                        (l->rx_len || l->tx_total || l->readies != c->readies || bt_host_tx_due(l->host)));
-}
-
-void bt_ctl_detach(BtCtl *c) {
+// Drops a leased read first: the link's memory is reused as soon as this returns.
+void bt_ctl_detach(BtCtl *c, RadioBus *b) {
     if (!c->link) return;
+    if (b->lease == RADIO_LEASE_BT) radio_bus_lease_collect(b, RADIO_LEASE_BT, 0);
     c->link = NULL;
     if (c->state == BT_STATE_READY) c->rehci = true;
 }

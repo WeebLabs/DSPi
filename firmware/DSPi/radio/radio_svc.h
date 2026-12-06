@@ -136,6 +136,11 @@ uint32_t radio_svc_now(const RadioSvc *s);   // the bus clock in microseconds
 // One pass: finish or advance the in-flight transaction, send a queued ioctl, or read
 // at most one F2 frame. Never blocks beyond one short register transaction.
 void radio_svc_poll(RadioSvc *s);
+// False only when radio_svc_poll() at now would make no transaction and change nothing, so the
+// pass can skip it. Errs towards true.
+bool radio_svc_due(const RadioSvc *s, uint32_t now);
+// When the interrupt register poll runs with the line low (RADIO_IRQ_BACKSTOP_US after the last).
+static inline uint32_t radio_svc_backstop_us(const RadioSvc *s) { return s->last_irq_check_us + RADIO_IRQ_BACKSTOP_US; }
 
 // Ioctls. One in flight. The payload is copied into the packet buffer and padded.
 // A GET reserves resp_len bytes after the name; the answer lands at radio_pkt[0].

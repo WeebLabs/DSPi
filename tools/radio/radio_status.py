@@ -1177,11 +1177,15 @@ BT_PROF_BUCKETS = (
     ("RX_IRQ", "CTL", "ring interrupts acknowledged, ring bit set"),
     ("RX_SAFE", "CTL", "safety ring checks (no interrupt pending)"),
     ("RX_SAFE_HIT", "CTL", "safety checks that found a record"),
+    ("XFER_START", "CTL", "payload reads started without waiting (count)"),
+    ("XFER_CHECK", "P_WIFI", "payload read completion checks"),
+    ("POLL_TIMER", "POLL", "polls woken by the deadline alone (no lease, line low)"),
+    ("SVC_SKIP", "P_WIFI", "radio service calls skipped, nothing due (count)"),
     ("METER", None, "core 0 meter shares at read time (not a bucket)"),
 )
 # The P_LED to P_MDNS regions run only in full polls (housekeeping due); light polls file the gate in P_TAIL.
 BT_PROF_NOTES = ("POLL_IDLE", "POLL_DEC", "IDLE_CTL", "POLL_LIGHT", "BUS_OTHER", "DLV_RAM", "RX_IRQ", "RX_SAFE",
-                 "RX_SAFE_HIT")
+                 "RX_SAFE_HIT", "XFER_START", "POLL_TIMER", "SVC_SKIP")
 BT_PROF_REGIONS = tuple(n for n, _, _ in BT_PROF_BUCKETS if n.startswith("P_"))
 BT_PROF_META = ("METER",)   # filled at read time: radio share, Bluetooth share (Q8 percent), cpu0_load
 BT_PROF_PAGE = 24           # buckets per DIAG.BT_PROF reply
@@ -1292,6 +1296,13 @@ def fmt_bt_prof(pages):
         out.append(f"ring gate  {ri} interrupts with the ring bit for {hrx} records received; {rs} safety checks "
                    f"({rs * 1e6 / win:.0f}/s, avg {b['RX_SAFE'][1] / rs if rs else 0.0:.1f} us), {rh} of them found a "
                    "record the interrupt had not announced yet")
+    xs, xc = b["XFER_START"][0], b["XFER_CHECK"]
+    if xs:
+        out.append(f"payload    {xs} reads started without waiting ({xs / hrx if hrx else 0.0:.1f} per record), "
+                   f"{xc[0]} completion checks avg {xc[1] / xc[0] if xc[0] else 0.0:.1f} us, worst {xc[2]} us")
+    pt, sk, sv = b["POLL_TIMER"], b["SVC_SKIP"][0], b["SVC"][0]
+    out.append(f"deadline   {pt[0]} polls woken by the timer alone ({pt[0] * 1e6 / win:.0f}/s, avg "
+               f"{pt[1] / pt[0] if pt[0] else 0.0:.1f} us); radio service skipped in {sk} of {sk + sv} UP passes")
     probes = sum(b[k][0] for k in b if k not in BT_PROF_NOTES + BT_PROF_META) + b["DEC_UNPACK"][0]   # a block also marks its midpoint
     if hz:
         out.append(f"overhead   about {100.0 * probes * BT_PROF_PROBE_CYCLES / hz * 1e6 / win:.2f} % of core 0: "

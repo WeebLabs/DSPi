@@ -801,9 +801,19 @@ static RADIO_COLD void wifi_pass(RadioBoot *rb, uint32_t now) {
 bool RADIO_HOT_RAM(radio_boot_up_pass)(RadioBoot *rb, bool hk) {
     uint32_t t0 = now_us(rb);
     uint32_t xfers = rb->bus.transfers, f2 = rb->svc.stats.f2_rx;
-    BTP(uint32_t btp_t = time_us_32(); bt_prof.bus_ctx = BTP_CTX_SVC;)
-    radio_svc_poll(&rb->svc);
-    BTP(bt_prof.bus_ctx = BTP_CTX_OTHER; btp_add(BTP_SVC, time_us_32() - btp_t);)
+    BTP(uint32_t btp_t = t0;)   // now_us() is time_us_32() on hardware
+    if (rb->bus.lease) {   // the service finds the bus leased otherwise
+        bt_ctl_collect(&rb->bt, &rb->bus);
+        BTP(btp_t = time_us_32(); btp_add(BTP_XFER_CHECK, btp_t - t0);)
+    }
+    BTP(bt_prof.bus_ctx = BTP_CTX_SVC;)
+    if (radio_svc_due(&rb->svc, now_us(rb))) {   // most passes leave the flash-resident service alone
+        radio_svc_poll(&rb->svc);
+        BTP(btp_add(BTP_SVC, time_us_32() - btp_t);)
+    } else {
+        BTP(bt_prof.b[BTP_SVC_SKIP].calls++;)
+    }
+    BTP(bt_prof.bus_ctx = BTP_CTX_OTHER;)
     uint32_t now = now_us(rb);
     bool rx = rb->svc.stats.f2_rx != f2;
     if (hk || rx || radio_boot_wifi_due(rb, now)) wifi_pass(rb, now);
@@ -844,12 +854,25 @@ RadioState radio_boot_poll(RadioBoot *rb) {
     return (RadioState)rb->state;
 }
 
-bool RADIO_HOT_RAM(radio_boot_idle)(const RadioBoot *rb) {
+// Inlined into the RAM-resident radio_boot_poll_due(), its only firmware caller.
+static inline __attribute__((always_inline)) bool idle_of(const RadioBoot *rb) {
     const RadioSvc *s = &rb->svc;
     return rb->state == RADIO_STATE_UP && s->rx_phase == RADIO_RX_IDLE && !s->rx_held && !s->big_held && !s->tx_eth_len &&
            s->ioctl_state == RADIO_IOCTL_IDLE && !(rb->bus.status & RADIO_ST_F2_PKT_AVAIL) && !s->bt_irq &&
            !s->quiesced && !radio_svc_pause_running(s) && rb->bt.state != BT_STATE_BOOTING && !rb->bt.rx_pending && !bt_ctl_busy(&rb->bt) &&
            rb->wifi.state != WIFI_ST_JOINING && !wifi_scan_busy(&rb->scan);
+}
+
+bool radio_boot_idle(const RadioBoot *rb) { return idle_of(rb); }
+
+// The interrupt backstop and, while READY, the Bluetooth ring check are the only radio timers an idle
+// pass can owe; housekeeping is asked on every pass, so hk_us bounds how late its timers run.
+uint32_t RADIO_HOT_RAM(radio_boot_poll_due)(const RadioBoot *rb, uint32_t now, uint32_t hk_us) {
+    if (!idle_of(rb)) return now;
+    uint32_t t = now + hk_us, b = radio_svc_backstop_us(&rb->svc);
+    if ((int32_t)(b - t) < 0) t = b;
+    if (rb->bt.state == BT_STATE_READY && (int32_t)(rb->bt.next_check_us - t) < 0) t = rb->bt.next_check_us;
+    return t;
 }
 
 uint32_t radio_boot_uptime_ms(const RadioBoot *rb) {

@@ -161,6 +161,9 @@ bool radio_boot_wifi_due(const RadioBoot *rb, uint32_t now);
 // True when UP with nothing in flight, nothing pending in the radio's last status word, and
 // no join, scan or Bluetooth bring-up running: only timers and the IRQ line can make work.
 bool radio_boot_idle(const RadioBoot *rb);
+// When the next pass is owed, given a pass at now: now unless idle, else the first radio timer
+// (interrupt backstop, Bluetooth ring check), at most hk_us out ("Wireless poll gate").
+uint32_t radio_boot_poll_due(const RadioBoot *rb, uint32_t now, uint32_t hk_us);
 // Milliseconds since UP, 0 unless UP.
 uint32_t radio_boot_uptime_ms(const RadioBoot *rb);
 

@@ -752,6 +752,8 @@ static void test_bt_stagger(void) {
 static BtHost g_lh;
 static BtLink g_link;
 
+static void link_force(void);
+
 // Link mode on a READY controller, the host forced to connected and idle (no script, no scan change).
 static void link_connected(void) {
     bt_setup(&g_blobs);
@@ -760,6 +762,11 @@ static void link_connected(void) {
     memset(&g_link, 0, sizeof g_link);
     g_link.host = &g_lh;
     bt_ctl_attach(&RB.bt, &g_link);
+    link_force();
+}
+
+// After the host (re)starts: forced connected and idle.
+static void link_force(void) {
     for (int n = 0; n < 100 && g_link.readies != RB.bt.readies; n++) pass();
     CHECK(g_link.readies == RB.bt.readies, "link gate: host started");
     g_link.tx_total = 0;
@@ -826,7 +833,8 @@ static void test_bt_link_gate(void) {
     link_queue_acl();
     link_queue_acl();
     double dt = link_wait_recs(recs + 3u, 20000.0);
-    CHECK(g_link.rx_recs == recs + 3u && dt < 4500.0, "link gate: three queued records in %.0f us", dt);
+    // The payload moves one 64 B read per pass: about 8 more passes a record than 128 B steps.
+    CHECK(g_link.rx_recs == recs + 3u && dt < 4500.0 + 3 * 8 * PASS_US, "link gate: three queued records in %.0f us", dt);
 
     // Missed interrupts: records arrive with the ring bit never raised, each within the safety bound.
     F.bt_no_fc = true;
@@ -861,7 +869,390 @@ static void test_bt_link_gate(void) {
     CHECK(F.violations == 0, "link gate: no violations (%s)", F.first_violation);
     printf("link gate: idle %.0f ring reads/s, %.1f per packet, worst %.0f us without the interrupt\n", rate, per,
            worst);
-    bt_ctl_detach(&RB.bt);
+    bt_ctl_detach(&RB.bt, &RB.bus);
+}
+
+// ---- link mode payload reads that do not wait: the bus is leased between passes ----
+
+static uint8_t g_pkt[16][965];
+static uint32_t g_pkt_n;
+
+// One ACL record with a payload pattern of its own, kept to compare with what the link reads.
+static const uint8_t *link_queue_pat(void) {
+    uint8_t *p = g_pkt[g_pkt_n++ & 15u];
+    for (uint32_t i = 8; i < sizeof g_pkt[0]; i++) p[i] = (uint8_t)(i * 7u + g_pkt_n * 13u);
+    p[0] = 0x0B; p[1] = 0x20;
+    p[2] = (uint8_t)(sizeof g_pkt[0] - 4); p[3] = (uint8_t)((sizeof g_pkt[0] - 4) >> 8);
+    p[4] = (uint8_t)(sizeof g_pkt[0] - 8); p[5] = (uint8_t)((sizeof g_pkt[0] - 8) >> 8);
+    p[6] = 0x41; p[7] = 0x00;
+    fake_bt_queue(&F, 2, p, sizeof g_pkt[0]);
+    return p;
+}
+
+// Passes until the link holds the bus with a read in flight.
+static bool link_until_lease(void) {
+    for (int n = 0; n < 200 && !RB.bus.lease; n++) pass();
+    return RB.bus.lease == RADIO_LEASE_BT && RB.bus.state == RADIO_BUS_RUN;
+}
+
+// Passes until the record is whole in rx (read, not yet handed on); true if it matches what was queued.
+static bool link_record_ok(const uint8_t *p) {
+    uint32_t recs = g_link.rx_recs;
+    for (int n = 0; n < 2000 && !(g_link.rx_len && g_link.rx_stage != LINK_RX_READ) && g_link.rx_recs == recs; n++)
+        pass();
+    bool ok = g_link.rx_len == sizeof g_pkt[0] && memcmp(g_link.rx + BT_RING_REC_HDR, p, sizeof g_pkt[0]) == 0;
+    link_wait_recs(recs + 1u, 20000.0);
+    return ok && g_link.rx_recs == recs + 1u;
+}
+
+// Every refusal a held lease owes, and a service pass that touches nothing. False on any slip.
+static bool lease_excludes(void) {
+    _Alignas(4) uint8_t junk[8];
+    RadioSeg s = { junk, 8, 1, 0 };
+    uint32_t v, t = F.txns, w = F.win_writes;
+    bool ok = radio_reg_read(&RB.bus, RADIO_FN_BUS, RADIO_F0_TEST_RO, 4, &v) == RADIO_ERR_BUSY &&
+              radio_bus_start(&RB.bus, radio_cmd(false, RADIO_FN_BUS, 0x14, 4), &s, 1) == RADIO_ERR_BUSY &&
+              radio_f2_read_start(&RB.bus, 8, junk, 8) == RADIO_ERR_BUSY && radio_bus_finish(&RB.bus) == RADIO_ERR_BUSY &&
+              radio_bus_quiesce(&RB.bus, 10) == RADIO_ERR_BUSY;
+    radio_svc_poll(&RB.svc);
+    return ok && F.txns == t && F.win_writes == w && RB.bus.lease == RADIO_LEASE_BT;
+}
+
+static void test_bt_async_rx(void) {
+    link_connected();
+    g_pkt_n = 0;
+
+    // Ten records (the 4 KB ring wraps twice) beside Wi-Fi traffic: every leased pass excludes the
+    // rest of the bus, every record arrives intact, and no pass gets long.
+    uint32_t ev = RB.svc.stats.events, aborts = F.aborts, e0 = RB.bt.bus_errors;
+    fake_queue_event(&F, 16, 400);
+    CHECK(radio_iovar_set(&RB.svc, "gpioout", vgpio, 8) == RADIO_OK, "async rx: ioctl queued");
+    int leased = 0, slips = 0, good = 0, r = RADIO_PENDING;
+    double worst = 0;
+    uint16_t len;
+    int32_t st;
+    for (int k = 0; k < 10; k++) {
+        const uint8_t *p = link_queue_pat();
+        uint32_t recs = g_link.rx_recs;
+        bool seen = false, ok = false;
+        for (int n = 0; n < 2000 && g_link.rx_recs == recs; n++) {
+            double t0 = F.now;
+            radio_boot_poll(&RB);
+            if (F.now - t0 > worst) worst = F.now - t0;
+            fake_advance(&F, PASS_US);
+            if (!radio_ioctl_idle(&RB.svc)) r = radio_ioctl_poll(&RB.svc, &len, &st);   // as wireless.c does
+            if (RB.bus.lease) {
+                leased++;
+                if (!lease_excludes()) slips++;
+            }
+            if (!seen && g_link.rx_len && g_link.rx_stage != LINK_RX_READ) {
+                seen = true;
+                ok = g_link.rx_len == sizeof g_pkt[0] && memcmp(g_link.rx + BT_RING_REC_HDR, p, sizeof g_pkt[0]) == 0;
+            }
+        }
+        if (ok && g_link.rx_recs == recs + 1u) good++;
+    }
+    CHECK(good == 10, "async rx: %d of 10 records intact across the ring wrap", good);
+    CHECK(leased >= 10 * 15 && slips == 0, "async rx: %d leased pass ends, %d let another transaction through", leased, slips);
+    CHECK(RB.svc.stats.events == ev + 1 && r == RADIO_OK, "async rx: Wi-Fi event received and ioctl answered alongside");
+    CHECK(worst < 250.0, "async rx: worst pass %.0f us", worst);
+    CHECK(F.aborts == aborts && RB.bt.bus_errors == e0, "async rx: no aborts or errors");
+
+    // A bench pause started under a lease runs once the read is collected; the record survives.
+    const uint8_t *p = link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the pause");
+    pause_run(1, 1);
+    CHECK(link_record_ok(p), "async rx: record intact around the pause");
+
+    // A quiesce (flash write) runs the read to its end and keeps it for the holder; quiet until resume.
+    p = link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the quiesce");
+    CHECK(radio_svc_quiesce(&RB.svc, 1000) == RADIO_OK && RB.bus.state == RADIO_BUS_DONE && !F.in_txn,
+          "async rx: quiesce settles the read, CS high");
+    uint32_t t = F.txns;
+    passes(30);
+    CHECK(F.txns == t && !RB.bus.lease, "async rx: collected while quiesced, no transaction");
+    radio_svc_resume(&RB.svc);
+    CHECK(link_record_ok(p), "async rx: record intact after the quiesce");
+
+    // A read that hangs under a quiesce is aborted; the chunk is read again after resume.
+    p = link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the hung quiesce");
+    F.seg_end = F.now + 1e9;
+    CHECK(radio_svc_quiesce(&RB.svc, 300) == RADIO_ERR_TIMEOUT && F.aborts == aborts + 1 && RB.bus.state == RADIO_BUS_IDLE,
+          "async rx: quiesce aborts a hung read");
+    passes(5);
+    radio_svc_resume(&RB.svc);
+    CHECK(link_record_ok(p) && RB.bt.bus_errors == e0 + 1, "async rx: record intact after the abort (errors +%u)",
+          RB.bt.bus_errors - e0);
+
+    // A read that hangs between passes times out on its own.
+    p = link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the hang");
+    F.seg_end = F.now + 1e9;
+    double h0 = F.now;
+    for (int n = 0; n < 200 && RB.bt.bus_errors == e0 + 1; n++) pass();
+    CHECK(RB.bt.bus_errors == e0 + 2 && F.aborts == aborts + 2 && F.now - h0 < 2000.0 + 3 * PASS_US,
+          "async rx: hung read aborted after %.0f us", F.now - h0);
+    CHECK(link_record_ok(p), "async rx: record intact after the timeout");
+
+    // A status error in the read's own status word: counted, the chunk read again.
+    p = link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the status error");
+    RB.bt.xfer[(RADIO_F1_PAD_BYTES + RB.bt.xfer_n) / 4u] |= RADIO_ST_HOST_ERR;
+    uint32_t se = RB.bus.status_errors;
+    pass();
+    CHECK(RB.bt.bus_errors == e0 + 3 && RB.bus.status_errors == se + 1, "async rx: status error counted");
+    CHECK(link_record_ok(p), "async rx: record intact after the status error");
+
+    // A send asked for under a lease goes out within a few passes.
+    passes(100);
+    link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the send");
+    uint32_t h2b = F.bt_h2b_recs;
+    bt_host_set_scan(&g_lh, BT_SCAN_PAGE);
+    int n = 0;
+    while (F.bt_h2b_recs == h2b && n++ < 50) pass();
+    CHECK(F.bt_h2b_recs == h2b + 1u && n <= 4, "async rx: the command went out in %d passes under a stream", n);
+    link_wait_recs(g_link.rx_recs + 1u, 20000.0);
+    for (n = 0; n < 1000 && g_lh.waiting; n++) pass();
+
+    // A radio restart mid-read drops the lease with the link; Bluetooth comes back.
+    link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the restart");
+    uint32_t ab = F.aborts;
+    radio_boot_restart(&RB, false);
+    CHECK(!RB.bus.lease && RB.bus.state == RADIO_BUS_IDLE && F.aborts == ab + 1, "async rx: restart drops the lease");
+    CHECK(boot(false) == RADIO_STATE_UP && bt_run(3e6), "async rx: Wi-Fi and Bluetooth back after the restart");
+    link_force();
+    p = link_queue_pat();
+    CHECK(link_record_ok(p), "async rx: a record after the restart");
+
+    // Detach mid-read ends it at once: the link's memory is reused as soon as detach returns.
+    link_queue_pat();
+    CHECK(link_until_lease(), "async rx: lease before the detach");
+    ab = F.aborts;
+    F.seg_end = F.now + 1e9;   // still moving when detach comes
+    bt_ctl_detach(&RB.bt, &RB.bus);
+    CHECK(!RB.bus.lease && RB.bus.state == RADIO_BUS_IDLE && !F.in_txn && F.aborts == ab + 1,
+          "async rx: detach aborts the read in flight");
+    memset(&g_link, 0xEE, sizeof g_link);
+    passes(2000);
+    CHECK(RB.bt.state == BT_STATE_READY && !RB.bus.lease, "async rx: controller READY again without the link");
+    CHECK(F.violations == 0, "async rx: no violations (%s)", F.first_violation);
+    printf("async rx: %d leased pass ends, worst pass %.0f us\n", leased, worst);
+}
+
+// ---- poll gate: the service only when due, and the main loop's deadline ----
+
+// A declined radio_svc_due() must mean radio_svc_poll() would do nothing: run it anyway and compare.
+static bool svc_skip_ok(int *declined) {
+    if (radio_svc_due(&RB.svc, fake_ops.now_us(&F))) return true;
+    static RadioSvc a;
+    static RadioBus b;
+    memcpy(&a, &RB.svc, sizeof a);
+    memcpy(&b, &RB.bus, sizeof b);
+    uint32_t t = F.txns;
+    radio_svc_poll(&RB.svc);
+    (*declined)++;
+    return F.txns == t && memcmp(&a, &RB.svc, sizeof a) == 0 && memcmp(&b, &RB.bus, sizeof b) == 0;
+}
+
+static void test_svc_due(void) {
+    link_connected();
+    int declined = 0, bad = 0, n = 0;
+    uint16_t len;
+    int32_t st;
+    // Records, Wi-Fi events and frames, an ioctl and quiet stretches, checked before every pass.
+    for (int k = 0; k < 30; k++) {
+        if (k % 3 == 0) link_queue_pat();
+        if (k % 4 == 1) fake_queue_event(&F, 16, 200);
+        if (k % 5 == 2) fake_queue_data(&F, 300);
+        if (k % 7 == 3 && radio_ioctl_idle(&RB.svc)) radio_iovar_set(&RB.svc, "gpioout", vgpio, 8);
+        for (int i = 0; i < 300; i++, n++) {
+            if (!svc_skip_ok(&declined)) bad++;
+            pass();
+            if (!radio_ioctl_idle(&RB.svc)) radio_ioctl_poll(&RB.svc, &len, &st);
+        }
+    }
+    CHECK(bad == 0 && declined > n / 2, "service gate: %d of %d passes declined, %d declined calls acted", declined, n, bad);
+    CHECK(F.violations == 0, "service gate: no violations (%s)", F.first_violation);
+    printf("service gate: %d of %d passes skip the service\n", declined, n);
+    bt_ctl_detach(&RB.bt, &RB.bus);
+}
+
+#define LEASE_HOLD_US 38u   // WIRELESS_LEASE_US (wireless.h)
+#define HK_US         5000u // IDLE_HK_US (wireless.c)
+
+typedef struct {
+    uint32_t due, polls, nobus, passes, early;   // early: polls inside a lease's hold-off
+    double first_poll;                           // time of the first poll after mark, -1 until then
+} Gate;
+static Gate G;
+
+// One main-loop pass as wireless_tick() and wireless_poll() make it, housekeeping aside.
+static void gated_pass(void) {
+    uint32_t now = fake_ops.now_us(&F);
+    const RadioBus *b = &RB.bus;
+    bool go = b->lease ? (uint16_t)(now - b->lease_t0) >= LEASE_HOLD_US
+                       : (int32_t)(now - G.due) >= 0 || fake_ops.irq_line(&F);
+    G.passes++;
+    if (go) {
+        if (b->lease && (uint16_t)(now - b->lease_t0) < LEASE_HOLD_US) G.early++;
+        if (G.first_poll < 0) G.first_poll = F.now;
+        uint32_t x = RB.bus.transfers;
+        radio_boot_up_pass(&RB, false);
+        G.due = radio_boot_poll_due(&RB, fake_ops.now_us(&F), HK_US);
+        G.polls++;
+        G.nobus += RB.bus.transfers == x;
+    }
+    fake_advance(&F, PASS_US);
+}
+
+static void gated_for(double us) {
+    double t0 = F.now;
+    while (F.now - t0 < us) gated_pass();
+}
+
+static double gated_until_recs(uint32_t want, double max_us) {
+    double t0 = F.now;
+    while (g_link.rx_recs < want && F.now - t0 < max_us) gated_pass();
+    return F.now - t0;
+}
+
+static void test_poll_gate(void) {
+    link_connected();
+    memset(&G, 0, sizeof G);
+    G.first_poll = -1;
+    G.due = fake_ops.now_us(&F);
+    gated_for(20000.0);
+
+    // Connected and idle: polls only for the ring safety check and the interrupt backstop, each with bus work.
+    Gate g0 = G;
+    uint32_t irq0 = RB.svc.stats.irq_polls, r0 = F.bt_b2h_in_reads;
+    gated_for(2e6);
+    double polls = (G.polls - g0.polls) / 2.0, nobus = (G.nobus - g0.nobus) / 2.0;
+    double ring = (F.bt_b2h_in_reads - r0) / 2.0, irq = (RB.svc.stats.irq_polls - irq0) / 2.0;
+    CHECK(polls < 330.0 && nobus == 0.0, "poll gate: idle connected %.0f polls/s, %.0f/s with no bus transaction", polls, nobus);
+    CHECK(ring > 150.0 && ring < 260.0 && irq > 90.0 && irq < 110.0,
+          "poll gate: safety ring reads %.0f/s, interrupt backstop reads %.0f/s", ring, irq);
+
+    // The backstop keeps its 10 ms with the line low: the longest gap between interrupt register reads.
+    double last = F.now, gap = 0;
+    uint32_t ip = RB.svc.stats.irq_polls;
+    while (F.now - last < 50000.0 && gap < 1e6) {
+        gated_pass();
+        if (RB.svc.stats.irq_polls != ip) {
+            if (F.now - last > gap) gap = F.now - last;
+            ip = RB.svc.stats.irq_polls;
+            last = F.now;
+            if (G.passes - g0.passes > 40000u) break;
+        }
+    }
+    CHECK(gap <= RADIO_IRQ_BACKSTOP_US + 2 * PASS_US, "poll gate: interrupt backstop every %.0f us at most", gap);
+
+    // A stream at an iPhone's packet rate: each record polled on its interrupt within a pass, received
+    // as fast as ungated, and no poll inside a lease's hold-off.
+    uint32_t recs = g_link.rx_recs;
+    double worst_rx = 0, worst_wake = 0, s0 = F.now;
+    g0 = G;
+    for (int k = 0; k < 86; k++) {
+        fake_advance(&F, 123.0 * (k % 7));
+        link_queue_acl();
+        G.first_poll = -1;
+        double q = F.now, dt = gated_until_recs(recs + 1u + (uint32_t)k, 20000.0);
+        if (G.first_poll >= 0 && G.first_poll - q > worst_wake) worst_wake = G.first_poll - q;
+        if (dt > worst_rx) worst_rx = dt;
+        while (F.now - s0 < 23220.0 * (k + 1)) gated_pass();
+    }
+    double sec = (F.now - s0) / 1e6;
+    CHECK(g_link.rx_recs == recs + 86u, "poll gate: 86 packets received (%u)", g_link.rx_recs - recs);
+    CHECK(worst_wake <= PASS_US + 1.0 && worst_rx < 3000.0,
+          "poll gate: interrupt polled after %.0f us, record in %.0f us at worst", worst_wake, worst_rx);
+    CHECK(G.early == 0, "poll gate: %u polls inside a lease hold-off", G.early);
+    double stream_polls = (G.polls - g0.polls) / sec, stream_nobus = (G.nobus - g0.nobus) / sec;
+    CHECK(stream_nobus <= 86.0 / sec + 1.0, "poll gate: streaming, %.0f polls/s, %.0f/s with no bus transaction (dispatch)",
+          stream_polls, stream_nobus);
+
+    // A leased read is collected once done, polled each pass past its hold-off (a fake read outlasts 38 us).
+    double worst_lease = 0;
+    link_queue_acl();
+    for (int n = 0; n < 3000 && g_link.rx_recs == recs + 86u; n++) {
+        uint16_t t0 = RB.bus.lease_t0;
+        bool held = RB.bus.lease != 0;
+        gated_pass();
+        if (held && !RB.bus.lease) {
+            double age = (double)(uint16_t)(fake_ops.now_us(&F) - t0);
+            if (age > worst_lease) worst_lease = age;
+        }
+    }
+    CHECK(worst_lease > 0 && worst_lease <= LEASE_HOLD_US + 2 * PASS_US + 1.0, "poll gate: leased read collected %.0f us after its start",
+          worst_lease);
+
+    // Missed interrupts: the safety timer alone still finds each record within 5 ms.
+    F.bt_no_fc = true;
+    double worst = 0;
+    for (int k = 0; k < 20; k++) {
+        recs = g_link.rx_recs;
+        gated_for(777.0 * (k % 9));
+        link_queue_acl();
+        double dt = gated_until_recs(recs + 1u, 50000.0);
+        CHECK(g_link.rx_recs == recs + 1u, "poll gate: missed interrupt %d still received", k);
+        if (dt > worst) worst = dt;
+    }
+    F.bt_no_fc = false;
+    CHECK(worst < 5000.0 + 2500.0, "poll gate: worst receive %.0f us with no interrupt", worst);
+
+    // A send queued from outside a poll: within a few passes after wireless_wake(), within the ring
+    // check's 5 ms without it. The reply comes on its interrupt.
+    for (int w = 0; w < 2; w++) {
+        gated_for(3000.0);
+        uint32_t h2b = F.bt_h2b_recs;
+        bt_host_set_scan(&g_lh, w ? 0 : BT_SCAN_PAGE);
+        if (w == 0) G.due = fake_ops.now_us(&F);   // wireless_wake()
+        double t0 = F.now;
+        while (F.bt_h2b_recs == h2b && F.now - t0 < 20000.0) gated_pass();
+        double sent = F.now - t0;
+        CHECK(F.bt_h2b_recs == h2b + 1u && sent <= (w ? 5000.0 + 2 * PASS_US : 4 * PASS_US),
+              "poll gate: send %s out in %.0f us", w ? "without a wake" : "after a wake", sent);
+        t0 = F.now;
+        while (g_lh.waiting && F.now - t0 < 20000.0) gated_pass();
+        CHECK(!g_lh.waiting && F.now - t0 < 1500.0, "poll gate: its reply in %.0f us", F.now - t0);
+    }
+
+    // Wi-Fi: an event frame raises the line and is read at once; an ioctl started outside a poll
+    // (with a wake) is answered while the radio is not idle, so every pass polls.
+    uint32_t ev = RB.svc.stats.events;
+    gated_for(3000.0);
+    fake_queue_event(&F, 16, 200);
+    double t0 = F.now;
+    while (RB.svc.stats.events == ev && F.now - t0 < 20000.0) gated_pass();
+    CHECK(RB.svc.stats.events == ev + 1 && F.now - t0 <= 6 * PASS_US, "poll gate: Wi-Fi event read in %.0f us", F.now - t0);
+    gated_for(3000.0);
+    CHECK(radio_iovar_set(&RB.svc, "gpioout", vgpio, 8) == RADIO_OK, "poll gate: ioctl queued");
+    G.due = fake_ops.now_us(&F);
+    uint16_t len;
+    int32_t st;
+    int r = RADIO_PENDING;
+    t0 = F.now;
+    while (r == RADIO_PENDING && F.now - t0 < 50000.0) {
+        gated_pass();
+        r = radio_ioctl_poll(&RB.svc, &len, &st);
+    }
+    CHECK(r == RADIO_OK && F.now - t0 < 2000.0, "poll gate: ioctl answered in %.0f us", F.now - t0);
+
+    // Not connected: the interrupt backstop, the 10 ms ring check and the 5 ms housekeeping interval.
+    g_lh.connected = false;
+    gated_for(20000.0);
+    g0 = G;
+    gated_for(1e6);
+    CHECK(G.polls - g0.polls <= 310u, "poll gate: not connected, %u polls/s", G.polls - g0.polls);
+    CHECK(RB.bt.bus_errors == 0 && RB.bt.ring.faults == 0 && g_link.rx_drops == 0, "poll gate: no ring errors");
+    CHECK(F.violations == 0, "poll gate: no violations (%s)", F.first_violation);
+    printf("poll gate: idle connected %.0f polls/s (%.0f ring, %.0f backstop reads/s), streaming %.0f polls/s; "
+           "interrupt polled within %.0f us, lease collected %.0f us after start, worst %.0f us with no interrupt\n",
+           polls, ring, irq, stream_polls, worst_wake, worst_lease, worst);
+    bt_ctl_detach(&RB.bt, &RB.bus);
 }
 
 typedef void (*BtInject)(void);
@@ -1045,6 +1436,9 @@ int main(int argc, char **argv) {
     test_bt_irq_line();
     test_bt_stagger();
     test_bt_link_gate();
+    test_bt_async_rx();
+    test_svc_due();
+    test_poll_gate();
     test_bt_faults();
     test_bt_restart_each_step();
     test_bt_main_loop_gap(&syn, "Bluetooth with main-loop stalls");

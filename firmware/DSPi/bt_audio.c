@@ -223,7 +223,7 @@ static void lease_take(void) {
 
 // Nothing of the lease is touched after this returns. An unwritten bond is lost (re-pair).
 static void lease_end(void) {
-    bt_ctl_detach(&s_rb->bt);
+    bt_ctl_detach(&s_rb->bt, &s_rb->bus);
     if (s_bt) memset(s_bt->bond, 0, sizeof s_bt->bond);
     s_bt = NULL;
 }
@@ -237,6 +237,7 @@ void bt_audio_config(uint8_t cfg) {
         s_bt->link.scan = scan_of(s_cfg);
         bt_host_set_scan(&s_bt->host, s_bt->link.scan);
     }
+    wireless_wake();   // a lease to take or end, or a scan command to send
 }
 
 bool RADIO_HOT_RAM(bt_audio_leased)(void) { return s_bt != NULL; }
@@ -399,28 +400,9 @@ static void RADIO_HOT_RAM(decode_ahead)(BtSel *s) {
     if (t - t0 > s->worst_dec_us) s->worst_dec_us = (uint16_t)(t - t0 > 0xFFFFu ? 0xFFFFu : t - t0);
 }
 
-// Pull model: the playout hands out what slot 0 needs, silence included, so the outputs never
-// starve while the input is locked (siggen_pump() paces the same way). Decode runs ahead in slices,
-// so a delivery copies; one the stage cannot cover waits unless slot 0 is about to run dry.
-// RAM like its caller; only the wait test's get_slot_consumer_fill_frames() is a flash call.
-static void RADIO_HOT_RAM(deliver_pull)(BtSel *s) {
-    BTP(bt_prof.dlv_slow = true;)
-    uint32_t min_frames, n = producer_block_bounds(&min_frames);
-    if (!n) return;
-    uint32_t k = bt_play_pullable(&s->play, n);
-    if (k < min_frames) {
-        uint32_t fill;
-        if (!output_rings_any_enabled() || (get_slot_consumer_fill_frames(0, &fill) && fill >= min_frames)) {
-            s->waits++;
-            return;
-        }
-        s->inline_dec++;
-    } else {
-        n = k;
-    }
-    uint32_t t0 = time_us_32();
+// Any pull bt_play_take() declines: underrun, fade, cut, state change or inline decode (flash).
+static RADIO_COLD int16_t pull_slow(BtSel *s, uint32_t n, uint32_t t0, int16_t pk) {
     int16_t l[48], r[48];
-    int16_t pk = s->peak;
     BTP(bt_prof.dec_inline = true;)
     for (uint32_t done = 0; done < n;) {
         uint32_t k = n - done < 48u ? n - done : 48u;
@@ -439,9 +421,44 @@ static void RADIO_HOT_RAM(deliver_pull)(BtSel *s) {
         }
         done += k;
     }
+    BTP(bt_prof.dec_inline = false;)
+    return pk;
+}
+
+// Pull model: the playout hands out what slot 0 needs, silence included, so the outputs never
+// starve while the input is locked (siggen_pump() paces the same way). Decode runs ahead in slices,
+// so a delivery copies; one the stage cannot cover waits unless slot 0 is about to run dry.
+// RAM like its caller: a stage that covers the pull goes straight to the input buffers in one pass.
+static void RADIO_HOT_RAM(deliver_pull)(BtSel *s) {
+    BTP(bt_prof.dlv_slow = true;)
+    uint32_t min_frames, n = producer_block_bounds(&min_frames);
+    if (!n) return;
+    uint32_t k = bt_play_pullable(&s->play, n);
+    if (k < min_frames) {
+        uint32_t fill;
+        if (!output_rings_any_enabled() || (get_slot_consumer_fill_frames(0, &fill) && fill >= min_frames)) {
+            s->waits++;
+            return;
+        }
+        s->inline_dec++;
+    } else {
+        n = k;
+    }
+    uint32_t t0 = time_us_32();
+    int16_t pk = s->peak;
+    int32_t rd = bt_play_take(&s->play, n);
+    if (rd < 0) {
+        pk = pull_slow(s, n, t0, pk);
+    } else {   // the preamp is read once a pull, as the S/PDIF poll does
+#if PICO_RP2350
+        pk = (int16_t)bt_play_copy_f32(&s->play, rd, n, buf_l, buf_r, global_preamp_linear[0], global_preamp_linear[1], pk);
+#else
+        pk = (int16_t)bt_play_copy_q28(&s->play, rd, n, buf_l, buf_r, global_preamp_mul[0], global_preamp_mul[1], pk);
+#endif
+    }
     s->peak = pk;
     uint32_t dt = time_us_32() - t0;
-    BTP(bt_prof.dec_inline = false; btp_add(BTP_PULL, dt);)
+    BTP(btp_add(BTP_PULL, dt);)
     s->cpu_us += dt;
     if (dt > s->worst_deliver_us) s->worst_deliver_us = (uint16_t)(dt > 0xFFFFu ? 0xFFFFu : dt);
     BTP(uint32_t btp_t = time_us_32();)

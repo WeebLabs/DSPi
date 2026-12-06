@@ -38,8 +38,8 @@ typedef struct {
     uint16_t len;         // frame bytes, padding included
 } SbcHdr;
 
+// Field order: sbc_dec_m0.S reads the fields before v at fixed offsets (asserted in sbc_dec.c).
 typedef struct {
-    int32_t  v[SBC_MAX_CH][SBC_MAX_SB][10];   // synthesis history: the M distinct matrixing values by slot
     uint8_t  head;        // history slot of the newest block
     SbcHdr   h;
     uint8_t  join;        // bit sb: subband sb is joint coded in this frame
@@ -49,6 +49,7 @@ typedef struct {
     const uint8_t *p;     // frame being decoded; must stay valid until its last block
     uint16_t pos;         // bit position of the next audio sample
     uint16_t blkbits;     // audio bits per block in this frame
+    int32_t  v[SBC_MAX_SB][10][SBC_MAX_CH];   // synthesis history by row, slot and channel (row order: sbc_dec.c)
 } SbcDec;
 
 // Parses and checks a frame header. Returns the frame length (bytes) or an SBC_E_* value.

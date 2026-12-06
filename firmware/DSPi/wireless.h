@@ -21,6 +21,12 @@ void wireless_poll(void);            // through wireless_tick() only
 
 // Next time wireless_poll() must run even with the radio IRQ line low (set by the poll itself).
 extern uint32_t wireless_due_us;
+extern const RadioBus *const wireless_bus;
+// Polls at the next pass, for a change made outside wireless_poll() that an idle radio would
+// otherwise see only at its next timer (up to 5 ms out).
+static inline void wireless_wake(void) { wireless_due_us = time_us_32(); }
+// A leased Bluetooth read of 64 B at the 19.2 Mbit/s read clock: command, pad, data and status.
+#define WIRELESS_LEASE_US 38u
 #ifdef DSPI_RADIO_BENCH
 extern uint32_t wireless_passes;     // main-loop passes, for DIAG.RADIO_POLL_PEAKS
 #endif
@@ -39,8 +45,12 @@ static inline void wireless_tick(void) {
 #endif
     BTP(bt_prof.passes++;)
     uint32_t now = time_us_32();
-    // The data pin is the radio's IRQ line while no transfer runs; idle means none does.
-    if ((int32_t)(now - wireless_due_us) >= 0 || gpio_get(RADIO_PIN_DATA)) wireless_poll();
+    // The data pin is the radio's IRQ line while no transfer runs; idle means none does. No poll can act
+    // before a leased read ends ("Bluetooth payload reads without waiting"), and the pin carries its data.
+    const RadioBus *b = wireless_bus;
+    if (b->lease ? (uint16_t)(now - b->lease_t0) >= WIRELESS_LEASE_US
+                 : (int32_t)(now - wireless_due_us) >= 0 || gpio_get(RADIO_PIN_DATA))
+        wireless_poll();
     if (now - wireless_cpu_win_us >= 1000000u) wireless_cpu_window();
 }
 

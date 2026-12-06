@@ -29,6 +29,9 @@ n="$(grep -o 'digest 0x[0-9A-F]*' "$WORK/narrow.log")"
 w="$(grep -o 'digest 0x[0-9A-F]*' "$WORK/wide.log")"
 if [ -n "$n" ] && [ "$n" = "$w" ]; then echo "SBC_WIDE: identical ($n)"; else echo "FAIL SBC_WIDE: $w against $n"; status=1; fi
 
+echo "== Thumb-1 decoder under QEMU"
+"$HERE/m0_check.sh" "$WORK/m0" || status=1
+
 FF="$(command -v ffmpeg || true)"
 if [ -z "$FF" ]; then
     echo "== ffmpeg cross-check skipped: ffmpeg not installed"

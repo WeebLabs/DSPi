@@ -277,3 +277,59 @@ Measured on the Pico W at 307.2 MHz, 20 s windows, same iPhone stream as above.
 | CPU meter (`cpu0_load`) | 22 % | 21 % |
 
 The ring interrupt carried the traffic on the real controller: 862 interrupts with the ring bit for 862 records, and 1 of 3,228 safety checks (161 per second) found a record first. Playback had 0 underruns and 0 missing packets, and the worst poll stayed at 197 us. The remaining 3.12 % is the payload transfer itself, 35 synchronous transactions per 965 B packet. Full housekeeping polls fell from 4,806 to 357 in the window. That is not this change: a poll runs in full when a Wi-Fi frame arrives, and the network was quieter during the second run. About 0.3 to 0.6 points of the wireless poll drop come from that, so the change itself is worth about 0.8 to 1.1 % of core 0.
+
+**Bluetooth payload reads without waiting (2026-12-05, later; first hardware run below).** Counted again from the code, a 965 B packet costs about 37.75 bus transactions with the safety reads (37.3 measured), and the 16 payload reads of at most 64 B are about 584 of the 724 µs core 0 spun per packet. Reads cannot get larger, because the chip's F1 path takes at most 64 B per transaction, and fewer window switches would save only about 0.3 %. So each payload read is now started in one main-loop pass and collected in a later one, and the main loop runs while the bus moves it. While a read is in flight the bus is leased to Bluetooth. Every other transaction, window write, finish and bus quiesce is refused until the read is collected, and the radio service sits those passes out. A flash write runs the read to its end, and a radio restart or the end of Bluetooth mode aborts it. A failed or hung read (2 ms) is read again, because the ring read index moves only after the whole record. Ack, peek, release and sends are unchanged, and a send asked for during a read still goes out within 4 passes. Expected on the same phone run: `BUS_BT` from 3.12 % to about 0.6 % of core 0, about 2 % of core 0 back to the main loop after the cost of the extra passes. The new profiler entries `XFER_START` (reads started, about 16 per packet) and `XFER_CHECK` (completion checks) show it. RAM: `.data` +96 B on RP2040 and +88 B on RP2350, +128 B in the profiler build, which is now exactly at its budget. Detail: "Bluetooth payload reads without waiting" in `current_architecture.md`.
+
+First hardware run (Pico W, 307.2 MHz, 20 s, same iPhone stream). The bus wait is gone, but the build is not a net gain yet.
+
+| | Before | After |
+|---|---|---|
+| gSPI waits, Bluetooth ring | 3.12 % | 0.64 % |
+| Wireless poll | 5.85 % | 4.52 % |
+| Decoder, per frame | 189.7 us | 236.0 us |
+| Decode-ahead slices | 7.04 % | 9.78 % |
+| Bluetooth share in the meter | 8.8 % | 11.5 % |
+| CPU meter (`cpu0_load`) | 21 % | 22 % |
+| Main loop passes per second | 31,862 | 23,820 |
+
+All 13,832 payload reads started without waiting (16.0 per record) and each was collected on its first check. Two things regressed. The decoder slowed by 46 us per frame (unpack 46.9 to 82.2 us, synthesis 130.1 to 142.1 us), which costs more than the bus wait saved; the cause is not established. The playout ring is one frame smaller (79) and the run had 2 overflow drops with the fill peaking at 81 frames. Both are open.
+
+Follow-up to that run (2026-12-05, measured below). The decoder slowdown is not the ring functions that went back to flash: the decoder's per-block path and the frame begin are RAM with no flash calls, so the XIP cache cannot touch them. A cut can, though. After a cut the stage's write count was left off a block boundary, and from then on every block took the slow path through the flash `dec_block()` until the next stream start or underrun. A sample skip after an underrun did the same. Each of the run's 2 overflow drops sets a cut, which fits unpack growing most, synthesis a little and the slice overhead tripling. The extra slices follow from the slower steps, because a slice ends on time alone. Both paths now keep the stage aligned (`bt_play.c`, no RAM cost), and `bt_play_test` fails if a block goes slow for that reason alone; on the old code the phone-pattern runs spent millions of blocks there. The leased reads can only delay frames, so they did not cause the overflow. The read buffer moved out of the Bluetooth lease into `BtCtl` (`.bss` +88 B), and the RP2040 ring is 80 frames again. Expected on the next run: about 190 us per frame (unpack about 47, synthesis about 130), about 3.7 slices per frame, decode-ahead near 7 %, and a decoder that stays at that cost after any overflow or underrun.
+
+Second hardware run, with the stage alignment fix and the ring back at 80 frames (Pico W, 307.2 MHz, 20 s, same iPhone stream). "Before" is the commit ahead of the payload read change.
+
+| | Before | After |
+|---|---|---|
+| gSPI waits, Bluetooth ring | 3.12 % | 0.64 % |
+| Wireless poll | 5.85 % | 4.09 % |
+| Wireless poll, average | 41.5 us | 23.2 us |
+| Decoder, per frame | 189.7 us | 189.2 us |
+| Decode-ahead slices | 7.04 % | 7.02 % |
+| Bluetooth share in the meter | 8.8 % | 8.8 % |
+| CPU meter (`cpu0_load`) | 21 % | 19 % |
+| Main loop passes per second | 31,862 | 30,660 |
+
+13,833 payload reads started without waiting (16.0 per record) and every one was collected on its first check. Playback had 0 underruns, 0 overflow drops and 0 missing packets, through a 135 ms late arrival that took the fill down to 16 frames. Worst poll 196 us. The decoder cost matches the earlier runs, so the slowdown in the first run was the misaligned stage after its 2 overflow drops, not the payload read change. The main loop pass rate is slightly lower because each record now takes more passes to arrive.
+
+**Poll deadline and fused pull (2026-12-06, built and host-tested only).** Of the 1,762 polls per second in the second run, about 650 came from the 1 ms idle deadline alone and moved nothing on the bus. The rest were ring records, the 5 ms safety reads and the 10 ms interrupt backstop. An idle radio is now polled at its first timer (the backstop, the Bluetooth ring check, or 5 ms out for housekeeping, 1 ms while TCP is open), and the flash-resident radio service is skipped on passes where nothing in it can act. The 5 ms safety bound and the 500 us reply cadence are unchanged, and the cadence is now kept exactly instead of rounding to the 1 ms tick. The pull (18.2 us per call) copied each sample from the stage into a chunk buffer, then scaled it with two out-of-line multiplies into the input buffers. A pull the stage covers now goes from the stage to the input buffers in one pass with the multiply inlined and the preamp read once, producing the same samples, checked sample for sample on the host. Expected: about 1,110 polls per second while streaming, roughly 1 % of core 0 saved from the polls and 0.25 % from the skipped service, and a pull of about 9 to 10 us. Hardware numbers are owed. The profiler's new `POLL_TIMER` and `SVC_SKIP` buckets and the `deadline` line of `radio_status.py --bt-prof` will show them.
+
+**Decoder kernels for the 8-subband stereo block (2026-12-06, built and host-tested only).** The two decoder stages that dominate the profile are now one Thumb-1 kernel each on RP2040 radio builds. `sbc_unpack8_m0()` reads, dequantises and joint-resolves all 16 samples of a block in one call, and `sbc_synth8_m0()` does the matrixing of both channels and the window to PCM16 in one call. The synthesis history is now stored by row, then slot, then channel, so both channels of a slot load together and each output reads one row per slot. Output is unchanged: the host digest is still 0xB06DE8DA, and a new QEMU check runs the Thumb-1 code against the C path byte for byte. The profiler buckets keep their meaning. Expected from a cycle model, per frame at 307.2 MHz: begin 12.6 to about 9.2 us, unpack 46.5 to about 35 us, synthesis 130.1 to about 111 us, total 189 to about 155 us. A 16-bit history design would have saved about 40 us per frame more, but its output is not bit-exact with the C path, so it was rejected and not built. RAM: the decoder's RAM-resident set shrinks from 4,106 to 4,099 B on RP2040 and from 2,028 to 1,944 B on RP2350. Hardware numbers are owed. Detail: "SBC decoder speed and RAM placement" in `current_architecture.md`.
+
+**Poll deadline, fused pull and decoder kernels together: hardware run (2026-12-06).** Pico W at 307.2 MHz, 20 s, same iPhone stream, profiler build. "Before" is the second run of the non-waiting payload reads above.
+
+| | Before | After |
+|---|---|---|
+| Decoder, per frame | 189.2 us | 155.2 us |
+| Frame begin / unpack / synthesis | 12.6 / 46.5 / 130.1 us | 9.1 / 36.7 / 109.3 us |
+| Decode-ahead slices | 7.02 % | 5.85 % |
+| Pull and copy, per call | 18.2 us | 8.3 us |
+| Pull and copy, share of core 0 | 1.74 % | 0.80 % |
+| Wireless polls per second | 1,762 | 1,146 |
+| Polls with no bus transaction, per second | 694 | 62 |
+| Wireless poll, share of core 0 | 4.09 % | 3.43 % |
+| Bluetooth share in the meter | 8.8 % | 6.6 % |
+| CPU meter (`cpu0_load`) | 19 % | 16 % |
+
+The decoder matches the cycle model (155 us predicted). Playback had 0 underruns, 0 overflow drops and 0 missing packets; worst poll 184 us, worst decode slice 100 us. The radio service was skipped in 19,851 of 22,923 passes. The Wi-Fi network was busier in this run (3,549 full housekeeping polls against 411), which holds the wireless poll share up; the per-second poll count is the fairer comparison.
+
+Without the profiler (`build-rp2040-radio-loopback`, same stream, 20 one-second readings of `SYS.SYSTEM_STATUS`): `cpu0_load` 15 % (18 readings of 15, 2 of 16), 1 % idle, Bluetooth share 6.6 %, 0 underruns, 0 overflow drops, 0 missing packets. That build still carries the radio bench bookkeeping, about 6 us per poll or 0.7 % of core 0, which a plain radio build does not pay. The split is about 6 % DSP pipeline, 6.6 % decoder, pull and servo, and 2.4 % wireless poll.

@@ -122,6 +122,7 @@ typedef struct FakeRadio {
 
     // Transaction in progress.
     bool in_txn, wr, rx_built, status_filled;
+    bool seg_issued;        // a DMA segment was armed: busy() follows it, not the command word
     uint32_t fn, addr, len;
     uint32_t tx_total, rx_total, tx_done, rx_done, status_pos;
     double seg_end;

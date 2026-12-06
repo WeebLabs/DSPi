@@ -68,9 +68,10 @@ typedef void (*BtSnoopFn)(uint8_t dir, uint8_t type, const uint8_t *pkt, uint16_
 #define BT_LINK_REC     1032u   // one ring record: header, ACL header and 1,021 B, rounded to 4
 #define BT_LINK_TX      608u    // what the host sends: ring header, ACL header, acl_mtu (at most BT_ACLQ_BYTES / 2)
 _Static_assert(BT_LINK_TX >= 4u + BT_ACL_HDR + BT_ACLQ_BYTES / 2u && BT_LINK_TX >= 4u + 3u + 255u, "host packets fit tx");
-#define BT_LINK_CHUNK   128u    // ring bytes moved per pass (two 64 B backplane transfers)
+#define BT_LINK_CHUNK   128u    // ring bytes written per pass (two 64 B backplane transfers)
 // A received record is read, then released to the controller, then handed to the host, each in a
-// pass of its own; a send is checked for room, written, then published the same way.
+// pass of its own; a send is checked for room, written, then published the same way. Received payload
+// moves in leased 64 B reads, each started in one pass and collected in a later one (bt_ctl_collect()).
 enum { LINK_RX_READ = 0, LINK_RX_SKIP, LINK_RX_DISPATCH };
 enum { LINK_TX_ROOM = 0, LINK_TX_WRITE, LINK_TX_PUBLISH };
 
@@ -121,6 +122,9 @@ typedef struct {
     bool     rehci;           // the link went away: rerun the HCI script to drop its state
     BtRing   ring;
     BtHci    hci;
+    // The leased payload read lands here, not in BtLink: the link's arena span sizes the playout ring.
+    uint32_t xfer_n;          // payload bytes of the read, valid while the bus lease is RADIO_LEASE_BT
+    uint32_t xfer[(RADIO_F1_PAD_BYTES + RADIO_F1_MAX + 4u) / 4u];   // its pad, data and status
 } BtCtl;
 
 void bt_ctl_init(BtCtl *c, const uint8_t *patch, uint32_t patch_len);
@@ -131,11 +135,19 @@ void bt_ctl_stop(BtCtl *c);
 // One slice: bring-up work or one received HCI packet. Does nothing unless the bus, the
 // packet buffer and the service are all idle. mac is the Wi-Fi MAC; boot_ms its boot time.
 void bt_ctl_poll(BtCtl *c, RadioSvc *svc, const uint8_t mac[6], uint32_t boot_ms);
+// Every pass the bus is leased to Bluetooth, before the service: lands a finished payload read in the
+// record, or drops the lease when link mode has gone. The read index never moved, so nothing is torn.
+void bt_ctl_collect(BtCtl *c, RadioBus *b);
 // Link mode on and off. The host starts (and restarts) at each READY; detaching resets the
 // controller through the HCI script so no connection or scan outlives the lease.
 void bt_ctl_attach(BtCtl *c, BtLink *l);
-void bt_ctl_detach(BtCtl *c);
+void bt_ctl_detach(BtCtl *c, RadioBus *b);
 // Link work under way (a record half moved, or one waiting to go): the radio is not idle.
-bool bt_ctl_busy(const BtCtl *c);
+// Inline, as its one firmware caller is the RAM-resident poll gate.
+static inline bool bt_ctl_busy(const BtCtl *c) {
+    const BtLink *l = c->link;
+    return c->rehci || (l && c->state == BT_STATE_READY &&
+                        (l->rx_len || l->tx_total || l->readies != c->readies || bt_host_tx_due(l->host)));
+}
 
 #endif // BT_CTL_H

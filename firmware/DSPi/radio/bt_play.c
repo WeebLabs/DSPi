@@ -42,7 +42,7 @@ uint16_t bt_play_capacity_frames(const BtPlay *p, uint16_t flen) {
     return (uint16_t)(c ? c - 1u : 0u);   // one record lost to a wrap at worst
 }
 
-// Inlined so the RAM-resident pull reads it without a call into flash.
+// Inlined so the RAM-resident take and pullable read it without a call into flash.
 static inline __attribute__((always_inline)) uint32_t fill_smp(const BtPlay *p) {
     uint32_t cur = p->cur_busy ? (uint32_t)(p->dec.h.blocks - p->dec.block) * p->sub : 0u;
     return (uint32_t)p->frames * p->spf + bt_play_stage_count(p) + cur;
@@ -184,6 +184,12 @@ static RADIO_COLD void do_cut(BtPlay *p) {
         s[1] = (int16_t)(s[1] * g / (int32_t)m);
     }
     p->swr = (uint16_t)(p->srd + m);
+    // Pulls leave srd anywhere. Silence after the faded tail puts swr back on a block boundary, or
+    // every later block takes the slow flash path (decode_block_fast() needs whole blocks).
+    while (p->sub && (p->swr & (p->sub - 1u))) {
+        int16_t *s = p->stg[p->swr++ & (BT_PLAY_STG - 1u)];
+        s[0] = s[1] = 0;
+    }
     p->cur_busy = false;
     p->skip = 0;
     sbc_dec_reset(&p->dec);
@@ -274,7 +280,13 @@ static bool decode_block_slow(BtPlay *p) {
         return true;
     }
     bool mono = p->dec.h.channels == 1;
-    for (uint8_t i = 0; i < p->sub; i++) {
+    uint8_t i = 0;
+    if (p->skip && p->srd == p->swr) {   // empty stage: skip by moving both ends, so swr stays block aligned
+        i = (uint8_t)(p->skip < p->sub ? p->skip : p->sub);
+        p->skip -= i;
+        p->srd = p->swr = (uint16_t)(p->swr + i);
+    }
+    for (; i < p->sub; i++) {
         if (p->skip) {
             p->skip--;
             continue;
@@ -340,14 +352,14 @@ bool RADIO_HOT_RAM(bt_play_decode_step)(BtPlay *p) {
     return block_needs_slow(p) ? decode_block_cold(p) : decode_block_fast(p);
 }
 
-static inline __attribute__((always_inline)) void note_fill(BtPlay *p) {
-    uint16_t fr = (uint16_t)(fill_smp(p) / p->spf);
-    if (fr < p->st.fill_min) p->st.fill_min = fr;
+// The lowest fill in frames; f / spf < fill_min exactly when f < fill_min * spf, so most calls skip the divide.
+static inline __attribute__((always_inline)) void note_fill_at(BtPlay *p, uint32_t f) {
+    if (f < (uint32_t)p->st.fill_min * p->spf) p->st.fill_min = (uint16_t)(f / p->spf);
 }
 
-// take samples from the stage (decoding only if it runs dry), fading to zero from fade_from on.
-// Inlined into both pulls: the RAM one passes no fade, which drops the divide loop.
-static inline __attribute__((always_inline)) uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t fade_from) {
+
+// Takes samples from the stage (decoding only if it runs dry), fading to zero from fade_from on.
+static uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t fade_from) {
     uint32_t out = 0;
     while (out < take) {
         if (!bt_play_stage_count(p)) {
@@ -383,7 +395,7 @@ uint32_t RADIO_HOT_RAM(bt_play_pullable)(const BtPlay *p, uint32_t n) {
 }
 
 // The tail of a pull that came up short: an underrun (owed silence) when under, then the silence.
-static RADIO_COLD void pull_end(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t out, bool under) {
+static void pull_end(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t out, bool under) {
     if (under) {   // underrun (or the end of a suspended stream): owe the silence
         uint32_t cut = queued_smp(p);   // what the fade-out passed over still counts as played
         ring_clear(p);
@@ -404,8 +416,7 @@ static RADIO_COLD void pull_end(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, u
     }
 }
 
-// Every pull other than a plain one while running: state changes, cuts, starved tails, silence.
-static RADIO_COLD void pull_cold(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
+void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
     uint32_t out = 0;
     bool under = false;
     if (p->state == BT_PLAY_FILL) {
@@ -428,21 +439,21 @@ static RADIO_COLD void pull_cold(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, 
             fade_from = take > BT_PLAY_FADE ? take - BT_PLAY_FADE : 0u;
         }
         out = play(p, l, r, take, fade_from);
-        note_fill(p);
+        note_fill_at(p, fill_smp(p));
         under = starved || out < n;
     }
     pull_end(p, l, r, n, out, under);
 }
 
-// RAM: a running stream with enough queued for the whole pull and no fade. Anything else is cold.
-void RADIO_HOT_RAM(bt_play_pull)(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us) {
-    if (p->state != BT_PLAY_RUN || p->cut || queued_smp(p) < n + BT_PLAY_FADE) {
-        pull_cold(p, l, r, n, now_us);
-        return;
-    }
-    uint32_t out = play(p, l, r, n, UINT32_MAX);
-    note_fill(p);
-    if (out < n) pull_end(p, l, r, n, out, true);
+// RAM: bt_play_pull()'s plain case when no decode step is needed, which is what a delivery copies.
+int32_t RADIO_HOT_RAM(bt_play_take)(BtPlay *p, uint32_t n) {
+    if (p->state != BT_PLAY_RUN || p->cut || bt_play_stage_count(p) < n) return -1;
+    uint32_t f = fill_smp(p);
+    if ((f > p->skip ? f - p->skip : 0u) < n + BT_PLAY_FADE) return -1;   // queued_smp() below the pull and a fade
+    uint16_t rd = p->srd;
+    p->srd = (uint16_t)(rd + n);
+    note_fill_at(p, f - n);   // the stage gave up n, nothing else moved
+    return rd;
 }
 
 // ---- clock estimate ----

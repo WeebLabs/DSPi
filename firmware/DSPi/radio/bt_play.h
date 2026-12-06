@@ -81,6 +81,9 @@ bool bt_play_decode_step(BtPlay *p);
 // Decodes only what the stage lacks; bt_play_pullable() says how much needs no decoding.
 void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us);
 uint32_t bt_play_pullable(const BtPlay *p, uint32_t n);
+// The plain running pull when the stage already holds all n samples: the read count moves past them and
+// the stage index of the first is returned, or -1 when bt_play_pull() must run. Same samples and state.
+int32_t bt_play_take(BtPlay *p, uint32_t n);
 // Once a pass: closes an estimator window when one is due. Returns true when the trim changed.
 bool bt_play_tick(BtPlay *p, uint32_t now_us);
 // True when bt_play_tick() at now_us would close a window.
@@ -98,6 +101,35 @@ static inline bool bt_play_wants_decode(const BtPlay *p) {
     return p->state != BT_PLAY_IDLE && (p->cur_busy || p->frames) && BT_PLAY_STG - bt_play_stage_count(p) >= SBC_MAX_SB &&
            (p->state != BT_PLAY_FILL || bt_play_ready(p));
 }
+// PCM16 to the RP2040 input scale, bit for bit fast_mul_q28(s << 14, g) in dsp_pipeline.c, inlined
+// so the pull pays no call per sample. Wrapping arithmetic, as that function compiles to.
+static inline int32_t bt_play_q28(int32_t s, int32_t g) {
+    int32_t a = (int32_t)((uint32_t)s << 14), ah = a >> 16, bh = g >> 16;
+    uint32_t al = (uint32_t)a & 0xFFFFu, bl = (uint32_t)g & 0xFFFFu;
+    uint32_t mid = (uint32_t)ah * bl + al * (uint32_t)bh;
+    return (int32_t)(((uint32_t)ah * (uint32_t)bh << 4) + (uint32_t)((int32_t)mid >> 12));
+}
+// Copies the n samples a take returned from stage index rd into the input buffers at gain gl and gr,
+// in at most two runs (the stage is a ring). Returns the peak magnitude, folded as the delivery's meter does.
+#define BT_PLAY_COPY(name, T, G, CONV)                                                                     \
+    static inline int32_t name(const BtPlay *p, int32_t rd, uint32_t n, T *dl, T *dr, G gl, G gr, int32_t pk) { \
+        for (uint32_t i = 0, j = (uint32_t)rd & (BT_PLAY_STG - 1u); i < n; j = 0) {                       \
+            uint32_t e = n - i < BT_PLAY_STG - j ? n : i + BT_PLAY_STG - j;                               \
+            for (const int16_t *x = p->stg[j]; i < e; i++, x += 2) {                                      \
+                int32_t a = x[0], b = x[1], pa = a < 0 ? -(a + 1) : a, pb = b < 0 ? -(b + 1) : b;         \
+                if (pa > pk) pk = pa;                                                                     \
+                if (pb > pk) pk = pb;                                                                     \
+                dl[i] = CONV(a, gl);                                                                      \
+                dr[i] = CONV(b, gr);                                                                      \
+            }                                                                                             \
+        }                                                                                                 \
+        return pk;                                                                                        \
+    }
+#define BT_PLAY_F32(v, g) ((float)(v) * (1.0f / 32768.0f) * (g))
+BT_PLAY_COPY(bt_play_copy_q28, int32_t, int32_t, bt_play_q28)   // RP2040: the S/PDIF Q28 scale
+BT_PLAY_COPY(bt_play_copy_f32, float, float, BT_PLAY_F32)       // RP2350: float, as the S/PDIF poll scales
+#undef BT_PLAY_COPY
+
 // Bluetooth share permille as the Q8 percent added into cpu0_load (25600 = 100 %), rounded, at most 100 %.
 static inline uint16_t bt_play_cpu_q8(uint16_t permille) {
     uint32_t q8 = ((uint32_t)permille * 128u + 2u) / 5u;

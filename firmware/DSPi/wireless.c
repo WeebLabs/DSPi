@@ -39,7 +39,7 @@
 #define QUIESCE_TIMEOUT_US  1500u     // longest F2 read (2 KB at the 19.2 MHz read clock) is about 860 us
 #define STAGE_TIMEOUT_US    10000000u // an uncommitted settings stage is wiped after this
 #define SCAN_HOLD_US        10000000u // finished scan results are dropped this long after the scan ends
-#define IDLE_POLL_US        1000u     // idle radio: timers are served this late at most
+#define IDLE_HK_US          5000u     // idle radio: housekeeping timers are served this late at most
 #define TCP_TICK_US         1000u
 #define TCP_TICK_LATE_US    10000u    // past this a busy pass serves TCP timers too
 #define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
@@ -52,6 +52,7 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
 static RadioBoot s_radio;
+const RadioBus *const wireless_bus = &s_radio.bus;   // wireless_tick() reads the lease
 static NetMdns   s_mdns;
 static NetTcp    s_tcp;
 static uint32_t  s_tcp_tick;
@@ -335,6 +336,7 @@ void wireless_restart(bool verify) {
     net_mdns_radio_reset(&s_mdns);
     net_tcp_drop(&s_tcp);
     radio_boot_restart(&s_radio, verify);
+    wireless_wake();
 }
 
 // One gpioout per toggle (research_bus.md 1.2). Skipped while a bench pause run owns
@@ -509,6 +511,15 @@ static RADIO_COLD void boot_pass(uint32_t t0) {
     s_led_next_us = t0 + LED_HALF_PERIOD_US;
 }
 
+// An idle radio is polled again at its first timer ("Wireless poll gate"); TCP keeps the 1 ms tick.
+static inline void next_due(uint32_t t0) {
+    bool tick = s_tcp.state != TCP_CLOSED;
+#if defined(DSPI_RADIO_AIRPLAY)
+    tick = tick || airplay_leased();
+#endif
+    wireless_due_us = net_tcp_owed(&s_tcp) ? t0 : radio_boot_poll_due(&s_radio, time_us_32(), tick ? TCP_TICK_US : IDLE_HK_US);
+}
+
 static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *snap) {
     led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     BTP(btp_mark(BTP_P_LED);)
@@ -529,8 +540,7 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     BTP(btp_mark(BTP_P_MDNS);)
     tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    if (radio_boot_idle(&s_radio) && !net_tcp_owed(&s_tcp))
-        wireless_due_us = time_us_32() + IDLE_POLL_US;
+    next_due(t0);
     BTP(btp_mark(BTP_P_TAIL);)
     pass_end(t0, time_us_32() - t0, snap);
 }
@@ -549,8 +559,10 @@ static void poll_body(void);
 #ifdef DSPI_BT_PROF
 // POLL_IDLE: a call that started no bus transaction, so the cost of polling more often shows.
 // POLL_DEC: a call with a decode slice or pull since the last one, to tell XIP eviction from work.
+// POLL_TIMER: a call with no lease and the IRQ line low, so woken by wireless_due_us alone.
 void RADIO_HOT_RAM(wireless_poll)(void) {
     BtProfBucket *ctl = &bt_prof.b[BTP_CTL];
+    bool timer = !s_radio.bus.lease && !gpio_get(RADIO_PIN_DATA);
     uint32_t t = time_us_32(), x = s_radio.bus.transfers, ctl_n = ctl->calls, ctl_us = ctl->us;
     uint32_t dec = bt_prof.b[BTP_AHEAD].calls + bt_prof.b[BTP_PULL].calls;
     bool after_dec = dec != bt_prof.dec_seen;
@@ -564,6 +576,7 @@ void RADIO_HOT_RAM(wireless_poll)(void) {
     btp_add(BTP_POLL, dt);
     if (after_dec) btp_add(BTP_POLL_DEC, dt);
     if (bt_prof.light) btp_add(BTP_POLL_LIGHT, dt);
+    if (timer) btp_add(BTP_POLL_TIMER, dt);
     if (s_radio.bus.transfers != x) return;
     btp_add(BTP_POLL_IDLE, dt);
     if (ctl->calls != ctl_n) btp_add(BTP_IDLE_CTL, ctl->us - ctl_us);
@@ -606,9 +619,9 @@ static void RADIO_HOT_RAM(poll_body)(void) {
         tail_pass(t0, xfers, PASS_SNAP);
         return;
     }
-    // Light pass: tcp_timers() with no connection, and the idle test (TCP owes nothing while closed).
+    // Light pass: tcp_timers() with no connection, and the next deadline (TCP owes nothing while closed).
     s_tcp_tick = t0;
-    if (radio_boot_idle(&s_radio)) wireless_due_us = time_us_32() + IDLE_POLL_US;
+    wireless_due_us = radio_boot_poll_due(&s_radio, time_us_32(), IDLE_HK_US);
     BTP(bt_prof.light = true; btp_mark(BTP_P_TAIL);)
     pass_end(t0, time_us_32() - t0, PASS_SNAP);
 }
@@ -754,6 +767,7 @@ void wireless_store_write(void) {
         memcpy(s_radio.country, cc, 2);
         wireless_restart(false);
     }
+    wireless_wake();
 }
 
 // action 1 starts a scan (SSID optional, for a hidden network), 0 drops the results.
@@ -773,6 +787,7 @@ uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n) {
     memcpy(SCAN_SSID + 1, ssid, n);
     wifi_scan_start(&s_radio.scan, SCAN_TAB, TRANSIENT_RADIO_SCAN_MAX, SCAN_SSID);
     s_scan_until = time_us_32() + SCAN_HOLD_US;
+    wireless_wake();
     return VC_OK;
 }
 
@@ -839,6 +854,7 @@ void wireless_net_force(uint8_t what) { dhcp_force(&s_radio.net, what); }
 
 int wireless_pause_start(uint8_t fn, uint16_t hold_ms) {
     if (s_radio.state != RADIO_STATE_UP || s_led_pending) return RADIO_ERR_BUSY;
+    wireless_wake();
     return radio_svc_pause_start(&s_radio.svc, fn, hold_ms);
 }
 #endif

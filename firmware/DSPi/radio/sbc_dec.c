@@ -56,7 +56,7 @@ static const uint32_t RADIO_SBC_RAM(k_recip)[4] = { RECIP(13), RECIP(14), RECIP(
 
 // Synthesis window D = -M x the spec prototype (tables 12.23 and 12.24) in Q17, by output j and
 // block age c (doubled, so a run of 10 from 10 - head never wraps), with the sign of the history
-// value folded in. History keeps only the M distinct matrixing results; k_idx says which one.
+// value folded in. History keeps only the M distinct matrixing results; k_phys says where.
 static const int32_t RADIO_SBC_RAM(k_win8)[8][20] = {
     { 0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110,
       0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110 },
@@ -85,15 +85,15 @@ static const int32_t k_win4[4][20] = {
     { 1433, 1604, 16879, 40709, 147759, -102230, 3215, -10716, 2041, -281,
       1433, 1604, 16879, 40709, 147759, -102230, 3215, -10716, 2041, -281 },
 };
-// Byte offsets of the history rows output j reads (index x 40): even slots then odd slots, for an
-// even head and an odd head. The rows are the M distinct matrixing values; see matrix(). Output M/2
-// has zero window taps at even block ages: HALF marks it, with the first slot that is not zero.
-#define HALF(k0) 0x8000u | (4u * (k0))
-static const uint16_t RADIO_SBC_RAM(k_rows8)[2][16] = {
-    { 0, 0, 40, 160, 80, 200, 120, 240, 280 + 4, HALF(1), 120, 240, 80, 200, 40, 160 },
-    { 0, 0, 160, 40, 200, 80, 240, 120, 280, HALF(0), 240, 120, 200, 80, 160, 40 } };
-static const uint16_t k_rows4[2][8] = { { 0, 0, 40, 80, 120 + 4, HALF(1), 40, 80 },
-                                                       { 0, 0, 80, 40, 120, HALF(0), 80, 40 } };
+// History rows hold the M distinct matrixing values (logical rows, see matrix()). k_phys places
+// logical row r by slot parity: partners 1-4, 2-5, 3-6 swap rows at odd slots, so each 8-subband
+// output reads one physical row at every slot, both channels of a slot side by side for one ldm.
+static const uint8_t k_phys[2][8] = { { 6, 0, 2, 4, 1, 3, 5, 7 }, { 6, 1, 3, 5, 0, 2, 4, 7 } };
+// Logical rows output j reads: A at even block ages and B at odd ones (A | B << 4), or HALF: one row
+// at odd ages only, the window taps of even ages being zero.
+#define HALF 0x80u
+static const uint8_t k_ab8[8] = { 0x00, 0x41, 0x52, 0x63, HALF | 7u, 0x63, 0x52, 0x41 };
+static const uint8_t k_ab4[4] = { 0x00, 0x21, HALF | 3u, 0x21 };
 
 #if SBC_WIDE
 // a x c / 2^16 rounded, through a 64-bit product (M33 SMULL); bit-exact with the split form below.
@@ -133,23 +133,25 @@ static void RADIO_SBC_RAM(allocate)(SbcDec *d, uint8_t ch0, uint8_t nchs) {
     const SbcHdr *h = &d->h;
     uint8_t sbs = h->subbands;
     int8_t need[2][8];
-    uint8_t hist[21] = { 0 };   // need -5 .. 15
+    uint32_t hw[6];   // cleared as words: an initialiser becomes a memset call
+    hw[0] = hw[1] = hw[2] = hw[3] = hw[4] = hw[5] = 0;
+    uint8_t *hist = (uint8_t *)hw;   // need -5 .. 15
+    const int8_t *off = sbs == 4 ? k_off4[h->freq] : k_off8[h->freq];
+    bool snr = h->alloc == SBC_ALLOC_SNR;
     int maxneed = 0;
-    for (uint8_t k = 0; k < nchs; k++)
+    for (uint8_t k = 0; k < nchs; k++) {
+        const uint8_t *sf = d->sf[ch0 + k];
         for (uint8_t s = 0; s < sbs; s++) {
-            int sf = d->sf[ch0 + k][s], b;
-            if (h->alloc == SBC_ALLOC_SNR) {
-                b = sf;
-            } else if (sf == 0) {
-                b = -5;
-            } else {
-                int l = sf - (sbs == 4 ? k_off4[h->freq][s] : k_off8[h->freq][s]);
-                b = l > 0 ? l / 2 : l;
+            int v = sf[s], b = v;
+            if (!snr) {
+                int l = v - off[s];
+                b = v == 0 ? -5 : l > 0 ? l >> 1 : l;
             }
             need[k][s] = (int8_t)b;
             hist[b + 5]++;
             if (b > maxneed) maxneed = b;
         }
+    }
 #define HIST(v) ((v) >= -5 && (v) <= 15 ? hist[(v) + 5] : 0)
     // in: needs in [bitslice + 2, bitslice + 15], each worth one bit of this slice.
     int bitcount = 0, slicecount = 0, bitslice = maxneed + 1, in = 0;
@@ -214,21 +216,21 @@ int RADIO_SBC_RAM(sbc_dec_begin)(SbcDec *d, const uint8_t *p, uint16_t n) {
         crc = (uint8_t)(crc << 4) ^ k_crc4[(crc >> 4) ^ (p[i] >> 4)];
         crc = (uint8_t)(crc << 4) ^ k_crc4[(crc >> 4) ^ (p[i] & 15u)];
     }
-    unsigned jn = h->mode == SBC_MODE_JOINT ? h->subbands / 4u : 0u;   // nibbles of joint flags
-    unsigned nibs = jn + h->channels * h->subbands, nib = 8;           // nib: index into the frame
-    d->join = 0;
-    for (unsigned i = 0; i < nibs; i++, nib++) {
-        uint8_t v = (uint8_t)((nib & 1u) ? p[nib >> 1] & 15u : p[nib >> 1] >> 4);
+    unsigned M = h->subbands, jn = h->mode == SBC_MODE_JOINT ? M / 4u : 0u;   // nibbles of joint flags
+    unsigned nibs = jn + h->channels * M;
+    uint8_t *sf = d->sf[0], join = 0;
+    for (unsigned i = 0; i < nibs; i++) {
+        unsigned v = (i & 1u) ? p[4u + (i >> 1)] & 15u : p[4u + (i >> 1)] >> 4;
         crc = (uint8_t)(crc << 4) ^ k_crc4[(crc >> 4) ^ v];
-        if (i < jn) {   // subband s is bit M - 1 - s of the field, the last subband never joint
+        if (i < jn) {   // subband 4 i + b is bit 3 - b of nibble i
             for (unsigned b = 0; b < 4; b++)
-                if (v & (8u >> b)) d->join |= (uint8_t)(1u << (4u * i + b));
+                if (v & (8u >> b)) join |= (uint8_t)(1u << (4u * i + b));
         } else {
-            unsigned k = i - jn;
-            d->sf[k / h->subbands][k % h->subbands] = v;
+            unsigned k = i - jn;   // sf[k / M][k % M] in rows of 8
+            sf[M == 8 ? k : k + (k & 4u)] = (uint8_t)v;
         }
     }
-    d->join &= (uint8_t)((1u << (h->subbands - 1u)) - 1u);
+    d->join = join & (uint8_t)((1u << (M - 1u)) - 1u);   // the last subband is never joint
     if (crc != p[3]) return SBC_E_CRC;
     if (h->mode < SBC_MODE_STEREO) {
         for (uint8_t ch = 0; ch < h->channels; ch++) allocate(d, ch, 1);
@@ -240,7 +242,7 @@ int RADIO_SBC_RAM(sbc_dec_begin)(SbcDec *d, const uint8_t *p, uint16_t n) {
         for (uint8_t s = 0; s < h->subbands; s++) bb = (uint16_t)(bb + d->bits[ch][s]);
     d->blkbits = bb;
     d->p = p;
-    d->pos = (uint16_t)(nib * 4u);
+    d->pos = (uint16_t)((8u + nibs) * 4u);   // header, CRC, flags and scale factors are 8 + nibs nibbles
     d->block = 0;
     return len;
 }
@@ -270,9 +272,13 @@ static const uint32_t RADIO_SBC_RAM(k_dq)[13][2] = { { 0, 0 }, { 0, 0 }, DQ(2), 
                                                      DQ(7), DQ(8), DQ(9), DQ(10), DQ(11), DQ(12) };
 _Static_assert(FS == 3, "sbc_dec_m0.S shifts by 25 - sf and saturates at 15 + OFRAC");
 _Static_assert(offsetof(SbcDec, sf) == offsetof(SbcDec, bits) + 16, "sbc_unpack_m0() reads sf at bits + 16");
-_Static_assert(sizeof(((SbcDec *)0)->v[0]) == 320, "sbc_window2_m0() finds channel 1 320 B on");
+_Static_assert(sizeof(((SbcDec *)0)->v[0]) == 80, "sbc_dec_m0.S: history rows are 80 B, slots 8 B");
 
 #if SBC_ASM
+void sbc_unpack8_m0(SbcDec *d, int32_t *s, const uint32_t *dq, const uint32_t *recip);
+_Static_assert(offsetof(SbcDec, h.len) == 10 && offsetof(SbcDec, join) == 12 && offsetof(SbcDec, bits) == 14 &&
+               offsetof(SbcDec, p) == 48 && offsetof(SbcDec, pos) == 52 && offsetof(SbcDec, blkbits) == 54,
+               "sbc_unpack8_m0() field offsets");
 uint32_t sbc_unpack_m0(const uint8_t *bits, int32_t *s, unsigned n, SbcBits *br, const uint32_t *dq);
 #define UNPACK(d, ch, s, n, r) sbc_unpack_m0((d)->bits[ch], (s), (n), (r), k_dq[0])
 #else
@@ -314,18 +320,9 @@ static inline __attribute__((always_inline)) int32_t dequant_wide(uint32_t q, ui
     return (hi + (lo >> 15) + (int32_t)(1u << (k - 16u))) >> (k - 15u);
 }
 
-static int32_t q31(int32_t x) {
-    const int32_t lim = (1 << (15 + OFRAC)) - 1;
-    if (x > lim) x = lim;
-    if (x < -lim - 1) x = -lim - 1;
-    return x * (1 << (16 - OFRAC));
-}
-
 #if SBC_ASM
-void sbc_window_m0(const int32_t (*hv)[10], const int32_t *w, const uint16_t *rows, int32_t *out, unsigned m);
-uint32_t sbc_dct8_m0(const int32_t *s, int32_t *col);
-void sbc_window2_m0(const int32_t (*hv)[10], const int32_t *w, const uint16_t *rows, int32_t *out0, int32_t *out1,
-                    unsigned m);
+void sbc_window_m0(const int32_t *hv, const int32_t *w, const uint16_t *rows, int32_t *out, unsigned m);
+void sbc_synth8_m0(int32_t *v, const int32_t *s, void *out, unsigned hd, const int32_t *w);
 #endif
 
 // Q31 to PCM16, rounded half up and saturated (the playout's conversion).
@@ -334,7 +331,7 @@ static inline int16_t pcm16(int32_t x) {
     return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
 }
 
-// [-2^20, 2^20): the range sbc_dct8_m0() tests with x ^ (x >> 31).
+// [-2^20, 2^20): the range sbc_synth8_m0() tests with x ^ (x >> 31).
 static inline int32_t vclamp(int32_t x) { return x > VMAX ? VMAX : x < -VMAX - 1 ? -VMAX - 1 : x; }
 
 // Four-point DCT-II y[m] = sum s[i] cos((2i + 1) m pi / 8) from p = s0 + s3, s1 + s2 and q the
@@ -346,32 +343,51 @@ static void dct4(int32_t p0, int32_t p1, int32_t q0, int32_t q1, int32_t *y) {
     y[3] = mul16(q0, C8_3) - mul16(q1, C8_1);
 }
 
-// One output: n taps two slots apart from row pa (with w), and as many from row pb (with w + 1).
+#if !SBC_ASM   // the window's C form: sbc_window_m0() and sbc_synth8_m0() replace it
+static int32_t q31(int32_t x) {
+    const int32_t lim = (1 << (15 + OFRAC)) - 1;
+    if (x > lim) x = lim;
+    if (x < -lim - 1) x = -lim - 1;
+    return x * (1 << (16 - OFRAC));
+}
+
+// One output: ten taps, slot k from row pa (k even) or pb (k odd); with pb NULL, five taps two
+// slots apart from pa. Consecutive slots are SBC_MAX_CH words apart.
 #if SBC_WIDE
-static int32_t taps(const int32_t *pa, const int32_t *pb, const int32_t *w, unsigned n) {
+static int32_t taps(const int32_t *pa, const int32_t *pb, const int32_t *w) {
     int64_t a = 0;
-    for (unsigned k = 0; k < 2 * n; k += 2) a += (int64_t)pa[k] * w[k] + (int64_t)pb[k + 1] * w[k + 1];
+    for (unsigned k = 0; k < 10; k += 2) {
+        a += (int64_t)pa[2 * k] * w[k];
+        if (pb) a += (int64_t)pb[2 * k + 2] * w[k + 1];
+    }
     return (int32_t)(a >> 8);
 }
 #else
 // The history splits into x >> 8 and x & 255 so each product fits 32 bits; the sum is the same
 // floor(sum x w / 256) the wide form computes.
-static int32_t taps(const int32_t *pa, const int32_t *pb, const int32_t *w, unsigned n) {
+static int32_t taps(const int32_t *pa, const int32_t *pb, const int32_t *w) {
     int32_t ah = 0, al = 0;
-    for (unsigned k = 0; k < 2 * n; k += 2) {
-        int32_t x = pa[k], y = pb[k + 1];
-        ah += (x >> 8) * w[k] + (y >> 8) * w[k + 1];
-        al += (x & 255) * w[k] + (y & 255) * w[k + 1];
+    for (unsigned k = 0; k < 10; k += 2) {
+        int32_t x = pa[2 * k];
+        ah += (x >> 8) * w[k];
+        al += (x & 255) * w[k];
+        if (pb) {
+            int32_t y = pb[2 * k + 2];
+            ah += (y >> 8) * w[k + 1];
+            al += (y & 255) * w[k + 1];
+        }
     }
     return ah + (al >> 8);
 }
 #endif
+#endif
 
 // Matrixing V = DCT-II of the subbands at m = M/2 .. 5M/2 - 1; V has M distinct values up to
-// sign, so only those enter history slot head.
+// sign (the logical rows), which enter history slot head through k_phys.
 static SBC_COLD void matrix(SbcDec *d, uint8_t ch, const int32_t *s) {
     uint8_t M = d->h.subbands, hd = d->head;
-    int32_t (*hv)[10] = d->v[ch], y[4];
+    const uint8_t *ph = k_phys[hd & 1u];
+    int32_t y[4], r[SBC_MAX_SB];
     if (M == 8) {
         dct4(s[0] + s[7] + s[3] + s[4], s[1] + s[6] + s[2] + s[5], s[0] + s[7] - s[3] - s[4],
              s[1] + s[6] - s[2] - s[5], y);
@@ -379,53 +395,56 @@ static SBC_COLD void matrix(SbcDec *d, uint8_t ch, const int32_t *s) {
         int32_t y4 = mul16(b3, C16_3) + mul16(b0, S16_3), y7 = mul16(b0, C16_3) - mul16(b3, S16_3);
         int32_t y5 = mul16(b2, C16_1) + mul16(b1, S16_1), y6 = mul16(b1, C16_1) - mul16(b2, S16_1);
         int32_t z4 = y4 + y6, z7 = y7 + y5;
-        hv[0][hd] = vclamp(y[2]), hv[1][hd] = vclamp(y4 - y6), hv[2][hd] = vclamp(y[3]);
-        hv[3][hd] = vclamp(mul16(z7 - z4, R2)), hv[4][hd] = vclamp(y5 - y7), hv[5][hd] = vclamp(-y[1]);
-        hv[6][hd] = vclamp(-mul16(z7 + z4, R2)), hv[7][hd] = vclamp(-y[0]);
+        r[0] = y[2], r[1] = y4 - y6, r[2] = y[3], r[3] = mul16(z7 - z4, R2);
+        r[4] = y5 - y7, r[5] = -y[1], r[6] = -mul16(z7 + z4, R2), r[7] = -y[0];
     } else {
         dct4(s[0] + s[3], s[1] + s[2], s[0] - s[3], s[1] - s[2], y);
-        hv[0][hd] = vclamp(y[2]), hv[1][hd] = vclamp(y[3]), hv[2][hd] = vclamp(-y[1]), hv[3][hd] = vclamp(-y[0]);
+        r[0] = y[2], r[1] = y[3], r[2] = -y[1], r[3] = -y[0];
     }
+    for (uint8_t i = 0; i < M; i++) d->v[ph[i]][hd][ch] = vclamp(r[i]);
 }
 
 // The 10-tap window over one channel's history into out (M outputs).
-static void window(const int32_t (*hv)[10], const int32_t *w, const uint16_t *rows, int32_t *out, uint8_t M) {
+static void window(const SbcDec *d, unsigned ch, const int32_t *w, int32_t *out, uint8_t M) {
+    unsigned e = d->head & 1u;   // slot parity of the even block ages
+    const uint8_t *ab = M == 8 ? k_ab8 : k_ab4;
 #if SBC_ASM
-    sbc_window_m0(hv, w, rows, out, M);
-#else
-    static const int32_t zero[10];
-    const uint8_t *base = (const uint8_t *)hv;
+    uint16_t rows[2 * SBC_MAX_SB];
+#endif
     for (uint8_t j = 0; j < M; j++, w += 20) {
-        const int32_t *pa = (const int32_t *)(const void *)(base + rows[2 * j]);
-        if (rows[2 * j + 1] & 0x8000u)   // five taps two slots apart: pb reads zeros at zero taps
-            out[j] = q31(taps(pa, zero, w + ((rows[2 * j + 1] & 0x7FFFu) >> 2), 5));
-        else
-            out[j] = q31(taps(pa, (const int32_t *)(const void *)(base + rows[2 * j + 1]), w, 5));
+        unsigned c = ab[j], k0 = e ^ 1u, ra, rb = 0;   // ra, rb: physical row x 10 + first slot
+        if (c & HALF) ra = k_phys[k0][c & 7u] * 10u + k0;
+        else ra = k_phys[0][e ? c >> 4 : c & 15u] * 10u, rb = k_phys[1][e ? c & 15u : c >> 4] * 10u;
+#if SBC_ASM
+        rows[2 * j] = (uint16_t)(8u * ra);   // sbc_window_m0() takes byte offsets
+        rows[2 * j + 1] = (uint16_t)(c & HALF ? 0x8000u | 4u * k0 : 8u * rb);
+#else
+        const int32_t *v = &d->v[0][0][ch];
+        out[j] = q31(c & HALF ? taps(v + 2u * ra, NULL, w + k0) : taps(v + 2u * ra, v + 2u * rb, w));
+#endif
     }
+#if SBC_ASM
+    sbc_window_m0(&d->v[0][0][ch], w - 20u * M, rows, out, M);
 #endif
 }
 
-// Window and output for the paths sbc_window2_m0() does not take (mono, or no asm).
-static SBC_COLD void synth(const SbcDec *d, const int32_t *w, const uint16_t *rows, int32_t *out0, int32_t *out1,
-                           int16_t *lr) {
+// Window and output for the paths sbc_synth8_m0() does not take (mono, 4 subbands, or no asm).
+static SBC_COLD void synth(const SbcDec *d, const int32_t *w, int32_t *out0, int32_t *out1, int16_t *lr) {
     uint8_t M = d->h.subbands, chs = d->h.channels;
     int32_t o[SBC_MAX_CH][SBC_MAX_SB];
     if (!out0) out0 = o[0], out1 = o[1];
-    window(d->v[0], w, rows, out0, M);
-    if (chs == 2) window(d->v[1], w, rows, out1, M);
+    window(d, 0, w, out0, M);
+    if (chs == 2) window(d, 1, w, out1, M);
     for (uint8_t i = 0; lr && i < M; i++) {
         lr[2 * i] = pcm16(out0[i]);
         lr[2 * i + 1] = chs == 2 ? pcm16(out1[i]) : lr[2 * i];
     }
 }
 
-// One block into out0 and out1 (Q31), or into lr (PCM16 pairs) when out0 is NULL. M and chs are
-// the header's subbands and channels, passed in so the RAM copy can fix them as constants.
-static inline __attribute__((always_inline)) bool dec_block_at(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr,
-                                                              uint8_t M, uint8_t chs) {
+// One block's samples into s, joint pairs resolved; d->pos moves on to the next block.
+static inline __attribute__((always_inline)) void unpack_block(SbcDec *d, int32_t (*s)[SBC_MAX_SB], uint8_t M,
+                                                              uint8_t chs) {
     const SbcHdr *h = &d->h;
-    if (!d->p || d->block >= h->blocks) return false;
-    int32_t s[SBC_MAX_CH][SBC_MAX_SB];
     SbcBits r = { 0, 0, d->p + (d->pos >> 3), d->p + h->len };
     bits_fill(&r);
     r.acc <<= d->pos & 7u;
@@ -452,30 +471,38 @@ static inline __attribute__((always_inline)) bool dec_block_at(SbcDec *d, int32_
             s[0][sb] = a + b;
             s[1][sb] = a - b;
         }
+}
+
+// One block into out0 and out1 (Q31), or into lr (PCM16 pairs) when out0 is NULL. M and chs are
+// the header's subbands and channels, passed in so the RAM copy can fix them as constants.
+static inline __attribute__((always_inline)) bool dec_block_at(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr,
+                                                              uint8_t M, uint8_t chs) {
+    if (!d->p || d->block >= d->h.blocks) return false;
+    int32_t s[SBC_MAX_CH][SBC_MAX_SB];
+#if SBC_ASM
+    if (M == 8 && chs == 2) sbc_unpack8_m0(d, s[0], k_dq[0], k_recip);
+    else
+#endif
+        unpack_block(d, s, M, chs);
     BTP(bt_prof.dec_mark = time_us_32();)   // unpack ends, synthesis starts (DEC_UNPACK / DEC_SYNTH)
     uint8_t hd = d->head = d->head ? (uint8_t)(d->head - 1u) : 9u;
-#if SBC_ASM
-    if (M == 8) {   // a nonzero return: some value needs the history clamp
-        for (uint8_t ch = 0; ch < chs; ch++)
-            if (sbc_dct8_m0(s[ch], &d->v[ch][0][hd]))
-                for (unsigned i = 0; i < 8; i++) d->v[ch][i][hd] = vclamp(d->v[ch][i][hd]);
-    } else
-#endif
-    {
-        matrix(d, 0, s[0]);
-        if (chs == 2) matrix(d, 1, s[1]);
-    }
-    // Slot k has block age (k - hd) mod 10; even slots are an even age exactly when hd is even.
-    const uint16_t *rows = M == 8 ? k_rows8[hd & 1u] : k_rows4[hd & 1u];
-    const int32_t *w = M == 8 ? &k_win8[0][10u - hd] : &k_win4[0][10u - hd];
     d->block++;
 #if SBC_ASM
-    if (chs == 2) {   // both channels in one pass, to Q31 or PCM16
-        sbc_window2_m0(d->v[0], w, rows, out0 ? out0 : (int32_t *)(void *)lr, out0 ? out1 : NULL, M);
+    if (M == 8 && chs == 2) {   // matrixing and window of both channels, to PCM16 or (out | 1) Q31
+        if (!out0) {
+            sbc_synth8_m0(&d->v[0][0][0], s[0], lr, hd, &k_win8[0][10u - hd]);
+            return true;
+        }
+        int32_t o[SBC_MAX_CH][SBC_MAX_SB];
+        sbc_synth8_m0(&d->v[0][0][0], s[0], (uint8_t *)o + 1, hd, &k_win8[0][10u - hd]);
+        memcpy(out0, o[0], sizeof o[0]);
+        memcpy(out1, o[1], sizeof o[1]);
         return true;
     }
 #endif
-    synth(d, w, rows, out0, out1, lr);
+    matrix(d, 0, s[0]);
+    if (chs == 2) matrix(d, 1, s[1]);
+    synth(d, M == 8 ? &k_win8[0][10u - hd] : &k_win4[0][10u - hd], out0, out1, lr);
     return true;
 }
 
