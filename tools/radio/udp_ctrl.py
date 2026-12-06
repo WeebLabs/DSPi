@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """UDP control transport tool for radio builds: discover, provision over USB, and the Phase 4 bench
-checks (wired-only list, bad tokens, soak, chunked bulk, notifications). Run with
+checks (wired-only list, bad tokens, soak, chunked bulk, notifications, the one-controller duel). Run with
 /Users/weeblabs/venv/bin/python from the repo root. Wire format: current_architecture.md, "UDP control
-transport (Phase 4)". The token lives only in the --token-file given; nothing here prints it.
+transport (Phase 4)" and "One network controller". The token lives only in the --token-file given; nothing
+here prints it. A missing token file sends a zero token, which only open mode accepts.
 """
 from __future__ import annotations
 
@@ -18,10 +19,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.dspi_test.device import (UDP_GET, UDP_PORT_DEFAULT, UDP_SET, DspiDevice, PagedStall,  # noqa: E402
-                                    Timeout, UdpDspiDevice, UdpLink, discover, load_registry)
+from tools.dspi_test.device import (UDP_GET, UDP_IN_USE, UDP_PORT_DEFAULT, UDP_SET, DspiDevice,  # noqa: E402
+                                    PagedStall, Timeout, UdpDspiDevice, UdpLink, UdpStall, discover,
+                                    load_registry, udp_name)
 
-CTRL_CONFIG, CTRL_TOKEN, CTRL_STATUS = 0x0D40, 0x0D41, 0x0D42
+CTRL_CONFIG, CTRL_TOKEN, CTRL_STATUS, CTRL_HOLDER = 0x0D40, 0x0D41, 0x0D42, 0x0D46
+CTRL_UDP, CTRL_OPEN = 0x01, 0x04          # RADIO.CTRL_CONFIG enable bits
+VC_ERR_STATE = 0x18
+HOLDER_COUNTERS = "claims takeovers reclaims in_use releases lapses taken_sent".split()
 WIFI_COUNTRY = 0x0D22
 LIM_THRESHOLD, LIM_RELEASE = 0x0711, 0x0712
 STORE_ALL_PARAMS, STORE_CHUNK = 0x0240, 0x0241
@@ -37,8 +42,37 @@ def usb():
 
 
 def read_token(path):
+    """The provisioned token, or 8 zero bytes when the file does not exist (open mode)."""
+    if not os.path.exists(path):
+        return bytes(8)
     with open(path) as f:
         return bytes.fromhex(f.read().strip())
+
+
+def client_id(a):
+    """--id as 16 hex digits, else the persistent random ID in --id-file (created on first use)."""
+    if a.id:
+        b = bytes.fromhex(a.id)
+        if len(b) != 8 or not any(b):
+            sys.exit("--id is 16 hex digits, not all zero")
+        return b
+    if os.path.exists(a.id_file):
+        with open(a.id_file) as f:
+            return bytes.fromhex(f.read().strip())
+    b = secrets.token_bytes(8)
+    fd = os.open(a.id_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(b.hex() + "\n")
+    return b
+
+
+def ctrl_holder(dev):
+    r = dev.pget(CTRL_HOLDER, length=56)
+    st = dict(zip(HOLDER_COUNTERS, struct.unpack_from("<7H", r, 42)))
+    st.update(held=bool(r[0] & 1), open=bool(r[0] & 2), anonymous=bool(r[0] & 4), notice_owed=bool(r[0] & 8),
+              ms_left=struct.unpack_from("<H", r, 2)[0], ip=".".join(map(str, r[4:8])),
+              port=struct.unpack_from("<H", r, 8)[0], id=r[10:18].hex(), name=udp_name(r[18:42]))
+    return st
 
 
 def ctrl_status(dev):
@@ -86,6 +120,10 @@ def cmd_discover(a):
     r = discover(a.host, a.port, a.wait)
     for ip, p in r:
         print(ip, json.dumps(p))
+        if "held" in p:
+            who = f"held by {p.get('holder') or 'an anonymous client'}" if p["held"] else "free"
+            print(f"  open mode {'on' if p['open'] else 'off'}, token {'required' if p['token_required'] else 'not required'}"
+                  f" ({'one' if p['token_provisioned'] else 'none'} provisioned), control {who}")
     if not r:
         print("no reply")
     return 0
@@ -99,7 +137,18 @@ def cmd_provision(a):
         f.write(tok.hex() + "\n")
     set_busy(dev, CTRL_TOKEN, tok)
     wait_write(dev)
-    set_busy(dev, CTRL_CONFIG, struct.pack("<BBH", 1, 0, a.cfg_port))
+    set_busy(dev, CTRL_CONFIG, struct.pack("<BBH", CTRL_UDP | (CTRL_OPEN if a.open else 0), 0, a.cfg_port))
+    wait_write(dev)
+    print("config", ctrl_config(dev))
+    return 0
+
+
+def cmd_open(a):
+    """Over USB: open mode on or off; the other enable bits and the stored port are kept."""
+    dev = usb()
+    c = ctrl_config(dev)
+    bits = (c["bits"] | CTRL_OPEN) if a.state == "on" else (c["bits"] & ~CTRL_OPEN)
+    set_busy(dev, CTRL_CONFIG, struct.pack("<BBH", bits, 0, c["stored_port"]))
     wait_write(dev)
     print("config", ctrl_config(dev))
     return 0
@@ -118,11 +167,66 @@ def cmd_status(a):
     dev = usb()
     print("config", ctrl_config(dev))
     print("status", ctrl_status(dev))
+    try:
+        print("holder", ctrl_holder(dev))
+    except PagedStall:
+        print("holder: RADIO.CTRL_HOLDER not in this firmware")
     return 0
 
 
-def link(a, **kw):
-    return UdpLink(a.host, read_token(a.token_file), a.port, **kw)
+_LINKS = []   # links this run claimed with; each says BYE at exit unless the command keeps control
+
+
+def link(a, hello=True, keep=False, **kw):
+    """A link with this tool's client ID and name. hello: claim control first (or take it with --take), so a
+    run straight after another one with the same ID reclaims silently instead of meeting IN_USE."""
+    lk = UdpLink(a.host, read_token(a.token_file), a.port, client_id=client_id(a), name=a.name, **kw)
+    if not keep:
+        _LINKS.append(lk)
+    if hello:
+        st = lk.hello(take=a.take)
+        if st == UDP_IN_USE:
+            sys.exit(f"in use by {lk.holder or 'an anonymous client'}: pass --take to take control")
+        if st != 0:
+            sys.exit(f"HELLO refused: status 0x{st:02X}")
+    return lk
+
+
+def udp_dev(a, lk=None):
+    lk = lk or link(a)
+    return UdpDspiDevice(a.host, lk.token, a.port, link=lk)
+
+
+def cmd_hello(a):
+    lk = link(a, hello=False, keep=True)
+    st = lk.hello(take=a.take)
+    print("HELLO", "OK" if st == 0 else f"IN_USE, held by {lk.holder or 'an anonymous client'}"
+          if st == UDP_IN_USE else f"status 0x{st:02X}")
+    return 0 if st == 0 else 1
+
+
+def cmd_take(a):
+    a.take = True
+    lk = link(a, keep=True)
+    print("control taken; holding", a.hold, "s")
+    t = time.monotonic()
+    while time.monotonic() - t < a.hold:
+        time.sleep(min(5.0, a.hold - (time.monotonic() - t)))
+        if lk.hello() != 0:
+            print("lost control to", lk.holder or "an anonymous client")
+            return 1
+    return 0
+
+
+def cmd_bye(a):
+    """BYE goes by address and port: HELLO with the ID first reclaims control for this socket."""
+    lk = link(a, hello=False, keep=True)
+    st = lk.hello()
+    if st == UDP_IN_USE:
+        print("not the holder: held by", lk.holder or "an anonymous client")
+        return 1
+    print("BYE", "OK" if lk.bye() == 0 else "refused")
+    return 0
 
 
 def cmd_get(a):
@@ -150,7 +254,7 @@ def cmd_wired(a):
     """Every SET the registry marks WIRED_ONLY, USB_ONLY or SET_USB_ONLY must be BLOCKED over UDP. Each
     is sent with a payload one byte longer than allowed, so a missing block could only fail the length."""
     reg = json.loads((Path(__file__).resolve().parents[2] / "Documentation/protocol/dspi_commands.json").read_text())
-    dev = UdpDspiDevice(a.host, read_token(a.token_file), a.port)
+    dev = udp_dev(a)
     present = dev.paged_commands()
     res = {}
     for pg in reg["pages"]:
@@ -179,18 +283,35 @@ def _f32(b):
     return struct.unpack("<f", b)[0]
 
 
+TRANSIENT = (0x01, 0x04, 0x17)   # transport busy, bulk locked, VC_ERR_BUSY: not saved for dedupe, a retry runs
+
+
+def soak_account(lk, d, others):
+    """Duplicate SET executions from the device counters and the link's own records, HELLO and BYE included.
+    Exact when no request or reply was lost on the network; a loss can only push the result below 0."""
+    sent = sum(lk.sent_by.values())
+    replies = sum(lk.replies_by.values())
+    ours = d["datagrams"] - d["discovers"] - others      # less other hosts' DISCOVERs and refused requests
+    lost_req = sent - ours
+    lost_rep = ours - d["tx_lost"] - replies             # every datagram of ours that arrives is answered once
+    get_sends = lk.sent_by.get(UDP_GET, 0)
+    get_busy = sum(n for (k, st), n in lk.replies_by.items() if k == UDP_GET and st in TRANSIENT)
+    set_ran = sum(n for (k, st), n in lk.calls_by.items() if k == UDP_SET and st is not None and st not in TRANSIENT)
+    # Device SET runs = dispatches - GET dispatches; each SET request runs once, plus its transient runs.
+    dup = d["dispatched"] - get_sends - set_ran - (d["busy"] - get_busy)
+    return dup, lost_req, lost_rep
+
+
 def cmd_soak(a):
     """Random SET then GET pairs on limiter threshold and release of outputs 1-3 (no audio effect while
     those limiters are off), plus random GETs, with a share of replies ignored by the client."""
     usbdev = usb()
-    tok = read_token(a.token_file)
     rng = random.Random(a.seed)
-    lk = UdpLink(a.host, tok, a.port, drop_reply=a.drop, rng=rng)
-    dev = UdpDspiDevice(a.host, tok, a.port)
-    dev.link = lk
     outs = [1, 2, 3]
     saved = {(cid, o): usbdev.pget(cid, o, 4) for cid in (LIM_THRESHOLD, LIM_RELEASE) for o in outs}
-    s0 = ctrl_status(usbdev)
+    s0, h0 = ctrl_status(usbdev), ctrl_holder(usbdev)   # before HELLO: every datagram of this run is counted
+    lk = link(a, keep=True, drop_reply=a.drop, rng=rng)
+    dev = udp_dev(a, lk)
     mismatches = sets = gets = errors = 0
     errs = []
     t0 = time.monotonic()
@@ -224,33 +345,49 @@ def cmd_soak(a):
                 print(f"  {i} done, {mismatches} mismatches, {errors} errors", flush=True)
     finally:
         el = time.monotonic() - t0
+        lk.drop_reply = 0.0
+        try:
+            lk.bye()
+        except Timeout:
+            pass
         for (cid, o), v in saved.items():
             usbdev.pset(cid, v, o)
-    s1 = ctrl_status(usbdev)
+    s1, h1 = ctrl_status(usbdev), ctrl_holder(usbdev)
     d = {k: (s1[k] - s0[k]) & 0xFFFF for k in COUNTERS[:11]}
-    logical = sets + gets
+    others = (h1["in_use"] - h0["in_use"]) & 0xFFFF
     rt = sorted(lk.rtts)
     print(f"soak n={a.n} in {el:.1f} s: SET {sets} GET {gets}, mismatches {mismatches}, errors {errors}, "
           f"busy retries {dev.busy_retries}")
-    print(f"client: datagrams {lk.sent}, resends {lk.resent}, replies ignored {lk.dropped}")
-    print(f"device: dispatched {d['dispatched']}, deduplicated {d['dedupe']}, busy {d['busy']}, "
-          f"replies lost {d['tx_lost']}, worst dispatch {s1['worst_us']} us (cmd 0x{s1['worst_id']:04X})")
-    # Every SET runs once: dispatches = SETs + GET datagrams that reached the device + BUSY repeats.
-    get_sends = lk.sent_by.get(UDP_GET, 0)
-    dup = d['dispatched'] - d['busy'] - get_sends - sets
-    print(f"duplicate SET executions: {dup} (device dispatches - busy - GET datagrams {get_sends} - SETs; "
-          f"negative only if a request datagram was lost before the device)")
+    print(f"client: datagrams {lk.sent} ({', '.join(f'0x{k:02X}: {n}' for k, n in sorted(lk.sent_by.items()))}), "
+          f"resends {lk.resent}, replies ignored {lk.dropped}")
+    print(f"device: datagrams {d['datagrams']}, dispatched {d['dispatched']}, deduplicated {d['dedupe']}, "
+          f"busy {d['busy']}, replies lost {d['tx_lost']}, worst dispatch {s1['worst_us']} us "
+          f"(cmd 0x{s1['worst_id']:04X})")
+    dup, lost_req, lost_rep = soak_account(lk, d, others)
+    exact = lost_req == 0 and lost_rep == 0
+    print(f"duplicate SET executions: {dup} ({'exact' if exact else 'not exact'}: request datagrams lost "
+          f"{lost_req}, replies lost {lost_rep}; other clients refused {others}, DISCOVERs {d['discovers']})")
     if rt:
         print(f"RTT ms: median {1000 * statistics.median(rt):.2f}, p99 {1000 * rt[int(0.99 * (len(rt) - 1))]:.2f}, "
               f"max {1000 * rt[-1]:.2f} (n={len(rt)}; retried requests include their waits)")
     for e in errs[:10]:
         print("  ", e)
-    return 0 if mismatches == 0 and errors == 0 and dup <= 0 else 1
+    why = []
+    if mismatches:
+        why.append(f"{mismatches} read-back mismatches")
+    if errors:
+        why.append(f"{errors} errors")
+    if dup > 0:
+        why.append(f"{dup} duplicate SET executions")
+    elif dup < 0 and (exact or -dup > max(lost_req, 0) + max(lost_rep, 0)):
+        why.append(f"accounting off by {dup} with no network loss to explain it")
+    print("soak: PASS" if not why else "soak: FAIL (" + "; ".join(why) + ")")
+    return 0 if not why else 1
 
 
 def cmd_bulk(a):
     usbdev = usb()
-    dev = UdpDspiDevice(a.host, read_token(a.token_file), a.port)
+    dev = udp_dev(a)
     n = len(usbdev.pget("STORE.ALL_PARAMS", length=8192))
     t = time.monotonic()
     via_udp = dev.pget("STORE.ALL_PARAMS", length=n)
@@ -303,6 +440,106 @@ def cmd_notify(a):
     return 0 if ok and len(ok) == len(lat) and max(ok) < 50 and gone and 9.5 < gone < 10.8 else 1
 
 
+def cmd_duel(a):
+    """Two clients from one process on two sockets: claim, IN_USE with the holder's name, take, the
+    control-taken notice, BYE and reclaim, lapse, and takeovers in the middle of chunked bulk transfers.
+    Works in token and open mode. Needs USB for the holder status and the bulk consistency check."""
+    usbdev = usb()
+    tok = read_token(a.token_file)
+    mode = "open" if ctrl_config(usbdev)["flags"] & 8 else "token"
+    A = UdpLink(a.host, tok, a.port, client_id=secrets.token_bytes(8), name="duel A")
+    B = UdpLink(a.host, tok, a.port, client_id=secrets.token_bytes(8), name="duel B")
+    res = []
+
+    def check(cond, what):
+        res.append(bool(cond))
+        print("  ok  " if cond else "  FAIL", what, flush=True)
+
+    def probe(lk):   # SYS.PLATFORM GET status
+        return lk.request(UDP_GET, 0x20, 0, 0x0100, 7)[1]
+
+    def wait_taken(lk, secs=1.0):
+        deadline = time.monotonic() + secs
+        while not lk.taken and time.monotonic() < deadline:
+            lk._recv(-1, min(deadline, time.monotonic() + 0.05))
+        return lk.taken[-1][1] if lk.taken else None
+
+    h = ctrl_holder(usbdev)
+    if h["held"]:
+        if not a.take:
+            sys.exit(f"control is held by {h['name'] or 'an anonymous client'}: free it, or pass --take")
+        A.hello(take=True)
+        A.bye()
+    print(f"duel in {mode} mode")
+    h0, s0 = ctrl_holder(usbdev), ctrl_status(usbdev)
+    lim = usbdev.pget(LIM_THRESHOLD, 1, 4)
+
+    check(A.hello() == 0 and ctrl_holder(usbdev)["name"] == "duel A", "A claims")
+    d0 = ctrl_status(usbdev)["dispatched"]
+    st_get = probe(B)
+    st_set = B.request(UDP_SET, LIM_THRESHOLD & 0xFF, 1, LIM_THRESHOLD & 0xFF00, 4, lim)[1]
+    st_hello = B.hello()
+    check(st_get == UDP_IN_USE and st_set == UDP_IN_USE, "B's GET and SET: IN_USE")
+    check(st_hello == UDP_IN_USE and B.holder == "duel A", "B's HELLO: IN_USE, in use by duel A")
+    check(ctrl_status(usbdev)["dispatched"] == d0, "nothing of B's ran")
+    check(B.hello(take=True) == 0 and ctrl_holder(usbdev)["name"] == "duel B", "B takes control")
+    check(wait_taken(A) == "duel B", "A receives the control-taken notice naming duel B")
+    check(probe(A) == UDP_IN_USE, "A's GET afterwards: IN_USE")
+    check(A.hello() == UDP_IN_USE and A.holder == "duel B", "A's HELLO: IN_USE, in use by duel B")
+    check(probe(B) == 0, "B is served")
+    check(B.bye() == 0 and not ctrl_holder(usbdev)["held"], "B says BYE: control free")
+    check(A.hello() == 0 and ctrl_holder(usbdev)["name"] == "duel A", "A reclaims without a prompt")
+    t = time.monotonic()
+    gone = None
+    while time.monotonic() - t < 14:
+        if not ctrl_holder(usbdev)["held"]:
+            gone = time.monotonic() - t
+            break
+        time.sleep(0.1)
+    check(gone and 9.5 < gone < 10.8, f"A's control lapses after silence ({gone and round(gone, 2)} s)")
+    check(B.hello() == 0, "B claims after the lapse")
+    B.bye()
+
+    # Bulk: a takeover mid-transfer discards the transfer; the new holder cannot continue it.
+    n = len(usbdev.pget("STORE.ALL_PARAMS", length=8192))
+    before = usbdev.pget("STORE.ALL_PARAMS", length=n)
+    devA = UdpDspiDevice(a.host, tok, a.port, link=A)
+    devB = UdpDspiDevice(a.host, tok, a.port, link=B)
+
+    def chunk_status(dev, is_get, off, data_or_len):
+        try:
+            dev._chunk(is_get, off, data_or_len)
+            return 0
+        except UdpStall as e:
+            return e.status
+
+    A.hello()
+    check(chunk_status(devA, True, 0, 512) == 0 and chunk_status(devA, True, 512, 512) == 0, "A reads two chunks")
+    B.hello(take=True)
+    check(chunk_status(devA, True, 1024, 512) == UDP_IN_USE, "A's next chunk after B takes: IN_USE")
+    check(chunk_status(devB, True, 1024, 512) == VC_ERR_STATE, "B cannot continue A's read")
+    via_b = devB.pget("STORE.ALL_PARAMS", length=n)
+    check(via_b == before, "B's own full read matches USB")
+    A.hello(take=True)
+    check(chunk_status(devA, False, 0, before[:512]) == 0, "A writes chunk 0 of a SET")
+    B.hello(take=True)
+    check(chunk_status(devB, False, 512, before[512:1024]) == VC_ERR_STATE, "B cannot continue A's write")
+    check(chunk_status(devA, False, 512, before[512:1024]) == UDP_IN_USE, "A's next chunk: IN_USE")
+    B.bye()
+    time.sleep(0.6)
+    usbdev.wait_ready()
+    check(usbdev.pget("STORE.ALL_PARAMS", length=n) == before, "device state unchanged")
+    h1 = ctrl_holder(usbdev)
+    d = {k: (h1[k] - h0[k]) & 0xFFFF for k in HOLDER_COUNTERS}
+    check(not h1["held"] and not h1["notice_owed"], "control free, no notice owed")
+    check(d["takeovers"] == 4 and d["taken_sent"] == 4, f"4 takeovers, 4 notices sent ({d})")
+    check(d["in_use"] >= 7 and d["releases"] >= 3 and d["lapses"] >= 1, "IN_USE, release and lapse counters moved")
+    A.close()
+    B.close()
+    print(f"duel ({mode} mode): {sum(res)} of {len(res)} passed")
+    return 0 if all(res) else 1
+
+
 def cmd_cost(a):
     """Dispatch time of every GET with no address, one by one: the device's worst-dispatch figure is
     cleared over USB (DIAG.RADIO_POLL_PEAKS SET, bench builds) before each UDP GET."""
@@ -331,14 +568,27 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", help="device address; found with DISCOVER when omitted")
     ap.add_argument("--port", type=int, default=UDP_PORT_DEFAULT)
-    ap.add_argument("--token-file", default=os.path.expanduser("~/.dspi_udp_token"))
+    ap.add_argument("--token-file", default=os.path.expanduser("~/.dspi_udp_token"),
+                    help="the provisioned token; when the file is missing a zero token is sent (open mode)")
+    ap.add_argument("--id", help="client ID, 16 hex digits; default: the persistent one in --id-file")
+    ap.add_argument("--id-file", default=os.path.expanduser("~/.dspi_udp_client_id"))
+    ap.add_argument("--name", default="udp_ctrl", help="display name other clients see (24 bytes UTF-8)")
+    ap.add_argument("--take", action="store_true", help="take control if another client holds it")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("discover")
     p.add_argument("--wait", type=float, default=1.0)
     p = sub.add_parser("provision", help="over USB: new random token into --token-file, then enable UDP")
     p.add_argument("--cfg-port", type=int, default=0, help="stored port, 0 for the default")
+    p.add_argument("--open", action="store_true", help="also switch open mode on (no token check)")
+    p = sub.add_parser("open", help="over USB: open mode on or off (other bits and the port kept)")
+    p.add_argument("state", choices=("on", "off"))
     sub.add_parser("disable", help="over USB: switch UDP control off (token and port kept)")
-    sub.add_parser("status", help="over USB: RADIO.CTRL_CONFIG and RADIO.CTRL_STATUS")
+    sub.add_parser("status", help="over USB: RADIO.CTRL_CONFIG, CTRL_STATUS and CTRL_HOLDER")
+    sub.add_parser("hello", help="claim control with --id and --name (--take to take it) and keep it")
+    p = sub.add_parser("take", help="take control and keep it for --hold seconds")
+    p.add_argument("--hold", type=float, default=0.0)
+    sub.add_parser("bye", help="reclaim with this ID, then release control")
+    sub.add_parser("duel", help="two-client self-check of the one-controller rules (needs USB)")
     p = sub.add_parser("get")
     p.add_argument("command")
     p.add_argument("--addr", type=int, default=0)
@@ -362,7 +612,14 @@ def main():
         if not found:
             sys.exit("no device answered DISCOVER: pass --host")
         a.host = found[0][0]
-    return globals()["cmd_" + a.cmd](a)
+    try:
+        return globals()["cmd_" + a.cmd](a)
+    finally:
+        for lk in _LINKS:
+            try:
+                lk.bye()
+            except (Timeout, OSError):
+                pass
 
 
 if __name__ == "__main__":

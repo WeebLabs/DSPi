@@ -687,14 +687,14 @@ def cmd_wifi_test(dev, which):
     if which in ("d2", "all"):
         dev.pset(WIFI_COUNTRY, b"GB")
         wait_write(dev)
-        dev.pset(DIAG_RADIO_CTRL, b"\x03")
+        dev.pset(DIAG_RADIO_CTRL, b"\x07")
         wait_write(dev)
-        check(dev.pget(DIAG_RADIO_CTRL)[0] == 3, "control bits stored")
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "control bits stored, open mode included")
         ssid = get_ssid(dev)
         dev.pset(STORE_FACTORY_RESET)
         time.sleep(1.0)
         wait_write(dev)
-        check(dev.pget(DIAG_RADIO_CTRL)[0] == 0, "D2: factory reset turns wireless control off")
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 0, "D2: factory reset turns wireless control and open mode off")
         check(get_ssid(dev) == ssid and get_country(dev)[0] == "GB", "D2: network and country kept")
 
     if which in ("forget-bt", "all"):
@@ -725,12 +725,12 @@ def cmd_wifi_test(dev, which):
         w = get_wifi(dev)
         check(get_ssid(dev) == b"" and not w["flags"] & 0x11 and w["state"] == 0, "forget Wi-Fi: network gone, OFF")
         check(get_country(dev)[0] == "GB", "forget Wi-Fi: country kept")
-        dev.pset(DIAG_RADIO_CTRL, b"\x01")
+        dev.pset(DIAG_RADIO_CTRL, b"\x05")
         wait_write(dev)
         dev.pset(WIFI_FORGET, b"\x01")
         wait_write(dev)
         check(get_country(dev)[0] == "XX" and dev.pget(DIAG_RADIO_CTRL)[0] == 0 and dev.pget(WIFI_ENABLE)[0] == 1,
-              "forget all: country XX, control off, Wi-Fi enabled (defaults)")
+              "forget all: country XX, control and open mode off, Wi-Fi enabled (defaults)")
     check(wait_up(dev, 6.0), "radio UP at the end")
     return 0 if ok else 1
 

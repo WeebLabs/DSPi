@@ -39,18 +39,18 @@ void ctrl_wire_init(CtrlWire *w) {
 void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops) {
     if (w->has_peer && ops) ops->peer_active(false);
     w->has_peer = false;
+    w->taken_owed = false;
+    w->ded_valid = false;
 }
 
-void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, uint16_t port,
+void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, bool open, uint16_t port,
                       const uint8_t *token) {
-    bool same = w->enabled == enabled && w->token == token;
+    bool same = w->enabled == enabled && w->open == open && w->token == token;
     w->enabled = enabled;
+    w->open = open;
     w->port = port ? port : (uint16_t)CTRL_WIRE_PORT_DEFAULT;
     w->token = token;
-    if (!same || !enabled) {
-        ctrl_wire_drop_peer(w, ops);
-        w->ded_valid = false;
-    }
+    if (!same || !enabled) ctrl_wire_drop_peer(w, ops);
 }
 
 // ---- bad-token limiter: fixed 10 s windows, CTRL_WIRE_LIMIT_SLOTS addresses plus a shared bucket ----
@@ -170,7 +170,137 @@ static void RADIO_UDP_RAM(do_get)(CtrlWire *w, const CtrlWireOps *ops, void *ctx
     send_reply(w, ops, ctx, from, buf, q->type, q->seq, st, len);
 }
 
-static void RADIO_UDP_RAM(do_discover)(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from, const Req *q) {
+// ---- the holder (flash: HELLO, BYE, claims and lapses; the request path only compares addresses) ----
+
+static bool RADIO_UDP_RAM(expired)(const CtrlWire *w, uint32_t now) {
+    return (int32_t)(now - w->peer_until) >= 0;   // valid while held: the poll lapses it in time
+}
+
+// The holder changed or left: the next one starts with no chunked transfer and no saved SET.
+static RADIO_COLD void holder_clean(CtrlWire *w, const CtrlWireOps *ops) {
+    w->ded_valid = false;
+    ops->session_reset();
+}
+
+// ID and name stay readable for a control-taken notice still owed; readers gate them on has_peer.
+static RADIO_COLD void holder_drop(CtrlWire *w, const CtrlWireOps *ops) {
+    if (w->has_peer) ops->peer_active(false);
+    w->has_peer = false;
+    holder_clean(w, ops);
+}
+
+static RADIO_COLD void holder_lapse(CtrlWire *w, const CtrlWireOps *ops) {
+    holder_drop(w, ops);
+    w->hst.lapses++;
+}
+
+// The new holder's address; a new address starts the notification consumer with no backlog.
+static RADIO_COLD void peer_set(CtrlWire *w, const CtrlWireOps *ops, const CtrlAddr *from, uint32_t now) {
+    bool same = w->has_peer && w->peer.ip == from->ip && w->peer.port == from->port;
+    if (w->has_peer && !same) ops->peer_active(false);
+    w->peer = *from;
+    w->peer_until = now + CTRL_WIRE_PEER_US;
+    if (!same) ops->peer_active(true);
+    w->has_peer = true;
+}
+
+static RADIO_COLD void holder_ident(CtrlWire *w, const uint8_t *id, const uint8_t *name) {
+    memcpy(w->holder_id, id, CTRL_WIRE_ID_LEN);
+    memset(w->holder_name, 0, CTRL_WIRE_NAME_LEN);
+    for (unsigned i = 0; i < CTRL_WIRE_NAME_LEN && name[i]; i++) w->holder_name[i] = name[i];
+}
+
+// Control was free. id and name are those of an anonymous client for a GET, SET or legacy HELLO.
+static RADIO_COLD void holder_claim(CtrlWire *w, const CtrlWireOps *ops, const CtrlAddr *from,
+                                    const uint8_t *id, const uint8_t *name, uint32_t now) {
+    holder_clean(w, ops);
+    peer_set(w, ops, from, now);
+    holder_ident(w, id, name);
+    w->hst.claims++;
+}
+
+static RADIO_COLD void reply_name(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *to,
+                                  const Req *q, uint8_t status) {
+    uint16_t cap;
+    uint8_t *buf = ops->tx_buf(ctx, &cap);
+    if (!buf || cap < CTRL_WIRE_REPLY_HDR + CTRL_WIRE_NAME_LEN) {
+        w->st.tx_lost++;
+        return;
+    }
+    memcpy(buf + CTRL_WIRE_REPLY_HDR, w->holder_name, CTRL_WIRE_NAME_LEN);
+    send_reply(w, ops, ctx, to, buf, q->type, q->seq, status, CTRL_WIRE_NAME_LEN);
+}
+
+// HELLO and BYE, authenticated. Layouts: current_architecture.md "One network controller".
+static RADIO_COLD void hello_bye(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from,
+                                 const Req *q, const uint8_t *payload, uint16_t plen, uint32_t now, bool mine) {
+    if (q->type == CW_BYE) {
+        if (mine) {
+            holder_drop(w, ops);
+            w->hst.releases++;
+        }
+        reply_status(w, ops, ctx, from, q, ST_OK);
+        return;
+    }
+    if (plen && plen < CTRL_WIRE_HELLO_LEN) {
+        w->st.malformed++;
+        reply_status(w, ops, ctx, from, q, ST_FRAME);
+        return;
+    }
+    // Copied out first: the payload may lie in the reply buffer.
+    uint8_t id[CTRL_WIRE_ID_LEN] = { 0 }, name[CTRL_WIRE_NAME_LEN] = { 0 };
+    bool take = false;
+    if (plen) {
+        memcpy(id, payload, sizeof id);
+        memcpy(name, payload + CTRL_WIRE_ID_LEN, sizeof name);
+        take = (payload[CTRL_WIRE_ID_LEN + CTRL_WIRE_NAME_LEN] & 1u) != 0;
+    }
+    uint8_t any = 0;
+    for (unsigned i = 0; i < sizeof id; i++) any |= id[i];
+    if (!w->has_peer) {
+        holder_claim(w, ops, from, id, name, now);
+    } else if (mine) {
+        if (plen) holder_ident(w, id, name);
+    } else if (any && memcmp(id, w->holder_id, sizeof id) == 0) {
+        holder_clean(w, ops);   // the same client from a new socket: its old transfers are dead
+        peer_set(w, ops, from, now);
+        holder_ident(w, id, name);
+        w->hst.reclaims++;
+    } else if (take) {
+        w->taken_to = w->peer;
+        w->taken_owed = true;
+        holder_clean(w, ops);
+        peer_set(w, ops, from, now);
+        holder_ident(w, id, name);
+        w->hst.takeovers++;
+    } else {
+        w->hst.in_use++;
+        reply_name(w, ops, ctx, from, q, CTRL_WIRE_ST_IN_USE);
+        return;
+    }
+    reply_status(w, ops, ctx, from, q, ST_OK);
+}
+
+// Not the live holder's GET or SET. Returns true when the request is to run (a claim while free).
+static RADIO_COLD bool holder_slow(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from,
+                                   const Req *q, const uint8_t *payload, uint16_t plen, uint32_t now, bool mine) {
+    static const uint8_t anon[CTRL_WIRE_NAME_LEN];
+    if (w->has_peer && expired(w, now)) holder_lapse(w, ops);
+    if (q->type == CW_HELLO || q->type == CW_BYE) {
+        hello_bye(w, ops, ctx, from, q, payload, plen, now, mine);
+        return false;
+    }
+    if (!w->has_peer) {
+        holder_claim(w, ops, from, anon, anon, now);
+        return true;
+    }
+    w->hst.in_use++;
+    reply_status(w, ops, ctx, from, q, CTRL_WIRE_ST_IN_USE);
+    return false;
+}
+
+static RADIO_COLD void do_discover(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from,
+                                   const Req *q) {
     uint16_t cap;
     uint8_t *buf = ops->tx_buf(ctx, &cap);
     if (!buf || cap < CTRL_WIRE_REPLY_HDR + CTRL_WIRE_DISCOVER_LEN) {
@@ -180,18 +310,18 @@ static void RADIO_UDP_RAM(do_discover)(CtrlWire *w, const CtrlWireOps *ops, void
     uint8_t *p = buf + CTRL_WIRE_REPLY_HDR;
     ops->discover(p);
     p[0] = CTRL_WIRE_VERSION;
-    p[7] = (uint8_t)(w->token ? 3u : 1u);   // bit 0 token required, bit 1 one is provisioned
+    // Bit 0 token required (clear in open mode; only answered while on), bit 1 one is provisioned.
+    p[7] = (uint8_t)((w->open ? 0u : 1u) | (w->token ? 2u : 0u));
     put16(p + 14, w->port);
+    uint8_t *h = p + CTRL_WIRE_DISC_HOLDER;
+    bool held = w->has_peer && !expired(w, ops->now_us(ctx));
+    memset(h, 0, CTRL_WIRE_DISCOVER_LEN - CTRL_WIRE_DISC_HOLDER);
+    h[0] = (uint8_t)((w->open ? 1u : 0u) | (held ? 2u : 0u));
+    if (held) {
+        memcpy(h + 1, w->holder_id, CTRL_WIRE_ID_LEN);
+        memcpy(h + 1 + CTRL_WIRE_ID_LEN, w->holder_name, CTRL_WIRE_NAME_LEN);
+    }
     if (send_reply(w, ops, ctx, from, buf, q->type, q->seq, ST_OK, CTRL_WIRE_DISCOVER_LEN)) w->st.discovers++;
-}
-
-static void RADIO_UDP_RAM(peer_set)(CtrlWire *w, const CtrlWireOps *ops, const CtrlAddr *from, uint32_t now) {
-    bool same = w->has_peer && w->peer.ip == from->ip && w->peer.port == from->port;
-    if (w->has_peer && !same) ops->peer_active(false);   // the new peer starts with no backlog
-    w->peer = *from;
-    w->peer_until = now + CTRL_WIRE_PEER_US;
-    if (!same) ops->peer_active(true);
-    w->has_peer = true;
 }
 
 void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from, bool bcast,
@@ -206,7 +336,8 @@ void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
     memcpy(tok, d + 4, sizeof tok);
     const uint8_t *payload = d + CTRL_WIRE_REQ_HDR;
     uint16_t plen = (uint16_t)(n - CTRL_WIRE_REQ_HDR);
-    bool known = q.type == CW_SET || q.type == CW_GET || q.type == CW_DISCOVER || q.type == CW_HELLO;
+    bool known = q.type == CW_SET || q.type == CW_GET || q.type == CW_DISCOVER || q.type == CW_HELLO ||
+                 q.type == CW_BYE;
     if (!known || (bcast && q.type != CW_DISCOVER)) {
         w->st.malformed++;
         return;
@@ -219,8 +350,8 @@ void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
     }
     uint32_t now = ops->now_us(ctx);
     // Token first, every time: the limiter only mutes AUTH replies, so a flood of bad tokens
-    // (spoofed source or not) can never lock the real token holder out.
-    if (!w->token || !ctrl_wire_token_eq(tok, w->token, CTRL_WIRE_TOKEN_LEN)) {
+    // (spoofed source or not) can never lock the real token holder out. Open mode skips both.
+    if (!(w->open && w->enabled) && (!w->token || !ctrl_wire_token_eq(tok, w->token, CTRL_WIRE_TOKEN_LEN))) {
         lim_window(w, now);
         if (lim_blocked(w, from->ip)) {
             w->st.limited++;
@@ -238,16 +369,14 @@ void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
         reply_status(w, ops, ctx, from, &q, ST_DISABLED);
         return;
     }
-    // Any authenticated request from the peer keeps it, and refreshes its MAC.
-    if (w->has_peer && w->peer.ip == from->ip && w->peer.port == from->port) {
+    bool mine = w->has_peer && w->peer.ip == from->ip && w->peer.port == from->port && !expired(w, now);
+    // Any authenticated request from the holder keeps it, and refreshes its MAC.
+    if (mine) {
         memcpy(w->peer.mac, from->mac, 6);
         w->peer_until = now + CTRL_WIRE_PEER_US;
     }
-    if (q.type == CW_HELLO) {
-        peer_set(w, ops, from, now);
-        reply_status(w, ops, ctx, from, &q, ST_OK);
-        return;
-    }
+    // The holder's GET and SET stay in RAM; everything else takes one call into flash.
+    if ((!mine || q.type > CW_GET) && !holder_slow(w, ops, ctx, from, &q, payload, plen, now, mine)) return;
     if (q.type == CW_GET) {
         if (plen) {
             w->st.malformed++;
@@ -270,13 +399,29 @@ void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
     do_set(w, ops, ctx, from, &q, payload, plen);
 }
 
+// The holder a takeover displaced: one datagram, A5 41, 0 u16, length u16, the new holder's name.
+static RADIO_COLD void send_taken(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
+    uint16_t cap;
+    uint8_t *buf = ops->tx_buf(ctx, &cap);
+    if (!buf || cap < CTRL_WIRE_NOTIFY_HDR + CTRL_WIRE_NAME_LEN) return;
+    buf[0] = CTRL_WIRE_SYNC;
+    buf[1] = CW_TAKEN;
+    buf[2] = buf[3] = 0;
+    put16(buf + 4, CTRL_WIRE_NAME_LEN);
+    memcpy(buf + CTRL_WIRE_NOTIFY_HDR, w->holder_name, CTRL_WIRE_NAME_LEN);
+    if (!ops->tx_send(ctx, &w->taken_to, (uint16_t)(CTRL_WIRE_NOTIFY_HDR + CTRL_WIRE_NAME_LEN))) return;
+    w->taken_owed = false;
+    w->hst.taken_sent++;
+}
+
 void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
-    if (!w->has_peer) return;
-    uint32_t now = ops->now_us(ctx);
-    if ((int32_t)(now - w->peer_until) >= 0) {
-        ctrl_wire_drop_peer(w, ops);
+    if (!w->has_peer && !w->taken_owed) return;
+    if (w->has_peer && expired(w, ops->now_us(ctx))) holder_lapse(w, ops);
+    if (w->taken_owed) {
+        send_taken(w, ops, ctx);
         return;
     }
+    if (!w->has_peer) return;
     uint16_t cap;
     uint8_t *buf = ops->tx_buf(ctx, &cap);
     if (!buf || cap <= CTRL_WIRE_NOTIFY_HDR) return;

@@ -271,7 +271,8 @@ static VcResult radio_ctrl_config_get(VcCtx *c) {
     const CtrlWire *w = ctrl_radio_state();
     uint16_t q = wireless_ctrl_pending();
     vc_out_u8(c, 0, r ? r->ctrl_enable : 0);
-    vc_out_u8(c, 1, (uint8_t)((w->token ? 1u : 0u) | (q ? 2u : 0u) | (w->enabled ? 4u : 0u)));
+    vc_out_u8(c, 1, (uint8_t)((w->token ? 1u : 0u) | (q ? 2u : 0u) | (w->enabled ? 4u : 0u) |
+                              (w->enabled && w->open ? 8u : 0u)));
     vc_out_u16(c, 2, r ? r->ctrl_port : 0);
     vc_out_u16(c, 4, w->port);
     vc_out_u8(c, 6, (uint8_t)q);
@@ -300,6 +301,26 @@ static VcResult radio_ctrl_status_get(VcCtx *c) {
     _Static_assert(sizeof(CtrlWireStats) == 26, "CTRL_STATUS carries 13 counters");
     memcpy(c->out + 12, &w->st, sizeof w->st);
     vc_out_u16(c, 38, (uint16_t)notify_consumer_drops[NOTIFY_CONSUMER_UDP]);
+    return VC_OK;
+}
+
+// Who holds UDP control. Layout: pages/radio.def; meaning: current_architecture.md "One network controller".
+static VcResult radio_ctrl_holder_get(VcCtx *c) {
+    const CtrlWire *w = ctrl_radio_state();
+    uint8_t any = 0;
+    for (unsigned i = 0; i < CTRL_WIRE_ID_LEN; i++) any |= w->holder_id[i];
+    vc_out_u8(c, 0, (uint8_t)((w->has_peer ? 1u : 0u) | (w->enabled && w->open ? 2u : 0u) |
+                              (w->has_peer && !any ? 4u : 0u) | (w->taken_owed ? 8u : 0u)));
+    if (w->has_peer) {
+        int32_t left = (int32_t)(w->peer_until - time_us_32());
+        vc_out_u16(c, 2, (uint16_t)(left > 0 ? ((uint32_t)left / 1000u > 0xFFFFu ? 0xFFFFu : (uint32_t)left / 1000u) : 0u));
+        net_put32(c->out + 4, w->peer.ip);
+        vc_out_u16(c, 8, w->peer.port);
+        memcpy(c->out + 10, w->holder_id, CTRL_WIRE_ID_LEN);
+        memcpy(c->out + 18, w->holder_name, CTRL_WIRE_NAME_LEN);
+    }
+    _Static_assert(sizeof(CtrlHolderStats) == 14, "CTRL_HOLDER carries 7 counters");
+    memcpy(c->out + 42, &w->hst, sizeof w->hst);
     return VC_OK;
 }
 

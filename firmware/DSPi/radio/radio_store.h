@@ -17,6 +17,7 @@
 #define RADIO_STORE_CRC_FROM  12u           // the CRC covers [12, size)
 #define RADIO_CTRL_UDP        0x01u         // ctrl_enable bits (Phase 4 and 8)
 #define RADIO_CTRL_BLE        0x02u
+#define RADIO_CTRL_OPEN       0x04u         // UDP control without the token check (open mode)
 
 // Layout v1. Fields are append-only; a newer firmware's longer record still reads as v1.
 typedef struct {

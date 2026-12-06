@@ -439,9 +439,23 @@ class DspiDevice:
 
 UDP_PORT_DEFAULT = 43715          # firmware CTRL_WIRE_PORT_DEFAULT (provisional)
 UDP_SYNC = 0xA5
-UDP_SET, UDP_GET, UDP_DISCOVER, UDP_HELLO, UDP_NOTIFY = 0x01, 0x02, 0x10, 0x20, 0x40
+UDP_SET, UDP_GET, UDP_DISCOVER, UDP_HELLO, UDP_BYE, UDP_NOTIFY = 0x01, 0x02, 0x10, 0x20, 0x21, 0x40
+UDP_TAKEN = 0x41                  # control-taken notice: 6-byte header, then the new holder's name[24]
+UDP_IN_USE = 0x0A
 UDP_STATUS = {0x00: "OK", 0x01: "BUSY", 0x04: "BULK_LOCKED", 0x05: "CRC_ERROR", 0x06: "OVERSIZE",
-              0x07: "FRAME_ERROR", 0x08: "AUTH", 0x09: "DISABLED"}
+              0x07: "FRAME_ERROR", 0x08: "AUTH", 0x09: "DISABLED", 0x0A: "IN_USE"}
+UDP_NAME_LEN = 24
+
+
+def udp_name(b: bytes) -> str:
+    """A NUL-padded display name from the wire."""
+    return b.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+
+
+def udp_hello_payload(client_id: bytes, name: str, take: bool = False) -> bytes:
+    """HELLO payload: client ID[8], name[24] UTF-8 NUL padded, flags (bit 0 take control)."""
+    n = name.encode("utf-8")[:UDP_NAME_LEN]
+    return bytes(client_id) + n.ljust(UDP_NAME_LEN, b"\0") + bytes([1 if take else 0])
 UDP_RETRY_S = (0.15, 0.3, 0.6, 1.2)   # resend the same sequence number after each wait
 UDP_CHUNK = 512
 STORE_ALL_PARAMS, STORE_ALL_PARAMS_CHUNK = 0x0240, 0x0241
@@ -449,13 +463,17 @@ STORE_ALL_PARAMS, STORE_ALL_PARAMS_CHUNK = 0x0240, 0x0241
 
 class UdpLink:
     """One UDP control peer: 20-byte request header with the 8-byte token, retries on the same sequence
-    number. drop_reply is a test hook: the probability that a received reply is ignored and resent."""
+    number. drop_reply is a test hook: the probability that a received reply is ignored and resent. It never
+    ignores the reply to the last send, so only real losses end in Timeout."""
 
     def __init__(self, host: str, token: bytes, port: int = UDP_PORT_DEFAULT, drop_reply: float = 0.0,
-                 rng=None):
+                 rng=None, client_id: bytes | None = None, name: str = ""):
         import random
         import socket
         self.addr = (host, port)
+        self.client_id = bytes(client_id) if client_id else None   # None: legacy HELLO, no payload
+        self.name = name
+        self.taken = []            # (time, new holder's name) from control-taken notices
         self.token = bytes(token)
         if len(self.token) != 8:
             raise ValueError("the token is 8 bytes")
@@ -465,6 +483,8 @@ class UdpLink:
         self.rng = rng or random.Random()
         self.sent = self.resent = self.dropped = 0
         self.sent_by = {}          # datagrams per request type
+        self.replies_by = {}       # (request type, status) -> every reply datagram received, stale or not
+        self.calls_by = {}         # (request type, accepted status or None on Timeout) -> request() calls
         self.notes = []            # notification packets seen while waiting for replies
         self.rtts = []
 
@@ -495,7 +515,14 @@ class UdpLink:
                 n = struct.unpack_from("<H", d, 4)[0]
                 self.notes.append((time.monotonic(), d[6:6 + n]))
                 continue
-            if len(d) < 8 or d[0] != UDP_SYNC or struct.unpack_from("<H", d, 2)[0] != seq:
+            if len(d) >= 6 and d[0] == UDP_SYNC and d[1] == UDP_TAKEN:
+                self.taken.append((time.monotonic(), udp_name(d[6:6 + UDP_NAME_LEN])))
+                continue
+            if len(d) < 8 or d[0] != UDP_SYNC:
+                continue
+            k = (d[1] & 0x7F, d[4])
+            self.replies_by[k] = self.replies_by.get(k, 0) + 1
+            if struct.unpack_from("<H", d, 2)[0] != seq:
                 continue   # a late reply to an earlier attempt
             n = struct.unpack_from("<H", d, 6)[0]
             return d[1], d[4], bytes(d[8:8 + n])
@@ -515,17 +542,27 @@ class UdpLink:
             r = self._recv(seq, time.monotonic() + wait)
             if r is None:
                 continue
-            if self.drop_reply and self.rng.random() < self.drop_reply:
+            if self.drop_reply and i < len(retries) - 1 and self.rng.random() < self.drop_reply:
                 self.dropped += 1
                 ignored += 1
                 continue
             self.rtts.append(time.monotonic() - t0)
+            self.calls_by[(kind, r[1])] = self.calls_by.get((kind, r[1]), 0) + 1
             return r
+        self.calls_by[(kind, None)] = self.calls_by.get((kind, None), 0) + 1
         raise Timeout(f"UDP {kind:#x} 0x{breq:02X} seq {seq}: no reply after {len(retries)} sends"
                       + (f" ({ignored} ignored by drop_reply)" if ignored else ""))
 
-    def hello(self):
-        return self.request(UDP_HELLO)[1]
+    def hello(self, take: bool = False):
+        """Status of a HELLO (with the client ID and name when the link has an ID). IN_USE leaves the holder's
+        name in self.holder."""
+        payload = udp_hello_payload(self.client_id, self.name, take) if self.client_id else b""
+        _t, st, data = self.request(UDP_HELLO, wlength=len(payload), payload=payload)
+        self.holder = udp_name(data) if st == UDP_IN_USE else None
+        return st
+
+    def bye(self):
+        return self.request(UDP_BYE)[1]
 
     def wait_notes(self, secs):
         """Collect notifications for secs seconds."""
@@ -586,6 +623,13 @@ def discover(host=None, port=UDP_PORT_DEFAULT, wait_s=1.0):
                  "name": p[16:48].split(b"\0", 1)[0].decode(errors="replace"), "bytes": len(d)}
             if len(p) >= 64:
                 r["serial"] = p[48:64].decode("ascii", errors="replace")
+            r["token_required"], r["token_provisioned"] = bool(p[7] & 1), bool(p[7] & 2)
+            if len(p) >= 97:
+                r["open"] = bool(p[64] & 1)
+                r["held"] = bool(p[64] & 2)
+                if r["held"]:
+                    r["holder_id"] = p[65:73].hex()
+                    r["holder"] = udp_name(p[73:97])
             out.append((a[0], r))
     s.close()
     return out
@@ -607,8 +651,8 @@ class UdpDspiDevice(DspiDevice):
     _BUSY_RETRY_S = 3.0
 
     def __init__(self, host: str, token: bytes, port: int = UDP_PORT_DEFAULT, timeout_ms: int = 1500,
-                 registry=None):
-        self.link = UdpLink(host, token, port)
+                 registry=None, link: UdpLink | None = None):
+        self.link = link or UdpLink(host, token, port)
         self.dev = None
         self.timeout = timeout_ms
         self.registry = registry

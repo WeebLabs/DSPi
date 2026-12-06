@@ -312,6 +312,11 @@ void ctrl_chunk_reply_done(CtrlSource src) {
     if (ext_chunk_live(src, EXT_CHUNK_GET_DONE)) ext_chunk_close(src);
 }
 
+// A wireless source holds the lock only for a chunk session; a queued apply has already released it.
+void ctrl_chunk_abort(CtrlSource src) {
+    if (bulk_buf_owner == bulk_owner_for(src)) ext_chunk_close(src);
+}
+
 // The payload is already at bulk_param_buf + off (vc_bulk_ext_chunk_set).
 static VcResult ext_chunk_set(VcCtx *c) {
     uint16_t off = c->addr;

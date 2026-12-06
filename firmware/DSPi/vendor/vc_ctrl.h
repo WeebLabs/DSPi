@@ -97,6 +97,8 @@ static inline bool ctrl_source_wireless(CtrlSource src) {
 // A wireless transport calls this once a STORE.ALL_PARAMS_CHUNK GET reply is copied out:
 // the final chunk keeps the bulk lock until then.
 void ctrl_chunk_reply_done(CtrlSource src);
+// Ends src's chunk session, if any (the UDP holder changed), so no later client can continue it.
+void ctrl_chunk_abort(CtrlSource src);
 #endif
 
 #endif // VC_CTRL_H

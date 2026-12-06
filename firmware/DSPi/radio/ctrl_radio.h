@@ -13,9 +13,11 @@
 void ctrl_radio_init(RadioBoot *rb);
 // From the stored record (NULL: defaults, control off). Called at boot and after every write.
 void ctrl_radio_config(const RadioStoreRec *r);
-// Each UP pass: peer expiry and one notification datagram.
+// The holder, any owed control-taken notice and the saved SET are dropped (token change, radio restart).
+void ctrl_radio_drop_holder(void);
+// Each UP pass: holder lapse and one datagram (control-taken notice or notification).
 void ctrl_radio_poll(RadioBoot *rb);
-// True when ctrl_radio_poll() could act at now: a peer to expire or drop, or a notification queued.
+// True when ctrl_radio_poll() could act at now: a holder to lapse or drop, a notice or notification owed.
 bool ctrl_radio_due(const RadioBoot *rb, uint32_t now);
 const CtrlWire *ctrl_radio_state(void);
 #ifdef DSPI_RADIO_BENCH

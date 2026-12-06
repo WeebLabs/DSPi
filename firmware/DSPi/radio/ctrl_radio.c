@@ -46,8 +46,8 @@ static void op_discover(uint8_t out[CTRL_WIRE_DISCOVER_LEN]) {
     memcpy(out + 8, wireless_radio()->mac, 6);
     _Static_assert(DEVICE_NAME_LEN == 32, "DISCOVER carries a 32-byte name");
     device_name_get((char *)out + 16);
-    _Static_assert(sizeof usb_descriptor_str_serial == 17 && CTRL_WIRE_DISCOVER_LEN == 64,
-                   "DISCOVER ends with the 16-character USB serial string");
+    _Static_assert(sizeof usb_descriptor_str_serial == 17 && CTRL_WIRE_DISC_HOLDER == 64,
+                   "the 16-character USB serial string ends where ctrl_wire's holder fields start");
     memcpy(out + 48, usb_descriptor_str_serial, 16);
 }
 
@@ -56,6 +56,7 @@ static uint16_t op_notify_peek(uint8_t *out, uint16_t max) {
     return notify_peek_next_for(NOTIFY_CONSUMER_UDP, out, max);
 }
 static void op_notify_commit(void) { notify_commit_pop_for(NOTIFY_CONSUMER_UDP); }
+static void op_session_reset(void) { ctrl_chunk_abort(CTRL_SOURCE_UDP); }
 
 static uint8_t *RADIO_UDP_RAM(op_tx_buf)(void *ctx, uint16_t *cap) {
     uint8_t *e = radio_eth_tx_buf(((Ctx *)ctx)->s);
@@ -72,7 +73,7 @@ static uint32_t op_now(void *ctx) { (void)ctx; return time_us_32(); }
 
 static const CtrlWireOps k_ops = {
     op_get, op_set, op_get_done, op_discover, op_peer_active, op_notify_peek, op_notify_commit,
-    op_tx_buf, op_tx_send, op_now,
+    op_session_reset, op_tx_buf, op_tx_send, op_now,
 };
 
 static bool RADIO_UDP_RAM(on_udp)(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
@@ -94,12 +95,16 @@ void ctrl_radio_init(RadioBoot *rb) {
 void ctrl_radio_config(const RadioStoreRec *r) {
     static const uint8_t zero[CTRL_WIRE_TOKEN_LEN];
     const uint8_t *tok = r && memcmp(r->token, zero, sizeof zero) != 0 ? r->token : NULL;
-    ctrl_wire_config(&s_cw, &k_ops, r && (r->ctrl_enable & RADIO_CTRL_UDP), r ? r->ctrl_port : 0, tok);
+    ctrl_wire_config(&s_cw, &k_ops, r && (r->ctrl_enable & RADIO_CTRL_UDP), r && (r->ctrl_enable & RADIO_CTRL_OPEN),
+                     r ? r->ctrl_port : 0, tok);
 }
+
+// A new token (the record keeps its flash address, so ctrl_wire_config() cannot see one) or a radio restart.
+void ctrl_radio_drop_holder(void) { ctrl_wire_drop_peer(&s_cw, &k_ops); }
 
 void ctrl_radio_poll(RadioBoot *rb) {
     if (!rb->net.ip) {
-        if (s_cw.has_peer) ctrl_wire_drop_peer(&s_cw, &k_ops);
+        if (s_cw.has_peer || s_cw.taken_owed) ctrl_wire_drop_peer(&s_cw, &k_ops);
         return;
     }
     Ctx c = { &rb->net, &rb->svc };
@@ -107,8 +112,8 @@ void ctrl_radio_poll(RadioBoot *rb) {
 }
 
 bool RADIO_HOT_RAM(ctrl_radio_due)(const RadioBoot *rb, uint32_t now) {
-    if (!s_cw.has_peer) return false;
-    return !rb->net.ip || (int32_t)(now - s_cw.peer_until) >= 0 || notify_has_pending_for(NOTIFY_CONSUMER_UDP);
+    if (!s_cw.has_peer) return s_cw.taken_owed;
+    return s_cw.taken_owed || !rb->net.ip || (int32_t)(now - s_cw.peer_until) >= 0 || notify_has_pending_for(NOTIFY_CONSUMER_UDP);
 }
 
 const CtrlWire *ctrl_radio_state(void) { return &s_cw; }

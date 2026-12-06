@@ -339,6 +339,7 @@ void wireless_restart(bool verify) {
 #endif
     net_mdns_radio_reset(&s_mdns);
     net_tcp_drop(&s_tcp);
+    ctrl_radio_drop_holder();
     radio_boot_restart(&s_radio, verify);
     wireless_wake();
 }
@@ -761,6 +762,7 @@ void wireless_store_write(void) {
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
     bool join_changed = !o || memcmp(&o->wifi, &n->wifi, sizeof n->wifi) != 0 || o->wifi_enable != n->wifi_enable;
+    bool token_changed = !o || memcmp(o->token, n->token, sizeof n->token) != 0;
     char cc[2];
     memcpy(cc, radio_country_ok(n->country) ? n->country : "XX", 2);
     int err = radio_sector_program(sizeof *n);
@@ -772,6 +774,7 @@ void wireless_store_write(void) {
     const RadioStoreRec *r = wireless_store();
     if (err) printf("radio: settings write failed\n");
     ctrl_radio_config(r);
+    if (token_changed) ctrl_radio_drop_holder();
     mdns_config();
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_config(r && r->airplay);
@@ -822,7 +825,7 @@ bool wireless_led_on(void) { return s_radio.state == RADIO_STATE_UP && s_led_on;
 uint32_t wireless_poll_worst_us(void) { return s_poll_worst_us; }
 
 uint8_t wireless_ctrl_config_set(uint8_t bits, uint16_t port) {
-    if (bits & (uint16_t)~(RADIO_CTRL_UDP | RADIO_CTRL_BLE)) return VC_ERR_VALUE;
+    if (bits & (uint16_t)~(RADIO_CTRL_UDP | RADIO_CTRL_BLE | RADIO_CTRL_OPEN)) return VC_ERR_VALUE;
     if (port && port < 1024u) return VC_ERR_VALUE;
     s_op_ctrl = bits;
     s_op_port = port;
