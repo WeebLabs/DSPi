@@ -48,7 +48,7 @@
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
-       OP_FACTORY = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200 };
+       OP_FACTORY = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -690,10 +690,19 @@ static uint8_t queue_op(uint16_t op) {
     return VC_OK;
 }
 
-uint8_t wireless_wifi_forget(bool all) {
+uint8_t wireless_wifi_forget(uint8_t scope) {
+    if (scope > 2) return VC_ERR_VALUE;
+    if (scope == 2) {
+        if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
+        const RadioStoreRec *r = wireless_store();
+        if (!(s_ops & OP_BOND) && !(r && radio_store_bond_count(r))) return VC_OK;   // nothing to forget: no write
+        s_ops &= (uint16_t)~OP_BOND;
+        return queue_op(OP_FORGET_BT);
+    }
     // Forgetting everything supersedes the settings queued before it.
-    if (all && s_inited) s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND);
-    return queue_op(all ? OP_FORGET_ALL : OP_FORGET);
+    if (scope == 1 && s_inited)
+        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT);
+    return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
 
 uint8_t wireless_wifi_country_set(const char cc[2]) {
@@ -745,7 +754,9 @@ void wireless_store_write(void) {
     if (ops & OP_AIRPLAY) n->airplay = s_op_airplay;
 #endif
     if (ops & OP_BT) n->bt_cfg = s_op_bt;
-    if (ops & OP_BOND) bt_audio_bond_apply(n);
+    // A bond queued before the write, even one paired after the forget, goes with the rest.
+    if (ops & OP_FORGET_BT) radio_store_forget_bonds(n);
+    else if (ops & OP_BOND) bt_audio_bond_apply(n);
     if (ops & OP_FACTORY) radio_store_factory(n);
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
@@ -765,6 +776,7 @@ void wireless_store_write(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_config(r && r->airplay);
 #endif
+    if (ops & OP_FORGET_BT) bt_audio_unpair();
     bt_audio_config(r ? r->bt_cfg : 0);
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;

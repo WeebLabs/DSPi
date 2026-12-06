@@ -20,7 +20,7 @@ VC_CMD(0x22, WIFI_COUNTRY, radio_wifi_country_get, radio_wifi_country_set,
 VC_CMD(0x23, WIFI_COMMIT, VC_NONE, radio_wifi_commit_set,
        NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join")
 VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
-       NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds)")
+       NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE")
 VC_CMD(0x25, WIFI_STATUS, radio_wifi_status_get, VC_NONE,
        NONE, 40, 0, 0, 0, 0, "u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason")
 VC_CMD(0x26, WIFI_ENABLE, radio_wifi_enable_get, radio_wifi_enable_set,

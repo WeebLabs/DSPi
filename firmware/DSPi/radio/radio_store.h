@@ -61,4 +61,13 @@ bool radio_store_factory(RadioStoreRec *r);
 // all false: forget the Wi-Fi network only; true: every radio setting back to defaults.
 void radio_store_forget(RadioStoreRec *r, bool all);
 
+// Bond slot bytes: address (HCI order), link key, key type, u16 sequence (0: empty slot), volume.
+enum { RADIO_BOND_ADDR = 0, RADIO_BOND_KEY = 6, RADIO_BOND_TYPE = 22, RADIO_BOND_SEQ = 23, RADIO_BOND_VOL = 25 };
+unsigned radio_store_bond_count(const RadioStoreRec *r);
+// Stores a new pairing in the slot of the same address, else an empty slot, else the slot with the
+// lowest sequence (the oldest pairing; a reconnect does not refresh it). Sets sequence and volume.
+void radio_store_bond_put(RadioStoreRec *r, const uint8_t b[RADIO_STORE_BOND_LEN]);
+// Every bond slot back to zero, keys included. Returns true when the record changed.
+bool radio_store_forget_bonds(RadioStoreRec *r);
+
 #endif // RADIO_STORE_H

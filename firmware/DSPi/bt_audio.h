@@ -36,6 +36,8 @@ void bt_audio_arena_claim(InputArenaOwner owner);
 bool bt_audio_leased(void);
 // Settings write (wireless.c): moves a bond paired since the last write into the record.
 void bt_audio_bond_apply(RadioStoreRec *n);
+// Bonds forgotten (wireless.c, after the write): drops the link and the unwritten bond.
+void bt_audio_unpair(void);
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]);
 
 // Bluetooth as the input source (main.c). Select claims INPUT_ARENA_WIRELESS for the playout;

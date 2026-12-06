@@ -167,11 +167,85 @@ static void test_factory_forget(void) {
     CHECK(memcmp(&b, &d, sizeof d) == 0, "forget all: defaults");
 }
 
+// Dummy bond: address and key are a pattern from n, never real values.
+static void make_bond(uint8_t b[RADIO_STORE_BOND_LEN], uint8_t n) {
+    memset(b, 0, RADIO_STORE_BOND_LEN);
+    for (unsigned i = 0; i < 6; i++) b[RADIO_BOND_ADDR + i] = (uint8_t)(0xA0u + n);
+    for (unsigned i = 0; i < 16; i++) b[RADIO_BOND_KEY + i] = (uint8_t)(n * 16u + i);
+    b[RADIO_BOND_TYPE] = 4;
+}
+
+static uint16_t seq_at(const RadioStoreRec *r, unsigned i) {
+    return (uint16_t)(r->bonds[i][RADIO_BOND_SEQ] | (r->bonds[i][RADIO_BOND_SEQ + 1] << 8));
+}
+
+static int slot_of(const RadioStoreRec *r, uint8_t n) {
+    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++)
+        if (seq_at(r, i) && r->bonds[i][RADIO_BOND_ADDR] == (uint8_t)(0xA0u + n)) return (int)i;
+    return -1;
+}
+
+static void test_bonds(void) {
+    RadioStoreRec r;
+    uint8_t b[RADIO_STORE_BOND_LEN];
+    radio_store_defaults(&r);
+    CHECK(radio_store_bond_count(&r) == 0, "no bonds by default");
+    for (uint8_t n = 1; n <= RADIO_STORE_BONDS; n++) {
+        make_bond(b, n);
+        radio_store_bond_put(&r, b);
+    }
+    CHECK(radio_store_bond_count(&r) == RADIO_STORE_BONDS, "eight phones fill the table");
+    for (uint8_t n = 1; n <= RADIO_STORE_BONDS; n++) {
+        int i = slot_of(&r, n);
+        CHECK(i >= 0 && seq_at(&r, (unsigned)i) == n && r.bonds[i][RADIO_BOND_KEY] == (uint8_t)(n * 16u),
+              "phone %u stored with sequence %u", n, n);
+    }
+    r.bonds[slot_of(&r, 1)][RADIO_BOND_VOL] = 0x55;
+    make_bond(b, 2);
+    radio_store_bond_put(&r, b);   // phone 2 pairs again: its own slot, newest sequence
+    CHECK(radio_store_bond_count(&r) == 8 && seq_at(&r, (unsigned)slot_of(&r, 2)) == 9, "a re-pair keeps its slot");
+    make_bond(b, 9);
+    int victim = slot_of(&r, 1);
+    radio_store_bond_put(&r, b);   // a ninth phone: the oldest pairing (phone 1) goes
+    CHECK(radio_store_bond_count(&r) == 8 && slot_of(&r, 1) < 0 && slot_of(&r, 9) == victim &&
+          seq_at(&r, (unsigned)victim) == 10 && r.bonds[victim][RADIO_BOND_VOL] == 0x55 &&
+          r.bonds[victim][RADIO_BOND_KEY] == 9u * 16u, "ninth phone evicts the lowest sequence");
+    make_bond(b, 10);
+    radio_store_bond_put(&r, b);
+    CHECK(slot_of(&r, 3) < 0 && slot_of(&r, 2) >= 0 && slot_of(&r, 10) >= 0, "tenth evicts phone 3, re-paired 2 stays");
+
+    // Scope 2: bonds only. Everything else, Bluetooth switches included, is byte-identical.
+    set_ssid(&r, "Home");
+    stage_key(&r, "correct horse", WIFI_SEC_WPA2);
+    memcpy(r.country, "GB", 2);
+    r.ctrl_enable = RADIO_CTRL_UDP;
+    r.ctrl_port = 5000;
+    r.airplay = 1;
+    r.bt_cfg = 0x07;
+    memset(r.token, 0x33, sizeof r.token);
+    RadioStoreRec a = r;
+    CHECK(radio_store_forget_bonds(&a), "forget bonds: changed");
+    uint8_t zero[sizeof a.bonds];
+    memset(zero, 0, sizeof zero);
+    CHECK(memcmp(a.bonds, zero, sizeof zero) == 0 && radio_store_bond_count(&a) == 0, "forget bonds: every byte zero");
+    memcpy(a.bonds, r.bonds, sizeof r.bonds);
+    CHECK(memcmp(&a, &r, sizeof r) == 0, "forget bonds: nothing else touched");
+    radio_store_forget_bonds(&a);
+    CHECK(!radio_store_forget_bonds(&a), "forget bonds: a second forget changes nothing");
+    a.bonds[3][RADIO_BOND_KEY] = 1;   // a stray key byte in an empty slot is still wiped
+    CHECK(radio_store_bond_count(&a) == 0 && radio_store_forget_bonds(&a) && a.bonds[3][RADIO_BOND_KEY] == 0,
+          "forget bonds: stray bytes in an empty slot");
+    make_bond(b, 1);
+    radio_store_bond_put(&a, b);
+    CHECK(radio_store_bond_count(&a) == 1 && seq_at(&a, 0) == 1, "pairing after a forget starts over");
+}
+
 int main(void) {
     test_layout();
     test_corruption();
     test_version();
     test_transforms();
     test_factory_forget();
+    test_bonds();
     return test_summary("radio_store_test");
 }

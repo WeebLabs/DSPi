@@ -130,8 +130,7 @@ static VcResult radio_wifi_country_set(VcCtx *c) {
 static VcResult radio_wifi_commit_set(VcCtx *c) { return (VcResult)wireless_wifi_commit(c->in[0]); }
 
 static VcResult radio_wifi_forget_set(VcCtx *c) {
-    if (c->in[0] > 1) return VC_ERR_VALUE;
-    return (VcResult)wireless_wifi_forget(c->in[0] == 1);
+    return (VcResult)wireless_wifi_forget(c->in[0]);   // scope above 2: VC_ERR_VALUE
 }
 
 static VcResult radio_wifi_status_get(VcCtx *c) {

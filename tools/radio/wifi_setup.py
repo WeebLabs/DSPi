@@ -144,7 +144,7 @@ def main(argv=None):
     ap.add_argument("--country", help="two-letter country code, stored before joining (restarts the radio)")
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--status", action="store_true")
-    ap.add_argument("--forget", choices=["wifi", "all"])
+    ap.add_argument("--forget", choices=["wifi", "all", "bt"], help="bt: every Bluetooth pairing, nothing else")
     ap.add_argument("--enable", type=int, choices=[0, 1])
     a = ap.parse_args(argv)
     try:
@@ -152,7 +152,7 @@ def main(argv=None):
         if a.status:
             return cmd_status(dev)
         if a.forget:
-            dev.pset(WIFI_FORGET, bytes([1 if a.forget == "all" else 0]))
+            dev.pset(WIFI_FORGET, bytes([{"wifi": 0, "all": 1, "bt": 2}[a.forget]]))
             wait_write(dev)
             return cmd_status(dev)
         if a.enable is not None:

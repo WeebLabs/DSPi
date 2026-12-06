@@ -36,6 +36,7 @@ RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
 RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
 RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG = 0x0D54, 0x0D55
+RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
 AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX".split()
@@ -695,6 +696,26 @@ def cmd_wifi_test(dev, which):
         wait_write(dev)
         check(dev.pget(DIAG_RADIO_CTRL)[0] == 0, "D2: factory reset turns wireless control off")
         check(get_ssid(dev) == ssid and get_country(dev)[0] == "GB", "D2: network and country kept")
+
+    if which in ("forget-bt", "all"):
+        def kept():   # stored settings scope 2 must leave alone; no key, token or phone address
+            w, c = get_wifi(dev), bytes(dev.pget(RADIO_CTRL_CONFIG, length=8))
+            return (get_ssid(dev), w["security"], w["flags"] & 0x11, get_country(dev)[0], dev.pget(WIFI_ENABLE)[0],
+                    c[0], c[1] & 1, c[2:4], bytes(dev.pget(RADIO_BT_CONFIG, length=4))[0])
+        check(refused(dev, WIFI_FORGET, b"\x03") == "VALUE", "forget scope 3: VALUE")
+        before = kept()
+        r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
+        print(f"  before: bonds stored {r[25]}, phone connected {'yes' if r[0] & 0x08 else 'no'}, "
+              f"encrypted {'yes' if r[0] & 0x10 else 'no'}")
+        dev.pset(WIFI_FORGET, b"\x02")
+        check(wait_write(dev), "forget Bluetooth: write landed (or none was needed)")
+        r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
+        check(r[25] == 0 and not r[0] & 0x80, "forget Bluetooth: bonds stored 0, none queued")
+        check(not r[0] & 0x10, "forget Bluetooth: no encrypted link (a phone may reconnect but cannot authenticate)")
+        check(kept() == before, "forget Bluetooth: SSID, security, country, Wi-Fi enable, control config and "
+                                "Bluetooth config unchanged")
+        dev.pset(WIFI_FORGET, b"\x02")
+        check(not get_wifi(dev)["flags"] & 4, "forget Bluetooth again with none stored: no write queued")
 
     if which in ("forget", "all"):
         dev.pset(WIFI_COUNTRY, b"GB")
@@ -1457,8 +1478,10 @@ def main(argv=None):
                     help="with --airplay: fixed latency of the next stream (0 the ring's default, else 20 to 2000)")
     ap.add_argument("--scan", nargs="?", const="", metavar="SSID",
                     help="scan for Wi-Fi networks; an SSID also probes for that (hidden) network")
-    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "d2", "forget", "all"],
-                    help="credential-free Wi-Fi checks with dummy values (d2 and forget need a bench build)")
+    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "d2", "forget-bt", "forget",
+                                            "all"],
+                    help="credential-free Wi-Fi checks with dummy values (d2 and forget need a bench build; "
+                         "forget-bt and all erase every Bluetooth pairing)")
     a = ap.parse_args(argv)
     try:
         dev = DspiDevice()

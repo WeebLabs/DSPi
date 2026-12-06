@@ -88,8 +88,7 @@ _Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_LEASE_OFF,
 #define BT_PREFILL_MAX_US 500000u   // a handshake prefill still open past this ends anyway
 #define BT_SETTLE_US      400000u   // a flash restart fills past the phone's catch-up (~200 ms) and a long gap
 
-// Bond record (radio record bonds[]): address, key, key type, sequence (0: empty slot), volume.
-enum { B_ADDR = 0, B_KEY = 6, B_TYPE = 22, B_SEQ = 23, B_VOL = 25 };
+enum { B_ADDR = RADIO_BOND_ADDR, B_KEY = RADIO_BOND_KEY, B_TYPE = RADIO_BOND_TYPE, B_SEQ = RADIO_BOND_SEQ };
 
 static BtLease   *s_bt;       // the lease, NULL when none
 static BtSel     *s_sel;      // the playout, NULL unless Bluetooth is the input
@@ -421,6 +420,7 @@ static void lease_take(void) {
     o->did_version = FW_VERSION_PACKED;
     l->bond_pending = false;
     memset(&l->host, 0, sizeof l->host);
+    s_starts = 0;   // a fresh host counts streams from 0: a playout still selected must not miss its first
     s_bt = l;
     bt_ctl_attach(&s_rb->bt, &l->link);
 }
@@ -879,28 +879,15 @@ _Static_assert(16 + 10 * BTP_PAGE <= BT_PROF_LEN && BTP_COUNT <= 2 * BTP_PAGE, "
 
 void bt_audio_bond_apply(RadioStoreRec *n) {
     if (!s_bt || !s_bt->bond_pending) return;
-    uint8_t *slot = NULL;
-    uint16_t top = 0;
-    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) {
-        uint8_t *b = n->bonds[i];
-        if (seq_of(b) > top) top = seq_of(b);
-        if (seq_of(b) && memcmp(b + B_ADDR, s_bt->bond + B_ADDR, 6) == 0) slot = b;
-    }
-    for (unsigned i = 0; !slot && i < RADIO_STORE_BONDS; i++)
-        if (!seq_of(n->bonds[i])) slot = n->bonds[i];
-    if (!slot) {   // full: the oldest goes
-        slot = n->bonds[0];
-        for (unsigned i = 1; i < RADIO_STORE_BONDS; i++)
-            if (seq_of(n->bonds[i]) < seq_of(slot)) slot = n->bonds[i];
-    }
-    uint16_t seq = (uint16_t)(top + 1u);
-    if (!seq) seq = 1;
-    s_bt->bond[B_SEQ] = (uint8_t)seq;
-    s_bt->bond[B_SEQ + 1] = (uint8_t)(seq >> 8);
-    s_bt->bond[B_VOL] = slot[B_VOL];
-    memcpy(slot, s_bt->bond, RADIO_STORE_BOND_LEN);
+    radio_store_bond_put(n, s_bt->bond);
     memset(s_bt->bond, 0, sizeof s_bt->bond);
     s_bt->bond_pending = false;
+}
+
+// Ending the lease resets the controller (rehci), which drops the link and any key it held; the
+// next bt_audio_poll() leases again with a fresh host.
+void bt_audio_unpair(void) {
+    if (s_bt) lease_end();
 }
 
 static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
@@ -915,9 +902,7 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     if (c->state == BT_STATE_READY) f |= BT_AF_READY;
     if (wireless_bt_pending() & 0x200u) f |= BT_AF_BOND_QUEUED;
     const RadioStoreRec *r = wireless_store();
-    uint8_t bonds = 0;
-    for (unsigned i = 0; r && i < RADIO_STORE_BONDS; i++) bonds += seq_of(r->bonds[i]) != 0;
-    out[25] = bonds;
+    out[25] = r ? (uint8_t)radio_store_bond_count(r) : 0u;
     if (s_bt) {
         const BtHost *h = &s_bt->host;
         const BtMediaStats *m = &h->ms;

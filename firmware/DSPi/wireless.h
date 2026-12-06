@@ -70,7 +70,7 @@ uint32_t wireless_poll_worst_us(void);   // worst wireless_poll() while UP
 uint8_t wireless_wifi_ssid_set(const uint8_t *p, uint8_t n);
 uint8_t wireless_wifi_key_set(uint8_t half, const uint8_t *p, uint8_t n);
 uint8_t wireless_wifi_commit(uint8_t security);
-uint8_t wireless_wifi_forget(bool all);
+uint8_t wireless_wifi_forget(uint8_t scope);   // 0 the network, 1 every radio setting, 2 the Bluetooth bonds
 uint8_t wireless_wifi_country_set(const char cc[2]);
 uint8_t wireless_wifi_enable_set(bool on);
 const RadioStoreRec *wireless_store(void);

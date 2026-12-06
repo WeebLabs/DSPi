@@ -106,3 +106,42 @@ void radio_store_forget(RadioStoreRec *r, bool all) {
     }
     memset(&r->wifi, 0, sizeof r->wifi);
 }
+
+static uint16_t bond_seq(const uint8_t *b) { return (uint16_t)(b[RADIO_BOND_SEQ] | (b[RADIO_BOND_SEQ + 1] << 8)); }
+
+unsigned radio_store_bond_count(const RadioStoreRec *r) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) n += bond_seq(r->bonds[i]) != 0;
+    return n;
+}
+
+void radio_store_bond_put(RadioStoreRec *r, const uint8_t b[RADIO_STORE_BOND_LEN]) {
+    uint8_t *slot = NULL;
+    uint16_t top = 0;
+    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) {
+        uint8_t *s = r->bonds[i];
+        if (bond_seq(s) > top) top = bond_seq(s);
+        if (bond_seq(s) && memcmp(s + RADIO_BOND_ADDR, b + RADIO_BOND_ADDR, 6) == 0) slot = s;
+    }
+    for (unsigned i = 0; !slot && i < RADIO_STORE_BONDS; i++)
+        if (!bond_seq(r->bonds[i])) slot = r->bonds[i];
+    if (!slot) {
+        slot = r->bonds[0];
+        for (unsigned i = 1; i < RADIO_STORE_BONDS; i++)
+            if (bond_seq(r->bonds[i]) < bond_seq(slot)) slot = r->bonds[i];
+    }
+    uint16_t seq = (uint16_t)(top + 1u);
+    if (!seq) seq = 1;
+    uint8_t vol = slot[RADIO_BOND_VOL];
+    memcpy(slot, b, RADIO_STORE_BOND_LEN);
+    slot[RADIO_BOND_SEQ] = (uint8_t)seq;
+    slot[RADIO_BOND_SEQ + 1] = (uint8_t)(seq >> 8);
+    slot[RADIO_BOND_VOL] = vol;
+}
+
+bool radio_store_forget_bonds(RadioStoreRec *r) {
+    bool changed = false;
+    for (unsigned i = 0; i < sizeof r->bonds; i++) changed |= ((const uint8_t *)r->bonds)[i] != 0;
+    memset(r->bonds, 0, sizeof r->bonds);
+    return changed;
+}
