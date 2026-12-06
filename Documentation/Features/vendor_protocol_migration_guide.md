@@ -1620,6 +1620,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.USB_EP0_STATE` | 0xF0 | 0x7D | none | 32 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.BT_INJECT` | 0xF0 | 0x7E | none | 16 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.BT_PROF` | 0xF0 | 0x7F | index | 256 | `DSPI_BT_PROF` |  |
+| `DIAG.BT_HEADROOM` | 0xF0 | 0x80 | index | 256 | `DSPI_RADIO_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

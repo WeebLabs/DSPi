@@ -28,6 +28,7 @@ enum { RSA_NONE = 0, RSA_SIGN, RSA_UNWRAP };
 #define AP_LEAK_US     5000u        // the floor rises 1 us per this long: follows a sender up to 200 ppm slow
 #define AP_SYNC_SANE_US 2000000     // a packet or sync this far from the arrival line is not on it
 #define AP_PPM_REF_US  10000000u
+#define AP_PPM_SPAN_US 1800000000u   // the clock figure's longest span, 30 min
 #define AP_IDLE_US     5000000u     // no packet for this long with the ring empty: the stream has ended
 #define AP_RESEND_US   30000u
 #define AP_HYP_KEEP    48u          // packets a slot waits for a late copy before it is judged (383 ms)
@@ -418,7 +419,7 @@ static void floor_note(ApStream *s, int32_t off, uint32_t now) {
     s->base_t += up * AP_LEAK_US;
     s->base = clamp32((int64_t)s->base + up);
     if (off < s->base) s->base = off;
-    s->locked = now - s->start_t >= AP_LOCK_US;
+    s->locked = s->locked || now - s->start_t >= AP_LOCK_US;   // latched: the elapsed time wraps in 71.6 min
 }
 
 // Takes in an audio record (stored at arrival) or frees it; one not stored (the ring was full) only
@@ -1145,7 +1146,7 @@ static void play_tick(ApRecv *a) {
 
 static void ppm_note(ApRecv *a, uint32_t now) {
     ApStream *s = &a->st;
-    if (now - s->start_t < AP_PPM_REF_US) return;
+    if (!s->ppm_ref && now - s->start_t < AP_PPM_REF_US) return;
     if (!s->ppm_ref) {
         s->ppm_ref = true;
         s->ref_base = s->base;
@@ -1154,6 +1155,11 @@ static void ppm_note(ApRecv *a, uint32_t now) {
     }
     uint32_t dt = now - s->ref_t;
     if (dt >= AP_PPM_REF_US) a->sess.ppm_x100 = (int32_t)(-(int64_t)(s->base - s->ref_base) * 100000000 / (int64_t)dt);
+    // dt is a 32-bit us span: move the reference long before it wraps (71.6 min).
+    if (dt >= AP_PPM_SPAN_US) {
+        s->ref_base = s->base;
+        s->ref_t = now;
+    }
 }
 
 // Consumer ticks owed by now. True when it did anything.

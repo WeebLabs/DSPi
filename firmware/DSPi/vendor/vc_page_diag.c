@@ -464,6 +464,19 @@ static VcResult diag_bt_inject_set(VcCtx *c) {
     if (c->in[0] > 4) return VC_ERR_VALUE;
     return bt_audio_inject_set(c->in[0], ppm, c->in[1], stall) == 0 ? VC_OK : VC_ERR_STATE;
 }
+
+static VcResult diag_bt_headroom_get(VcCtx *c) {
+    if (c->addr >= BT_HEADROOM_PAGES) return VC_ERR_ADDRESS;
+    bt_audio_headroom_get(c->out, c->addr);
+    return VC_OK;
+}
+
+static VcResult diag_bt_headroom_set(VcCtx *c) {
+    (void)c;
+    bt_audio_headroom_clear();
+    return VC_OK;
+}
+_Static_assert(BT_HEADROOM_LEN <= VC_REPLY_MAX, "DIAG.BT_HEADROOM exceeds the reply buffer");
 #endif
 
 #ifdef DSPI_BT_PROF

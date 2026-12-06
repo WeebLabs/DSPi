@@ -50,12 +50,20 @@ extern volatile uint16_t bt_audio_cpu_q8;
 uint32_t bt_audio_rate(void);        // the stream's rate, 0 when none
 void bt_audio_deliver(void);         // a delivery point: decodes ahead, then pulls up to slot 0's target
 void bt_audio_seed_servo(void);      // at lock, outputs stopped: the trim the estimate holds
+void bt_audio_prefill_begin(void);   // the lock handshake drains the outputs next: its prefill is silence
+void bt_audio_prefill_end(void);     // prefilled, outputs not yet started: the audio resumes on time
+void bt_audio_flash_restart(void);   // a flash write is next: the playout starts again after it
 void bt_audio_servo(void);           // each pass while playing; ticks on INPUT_SERVO_TICK_US
 
 #ifdef DSPI_RADIO_BENCH
 // DIAG.BT_INJECT: stored tone frames played as a phone would send them.
 int bt_audio_inject_set(uint8_t mode, int16_t ppm, uint8_t jitter_ms, uint16_t stall_ms);
 void bt_audio_inject_get(uint8_t out[16]);
+// DIAG.BT_HEADROOM: the playout headroom meter (radio/bt_play.h BtHeadroom), layout in pages/diag.def.
+#define BT_HEADROOM_LEN 256u
+#define BT_HEADROOM_PAGES 3u   // wValue 0 meter, 1 candidate rooms, 2 move trace; radio_status.py reads them all
+void bt_audio_headroom_get(uint8_t out[BT_HEADROOM_LEN], uint16_t page);
+void bt_audio_headroom_clear(void);
 #endif
 
 #ifdef DSPI_BT_PROF

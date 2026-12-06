@@ -164,7 +164,7 @@ bool radio_boot_idle(const RadioBoot *rb);
 // When the next pass is owed, given a pass at now: now unless idle, else the first radio timer
 // (interrupt backstop, Bluetooth ring check), at most hk_us out ("Wireless poll gate").
 uint32_t radio_boot_poll_due(const RadioBoot *rb, uint32_t now, uint32_t hk_us);
-// Milliseconds since UP, 0 unless UP.
+// Milliseconds since UP, 0 unless UP. Wraps at 71.6 min: RADIO.STATUS uses wireless_radio_uptime_ms().
 uint32_t radio_boot_uptime_ms(const RadioBoot *rb);
 
 // CRC-32 (IEEE 802.3, reflected, init and final xor 0xFFFFFFFF), chainable from 0.

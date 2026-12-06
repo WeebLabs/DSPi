@@ -39,7 +39,7 @@
 #define DEFEND_UNITS    245u      // 250 ms: the floor when defending against a probe
 #define RECORDS_MAX     48u       // records examined per packet; a 622 B frame holds fewer
 
-enum { MC_MAY = 0x01, MC_OK = 0x02, MC_BUSY = 0x04, MC_ADD = 0x08, MC_DEFEND = 0x10 };
+enum { MC_MAY = 0x01, MC_OK = 0x02, MC_BUSY = 0x04, MC_ADD = 0x08, MC_DEFEND = 0x10, MC_RETRY = 0x20 };
 enum { NM_NONE = 0, NM_HOST, NM_INST, NM_SVC, NM_META, NM_RINST, NM_RSVC, NM_UDP, NM_TCP, NM_LOCAL };
 enum { L_OTHER = 0, L_ME, L_DSPI, L_UDP, L_LOCAL, L_SVCS, L_DNSSD, L_RME, L_RAOP, L_TCP };
 #define PAT2(a, b)       ((a) << 4 | (b))
@@ -949,12 +949,17 @@ static void mc_list(NetMdns *m, RadioSvc *s, uint32_t now, bool busy) {
         bool add = (m->mc & MC_ADD) != 0;
         m->mc &= (uint8_t)~(MC_BUSY | MC_ADD);
         if (r == RADIO_OK) m->mc = add ? (uint8_t)(m->mc | MC_OK) : (uint8_t)(m->mc & ~(MC_MAY | MC_OK));
-        else m->due = now + RETRY_US;
+        else {
+            m->due = now + RETRY_US;
+            m->mc |= MC_RETRY;
+        }
         return;
     }
     bool add = wanted(m) && !(m->mc & MC_OK);
     bool clear = !wanted(m) && (m->mc & MC_MAY) && m->state <= MDNS_JOIN;   // after any goodbye
-    if ((!add && !clear) || busy || !after(now, m->due) || !radio_ioctl_idle(s) || !radio_svc_spare_credit(s)) return;
+    // Only a refused list waits for due: any other due may be stale, and the us clock wraps.
+    bool wait = (m->mc & MC_RETRY) && !after(now, m->due);
+    if ((!add && !clear) || busy || wait || !radio_ioctl_idle(s) || !radio_svc_spare_credit(s)) return;
     uint8_t v[16] = { 0 };
     if (add) {
         v[0] = 2;
@@ -963,7 +968,7 @@ static void mc_list(NetMdns *m, RadioSvc *s, uint32_t now, bool busy) {
         v[15] = 0x01;   // 224.0.0.1, where IGMP queries go
     }
     if (radio_iovar_set(s, "mcast_list", v, add ? 16u : 4u) != RADIO_OK) return;
-    m->mc |= (uint8_t)(MC_BUSY | (add ? MC_ADD | MC_MAY : 0));
+    m->mc = (uint8_t)((m->mc & ~MC_RETRY) | MC_BUSY | (add ? MC_ADD | MC_MAY : 0));
 }
 
 // Errs towards true: false means net_mdns_poll() would change and send nothing. Only the
@@ -981,7 +986,7 @@ bool RADIO_HOT_RAM(net_mdns_due)(const NetMdns *m, const NetIf *n, uint32_t now)
 
 void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
     bool up = n->link && n->ip;
-    if (!up) m->mc &= (uint8_t)~MC_OK;
+    if (!up) m->mc &= (uint8_t)~(MC_OK | MC_RETRY);
     if (up || (m->mc & MC_BUSY)) mc_list(m, s, now, busy);
     n->mc_on = wanted(m) && (m->mc & MC_OK);
     if (!up) {

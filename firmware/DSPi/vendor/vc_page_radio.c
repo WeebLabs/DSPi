@@ -33,7 +33,7 @@ static VcResult radio_status_get(VcCtx *c) {
     vc_out_u16(c, 20, rb->ups);
     vc_out_u16(c, 22, rb->error_detail);
     vc_out_u32(c, 24, (uint32_t)rb->ioctl_status);
-    vc_out_u32(c, 28, radio_boot_uptime_ms(rb));
+    vc_out_u32(c, 28, wireless_radio_uptime_ms());
     return VC_OK;
 }
 

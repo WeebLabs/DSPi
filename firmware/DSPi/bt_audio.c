@@ -71,15 +71,22 @@ static struct {
 typedef struct {
     BtPlay   play;
     uint32_t win_us, cpu_us;       // decode, delivery and servo tick time in the current second
-    uint32_t waits, inline_dec;    // deliveries that waited for decode, and those that had to decode
+    uint16_t waits, inline_dec;    // deliveries that waited for decode, and those that had to decode
     uint16_t cpu_permille, worst_dec_us, worst_deliver_us;
     int16_t  peak, peak_shown;     // output peak (PCM16) this second and the last
+    uint16_t gap_us;               // a pull gap past this goes to pull_gap(); 0 while the lock handshake prefills
+    uint32_t pull_us;              // the last pull
+    uint32_t drain_us;             // when the audio the handshake's drain discarded would have played out
 } BtSel;
 #define BT_SEL_RING_OFF ((sizeof(BtSel) + 7u) & ~7u)
+// The ring size is what the headroom runs measured; a field that grows the span costs a frame on RP2040.
+_Static_assert(BT_SEL_RING_OFF == ((sizeof(BtPlay) + 32u + 7u) & ~7u), "BtSel grew past its padding");
 _Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_LEASE_OFF, "Bluetooth playout fits the arena");
 
 #define DECODE_SLICE_US 60u        // no further step past this, judged by the last: keeps slices under 100 us
 #define DECODE_START    32u        // stage room (samples) that starts a slice: fewer, longer slices
+#define BT_PREFILL_MAX_US 500000u   // a handshake prefill still open past this ends anyway
+#define BT_SETTLE_US      400000u   // a flash restart fills past the phone's catch-up (~200 ms) and a long gap
 
 // Bond record (radio record bonds[]): address, key, key type, sequence (0: empty slot), volume.
 enum { B_ADDR = 0, B_KEY = 6, B_TYPE = 22, B_SEQ = 23, B_VOL = 25 };
@@ -89,6 +96,44 @@ static BtSel     *s_sel;      // the playout, NULL unless Bluetooth is the input
 static RadioBoot *s_rb;
 static uint8_t    s_cfg;
 static uint16_t   s_starts;   // stream starts already followed
+static uint32_t   s_skip_seen;   // slot 0's skipped frames as skip_trueup() last saw them
+static int32_t    s_ahead;       // samples pull_gap() dropped that no skip has matched yet
+static bool       s_armed;       // a lock handshake finished on this stream: only then is a stop or skip owed
+static uint8_t    s_settle;      // after bt_audio_flash_restart(): 1 waits for a packet, 2 times the settle, 3 settled
+static uint32_t   s_settle_us, s_settle_depth;   // when the settle ends (or ended), and the depth it withholds
+static uint32_t   s_rs_us, s_rs_pushed, s_rs_ovf, s_rs_trim;   // at the restart: time, frames in, drop counts
+static int32_t    s_rs_q;        // samples queued at the restart and in slot 0's ring
+
+#ifdef DSPI_RADIO_BENCH
+// DIAG.BT_HEADROOM wValue 2: the last BT_TRACE_N playout moves (layout in pages/diag.def).
+#define BT_TRACE_N 8u
+typedef struct {
+    uint8_t  path, seq;      // 1 pull gap at a pull, 2 at a push, 3 handshake, 4 outputs' skip settled, 5 flash restart
+    uint16_t fill_a, fill_b; // gap: cover us; handshake: fill before the drain, prefilled; skip: skipped, estimated;
+                             // restart: queued and ring at the restart, ring prefilled
+    uint16_t pad;
+    uint32_t us;             // gap length, or drain to start
+    int32_t  moved;          // samples moved (> 0 dropped)
+} BtTraceEv;
+static BtTraceEv s_trace[BT_TRACE_N];
+static uint32_t  s_trace_n;
+static uint16_t  s_drain_fill;
+static void bt_trace(uint8_t path, uint32_t us, uint32_t a, uint32_t b, int32_t moved) {
+    BtTraceEv *e = &s_trace[s_trace_n % BT_TRACE_N];
+    e->path = path;
+    e->seq = (uint8_t)s_trace_n++;
+    e->fill_a = (uint16_t)(a > 0xFFFFu ? 0xFFFFu : a);
+    e->fill_b = (uint16_t)(b > 0xFFFFu ? 0xFFFFu : b);
+    e->pad = 0;
+    e->us = us;
+    e->moved = moved;
+}
+#define BT_TRACE(...) bt_trace(__VA_ARGS__)
+#define BT_HR(x) x
+#else
+#define BT_TRACE(...) ((void)0)
+#define BT_HR(x)
+#endif
 volatile bool     bt_audio_live;
 volatile bool     bt_audio_on_input;
 volatile uint16_t bt_audio_cpu_q8;
@@ -184,11 +229,39 @@ static void sync_stream(BtSel *s) {
     if (h && h->av.state == BT_AV_STREAMING) {
         if (h->ms.starts != s_starts) {
             s_starts = h->ms.starts;
+            s_armed = false;
+            s_settle = 0;
             bt_play_start(p, rate_of(h->av.sbc), spf_of(h->av.sbc), time_us_32());
         }
     } else if (p->state != BT_PLAY_IDLE && !p->ending) {
+        s_armed = false;
         bt_play_end(p);
     }
+}
+
+// What the output ring held at the last pull, on average: its target and half a block, the part of a
+// pull gap the outputs still played.
+static uint32_t ring_cover_us(void) {
+    uint32_t fs = audio_state.freq ? audio_state.freq : 48000u;
+    return (uint32_t)((uint64_t)(output_ring_target_frames + output_ring_block_cap / 2u) * 1000000u / fs);
+}
+
+static void gap_limit(BtSel *s) { s->gap_us = (uint16_t)(ring_cover_us() + BT_PLAY_PAUSE_MARGIN_US); }
+
+// The pull stopped (flash write, reset) while the stream ran: what the outputs could not cover is time
+// the playout missed. Only a running playout has a pull time to measure from (FILL to RUN is a pull).
+static RADIO_COLD void pull_gap(BtSel *s, uint32_t now, bool at_push) {
+    BtPlay *p = &s->play;
+    (void)at_push;
+    if (!s->gap_us) return;   // the handshake's prefill: bt_audio_prefill_end() settles it
+    gap_limit(s);
+    if (!s_armed || p->state != BT_PLAY_RUN || p->ending) return;
+    uint32_t cover = ring_cover_us(), missed = bt_play_missed(now - s->pull_us, cover, p->rate);
+    if (!missed) return;
+    bt_play_pause(p, (int32_t)missed);
+    s_ahead += (int32_t)missed;   // an estimate: skip_trueup() settles it against the outputs' skip
+    BT_TRACE(at_push ? 2u : 1u, now - s->pull_us, cover, 0u, (int32_t)missed);
+    s->pull_us = now - cover;   // a backlog push applied it: the pull that follows owes only the rest
 }
 
 static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
@@ -197,9 +270,140 @@ static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
     if (!s || injecting(s)) return;
     sync_stream(s);
     BTP(uint32_t btp_t = time_us_32();)
-    bt_play_push(&s->play, f, flen, cnt, time_us_32());
+    uint32_t now = time_us_32();
+    if (now - s->pull_us >= s->gap_us) pull_gap(s, now, true);   // the backlog of a pause can land before its first pull
+    bt_play_push(&s->play, f, flen, cnt, now);
     BTP(btp_add(BTP_STORE, time_us_32() - btp_t);)
     refresh_live();
+}
+
+static uint32_t slot0_fill(void) {
+    uint32_t f;
+    return get_slot_consumer_fill_frames(0, &f) ? f : output_ring_target_frames;
+}
+
+static uint32_t frames_us(uint32_t frames) {
+    uint32_t fs = audio_state.freq ? audio_state.freq : 48000u;
+    return (uint32_t)((uint64_t)frames * 1000000u / fs);
+}
+
+// The outputs' underrun recovery skipped every slot past the time they played without audio
+// (audio_pipeline.c output_rings_pre_give()). That time is the playout's to drop, less what pull_gap()
+// dropped on its estimate, which waits for the skip; the difference moves the playout, either way.
+static void skip_trueup(BtSel *s) {
+    uint32_t c = slot_skipped_frames(0);
+    if (c == s_skip_seen) return;
+    int32_t skip = (int32_t)(c - s_skip_seen), ahead = s_ahead, d = skip - ahead;
+    s_skip_seen = c;
+    s_ahead = 0;
+    BtPlay *p = &s->play;
+    // The first pull of a stream skips the dry spell before it (counted even fresh): nothing played yet.
+    if (!s_armed || skip < 0 || !d || p->ending || (p->state != BT_PLAY_RUN && p->state != BT_PLAY_UNDER)) return;
+    bt_play_pause(p, d);
+    BT_TRACE(4u, 0u, (uint32_t)skip, ahead > 0 ? (uint32_t)ahead : 0u, d);
+}
+
+// What the queue and slot 0's ring would hold at t had the playout played on through the restart.
+static int32_t restart_keep(const BtPlay *p, uint32_t t) {
+    int64_t k = (int64_t)s_rs_q + (int64_t)(p->st.pushed - s_rs_pushed) * p->spf - (int64_t)(uint32_t)(t - s_rs_us) * p->rate / 1000000;
+    return k < 0 ? 0 : k > INT32_MAX / 2 ? INT32_MAX / 2 : (int32_t)k;
+}
+
+// Before the lock handshake drains the outputs: the audio in slot 0's ring is about to go, and the
+// prefill after it is silence. drain_us is when that audio would have finished playing.
+void bt_audio_prefill_begin(void) {
+    BtSel *s = s_sel;
+    if (!s || !s->gap_us) return;
+    skip_trueup(s);
+    bool owed = s_armed;
+    s_armed = false;
+    if (!owed || (s->play.state != BT_PLAY_RUN && s->play.state != BT_PLAY_UNDER) || s->play.ending) return;
+    bt_play_hold(&s->play);   // the queue grows while the prefill holds it, before prefill_end() moves it
+    uint32_t f = slot0_fill();
+    s->drain_us = time_us_32() + frames_us(f);
+    s->gap_us = 0;
+    BT_HR(s_drain_fill = (uint16_t)f;)
+}
+
+// Prefilled, before the outputs start: the audio resumes after the prefill's silence where the time
+// says, so the playout moves by the difference (exact, one fade-in). A second drain keeps the first's.
+void bt_audio_prefill_end(void) {
+    BtSel *s = s_sel;
+    if (!s) return;
+    s_skip_seen = slot_skipped_frames(0);   // the outputs were stopped: nothing skipped is owed
+    s_ahead = 0;
+    s_armed = s->play.state == BT_PLAY_RUN || s->play.state == BT_PLAY_UNDER;
+    if (s->gap_us) return;
+    BtPlay *p = &s->play;
+    uint32_t now = time_us_32();
+    uint32_t f = slot0_fill();
+    int64_t d = (int64_t)(int32_t)(now - s->drain_us) * (int64_t)p->rate / 1000000 + (int64_t)f;
+    if (s_settle == 3) {   // after a flash restart: the latency before it, from what came in since
+        int64_t q = bt_play_fill_samples(p);
+        d = q + f - restart_keep(p, now);
+        if (d > q - (int64_t)p->pkt) d = q > (int64_t)p->pkt ? q - (int64_t)p->pkt : 0;   // the phone lost some: keep a packet
+        int64_t room = (int64_t)BT_PLAY_STG - bt_play_stage_count(p);
+        if (d < -room) d = -room;   // more than the stage takes in silence: a shorter latency instead
+        s_settle = 0;
+        BT_TRACE(5u, now - s_rs_us, (uint32_t)s_rs_q, f, (int32_t)d);
+    } else {
+        if (d > INT32_MAX / 2) d = INT32_MAX / 2;
+        BT_TRACE(3u, now - s->drain_us, s_drain_fill, f, (int32_t)d);
+    }
+    bt_play_pause(p, (int32_t)d);
+    s->pull_us = now;
+    gap_limit(s);
+}
+
+// Before a flash write's blackout: audio is not expected across it, so the playout drops what it holds
+// and fills again as at a stream start, after the phone's backlog has landed (play_poll()).
+void bt_audio_flash_restart(void) {
+    BtSel *s = s_sel;
+    if (!s) return;
+    BtPlay *p = &s->play;
+    s_armed = false;
+    s_ahead = 0;
+    gap_limit(s);   // a handshake cut short by the flash write leaves nothing to settle
+    if (p->state == BT_PLAY_IDLE || p->ending) return;
+    if (!s_settle) {   // a second write inside the settle keeps the first's anchor
+        s_rs_us = time_us_32();
+        s_rs_q = p->state == BT_PLAY_RUN ? (int32_t)(bt_play_fill_samples(p) + slot0_fill()) : 0;
+        s_rs_pushed = p->st.pushed;
+        s_rs_ovf = p->st.overflow;
+        s_rs_trim = p->st.trimmed;
+        s_settle_depth = p->depth;
+    }
+    bt_play_restart(p);
+    p->depth = 0;   // not ready until the settle gives it back
+    s_settle = 1;
+    refresh_live();
+}
+
+// The settle: BT_SETTLE_US of arrivals from the first packet after the restart, then the queue playing
+// on would hold, held until the handshake's bt_audio_prefill_end() settles the rest. What the fill
+// dropped meanwhile was the restart's to discard.
+static void settle_poll(BtSel *s, uint32_t t) {
+    BtPlay *p = &s->play;
+    if (s_settle == 3) return;   // bt_audio_prefill_end() finishes it
+    if (p->state != BT_PLAY_FILL) {
+        s_settle = 0;
+        return;
+    }
+    if (p->depth) {   // a larger packet set the levels again: withhold the new depth instead
+        s_settle_depth = p->depth;
+        p->depth = 0;
+    }
+    if (s_settle == 1 && p->frames) {
+        s_settle = 2;
+        s_settle_us = t + BT_SETTLE_US;
+    } else if (s_settle == 2 && (int32_t)(t - s_settle_us) >= 0) {
+        p->st.overflow = s_rs_ovf;
+        p->st.trimmed = s_rs_trim;
+        bt_play_settled(p, s_settle_depth, restart_keep(p, t));
+        s->gap_us = 0;   // held, as in a handshake's prefill: the pulls before the handshake take silence
+        s->drain_us = t;
+        s_settle = 3;
+    }
 }
 
 static void lease_take(void) {
@@ -292,6 +496,12 @@ static void play_poll(BtSel *s) {
     BtPlay *p = &s->play;
     sync_stream(s);
     uint32_t t = time_us_32();
+    if (s_settle) settle_poll(s, t);
+    if (s->gap_us) {   // before the window closes: a skip the outputs made belongs to the window that saw it
+        gap_limit(s);   // the output latency can change under a running stream
+        skip_trueup(s);
+    }
+    else if ((int32_t)(t - s->drain_us) > (int32_t)BT_PREFILL_MAX_US) bt_audio_prefill_end();   // a handshake that never finished
     bt_play_tick(p, t);
     if (t - s->win_us >= 1000000u) {
         s->cpu_permille = (uint16_t)(s->cpu_us / ((t - s->win_us) / 1000u));
@@ -306,7 +516,7 @@ static void play_poll(BtSel *s) {
 }
 
 // Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window
-// clock, which may then close one pass later).
+// clock, which may then close one pass later, and the pause threshold, refreshed each window).
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -349,9 +559,16 @@ void bt_audio_select(void) {
 #ifdef DSPI_RADIO_BENCH
     memset(&s_inj, 0, sizeof s_inj);
     memset(&s_dec, 0, sizeof s_dec);
+    memset(&bt_headroom, 0, sizeof bt_headroom);
+    bt_headroom_clear();
 #endif
     bt_play_init(&s->play, (uint8_t *)s + BT_SEL_RING_OFF, BT_LEASE_OFF - BT_SEL_RING_OFF);
     s->win_us = time_us_32();
+    gap_limit(s);
+    s_skip_seen = slot_skipped_frames(0);
+    s_ahead = 0;
+    s_armed = false;
+    s_settle = 0;
     s_sel = s;
     bt_audio_on_input = true;
     s_starts = s_bt ? (uint16_t)(s_bt->host.ms.starts - 1u) : 0u;   // a stream already running starts now
@@ -403,6 +620,12 @@ static void RADIO_HOT_RAM(decode_ahead)(BtSel *s) {
 // Any pull bt_play_take() declines: underrun, fade, cut, state change or inline decode (flash).
 static RADIO_COLD int16_t pull_slow(BtSel *s, uint32_t n, uint32_t t0, int16_t pk) {
     int16_t l[48], r[48];
+    if (!s->gap_us) {   // the handshake's prefill is silence: the audio resumes at its own time after it
+        memset(buf_l, 0, n * sizeof buf_l[0]);
+        memset(buf_r, 0, n * sizeof buf_r[0]);
+        return pk;
+    }
+    if (t0 - s->pull_us > s->gap_us) pull_gap(s, t0, false);
     BTP(bt_prof.dec_inline = true;)
     for (uint32_t done = 0; done < n;) {
         uint32_t k = n - done < 48u ? n - done : 48u;
@@ -446,7 +669,8 @@ static void RADIO_HOT_RAM(deliver_pull)(BtSel *s) {
     }
     uint32_t t0 = time_us_32();
     int16_t pk = s->peak;
-    int32_t rd = bt_play_take(&s->play, n);
+    // A gap past the output ring's cover takes the slow path, which hands the pause to the playout.
+    int32_t rd = t0 - s->pull_us >= s->gap_us ? -1 : bt_play_take(&s->play, n);
     if (rd < 0) {
         pk = pull_slow(s, n, t0, pk);
     } else {   // the preamp is read once a pull, as the S/PDIF poll does
@@ -457,6 +681,7 @@ static void RADIO_HOT_RAM(deliver_pull)(BtSel *s) {
 #endif
     }
     s->peak = pk;
+    s->pull_us = t0;
     uint32_t dt = time_us_32() - t0;
     BTP(btp_add(BTP_PULL, dt);)
     s->cpu_us += dt;
@@ -557,6 +782,57 @@ void bt_audio_inject_get(uint8_t out[16]) {
     memcpy(out + 4, &j->stall_ms, 2);
     memcpy(out + 8, &j->sent, 4);
     memcpy(out + 12, &j->dur_ns, 4);
+}
+
+// Little-endian; layout in pages/diag.def (BT_HEADROOM). Levels are read live, the rest since the clear.
+void bt_audio_headroom_get(uint8_t out[BT_HEADROOM_LEN], uint16_t page) {
+    memset(out, 0, BT_HEADROOM_LEN);
+    const BtHeadroom *h = &bt_headroom;
+    const BtSel *s = s_sel;
+    const BtPlay *p = s ? &s->play : NULL;
+    uint16_t spf = p && p->spf ? p->spf : 128u;
+    uint32_t rate = p && p->rate ? p->rate : 44100u;
+    out[0] = (uint8_t)((p ? 1u : 0u) | (p && p->state == BT_PLAY_RUN ? 2u : 0u) | (h->settled ? 4u : 0u) |
+                       (p && p->ref_n >= 3u ? 8u : 0u));
+    out[1] = BT_HR_BINS;
+    memcpy(out + 2, &spf, 2);
+    memcpy(out + 4, &rate, 4);
+    if (page == 2) {   // the last playout moves, oldest first
+        uint32_t n = s_trace_n < BT_TRACE_N ? s_trace_n : BT_TRACE_N;
+        memcpy(out + 8, &s_trace_n, 4);
+        for (uint32_t i = 0; i < n; i++) memcpy(out + 16 + 16 * i, &s_trace[(s_trace_n - n + i) % BT_TRACE_N], 16);
+        return;
+    }
+    if (page) {   // the candidate rooms
+        memcpy(out + 8, h->cuts_r, sizeof h->cuts_r);
+        memcpy(out + 92, h->cut_smp_r, sizeof h->cut_smp_r);
+        return;
+    }
+    int16_t ppm = p ? (int16_t)(p->ppm * 100.0f) : 0;
+    int32_t ref = p && p->ref_n >= 3u ? (int32_t)(p->ref_ms * (float)rate / 1000.0f) - (int32_t)p->top : INT32_MIN;
+    int32_t now = p ? (int32_t)(bt_play_fill_samples(p) > p->skip ? bt_play_fill_samples(p) - p->skip : 0u) - (int32_t)p->top : 0;
+    const uint32_t a[16] = {
+        h->secs, h->windows, (uint32_t)h->max_hi, h->max_hi == INT32_MIN ? 0xFFFFFFFFu : h->secs - h->max_hi_at,
+        (uint32_t)(uint16_t)h->max_hi_ppm | (uint32_t)(uint16_t)ppm << 16, (uint32_t)h->max_hi_lost, (uint32_t)h->max_lo,
+        h->drops, h->cuts, h->cut_smp, h->unders, p ? p->top : 0u, p ? p->top + BT_PLAY_TOP_ROOM * spf : 0u,
+        p ? bt_play_capacity_frames(p, p->flen ? p->flen : 119u) : 0u, (uint32_t)ref, (uint32_t)h->lost
+    };
+    memcpy(out + 8, a, sizeof a);
+    for (unsigned i = 0; i < BT_HR_BINS; i++) {
+        memcpy(out + 72 + 2 * i, &h->hist_hi[i], 2);
+        memcpy(out + 154 + 2 * i, &h->hist_lo[i], 2);
+    }
+    memcpy(out + 236, &now, 4);
+    memcpy(out + 240, &h->pauses, 4);
+    memcpy(out + 244, &h->pause_smp, 4);
+}
+_Static_assert(sizeof(BtTraceEv) == 16u && 16u + 16u * BT_TRACE_N <= BT_HEADROOM_LEN, "DIAG.BT_HEADROOM trace page");
+_Static_assert(72 + 4 * BT_HR_BINS + 12 <= BT_HEADROOM_LEN && 92 + 4 * BT_HR_BINS == BT_HEADROOM_LEN, "DIAG.BT_HEADROOM layout");
+
+void bt_audio_headroom_clear(void) {
+    bt_headroom_clear();
+    memset(s_trace, 0, sizeof s_trace);
+    s_trace_n = 0;
 }
 #endif
 

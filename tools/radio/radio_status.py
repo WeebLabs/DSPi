@@ -30,6 +30,7 @@ DIAG_BUS_PAUSE, DIAG_UPLOAD_VERIFY, DIAG_BT_SNOOP, DIAG_USB_HEALTH = 0xF070, 0xF
 DIAG_USB_EP0_STATE = 0xF07D
 DIAG_BT_INJECT = 0xF07E
 DIAG_BT_PROF = 0xF07F
+DIAG_BT_HEADROOM = 0xF080
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
@@ -1192,6 +1193,108 @@ BT_PROF_PAGE = 24           # buckets per DIAG.BT_PROF reply
 BT_PROF_PROBE_CYCLES = 40   # estimated cost of one timed interval (two timer reads and the bucket update)
 
 
+def cmd_bt_headroom(dev, clear):
+    """Bench Bluetooth playout headroom (DIAG.BT_HEADROOM): print, then clear if asked."""
+    pages = [bytes(dev.pget(DIAG_BT_HEADROOM, addr=i, length=256)) for i in (0, 1)]
+    print(fmt_bt_headroom(*pages))
+    try:   # the move trace page; firmware older than BT_HEADROOM_PAGES 3 refuses it
+        print(fmt_bt_moves(bytes(dev.pget(DIAG_BT_HEADROOM, addr=BT_HEADROOM_PAGES - 1, length=256))))
+    except Exception as e:   # noqa: BLE001
+        print(f"moves      not available ({e})")
+    if clear:
+        dev.pset(DIAG_BT_HEADROOM)
+        print("cleared")
+    return 0
+
+
+BT_HEADROOM_PAGES = 3   # firmware bt_audio.h; tools/radio_test/run.sh checks they agree
+BT_MOVE_PATHS = {1: "pull gap at a pull", 2: "pull gap at a push", 3: "handshake", 4: "outputs' skip settled", 5: "flash restart"}
+
+
+def fmt_bt_moves(r):
+    """DIAG.BT_HEADROOM page 2: the last playout moves, oldest first. Moved samples > 0 were dropped."""
+    _, _, _, rate = struct.unpack_from("<BBHI", r, 0)
+    total = struct.unpack_from("<I", r, 8)[0]
+    ms = lambda v: v * 1000.0 / rate   # noqa: E731
+    out = [f"moves      last {min(total, 8)} of {total} since the clear (oldest first):"]
+    for i in range(min(total, 8)):
+        path, seq, a, b, _, us, moved = struct.unpack_from("<BBHHHIi", r, 16 + 16 * i)
+        what = BT_MOVE_PATHS.get(path, f"path {path}")
+        if path == 3:
+            extra = f"drain to start {us / 1000:.2f} ms, slot 0 fill before the drain {a} fr, prefilled {b} fr"
+        elif path in (1, 2):
+            extra = f"gap {us / 1000:.2f} ms, cover {a / 1000:.2f} ms (an estimate the skip settles)"
+        else:
+            extra = f"outputs skipped {a} fr, gap estimates had dropped {b} smp"
+        out.append(f"    #{seq:3d} {what:22s} moved {moved:+6d} smp ({ms(moved):+.2f} ms); {extra}")
+    return "\n".join(out)
+
+
+def hr_room(hist, share):
+    """Smallest bin (frames of room) holding share of the windows, or None with no windows."""
+    total, run = sum(hist), 0
+    for b, n in enumerate(hist):
+        run += n
+        if total and run >= share * total:
+            return b
+    return None
+
+
+def fmt_bt_headroom(r, r1):
+    """Both pages of DIAG.BT_HEADROOM as text. Levels are relative to top, the fill a cut leaves."""
+    flags, bins, spf, rate = struct.unpack_from("<BBHI", r, 0)
+    secs, wins, hi, hi_ago, hi_ppm, ppm, hi_lost, lo = struct.unpack_from("<IIiIhhii", r, 8)
+    drops, cuts, cut_smp, unders, top, cut_at, capf, _, ref, lost = struct.unpack_from("<6IHHii", r, 36)
+    hist_hi = struct.unpack_from(f"<{bins}H", r, 72)
+    hist_lo = struct.unpack_from(f"<{bins}H", r, 72 + 2 * bins)
+    now, pauses, pause_smp = struct.unpack_from("<iII", r, 72 + 4 * bins)
+    cuts_r = struct.unpack_from(f"<{bins}H", r1, 8)
+    smp_r = struct.unpack_from(f"<{bins}I", r1, 92)
+    fms = spf * 1000.0 / rate
+    ms = lambda v: v * 1000.0 / rate   # noqa: E731
+    none = -(1 << 31)
+    state = [n for b, n in ((1, "Bluetooth selected"), (2, "running"), (4, "settled"), (8, "reference taken"))
+             if flags & b] or ["Bluetooth not selected"]
+    out = [f"state      {', '.join(state)}; {rate} Hz, {spf} samples a frame ({fms:.2f} ms)"]
+    if flags & 1:
+        room = capf - top / spf
+        out.append(f"levels     top {top} samples ({ms(top):.1f} ms), cut at top + {(cut_at - top) / spf:.0f} frames, ring "
+                   f"{capf} frames: {room:.1f} frames ({room * fms:.1f} ms) above top")
+        out.append(f"           reference {'not taken' if ref == none else f'{ms(ref):+.1f} ms'} from top, "
+                   f"queued now {ms(now):+.1f} ms, {ms(lost):.1f} ms added back since it last started running")
+    out.append(f"windows    {wins} counted of {secs} closed since the clear (1 s each; only while running and settled)")
+    if hi == none:
+        out.append("highest    none yet")
+    else:
+        out.append(f"highest    {ms(hi):+.1f} ms ({hi / spf:+.2f} frames) above top, {hi_ago} s ago; trim then "
+                   f"{hi_ppm / 100:+.2f} ppm (now {ppm / 100:+.2f}); {ms(hi_lost):.1f} ms of it added back")
+    if lo != none:
+        out.append(f"deepest    {ms(lo):.1f} ms ({lo / spf:.2f} frames) below top, real fill")
+    out.append(f"removed    {drops} overflow drops, {cuts} cuts ({ms(cut_smp):.1f} ms), {unders} underruns, "
+               f"{pauses} pull pauses and handshake moves ({ms(pause_smp):.1f} ms)")
+    for name, hist in (("above top", hist_hi), ("below top", hist_lo)):
+        out.append(f"{name}  windows by the whole frames their extreme reached (bin {bins - 1} is {bins - 1} and over):")
+        last = max((b for b, n in enumerate(hist) if n), default=-1)
+        for b in range(last + 1):
+            if hist[b]:
+                out.append(f"    {b:2d} fr {b * fms:6.1f} ms  {hist[b]:6d}  {100.0 * hist[b] / max(1, sum(hist)):6.2f} %")
+    need = []
+    for share in (1.0, 0.999, 0.99):
+        b = hr_room(hist_hi, share)
+        need.append("-" if b is None else f">= {b} fr" if b == bins - 1 else f"{b} fr ({b * fms:.1f} ms)")
+    out.append(f"room       above top holding 100 %: {need[0]}, 99.9 %: {need[1]}, 99 %: {need[2]} of windows")
+    out.append("cut at     cuts a playout would make if it cut back to top only past r frames (each run is "
+               "the real one's input, so the servo did what it did here):")
+    for b in range(bins):
+        if cuts_r[b] or b in (0, 2) or (b and cuts_r[b - 1]):
+            out.append(f"    r {b:2d} fr {b * fms:6.1f} ms  {cuts_r[b]:6d} cuts  {ms(smp_r[b]):8.1f} ms cut")
+    last = max((b for b in range(bins) if cuts_r[b]), default=-1)   # not monotonic: an earlier cut can spare a later one
+    first = last + 1 if last + 1 < bins else None
+    out.append(f"           smallest r with no cut: {'over ' + str(bins - 1) if first is None else str(first)} frames"
+               + ("" if first is None else f" ({first * fms:.1f} ms); the ring then needs top + r + one packet"))
+    return "\n".join(out)
+
+
 def cmd_bt_prof(dev, seconds):
     """Bench core 0 time split of Bluetooth playback (DIAG.BT_PROF): clear, wait, read, print."""
     dev.pset(DIAG_BT_PROF)
@@ -1338,6 +1441,9 @@ def main(argv=None):
     ap.add_argument("--bt-prof", nargs="?", const=10.0, type=float, metavar="SECONDS",
                     help="bench (DSPI_BT_PROF builds): clear the Bluetooth core 0 time split, wait SECONDS "
                          "(default 10), then print it")
+    ap.add_argument("--bt-headroom", nargs="?", const="", choices=["", "clear"],
+                    help="bench: Bluetooth playout headroom above the line (drops and cuts added back), per-window "
+                         "histograms and the cuts each candidate room would have made; clear restarts them after printing")
     ap.add_argument("--path-prof", nargs="?", const=-1, type=int, metavar="MODE",
                     help="bench: large-frame and AES step split; MODE sets the A/B switches and clears "
                          "(16 also reads the power-save mode and btc_mode)")
@@ -1360,6 +1466,7 @@ def main(argv=None):
                     [DIAG_USB_HEALTH] if a.usb else [DIAG_POLL_PEAKS] if a.poll_peaks else
                     [DIAG_NET_RENEW] if a.renew else [DIAG_BT_INJECT] if a.bt_inject is not None else
                     [DIAG_BT_PROF] if a.bt_prof is not None else
+                    [DIAG_BT_HEADROOM] if a.bt_headroom is not None else
                     [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
         if a.usb:
             return cmd_usb(dev)
@@ -1371,6 +1478,8 @@ def main(argv=None):
             return cmd_bt_inject(dev, a.bt_inject or None)
         if a.bt_prof is not None:
             return cmd_bt_prof(dev, a.bt_prof)
+        if a.bt_headroom is not None:
+            return cmd_bt_headroom(dev, a.bt_headroom == "clear")
         if a.path_prof is not None or a.btc_mode is not None:
             m = None if a.path_prof is None or a.path_prof < 0 else a.path_prof
             return cmd_path_prof(dev, m, a.btc_mode)

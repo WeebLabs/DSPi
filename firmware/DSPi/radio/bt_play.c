@@ -18,6 +18,57 @@
 
 static uint32_t ms_to_smp(const BtPlay *p, uint32_t ms) { return (uint32_t)((uint64_t)ms * p->rate / 1000u); }
 
+#ifdef DSPI_RADIO_BENCH
+BtHeadroom bt_headroom;
+#define HR(...) __VA_ARGS__
+
+void bt_headroom_clear(void) {
+    BtHeadroom *h = &bt_headroom;
+    h->win_any = false;
+    h->max_hi = h->max_lo = INT32_MIN;
+    h->max_hi_lost = 0;
+    h->max_hi_ppm = 0;
+    h->secs = h->max_hi_at = h->windows = h->drops = h->cuts = h->cut_smp = h->unders = 0;
+    h->pauses = h->pause_smp = 0;
+    memset(h->hist_hi, 0, sizeof h->hist_hi);
+    memset(h->hist_lo, 0, sizeof h->hist_lo);
+    memset(h->cuts_r, 0, sizeof h->cuts_r);
+    memset(h->cut_smp_r, 0, sizeof h->cut_smp_r);
+}
+
+// Running again: the queue was emptied or refilled, so nothing removed before still counts.
+// After a fill or refill (fresh) the windows wait until the servo has its reference again.
+static void hr_run(bool fresh) {
+    bt_headroom.lost = 0;
+    memset(bt_headroom.lost_r, 0, sizeof bt_headroom.lost_r);
+    if (fresh) bt_headroom.settled = false;
+}
+
+static void hr_removed(int32_t d) {
+    bt_headroom.lost += d;
+    for (unsigned r = 0; r < BT_HR_BINS; r++) bt_headroom.lost_r[r] += d;
+}
+
+// Whole frames of room beyond top that would have held v samples.
+static uint32_t hr_bin(int32_t v, uint16_t spf) {
+    uint32_t b = v > 0 ? ((uint32_t)v + spf - 1u) / spf : 0u;
+    return b < BT_HR_BINS - 1u ? b : BT_HR_BINS - 1u;
+}
+
+static void hr_window(const BtPlay *p) {
+    BtHeadroom *h = &bt_headroom;
+    h->secs++;
+    if (p->ref_n >= REF_WINS) h->settled = true;
+    if (!h->win_any) return;
+    h->windows++;
+    h->hist_hi[hr_bin(h->win_hi, p->spf)]++;
+    h->hist_lo[hr_bin(h->win_lo, p->spf)]++;
+    h->win_any = false;
+}
+#else
+#define HR(...)
+#endif
+
 bool bt_play_init(BtPlay *p, uint8_t *ring, uint32_t len) {
     if (len < 16u * (BT_PLAY_FRAME_MAX + 2u)) return false;
     memset(p, 0, sizeof *p);
@@ -158,9 +209,35 @@ static void rebase(BtPlay *p) {   // the playout level moved: measure the refere
     p->win_bad = true;
 }
 
-// Frames whose time already went by in silence are late: the oldest go first.
+void bt_play_restart(BtPlay *p) {
+    if (p->state == BT_PLAY_IDLE || p->ending) return;
+    ring_clear(p);
+    stage_clear(p);
+    p->debt = 0;
+    p->skip = 0;
+    p->cut = false;
+    p->state = BT_PLAY_FILL;
+    p->win_max = 0;
+    p->win_any = false;
+    bt_play_hold(p);   // the latency comes back (bt_audio.c restart_keep()), so the reference stays
+}
+
+void bt_play_settled(BtPlay *p, uint32_t depth, int32_t keep) {
+    p->depth = depth;
+    if (p->state != BT_PLAY_FILL || keep <= (int32_t)p->spf) return;
+    stage_clear(p);
+    uint32_t fill = fill_smp(p);
+    while (p->frames > 1u && fill >= (uint32_t)keep + p->spf / 2u) {
+        drop_oldest(p);
+        fill -= p->spf;
+    }
+    p->state = BT_PLAY_RUN;
+}
+
+// Frames whose time already went by in silence are late: the oldest go first. Running, the debt is
+// zero except inside bt_play_pause().
 static void pay_debt(BtPlay *p) {
-    while (p->state == BT_PLAY_UNDER && p->debt >= (int32_t)p->spf && p->frames) {
+    while ((p->state == BT_PLAY_UNDER || p->state == BT_PLAY_RUN) && p->debt >= (int32_t)p->spf && p->frames) {
         drop_oldest(p);
         p->debt -= (int32_t)p->spf;
         p->st.late++;
@@ -175,6 +252,7 @@ static inline __attribute__((always_inline)) uint32_t queued_smp(const BtPlay *p
 // Trim to top while playing: the stage's next samples fade out in place, the rest of the stage and
 // the oldest frames go, and what is decoded next fades in.
 static RADIO_COLD void do_cut(BtPlay *p) {
+    HR(uint32_t hr_q = queued_smp(p);)
     uint16_t m = bt_play_stage_count(p);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
     for (uint16_t i = 0; i < m; i++) {
@@ -201,12 +279,55 @@ static RADIO_COLD void do_cut(BtPlay *p) {
     p->fade_pos = 0;
     p->cut = false;
     rebase(p);
+    HR(int32_t hr_d = (int32_t)(hr_q - queued_smp(p));   // the silence padding counts against it
+       hr_removed(hr_d);
+       if (bt_headroom.settled) {
+           bt_headroom.cuts++;
+           bt_headroom.cut_smp += (uint32_t)hr_d;
+       })
 }
+
+#ifdef DSPI_RADIO_BENCH
+// Before a push: the real fill's lowest point since the last, as only pulls and cuts move it in between.
+static void hr_lo(const BtPlay *p) {
+    BtHeadroom *h = &bt_headroom;
+    int32_t lo = (int32_t)p->top - (int32_t)queued_smp(p);
+    if (!h->win_any || lo > h->win_lo) h->win_lo = lo;
+    if (lo > h->max_lo) h->max_lo = lo;
+}
+
+// After a push while running: the highest. A cut the push set is still pending, so the queue holds
+// the excess. Each room-r playout cuts back to top when it passes r frames, as the real one does at 2.
+static void hr_hi(const BtPlay *p) {
+    BtHeadroom *h = &bt_headroom;
+    int32_t q = (int32_t)queued_smp(p) - (int32_t)p->top;
+    for (unsigned r = 0; r < BT_HR_BINS; r++) {
+        int32_t v = q + h->lost_r[r];
+        if (v <= (int32_t)(r * p->spf)) continue;
+        h->lost_r[r] -= v;
+        if (!h->settled) continue;
+        h->cuts_r[r]++;
+        h->cut_smp_r[r] += (uint32_t)v;
+    }
+    if (!h->settled) return;
+    int32_t hi = q + h->lost;
+    if (!h->win_any || hi > h->win_hi) h->win_hi = hi;
+    h->win_any = true;
+    if (hi > h->max_hi) {
+        h->max_hi = hi;
+        h->max_hi_lost = h->lost;
+        h->max_hi_ppm = (int16_t)(p->ppm * 100.0f);
+        h->max_hi_at = h->secs;
+    }
+}
+#endif
 
 void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint32_t now_us) {
     (void)now_us;
     if (p->state == BT_PLAY_IDLE || p->ending || !flen || flen > BT_PLAY_FRAME_MAX || !cnt) return;
     if (!p->flen || (uint32_t)cnt * p->spf > p->pkt) set_levels(p, flen, cnt);
+    HR(bool hr_run_now = p->state == BT_PLAY_RUN;
+       if (hr_run_now && bt_headroom.settled) hr_lo(p);)
     for (uint8_t i = 0; i < cnt; i++, f += flen) {
         p->st.pushed++;
         while (!ring_put(p, f, flen)) {
@@ -214,6 +335,10 @@ void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint3
             if (p->state != BT_PLAY_RUN) stage_clear(p);   // nothing plays yet: no splice onto older audio
             drop_oldest(p);
             p->st.overflow++;
+            HR(if (hr_run_now) {
+                hr_removed(p->spf);
+                bt_headroom.drops += bt_headroom.settled;
+            })
             p->win_bad = true;
             if (p->state == BT_PLAY_RUN) p->cut = true;   // done at the next decode step or pull
         }
@@ -236,7 +361,74 @@ void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint3
         p->win_any = true;
         uint16_t fr = (uint16_t)(q / p->spf);
         if (fr > p->st.fill_max) p->st.fill_max = fr;
+        HR(hr_hi(p);)
     }
+}
+
+// Fades in the stage's samples from k on (the first k are silence, or none): in place, then decoding.
+static void stage_fade_in(BtPlay *p, uint16_t k) {
+    uint16_t m = (uint16_t)(bt_play_stage_count(p) - k);
+    if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
+    for (uint16_t i = 0; i < m; i++) {
+        int16_t *s = p->stg[(uint16_t)(p->srd + k + i) & (BT_PLAY_STG - 1u)];
+        s[0] = (int16_t)(s[0] * (int32_t)(i + 1u) / (int32_t)BT_PLAY_FADE);
+        s[1] = (int16_t)(s[1] * (int32_t)(i + 1u) / (int32_t)BT_PLAY_FADE);
+    }
+    p->fade_pos = m;
+    p->fade_in = (uint16_t)(BT_PLAY_FADE - m);
+}
+
+void bt_play_hold(BtPlay *p) {
+    p->win_bad = true;
+    if (p->win_skip < SKIP_WINS) p->win_skip = SKIP_WINS;
+}
+
+void bt_play_pause(BtPlay *p, int32_t d) {
+    if (p->ending || !d || (p->state != BT_PLAY_RUN && p->state != BT_PLAY_UNDER)) return;
+    HR(int32_t hr_q = (int32_t)queued_smp(p);
+       bt_headroom.pauses++;)
+    uint16_t st = bt_play_stage_count(p);
+    if (p->state == BT_PLAY_UNDER) {   // already owing: the pause is more of the same time
+        p->debt += d;
+        pay_debt(p);
+    } else if (d < 0 && (uint32_t)-d <= BT_PLAY_STG - st) {   // silence ahead of the stage
+        p->srd = (uint16_t)(p->srd + (uint16_t)d);
+        for (uint16_t i = 0; i < (uint16_t)-d; i++) {
+            int16_t *s = p->stg[(uint16_t)(p->srd + i) & (BT_PLAY_STG - 1u)];
+            s[0] = s[1] = 0;
+        }
+        stage_fade_in(p, (uint16_t)-d);
+    } else if (d < 0) {   // more silence than the stage has room for: owed, as after an underrun
+        stage_clear(p);
+        p->debt = d - (int32_t)(queued_smp(p) - (uint32_t)p->frames * p->spf);
+        p->skip = 0;
+        p->cut = false;
+        p->state = BT_PLAY_UNDER;
+    } else if ((uint32_t)d <= st) {   // inside the stage: the decoder runs on
+        p->srd = (uint16_t)(p->srd + (uint16_t)d);
+        stage_fade_in(p, 0);
+    } else if ((uint32_t)d < queued_smp(p) - (uint32_t)p->frames * p->spf) {   // inside the frame being decoded
+        p->skip += (uint32_t)d - st;
+        p->srd = p->swr;
+        p->fade_in = BT_PLAY_FADE;
+        p->fade_pos = 0;
+    } else {   // the stage and the frame being decoded go, then whole frames as late ones, then a skip
+        p->debt = d - (int32_t)(queued_smp(p) - (uint32_t)p->frames * p->spf);
+        stage_clear(p);
+        p->skip = 0;
+        p->cut = false;
+        pay_debt(p);
+        if (p->debt < (int32_t)p->spf) {
+            p->skip = (uint32_t)p->debt;
+            p->debt = 0;
+        } else {   // audio the backlog has not brought yet: silence until it lands, as after an underrun
+            p->state = BT_PLAY_UNDER;
+        }
+    }
+    bt_play_hold(p);   // the servo keeps its reference and skips the windows the backlog lands in
+    HR(int32_t hr_d = hr_q - (int32_t)queued_smp(p);
+       if (p->state == BT_PLAY_RUN) hr_removed(hr_d);
+       if (hr_d > 0) bt_headroom.pause_smp += (uint32_t)hr_d;)
 }
 
 // ---- decode and pull ----
@@ -260,11 +452,13 @@ static RADIO_COLD void try_resume(BtPlay *p) {
             p->skip = (uint32_t)p->debt;
             p->debt = 0;
             p->state = BT_PLAY_RUN;
+            HR(hr_run(false);)
         }
     }
     if (p->state == BT_PLAY_REFILL && bt_play_fill_samples(p) >= p->depth) {
         p->state = BT_PLAY_RUN;
         rebase(p);
+        HR(hr_run(true);)
     }
     if (p->state == BT_PLAY_RUN && was != BT_PLAY_RUN) {
         p->fade_in = BT_PLAY_FADE;
@@ -403,6 +597,7 @@ static void pull_end(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t out
         p->skip = 0;
         p->debt = -(int32_t)cut;
         if (!p->ending) p->st.under_events++;
+        HR(bt_headroom.unders += !p->ending && bt_headroom.settled;)
         p->state = p->ending ? BT_PLAY_IDLE : BT_PLAY_UNDER;
         p->ending = false;
     }
@@ -424,6 +619,7 @@ void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us
         p->win_t = now_us;
         p->win_max = 0;
         p->win_any = false;
+        HR(hr_run(true);)
     }
     if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) {
         if (p->ending) bt_play_stop(p);
@@ -466,6 +662,7 @@ bool RADIO_HOT_RAM(bt_play_tick_due)(const BtPlay *p, uint32_t now_us) { return 
 bool bt_play_tick(BtPlay *p, uint32_t now_us) {
     if (now_us - p->win_t < WIN_US) return false;
     p->win_t = now_us;
+    HR(hr_window(p);)
     bool playing = (p->state == BT_PLAY_RUN || p->state == BT_PLAY_UNDER) && !p->ending;
     bool ok = playing && p->win_any && !p->win_bad;
     float f = ok ? (float)p->win_max * 1000.0f / (float)p->rate : 0.0f;

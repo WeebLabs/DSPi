@@ -67,6 +67,7 @@ static bool      s_inited;            // flash writes at boot precede wireless_i
 static bool      s_led_on;
 static bool      s_led_pending;       // our gpioout ioctl is in flight
 static uint32_t  s_led_next_us;
+static uint64_t  s_up_since_us;       // 64-bit: radio_boot_uptime_ms() wraps at 71.6 min
 static uint32_t  s_poll_worst_us;
 static uint16_t  s_ops;               // OP_*
 static uint8_t   s_stage;             // STAGE_*
@@ -507,6 +508,7 @@ static RADIO_COLD bool pre_pass(uint32_t t0) {
 
 static RADIO_COLD void boot_pass(uint32_t t0) {
     if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
+    s_up_since_us = time_us_64();
     s_led_on = true;              // the boot's last gpioout lit it
     s_led_next_us = t0 + LED_HALF_PERIOD_US;
 }
@@ -794,6 +796,12 @@ uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n) {
 const WifiScanEntry *wireless_scan_table(void) { return s_scan_hold ? SCAN_TAB : NULL; }
 
 const RadioBoot *wireless_radio(void) { return &s_radio; }
+
+uint32_t wireless_radio_uptime_ms(void) {
+    if (s_radio.state != RADIO_STATE_UP) return 0;
+    uint64_t ms = (time_us_64() - s_up_since_us) / 1000u;
+    return ms > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)ms;
+}
 const NetMdns *wireless_mdns(void) { return &s_mdns; }
 bool wireless_led_on(void) { return s_radio.state == RADIO_STATE_UP && s_led_on; }
 uint32_t wireless_poll_worst_us(void) { return s_poll_worst_us; }

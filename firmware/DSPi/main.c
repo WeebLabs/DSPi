@@ -132,6 +132,7 @@ static bool spdif_prefilling;
 static bool bt_prefilling = false;
 #define BT_PREFILLING        bt_prefilling
 #define BT_PREFILL_CLEAR()   (bt_prefilling = false)
+#define BT_FLASH_RESTART()   (bt_audio_flash_restart(), bt_prefilling = false)
 #define SRC_IS_BT(src)       ((src) == INPUT_SOURCE_BLUETOOTH)
 
 // Flash entry for the RAM-pinned reset path; noinline keeps it out of the RAM callers.
@@ -145,6 +146,7 @@ static void __attribute__((noinline)) bt_input_release(void) {
 #else
 #define BT_PREFILLING        false
 #define BT_PREFILL_CLEAR()   ((void)0)
+#define BT_FLASH_RESTART()   ((void)0)
 #define SRC_IS_BT(src)       false
 #endif
 
@@ -1915,8 +1917,9 @@ static void prepare_flash_write_operation(void) {
         spdif_prefilling = false;
         spdif_suspended_for_flash = true;
     }
-    // Bluetooth has no receiver to stop (its frames wait in the playout); its lock handshake reruns.
-    BT_PREFILL_CLEAR();
+    // Bluetooth has no receiver to stop. Its playout discards what it holds and fills again once the
+    // phone's backlog has landed (bt_audio_flash_restart()); its handshake reruns after that.
+    BT_FLASH_RESTART();
 
     // For I2S: stop before the blackout too.  The ring DMA itself is
     // IRQ-less and would survive, but on resume the accumulated backlog
@@ -2363,6 +2366,7 @@ static void input_service_handshakes(void) {
                 __dmb();
                 rate_change_pending = true;
             }
+            bt_audio_prefill_begin();   // reads slot 0's fill, which the drain discards
             drain_and_disable_outputs();
             bt_audio_seed_servo();   // sys_clk steps while every output clock is stopped
             preset_loading = false;
@@ -2375,6 +2379,7 @@ static void input_service_handshakes(void) {
         }
 
         if (bt_prefilling && slot_fill_at_target(0)) {
+            bt_audio_prefill_end();   // reads the prefilled fill, before the outputs take any
             enable_outputs_in_sync();
             bt_prefilling = false;
             dac_hw_mute_release();   // this flow skips complete_pipeline_reset(), as S/PDIF's does

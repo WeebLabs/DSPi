@@ -60,6 +60,7 @@ void wireless_flash_resume(void);
 
 void wireless_restart(bool verify);
 const RadioBoot *wireless_radio(void);
+uint32_t wireless_radio_uptime_ms(void);   // since the radio last came UP, 0 while not UP
 const struct NetMdns *wireless_mdns(void);   // discovery state (radio/net_mdns.h)
 bool wireless_led_on(void);
 uint32_t wireless_poll_worst_us(void);   // worst wireless_poll() while UP

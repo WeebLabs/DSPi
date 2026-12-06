@@ -452,6 +452,32 @@ static void test_startup(void) {
     CHECK(M.state == MDNS_ON && M.st.probes == 3 && M.st.responses == 2, "ON after the second announcement");
 }
 
+// Switched on or off long after the last timer: the list ioctl goes out at once. The us clock
+// wraps in 71.6 min, so a timer left behind reads as future for half of every wrap.
+static void test_late_switch(void) {
+    setup();
+    net_mdns_config(&M, false, PORT, T);
+    poll_at(T + 1000, false);
+    set_time(T + 0x80000000u + 1000000u);
+    net_mdns_config(&M, true, PORT, T);
+    poll_at(T, false);
+    poll_at(T + 1000, false);
+    CHECK(RB.svc.ioctl_state == RADIO_IOCTL_QUEUED, "late enable: the group join is asked for at once");
+    complete_ioctl(0, 2);
+    poll_at(T + 1000, false);
+    CHECK(M.state == MDNS_PROBE, "late enable: probing");
+
+    bring_up();
+    poll_at(T + 0x90000000u, false);   // about 40 min of quiet
+    net_mdns_config(&M, false, PORT, T);
+    poll_at(T + 1000, false);
+    CHECK(M.state == MDNS_OFF, "late disable: goodbye sent");
+    poll_at(T + 1000, false);
+    CHECK(RB.svc.ioctl_state == RADIO_IOCTL_QUEUED, "late disable: the list clear is asked for at once");
+    complete_ioctl(0, 0);
+    poll_at(T + 1000, false);
+}
+
 static void test_browse(void) {
     bring_up();
     uint16_t r0 = M.st.responses;
@@ -1168,6 +1194,7 @@ int main(int argc, char **argv) {
     long n = argc > 1 ? atol(argv[1]) : 200000;
     test_label();
     test_startup();
+    test_late_switch();
     test_browse();
     test_known_answer();
     test_host_queries();

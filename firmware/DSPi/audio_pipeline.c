@@ -1704,6 +1704,15 @@ bool get_slot_consumer_fill_frames(uint slot, uint32_t *frames) {
     return slot_ring_fill(slot, frames);
 }
 
+#if DSPI_RADIO
+// Flash: read by the Bluetooth playout outside the audio path.
+uint32_t slot_skipped_frames(uint slot) {
+    if (output_types[slot] == OUTPUT_TYPE_I2S) return i2s_instance_ptrs[slot] ? i2s_instance_ptrs[slot]->underrun_frames : 0u;
+    if (output_types[slot] == OUTPUT_TYPE_PWM) return pwm_instance_ptrs[slot] ? pwm_instance_ptrs[slot]->underrun_frames : 0u;
+    return spdif_instance_ptrs[slot] ? spdif_instance_ptrs[slot]->underrun_frames : 0u;
+}
+#endif
+
 bool RADIO_LOOP_RAM(slot_fill_at_target)(uint slot) {
     uint32_t fill;
     return slot_ring_fill(slot, &fill) && fill >= output_ring_target_frames;

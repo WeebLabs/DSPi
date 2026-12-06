@@ -5305,11 +5305,21 @@ void preset_get_dac_hw_mute(DacHwMuteConfig *out) {
     memcpy(out, &dir_cache.dac_hw_mute, sizeof(*out));
 }
 
+// True when the directory sector already holds dir_cache, so writing it would change nothing.
+static bool dir_flash_matches_cache(void) {
+    const PresetDirectory *f = DIR_ADDR;
+    const uint8_t *d = (const uint8_t *)&dir_cache.startup_mode;
+    size_t n = sizeof(PresetDirectory) - offsetof(PresetDirectory, startup_mode);
+    return f->magic == DIR_MAGIC && f->version == DIR_VERSION_CURRENT &&
+           memcmp(&f->startup_mode, d, n) == 0 && f->crc32 == crc32(d, n);
+}
+
+// Every bulk SET carries this section, so an unchanged value must not cost a ~45 ms flash write.
 void preset_defer_dac_hw_mute(const DacHwMuteConfig *cfg) {
     if (!cfg) return;
     dir_ensure();
     memcpy(&dir_cache.dac_hw_mute, cfg, sizeof(dir_cache.dac_hw_mute));
-    dir_flush_deferred = true;
+    dir_flush_deferred = !dir_flash_matches_cache();
 }
 
 bool preset_dir_flush_pending(void) { return dir_flush_deferred; }
@@ -5317,13 +5327,15 @@ bool preset_dir_flush_pending(void) { return dir_flush_deferred; }
 // A restore (load, delete) writes the directory now if its caller holds the
 // stage, else leaves it to preset_dir_flush_service() so the restore itself never waits.
 static void dir_flush_or_defer(void) {
-    if (transient_region_flash_holds()) (void)dir_flush();
+    if (dir_flash_matches_cache()) dir_flush_deferred = false;
+    else if (transient_region_flash_holds()) (void)dir_flush();
     else dir_flush_deferred = true;
 }
 
 // One attempt, like the synchronous setters: a failed write is not retried.
 uint8_t preset_dir_flush_service(void) {
     dir_flush_deferred = false;
+    if (dir_flash_matches_cache()) return PRESET_OK;
     return dir_flush() == 0 ? PRESET_OK : PRESET_ERR_FLASH_WRITE;
 }
 

@@ -94,6 +94,11 @@ else
     "$WORK/radio_boot_test" || status=1
 fi
 
+echo "== DIAG.BT_HEADROOM page count agrees between firmware and radio_status.py"
+fw=$(sed -n 's/^#define BT_HEADROOM_PAGES \([0-9]*\)u.*/\1/p' "$ROOT/firmware/DSPi/bt_audio.h")
+py=$(sed -n 's/^BT_HEADROOM_PAGES = \([0-9]*\).*/\1/p' "$ROOT/tools/radio/radio_status.py")
+if [ -n "$fw" ] && [ "$fw" = "$py" ]; then echo "pass ($fw pages)"; else echo "FAIL: firmware '$fw', tool '$py'"; status=1; fi
+
 echo "== sbc_test (tools/sbc_test/run.sh)"
 "$ROOT/tools/sbc_test/run.sh" "$WORK/sbc" || status=1
 

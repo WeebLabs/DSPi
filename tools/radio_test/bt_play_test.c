@@ -306,11 +306,515 @@ static void ring_fuzz(int rounds) {
 // BtPlay plus the target's ring: RP2040 radio arena 16,384 B, ring 9,808 B (bt_audio.c BT_LEASE_OFF).
 #define MEM_RP2040 (9808u + (uint32_t)sizeof(BtPlay))
 
+static uint32_t hr_bin_ref(int64_t v) {
+    int64_t b = v > 0 ? (v + 127) / 128 : 0;
+    return b < (int64_t)BT_HR_BINS - 1 ? (uint32_t)b : BT_HR_BINS - 1u;
+}
+
+// Headroom meter: surges far past what the RP2040 ring holds, so it overflows, cuts and trims, while the
+// test counts samples in and out itself. The meter's fill must equal that count after every step.
+static void headroom_check(uint32_t seed) {
+    g_rng = seed;
+    BtPlay *p = &g_play;
+    CHECK(PLAY_INIT(p, MEM_RP2040), "init");
+    memset(&bt_headroom, 0, sizeof bt_headroom);
+    bt_headroom_clear();
+    bt_play_start(p, 44100, 128, 0);
+    uint8_t pkt[8 * SBC_TONE_FRAME_LEN];
+    uint32_t ix = 0, t = 0;
+    while (!bt_play_ready(p)) {
+        for (unsigned i = 0; i < 8; i++) memcpy(pkt + i * SBC_TONE_FRAME_LEN, k_sbc_tone[ix++ % SBC_TONE_FRAMES], SBC_TONE_FRAME_LEN);
+        bt_play_push(p, pkt, SBC_TONE_FRAME_LEN, 8, t);
+    }
+    int16_t l[BLOCK], r[BLOCK];
+    int64_t in = 0, out = 0, q0 = queued_smp(p);
+    bt_play_pull(p, l, r, BLOCK, t);   // FILL to RUN
+    out += BLOCK;
+    CHECK(p->state == BT_PLAY_RUN && bt_headroom.lost == 0 && !bt_headroom.settled, "running from a fresh fill, not yet settled");
+    bt_headroom.settled = true;   // as if the servo had its reference: the windows count from here
+    int64_t max_hi = INT64_MIN, max_lo = INT64_MIN, win_hi = 0, win_lo = 0;
+    bool win_any = false;
+    uint16_t hist_hi[BT_HR_BINS] = {0}, hist_lo[BT_HR_BINS] = {0};
+    uint32_t windows = 0, bad = 0, steps = 0;
+    int64_t cut_r[BT_HR_BINS] = {0}, smp_r[BT_HR_BINS] = {0};
+    uint32_t n_r[BT_HR_BINS] = {0};
+    double credit = 0.0;
+    int64_t pulled = 0;
+    for (int ms = 0; ms < 30000; ms++, t += 1000u) {
+        int cyc = ms % 2000;   // each 2 s: 200 to 400 ms of audio at once, then 60 ms late and caught up
+        double rate = 1.0;
+        if (cyc == 0) credit += 44.1 * (200 + 100 * (seed % 3u));
+        if (cyc >= 1000 && cyc < 1060) rate = 0.0;
+        else if (cyc >= 1060 && cyc < 1120) rate = 2.0;
+        credit += 44.1 * rate;
+        while (credit >= 128.0) {   // a packet of 1 to 8 frames once enough audio is made
+            unsigned k = 1u + rnd() % 8u;
+            if (credit < 128.0 * k) k = (unsigned)(credit / 128.0);
+            credit -= 128.0 * k;
+            int64_t lo = (int64_t)p->top - queued_smp(p);   // the real fill for the deepest point
+            if (lo > max_lo) max_lo = lo;
+            if (!win_any || lo > win_lo) win_lo = lo;
+            for (unsigned i = 0; i < k; i++) memcpy(pkt + i * SBC_TONE_FRAME_LEN, k_sbc_tone[ix++ % SBC_TONE_FRAMES], SBC_TONE_FRAME_LEN);
+            bt_play_push(p, pkt, SBC_TONE_FRAME_LEN, (uint8_t)k, t);
+            in += 128 * k;
+            int64_t v = q0 + in - out - (int64_t)p->top;
+            for (unsigned rr = 0; rr < BT_HR_BINS; rr++) {   // a playout cut back to top only past rr frames
+                int64_t e = v - cut_r[rr];
+                if (e <= 128 * (int64_t)rr) continue;
+                cut_r[rr] += e;
+                n_r[rr]++;
+                smp_r[rr] += e;
+            }
+            if (v > max_hi) max_hi = v;
+            if (!win_any || v > win_hi) win_hi = v;
+            win_any = true;
+            bad += (int64_t)queued_smp(p) + bt_headroom.lost != q0 + in - out;
+        }
+        for (int i = 0; i < STEPS; i++)
+            if (!bt_play_decode_step(p)) break;
+        for (int64_t want = (int64_t)(ms + 1) * 44100 / 1000; pulled < want;) {   // 44.1 samples a ms
+            uint32_t n = want - pulled < BLOCK ? (uint32_t)(want - pulled) : BLOCK;
+            bt_play_pull(p, l, r, n, t);
+            out += n;
+            pulled += n;
+        }
+        if (ms == 14100) {   // a pull pause: what it drops counts as removed, so the identity holds across it
+            uint32_t q = queued_smp(p), want = q / 2u < 2500u ? q / 2u : 2500u;
+            bt_play_pause(p, want);
+            CHECK(p->state == BT_PLAY_RUN && bt_headroom.pauses == 1 && bt_headroom.pause_smp == want &&
+                  queued_smp(p) == q - want, "pause of %u removes exactly that (queued %u to %u)", want, q, queued_smp(p));
+        }
+        bad += (int64_t)queued_smp(p) + bt_headroom.lost != q0 + in - out;
+        CHECK(p->state == BT_PLAY_RUN, "no underrun in the headroom run (ms %d)", ms);
+        if (p->state != BT_PLAY_RUN) return;
+        uint32_t w0 = p->win_t;
+        bt_play_tick(p, t);
+        if (p->win_t != w0 && win_any) {
+            windows++;
+            hist_hi[hr_bin_ref(win_hi)]++;
+            hist_lo[hr_bin_ref(win_lo)]++;
+            win_any = false;
+        }
+        steps++;
+    }
+    const BtHeadroom *h = &bt_headroom;
+    uint16_t capf = bt_play_capacity_frames(p, SBC_TONE_FRAME_LEN);
+    printf("  headroom seed %u: highest %+.1f ms above top (ring room %u frames), deepest %.1f ms below, drops %u cuts %u "
+           "(%u smp) windows %u\n", seed, h->max_hi / 44.1, capf - p->top / 128u, h->max_lo / 44.1, h->drops, h->cuts,
+           h->cut_smp, h->windows);
+    CHECK(bad == 0, "virtual fill equals samples in less samples out at every step (%u differ of %u)", bad, steps);
+    CHECK(h->max_hi == max_hi && h->max_lo == max_lo, "highest %d (want %lld), deepest %d (want %lld)", h->max_hi,
+          (long long)max_hi, h->max_lo, (long long)max_lo);
+    CHECK(h->max_hi > (int32_t)(capf * 128u - p->top) + 20 * 128, "the excursion passes the ring by 20 frames or more");
+    CHECK(p->st.fill_max <= capf + 2u, "while the real ring stays within its capacity (%u)", p->st.fill_max);
+    CHECK(h->drops > 0 && h->cuts > 0 && h->cut_smp > 0 && p->st.overflow == h->drops, "the ring overflowed and was cut");
+    CHECK(h->windows == windows && !memcmp(h->hist_hi, hist_hi, sizeof hist_hi) && !memcmp(h->hist_lo, hist_lo, sizeof hist_lo),
+          "window histograms match (%u windows, %u counted)", windows, h->windows);
+    CHECK(h->unders == 0, "no underrun counted");
+    unsigned bad_r = 0;
+    for (unsigned rr = 0; rr < BT_HR_BINS; rr++) bad_r += h->cuts_r[rr] != n_r[rr] || h->cut_smp_r[rr] != (uint32_t)smp_r[rr];
+    CHECK(bad_r == 0, "candidate rooms: cuts and samples match the model (%u differ)", bad_r);
+    CHECK(n_r[BT_HR_BINS - 1] > 0 && n_r[0] >= n_r[BT_HR_BINS - 1], "every surge passes the largest room");
+    printf("    room 2 frames: %u cuts (the real playout: %u cuts, %u drops); room 40: %u cuts\n", h->cuts_r[2], h->cuts,
+           h->drops, h->cuts_r[BT_HR_BINS - 1]);
+    // A clear keeps the fill accounting but restarts the statistics.
+    int32_t lost = h->lost;
+    bt_headroom_clear();
+    CHECK(h->lost == lost && h->settled && h->max_hi == INT32_MIN && h->windows == 0 && h->drops == 0 && h->pauses == 0 &&
+          h->pause_smp == 0, "clear keeps the accounting");
+    // An underrun restarts the accounting: the queue is gone, so nothing removed before counts.
+    while (p->state == BT_PLAY_RUN) bt_play_pull(p, l, r, BLOCK, t);
+    CHECK(p->state == BT_PLAY_UNDER && h->unders == 1, "underrun counted");
+    for (unsigned i = 0; i < 8; i++) memcpy(pkt + i * SBC_TONE_FRAME_LEN, k_sbc_tone[ix++ % SBC_TONE_FRAMES], SBC_TONE_FRAME_LEN);
+    for (int i = 0; i < 400 && p->state != BT_PLAY_RUN; i++) {   // silence pays the credit, then frames resume
+        if (i % 3 == 0) bt_play_push(p, pkt, SBC_TONE_FRAME_LEN, 8, t);
+        bt_play_decode_step(p);
+        if (p->state != BT_PLAY_RUN) bt_play_pull(p, l, r, BLOCK, t);
+    }
+    CHECK(p->state == BT_PLAY_RUN && h->lost == 0, "running again with the count restarted");
+}
+
+// One output stop as main.c runs it. A flash write: the settle pulls with the radio unpolled (settle_ms),
+// the blackout stops both (stop_ms), then muted pulls with the radio back (mute_ms). A bulk SET: a
+// handler stall, then the mute. Either ends in the lock handshake: outputs drained, prefilled to TARGET
+// over prefill_us, enabled. The radio delivers in iPhone bursts (phone_gap_us()), a backlog at most one
+// packet per catch_ms. A ring that runs dry recovers as output_rings_pre_give() does: the writer skips
+// the deficit plus its fill before the last block, in silence, counted even with no content yet. The
+// stream starts with the outputs running dry, pulls once ready, then its own handshake. fix: FIX_GAP the
+// pull gap check only, FIX_HOOKS the handshake hooks too, FIX_TRUEUP also the outputs' skip settled
+// (skip_trueup()), FIX_ARM all of it charged only after a handshake finished (bt_audio.c s_armed).
+enum { FIX_GAP, FIX_HOOKS, FIX_TRUEUP, FIX_ARM };
+typedef struct {
+    uint32_t settle_ms, stop_ms, mute_ms, prefill_us, catch_ms, events, period_ms;
+    uint8_t  fix;
+    bool     bursts, restart;   // restart: the flash write restarts the playout (bt_audio_flash_restart())
+} PauseEv;
+
+typedef struct {
+    uint32_t cuts, drops, gaps, pauses, unders, silence;   // gaps: heard runs of 8 or more zero samples
+    float    ref_before, ref_after, err_after;   // ms; err: estimator fill less ref
+    int32_t  q_end, k_end;                       // queued and packets in at the end, against a run without events
+    uint32_t trimmed;                            // samples cuts removed (whole frames)
+    uint32_t start_late, start_silence;          // frames dropped late and silence samples before the events
+    uint32_t fill_min;                           // lowest fill in frames from the first event on
+    float    ppm_before, ppm_after;
+    int      max_step;
+} PauseRes;
+
+typedef struct {   // bt_audio.c BtSel's pull bookkeeping, and the outputs' skip count
+    uint32_t pull_us, drain_us, gap_us, cover_us, skipped, seen;
+    int32_t  ahead;
+    bool     armed, gate;   // gate: FIX_ARM
+} PullSim;
+
+static void sim_gap(BtPlay *p, PullSim *g, uint32_t t) {   // pull_gap()
+    if (!g->gap_us || t - g->pull_us < g->gap_us || (g->gate && !g->armed) || p->state != BT_PLAY_RUN || p->ending) return;
+    uint32_t m = bt_play_missed(t - g->pull_us, g->cover_us, p->rate);
+    if (!m) return;
+    bt_play_pause(p, (int32_t)m);
+    g->ahead += (int32_t)m;
+    g->pull_us = t - g->cover_us;
+}
+
+static void sim_trueup(BtPlay *p, PullSim *g) {   // skip_trueup()
+    if (g->skipped == g->seen) return;
+    int32_t d = (int32_t)(g->skipped - g->seen) - g->ahead;
+    g->seen = g->skipped;
+    g->ahead = 0;
+    if (g->gate && !g->armed) return;
+    if (d && !p->ending && (p->state == BT_PLAY_RUN || p->state == BT_PLAY_UNDER)) bt_play_pause(p, d);
+}
+
+static PauseRes pause_run(const PauseEv *ev) {
+    BtPlay *p = &g_play;
+    PauseRes pr;
+    memset(&pr, 0, sizeof pr);
+    memset(&bt_headroom, 0, sizeof bt_headroom);
+    g_rng = 7u;
+    CHECK(PLAY_INIT(p, MEM_RP2040), "init");
+    const uint32_t rate = 44100u;
+    const double pkt_us = 7.0 * 128.0 * 1e6 / rate;
+    PullSim g = { 0, 0, 0, (TARGET + BLOCK / 2u) * 1000000u / rate, 0, 0, 0, false, ev->fix == FIX_ARM };
+    const bool hooks = ev->fix != FIX_GAP, trueup = ev->fix >= FIX_TRUEUP;
+    double deficit = 0.0;               // frames the outputs played past the last block
+    uint32_t prewrite = UINT32_MAX;     // fill before the last block (UINT32_MAX: none since a reset)
+    g.gap_us = g.cover_us + BT_PLAY_PAUSE_MARGIN_US;
+    const uint64_t t_first = 12000000u, t_last = t_first + (uint64_t)(ev->events ? ev->events - 1u : 0u) * ev->period_ms * 1000u;
+    const uint64_t t_end = t_first + 80000000u;   // every run the same length, events or not
+    bt_play_start(p, rate, 128, 0);
+    uint64_t t = 0, next_burst = 0, next_catch = 0, hs_at = 0, hs_t = 0, settle_end = 0;
+    uint32_t settle = 0, settle_depth = 0, rs_pushed = 0, rs_ovf = 0, rs_trim = 0;   // bt_audio.c s_settle, s_rs_*
+    int32_t rs_q = 0;
+    uint64_t rs_t = 0;
+    uint32_t k = 0, ix = 0, cuts0 = 0, drops0 = 0, unders0 = 0, sil0 = 0;
+    double out_fill = 0.0;
+    bool running = false, enabled = true, prefill = false, heard = true, radio_was = true, catching = false;
+    uint32_t zrun = 0;
+    int16_t prev = 0;
+    for (; t < t_end; t += STEP_US) {
+        uint64_t e0 = t < t_first ? t_first : t_first + (t - t_first) / (ev->period_ms * 1000u) * ev->period_ms * 1000u;
+        if (e0 > t_last) e0 = t_last;
+        uint64_t rel = t - e0, a = ev->settle_ms * 1000u, b = a + ev->stop_ms * 1000u, c = b + ev->mute_ms * 1000u;
+        bool in_ev = ev->events && t >= t_first && rel < c + ev->prefill_us + 5000u;
+        bool pulling = !in_ev || rel < a || rel >= b, radio = !in_ev || rel >= b;
+        if (in_ev && rel < c) heard = false;
+        if (t == t_first) {
+            pr.start_late = p->st.late;
+            pr.start_silence = p->st.silence_samples;
+            p->st.fill_min = 0xFFFFu;
+            pr.ppm_before = p->ppm;
+            cuts0 = p->st.trimmed;
+            drops0 = p->st.overflow;
+            unders0 = p->st.under_events;
+            sil0 = p->st.silence_samples;
+            pr.ref_before = p->ref_ms;
+            pr.gaps = 0;
+        }
+        if (ev->restart && in_ev && rel == a) {   // bt_audio_flash_restart(), before the blackout
+            g.armed = false;
+            g.ahead = 0;
+            g.gap_us = g.cover_us + BT_PLAY_PAUSE_MARGIN_US;
+            prefill = false;
+            if (!settle) {
+                rs_t = t;
+                rs_q = p->state == BT_PLAY_RUN ? (int32_t)(bt_play_fill_samples(p) + (uint32_t)out_fill) : 0;
+                rs_pushed = p->st.pushed;
+                rs_ovf = p->st.overflow;
+                rs_trim = p->st.trimmed;
+                settle_depth = p->depth;
+            }
+            bt_play_restart(p);
+            p->depth = 0;
+            settle = 1;
+            running = false;
+        }
+        if (settle && settle != 3) {   // settle_poll()
+            if (p->state != BT_PLAY_FILL) settle = 0;
+            else {
+                if (p->depth) {
+                    settle_depth = p->depth;
+                    p->depth = 0;
+                }
+                if (settle == 1 && p->frames) {
+                    settle = 2;
+                    settle_end = t + 400000u;
+                } else if (settle == 2 && t >= settle_end) {
+                    p->st.overflow = rs_ovf;
+                    p->st.trimmed = rs_trim;
+                    int64_t keep = (int64_t)rs_q + (int64_t)(p->st.pushed - rs_pushed) * p->spf - (int64_t)(t - rs_t) * rate / 1000000;
+                    bt_play_settled(p, settle_depth, keep < 0 ? 0 : (int32_t)keep);
+                    g.gap_us = 0;
+                    g.drain_us = (uint32_t)t;
+                    prefill = true;
+                    settle = 3;
+                }
+            }
+        }
+        bool hs_start = hs_at && t >= hs_at;
+        if (((in_ev && rel >= c && rel < c + STEP_US && running) || hs_start) && enabled && (!prefill || settle == 3)) {   // the handshake drains
+            bool owed = !g.gate || g.armed;
+            hs_at = 0;
+            hs_t = t;
+            if (trueup && g.gap_us) sim_trueup(p, &g);
+            g.armed = false;
+            if (settle != 3 && hooks && owed && (p->state == BT_PLAY_RUN || p->state == BT_PLAY_UNDER) && !p->ending) {   // before the drain
+                g.drain_us = (uint32_t)t + (uint32_t)((uint32_t)out_fill * 1000000u / rate);
+                g.gap_us = 0;
+                if (g.gate) bt_play_hold(p);
+                prefill = true;
+            }
+            enabled = false;
+            out_fill = 0.0;
+            deficit = 0.0;
+            prewrite = UINT32_MAX;
+            heard = true;   // what the prefill holds plays first, from the mute's silence
+            prev = 0;
+            zrun = 8;
+        }
+        if (!enabled && out_fill >= TARGET && t >= hs_t + ev->prefill_us) {   // enable_outputs_in_sync()
+            g.seen = g.skipped;
+            g.ahead = 0;
+            g.armed = p->state == BT_PLAY_RUN || p->state == BT_PLAY_UNDER;
+            if (prefill) {   // bt_audio_prefill_end(), before the outputs start
+                int64_t d = (int64_t)(int32_t)((uint32_t)t - g.drain_us) * rate / 1000000 + (int64_t)out_fill;
+                if (settle == 3) {
+                    int64_t q = bt_play_fill_samples(p);
+                    d = (int64_t)(t - rs_t) * rate / 1000000 - rs_q - (int64_t)(p->st.pushed - rs_pushed) * p->spf + q + (int64_t)out_fill;
+                    if (d > q - (int64_t)p->pkt) d = q > (int64_t)p->pkt ? q - (int64_t)p->pkt : 0;
+                    int64_t room = (int64_t)BT_PLAY_STG - bt_play_stage_count(p);
+                    if (d < -room) d = -room;
+                    settle = 0;
+                }
+                bt_play_pause(p, (int32_t)d);
+                g.pull_us = (uint32_t)t;
+                g.gap_us = g.cover_us + BT_PLAY_PAUSE_MARGIN_US;
+                g.seen = g.skipped;
+                g.ahead = 0;
+                prefill = false;
+            }
+            enabled = true;
+        }
+        // The radio: packets the phone sent by now, at its bursts, a backlog no faster than catch_ms.
+        if (radio && !radio_was) {
+            next_catch = t;
+            catching = true;
+        }
+        radio_was = radio;
+        bool burst = catching || !ev->bursts || t >= next_burst;
+        if (ev->bursts && t >= next_burst) next_burst = t + (uint64_t)phone_gap_us();
+        while (radio && burst && k * pkt_us <= (double)t) {
+            if (catching && (k + 1u) * pkt_us + 30000.0 >= (double)t) catching = false;
+            if (catching && t < next_catch) break;
+            if (catching) next_catch = t + ev->catch_ms * 1000u;
+            if (!prefill) sim_gap(p, &g, (uint32_t)t);   // media()
+            uint8_t pkt[7 * SBC_TONE_FRAME_LEN];
+            for (unsigned i = 0; i < 7; i++) memcpy(pkt + i * SBC_TONE_FRAME_LEN, k_sbc_tone[ix++ % SBC_TONE_FRAMES], SBC_TONE_FRAME_LEN);
+            bt_play_push(p, pkt, SBC_TONE_FRAME_LEN, 7, (uint32_t)t);
+            k++;
+        }
+        for (int i = 0; i < STEPS && bt_play_wants_decode(p); i++) {
+            if (!bt_play_decode_step(p)) break;
+        }
+        if (!running && bt_play_ready(p)) {   // pulls start; the handshake comes on a later pass
+            running = true;
+            hs_at = t + 2000u;
+        }
+        if (ev->fix == FIX_HOOKS && in_ev && rel == a && g.gap_us)   // the build before's bt_audio_pull_stop()
+            g.pull_us = (uint32_t)t + (uint32_t)((uint32_t)out_fill * 1000000u / rate) - g.cover_us;
+        if (enabled) out_fill -= rate * STEP_US * 1e-6;
+        if (out_fill < 0.0) {   // played out: the reader runs on into erased silence
+            deficit -= out_fill;
+            out_fill = 0.0;
+        }
+        if (trueup && g.gap_us) sim_trueup(p, &g);   // play_poll(), each pass
+        if (running && pulling) {
+            while (out_fill < TARGET) {
+                int16_t l[BLOCK], r[BLOCK];
+                uint32_t n = enabled ? BLOCK : (uint32_t)(TARGET - out_fill + 0.999);   // producer_block_bounds()
+                if (n > BLOCK) n = BLOCK;
+                if (prefill) {   // pull_slow(): the prefill is silence
+                    memset(l, 0, sizeof l);
+                } else {
+                    sim_gap(p, &g, (uint32_t)t);   // deliver_pull()
+                    bt_play_pull(p, l, r, n, (uint32_t)t);
+                }
+                g.pull_us = (uint32_t)t;
+                if (enabled && deficit >= 1.0) {   // output_rings_pre_give(): one skip, in silence
+                    uint32_t ref = prewrite != UINT32_MAX ? prewrite : (TARGET > n ? TARGET - n : 0u);
+                    g.skipped += (uint32_t)deficit + ref;   // underrun_frames counts a fresh skip too
+                    out_fill = (double)ref + (deficit - (uint32_t)deficit);
+                    deficit = 0.0;
+                }
+                prewrite = (uint32_t)out_fill;
+                if (heard)
+                    for (unsigned i = 0; i < n; i++) {
+                        int d = abs(l[i] - prev);
+                        if (d > pr.max_step) pr.max_step = d;
+                        prev = l[i];
+                        if (l[i]) pr.gaps += zrun >= 8u;
+                        zrun = l[i] ? 0u : zrun + 1u;
+                    }
+                out_fill += n;
+            }
+        }
+        bt_play_tick(p, (uint32_t)t);
+    }
+    pr.q_end = (int32_t)queued_smp(p);
+    pr.k_end = (int32_t)k;
+    pr.cuts = p->st.trimmed - cuts0;
+    pr.trimmed = pr.cuts * p->spf;
+    pr.drops = p->st.overflow - drops0;
+    pr.unders = p->st.under_events - unders0;
+    pr.silence = p->st.silence_samples - sil0;
+    pr.ref_after = p->ref_ms;
+    pr.err_after = p->fill_ms - p->ref_ms;
+    pr.pauses = bt_headroom.pauses;
+    pr.fill_min = p->st.fill_min;
+    pr.ppm_after = p->ppm;
+    return pr;
+}
+
+// The level shift the events left, ms: the same arrivals (bursts do not depend on the events) and
+// the same pulls since, so queued differs only by what the events added or removed.
+static float pause_shift(const PauseRes *r, const PauseRes *base) {
+    return (float)(r->q_end - base->q_end + (base->k_end - r->k_end) * 7 * 128) / 44.1f;
+}
+
+static void pause_print(const char *what, const PauseRes *r, const PauseRes *base) {
+    printf("  %s: %u pauses, cuts %u drops %u unders %u silence %u smp, %u gaps heard, level %+.2f ms, ref %.2f to %.2f, "
+           "servo error %+.2f ms (%+.2f without events), step %d\n", what, r->pauses, r->cuts, r->drops, r->unders, r->silence,
+           r->gaps, pause_shift(r, base), r->ref_before, r->ref_after, r->err_after, base->err_after, r->max_step);
+}
+
+static void pause_clean(const PauseRes *r, const PauseRes *base, uint32_t events) {
+    CHECK(r->cuts == 0 && r->drops == 0, "no cut and no overflow drop (%u cuts, %u drops)", r->cuts, r->drops);
+    CHECK(r->unders == 0 && r->silence == 0, "no underrun and no playout silence (%u, %u samples)", r->unders, r->silence);
+    CHECK(r->gaps == events, "one gap heard an event (%u for %u)", r->gaps, events);
+    CHECK(fabsf(pause_shift(r, base)) <= 128.0f / 44.1f, "level back within a frame (%+.2f ms)", pause_shift(r, base));
+    CHECK(r->ref_before > 0.0f && r->ref_after == r->ref_before, "reference unchanged (%.3f to %.3f)", r->ref_before, r->ref_after);
+    CHECK(fabsf(r->err_after - base->err_after) <= 128.0f / 44.1f, "nothing more for the servo to chase (%+.2f ms, %+.2f without)",
+          r->err_after, base->err_after);
+    CHECK(r->max_step <= MAX_STEP, "every resume fades in (step %d)", r->max_step);
+}
+
+static void pause_checks(void) {
+    PauseEv none = { 0, 0, 0, 0, 12, 0, 1000, FIX_GAP, true, false };
+    PauseRes base = pause_run(&none);
+    static const char *const fix_name[4] = { "gap check only", "hooks, no skip settle", "hooks and skip settle (the build before)",
+                                             "settled once a handshake finished" };
+    // Phase C: a flash write (30 ms settle, 45 ms blackout, 40 ms of muted pulls, 1.5 ms prefill), bursts.
+    // Phase B: 40 bulk SETs in 60 s, each a 6 ms handler stall (the ring runs dry) and the handshake.
+    PauseEv ev[2] = { { 30, 45, 40, 1500, 12, 10, 6000, FIX_GAP, true, false }, { 0, 6, 20, 1500, 12, 40, 1500, FIX_GAP, true, false } };
+    for (int e = 0; e < 2; e++) {
+        float per[4];
+        for (uint8_t f = FIX_GAP; f <= FIX_ARM; f++) {
+            ev[e].fix = f;
+            PauseRes r = pause_run(&ev[e]);
+            char what[96];
+            snprintf(what, sizeof what, "%u %s, %s", ev[e].events, e ? "bulk SETs" : "flash writes", fix_name[f]);
+            pause_print(what, &r, &base);
+            per[f] = (pause_shift(&r, &base) + (float)r.trimmed / 44.1f) / (float)ev[e].events;   // cuts added back
+            printf("    stream start: %u frames dropped late, %u samples of silence\n", r.start_late, r.start_silence);
+            if (f == FIX_TRUEUP)
+                CHECK(r.start_silence > 44100u / 10u && r.start_late > 30u, "the start's dry spell charged: silence and late drops (%u, %u)",
+                      r.start_silence, r.start_late);
+            if (f == FIX_ARM) {
+                CHECK(r.start_silence == 0 && r.start_late == 0, "nothing charged at the start (%u, %u)", r.start_silence, r.start_late);
+                pause_clean(&r, &base, ev[e].events);
+            }
+        }
+        printf("    per event, cuts added back: %+.2f, %+.2f, %+.2f, %+.2f ms\n", per[0], per[1], per[2], per[3]);
+        CHECK(per[1] > 2.5f, "without the skip settled each event leaves its recovery skip in the queue (%+.2f ms)", per[1]);
+    }
+    for (uint32_t catch_ms = 12; catch_ms <= 18; catch_ms += 6) {   // flash writes as shipped: restarts, a backlog fast or slow
+        PauseEv fl = { 30, 45, 40, 1500, catch_ms, 10, 6000, FIX_ARM, true, true };
+        PauseRes r = pause_run(&fl);
+        char what[64];
+        snprintf(what, sizeof what, "10 flash writes, restart, backlog a packet per %u ms", catch_ms);
+        pause_print(what, &r, &base);
+        printf("    lowest fill %u frames (%u without events), trim %+.2f to %+.2f ppm (%+.2f to %+.2f without)\n", r.fill_min,
+               base.fill_min, r.ppm_before, r.ppm_after, base.ppm_before, base.ppm_after);
+        CHECK(r.cuts == 0 && r.drops == 0 && r.unders == 0 && r.silence == 0, "restart: no cut, drop or underrun (%u, %u, %u, %u)",
+              r.cuts, r.drops, r.unders, r.silence);
+        CHECK(fabsf(r.ref_after - r.ref_before) <= 128.0f / 44.1f, "restart: reference back where it was (%.2f to %.2f)",
+              r.ref_before, r.ref_after);
+        CHECK(fabsf(r.ppm_after) <= fabsf(base.ppm_after) + 5.0f,   // the phone runs exact: 0 is right
+              "restart: trim within 5 ppm of the run without events (%+.2f, %+.2f)", r.ppm_after, base.ppm_after);
+        CHECK(r.fill_min + 3u >= base.fill_min, "restart: lowest fill as without events (%u, %u)", r.fill_min, base.fill_min);
+        CHECK(r.gaps == fl.events && r.max_step <= MAX_STEP, "restart: one faded gap an event (%u, step %d)", r.gaps, r.max_step);
+    }
+    // A stop past the queue but within the depth: silence until the slow backlog lands (an underrun on
+    // the way), the level still exact.
+    PauseEv big = { 30, 250, 40, 1500, 12, 1, 6000, FIX_ARM, true, false };
+    PauseRes r = pause_run(&big);
+    pause_print("one 250 ms stop", &r, &base);
+    CHECK(r.cuts == 0 && r.drops == 0 && fabsf(pause_shift(&r, &base)) <= 128.0f / 44.1f,
+          "past the queue, still exact (%+.2f ms)", pause_shift(&r, &base));
+    {   // below the threshold: nothing
+        BtPlay *p = &g_play;
+        uint32_t cover = TARGET * 1000000u / 44100u;
+        CHECK(bt_play_missed(cover + BT_PLAY_PAUSE_MARGIN_US, cover, 44100) == 0, "a gap at the threshold misses nothing");
+        CHECK(bt_play_missed(cover + BT_PLAY_PAUSE_MARGIN_US + 1u, cover, 44100) > 0, "past it, something");
+        CHECK(bt_play_missed(0xFFFFFFF0u, cover, 44100) > 0 && bt_play_missed(0, cover, 44100) == 0, "unsigned gaps");
+        CHECK(p->state == BT_PLAY_RUN, "running");
+        memcpy(&g_twin, p, sizeof *p);
+        uint32_t pz = bt_headroom.pauses;
+        bt_play_pause(p, 0);
+        CHECK(memcmp(&g_twin, p, sizeof *p) == 0 && bt_headroom.pauses == pz, "a pause of nothing changes nothing");
+        {   // a handshake's hold: the window it falls in and the next good one do not reach the servo
+            uint32_t used = p->st.windows_used, t0 = p->win_t;
+            float ppm = p->ppm;
+            bt_play_hold(p);
+            for (int w = 1; w <= 2; w++) {
+                p->win_any = true;
+                bt_play_tick(p, t0 + (uint32_t)w * 1000000u);
+            }
+            CHECK(p->st.windows_used == used && p->ppm == ppm, "a hold keeps two windows from the servo (%u used)", p->st.windows_used - used);
+            memcpy(p, &g_twin, sizeof *p);
+        }
+        p->state = BT_PLAY_FILL;
+        bt_play_pause(p, 5000);
+        p->state = BT_PLAY_RUN;
+        CHECK(memcmp(&g_twin, p, sizeof *p) == 0, "a filling playout does not pause");
+        uint32_t q = queued_smp(p);   // every size of pause is exact: inside the stage, the frame, the ring
+        uint32_t sizes[4] = { 1u, bt_play_stage_count(p) + 1u, 300u, 3000u };
+        for (int i = 0; i < 4; i++) {
+            memcpy(&g_twin, p, sizeof *p);
+            bt_play_pause(p, sizes[i]);
+            CHECK(p->state == BT_PLAY_RUN && queued_smp(p) == q - sizes[i], "pause of %u leaves %u (has %u)", sizes[i],
+                  q - sizes[i], queued_smp(p));
+            memcpy(p, &g_twin, sizeof *p);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 200000;
     printf("BtPlay %zu bytes; RP2040 ring %u frames, RP2350 ring %u frames of 119 B\n", sizeof(BtPlay),
            (unsigned)((MEM_RP2040 - sizeof(BtPlay)) / 121u), (unsigned)((27000u - sizeof(BtPlay)) / 121u));
     ring_fuzz(rounds);
+    for (uint32_t seed = 1; seed <= 3; seed++) headroom_check(seed);
+    pause_checks();
 
     const uint32_t mems[2] = { MEM_RP2040, 27000u };
     for (int m = 0; m < 2; m++) {

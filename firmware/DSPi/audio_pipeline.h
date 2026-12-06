@@ -29,6 +29,9 @@ uint8_t active_input_channel_count(void);
 void pipeline_reset_cpu_metering(void);
 
 #if DSPI_RADIO
+// Silence frames the underrun recovery has skipped the slot by (its underrun_frames; a stats reset or a
+// type switch zeroes it): source time played without audio, which a buffered input owes (bt_audio.c).
+uint32_t slot_skipped_frames(uint slot);
 // Once per radio share window: with no packet since the last call, publishes cpu0_load as the shares alone.
 void cpu0_load_idle_publish(void);
 #endif

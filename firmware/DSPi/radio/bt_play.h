@@ -64,6 +64,31 @@ typedef struct {
     BtPlayStats st;
 } BtPlay;
 
+#ifdef DSPI_RADIO_BENCH
+// Bench headroom meter: the fill with every overflow drop and cut added back, against top, so it is
+// not capped by the ring. One instance, in .bss, outside BtPlay so the ring keeps its release size.
+// Definitions and use: current_architecture.md "Bluetooth playout headroom meter (bench)".
+#define BT_HR_BINS 41u   // frames: histogram bins 0 to 39 then 40 and over; candidate rooms 0 to 40
+typedef struct {
+    int32_t  lost;                 // samples removed while running, since it last started running
+    int32_t  lost_r[BT_HR_BINS];   // the same for a playout cut back to top only past r frames above it
+    bool     settled;              // the servo took its reference since the playout started on a fresh fill
+    bool     win_any;
+    int32_t  win_hi, win_lo;       // this window: highest (lost added back) above top, deepest (real) below
+    int32_t  max_hi, max_lo;       // since the last clear, samples
+    int32_t  max_hi_lost;          // lost at the highest
+    int16_t  max_hi_ppm;           // trim at the highest, 0.01 ppm
+    uint32_t secs, max_hi_at;      // windows closed since the last clear, and at the highest
+    uint32_t windows, drops, cuts, cut_smp, unders;
+    uint32_t pauses, pause_smp;    // pull pauses handed to bt_play_pause(), and the samples they removed
+    uint16_t hist_hi[BT_HR_BINS], hist_lo[BT_HR_BINS];
+    uint16_t cuts_r[BT_HR_BINS];   // cuts the room-r playout would have made, and the samples they took
+    uint32_t cut_smp_r[BT_HR_BINS];
+} BtHeadroom;
+extern BtHeadroom bt_headroom;
+void bt_headroom_clear(void);   // statistics only: the fill accounting carries on
+#endif
+
 // The frame ring is len bytes at ring. False when that is too small to be useful.
 bool bt_play_init(BtPlay *p, uint8_t *ring, uint32_t len);
 // The stream (re)starts with this configuration; anything queued is dropped. The trim survives.
@@ -77,6 +102,25 @@ void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint3
 // One decode step: a frame's header and allocation, or one block into the stage. False when there
 // is nothing to decode or no room; a step that resumes after an underrun does that first.
 bool bt_play_decode_step(BtPlay *p);
+// The playout is off its time by d samples: > 0, audio whose time went by while the pull stopped (a
+// flash write, a reset), dropped oldest first; < 0, silence owed first. Exact, with one fade-in; past
+// the queue or the stage's room, the underrun rules (current_architecture.md "Bluetooth audio").
+void bt_play_pause(BtPlay *p, int32_t d);
+// Discards what is queued and fills again from the next packet, the stream's levels, reference and
+// trim kept: a stop the playout should not ride through (a flash write).
+void bt_play_restart(BtPlay *p);
+// Ends a restart's fill: the depth back and the newest keep samples (what the queue would hold had it
+// played on) running at once. keep at or below a frame fills to depth as a stream start does.
+void bt_play_settled(BtPlay *p, uint32_t depth, int32_t keep);
+// The level is about to move off its time (a handshake's held prefill): the servo skips this window and the next.
+void bt_play_hold(BtPlay *p);
+#define BT_PLAY_PAUSE_MARGIN_US 6000u   // a gap this far past the output ring's cover is a pause
+// Samples a pull gap of gap_us missed when the output ring covered cover_us of it; 0 below the margin.
+static inline uint32_t bt_play_missed(uint32_t gap_us, uint32_t cover_us, uint32_t rate) {
+    if (gap_us <= cover_us + BT_PLAY_PAUSE_MARGIN_US) return 0;
+    return (uint32_t)((uint64_t)(gap_us - cover_us) * rate / 1000000u);
+}
+
 // Exactly n stereo samples (PCM16) into l and r; silence and fades wherever the stream falls short.
 // Decodes only what the stage lacks; bt_play_pullable() says how much needs no decoding.
 void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us);

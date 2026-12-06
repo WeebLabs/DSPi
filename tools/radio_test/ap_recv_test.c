@@ -577,6 +577,8 @@ static struct {
     uint16_t flush_seq;
     uint32_t chal_at;       // OPTIONS with Apple-Challenge at this time, 0 none
     uint32_t garbage;       // fuzz: odds in 1000 of a junk control datagram each tick
+    uint32_t age_at;        // at this time the stream is aged as if 71.6 min (start) and 31 min (clock) had passed
+    bool aged_ok;           // 2 s after age_at: still locked, clock reference moved
 } sc;
 static int order[NP_MAX];
 static struct { uint16_t seq; uint32_t at; } pend[8192];
@@ -672,6 +674,12 @@ static void stream_run(void) {
             send_req_inline(simple("OPTIONS", cs++, ex));
             chal = true;
         }
+        if (sc.age_at && t == sc.age_at) {
+            A.st.start_t = now_us;   // the same as 2^32 us ago
+            A.st.ref_t -= 0x70000000u;
+            A.st.ref_base += (int32_t)((int64_t)A.sess.ppm_x100 * 0x70000000 / 100000000);
+        }
+        if (sc.age_at && t == sc.age_at + 2000000u) sc.aged_ok = A.st.locked && now_us - A.st.ref_t < 2000000u;
         if (sc.garbage && rnd32() % 1000u < sc.garbage) {
             uint8_t g[64];
             uint16_t gn = (uint16_t)(rnd32() % sizeof g);
@@ -875,6 +883,17 @@ static void test_stream_wrap_and_clock(void) {
           S5(AP_S_PLAYED), S5(AP_S_MISSED));
     CHECK(A.sess.ppm_x100 < -14000 && A.sess.ppm_x100 > -16000, "sender clock -150 ppm (%d.%02d)", A.sess.ppm_x100 / 100,
           -A.sess.ppm_x100 % 100);
+
+    // A long stream: the lock flag and the clock figure survive the 32-bit us wrap.
+    s5_begin(U_RP2350, 100);
+    sc_reset(5000, 6000000u);
+    sc.rate = 1.0 - 100e-6;
+    for (int i = 0; i < sc.n; i++) sc.arr[i] = (uint32_t)((double)pkt_us(i) * sc.rate);
+    sc.age_at = 25000000u;
+    stream_run();
+    CHECK(sc.aged_ok, "aged stream: still locked, clock reference moved before the wrap");
+    CHECK(A.sess.ppm_x100 > 9000 && A.sess.ppm_x100 < 11000, "aged stream: sender clock +100 ppm (%d.%02d)",
+          A.sess.ppm_x100 / 100, A.sess.ppm_x100 % 100);
 }
 
 static void test_stream_challenge_and_depths(void) {
