@@ -3,11 +3,11 @@ VC_PAGE(OUTPUT, 0x04, 1, "Output type, pins and PWM level, output latency, ADAT 
 VC_CMD(0x10, TYPE, output_type_get, output_type_set,
        SLOT, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM")
 VC_CMD(0x11, PIN, output_pin_get, output_pin_set,
-       PIN_OUTPUT, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART | VC_F_WIRED_ONLY, 0, "GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks")
+       PIN_OUTPUT, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks")
 VC_CMD(0x12, PIN_AVAIL, output_pin_avail_get, VC_NONE,
        PIN_OUTPUT, 24, 0, 0, 0, 0, "Pins one pin output could take: status, flags, generation, valid and free masks")
 VC_CMD(0x13, PIN_R, output_pin_r_get, output_pin_r_set,
-       PIN_OUTPUT, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART | VC_F_WIRED_ONLY, 0, "PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner")
+       PIN_OUTPUT, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner")
 VC_CMD(0x14, PWM_PIN_AVAIL, output_pwm_pin_avail_get, VC_NONE,
        PIN_OUTPUT, 40, 0, 0, 0, 0, "Pins one PWM output could take, roles left and right: status, flags, generation, valid and free masks")
 VC_CMD(0x15, PWM_LEVEL, output_pwm_level_get, output_pwm_level_set,
@@ -24,7 +24,7 @@ VC_CMD(0x22, LATENCY_OPTIONS, output_latency_options_get, VC_NONE,
 VC_CMD(0x30, ADAT_TX_ENABLE, output_adat_tx_enable_get, output_adat_tx_enable_set,
        NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "ADAT output enable")
 VC_CMD(0x31, ADAT_TX_PIN, output_adat_tx_pin_get, output_adat_tx_pin_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART | VC_F_WIRED_ONLY, 0, "ADAT output GPIO; 0xFF restores the default")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "ADAT output GPIO; 0xFF restores the default")
 VC_CMD(0x32, ADAT_TX_STATUS, output_adat_tx_status_get, VC_NONE,
        NONE, 8, 0, 0, 0, 0, "ADAT output status packet")
 VC_CMD(0x33, ADAT_TX_PIN_AVAIL, output_adat_tx_pin_avail_get, VC_NONE,
@@ -32,7 +32,7 @@ VC_CMD(0x33, ADAT_TX_PIN_AVAIL, output_adat_tx_pin_avail_get, VC_NONE,
 #endif
 
 VC_CMD(0x40, DAC_MUTE_CONFIG, output_dac_mute_config_get, output_dac_mute_config_set,
-       NONE, 16, 16, 16, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART | VC_F_WIRED_ONLY, 0, "DAC hardware mute pin, polarity and timing")
+       NONE, 16, 16, 16, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "DAC hardware mute pin, polarity and timing")
 VC_CMD(0x41, DAC_MUTE_TEST, VC_NONE, output_dac_mute_test_set,
        NONE, 0, 0, 0, VC_F_DEFERRED | VC_F_RESTART, 0, "Pulse the DAC hardware mute pin for about one second")
 VC_CMD(0x42, DAC_MUTE_PIN_AVAIL, output_dac_mute_pin_avail_get, VC_NONE,

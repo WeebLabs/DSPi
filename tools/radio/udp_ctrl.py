@@ -29,6 +29,10 @@ VC_ERR_STATE = 0x18
 HOLDER_COUNTERS = "claims takeovers reclaims in_use releases lapses taken_sent".split()
 WIFI_COUNTRY = 0x0D22
 LIM_THRESHOLD, LIM_RELEASE = 0x0711, 0x0712
+OUT_TYPE, OUT_PIN, OUT_PIN_AVAIL, OUT_PIN_R = 0x0410, 0x0411, 0x0412, 0x0413
+ADAT_TX_PIN, DAC_MUTE_CONFIG = 0x0431, 0x0440
+OUTPUT_TYPE_PWM = 2
+RADIO_GPIOS = (23, 24, 25, 29)   # the CYW43439 bus; the firmware refuses them, the tool never asks
 STORE_ALL_PARAMS, STORE_CHUNK = 0x0240, 0x0241
 POLL_PEAKS = 0xF076
 COUNTERS = ("datagrams dispatched malformed bad_token limited disabled dedupe busy tx_lost notifies "
@@ -250,9 +254,67 @@ def cmd_badtoken(a):
     return 0
 
 
+def pin_outputs(dev):
+    """Number of pin outputs: OUTPUT.PIN GETs until the address is refused."""
+    n = 0
+    while n < 8:
+        try:
+            dev.pget(OUT_PIN, n, 1)
+        except PagedStall:
+            break
+        n += 1
+    return n
+
+
+def check_air_pin_sets(dev, present):
+    """The output pin SETs must pass the wireless gate. Each is sent with a payload that provably changes
+    nothing: PIN, PIN_R and ADAT_TX_PIN their current value, DAC_MUTE_CONFIG an out-of-range hold.
+    Returns {check: (result, passed)}; a skipped check passes."""
+    have = present.get(OUT_PIN >> 8, (set(), set()))[1]
+    res = {}
+
+    def try_set(name, cid, payload, addr, want="OK"):
+        try:
+            dev.pset(cid, payload, addr)
+            got = "OK"
+        except PagedStall as e:
+            got = e.result_name or f"status {getattr(e.__cause__, 'status', '?')}"
+        res[name] = (got, got == want)
+
+    def same(name, ok, now):
+        res[name] = ("unchanged" if ok else f"CHANGED to {now}", ok)
+
+    for i in range(pin_outputs(dev)):
+        pin_l, pin_r = dev.pget(OUT_PIN, i, 1)[0], dev.pget(OUT_PIN_R, i, 1)[0]
+        if pin_r != 0xFF:   # 0xFF would mean reset to default, not the current value
+            try_set(f"OUTPUT.PIN_R[{i}] = {pin_r}", OUT_PIN_R, bytes([pin_r]), i)
+        # The left pin's SET recomputes the right pin; only when it is already the partner is that a no-op.
+        if pin_l != 0xFF and pin_r == pin_l ^ 1:
+            try_set(f"OUTPUT.PIN[{i}] = {pin_l}", OUT_PIN, bytes([pin_l]), i)
+        else:
+            res[f"OUTPUT.PIN[{i}]"] = (f"skipped: right pin {pin_r} is not the partner of {pin_l}", True)
+        now = (dev.pget(OUT_PIN, i, 1)[0], dev.pget(OUT_PIN_R, i, 1)[0])
+        same(f"OUTPUT.PIN, PIN_R[{i}] read back", now == (pin_l, pin_r), now)
+    if (ADAT_TX_PIN & 0xFF) in have:
+        cur = dev.pget(ADAT_TX_PIN, 0, 1)[0]
+        if cur != 0xFF:
+            try_set(f"OUTPUT.ADAT_TX_PIN = {cur}", ADAT_TX_PIN, bytes([cur]), 0)
+            now = dev.pget(ADAT_TX_PIN, 0, 1)[0]
+            same("OUTPUT.ADAT_TX_PIN read back", now == cur, now)
+    if (DAC_MUTE_CONFIG & 0xFF) in have:
+        before = dev.pget(DAC_MUTE_CONFIG, 0, 16)
+        # Even the stored value queues a flash write and a restart; a zero hold is refused before that.
+        try_set("OUTPUT.DAC_MUTE_CONFIG, hold 0 ms", DAC_MUTE_CONFIG,
+                struct.pack("<BBBBHH8x", 1, 0, 0xFF, 0, 0, 0), 0, want="VC_ERR_VALUE")
+        now = dev.pget(DAC_MUTE_CONFIG, 0, 16)
+        same("OUTPUT.DAC_MUTE_CONFIG read back", now == before, now.hex())
+    return res
+
+
 def cmd_wired(a):
     """Every SET the registry marks WIRED_ONLY, USB_ONLY or SET_USB_ONLY must be BLOCKED over UDP. Each
-    is sent with a payload one byte longer than allowed, so a missing block could only fail the length."""
+    is sent with a payload one byte longer than allowed, so a missing block could only fail the length.
+    Then the output pin SETs, allowed over the air, must get past the gate (check_air_pin_sets)."""
     reg = json.loads((Path(__file__).resolve().parents[2] / "Documentation/protocol/dspi_commands.json").read_text())
     dev = udp_dev(a)
     present = dev.paged_commands()
@@ -276,7 +338,13 @@ def cmd_wired(a):
     for k, v in sorted(res.items()):
         print(f"  {k:32s} {v}")
     print(f"wired-only and USB-only SETs over UDP: {len(res)} checked, {len(res) - len(bad)} blocked")
-    return 1 if bad else 0
+    air = check_air_pin_sets(dev, present)
+    for k, (v, ok) in air.items():
+        print(f"  {k:40s} {v}{'' if ok else '  FAIL'}")
+    air_bad = [k for k, (_v, ok) in air.items() if not ok]
+    print(f"output pin SETs over UDP: {len(air)} checks, {len(air) - len(air_bad)} passed "
+          "(current values; DAC_MUTE_CONFIG must reach its handler and be refused there)")
+    return 1 if bad or air_bad else 0
 
 
 def _f32(b):
@@ -564,6 +632,88 @@ def cmd_cost(a):
     return 0
 
 
+def free_output_pins(dev, out):
+    """Free GPIOs for pin output `out` from OUTPUT.PIN_AVAIL: status, flags, groups, roles, generation,
+    then a valid and a free u64 mask."""
+    r = dev.pget(OUT_PIN_AVAIL, out, 24)
+    free = struct.unpack_from("<Q", r, 16)[0]
+    return [g for g in range(64) if free >> g & 1 and g not in RADIO_GPIOS]
+
+
+def cmd_pinmove(a):
+    """Bench: move one output pin over UDP to a free GPIO and back. Checks each reply arrives (resends are
+    reported), control stays with this client, Wi-Fi stays joined and the pin reads back over UDP and USB.
+    The original pins are restored over USB at the end whatever happened. Moving restarts the outputs."""
+    from tools.radio.wifi_setup import ST_JOINED, get_wifi
+    usbdev = usb()
+    lk = link(a)
+    dev = udp_dev(a, lk)
+    out = a.out
+    orig = (usbdev.pget(OUT_PIN, out, 1)[0], usbdev.pget(OUT_PIN_R, out, 1)[0])
+    if usbdev.pget(OUT_TYPE, out, 1)[0] == OUTPUT_TYPE_PWM:
+        sys.exit(f"output {out} runs PWM: its pin pair moves together, pick a slot that is not PWM")
+    if orig[1] != orig[0] ^ 1:
+        sys.exit(f"output {out}: right pin {orig[1]} is not the partner of {orig[0]}, so moving the left pin "
+                 "back would not restore it exactly")
+    free = free_output_pins(dev, out)
+    target = a.pin if a.pin is not None else next((g for g in free if g != orig[0]), None)
+    if target is None or target not in free or target == orig[0]:
+        sys.exit(f"no usable target pin (free: {free}); pass --pin with one of them")
+    w0, h0, s0 = get_wifi(usbdev), ctrl_holder(usbdev), ctrl_status(usbdev)
+    if w0["state"] != ST_JOINED:
+        sys.exit("Wi-Fi is not joined")
+    me = client_id(a).hex()
+    res = []
+
+    def check(cond, what):
+        res.append(bool(cond))
+        print("  ok  " if cond else "  FAIL", what, flush=True)
+
+    def move(pin, label):
+        sent = lk.resent
+        t = time.monotonic()
+        try:
+            dev.pset(OUT_PIN, bytes([pin]), out)
+            ok, why = True, "OK"
+        except (PagedStall, Timeout) as e:
+            ok, why = False, str(e)[:80]
+        ms = 1000 * (time.monotonic() - t)
+        check(ok, f"{label}: reply {why} in {ms:.1f} ms after {lk.resent - sent} resends")
+        # Requests through the settle keep the holder alive and show the radio still answers.
+        t_end = time.monotonic() + a.settle
+        while time.monotonic() < t_end:
+            dev.pget(OUT_PIN, out, 1)
+            time.sleep(0.2)
+        check(dev.pget(OUT_PIN, out, 1)[0] == pin and usbdev.pget(OUT_PIN, out, 1)[0] == pin,
+              f"{label}: pin {pin} reads back over UDP and USB")
+        h, w = ctrl_holder(usbdev), get_wifi(usbdev)
+        check(h["held"] and h["id"] == me, f"{label}: control still held by this client")
+        check(w["state"] == ST_JOINED and w["losses"] == w0["losses"] and w["joins"] == w0["joins"],
+              f"{label}: Wi-Fi joined, no loss or rejoin")
+
+    print(f"output {out}: pins {orig[0]}/{orig[1]}, moving to {target} and back")
+    try:
+        move(target, f"to GPIO {target}")
+        move(orig[0], f"back to GPIO {orig[0]}")
+        check(usbdev.pget(OUT_PIN_R, out, 1)[0] == orig[1], f"right pin {orig[1]} restored")
+    finally:
+        now = (usbdev.pget(OUT_PIN, out, 1)[0], usbdev.pget(OUT_PIN_R, out, 1)[0])
+        if now != orig:
+            print(f"restoring pins {orig[0]}/{orig[1]} over USB (found {now[0]}/{now[1]})")
+            if now[0] != orig[0]:
+                usbdev.pset(OUT_PIN, bytes([orig[0]]), out)
+            if usbdev.pget(OUT_PIN_R, out, 1)[0] != orig[1]:
+                usbdev.pset(OUT_PIN_R, bytes([orig[1]]), out)
+            res.append(False)
+    h1, s1 = ctrl_holder(usbdev), ctrl_status(usbdev)
+    d = {k: (h1[k] - h0[k]) & 0xFFFF for k in ("lapses", "takeovers")}
+    check(d["lapses"] == 0 and d["takeovers"] == 0, f"no lapse or takeover ({d})")
+    print(f"device: dedupe answers {(s1['dedupe'] - s0['dedupe']) & 0xFFFF}, replies lost "
+          f"{(s1['tx_lost'] - s0['tx_lost']) & 0xFFFF}, worst dispatch {s1['worst_us']} us")
+    print(f"pinmove: {sum(res)} of {len(res)} passed")
+    return 0 if all(res) else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", help="device address; found with DISCOVER when omitted")
@@ -595,7 +745,12 @@ def main():
     p.add_argument("--len", type=int, default=256)
     p = sub.add_parser("badtoken")
     p.add_argument("--n", type=int, default=20)
-    sub.add_parser("wired")
+    sub.add_parser("wired", help="wired-only SETs blocked over UDP, output pin SETs let through (no change)")
+    p = sub.add_parser("pinmove", help="bench: move an output pin over UDP to a free GPIO and back (restarts "
+                                       "the outputs; needs USB; a free GPIO may still be wired on the bench)")
+    p.add_argument("--out", type=int, default=0, help="pin output index")
+    p.add_argument("--pin", type=int, help="target GPIO; default the lowest free one")
+    p.add_argument("--settle", type=float, default=1.0, help="seconds after each move before checking")
     p = sub.add_parser("soak")
     p.add_argument("--n", type=int, default=10000)
     p.add_argument("--drop", type=float, default=0.10)

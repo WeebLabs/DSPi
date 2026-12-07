@@ -40,6 +40,10 @@ _Static_assert(PIN_STATE_MAX_CLAIMS <= 255, "PinState.count is a uint8_t");
 
 bool is_valid_gpio_pin(uint8_t pin) {
 #ifdef DSPI_PLATFORM_PINS
+#ifdef DSPI_RADIO
+    // The CYW43439 bus (radio/radio_port.h): a platform table must not hand these out.
+    if ((pin >= 23 && pin <= 25) || pin == 29) return false;
+#endif
     return dspi_platform_pin_valid(DSPI_PIN_FN_ANY, pin);
 #else
     if (pin >= 23 && pin <= 25) return false;   // Power/LED

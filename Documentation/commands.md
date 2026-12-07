@@ -847,19 +847,19 @@ The physical output bus. This page holds slot types and pins, output latency, th
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
 | 0x10 | `TYPE` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM |
-| 0x11 | `PIN` | G, S | pin output | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks |
+| 0x11 | `PIN` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks |
 | 0x12 | `PIN_AVAIL` | G | pin output | 24 | - |  | Pins one pin output could take: status, flags, generation, valid and free masks |
-| 0x13 | `PIN_R` | G, S | pin output | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner |
+| 0x13 | `PIN_R` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner |
 | 0x14 | `PWM_PIN_AVAIL` | G | pin output | 40 | - |  | Pins one PWM output could take, roles left and right: status, flags, generation, valid and free masks |
 | 0x15 | `PWM_LEVEL` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | PWM quality level of one slot, 0 Low, 1 Medium, 2 High; stored for every type |
 | 0x20 | `LATENCY` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | Requested output latency option ID; NOT_PWM options are refused while a slot is PWM |
 | 0x21 | `LATENCY_STATUS` | G | none | 12 | - |  | Requested and effective latency, ring target, batch, pending flag, option count |
 | 0x22 | `LATENCY_OPTIONS` | G | none | var | - |  | Every latency option, 8 bytes each, with its effective latency now |
 | 0x30 | `ADAT_TX_ENABLE` | G, S | none | 1 | 1 | DEFERRED, RESTART | ADAT output enable (build: `PICO_RP2350` only) |
-| 0x31 | `ADAT_TX_PIN` | G, S | none | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | ADAT output GPIO; 0xFF restores the default (build: `PICO_RP2350` only) |
+| 0x31 | `ADAT_TX_PIN` | G, S | none | 1 | 1 | DEFERRED, RESTART | ADAT output GPIO; 0xFF restores the default (build: `PICO_RP2350` only) |
 | 0x32 | `ADAT_TX_STATUS` | G | none | 8 | - |  | ADAT output status packet (build: `PICO_RP2350` only) |
 | 0x33 | `ADAT_TX_PIN_AVAIL` | G | none | 24 | - |  | Pins the ADAT output could take: status, flags, generation, valid and free masks (build: `PICO_RP2350` only) |
-| 0x40 | `DAC_MUTE_CONFIG` | G, S | none | 16 | 16 | DEFERRED, FLASH, RESTART, WIRED_ONLY | DAC hardware mute pin, polarity and timing |
+| 0x40 | `DAC_MUTE_CONFIG` | G, S | none | 16 | 16 | DEFERRED, FLASH, RESTART | DAC hardware mute pin, polarity and timing |
 | 0x41 | `DAC_MUTE_TEST` | S0 | none | - | 0 | DEFERRED, RESTART | Pulse the DAC hardware mute pin for about one second |
 | 0x42 | `DAC_MUTE_PIN_AVAIL` | G | none | 24 | - |  | Pins the DAC hardware mute could take: status, flags, generation, valid and free masks |
 
