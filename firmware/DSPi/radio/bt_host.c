@@ -5,6 +5,7 @@
  */
 #include "bt_host.h"
 #include "bt_hci.h"
+#include "radio_name.h"
 #include "radio_ram.h"
 
 #include <string.h>
@@ -151,42 +152,43 @@ void bt_l2_commit(BtHost *h, uint16_t n) {
 
 // ---- script and transmit ----
 
+// Write_Local_Name or the EIR from the unit name as it is now, so whichever send is last carries the latest.
+static uint16_t name_cmd(const BtHost *h, uint16_t op, uint8_t *o) {
+    uint8_t *p = o + 3, n;
+    char name[32];
+    memset(name, 0, sizeof name);
+    if (h->ops.name) h->ops.name(name);
+    uint8_t nl = radio_name_prep(name);
+    if (op == OP_LOCAL_NAME) {
+        n = 248;
+        memset(p, 0, n);
+        memcpy(p, name, nl);
+    } else {
+        n = 241;
+        memset(p, 0, n);
+        p[1] = (uint8_t)(nl + 1u);
+        p[2] = 0x09;   // complete local name
+        memcpy(p + 3, name, nl);
+        uint8_t *u = p + 3 + nl;
+        u[0] = 3;
+        u[1] = 0x03;   // complete list of 16-bit service UUIDs: Audio Sink
+        wr16(u + 2, 0x110Bu);
+    }
+    wr16(o, op);
+    o[2] = n;
+    return (uint16_t)(3u + n);
+}
+
 static uint16_t script_cmd(BtHost *h, uint8_t *o) {
     uint16_t op = 0, n = 0;
     uint8_t *p = o + 3;
-    char name[32];
     switch (h->step) {
     case S_MASK: op = OP_EVENT_MASK; memcpy(p, k_event_mask, 8); n = 8; break;
     case S_SSP: op = OP_SSP_MODE; p[0] = 1; n = 1; break;
     case S_POLICY: op = OP_DEF_LINK_POLICY; wr16(p, 0x0005u); n = 2; break;   // role switch, sniff
     case S_COD: op = OP_COD; p[0] = (uint8_t)COD_SPEAKER; p[1] = (uint8_t)(COD_SPEAKER >> 8); p[2] = (uint8_t)(COD_SPEAKER >> 16); n = 3; break;
-    case S_NAME:
-    case S_EIR: {
-        memset(name, 0, sizeof name);
-        if (h->ops.name) h->ops.name(name);
-        name[31] = 0;
-        // The device name is empty until a user sets one; phones then list a blank entry.
-        if (!name[0]) memcpy(name, "DSPi", 4);   // same fallback as mDNS
-        uint8_t nl = (uint8_t)strlen(name);
-        if (h->step == S_NAME) {
-            op = OP_LOCAL_NAME;
-            n = 248;
-            memset(p, 0, n);
-            memcpy(p, name, nl);
-        } else {
-            op = OP_EIR;
-            n = 241;
-            memset(p, 0, n);
-            p[1] = (uint8_t)(nl + 1u);
-            p[2] = 0x09;   // complete local name
-            memcpy(p + 3, name, nl);
-            uint8_t *u = p + 3 + nl;
-            u[0] = 3;
-            u[1] = 0x03;   // complete list of 16-bit service UUIDs: Audio Sink
-            wr16(u + 2, 0x110Bu);
-        }
-        break;
-    }
+    case S_NAME: return name_cmd(h, OP_LOCAL_NAME, o);
+    case S_EIR: return name_cmd(h, OP_EIR, o);
     case S_PAGE_TYPE: op = OP_PAGE_SCAN_TYPE; p[0] = 1; n = 1; break;   // interlaced
     case S_INQ_TYPE: op = OP_INQ_SCAN_TYPE; p[0] = 1; n = 1; break;
     default: return 0;
@@ -194,6 +196,28 @@ static uint16_t script_cmd(BtHost *h, uint8_t *o) {
     wr16(o, op);
     o[2] = (uint8_t)n;
     return (uint16_t)(3u + n);
+}
+
+// A rename queues Write_Local_Name and the EIR as parameterless records; the name goes in when sent.
+static bool is_rename(const uint8_t *rec) {
+    uint16_t op = rd16(rec + 2);
+    return rd16(rec) == 3u && rec[4] == 0 && (op == OP_LOCAL_NAME || op == OP_EIR);
+}
+
+static void rename_queue(BtHost *h, uint16_t op) {
+    for (uint16_t at = 0; at < h->cmdq_len; at = (uint16_t)(at + 2u + rd16(h->cmdq + at)))
+        if (is_rename(h->cmdq + at) && rd16(h->cmdq + at + 2) == op) return;   // one already waits
+    bt_host_cmd(h, op, NULL, 0);
+}
+
+// Only what the controller has already been sent is sent again: the script reads the name when it gets
+// there. A record never completes on its own script step, so the step sequence is untouched.
+void bt_host_rename(BtHost *h) {
+    bool ready = h->state == BT_HOST_READY, cfg = h->state == BT_HOST_CONFIG;
+    if (ready || (cfg && (h->step > S_NAME || (h->step == S_NAME && h->waiting && h->wait_op == OP_LOCAL_NAME))))
+        rename_queue(h, OP_LOCAL_NAME);
+    if (ready || (cfg && (h->step > S_EIR || (h->step == S_EIR && h->waiting && h->wait_op == OP_EIR))))
+        rename_queue(h, OP_EIR);
 }
 
 bool RADIO_HOT_RAM(bt_host_tx_due)(const BtHost *h) {
@@ -205,7 +229,13 @@ bool RADIO_HOT_RAM(bt_host_tx_due)(const BtHost *h) {
 uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
     if (!h->waiting && h->cmd_credits) {
         uint16_t n = 0;
-        if (h->cmdq_len) {
+        if (h->cmdq_len && is_rename(h->cmdq)) {
+            if (cap >= 3u + 248u) {
+                uint16_t op = rd16(h->cmdq + 2);
+                q_pop(h->cmdq, &h->cmdq_len, out, cap);
+                n = name_cmd(h, op, out);
+            }
+        } else if (h->cmdq_len) {
             n = q_pop(h->cmdq, &h->cmdq_len, out, cap);
         } else if (h->state == BT_HOST_CONFIG && cap >= 3u + 248u) {
             n = script_cmd(h, out);

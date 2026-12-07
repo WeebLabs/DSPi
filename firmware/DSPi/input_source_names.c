@@ -72,6 +72,10 @@ void device_name_get(char out[DEVICE_NAME_LEN]) {
     get_entry(BOARD_ENTRY, preset_stored_device_name(), out);
 }
 
+uint8_t device_name_generation(void) {
+    return *(volatile uint8_t *)&s_staged_gen[BOARD_ENTRY];
+}
+
 bool input_source_names_pending(void) {
     return s_staged_mask != 0;
 }

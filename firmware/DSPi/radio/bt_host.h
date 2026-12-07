@@ -128,6 +128,9 @@ typedef struct {
 // Starts the configuration script. acl_len and acl_num as Read_Buffer_Size reported them.
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num);
 void bt_host_set_scan(BtHost *h, uint8_t scan);
+// The unit name changed: Write_Local_Name and the EIR go again through the command queue, if the
+// controller already has them. Safe in any state; repeated calls before the sends coalesce.
+void bt_host_rename(BtHost *h);
 // One HCI packet from the controller (event or ACL), received at now_us.
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us);
 // Next packet the credits allow: copied to out (cap bytes), its HCI type in *type. 0 when none.

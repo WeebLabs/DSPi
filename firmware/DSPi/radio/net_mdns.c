@@ -3,6 +3,7 @@
  * Rules: research_wifi.md 5.7 and 5.8. Design and limits: current_architecture.md "Discovery (Phase 5)".
  */
 #include "net_mdns.h"
+#include "radio_name.h"
 #include "radio_svc.h"
 #include "radio_ram.h"
 
@@ -51,6 +52,7 @@ enum { L_OTHER = 0, L_ME, L_DSPI, L_UDP, L_LOCAL, L_SVCS, L_DNSSD, L_RME, L_RAOP
 #define SHARED           (MR_PTR | MR_META | MR_RPTR | MR_RMETA)
 #define TTL_LONG         (MR_PTR | MR_TXT | MR_META | MR_RPTR | MR_RTXT | MR_RMETA)
 #define GOODBYE          (MR_A | MR_PTR | MR_SRV | MR_TXT | MR_META | MR_RPTR | MR_RSRV | MR_RTXT | MR_RMETA)
+#define RAOP_NAMED       (MR_RPTR | MR_RSRV | MR_RTXT)   // the goodbye a rename owes the old instance
 
 static const uint8_t k_group_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB };
 static const uint8_t k_rname[MDNS_RECORDS] = { NM_HOST, NM_HOST, NM_SVC, NM_INST, NM_INST, NM_INST, NM_META,
@@ -113,10 +115,8 @@ uint8_t net_mdns_raop_label(const NetMdns *m, const uint8_t mac[6], char out[MDN
     out[k++] = '@';
     char name[32];
     memset(name, 0, sizeof name);
-    if (m->rname) m->rname(name);
-    uint8_t nl = 0;
-    while (nl < sizeof name && name[nl]) nl++;
-    if (!nl) memcpy(name, "DSPi", nl = 4);
+    if (m->rname) m->rname(name, false);
+    uint8_t nl = radio_name_prep(name);
     memcpy(out + k, name, nl);
     k = (uint8_t)(k + nl);
     if (m->suffix) {
@@ -926,6 +926,30 @@ static void services_changed(NetMdns *m, uint16_t was, uint32_t now) {
     else m->recs = now_set;
 }
 
+static void rename_commit(NetMdns *m) {
+    char b[32];
+    m->renaming = 0;
+    if (m->rname) m->rname(b, true);
+}
+
+// After the old instance's goodbye: the new name is probed and announced like any added record.
+static void rename_done(NetMdns *m, uint32_t now) {
+    if (!m->renaming) return;
+    rename_commit(m);
+    if (m->want_raop && m->state >= MDNS_PROBE && m->state <= MDNS_ON) reprobe(m, now);
+}
+
+void net_mdns_raop_rename(NetMdns *m, uint32_t now) {
+    if (m->want_raop && (m->state == MDNS_ANNOUNCE || m->state == MDNS_ON)) {
+        m->bye |= RAOP_NAMED;
+        m->renaming = 1;
+        return;
+    }
+    if (m->renaming) return;   // the goodbye still owed commits whatever the name is by then
+    rename_commit(m);
+    if (m->want_raop && m->state == MDNS_PROBE) reprobe(m, now);   // probes carry the instance name
+}
+
 void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now) {
     uint16_t was = active(m);
     m->want = want;
@@ -941,6 +965,10 @@ void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNa
     m->rtxt = txt && txt_len(txt, NULL) <= MDNS_TXT_MAX &&
               txt_len(txt, NULL) + txt_len(m->txt, m->txt_tail) <= MDNS_TXT_PAIR_MAX ? txt : "";
     m->rname = name;
+    if (want && !m->want_raop && name && !m->renaming) {   // a goodbye still owed commits it instead
+        char b[32];
+        name(b, true);
+    }
     m->want_raop = want;
     services_changed(m, was, now);
     if (port == m->rport) return;
@@ -953,6 +981,7 @@ void net_mdns_radio_reset(NetMdns *m) {
     m->state = MDNS_OFF;
     m->pend = m->lg_ans = m->bye = 0;
     m->igmp = 0;
+    if (m->renaming) rename_commit(m);
 }
 
 // The radio's multicast list: mDNS and all-hosts while wanted, empty otherwise (research_wifi.md 3.2).
@@ -1007,6 +1036,7 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
         m->state = MDNS_OFF;   // a new link or address is probed afresh (RFC 6762 8.3)
         m->pend = m->lg_ans = m->bye = 0;
         m->igmp = 0;
+        if (m->renaming) rename_commit(m);
         return;
     }
     switch (m->state) {
@@ -1030,7 +1060,10 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
             m->pend = m->lg_ans = 0;
             m->igmp = 0;
             m->bye = (uint16_t)((m->bye | m->recs) & GOODBYE);
-            if (m->state == MDNS_OFF) return;
+            if (m->state == MDNS_OFF) {
+                if (m->renaming) rename_commit(m);
+                return;
+            }
         } else if (n->ip != m->ip) {
             probe_again(m, n, now, 0);
         }
@@ -1043,11 +1076,15 @@ void net_mdns_poll(NetMdns *m, NetIf *n, RadioSvc *s, uint32_t now, bool busy) {
         if (!busy && send_response(m, n, s, eth, m->bye, 0, 0)) {
             m->state = MDNS_OFF;
             m->bye = 0;
+            rename_done(m, now);
         }
         return;
     }
     if (m->bye && !busy && m->state != MDNS_PROBE) {
-        if (send_response(m, n, s, eth, m->bye, 0, 0)) m->bye = 0;
+        if (send_response(m, n, s, eth, m->bye, 0, 0)) {
+            m->bye = 0;
+            rename_done(m, now);
+        }
         return;
     }
     bool timed = after(now, m->due) && (!busy || after(now, m->due + DEFER_MAX_US));

@@ -32,6 +32,7 @@ typedef struct {
     void    *prev_udp_ctx;
     NetUdpFn prev_big;
     void    *prev_big_ctx;
+    char     name[32];   // the instance name mDNS advertises, until it commits a rename
 } ApLease;
 // The rest of the arena is the shared region: RSA scratch until RECORD, then the jitter ring.
 #define AP_U_OFF ((AP_LEASE_OFF + sizeof(ApLease) + 3u) & ~(size_t)3u)
@@ -67,7 +68,15 @@ const ApRsaKey *airplay_key(void) { return &ap_airplay_key; }
 
 static uint32_t now_us(void) { return time_us_32(); }
 static void kick(void) { bg_job_start(&s_job); }
-static void name_fn(char out[32]) { device_name_get(out); }
+// The lease holds the advertised name; with no lease (goodbye after it ended) the unit name stands in.
+static void name_fn(char out[32], bool commit) {
+    if (!s_ap) {
+        device_name_get(out);
+        return;
+    }
+    if (commit) device_name_get(lease()->name);
+    memcpy(out, lease()->name, 32);
+}
 
 static bool job_step(void *ctx, uint32_t deadline_us) {
     uint32_t dl = time_us_32() + AP_STEP_CAP_US;
@@ -191,6 +200,13 @@ bool RADIO_HOT_RAM(airplay_leased)(void) { return s_ap != NULL; }
 // A held lease counts as always due (an AirPlay session keeps every pass); otherwise only lease_take.
 bool RADIO_HOT_RAM(airplay_due)(void) {
     return s_enabled && (s_ap || (fits(input_arena_get_owner()) && !bt_audio_leased()));
+}
+
+void airplay_rename(void) {
+    if (!s_ap) return;
+    char now[32];
+    device_name_get(now);
+    if (memcmp(now, lease()->name, sizeof now) != 0) net_mdns_raop_rename(s_mdns, time_us_32());
 }
 
 void airplay_arena_claim(InputArenaOwner owner) {

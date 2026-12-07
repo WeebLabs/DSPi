@@ -41,7 +41,12 @@ static void bond_new(void *ctx, const uint8_t a[6], const uint8_t key[16], uint8
     g_have_bond = 1;
     g_bonds_new++;
 }
-static void name(char out[32]) { strcpy(out, "DSPi Test"); }
+static char g_bt_name[32] = "DSPi Test";
+static void name(char out[32]) { memcpy(out, g_bt_name, 32); }
+static void set_name(const char *s) {
+    memset(g_bt_name, 0, sizeof g_bt_name);
+    memcpy(g_bt_name, s, strlen(s) < 32 ? strlen(s) : 32);
+}
 
 // A playout following the stream as bt_audio.c sync_stream() does: a new start restarts it, anything
 // but streaming lets it drain. RP2040-sized ring, pulled every millisecond while it is ready.
@@ -621,6 +626,30 @@ static void avdtp_tests(void) {
     junk[3] = (uint8_t)g_seq++;
     phone_pdu(med, junk, sizeof junk, 1021);
     CHECK(m->frame_errs == 1, "bad payload counted");
+    // A rename mid-stream: name and EIR go out between media packets; link, channels and stream untouched.
+    uint32_t pk0 = m->packets;
+    uint16_t disc0 = g_h.n[BT_N_DISCONNECTS], l2c0 = g_h.n[BT_N_L2_CONNS];
+    int media0 = g_media_pkts;
+    set_name("Streaming Rename");
+    bt_host_rename(&g_h);
+    g_now += 20317u;
+    media_packet(med, 7, 679);
+    EXPECT_CMD(0x0C13);
+    CHECK(!memcmp(g_out + 3, "Streaming Rename", 17), "mid-stream rename: local name");
+    g_now += 20317u;
+    media_packet(med, 7, 679);
+    cc(0x0C13, 0, NULL, 0);
+    EXPECT_CMD(0x0C52);
+    CHECK(g_out[5] == 0x09 && !memcmp(g_out + 6, "Streaming Rename", 16), "mid-stream rename: EIR");
+    cc(0x0C52, 0, NULL, 0);
+    g_now += 20317u;
+    media_packet(med, 7, 679);
+    CHECK(!tx(), "mid-stream rename: nothing else sent");
+    CHECK(g_h.connected && g_h.encrypted && g_h.av.state == BT_AV_STREAMING && g_h.av.media && g_h.av.sig,
+          "mid-stream rename: link, channels and stream untouched");
+    CHECK(m->packets == pk0 + 3 && g_media_pkts == media0 + 3 && g_h.n[BT_N_DISCONNECTS] == disc0 &&
+          g_h.n[BT_N_L2_CONNS] == l2c0, "mid-stream rename: media kept flowing (%u packets)", m->packets - pk0);
+    set_name("DSPi Test");
     burst_then_steady(sig, med, seid);
     resume_tests(sig, med, seid);
     CHECK(av(sig, 0x09, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "suspend");
@@ -833,6 +862,166 @@ static void fuzz(int rounds) {
     }
 }
 
+// True when g_out is Write_Local_Name or Write_EIR carrying exactly want as the name.
+static bool name_is(const char *want) {
+    size_t k = strlen(want);
+    if (rd16(g_out) == 0x0C13) return g_out[2] == 248 && !memcmp(g_out + 3, want, k) && g_out[3 + k] == 0;
+    return rd16(g_out) == 0x0C52 && g_out[2] == 241 && g_out[4] == k + 1 && g_out[5] == 0x09 &&
+           !memcmp(g_out + 6, want, k) && g_out[6 + k] == 3 && g_out[7 + k] == 0x03;
+}
+
+// Answers commands until none is due; counts name and EIR writes, each checked against want.
+static void run_out(const char *want, int *names, int *eirs, int *total, int line) {
+    *names = *eirs = *total = 0;
+    while (tx()) {
+        CHECK(g_type == BT_PKT_CMD, "line %d: commands only", line);
+        uint16_t op = rd16(g_out);
+        if (op == 0x0C13 || op == 0x0C52) {
+            CHECK(name_is(want), "line %d: 0x%04X carries \"%s\"", line, op, want);
+            *(op == 0x0C13 ? names : eirs) += 1;
+        }
+        (*total)++;
+        CHECK(!tx(), "line %d: one command at a time", line);
+        cc(op, 0, NULL, 0);
+    }
+}
+
+// The script up to and including the command at index stop, left unanswered.
+static void script_until(const BtHostOps *ops, unsigned stop) {
+    static const uint16_t seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43 };
+    bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    for (unsigned i = 0; i <= stop; i++) {
+        EXPECT_CMD(seq[i]);
+        if (i < stop) cc(seq[i], 0, NULL, 0);
+    }
+}
+
+// SYS.DEVICE_NAME renames (bt_host_rename): only what the controller already has goes again, through the
+// command queue; the script's step sequence is never disturbed and repeated renames coalesce.
+static void rename_tests(const BtHostOps *ops) {
+    int nm, ei, tot;
+    set_name("DSPi Test");
+    bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+
+    // Ready: exactly name then EIR, nothing else.
+    set_name("Renamed Unit");
+    uint16_t cmds0 = g_h.n[BT_N_CMDS];
+    bt_host_rename(&g_h);
+    EXPECT_CMD(0x0C13);
+    CHECK(name_is("Renamed Unit") && !tx(), "ready: local name first, one at a time");
+    cc(0x0C13, 0, NULL, 0);
+    EXPECT_CMD(0x0C52);
+    CHECK(name_is("Renamed Unit"), "ready: then the EIR");
+    cc(0x0C52, 0, NULL, 0);
+    CHECK(!tx() && g_h.n[BT_N_CMDS] == cmds0 + 2 && g_h.state == BT_HOST_READY, "ready: two commands and no more");
+
+    // Two renames before any send: one pair, with the last name.
+    set_name("First");
+    bt_host_rename(&g_h);
+    set_name("Second");
+    bt_host_rename(&g_h);
+    run_out("Second", &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1 && tot == 2, "coalesced: one pair (%d %d %d)", nm, ei, tot);
+
+    // A rename while the previous name write is out: that write is stale, so both go again.
+    set_name("Third");
+    bt_host_rename(&g_h);
+    EXPECT_CMD(0x0C13);
+    set_name("Fourth");
+    bt_host_rename(&g_h);
+    cc(0x0C13, 0, NULL, 0);
+    EXPECT_CMD(0x0C52);
+    CHECK(name_is("Fourth"), "rename during a rename: the EIR already has the latest");
+    cc(0x0C52, 0, NULL, 0);
+    run_out("Fourth", &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 0 && tot == 1, "rename during a rename: the stale name write is redone (%d %d)", nm, ei);
+
+    // Cleared: the fallback.
+    set_name("");
+    bt_host_rename(&g_h);
+    run_out("DSPi", &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1 && tot == 2, "cleared: fallback name and EIR");
+
+    // UTF-8: a name the 31-byte cut splits loses the partial character, never sends half of it.
+    char u[40];
+    memset(u, 'a', 29);
+    memcpy(u + 29, "\xE2\x82\xAC", 4);   // the euro sign's third byte falls past 31
+    set_name(u);
+    bt_host_rename(&g_h);
+    u[29] = 0;
+    run_out(u, &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1, "UTF-8: three-byte character cut at 31 dropped whole");
+    memset(u, 'b', 28);
+    memcpy(u + 28, "\xE2\x82\xAC", 4);   // exactly 31 bytes: kept
+    set_name(u);
+    bt_host_rename(&g_h);
+    run_out(u, &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1, "UTF-8: a character ending at byte 31 kept");
+    memset(u, 'c', 30);
+    memcpy(u + 30, "\xC3\xA9", 3);   // two-byte character from byte 30
+    set_name(u);
+    bt_host_rename(&g_h);
+    u[30] = 0;
+    run_out(u, &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1, "UTF-8: two-byte character cut at 31 dropped whole");
+    set_name("\xE2\x82");   // nothing but a partial character: the fallback
+    bt_host_rename(&g_h);
+    run_out("DSPi", &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1, "UTF-8: a lone partial character falls back");
+
+    // Before the script reaches the name: nothing queued, the script reads the new name once.
+    set_name("Old");
+    script_until(ops, 1);
+    set_name("Early");
+    bt_host_rename(&g_h);
+    CHECK(g_h.cmdq_len == 0, "early rename: nothing queued");
+    cc(0x0C56, 0, NULL, 0);
+    run_out("Early", &nm, &ei, &tot, __LINE__);
+    CHECK(nm == 1 && ei == 1 && tot == 7 && g_h.state == BT_HOST_READY, "early rename: no duplicate (%d %d %d)", nm, ei, tot);
+
+    // The name write out: it is redone after it, the script's EIR reads the new name, the steps carry on.
+    set_name("Old");
+    script_until(ops, 4);
+    set_name("Middle");
+    bt_host_rename(&g_h);
+    cc(0x0C13, 0, NULL, 0);
+    EXPECT_CMD(0x0C13);
+    CHECK(name_is("Middle"), "mid-script: the name again, from the queue");
+    cc(0x0C13, 0, NULL, 0);
+    EXPECT_CMD(0x0C52);
+    CHECK(name_is("Middle"), "mid-script: the script's EIR has the new name");
+    cc(0x0C52, 0, NULL, 0);
+    EXPECT_CMD(0x0C47);
+    cc(0x0C47, 0, NULL, 0);
+    EXPECT_CMD(0x0C43);
+    cc(0x0C43, 0, NULL, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(g_h.state == BT_HOST_READY && !tx(), "mid-script: ready, nothing more");
+
+    // The EIR write out: both go again before the rest of the script.
+    set_name("Old");
+    script_until(ops, 5);
+    set_name("Late");
+    bt_host_rename(&g_h);
+    cc(0x0C52, 0, NULL, 0);
+    static const uint16_t after[] = { 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C1A };
+    for (unsigned i = 0; i < 5; i++) {
+        EXPECT_CMD(after[i]);
+        if (i < 2) CHECK(name_is("Late"), "late in the script: 0x%04X has the new name", after[i]);
+        CHECK(g_h.state == BT_HOST_CONFIG || i == 4, "late in the script: still configuring until the scan write");
+        cc(after[i], 0, NULL, 0);
+    }
+    CHECK(g_h.state == BT_HOST_READY && !tx(), "late in the script: ready, nothing more");
+
+    // A host that has not started: nothing to do.
+    memset(&g_h, 0, sizeof g_h);
+    bt_host_rename(&g_h);
+    CHECK(g_h.cmdq_len == 0 && !tx(), "idle host: nothing queued");
+    set_name("DSPi Test");
+}
+
 // An unset device name reads back empty; the controller must still get a non-empty name and EIR.
 static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
@@ -877,6 +1066,7 @@ int main(int argc, char **argv) {
     g_h.ms.starts = 9;   // a controller restart (radio restart) runs the host's init again under the same lease
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.ms.starts == 9, "stream starts survive a host restart, so the playout sees the next start (%u)", g_h.ms.starts);
+    rename_tests(&ops);
     empty_name();   // last: it re-initialises the shared host
     return test_summary("bt_host_test");
 }

@@ -46,8 +46,9 @@ typedef struct {
     uint16_t tx_lost;      // sends that found no buffer or credit within the retry window
 } MdnsStats;
 
-// The device name for the AirPlay instance label, NUL padded (input_source_names.h device_name_get).
-typedef void (*MdnsNameFn)(char out[32]);
+// The AirPlay instance's name as advertised, NUL padded. commit: the unit name becomes the advertised
+// one first. The caller holds the advertised copy, so a goodbye can still name the old instance.
+typedef void (*MdnsNameFn)(char out[32], bool commit);
 
 typedef struct NetMdns {
     // Configuration (net_mdns_config, net_mdns_raop).
@@ -65,6 +66,7 @@ typedef struct NetMdns {
     uint8_t  igmp;         // membership reports owed
     uint8_t  mc;           // radio multicast list (MC_* in net_mdns.c)
     uint8_t  lg_qn;        // legacy question: name id
+    uint8_t  renaming;     // the AirPlay name changes once the goodbye for the old instance is out
     uint16_t pend;         // multicast answers owed (MR_*)
     uint16_t lg_ans;       // legacy reply answers owed, 0 when none
     uint16_t recs;         // records probed or announced for the services wanted then
@@ -88,6 +90,9 @@ void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now);
 // _raop._tcp, advertised while want; txt and name as for net_mdns_init. Either service alone
 // keeps the host name; the last one off sends the goodbyes and leaves the group.
 void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNameFn name, uint32_t now);
+// The unit name changed: an announced AirPlay instance gets a goodbye (TTL 0) under the advertised
+// name, then the new name is committed, probed and announced. Repeated calls before that coalesce.
+void net_mdns_raop_rename(NetMdns *m, uint32_t now);
 // The radio restarted: its multicast list is empty and its ioctl engine was reset.
 void net_mdns_radio_reset(NetMdns *m);
 // Once per radio pass while UP. busy: this pass already did bus work, so sends wait (briefly).

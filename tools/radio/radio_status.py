@@ -1436,6 +1436,111 @@ def fmt_bt_prof(pages):
     return "\n".join(out)
 
 
+NAME_CHECK = "Radio Name Check \u00e9".encode()   # dummy, with a two-byte UTF-8 character
+
+
+def bt_audio_raw(dev):
+    r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
+    ncount, = struct.unpack_from("<H", r, 122)
+    return dict(host=r[1], av=r[16], flags=r[0], n=struct.unpack_from(f"<{ncount}H", r, 124))
+
+
+def snoop_names(dev):
+    """Bench builds: Write_Local_Name and EIR names sent since the last radio restart, if the log had room."""
+    pages = dev.paged_commands()
+    if (DIAG_BT_SNOOP & 0xFF) not in pages.get(DIAG_PAGE, (frozenset(), frozenset()))[0]:
+        return None
+    from tools.radio.bt_snoop_dump import parse, read_log
+    log, dropped = read_log(dev)
+    seen = []
+    for r in parse(log):
+        d = r["data"]
+        if r["dir"] or r["type"] != 1 or len(d) < 6:
+            continue
+        op = d[0] | d[1] << 8
+        if op == 0x0C13:
+            seen.append(("name", d[3:].split(b"\0")[0]))
+        elif op == 0x0C52 and d[5] == 0x09:
+            seen.append(("EIR", d[6:5 + d[4]]))
+    return seen, dropped
+
+
+def cmd_name_check(dev):
+    """Renames the unit to a dummy over USB, reads back every radio name that has a readback, restores the name."""
+    raw = bytes(dev.pget(SYS_DEVICE_NAME, length=32))
+    orig = raw.split(b"\0")[0]
+    fails = []
+
+    def check(cond, msg):
+        print(("ok    " if cond else "FAIL  ") + msg)
+        if not cond:
+            fails.append(msg)
+
+    def until(fn, timeout_s):
+        end = time.monotonic() + timeout_s
+        while True:
+            v = fn()
+            if v or time.monotonic() >= end:
+                return v
+            time.sleep(0.05)
+
+    m0, a0, b0 = get_mdns(dev), get_airplay(dev), bt_audio_raw(dev)
+    advertised = bool(a0["flags"] & 0x10)
+    bt_ready = b0["host"] == 2
+    print(f"before: name {orig!r}; mDNS {name_of(MDNS_STATES, m0['state'])} host label {m0['label']}; AirPlay "
+          f"{'advertised' if advertised else 'not advertised'}; Bluetooth host {name_of(BT_HOST_STATES, b0['host'])}, "
+          f"AVDTP {name_of(BT_AV, b0['av'])}")
+    try:
+        t0 = time.monotonic()
+        dev.pset(SYS_DEVICE_NAME, NAME_CHECK + b"\0")
+        got = bytes(dev.pget(SYS_DEVICE_NAME, length=32)).split(b"\0")[0]
+        check(got == NAME_CHECK, f"SYS.DEVICE_NAME reads back the dummy ({got!r})")
+        if bt_ready:
+            cmds = BT_N.index("cmds")
+            b1 = until(lambda: (lambda b: b if b["n"][cmds] >= b0["n"][cmds] + 2 else None)(bt_audio_raw(dev)), 2.0)
+            check(b1 is not None, f"Bluetooth: name and EIR written ({time.monotonic() - t0:.2f} s)")
+            b1 = b1 or bt_audio_raw(dev)
+            keep = [BT_N.index(k) for k in ("disconnects", "conns", "cmd_fails")]
+            check(all(b1["n"][i] == b0["n"][i] for i in keep) and b1["av"] == b0["av"] and b1["host"] == 2,
+                  "Bluetooth: no disconnect, no failed command, AVDTP state and host state unchanged")
+            sn = snoop_names(dev)
+            if sn is None:
+                print("info  Bluetooth: no HCI capture in this build, names on air not read back")
+            elif not any(v == NAME_CHECK for _, v in sn[0]):
+                print(f"info  Bluetooth: HCI capture full or missed it ({sn[1]} records dropped)")
+            else:
+                kinds = {k for k, v in sn[0] if v == NAME_CHECK}
+                check(kinds == {"name", "EIR"}, f"Bluetooth: HCI capture shows the dummy in {sorted(kinds)}")
+        else:
+            print(f"skip  Bluetooth: host {name_of(BT_HOST_STATES, b0['host'])}, the init script will read the name")
+        if advertised:
+            m1 = until(lambda: (lambda m: m if m["probes"] >= m0["probes"] + 3 else None)(get_mdns(dev)), 3.0)
+            check(m1 is not None and m1["responses"] > m0["responses"],
+                  f"AirPlay: goodbye sent, new name probed ({time.monotonic() - t0:.2f} s)")
+            m2 = until(lambda: (lambda m: m if m["state"] == 4 else None)(get_mdns(dev)), 5.0)
+            a1 = get_airplay(dev)
+            check(m2 is not None and a1["flags"] & 0x10, f"AirPlay: announced again ({time.monotonic() - t0:.2f} s)")
+            m2 = m2 or get_mdns(dev)
+            check(m2["renames"] == m0["renames"], f"mDNS: no name conflict (renames {m2['renames']})")
+        else:
+            print("skip  AirPlay: not advertised, nothing to re-announce")
+        m3 = get_mdns(dev)
+        check(m3["label"] == m0["label"], f"mDNS host label unchanged ({m3['label']}): it carries the MAC, not the name")
+        print("info  UDP DISCOVER reads the name live: check with tools/radio/udp_ctrl.py discover from the network")
+    finally:
+        try:
+            dev.pset(SYS_DEVICE_NAME, orig + b"\0")
+            back = bytes(dev.pget(SYS_DEVICE_NAME, length=32)).split(b"\0")[0]
+            print(f"restored device name {orig!r}" + ("" if back == orig else f" BUT it reads back {back!r}"))
+            if back != orig:
+                fails.append("restore")
+        except Exception as e:  # noqa: BLE001
+            print(f"WARNING: could not restore device name {orig!r}: {e}")
+            fails.append("restore")
+    print(f"name check: {len(fails)} failed")
+    return 1 if fails else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--watch", nargs="?", const=1.0, type=float, metavar="SECONDS")
@@ -1452,6 +1557,8 @@ def main(argv=None):
     ap.add_argument("--net", action="store_true",
                     help="DHCP lease and IP counters; with --restart also wait for a lease after each restart")
     ap.add_argument("--mdns", action="store_true", help="mDNS responder state, host name and counters")
+    ap.add_argument("--name-check", action="store_true",
+                    help="rename the unit to a dummy over USB, read back each radio name, restore the name")
     ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off"],
                     help="AirPlay receiver status; on or off stores the enable first")
     ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden"],
@@ -1512,6 +1619,8 @@ def main(argv=None):
             return cmd_poll_peaks(dev, a.clear)
         if a.restart:
             return cmd_restart(dev, a.restart, a.bt, a.net)
+        if a.name_check:
+            return cmd_name_check(dev)
         if a.mdns:
             print(fmt_mdns(get_mdns(dev)))
             return 0

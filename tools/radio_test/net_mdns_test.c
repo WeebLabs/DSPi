@@ -987,8 +987,15 @@ static void test_txt_tail(void) {
 
 static const char RTXT[] = "txtvers=1\nch=2\ncn=0,1\net=0,1\nek=1\nmd=0\npw=false\nsm=false\nsr=44100\nss=16\nsv=false\n"
                            "tp=UDP\nvn=65537\nvs=105.1\nda=true\nsf=0x4\nfv=76400.10\nam=DSPi1,1";
-static char g_name[33] = "Living Room";
-static void name_fn(char o[32]) { memcpy(o, g_name, 32); }
+static char g_name[33] = "Living Room", g_adv[32];   // the unit name, and the name advertised (airplay.c)
+static int g_commits;
+static void name_fn(char o[32], bool commit) {
+    if (commit) {
+        memcpy(g_adv, g_name, 32);
+        g_commits++;
+    }
+    memcpy(o, g_adv, 32);
+}
 #define RINST "2CCF679FA7E8@Living Room._raop._tcp.local"
 
 // Runs to ON after a configuration change, then lets the per-record limit pass.
@@ -1133,6 +1140,89 @@ static void test_raop(void) {
     memcpy(g_name, "Living Room", 12);
 }
 
+// A unit rename: goodbye (TTL 0) for the old instance under its old name, then probe and announce
+// the new one; the host name and the _dspi instance keep theirs. Renames coalesce while the goodbye waits.
+#define RINST2 "2CCF679FA7E8@Kitchen \xC3\xA9t\xC3\xA9._raop._tcp.local"
+static void test_raop_rename(void) {
+    char lab[MDNS_RLABEL_MAX];
+    Dec x;
+    setup();
+    memcpy(g_name, "Living Room", 12);
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    join();
+    settle();
+    CHECK(M.state == MDNS_ON, "rename: starts ON");
+
+    // Two renames before the next pass: one goodbye under the advertised name, then the last name.
+    memset(g_name, 0, sizeof g_name);
+    strcpy(g_name, "Bedroom");
+    net_mdns_raop_rename(&M, T);
+    memset(g_name, 0, sizeof g_name);
+    strcpy(g_name, "Kitchen \xC3\xA9t\xC3\xA9");
+    net_mdns_raop_rename(&M, T);
+    CHECK(net_mdns_raop_label(&M, MAC, lab) && strcmp(lab, "2CCF679FA7E8@Living Room") == 0,
+          "rename: old name advertised until the goodbye (%s)", lab);
+    CHECK(net_mdns_due(&M, &RB.net, T), "rename: the poll gate opens for the goodbye");
+    uint16_t probes0 = M.st.probes;
+    CHECK(poll_at(T + 1000, false) && out_mdns(&x) && x.an == 3, "rename goodbye: 3 records (%u)", x.an);
+    bool ok = true;
+    for (int i = 0; i < x.an; i++) ok &= x.r[i].ttl == 0;
+    const DRec *r = find(&x, 0, 3, "_raop._tcp.local", 12);
+    CHECK(ok && r && strcasecmp(r->rname, RINST) == 0, "rename goodbye: TTL 0, PTR to the old instance");
+    CHECK(find(&x, 0, 3, RINST, 33) && find(&x, 0, 3, RINST, 16), "rename goodbye: old SRV and TXT");
+    CHECK(!find(&x, 0, 3, "dspi-a7e8.local", 1) && !find(&x, 0, 3, "_dspi._udp.local", 12),
+          "rename goodbye: host and DSPi records untouched");
+    CHECK(M.state == MDNS_PROBE && !M.renaming, "rename: probing the new name");
+    CHECK(net_mdns_raop_label(&M, MAC, lab) && strcmp(lab, "2CCF679FA7E8@Kitchen \xC3\xA9t\xC3\xA9") == 0,
+          "rename: the last name, UTF-8 intact (%s)", lab);
+    CHECK(run_until_mdns(300000) && out_mdns(&x) && x.qd == 3 && strcasecmp(x.q[2].name, RINST2) == 0,
+          "rename: probe asks for the new instance");
+    int ann = 0;
+    for (int i = 0; i < 4000 && M.state != MDNS_ON; i++) {
+        if (!poll_at(T + 1000, false) || is_igmp() || out[44] == 0) continue;
+        CHECK(out_mdns(&x) && x.an == 12, "rename: announcement of all records");
+        ann++;
+    }
+    r = find(&x, 0, 12, "_raop._tcp.local", 12);
+    CHECK(ann == 2 && r && strcasecmp(r->rname, RINST2) == 0, "rename: two announcements of the new instance");
+    CHECK(find(&x, 0, 12, "dspi-a7e8.local", 1) && find(&x, 0, 12, "DSPi-a7e8._dspi._udp.local", 33),
+          "rename: host label and DSPi instance unchanged");
+    CHECK(M.st.probes == probes0 + 3 && M.suffix == 0, "rename: three probes, no conflict suffix");
+
+    // A rename while probing: no goodbye (nothing announced), the probe restarts under the new name.
+    memset(g_name, 0, sizeof g_name);
+    strcpy(g_name, "Den");
+    net_mdns_raop(&M, false, 5000, RTXT, name_fn, T);
+    poll_at(T + 1000, false);
+    net_mdns_raop(&M, true, 5000, RTXT, name_fn, T);
+    CHECK(M.state == MDNS_PROBE, "re-enabled: probing");
+    memset(g_name, 0, sizeof g_name);
+    strcpy(g_name, "Study");
+    net_mdns_raop_rename(&M, T);
+    CHECK(M.state == MDNS_PROBE && M.count == 0 && !M.bye && !M.renaming, "rename while probing: restart, no goodbye");
+    CHECK(net_mdns_raop_label(&M, MAC, lab) && strcmp(lab, "2CCF679FA7E8@Study") == 0, "rename while probing: %s", lab);
+    settle();
+
+    // Cleared to empty: the fallback name; a goodbye for "Study" first.
+    memset(g_name, 0, sizeof g_name);
+    net_mdns_raop_rename(&M, T);
+    CHECK(poll_at(T + 1000, false) && out_mdns(&x) && x.an == 3 &&
+          find(&x, 0, 3, "2CCF679FA7E8@Study._raop._tcp.local", 33), "cleared: goodbye for the old instance");
+    CHECK(net_mdns_raop_label(&M, MAC, lab) && strcmp(lab, "2CCF679FA7E8@DSPi") == 0, "cleared: fallback (%s)", lab);
+    settle();
+
+    // Link lost with a goodbye owed: nothing to withdraw any more, the new name is committed.
+    strcpy(g_name, "Hall");
+    net_mdns_raop_rename(&M, T);
+    RB.net.link = false;
+    poll_at(T + 1000, false);
+    CHECK(!M.renaming && net_mdns_raop_label(&M, MAC, lab) && strcmp(lab, "2CCF679FA7E8@Hall") == 0,
+          "link lost: committed (%s)", lab);
+    RB.net.link = true;
+    memset(g_name, 0, sizeof g_name);
+    memcpy(g_name, "Living Room", 12);
+}
+
 // ---- fuzz ----
 
 static uint32_t rs = 12345;
@@ -1243,6 +1333,7 @@ int main(int argc, char **argv) {
     test_txt_limit();
     test_txt_tail();
     test_raop();
+    test_raop_rename();
     fuzz(n);
     fake_free(&F);
     printf("gate: net_mdns_due() declined %u of %u polls, each a no-op\n", g_gate_skips, g_gate_polls);

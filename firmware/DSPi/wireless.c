@@ -15,6 +15,7 @@
 #include "radio/radio_ram.h"
 #include "config.h"
 #include "flash_storage.h"
+#include "input_source_names.h"
 #include "notify.h"
 #include "transient_region.h"
 #include "usb_descriptors.h"
@@ -84,6 +85,7 @@ static uint16_t  s_op_port;
 static uint8_t   s_op_airplay;
 #endif
 static uint8_t   s_op_bt;
+static uint8_t   s_name_gen;          // device_name_generation() the radio names last followed
 #ifdef DSPI_RADIO_BENCH
 static bool      s_led_gap_long;      // double blink: the next off period is the long one
 #endif
@@ -526,6 +528,17 @@ static inline void next_due(uint32_t t0) {
     wireless_due_us = net_tcp_owed(&s_tcp) ? t0 : radio_boot_poll_due(&s_radio, time_us_32(), tick ? TCP_TICK_US : IDLE_HK_US);
 }
 
+// Served from full passes, which the LED heartbeat brings at least every LED_HALF_PERIOD_US.
+static void name_follow(void) {
+    uint8_t g = device_name_generation();
+    if (g == s_name_gen) return;
+    s_name_gen = g;
+    bt_audio_rename();
+#if defined(DSPI_RADIO_AIRPLAY)
+    airplay_rename();
+#endif
+}
+
 static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *snap) {
     led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     BTP(btp_mark(BTP_P_LED);)
@@ -534,6 +547,7 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
     pm_query();
 #endif
     BTP(btp_mark(BTP_P_BENCH);)
+    name_follow();
     ctrl_radio_poll(&s_radio);
     BTP(btp_mark(BTP_P_CTRL);)
 #if defined(DSPI_RADIO_AIRPLAY)

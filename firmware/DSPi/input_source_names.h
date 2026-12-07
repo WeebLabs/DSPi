@@ -38,6 +38,8 @@ bool input_source_name_get(uint8_t src, char out[INPUT_SOURCE_NAME_LEN]);
 // Board name equivalents of the two above.
 void device_name_stage(const uint8_t *data, uint16_t len, ParamSource tag);
 void device_name_get(char out[DEVICE_NAME_LEN]);
+// Changes with every board name stage (wraps): the radio compares it to follow renames.
+uint8_t device_name_generation(void);
 
 // True while any source or board name is staged.
 bool input_source_names_pending(void);

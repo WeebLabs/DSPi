@@ -31,6 +31,7 @@ void bt_audio_init(struct RadioBoot *rb);
 void bt_audio_config(uint8_t cfg);   // the stored bt_cfg, at init and after each settings write
 void bt_audio_poll(bool busy);       // each wireless pass while the radio is UP; busy: it already did work
 bool bt_audio_poll_due(uint32_t now); // false: bt_audio_poll() would change nothing at now
+void bt_audio_rename(void);          // the unit name changed: the controller's name and EIR follow
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void bt_audio_arena_claim(InputArenaOwner owner);
 bool bt_audio_leased(void);

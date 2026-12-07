@@ -543,6 +543,11 @@ void bt_audio_poll(bool busy) {
     }
 }
 
+// A host not yet configured reads the name in its own script, so only a live one needs telling.
+void bt_audio_rename(void) {
+    if (s_bt) bt_host_rename(&s_bt->host);
+}
+
 void bt_audio_arena_claim(InputArenaOwner owner) {
     if (s_bt && !fits(owner)) lease_end();
 }

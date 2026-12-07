@@ -25,6 +25,7 @@ void airplay_init(struct RadioBoot *rb, struct NetTcp *t, struct NetMdns *m);
 void airplay_config(bool enabled);   // the stored enable, at init and after each settings write
 void airplay_poll(void);             // each wireless pass while the radio is UP
 bool airplay_due(void);              // false: airplay_poll() would change nothing
+void airplay_rename(void);           // the unit name changed: the advertised instance follows
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);
 bool airplay_leased(void);   // the arena tail is AirPlay's (Bluetooth audio leases the same span)
