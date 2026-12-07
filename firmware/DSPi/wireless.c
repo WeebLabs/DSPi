@@ -341,7 +341,7 @@ void wireless_restart(bool verify) {
 #endif
     net_mdns_radio_reset(&s_mdns);
     net_tcp_drop(&s_tcp);
-    ctrl_radio_drop_holder();
+    ctrl_radio_drop_holder(CW_TE_RESTART);
     radio_boot_restart(&s_radio, verify);
     wireless_wake();
 }
@@ -788,7 +788,7 @@ void wireless_store_write(void) {
     const RadioStoreRec *r = wireless_store();
     if (err) printf("radio: settings write failed\n");
     ctrl_radio_config(r);
-    if (token_changed) ctrl_radio_drop_holder();
+    if (token_changed) ctrl_radio_drop_holder(CW_TE_TOKEN);
     mdns_config();
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_config(r && r->airplay);

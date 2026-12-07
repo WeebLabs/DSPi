@@ -324,6 +324,18 @@ static VcResult radio_ctrl_holder_get(VcCtx *c) {
     return VC_OK;
 }
 
+// Pushes go to the holder's socket, so only the holder may subscribe; reads are open to any transport.
+static VcResult radio_telemetry_set(VcCtx *c) {
+    if (c->src != CTRL_SOURCE_UDP) return VC_ERR_BLOCKED;
+    return ctrl_radio_telem_set(c->in, c->in_len);
+}
+
+static VcResult radio_telemetry_get(VcCtx *c) {
+    _Static_assert(CTRL_WIRE_TELEM_GET_LEN == 24u, "RADIO.TELEMETRY GET length is in pages/radio.def");
+    ctrl_radio_telem_get(c->out);
+    return VC_OK;
+}
+
 #if defined(DSPI_RADIO_AIRPLAY)
 static VcResult radio_airplay_config_get(VcCtx *c) {
     const RadioStoreRec *r = wireless_store();

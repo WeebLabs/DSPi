@@ -2,7 +2,7 @@
  * ctrl_wire_test.c: UDP control framing against a stub dispatcher that records its calls.
  * Header parse, token reject, SET dedupe, BUSY retry, DISCOVER silence while disabled, the
  * reply cap for unauthenticated senders, the bad-token limiter, the peer and notifications,
- * open mode and the one network controller (claim, reclaim, IN_USE, takeover, BYE, lapse).
+ * open mode, the one network controller (claim, reclaim, IN_USE, takeover, BYE, lapse) and telemetry push.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -26,10 +26,47 @@ static uint8_t  note[8] = { 0x02, 0x01, 0x03, 0x04 };
 static int      notes_pending, commits;
 static int      resets;       // session_reset calls: the chunked transfer state was dropped
 
+// Telemetry GETs in miniature: replies of a fixed size per command whose bytes follow (id, wValue, time).
+static int      rta_width = 8;     // RTA_BANDS refuses a channel at or above it, as on the device
+static bool     has_upmix = true;  // FX.UPMIX_STATUS is RP2350 only
+static uint8_t  tel_reply[256];
+static uint8_t fake_tel(uint16_t id, uint16_t wv, const uint8_t **resp, uint16_t *len) {
+    uint16_t n;
+    switch (id) {
+        case CW_TS_CMD_LEVELS:     n = 39; break;
+        case CW_TS_CMD_RTA_BANDS:  if (wv >= rta_width) return 0x13; n = 82; break;
+        case CW_TS_CMD_RTA_STATUS: n = 24; break;
+        case CW_TS_CMD_LIMITER:
+        case CW_TS_CMD_SUBHARM:    n = 16; break;
+        case CW_TS_CMD_UPMIX:      if (!has_upmix) return 0x10; n = 32; break;
+        case CW_TS_CMD_SYSTEM:
+        case CW_TS_CMD_SIGGEN:     n = 16; break;
+        default:                   return 0xFF;
+    }
+    for (uint16_t i = 0; i < n; i++) tel_reply[i] = (uint8_t)(id * 7u + wv * 13u + i + (t_now >> 10));
+    *resp = tel_reply;
+    *len = n;
+    return 0;
+}
+static int      n_peeks, rta_peeks;
+static uint8_t  peek_status;      // nonzero: every peek answers this
+static bool     rta_running = true;   // the analyser state op_telem_live() reads on the device
+static uint8_t s_tpeek(uint16_t id, uint16_t wv, const uint8_t **resp, uint16_t *len) {
+    n_peeks++;
+    if (id == CW_TS_CMD_RTA_BANDS) rta_peeks++;
+    *resp = NULL;
+    *len = 0;
+    if (peek_status) return peek_status;
+    return fake_tel(id, wv, resp, len);
+}
+
+static bool s_live(uint8_t section) { return section != CW_TS_RTA_BANDS || rta_running; }
+
 static uint8_t s_get(uint8_t bReq, uint16_t wValue, uint16_t wIndex, uint16_t wLength,
                      const uint8_t **resp, uint16_t *len) {
-    (void)bReq; (void)wValue; (void)wIndex;
     n_gets++;
+    uint8_t st = fake_tel((uint16_t)((wIndex & 0xFF00u) | bReq), wValue, resp, len);
+    if (st != 0xFF) return st;
     for (unsigned i = 0; i < sizeof reply_data; i++) reply_data[i] = (uint8_t)i;
     *resp = reply_data;
     *len = wLength < 300 ? wLength : 300;
@@ -40,9 +77,13 @@ static uint8_t s_get(uint8_t bReq, uint16_t wValue, uint16_t wIndex, uint16_t wL
 #define ST_STATE    0x13u
 static bool     chunk_open;
 static uint16_t chunk_next;
+// RADIO.TELEMETRY, routed as vc_page_radio.c does for a UDP request.
+#define TELEM_REQ   0x47u
+#define TELEM_PAGE  0x0D00u
+static CtrlWire *cur_w;
 static uint8_t s_set(uint8_t bReq, uint16_t wValue, uint16_t wIndex, const uint8_t *p, uint16_t n) {
-    (void)wIndex;
     n_sets++;
+    if (bReq == TELEM_REQ && (wIndex & 0xFF00u) == TELEM_PAGE) return ctrl_wire_telem_set(cur_w, t_now, p, n);
     if (bReq == CHUNK_REQ) {
         if (wValue == 0) chunk_open = true;
         else if (!chunk_open || wValue != chunk_next) return ST_STATE;
@@ -69,22 +110,25 @@ static uint16_t s_peek(uint8_t *out, uint16_t max) {
 }
 static void s_commit(void) { notes_pending--; commits++; }
 static void s_reset(void) { resets++; chunk_open = false; }
+static uint16_t tx_cap = 580;     // the firmware's: RADIO_ETH_MAX less the Ethernet, IP and UDP headers
 static uint8_t *s_tx_buf(void *ctx, uint16_t *cap) {
     (void)ctx;
-    *cap = 572;
+    *cap = tx_cap;
     return tx_full ? NULL : tx;
 }
+static uint16_t tel_max;          // largest telemetry datagram sent
 static bool s_tx_send(void *ctx, const CtrlAddr *to, uint16_t len) {
     (void)ctx;
     tx_len = len;
     tx_to = *to;
     tx_count++;
+    if (tx[1] == CW_TELEM && len > tel_max) tel_max = len;
     return true;
 }
 static uint32_t s_now(void *ctx) { (void)ctx; return t_now; }
 
 static const CtrlWireOps ops = { s_get, s_set, s_get_done, s_discover, s_peer, s_peek, s_commit, s_reset,
-                                 s_tx_buf, s_tx_send, s_now };
+                                 s_tx_buf, s_tx_send, s_now, s_tpeek, s_live };
 
 static const uint8_t TOKEN[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
 static const CtrlAddr A = { 0xC0A80105u, 50000, { 2, 0, 0, 0, 0, 1 } };
@@ -115,6 +159,12 @@ static uint8_t rstatus(void) { return tx[4]; }
 static uint16_t rlen(void) { return (uint16_t)(tx[6] | (tx[7] << 8)); }
 
 static void fresh(CtrlWire *w, bool enabled, const uint8_t *tok) {
+    cur_w = w;
+    rta_width = 8;
+    has_upmix = true;
+    peek_status = 0;
+    rta_running = true;
+    tx_cap = 580;
     ctrl_wire_init(w);
     ctrl_wire_config(w, &ops, enabled, false, 0, tok);
     n_sets = n_gets = n_get_dones = commits = resets = 0;
@@ -523,7 +573,7 @@ static void test_double_takeover(void) {
     CHECK(to_a == 1 && tx[1] == CW_TAKEN && !w.taken_owed, "owed notice survives a release");
     // Link loss drops an owed notice with the holder.
     hello(&w, &C, 4, TOKEN, 0x33, "Charlie", true);
-    ctrl_wire_drop_peer(&w, &ops);
+    ctrl_wire_drop_peer(&w, &ops, CW_TE_LINK);
     CHECK(!w.has_peer && !w.taken_owed, "drop_peer clears the holder and any owed notice");
 }
 
@@ -642,10 +692,455 @@ static void test_token_no_leak(void) {
           "bad-token BYE from the holder's address: AUTH, still held");
 }
 
+// ---- telemetry push ----
+
+static uint16_t sub_pl(uint8_t *pl, uint16_t ms, uint16_t mask, uint16_t rta, uint16_t slow, uint8_t div) {
+    pl[0] = (uint8_t)ms; pl[1] = (uint8_t)(ms >> 8);
+    pl[2] = (uint8_t)mask; pl[3] = (uint8_t)(mask >> 8);
+    pl[4] = (uint8_t)rta; pl[5] = (uint8_t)(rta >> 8);
+    pl[6] = (uint8_t)slow; pl[7] = (uint8_t)(slow >> 8);
+    pl[8] = div; pl[9] = 0;
+    return CTRL_WIRE_TELEM_SUB_LEN;
+}
+
+// RADIO.TELEMETRY SET over the wire; returns the reply status, 0xFF when unanswered.
+static uint8_t subscribe(CtrlWire *w, const CtrlAddr *from, uint16_t seq, uint16_t ms, uint16_t mask, uint16_t rta,
+                         uint16_t slow, uint8_t div) {
+    uint8_t pl[CTRL_WIRE_TELEM_SUB_LEN], d[64];
+    uint16_t n = sub_pl(pl, ms, mask, rta, slow, div);
+    n = req(d, CW_SET, seq, TOKEN, TELEM_REQ, 0, TELEM_PAGE, n, pl, n);
+    int before = tx_count;
+    ctrl_wire_rx(w, &ops, NULL, from, false, d, n);
+    return tx_count == before ? 0xFF : rstatus();
+}
+
+#define B(sec) (1u << (sec))
+
+static uint16_t t16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+// One poll; the telemetry datagram it sent is copied to *dg, else 0.
+static uint8_t dg[600];
+static uint16_t tpoll(CtrlWire *w) {
+    int before = tx_count;
+    ctrl_wire_poll(w, &ops, NULL);
+    if (tx_count == before || tx[1] != CW_TELEM) return 0;
+    memcpy(dg, tx, tx_len);
+    return tx_len;
+}
+
+// Walks the sections; returns their count, or -1 when the lengths do not add up to the header's.
+static int walk(const uint8_t *d, uint16_t n, uint8_t *ids, uint16_t *offs, uint16_t *lens) {
+    if (n < CTRL_WIRE_TELEM_HDR || d[0] != 0xA5 || d[1] != CW_TELEM || t16(d + 4) != n - CTRL_WIRE_TELEM_HDR) return -1;
+    int k = 0;
+    uint16_t o = CTRL_WIRE_TELEM_HDR;
+    while (o < n) {
+        if (o + 3u > n) return -1;
+        uint16_t l = t16(d + o + 1);
+        if (o + 3u + l > n) return -1;
+        ids[k] = d[o]; offs[k] = (uint16_t)(o + 3); lens[k] = l;
+        k++;
+        o = (uint16_t)(o + 3 + l);
+    }
+    return k;
+}
+
+static void telem_get(CtrlWire *w, uint8_t *g) { ctrl_wire_telem_get(w, g); }
+
+static void test_telem_subscribe(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 100000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    CHECK(subscribe(&w, &A, 2, 50, B(CW_TS_LEVELS) | B(CW_TS_RTA_BANDS) | B(CW_TS_RTA_STATUS), 0x0003, 0, 0) == 0,
+          "holder subscribes");
+    uint8_t g[CTRL_WIRE_TELEM_GET_LEN];
+    telem_get(&w, g);
+    CHECK(g[0] == 1 && t16(g + 2) == 50 && t16(g + 4) == 0x000E && t16(g + 6) == 3 && g[10] == 1 && t16(g + 12) == 0,
+          "GET: subscribed, 50 ms, mask, RTA channels, divider 1, sequence 0");
+    CHECK(w.wake_at == t_now && (int32_t)(w.peer_until - w.wake_at) >= 0, "the poll gate wakes at once");
+    uint16_t n = tpoll(&w);
+    uint8_t ids[32]; uint16_t offs[32], lens[32];
+    int k = walk(dg, n, ids, offs, lens);
+    CHECK(n && tx_to.ip == A.ip && tx_to.port == A.port && t16(dg + 2) == 0 && dg[10] == 0 && dg[11] == 1,
+          "first push at once to the holder: seq 0, part 0 of 1");
+    uint32_t ts;
+    memcpy(&ts, dg + 6, 4);
+    CHECK(ts == t_now, "header carries the device time in us");
+    CHECK(k == 4 && ids[0] == CW_TS_LEVELS && lens[0] == 39 && ids[1] == CW_TS_RTA_BANDS && lens[1] == 82 &&
+          ids[2] == CW_TS_RTA_BANDS && ids[3] == CW_TS_RTA_STATUS && lens[3] == 24, "sections in id order, one RTA frame per channel");
+    CHECK(w.wake_at == t_now + 50000u, "then the gate wakes at the next refresh");
+    t_now += 20000;
+    CHECK(tpoll(&w) == 0, "nothing before the interval");
+    t_now += 30000;
+    CHECK(tpoll(&w) && t16(dg + 2) == 1, "next push one interval later, seq 1");
+    // Re-sending the SET (a keepalive) keeps the sequence and the schedule.
+    CHECK(subscribe(&w, &A, 3, 50, B(CW_TS_LEVELS) | B(CW_TS_RTA_BANDS) | B(CW_TS_RTA_STATUS), 0x0003, 0, 0) == 0 &&
+          tpoll(&w) == 0, "repeat SET: no extra push");
+    t_now += 50000;
+    CHECK(tpoll(&w) && t16(dg + 2) == 2, "sequence continues across a repeat SET");
+    // Clamps and refusals.
+    subscribe(&w, &A, 4, 5, B(CW_TS_LEVELS), 0, 0, 0);
+    telem_get(&w, g);
+    CHECK(t16(g + 2) == CTRL_WIRE_TELEM_MIN_MS, "interval floor 33 ms");
+    subscribe(&w, &A, 5, 60000, B(CW_TS_LEVELS), 0, 0, 0);
+    telem_get(&w, g);
+    CHECK(t16(g + 2) == CTRL_WIRE_TELEM_MAX_MS, "interval ceiling 5000 ms");
+    CHECK(subscribe(&w, &A, 6, 50, 1, 0, 0, 0) == 0x14 && subscribe(&w, &A, 7, 50, 1u << 9, 0, 0, 0) == 0x14 &&
+          subscribe(&w, &A, 8, 50, 0, 0, 0, 0) == 0x14 && subscribe(&w, &A, 9, 50, B(1), 0, 1u << 12, 0) == 0x14,
+          "section 0, an unknown section, an empty mask and an unknown slow bit are VC_ERR_VALUE");
+    uint8_t d[64];
+    uint8_t pl[16] = { 50 };
+    n = req(d, CW_SET, 10, TOKEN, TELEM_REQ, 0, TELEM_PAGE, 4, pl, 4);
+    ctrl_wire_rx(&w, &ops, NULL, &A, false, d, n);
+    CHECK(rstatus() == 0x12, "short payload: VC_ERR_LENGTH");
+    // Unsubscribe.
+    CHECK(subscribe(&w, &A, 11, 0, 0, 0, 0, 0) == 0, "interval 0 unsubscribes");
+    telem_get(&w, g);
+    CHECK(g[0] == 0 && g[1] == CW_TE_UNSUB && t16(g + 2) == 0, "GET: off, ended by unsubscribe");
+    t_now += 1000000;
+    CHECK(tpoll(&w) == 0 && w.has_peer, "no pushes after unsubscribe; still the holder");
+    // A new subscription starts its sequence at 0.
+    subscribe(&w, &A, 12, 40, B(CW_TS_SYSTEM), 0, 0, 0);
+    CHECK(tpoll(&w) && t16(dg + 2) == 0, "new subscription restarts the sequence");
+}
+
+static void test_telem_holder_only(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 200000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    int s0 = n_sets;
+    CHECK(subscribe(&w, &B, 2, 50, B(CW_TS_LEVELS), 0, 0, 0) == CTRL_WIRE_ST_IN_USE && n_sets == s0 &&
+          w.tm.interval_ms == 0, "a non-holder's subscribe: IN_USE, not run");
+    uint8_t pl[CTRL_WIRE_TELEM_SUB_LEN];
+    sub_pl(pl, 50, B(CW_TS_LEVELS), 0, 0, 0);
+    CtrlWire x;
+    ctrl_wire_init(&x);
+    CHECK(ctrl_wire_telem_set(&x, t_now, pl, sizeof pl) == 0x18, "no holder: VC_ERR_STATE");
+    // A first SET with no HELLO claims anonymously, so the sender is the holder it subscribes for.
+    fresh(&w, true, TOKEN);
+    CHECK(subscribe(&w, &B, 3, 50, B(CW_TS_LEVELS), 0, 0, 0) == 0 && w.has_peer && w.peer.ip == B.ip &&
+          tpoll(&w) && tx_to.ip == B.ip, "implicit claim, pushes to the claimant");
+}
+
+// Subscribes A afresh with one push sent; returns the CtrlWire ready for a lifetime event.
+static void sub_a(CtrlWire *w) {
+    fresh(w, true, TOKEN);
+    t_now = 300000;
+    hello(w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    subscribe(w, &A, 2, 50, B(CW_TS_LEVELS), 0, 0, 0);
+    tpoll(w);
+}
+
+static bool ended(CtrlWire *w, uint8_t why) {
+    uint8_t g[CTRL_WIRE_TELEM_GET_LEN];
+    telem_get(w, g);
+    bool silent = true;
+    for (int i = 0; i < 6; i++) {
+        t_now += 50000;
+        if (tpoll(w)) silent = false;
+    }
+    return g[0] == 0 && g[1] == why && silent;
+}
+
+static void test_telem_lifetime(void) {
+    CtrlWire w;
+    sub_a(&w);
+    xsend(&w, &A, false, CW_BYE, 3, TOKEN, 0, NULL, 0);
+    CHECK(ended(&w, CW_TE_BYE), "BYE ends it");
+    sub_a(&w);
+    hello(&w, &B, 3, TOKEN, 0x22, "Bravo", true);
+    CHECK(w.tm.interval_ms == 0 && w.tm.end == CW_TE_HOLDER, "takeover ends it");
+    int to_b = 0;
+    for (int i = 0; i < 6; i++) {
+        t_now += 50000;
+        ctrl_wire_poll(&w, &ops, NULL);
+        if (tx[1] == CW_TELEM && tx_to.ip == B.ip) to_b++;
+    }
+    CHECK(to_b == 0, "the new holder gets no pushes it did not ask for");
+    sub_a(&w);
+    CtrlAddr a2 = A;
+    a2.port = 50099;
+    hello(&w, &a2, 3, TOKEN, 0x11, "Alpha", false);
+    CHECK(w.peer.port == 50099 && ended(&w, CW_TE_HOLDER), "reclaim from a new socket ends it");
+    // Pushes are not requests: with no request for 10 s the holder lapses and the pushes stop.
+    sub_a(&w);
+    int pushes = 0;
+    uint32_t start = t_now;
+    while (t_now - start < CTRL_WIRE_PEER_US + 200000u) {
+        t_now += 1000;
+        if (tpoll(&w)) pushes++;
+    }
+    CHECK(!w.has_peer && w.hst.lapses == 1 && w.tm.end == CW_TE_LAPSE && pushes >= 195 && pushes <= 201,
+          "lapse 10 s after the last request ends it (%d pushes)", pushes);
+    sub_a(&w);
+    for (int i = 0; i < 5; i++) {   // a request every 9 s keeps it alive
+        t_now += 9000000u;
+        xsend(&w, &A, false, CW_GET, (uint16_t)(20 + i), TOKEN, 8, NULL, 0);
+        tpoll(&w);
+    }
+    CHECK(w.tm.interval_ms == 50, "requests keep the holder and its subscription");
+    sub_a(&w);
+    ctrl_wire_config(&w, &ops, true, true, 0, TOKEN);
+    CHECK(ended(&w, CW_TE_CONFIG), "open mode switched: ends it");
+    sub_a(&w);
+    ctrl_wire_config(&w, &ops, false, false, 0, TOKEN);
+    CHECK(ended(&w, CW_TE_CONFIG), "control switched off: ends it");
+    sub_a(&w);
+    ctrl_wire_config(&w, &ops, true, false, 0, TOKEN);
+    CHECK(w.tm.interval_ms == 50, "a settings write with nothing changed keeps it");
+    uint8_t why[3] = { CW_TE_TOKEN, CW_TE_RESTART, CW_TE_LINK };
+    for (int i = 0; i < 3; i++) {
+        sub_a(&w);
+        ctrl_wire_drop_peer(&w, &ops, why[i]);
+        CHECK(ended(&w, why[i]), "drop (token, restart, address lost) ends it: reason %d", why[i]);
+    }
+    // Never resumed: the next holder, even the same client, starts with none.
+    hello(&w, &A, 9, TOKEN, 0x11, "Alpha", false);
+    CHECK(w.has_peer && w.tm.interval_ms == 0 && tpoll(&w) == 0, "a new claim starts unsubscribed");
+}
+
+static void test_telem_identical(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 400000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    subscribe(&w, &A, 2, 33, (uint16_t)CTRL_WIRE_TELEM_MASK, 0x00A5, 0, 0);
+    static const uint16_t chans[] = { 0, 2, 5, 7 };   // 0x00A5, in the order the frames come
+    int checked = 0, bad = 0;
+    for (int r = 0; r < 20; r++) {
+        int rta = 0;
+        for (int i = 0; i < 2; i++) {
+            uint16_t n = tpoll(&w);
+            if (!n) break;
+            uint8_t got[600];
+            memcpy(got, dg, n);
+            uint8_t ids[32]; uint16_t offs[32], lens[32];
+            int k = walk(got, n, ids, offs, lens);
+            CHECK(k > 0, "push parses");
+            for (int j = 0; j < k; j++) {
+                uint16_t wv = ids[j] == CW_TS_RTA_BANDS ? chans[rta++] : 0;
+                uint16_t id = ctrl_wire_telem_cmd(ids[j]);
+                uint8_t d[32];
+                uint16_t m = req(d, CW_GET, (uint16_t)(1000 + checked), TOKEN, (uint8_t)id, wv,
+                                 (uint16_t)(id & 0xFF00u), 0, NULL, 0);
+                ctrl_wire_rx(&w, &ops, NULL, &A, false, d, m);
+                checked++;
+                if (rstatus() != 0 || rlen() != lens[j] ||
+                    memcmp(tx + CTRL_WIRE_REPLY_HDR, got + offs[j], lens[j]) != 0) bad++;
+            }
+            if (got[11] == 1) break;
+        }
+        CHECK(rta == 4, "four RTA frames per refresh");
+        t_now += 33000;
+    }
+    CHECK(checked == 20 * 11 && bad == 0, "every section byte-identical to its GET reply (%d sections, %d differ)",
+          checked, bad);
+}
+
+static void test_telem_split(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 500000;
+    tel_max = 0;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    // Everything, 8 RTA channels: 42 + 8 x 85 + 27 + 19 + 19 + 35 + 19 + 19 = 860 B, more than one datagram.
+    subscribe(&w, &A, 2, 50, (uint16_t)CTRL_WIRE_TELEM_MASK, 0xFFFF, 0, 0);
+    uint16_t n1 = tpoll(&w);
+    uint8_t p1[600];
+    memcpy(p1, dg, n1);
+    uint8_t g[CTRL_WIRE_TELEM_GET_LEN];
+    telem_get(&w, g);
+    CHECK(n1 && p1[10] == 0 && p1[11] == 2 && (g[0] & 2), "part 0 of 2, second part owed");
+    CHECK(w.wake_at == t_now, "the gate stays awake for part 2");
+    uint16_t n2 = tpoll(&w);
+    CHECK(n2 && dg[10] == 1 && dg[11] == 2 && t16(dg + 2) == t16(p1 + 2) + 1, "part 1 of 2 on the next poll, next seq");
+    uint8_t ids[64]; uint16_t offs[64], lens[64];
+    int k1 = walk(p1, n1, ids, offs, lens);
+    int k2 = walk(dg, n2, ids + 32, offs + 32, lens + 32);
+    int rta = 0;
+    for (int i = 0; i < k1; i++) rta += ids[i] == CW_TS_RTA_BANDS;
+    for (int i = 0; i < k2; i++) rta += ids[32 + i] == CW_TS_RTA_BANDS;
+    CHECK(k1 > 0 && k2 > 0 && k1 + k2 == 15 && rta == 8, "all 15 sections across the two parts (8 RTA frames)");
+    CHECK(ids[k1 - 1] <= ids[32] || ids[k1 - 1] == CW_TS_RTA_BANDS, "part 2 continues in id order");
+    CHECK(tel_max <= 580 && w.tm.cut == 0, "neither datagram above the 580 B cap; nothing cut");
+    CHECK(tpoll(&w) == 0, "nothing more until the next refresh");
+    // A smaller buffer cannot hold it in two: the rest is cut, never a third datagram.
+    tx_cap = 300;
+    tel_max = 0;
+    t_now += 50000;
+    int sent = 0;
+    for (int i = 0; i < 5; i++) sent += tpoll(&w) != 0;
+    telem_get(&w, g);
+    CHECK(sent == 2 && tel_max <= 300 && t16(g + 18) > 0, "two datagrams at most; %d sections cut", t16(g + 18));
+    // RP2040-sized: 4 channels and no upmixer fit one datagram.
+    fresh(&w, true, TOKEN);
+    rta_width = 4;
+    has_upmix = false;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    subscribe(&w, &A, 2, 50, (uint16_t)CTRL_WIRE_TELEM_MASK, 0xFFFF, 0, 0);
+    uint16_t n = tpoll(&w);
+    int k = walk(dg, n, ids, offs, lens);
+    CHECK(n && dg[11] == 1 && k == 10 && tpoll(&w) == 0, "4 channels, no upmixer: one datagram of 10 sections");
+}
+
+static void test_telem_slow(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 600000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    subscribe(&w, &A, 2, 40, B(CW_TS_LEVELS) | B(CW_TS_SYSTEM), 0, B(CW_TS_SYSTEM), 4);
+    int with = 0, total = 0;
+    for (int i = 0; i < 16; i++) {
+        uint16_t n = tpoll(&w);
+        if (n) {
+            uint8_t ids[8]; uint16_t offs[8], lens[8];
+            int k = walk(dg, n, ids, offs, lens);
+            total++;
+            if (k == 2 && ids[1] == CW_TS_SYSTEM) {
+                CHECK((total - 1) % 4 == 0, "slow section on every 4th push (push %d)", total);
+                with++;
+            }
+        }
+        t_now += 40000;
+    }
+    CHECK(total == 16 && with == 4, "slow divider 4: %d of %d pushes carry SYSTEM_STATUS", with, total);
+}
+
+static void test_telem_busy(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 700000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    subscribe(&w, &A, 2, 40, B(CW_TS_LEVELS), 0, 0, 0);
+    tpoll(&w);
+    uint32_t due = t_now + 40000;
+    // Buffer busy at the due time, free 10 ms later (under half an interval): sent late, same refresh.
+    t_now = due;
+    tx_full = true;
+    CHECK(tpoll(&w) == 0, "no buffer: nothing sent");
+    t_now += 10000;
+    tx_full = false;
+    CHECK(tpoll(&w) && t16(dg + 2) == 1, "sent once the buffer frees within half an interval");
+    // The next refresh stays on the original grid.
+    t_now = due + 40000 - 1;
+    CHECK(tpoll(&w) == 0, "grid kept");
+    t_now += 1;
+    CHECK(tpoll(&w) && t16(dg + 2) == 2, "next refresh on time");
+    // Busy for 3.5 intervals: skipped, then one push per interval, no burst.
+    tx_full = true;
+    uint32_t t0 = t_now;
+    for (; t_now < t0 + 140000; t_now += 1000) tpoll(&w);
+    tx_full = false;
+    int sent = 0;
+    for (int i = 0; i < 40; i++) {   // 40 ms more
+        t_now += 1000;
+        sent += tpoll(&w) != 0;
+    }
+    uint8_t g[CTRL_WIRE_TELEM_GET_LEN];
+    telem_get(&w, g);
+    CHECK(t16(g + 16) == 3 && sent == 1, "busy refreshes skipped (%d), no backlog afterwards (%d sent)", t16(g + 16), sent);
+    // The dispatcher is busy (a USB transfer holds the reply buffer): retried, never half-built.
+    t_now = w.tm.due;
+    peek_status = 0x01;
+    CHECK(tpoll(&w) == 0, "peek BUSY: nothing sent");
+    peek_status = 0;
+    t_now += 1000;
+    CHECK(tpoll(&w) != 0, "sent on the next poll");
+    // A notification goes first; the push follows on the next poll.
+    t_now = w.tm.due;
+    notes_pending = 1;
+    int c0 = commits;
+    CHECK(tpoll(&w) == 0 && commits == c0 + 1, "notification first");
+    CHECK(tpoll(&w) != 0, "push on the next poll");
+    // A section the build lacks, or a channel the GET refuses, is left out without failing the push.
+    subscribe(&w, &A, 3, 40, B(CW_TS_UPMIX) | B(CW_TS_RTA_BANDS), 0x0300, 0, 0);
+    has_upmix = false;
+    rta_width = 9;
+    t_now = w.tm.due;
+    uint16_t n = tpoll(&w);
+    uint8_t ids[8]; uint16_t offs[8], lens[8];
+    int k = walk(dg, n, ids, offs, lens);
+    CHECK(n && k == 1 && ids[0] == CW_TS_RTA_BANDS, "unbuilt section and refused channel omitted");
+}
+
+static void test_telem_rta_idle(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 800000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    rta_running = false;
+    subscribe(&w, &A, 2, 40, B(CW_TS_LEVELS) | B(CW_TS_RTA_BANDS) | B(CW_TS_RTA_STATUS), 0x000F, 0, 0);
+    rta_peeks = 0;
+    int pushes = 0, rta_secs = 0;
+    for (int i = 0; i < 10; i++) {
+        uint16_t n = tpoll(&w);
+        if (n) {
+            uint8_t ids[32]; uint16_t offs[32], lens[32];
+            int k = walk(dg, n, ids, offs, lens);
+            pushes++;
+            for (int j = 0; j < k; j++) rta_secs += ids[j] == CW_TS_RTA_BANDS;
+        }
+        t_now += 40000;
+    }
+    CHECK(pushes == 10 && rta_secs == 0 && rta_peeks == 0,
+          "analyser idle: pushes go on without section 2, which is never read (%d pushes, %d reads)", pushes, rta_peeks);
+    // The holder's own GET still reaches the handler (which arms an idle analyser on the device).
+    int g0 = n_gets;
+    uint8_t d[32];
+    uint16_t m = req(d, CW_GET, 50, TOKEN, (uint8_t)CW_TS_CMD_RTA_BANDS, 0, CW_TS_CMD_RTA_BANDS & 0xFF00u, 0, NULL, 0);
+    ctrl_wire_rx(&w, &ops, NULL, &A, false, d, m);
+    CHECK(n_gets == g0 + 1 && rstatus() == 0 && rlen() == 82, "plain RTA_BANDS GET unchanged");
+    rta_running = true;
+    t_now = w.tm.due;
+    uint16_t n = tpoll(&w);
+    uint8_t ids[32]; uint16_t offs[32], lens[32];
+    int k = walk(dg, n, ids, offs, lens);
+    rta_secs = 0;
+    for (int j = 0; j < k; j++) rta_secs += ids[j] == CW_TS_RTA_BANDS;
+    CHECK(rta_secs == 4 && rta_peeks == 4, "analyser running: section 2 back for all 4 channels");
+}
+
+static void test_telem_epoch(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    t_now = 900000;
+    uint8_t g[CTRL_WIRE_TELEM_GET_LEN];
+    telem_get(&w, g);
+    CHECK(g[11] == 0, "epoch 0 before any subscription");
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    subscribe(&w, &A, 2, 40, B(CW_TS_LEVELS), 0, 0, 0);
+    tpoll(&w);
+    telem_get(&w, g);
+    CHECK(dg[12] == 1 && g[11] == 1 && CTRL_WIRE_TELEM_HDR == 13u, "first subscription: epoch 1 in header byte 12 and GET byte 11");
+    subscribe(&w, &A, 3, 50, B(CW_TS_LEVELS) | B(CW_TS_SYSTEM), 0, 0, 0);
+    t_now = w.tm.due;
+    tpoll(&w);
+    CHECK(dg[12] == 1 && t16(dg + 2) == 1, "in-place update keeps the epoch and the sequence");
+    subscribe(&w, &A, 4, 0, 0, 0, 0, 0);
+    telem_get(&w, g);
+    CHECK(g[0] == 0 && g[11] == 1, "the epoch survives the end");
+    subscribe(&w, &A, 5, 40, B(CW_TS_LEVELS), 0, 0, 0);
+    tpoll(&w);
+    CHECK(dg[12] == 2 && t16(dg + 2) == 0, "resubscribe: epoch 2, sequence 0");
+    xsend(&w, &A, false, CW_BYE, 6, TOKEN, 0, NULL, 0);
+    hello(&w, &A, 7, TOKEN, 0x11, "Alpha", false);
+    subscribe(&w, &A, 8, 40, B(CW_TS_LEVELS), 0, 0, 0);
+    tpoll(&w);
+    CHECK(dg[12] == 3, "a new holder's subscription is a new epoch");
+    for (int i = 0; i < 253; i++) {
+        subscribe(&w, &A, (uint16_t)(9 + 2 * i), 0, 0, 0, 0, 0);
+        subscribe(&w, &A, (uint16_t)(10 + 2 * i), 40, B(CW_TS_LEVELS), 0, 0, 0);
+    }
+    telem_get(&w, g);
+    CHECK(g[11] == 0, "the epoch wraps at 256 (u8)");
+}
+
 // Random datagrams: never crash, never run anything without the token.
 static void test_fuzz(long n, bool open) {
     CtrlWire w;
     fresh(&w, true, TOKEN);
+    tel_max = 0;
     ctrl_wire_config(&w, &ops, true, open, 0, TOKEN);
     srand(7);
     uint8_t d[600];
@@ -664,9 +1159,18 @@ static void test_fuzz(long n, bool open) {
             CHECK(0, "fuzz: ran without the token");
             break;
         }
+        if ((i & 255) == 0 && w.has_peer) {   // random subscriptions, polled with random buffer sizes
+            uint8_t pl[CTRL_WIRE_TELEM_SUB_LEN];
+            for (unsigned k = 0; k < sizeof pl; k++) pl[k] = (uint8_t)rand();
+            pl[2] &= 0xFE; pl[3] &= 0x01; pl[6] &= 0xFE; pl[7] &= 0x01;
+            ctrl_wire_telem_set(&w, t_now, pl, sizeof pl);
+        }
+        tx_cap = (uint16_t)(CTRL_WIRE_TELEM_HDR + rand() % 568);
+        rta_running = (rand() & 3) != 0;
         ctrl_wire_poll(&w, &ops, NULL);
     }
-    CHECK(1, "fuzz finished");
+    tx_cap = 580;
+    CHECK(tel_max > CTRL_WIRE_TELEM_HDR && tel_max <= 580, "fuzz: pushes sent, none above the buffer (largest %u)", tel_max);
 }
 
 int main(int argc, char **argv) {
@@ -688,6 +1192,15 @@ int main(int argc, char **argv) {
     test_dedupe_holder_change();
     test_legacy_and_discover();
     test_token_no_leak();
+    test_telem_subscribe();
+    test_telem_holder_only();
+    test_telem_lifetime();
+    test_telem_identical();
+    test_telem_split();
+    test_telem_slow();
+    test_telem_busy();
+    test_telem_rta_idle();
+    test_telem_epoch();
     long n = argc > 1 ? atol(argv[1]) : 200000;
     test_fuzz(n, false);
     test_fuzz(n / 4, true);

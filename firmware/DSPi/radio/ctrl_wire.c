@@ -36,11 +36,20 @@ void ctrl_wire_init(CtrlWire *w) {
     w->port = CTRL_WIRE_PORT_DEFAULT;
 }
 
-void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops) {
+// Telemetry belongs to the holder: every way the holder goes or changes ends it.
+static RADIO_COLD void telem_end(CtrlWire *w, uint8_t why) {
+    if (!w->tm.interval_ms) return;
+    w->tm.interval_ms = 0;
+    w->tm.next_item = 0;
+    w->tm.end = why;
+}
+
+void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops, uint8_t why) {
     if (w->has_peer && ops) ops->peer_active(false);
     w->has_peer = false;
     w->taken_owed = false;
     w->ded_valid = false;
+    telem_end(w, why);
 }
 
 void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, bool open, uint16_t port,
@@ -50,7 +59,7 @@ void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, bool op
     w->open = open;
     w->port = port ? port : (uint16_t)CTRL_WIRE_PORT_DEFAULT;
     w->token = token;
-    if (!same || !enabled) ctrl_wire_drop_peer(w, ops);
+    if (!same || !enabled) ctrl_wire_drop_peer(w, ops, CW_TE_CONFIG);
 }
 
 // ---- bad-token limiter: fixed 10 s windows, CTRL_WIRE_LIMIT_SLOTS addresses plus a shared bucket ----
@@ -177,20 +186,21 @@ static bool RADIO_UDP_RAM(expired)(const CtrlWire *w, uint32_t now) {
 }
 
 // The holder changed or left: the next one starts with no chunked transfer and no saved SET.
-static RADIO_COLD void holder_clean(CtrlWire *w, const CtrlWireOps *ops) {
+static RADIO_COLD void holder_clean(CtrlWire *w, const CtrlWireOps *ops, uint8_t why) {
     w->ded_valid = false;
+    telem_end(w, why);
     ops->session_reset();
 }
 
 // ID and name stay readable for a control-taken notice still owed; readers gate them on has_peer.
-static RADIO_COLD void holder_drop(CtrlWire *w, const CtrlWireOps *ops) {
+static RADIO_COLD void holder_drop(CtrlWire *w, const CtrlWireOps *ops, uint8_t why) {
     if (w->has_peer) ops->peer_active(false);
     w->has_peer = false;
-    holder_clean(w, ops);
+    holder_clean(w, ops, why);
 }
 
 static RADIO_COLD void holder_lapse(CtrlWire *w, const CtrlWireOps *ops) {
-    holder_drop(w, ops);
+    holder_drop(w, ops, CW_TE_LAPSE);
     w->hst.lapses++;
 }
 
@@ -200,6 +210,7 @@ static RADIO_COLD void peer_set(CtrlWire *w, const CtrlWireOps *ops, const CtrlA
     if (w->has_peer && !same) ops->peer_active(false);
     w->peer = *from;
     w->peer_until = now + CTRL_WIRE_PEER_US;
+    w->wake_at = w->peer_until;
     if (!same) ops->peer_active(true);
     w->has_peer = true;
 }
@@ -213,7 +224,7 @@ static RADIO_COLD void holder_ident(CtrlWire *w, const uint8_t *id, const uint8_
 // Control was free. id and name are those of an anonymous client for a GET, SET or legacy HELLO.
 static RADIO_COLD void holder_claim(CtrlWire *w, const CtrlWireOps *ops, const CtrlAddr *from,
                                     const uint8_t *id, const uint8_t *name, uint32_t now) {
-    holder_clean(w, ops);
+    holder_clean(w, ops, CW_TE_HOLDER);
     peer_set(w, ops, from, now);
     holder_ident(w, id, name);
     w->hst.claims++;
@@ -236,7 +247,7 @@ static RADIO_COLD void hello_bye(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
                                  const Req *q, const uint8_t *payload, uint16_t plen, uint32_t now, bool mine) {
     if (q->type == CW_BYE) {
         if (mine) {
-            holder_drop(w, ops);
+            holder_drop(w, ops, CW_TE_BYE);
             w->hst.releases++;
         }
         reply_status(w, ops, ctx, from, q, ST_OK);
@@ -262,14 +273,14 @@ static RADIO_COLD void hello_bye(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
     } else if (mine) {
         if (plen) holder_ident(w, id, name);
     } else if (any && memcmp(id, w->holder_id, sizeof id) == 0) {
-        holder_clean(w, ops);   // the same client from a new socket: its old transfers are dead
+        holder_clean(w, ops, CW_TE_HOLDER);   // the same client from a new socket: its old transfers are dead
         peer_set(w, ops, from, now);
         holder_ident(w, id, name);
         w->hst.reclaims++;
     } else if (take) {
         w->taken_to = w->peer;
         w->taken_owed = true;
-        holder_clean(w, ops);
+        holder_clean(w, ops, CW_TE_HOLDER);
         peer_set(w, ops, from, now);
         holder_ident(w, id, name);
         w->hst.takeovers++;
@@ -414,9 +425,169 @@ static RADIO_COLD void send_taken(CtrlWire *w, const CtrlWireOps *ops, void *ctx
     w->hst.taken_sent++;
 }
 
-void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
-    if (!w->has_peer && !w->taken_owed) return;
-    if (w->has_peer && expired(w, ops->now_us(ctx))) holder_lapse(w, ops);
+// ---- telemetry push (flash; main loop only). Wire format: current_architecture.md "Telemetry push" ----
+
+#define TELEM_ITEMS 23u   // LEVELS, RTA_BANDS for channels 0 to 15, then sections 3 to 8
+
+// GET id per section id, as listed beside CW_TS_* in ctrl_wire.h.
+static const uint16_t k_telem_cmd[CW_TS_LAST + 1] = {
+    0, CW_TS_CMD_LEVELS, CW_TS_CMD_RTA_BANDS, CW_TS_CMD_RTA_STATUS, CW_TS_CMD_LIMITER, CW_TS_CMD_SUBHARM,
+    CW_TS_CMD_UPMIX, CW_TS_CMD_SYSTEM, CW_TS_CMD_SIGGEN,
+};
+
+uint16_t ctrl_wire_telem_cmd(uint8_t section) { return section <= CW_TS_LAST ? k_telem_cmd[section] : 0; }
+
+static void tw16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static uint16_t tr16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+static uint8_t telem_item(unsigned it, uint16_t *wv) {
+    *wv = it >= 1 && it <= 16 ? (uint16_t)(it - 1) : 0;
+    return it == 0 ? CW_TS_LEVELS : it <= 16 ? CW_TS_RTA_BANDS : (uint8_t)(it - 14);
+}
+
+static bool telem_wanted(const CtrlTelem *t, unsigned it, bool slow) {
+    uint16_t wv;
+    uint8_t sec = telem_item(it, &wv);
+    if (!(t->mask & (1u << sec))) return false;
+    if (sec == CW_TS_RTA_BANDS && !(t->rta_mask & (1u << wv))) return false;
+    return slow || !(t->slow_mask & (1u << sec));
+}
+
+static void telem_advance(CtrlTelem *t, uint32_t now, uint32_t iv) {
+    t->due += iv;
+    if ((int32_t)(now - t->due) >= 0) t->due = now + iv;   // late: resynchronise, never catch up
+}
+
+// One telemetry datagram: a new refresh when due, else the second part of the last one.
+static RADIO_COLD void telem_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx, uint32_t now) {
+    CtrlTelem *t = &w->tm;
+    uint32_t iv = (uint32_t)t->interval_ms * 1000u;
+    bool first = t->next_item == 0;
+    if (first) {
+        int32_t late = (int32_t)(now - t->due);
+        if (late < 0) return;
+        if ((uint32_t)late >= iv / 2) {   // no buffer for half an interval: this refresh is skipped
+            t->skipped++;
+            telem_advance(t, now, iv);
+            return;
+        }
+    } else if ((int32_t)(now - t->due) >= 0) {   // part 2 never delays the next refresh
+        t->next_item = 0;
+        t->skipped++;
+        return;
+    }
+    uint16_t cap;
+    uint8_t *buf = ops->tx_buf(ctx, &cap);
+    if (!buf || cap < CTRL_WIRE_TELEM_HDR) return;
+    uint32_t t0 = ops->now_us(ctx);
+    bool slow = first ? t->slow_n == 0 : t->slow_now;
+    uint16_t off = CTRL_WIRE_TELEM_HDR;
+    unsigned it = first ? 0 : t->next_item;
+    for (; it < TELEM_ITEMS; it++) {
+        if (!telem_wanted(t, it, slow)) continue;
+        uint16_t wv, n = 0;
+        uint8_t sec = telem_item(it, &wv);
+        if (!ops->telem_live(sec)) continue;
+        const uint8_t *r = NULL;
+        uint8_t st = ops->peek(k_telem_cmd[sec], wv, &r, &n);
+        if (st == ST_BUSY || st == ST_LOCKED || st == ST_VC_BUSY) return;   // retried by a later poll
+        if (st != ST_OK || !r) continue;   // not on this build, or a channel the GET refuses
+        if ((uint32_t)off + CTRL_WIRE_TELEM_SEC_HDR + n > cap) break;
+        buf[off] = sec;
+        tw16(buf + off + 1, n);
+        memcpy(buf + off + CTRL_WIRE_TELEM_SEC_HDR, r, n);
+        off = (uint16_t)(off + CTRL_WIRE_TELEM_SEC_HDR + n);
+    }
+    uint16_t cut = 0;
+    if (!first)
+        for (unsigned k = it; k < TELEM_ITEMS; k++) cut = (uint16_t)(cut + telem_wanted(t, k, slow));
+    buf[0] = CTRL_WIRE_SYNC;
+    buf[1] = CW_TELEM;
+    tw16(buf + 2, t->seq);
+    tw16(buf + 4, (uint16_t)(off - CTRL_WIRE_TELEM_HDR));
+    memcpy(buf + 6, &t0, 4);   // little-endian on every DSPi target and host test
+    buf[10] = first ? 0 : 1;
+    buf[11] = (!first || it < TELEM_ITEMS) ? 2 : 1;
+    buf[12] = t->epoch;
+    if (!ops->tx_send(ctx, &w->peer, off)) return;
+    t->seq++;
+    t->sent++;
+    t->cut = (uint16_t)(t->cut + cut);
+    if (first) {
+        t->slow_now = slow;
+        t->slow_n = slow ? (uint8_t)(t->slow_div - 1u) : (uint8_t)(t->slow_n - 1u);
+        t->next_item = it < TELEM_ITEMS ? (uint8_t)it : 0;
+        telem_advance(t, now, iv);
+    } else {
+        t->next_item = 0;
+    }
+    uint32_t dt = ops->now_us(ctx) - t0;
+    t->last_us = (uint16_t)(dt > 0xFFFFu ? 0xFFFFu : dt);
+    if (t->last_us > t->worst_us) t->worst_us = t->last_us;
+}
+
+uint8_t ctrl_wire_telem_set(CtrlWire *w, uint32_t now, const uint8_t *p, uint16_t n) {
+    if (n != CTRL_WIRE_TELEM_SUB_LEN) return 0x12u;   // VC_ERR_LENGTH
+    CtrlTelem *t = &w->tm;
+    uint16_t ms = tr16(p), mask = tr16(p + 2), slow = tr16(p + 6);
+    if (!ms) {
+        telem_end(w, CW_TE_UNSUB);
+        return ST_OK;
+    }
+    if (!mask || (mask & ~CTRL_WIRE_TELEM_MASK) || (slow & ~CTRL_WIRE_TELEM_MASK)) return 0x14u;   // VC_ERR_VALUE
+    if (!w->has_peer) return 0x18u;   // VC_ERR_STATE: telemetry goes to the holder only
+    if (ms < CTRL_WIRE_TELEM_MIN_MS) ms = CTRL_WIRE_TELEM_MIN_MS;
+    if (ms > CTRL_WIRE_TELEM_MAX_MS) ms = CTRL_WIRE_TELEM_MAX_MS;
+    bool was = t->interval_ms != 0;
+    if (!was) {
+        uint8_t end = t->end, epoch = t->epoch;
+        memset(t, 0, sizeof *t);
+        t->end = end;
+        t->epoch = (uint8_t)(epoch + 1u);
+    }
+    t->interval_ms = ms;
+    t->mask = mask;
+    t->rta_mask = tr16(p + 4);
+    t->slow_mask = slow;
+    t->slow_div = p[8] ? p[8] : 1u;
+    if (t->slow_n >= t->slow_div) t->slow_n = 0;
+    // A first subscription, or a shorter interval than the wait left, sends at once.
+    if (!was || (int32_t)(t->due - now) > (int32_t)((uint32_t)ms * 1000u)) t->due = now;
+    w->wake_at = now;
+    return ST_OK;
+}
+
+void ctrl_wire_telem_get(const CtrlWire *w, uint8_t out[CTRL_WIRE_TELEM_GET_LEN]) {
+    const CtrlTelem *t = &w->tm;
+    memset(out, 0, CTRL_WIRE_TELEM_GET_LEN);
+    out[0] = (uint8_t)((t->interval_ms ? 1u : 0u) | (t->next_item ? 2u : 0u));
+    out[1] = t->end;
+    tw16(out + 2, t->interval_ms);
+    if (t->interval_ms) {
+        tw16(out + 4, t->mask);
+        tw16(out + 6, t->rta_mask);
+        tw16(out + 8, t->slow_mask);
+        out[10] = t->slow_div;
+    }
+    out[11] = t->epoch;
+    tw16(out + 12, t->seq);
+    tw16(out + 14, t->sent);
+    tw16(out + 16, t->skipped);
+    tw16(out + 18, t->cut);
+    tw16(out + 20, t->worst_us);
+    tw16(out + 22, t->last_us);
+}
+
+// The poll gate's deadline: the holder's lapse, or sooner the telemetry it owes.
+static RADIO_COLD void wake_update(CtrlWire *w, uint32_t now) {
+    w->wake_at = w->peer_until;
+    if (!w->has_peer || !w->tm.interval_ms) return;
+    uint32_t t = w->tm.next_item ? now : w->tm.due;
+    if ((int32_t)(t - w->wake_at) < 0) w->wake_at = t;
+}
+
+static RADIO_COLD void poll_one(CtrlWire *w, const CtrlWireOps *ops, void *ctx, uint32_t now) {
+    if (w->has_peer && expired(w, now)) holder_lapse(w, ops);
     if (w->taken_owed) {
         send_taken(w, ops, ctx);
         return;
@@ -424,9 +595,12 @@ void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
     if (!w->has_peer) return;
     uint16_t cap;
     uint8_t *buf = ops->tx_buf(ctx, &cap);
-    if (!buf || cap <= CTRL_WIRE_NOTIFY_HDR) return;
-    uint16_t len = ops->notify_peek(buf + CTRL_WIRE_NOTIFY_HDR, (uint16_t)(cap - CTRL_WIRE_NOTIFY_HDR));
-    if (!len) return;
+    uint16_t len = buf && cap > CTRL_WIRE_NOTIFY_HDR
+                       ? ops->notify_peek(buf + CTRL_WIRE_NOTIFY_HDR, (uint16_t)(cap - CTRL_WIRE_NOTIFY_HDR)) : 0;
+    if (!len) {
+        if (w->tm.interval_ms) telem_poll(w, ops, ctx, now);   // also with no buffer: it skips a late refresh
+        return;
+    }
     buf[0] = CTRL_WIRE_SYNC;
     buf[1] = CW_NOTIFY;
     buf[2] = buf[3] = 0;
@@ -434,4 +608,11 @@ void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
     if (!ops->tx_send(ctx, &w->peer, (uint16_t)(CTRL_WIRE_NOTIFY_HDR + len))) return;
     ops->notify_commit();
     w->st.notifies++;
+}
+
+void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
+    if (!w->has_peer && !w->taken_owed) return;
+    uint32_t now = ops->now_us(ctx);
+    poll_one(w, ops, ctx, now);
+    wake_update(w, now);
 }

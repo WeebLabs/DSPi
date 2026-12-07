@@ -441,6 +441,7 @@ UDP_PORT_DEFAULT = 43715          # firmware CTRL_WIRE_PORT_DEFAULT (provisional
 UDP_SYNC = 0xA5
 UDP_SET, UDP_GET, UDP_DISCOVER, UDP_HELLO, UDP_BYE, UDP_NOTIFY = 0x01, 0x02, 0x10, 0x20, 0x21, 0x40
 UDP_TAKEN = 0x41                  # control-taken notice: 6-byte header, then the new holder's name[24]
+UDP_TELEM = 0x42                  # telemetry push: 13-byte header, then sections (never a reply)
 UDP_IN_USE = 0x0A
 UDP_STATUS = {0x00: "OK", 0x01: "BUSY", 0x04: "BULK_LOCKED", 0x05: "CRC_ERROR", 0x06: "OVERSIZE",
               0x07: "FRAME_ERROR", 0x08: "AUTH", 0x09: "DISABLED", 0x0A: "IN_USE"}
@@ -486,6 +487,7 @@ class UdpLink:
         self.replies_by = {}       # (request type, status) -> every reply datagram received, stale or not
         self.calls_by = {}         # (request type, accepted status or None on Timeout) -> request() calls
         self.notes = []            # notification packets seen while waiting for replies
+        self.telem = []            # (arrival time, datagram) of telemetry pushes seen while waiting
         self.rtts = []
 
     def close(self):
@@ -517,6 +519,9 @@ class UdpLink:
                 continue
             if len(d) >= 6 and d[0] == UDP_SYNC and d[1] == UDP_TAKEN:
                 self.taken.append((time.monotonic(), udp_name(d[6:6 + UDP_NAME_LEN])))
+                continue
+            if len(d) >= 2 and d[0] == UDP_SYNC and d[1] == UDP_TELEM:
+                self.telem.append((time.monotonic(), bytes(d)))
                 continue
             if len(d) < 8 or d[0] != UDP_SYNC:
                 continue

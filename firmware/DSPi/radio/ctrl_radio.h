@@ -9,15 +9,19 @@
 #include "ctrl_wire.h"
 #include "radio_boot.h"
 #include "radio_store.h"
+#include "vendor/vc_ctrl.h"
 
 void ctrl_radio_init(RadioBoot *rb);
 // From the stored record (NULL: defaults, control off). Called at boot and after every write.
 void ctrl_radio_config(const RadioStoreRec *r);
-// The holder, any owed control-taken notice and the saved SET are dropped (token change, radio restart).
-void ctrl_radio_drop_holder(void);
-// Each UP pass: holder lapse and one datagram (control-taken notice or notification).
+// The holder, any owed control-taken notice, telemetry and the saved SET are dropped. why: CW_TE_TOKEN or CW_TE_RESTART.
+void ctrl_radio_drop_holder(uint8_t why);
+// RADIO.TELEMETRY. The SET runs only for the UDP holder (vc_page_radio.c checks the source).
+VcResult ctrl_radio_telem_set(const uint8_t *p, uint16_t n);
+void ctrl_radio_telem_get(uint8_t out[CTRL_WIRE_TELEM_GET_LEN]);
+// Each UP pass: holder lapse and one datagram (control-taken notice, notification or telemetry).
 void ctrl_radio_poll(RadioBoot *rb);
-// True when ctrl_radio_poll() could act at now: a holder to lapse or drop, a notice or notification owed.
+// True when ctrl_radio_poll() could act at now: a holder to lapse or drop, a notice, notification or telemetry owed.
 bool ctrl_radio_due(const RadioBoot *rb, uint32_t now);
 const CtrlWire *ctrl_radio_state(void);
 #ifdef DSPI_RADIO_BENCH

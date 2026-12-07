@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """UDP control transport tool for radio builds: discover, provision over USB, and the Phase 4 bench
-checks (wired-only list, bad tokens, soak, chunked bulk, notifications, the one-controller duel). Run with
+checks (wired-only list, bad tokens, soak, chunked bulk, notifications, the one-controller duel, telemetry). Run with
 /Users/weeblabs/venv/bin/python from the repo root. Wire format: current_architecture.md, "UDP control
 transport (Phase 4)" and "One network controller". The token lives only in the --token-file given; nothing
 here prints it. A missing token file sends a zero token, which only open mode accepts.
@@ -24,6 +24,13 @@ from tools.dspi_test.device import (UDP_GET, UDP_IN_USE, UDP_PORT_DEFAULT, UDP_S
                                     load_registry, udp_name)
 
 CTRL_CONFIG, CTRL_TOKEN, CTRL_STATUS, CTRL_HOLDER = 0x0D40, 0x0D41, 0x0D42, 0x0D46
+TELEMETRY = 0x0D47                        # RADIO.TELEMETRY: subscribe SET, state GET
+UDP_TELEM, TELEM_HDR = 0x42, 13   # header: ..., part, part count, subscription epoch
+# Push section id -> (name, the GET whose reply it carries). current_architecture.md "Telemetry push".
+TELEM_SECTIONS = {1: ("levels", 0x0910), 2: ("rta_bands", 0x0923), 3: ("rta_status", 0x0925),
+                  4: ("limiter", 0x0718), 5: ("subharm", 0x082F), 6: ("upmix", 0x0881),
+                  7: ("system", 0x0140), 8: ("siggen", 0x0941)}
+TELEM_END = "none unsubscribed BYE holder_changed lapsed config token restart address_lost".split()
 CTRL_UDP, CTRL_OPEN = 0x01, 0x04          # RADIO.CTRL_CONFIG enable bits
 VC_ERR_STATE = 0x18
 HOLDER_COUNTERS = "claims takeovers reclaims in_use releases lapses taken_sent".split()
@@ -632,6 +639,179 @@ def cmd_cost(a):
     return 0
 
 
+def _pct(xs, q):
+    """Nearest-rank percentile of a non-empty list."""
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, max(0, int(round(q / 100 * len(xs) + 0.5)) - 1))]
+
+
+def _spread(name, xs):
+    if not xs:
+        return f"{name}: none"
+    return (f"{name} ms: p50 {_pct(xs, 50):.1f}  p90 {_pct(xs, 90):.1f}  p99 {_pct(xs, 99):.1f}  "
+            f"max {max(xs):.1f}  (n {len(xs)})")
+
+
+def telem_sections(d):
+    """[(section id, payload)] of one push, or None when the lengths do not add up."""
+    if len(d) < TELEM_HDR or struct.unpack_from("<H", d, 4)[0] != len(d) - TELEM_HDR:
+        return None
+    out, o = [], TELEM_HDR
+    while o < len(d):
+        if o + 3 > len(d):
+            return None
+        sid, n = d[o], struct.unpack_from("<H", d, o + 1)[0]
+        if o + 3 + n > len(d):
+            return None
+        out.append((sid, d[o + 3:o + 3 + n]))
+        o += 3 + n
+    return out
+
+
+def telem_state(lk):
+    _t, st, d = lk.request(UDP_GET, TELEMETRY & 0xFF, 0, TELEMETRY & 0xFF00, 24)
+    if st != 0 or len(d) < 24:
+        return None
+    v = struct.unpack("<BBHHHHBBHHHHHH", d[:24])
+    keys = ("flags end interval mask rta_mask slow_mask slow_div epoch seq sent skipped cut worst_us last_us").split()
+    return dict(zip(keys, v))
+
+
+def telem_mask(names):
+    by = {v[0]: k for k, v in TELEM_SECTIONS.items()}
+    m = 0
+    for n in filter(None, names.split(",")):
+        if n not in by:
+            sys.exit(f"unknown section {n}; one of {', '.join(by)}")
+        m |= 1 << by[n]
+    return m
+
+
+def run_push(a, lk):
+    mask, slow = telem_mask(a.sections), telem_mask(a.slow)
+    payload = struct.pack("<HHHHBB", a.interval, mask, a.rta_mask, slow, a.slow_div, 0)
+    _t, st, _d = lk.request(UDP_SET, TELEMETRY & 0xFF, 0, TELEMETRY & 0xFF00, len(payload), payload)
+    if st != 0:
+        sys.exit(f"subscribe refused: status 0x{st:02X}")
+    lk.telem.clear()
+    t0 = time.monotonic()
+    end, keep = t0 + a.secs, t0 + a.keepalive
+    while time.monotonic() < end:
+        if time.monotonic() >= keep:   # pushes are not requests: re-send the SET before the 10 s lapse
+            lk.request(UDP_SET, TELEMETRY & 0xFF, 0, TELEMETRY & 0xFF00, len(payload), payload)
+            keep = time.monotonic() + a.keepalive
+        lk._recv(-1, min(end, keep))
+    # Only this subscription's epoch: anything else is a late datagram of an earlier one.
+    state = telem_state(lk)
+    epoch = state["epoch"] if state else None
+    stale = sum(1 for _t, d in lk.telem if len(d) >= TELEM_HDR and d[12] != epoch)
+    got = [(t, d) for t, d in lk.telem if len(d) >= TELEM_HDR and d[12] == epoch]
+    lk.request(UDP_SET, TELEMETRY & 0xFF, 0, TELEMETRY & 0xFF00, 10, bytes(10))   # unsubscribe
+    secs = time.monotonic() - t0
+    # Loss from sequence gaps; a step back or a repeat is counted as reordered, not lost.
+    expected, reordered, prev = 0, 0, None
+    for _t, d in got:
+        seq = struct.unpack_from("<H", d, 2)[0]
+        if prev is None:
+            expected = 1
+        else:
+            step = (seq - prev) & 0xFFFF
+            if step == 0 or step >= 0x8000:
+                reordered += 1
+                continue
+            expected += step
+        prev = seq
+    lost = expected - (len(got) - reordered)
+    firsts = [(t, d) for t, d in got if d[10] == 0]
+    gaps = [(b[0] - a_[0]) * 1000 for a_, b in zip(firsts, firsts[1:])]
+    dev_gaps = [((struct.unpack_from("<I", b[1], 6)[0] - struct.unpack_from("<I", a_[1], 6)[0]) & 0xFFFFFFFF) / 1000
+                for a_, b in zip(firsts, firsts[1:])]
+    seen, bad, nbytes = {}, 0, 0
+    for _t, d in got:
+        nbytes += len(d)
+        secs_ = telem_sections(d)
+        if secs_ is None:
+            bad += 1
+            continue
+        for sid, pl in secs_:
+            seen.setdefault(sid, []).append(len(pl))
+    two = sum(1 for _t, d in got if d[11] == 2) // 2
+    print(f"push: {len(got)} datagrams in {secs:.1f} s ({len(got) / secs:.1f}/s, {len(firsts)} refreshes, "
+          f"{two} in two parts), {nbytes / secs / 1000:.1f} kB/s, malformed {bad}")
+    print(f"  epoch {epoch}: loss {lost} of {expected} ({100 * lost / expected if expected else 0:.2f} %), "
+          f"reordered {reordered}, other epochs {stale}")
+    print("  " + _spread("refresh inter-arrival (host)", gaps))
+    print("  " + _spread("refresh spacing (device clock)", dev_gaps))
+    for sid in sorted(seen):
+        name = TELEM_SECTIONS.get(sid, (f"id{sid}",))[0]
+        ls = seen[sid]
+        print(f"  section {sid} {name:10s} {len(ls):6d} seen, {min(ls)} to {max(ls)} B")
+    if state:
+        print(f"  device: epoch {state['epoch']}, interval {state['interval']} ms, mask 0x{state['mask']:03X}, sent {state['sent']}, "
+              f"skipped {state['skipped']}, cut {state['cut']}, build us worst {state['worst_us']} last "
+              f"{state['last_us']}")
+    return {"rate": len(got) / secs, "lost": lost, "expected": expected, "gaps": gaps, "datagrams_out": lk.sent}
+
+
+def run_poll(a, lk, nch):
+    """The DSPi Console pattern over Wi-Fi before push: per tick MEAS.LEVELS and one MEAS.RTA_BANDS per channel,
+    MEAS.RTA_STATUS every 0.5 s; one send per request, a lost reply is not resent (Console's poll delivery)."""
+    chans = [c for c in range(16) if a.rta_mask >> c & 1]
+    one = (a.poll_timeout,)
+    t0 = time.monotonic()
+    end, nxt, status_at = t0 + a.secs, t0, t0
+    reqs = lost = ticks = 0
+    tick_ms, level_at = [], []
+    while time.monotonic() < end:
+        now = time.monotonic()
+        if now < nxt:
+            time.sleep(nxt - now)
+        nxt += a.poll_interval / 1000
+        ts = time.monotonic()
+        plan = [(0x10, 0, 2 * nch + 7)] + [(0x23, c, 82) for c in chans]
+        if ts >= status_at:
+            plan.append((0x25, 0, 24))
+            status_at = ts + 0.5
+        for breq, wv, n in plan:
+            reqs += 1
+            try:
+                _t, st, _d = lk.request(UDP_GET, breq, wv, 0x0900, n, retries=one)
+                if breq == 0x10 and st == 0:
+                    level_at.append(time.monotonic())
+            except Timeout:
+                lost += 1
+        ticks += 1
+        tick_ms.append((time.monotonic() - ts) * 1000)
+    secs = time.monotonic() - t0
+    gaps = [(b - a_) * 1000 for a_, b in zip(level_at, level_at[1:])]
+    print(f"poll: {ticks} ticks in {secs:.1f} s, {reqs} requests ({2 * reqs / secs:.1f} datagrams/s both ways), "
+          f"lost {lost} ({100 * lost / reqs if reqs else 0:.2f} %)")
+    print("  " + _spread("tick duration", tick_ms))
+    print("  " + _spread("LEVELS inter-arrival (host)", gaps))
+    return {"rate": len(level_at) / secs, "lost": lost, "expected": reqs, "gaps": gaps}
+
+
+def cmd_telemetry(a):
+    """Claims control, then push (subscribe, receive, unsubscribe), the old polling pattern, or both in turn."""
+    lk = link(a)
+    _t, st, d = lk.request(UDP_GET, 0x10, 0, 0x0900, 256)
+    if st != 0:
+        sys.exit(f"MEAS.LEVELS refused: status 0x{st:02X}")
+    nch = (len(d) - 7) // 2
+    print(f"{nch} metered channels; RTA channels 0x{a.rta_mask:04X}; {a.secs:.0f} s per mode")
+    res = {}
+    if a.mode in ("poll", "both"):
+        res["poll"] = run_poll(a, lk, nch)
+    if a.mode in ("push", "both"):
+        res["push"] = run_push(a, lk)
+    if len(res) == 2:
+        p, q = res["poll"], res["push"]
+        print(f"compare: display updates/s poll {p['rate']:.1f} push {q['rate']:.1f}; "
+              f"p99 gap poll {_pct(p['gaps'], 99) if p['gaps'] else 0:.1f} ms push "
+              f"{_pct(q['gaps'], 99) if q['gaps'] else 0:.1f} ms")
+    return 0
+
+
 def free_output_pins(dev, out):
     """Free GPIOs for pin output `out` from OUTPUT.PIN_AVAIL: status, flags, groups, roles, generation,
     then a valid and a free u64 mask."""
@@ -761,6 +941,19 @@ def main():
     p.add_argument("--top", type=int, default=15)
     p = sub.add_parser("notify")
     p.add_argument("--n", type=int, default=20)
+    p = sub.add_parser("telemetry", help="subscribe to telemetry push and measure it, or run the old polling "
+                                         "pattern for comparison")
+    p.add_argument("--mode", choices=("push", "poll", "both"), default="push")
+    p.add_argument("--secs", type=float, default=30.0, help="seconds per mode")
+    p.add_argument("--interval", type=int, default=60, help="push interval ms (device clamps to 33..5000)")
+    p.add_argument("--sections", default="levels,rta_bands,rta_status",
+                   help="comma list: " + ",".join(v[0] for v in TELEM_SECTIONS.values()))
+    p.add_argument("--slow", default="rta_status", help="sections sent only every --slow-div-th push")
+    p.add_argument("--slow-div", type=int, default=8)
+    p.add_argument("--rta-mask", type=lambda x: int(x, 0), default=0x0003, help="RTA channels, bit per channel")
+    p.add_argument("--keepalive", type=float, default=3.0, help="seconds between SET re-sends (holder lapse 10 s)")
+    p.add_argument("--poll-interval", type=int, default=60, help="poll mode tick ms (Console: 60)")
+    p.add_argument("--poll-timeout", type=float, default=0.15, help="poll mode wait for one reply, s")
     a = ap.parse_args()
     if a.host is None and a.cmd != "discover":
         found = discover(port=a.port)

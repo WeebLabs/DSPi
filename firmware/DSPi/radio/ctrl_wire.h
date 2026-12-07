@@ -33,8 +33,31 @@
 #define CTRL_WIRE_LIMIT_SLOTS   4u        // tracked addresses; the rest share one more bucket
 
 enum { CW_SET = 0x01, CW_GET = 0x02, CW_DISCOVER = 0x10, CW_HELLO = 0x20, CW_BYE = 0x21,
-       CW_NOTIFY = 0x40, CW_TAKEN = 0x41, CW_REPLY = 0x80 };
+       CW_NOTIFY = 0x40, CW_TAKEN = 0x41, CW_TELEM = 0x42, CW_REPLY = 0x80 };
 #define CTRL_WIRE_ST_IN_USE     0x0Au     // another client holds control; the request did not run
+
+// Telemetry push to the holder. Wire format: current_architecture.md "Telemetry push".
+#define CTRL_WIRE_TELEM_HDR     13u       // A5 42, seq u16, length u16, time us u32, part, parts, epoch
+#define CTRL_WIRE_TELEM_SEC_HDR 3u        // section id, payload length u16
+#define CTRL_WIRE_TELEM_MIN_MS  33u
+#define CTRL_WIRE_TELEM_MAX_MS  5000u
+#define CTRL_WIRE_TELEM_SUB_LEN 10u       // RADIO.TELEMETRY SET payload
+#define CTRL_WIRE_TELEM_GET_LEN 24u       // RADIO.TELEMETRY GET reply
+// Section ids. Each payload is byte for byte the reply of the GET (page << 8 | command) beside it.
+enum { CW_TS_LEVELS = 1, CW_TS_RTA_BANDS = 2, CW_TS_RTA_STATUS = 3, CW_TS_LIMITER = 4, CW_TS_SUBHARM = 5,
+       CW_TS_UPMIX = 6, CW_TS_SYSTEM = 7, CW_TS_SIGGEN = 8, CW_TS_LAST = 8 };
+#define CW_TS_CMD_LEVELS        0x0910u   // MEAS.LEVELS
+#define CW_TS_CMD_RTA_BANDS     0x0923u   // MEAS.RTA_BANDS, one section per channel, wValue = channel
+#define CW_TS_CMD_RTA_STATUS    0x0925u   // MEAS.RTA_STATUS
+#define CW_TS_CMD_LIMITER       0x0718u   // DYN.LIMITER_METERS
+#define CW_TS_CMD_SUBHARM       0x082Fu   // FX.SUBHARM_METER
+#define CW_TS_CMD_UPMIX         0x0881u   // FX.UPMIX_STATUS (RP2350 builds)
+#define CW_TS_CMD_SYSTEM        0x0140u   // SYS.SYSTEM_STATUS
+#define CW_TS_CMD_SIGGEN        0x0941u   // MEAS.SIGGEN_STATUS
+#define CTRL_WIRE_TELEM_MASK    0x01FEu   // the section bits a subscription may name
+// Why the last subscription ended (RADIO.TELEMETRY GET byte 1).
+enum { CW_TE_NONE, CW_TE_UNSUB, CW_TE_BYE, CW_TE_HOLDER, CW_TE_LAPSE, CW_TE_CONFIG, CW_TE_TOKEN,
+       CW_TE_RESTART, CW_TE_LINK };
 
 typedef struct {
     uint32_t ip;          // host order
@@ -70,6 +93,19 @@ typedef struct {
     uint16_t taken_sent;  // control-taken notices sent
 } CtrlHolderStats;
 
+// The holder's telemetry subscription. Never stored; it ends with the holder.
+typedef struct {
+    uint16_t interval_ms; // 0: none
+    uint16_t mask, rta_mask, slow_mask;
+    uint8_t  slow_div, slow_n;
+    uint8_t  next_item;   // part 2 starts here; 0 when no part 2 is owed
+    uint8_t  end;         // CW_TE_* of the last subscription
+    uint8_t  epoch;       // +1 on each start from unsubscribed; kept across the end
+    bool     slow_now;    // this refresh carries the slow sections
+    uint32_t due;         // next refresh
+    uint16_t seq, sent, skipped, cut, worst_us, last_us;
+} CtrlTelem;
+
 typedef struct {
     // Configuration (ctrl_wire_config).
     const uint8_t *token; // CTRL_WIRE_TOKEN_LEN bytes, NULL when none is provisioned
@@ -93,6 +129,9 @@ typedef struct {
     uint32_t lim_t0;      // start of the current fixed window
     CtrlWireStats st;
     CtrlHolderStats hst;
+    // Appended so the RAM-resident request path keeps its field offsets.
+    CtrlTelem tm;
+    uint32_t wake_at;     // ctrl_radio_due() wakes the poll here; never later than peer_until while held
 } CtrlWire;
 
 // The dispatcher and the packet path, supplied by the caller (ctrl_radio.c, or the host test).
@@ -109,6 +148,12 @@ typedef struct {
     uint8_t *(*tx_buf)(void *ctx, uint16_t *cap);  // reply payload area, NULL when none is free
     bool (*tx_send)(void *ctx, const CtrlAddr *to, uint16_t len);
     uint32_t (*now_us)(void *ctx);
+    // A telemetry section: the GET id (page << 8 | command) as the holder's own GET would run it,
+    // without touching its transport's records. The reply stays valid until the next call.
+    uint8_t (*peek)(uint16_t id, uint16_t wValue, const uint8_t **resp, uint16_t *len);
+    // False when a section must be left out without reading it (section 2 while the analyser is not
+    // running: its GET would re-arm an idle analyser). Asked before peek.
+    bool (*telem_live)(uint8_t section);
 } CtrlWireOps;
 
 void ctrl_wire_init(CtrlWire *w);
@@ -119,10 +164,14 @@ void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, bool op
 // small SET payload are copied out before anything is dispatched. bcast: sent to a broadcast address.
 void ctrl_wire_rx(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from, bool bcast,
                   const uint8_t *d, uint16_t n);
-// Holder lapse, and at most one datagram per call: the control-taken notice first, then notifications.
+// Holder lapse, and at most one datagram per call: the control-taken notice, a notification, telemetry.
 void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx);
-// Link or address lost, or a config change: the holder and any owed notice are gone.
-void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops);
+// Link or address lost, or a config change: the holder, any owed notice and telemetry are gone. why: CW_TE_*.
+void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops, uint8_t why);
+// RADIO.TELEMETRY SET from the holder (p: CTRL_WIRE_TELEM_SUB_LEN bytes) and GET. Return VC result codes.
+uint8_t ctrl_wire_telem_set(CtrlWire *w, uint32_t now, const uint8_t *p, uint16_t n);
+uint16_t ctrl_wire_telem_cmd(uint8_t section);   // its GET id, 0 for an unknown section
+void ctrl_wire_telem_get(const CtrlWire *w, uint8_t out[CTRL_WIRE_TELEM_GET_LEN]);
 
 // Constant-time compare of n bytes.
 bool ctrl_wire_token_eq(const uint8_t *a, const uint8_t *b, uint8_t n);
