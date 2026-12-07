@@ -8,6 +8,7 @@
 
 #include "bt_host.h"
 #include "bt_hci.h"
+#include "bt_play.h"
 #include "sbc_dec.h"
 #include "sbc_bench_frames.h"
 #include "test_util.h"
@@ -41,6 +42,39 @@ static void bond_new(void *ctx, const uint8_t a[6], const uint8_t key[16], uint8
     g_bonds_new++;
 }
 static void name(char out[32]) { strcpy(out, "DSPi Test"); }
+
+// A playout following the stream as bt_audio.c sync_stream() does: a new start restarts it, anything
+// but streaming lets it drain. RP2040-sized ring, pulled every millisecond while it is ready.
+static BtPlay g_play;
+static uint8_t g_play_ring[10000];
+static bool g_follow;
+static uint16_t g_follow_starts;
+static uint32_t g_pull_us, g_pull_acc;
+static void follow_stream(void) {
+    if (g_h.av.state == BT_AV_STREAMING) {
+        if (g_h.ms.starts != g_follow_starts) {
+            g_follow_starts = g_h.ms.starts;
+            bt_play_start(&g_play, 44100, 128, g_pull_us);
+        }
+    } else if (g_play.state != BT_PLAY_IDLE && !g_play.ending) {
+        bt_play_end(&g_play);
+    }
+}
+static void play_until(uint32_t t) {
+    while ((int32_t)(t - g_pull_us) > 0) {
+        g_pull_us += 1000u;
+        follow_stream();
+        g_pull_acc += 44100u;
+        uint32_t n = g_pull_acc / 1000u;
+        g_pull_acc -= n * 1000u;
+        if (bt_play_ready(&g_play)) {
+            int16_t l[48], r[48];
+            bt_play_pull(&g_play, l, r, n, g_pull_us);
+        }
+        bt_play_tick(&g_play, g_pull_us);
+    }
+}
+
 static int g_media_pkts;
 static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
     (void)ctx;
@@ -48,6 +82,10 @@ static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
     g_frame_len = flen;
     g_frames_seen += cnt;
     g_media_pkts++;
+    if (g_follow) {
+        follow_stream();
+        bt_play_push(&g_play, f, flen, cnt, g_now);
+    }
 }
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -395,6 +433,125 @@ static void burst_then_steady(uint16_t sig, uint16_t med, const uint8_t *seid) {
            m->hyp_miss[0], m->hyp_miss[1], m->hyp_miss[2], m->hyp_miss[3], m->hyp_miss[4], late26);
 }
 
+// One media packet every 23.22 ms, 8 frames of 965 bytes as the iPhone sends them, the playout pulled in between.
+static void stream(uint16_t med, int pkts, uint32_t *ready_us) {
+    for (int i = 0; i < pkts; i++) {
+        g_now += 23220u;
+        play_until(g_now);
+        media_packet(med, 8, 679);
+        if (ready_us && !*ready_us && bt_play_ready(&g_play)) *ready_us = g_now;
+    }
+}
+static void idle_for(uint32_t us) {
+    g_now += us;
+    play_until(g_now);
+}
+
+// Pause and resume from the phone: each AVDTP START is a new stream whatever its RTP sequence and time
+// do, and a phone that stops without a SUSPEND and comes back with a jump recovers on its own.
+static void resume_tests(uint16_t sig, uint16_t med, const uint8_t *seid) {
+    BtMediaStats *m = &g_h.ms;
+    bt_play_init(&g_play, g_play_ring, sizeof g_play_ring);
+    g_follow = true;
+    g_pull_us = g_now;
+    g_follow_starts = g_h.ms.starts;
+    CHECK(av(sig, 0x09, seid, 1) == 2, "resume: suspend the earlier stream");
+    CHECK(av(sig, 0x07, seid, 1) == 2, "resume: first start");
+    g_seq = 7000;
+    g_ts = 0;
+    uint32_t t0 = g_now, ready = 0;
+    stream(med, 60, &ready);
+    CHECK(g_play.state == BT_PLAY_RUN && ready && ready - t0 <= 260000u, "first stream plays (state %u, ready after %u us)",
+          g_play.state, ready ? ready - t0 : 0u);
+    printf("resume: first stream ready %u ms after its first packet\n", ready ? (ready - t0 - 23220u) / 1000u : 0u);
+    CHECK(av(sig, 0x09, seid, 1) == 2, "resume: phone pauses");
+    idle_for(1000000u);
+    CHECK(g_play.state == BT_PLAY_IDLE, "drained to idle after the suspend (state %u)", g_play.state);
+
+    // The sequence restarts where the first stream began (the hardware trace), continues, jumps far
+    // forward, or jumps back a little; the timestamp restarts or jumps with it.
+    static const char *const what[] = { "restarts", "continues", "jumps forward 30000", "jumps back 20" };
+    for (int c = 0; c < 4; c++) {
+        uint16_t reorder0 = m->reorder;
+        uint32_t pushed0 = g_play.st.pushed;
+        CHECK(av(sig, 0x07, seid, 1) == 2, "resume %d: start", c);
+        if (c == 0) g_seq = 7000, g_ts = 0;
+        if (c == 2) g_seq = (uint16_t)(g_seq + 30000u), g_ts += 0x40000000u;
+        if (c == 3) g_seq = (uint16_t)(g_seq - 20u), g_ts -= 20000u;
+        t0 = g_now;
+        ready = 0;
+        stream(med, 30, &ready);
+        CHECK(g_play.state == BT_PLAY_RUN && ready && ready - t0 <= 260000u && m->reorder == reorder0 &&
+              g_play.st.pushed - pushed0 == 240u,
+              "resume when the sequence %s: state %u, fill %u frames, ready after %u us, %u reordered, %u frames pushed",
+              what[c], g_play.state, bt_play_fill_samples(&g_play) / 128u, ready ? ready - t0 : 0u,
+              (unsigned)(m->reorder - reorder0), g_play.st.pushed - pushed0);
+        printf("resume, sequence %s: ready %u ms after the first packet\n", what[c], ready ? (ready - t0 - 23220u) / 1000u : 0u);
+        CHECK(av(sig, 0x09, seid, 1) == 2, "resume %d: pause", c);
+        idle_for(1000000u);
+        CHECK(g_play.state == BT_PLAY_IDLE, "resume %d: drained", c);
+    }
+
+    // No SUSPEND: the phone stops for 3 s and comes back, its sequence continuing, restarted, or a few back.
+    CHECK(m->resyncs == 0 && m->seq_drops == 0, "a start needs no resync (%u, %u dropped)", m->resyncs, m->seq_drops);
+    for (int c = 0; c < 3; c++) {
+        uint32_t pushed0 = g_play.st.pushed;
+        uint16_t reorder0 = m->reorder;
+        uint8_t resyncs0 = m->resyncs;
+        CHECK(av(sig, 0x07, seid, 1) == 2, "silent stop %d: start", c);
+        stream(med, 40, NULL);
+        CHECK(g_play.state == BT_PLAY_RUN, "silent stop %d: playing before the stop", c);
+        idle_for(3000000u);
+        CHECK(g_play.state == BT_PLAY_REFILL, "silent stop %d: refilling in the silence (state %u)", c, g_play.state);
+        if (c) g_seq = (uint16_t)(g_seq - (c == 1 ? 40u : 5u)), g_ts = 0;
+        t0 = g_now;
+        ready = 0;
+        uint32_t run = 0, back = 0;
+        for (; back < 30 && !run; back++) {
+            stream(med, 1, NULL);
+            if (g_play.state == BT_PLAY_RUN) run = g_now;
+        }
+        stream(med, 10, NULL);
+        back += 10;
+        CHECK(run && run - t0 <= 260000u && g_play.state == BT_PLAY_RUN && m->reorder == reorder0,
+              "silent stop, sequence %s: running %u us after the first packet back (state %u, %u reordered)",
+              c ? "moved back" : "continued", run ? run - t0 : 0u, g_play.state, (unsigned)(m->reorder - reorder0));
+        printf("silent stop, sequence %s: running %u ms after the first packet back\n", c ? "moved back" : "continued",
+               run ? (run - t0 - 23220u) / 1000u : 0u);
+        CHECK(m->resyncs == resyncs0 + (c ? 1u : 0u), "silent stop %d: %u resyncs", c, m->resyncs - resyncs0);
+        CHECK(g_play.st.pushed - pushed0 == 8u * (40u + back), "silent stop %d: every packet reached the playout (%u frames)", c,
+              g_play.st.pushed - pushed0);
+        CHECK(av(sig, 0x09, seid, 1) == 2, "silent stop %d: pause", c);
+        idle_for(1000000u);
+    }
+
+    // Within one stream, no gap: a stray jump costs the one packet that made it; a second packet that
+    // follows it confirms a real jump. Ordinary loss and duplicates are as before.
+    CHECK(av(sig, 0x07, seid, 1) == 2, "jumps: start");
+    stream(med, 30, NULL);
+    uint16_t drops0 = m->seq_drops;
+    uint8_t resyncs0 = m->resyncs;
+    for (int c = 0; c < 2; c++) {
+        uint32_t pushed0 = g_play.st.pushed;
+        g_seq = (uint16_t)(c ? g_seq + 5000u : g_seq - 5000u);
+        stream(med, 20, NULL);
+        CHECK(g_play.state == BT_PLAY_RUN && g_play.st.pushed - pushed0 == 8u * 19u,
+              "jump %s within a stream: one packet withheld (%u frames pushed, state %u)", c ? "forward" : "back",
+              g_play.st.pushed - pushed0, g_play.state);
+    }
+    CHECK(m->resyncs == resyncs0 + 2u && m->seq_drops == drops0 + 2u, "two jumps: %u resyncs, %u packets discarded",
+          m->resyncs - resyncs0, m->seq_drops - drops0);
+    uint32_t gaps0 = m->gaps;
+    uint16_t reorder0 = m->reorder;
+    g_seq = (uint16_t)(g_seq + 3u);
+    stream(med, 2, NULL);
+    g_seq = (uint16_t)(g_seq - 1u);
+    stream(med, 1, NULL);
+    CHECK(m->gaps == gaps0 + 3u && m->reorder == reorder0 + 1u, "loss and a duplicate as before (%u gaps, %u reordered)",
+          m->gaps - gaps0, (unsigned)(m->reorder - reorder0));
+    g_follow = false;
+}
+
 static void avdtp_tests(void) {
     uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 672);
     CHECK(sig != 0 && g_h.av.sig, "AVDTP signalling channel open");
@@ -465,6 +622,7 @@ static void avdtp_tests(void) {
     phone_pdu(med, junk, sizeof junk, 1021);
     CHECK(m->frame_errs == 1, "bad payload counted");
     burst_then_steady(sig, med, seid);
+    resume_tests(sig, med, seid);
     CHECK(av(sig, 0x09, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "suspend");
     CHECK(av(sig, 0x08, seid, 1) == 2 && g_h.av.state == BT_AV_IDLE, "close");
     uint8_t dr[4];
@@ -716,6 +874,9 @@ int main(int argc, char **argv) {
     printf("bt_host: counters events %u acl in %u out %u commands %u fails %u l2 rejects %u av rejects %u\n",
            g_h.n[BT_N_EVENTS], g_h.n[BT_N_ACL_IN], g_h.n[BT_N_ACL_OUT], g_h.n[BT_N_CMDS], g_h.n[BT_N_CMD_FAILS],
            g_h.n[BT_N_L2_REJECTS], g_h.n[BT_N_AV_REJECTS]);
+    g_h.ms.starts = 9;   // a controller restart (radio restart) runs the host's init again under the same lease
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    CHECK(g_h.ms.starts == 9, "stream starts survive a host restart, so the playout sees the next start (%u)", g_h.ms.starts);
     empty_name();   // last: it re-initialises the shared host
     return test_summary("bt_host_test");
 }

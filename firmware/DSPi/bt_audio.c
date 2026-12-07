@@ -893,6 +893,8 @@ void bt_audio_unpair(void) {
 static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
+_Static_assert(124u + 2u * BT_N_COUNT <= 164u, "BT_AUDIO_STATUS: counters reach the sequence fields at 164");
+
 // Little-endian fields; layout in pages/radio.def (BT_AUDIO_STATUS).
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     memset(out, 0, BT_AUDIO_STATUS_LEN);
@@ -941,6 +943,8 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         put16(out + 120, (uint16_t)l->rx_drops);
         put16(out + 122, BT_N_COUNT);
         for (unsigned i = 0; i < BT_N_COUNT; i++) put16(out + 124 + 2 * i, h->n[i]);
+        put16(out + 164, m->seq_drops);
+        put16(out + 166, m->resyncs);
     }
     out[0] = f;
     const BtSel *s = s_sel;

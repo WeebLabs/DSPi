@@ -402,7 +402,9 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
 }
 
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num) {
+    uint16_t starts = h->ms.starts;   // bt_audio.c follows this count; a controller restart must not rewind it
     memset(h, 0, sizeof *h);
+    h->ms.starts = starts;
     h->ops = *ops;
     h->scan = scan;
     h->scan_set = 0xFF;

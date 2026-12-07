@@ -1030,6 +1030,8 @@ def cmd_bt_audio(dev, setting):
     rin, rout, chunks = struct.unpack_from("<3I", r, 108)
     drops, ncount = struct.unpack_from("<2H", r, 120)
     n = struct.unpack_from(f"<{ncount}H", r, 124)
+    seq_drops, resyncs = struct.unpack_from("<2H", r, 164)
+    print(f"sequence   {seq_drops} packets discarded, {resyncs} restarts taken inside a stream")
     print(f"ring       {rin} records in, {rout} out, {chunks} chunks, {drops} dropped")
     print("counters   " + ", ".join(f"{name_of(BT_N, i)} {v}" for i, v in enumerate(n)))
     if len(r) >= 236 and r[169] & 1:

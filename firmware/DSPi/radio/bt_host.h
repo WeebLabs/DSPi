@@ -74,7 +74,9 @@ typedef struct {
     uint16_t hist[BT_GAP_BINS];
     uint16_t hyp_miss[BT_HYP], hyp_ev[BT_HYP];   // packets later than each depth; runs of them
     uint8_t  last_hdr[3];                        // SBC header bytes 1 to 3 of the newest frame
+    uint8_t  resyncs;                            // sequence restarts taken inside a stream (saturates)
     uint16_t rtp_q8;                             // RTP ticks per audio sample, Q8, last in-order pair
+    uint16_t seq_drops;                          // packets the sequence check discarded (old, or a jump on probation)
 } BtMediaStats;
 
 typedef struct {
@@ -86,6 +88,7 @@ typedef struct {
     bool     seq_ok, timed;
     uint16_t seq;
     uint8_t  hyp_prev;       // bit per depth: the previous packet was late at that depth
+    bool     seq_probe;      // seq is an out-of-window packet's: the next must follow it to be taken
     uint16_t smp_prev;       // samples in the previous in-order packet
     uint32_t pos, t0_us, last_us, ts_prev, floor_t, win_t;   // pos: samples since the anchor
     int32_t  late_min;       // the arrival line: slew limited, so a start-up burst cannot drag it down

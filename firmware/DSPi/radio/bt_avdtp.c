@@ -18,6 +18,9 @@ enum { E_BAD_ACP_SEID = 0x12, E_SEP_IN_USE = 0x13, E_UNSUPPORTED_CONFIG = 0x29, 
 #define RELOCK_US     5000000u
 #define LEAK_US       5000u      // the line rises 1 us and may fall 5 us per this long (200 and 1000 ppm)
 #define WIN_US        1000000u
+#define SEQ_DROPOUT   128        // packets a sequence may skip and still be the same stream
+#define SEQ_MISORDER  16         // packets behind the expected one that count as old, not a jump
+#define SEQ_GAP_US    500000u    // after this long without media, an out-of-window sequence starts afresh
 
 // 44.1 and 48 kHz only (A2DP makes both mandatory for a sink); the pipeline runs neither 16 nor 32 kHz.
 static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0x3F, 0xFF, 2, BT_SBC_MAX_BITPOOL };
@@ -131,6 +134,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         if (seid_ok && st == BT_AV_OPEN && h->av.media) {
             h->av.state = BT_AV_STREAMING;
             h->av.timed = false;
+            h->av.seq_ok = false;   // phones restart or jump the RTP sequence at a start (iPhone)
             h->av.last_us = 0;
             h->av.hyp_prev = 0;
             h->ms.starts++;
@@ -254,15 +258,26 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
     uint16_t seq = be16(p + 2), lost = 0;
     if (a->seq_ok) {
         int16_t d = (int16_t)(seq - (uint16_t)(a->seq + 1u));
-        if (d < 0) {
-            m->reorder++;
+        bool silent = a->last_us && h->now_us - a->last_us >= SEQ_GAP_US;
+        if (d >= 0 && d <= SEQ_DROPOUT && !a->seq_probe) {
+            m->gaps += (uint16_t)d;
+            lost = (uint16_t)d;
+        } else if ((d >= 0 && d <= SEQ_DROPOUT) || silent) {   // a jump confirmed, or after a silence
+            a->timed = false;
+            if (m->resyncs < 0xFFu) m->resyncs++;
+        } else {   // old, or a jump on probation: kept only if the next packet follows it
+            if (d < 0) m->reorder++;
+            m->seq_drops++;
+            if (d < -SEQ_MISORDER || d > SEQ_DROPOUT) {
+                a->seq = seq;
+                a->seq_probe = true;
+            }
             return;
         }
-        m->gaps += (uint16_t)d;
-        lost = (uint16_t)d;
     }
     a->seq = seq;
     a->seq_ok = true;
+    a->seq_probe = false;
     // SBC payload: a count of frames, then the frames, all with the stream's one header.
     const uint8_t *f = p + hl + 1;
     uint16_t fn = (uint16_t)(n - hl - 1u), cnt = p[hl] & 0x0Fu;
@@ -282,7 +297,7 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
 void bt_av_open(BtHost *h, uint8_t idx) {
     if (h->ch[idx].role == BT_ROLE_AV_SIG) h->av.sig = (uint8_t)(idx + 1u);
     else h->av.media = (uint8_t)(idx + 1u);
-    if (h->ch[idx].role == BT_ROLE_AV_MEDIA) h->av.seq_ok = false;
+    if (h->ch[idx].role == BT_ROLE_AV_MEDIA) h->av.seq_ok = h->av.seq_probe = false;
 }
 
 void bt_av_closed(BtHost *h, uint8_t idx) {
