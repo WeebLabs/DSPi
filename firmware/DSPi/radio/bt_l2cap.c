@@ -1,7 +1,7 @@
 /*
  * bt_l2cap.c: L2CAP of the Bluetooth host (see bt_host.h): ACL reassembly, the signalling
  * channel (connect, configure, disconnect, echo, information) and basic-mode channels; the
- * AVDTP channels the reconnect opens as initiator.
+ * AVDTP channels the reconnect opens as initiator, and AVCTP when the phone opens none.
  * Protocol: Core Vol 3 Part A; research_bluetooth.md 3.
  */
 #include "bt_host.h"
@@ -82,6 +82,7 @@ static void free_chan(BtHost *h, BtL2Chan *c) {
     bool was_open = c->state == BT_CH_OPEN;
     memset(c, 0, sizeof *c);
     if (was_open && (role == BT_ROLE_AV_SIG || role == BT_ROLE_AV_MEDIA)) bt_av_closed(h, idx);
+    if (was_open && role == BT_ROLE_AVCTP) bt_rc_closed(h, idx);
 }
 
 static void maybe_open(BtHost *h, BtL2Chan *c) {
@@ -89,6 +90,7 @@ static void maybe_open(BtHost *h, BtL2Chan *c) {
         return;
     c->state = BT_CH_OPEN;
     if (c->role == BT_ROLE_AV_SIG || c->role == BT_ROLE_AV_MEDIA) bt_av_open(h, (uint8_t)(c - h->ch));
+    if (c->role == BT_ROLE_AVCTP) bt_rc_open(h, (uint8_t)(c - h->ch));
 }
 
 static void accept_chan(BtHost *h, BtL2Chan *c) {
@@ -115,24 +117,28 @@ static void disc_req(BtHost *h, uint16_t rcid, uint16_t lcid) {
 static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
     if (n < 4) return;
     uint16_t psm = rd16(d), rcid = rd16(d + 2);
-    if (psm != BT_PSM_SDP && psm != BT_PSM_AVDTP) {
+    if (psm != BT_PSM_SDP && psm != BT_PSM_AVDTP && psm != BT_PSM_AVCTP) {   // browsing (0x001B) included
         conn_rsp(h, ident, 0, rcid, CONN_BAD_PSM, 0);
         return;
     }
-    uint8_t role = BT_ROLE_SDP, av = 0;
+    uint8_t role = BT_ROLE_SDP, av = 0, rc = 0;
     BtL2Chan *c = NULL;
-    for (unsigned i = 0; psm == BT_PSM_AVDTP && i < BT_L2_CHANS; i++) {
-        if (h->ch[i].state != BT_CH_WAIT || h->ch[i].role != BT_ROLE_AV_SIG) continue;
-        memset(&h->ch[i], 0, sizeof h->ch[i]);   // the phone signals instead: a late success of ours is disconnected
-        h->ini = 0;
+    for (unsigned i = 0; psm != BT_PSM_SDP && i < BT_L2_CHANS; i++) {
+        BtL2Chan *k = &h->ch[i];
+        if (k->state != BT_CH_WAIT || k->psm != psm || k->role == BT_ROLE_AV_MEDIA) continue;
+        memset(k, 0, sizeof *k);   // the phone's channel instead: a late success of ours is disconnected
+        if (psm == BT_PSM_AVDTP) h->ini = 0;
     }
     for (unsigned i = 0; i < BT_L2_CHANS; i++) {
         if (!c && h->ch[i].state == BT_CH_FREE) c = &h->ch[i];
         if (h->ch[i].state != BT_CH_FREE && h->ch[i].psm == BT_PSM_AVDTP) av++;
+        if (h->ch[i].state != BT_CH_FREE && h->ch[i].psm == BT_PSM_AVCTP) rc++;
     }
     // AVDTP: the first channel signals; the second carries media once a stream is configured.
     if (psm == BT_PSM_AVDTP) role = av == 0 ? BT_ROLE_AV_SIG : BT_ROLE_AV_MEDIA;
-    if (!c || (psm == BT_PSM_AVDTP && (av > 1 || (av == 1 && h->av.state != BT_AV_CONFIGURED && h->av.state != BT_AV_OPEN)))) {
+    if (psm == BT_PSM_AVCTP) role = BT_ROLE_AVCTP;
+    if (!c || (psm == BT_PSM_AVCTP && rc) ||
+        (psm == BT_PSM_AVDTP && (av > 1 || (av == 1 && h->av.state != BT_AV_CONFIGURED && h->av.state != BT_AV_OPEN)))) {
         conn_rsp(h, ident, 0, rcid, CONN_NO_RES, 0);
         return;
     }
@@ -143,7 +149,7 @@ static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
     c->rmtu = 672u;   // the default until the peer's configuration says otherwise
     c->ident = ident;
     h->n[BT_N_L2_CONNS]++;
-    if (psm == BT_PSM_AVDTP && !bt_host_secure(h)) {
+    if (psm != BT_PSM_SDP && !bt_host_secure(h)) {
         c->state = BT_CH_SECURITY;
         conn_rsp(h, ident, c->lcid, rcid, CONN_PENDING, 1);   // authentication pending
         return;
@@ -151,12 +157,14 @@ static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
     accept_chan(h, c);
 }
 
-// The reconnect's channels: signalling once the link is encrypted, media once our Open is accepted.
+// The reconnect's channels: signalling once the link is encrypted, media once our Open is accepted;
+// AVCTP when the phone has opened none (bt_rc_kick()).
 int bt_l2_connect(BtHost *h, uint8_t role) {
     BtL2Chan *c = NULL;
+    uint16_t psm = role == BT_ROLE_AVCTP ? BT_PSM_AVCTP : BT_PSM_AVDTP;
     for (unsigned i = 0; i < BT_L2_CHANS; i++) {
         BtL2Chan *k = &h->ch[i];
-        if (role == BT_ROLE_AV_SIG && k->state != BT_CH_FREE && k->psm == BT_PSM_AVDTP) return -1;   // the phone's
+        if (role != BT_ROLE_AV_MEDIA && k->state != BT_CH_FREE && k->psm == psm) return -1;   // the phone's
         if (!c && k->state == BT_CH_FREE) c = k;
     }
     if (!c) return -1;
@@ -164,10 +172,10 @@ int bt_l2_connect(BtHost *h, uint8_t role) {
     uint8_t *p = sig(h, SIG_CONN_REQ, ident, 4);
     if (!p) return 0;
     new_cid(h, c);
-    wr16(p, BT_PSM_AVDTP);
+    wr16(p, psm);
     wr16(p + 2, c->lcid);
     sig_done(h, 4);
-    c->psm = BT_PSM_AVDTP;
+    c->psm = psm;
     c->role = role;
     c->rmtu = 672u;
     c->ident = ident;
@@ -184,12 +192,13 @@ static BtL2Chan *ours(BtHost *h, uint8_t ident) {
 
 // The phone refused our channel: it stays the phone's to drive, the link stays up.
 static void refused(BtHost *h, BtL2Chan *c, uint16_t result) {
+    bool av = c->psm == BT_PSM_AVDTP;
     memset(c, 0, sizeof *c);
     h->n[BT_N_L2_REJECTS]++;
     h->err = BT_HE_L2CAP;
     h->err_status = (uint8_t)result;
     uint8_t ph = BT_INI_PH(h->ini);
-    if (ph == BT_INI_L2SIG || ph == BT_INI_L2MEDIA) h->ini = 0;
+    if (av && (ph == BT_INI_L2SIG || ph == BT_INI_L2MEDIA)) h->ini = 0;
 }
 
 static void conn_rsp_in(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
@@ -356,6 +365,7 @@ static void pdu(BtHost *h, const uint8_t *p, uint16_t n) {
     if (!c || c->state != BT_CH_OPEN) return;
     uint8_t idx = (uint8_t)(c - h->ch);
     if (c->role == BT_ROLE_SDP) bt_sdp_rx(h, idx, p + BT_L2_HDR, len);
+    else if (c->role == BT_ROLE_AVCTP) bt_rc_rx(h, idx, p + BT_L2_HDR, len);
     else bt_av_rx(h, idx, p + BT_L2_HDR, len);
 }
 
@@ -400,4 +410,5 @@ void bt_l2_reset(BtHost *h) {
     memset(h->ch, 0, sizeof h->ch);
     h->reasm_len = h->reasm_want = 0;
     bt_av_reset(h);
+    bt_rc_reset(h);
 }

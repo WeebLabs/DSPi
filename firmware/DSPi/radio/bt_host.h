@@ -1,6 +1,7 @@
 /*
  * bt_host.h: Bluetooth Classic host above bt_ctl.c (SDK-free, no bus, no clock of its own):
- * HCI events and commands, one ACL link, L2CAP basic mode, SDP server, AVDTP SBC sink.
+ * HCI events and commands, one ACL link, L2CAP basic mode, SDP server, AVDTP SBC sink, AVRCP
+ * absolute volume.
  * Everything here lives in a lease; packets in through bt_host_rx(), out through bt_host_tx().
  * Design: current_architecture.md "Bluetooth audio"; plan: wifi_bluetooth/bluetooth_audio_subplan.md.
  */
@@ -26,11 +27,12 @@
 
 #define BT_PSM_SDP          0x0001u
 #define BT_PSM_AVDTP        0x0019u
+#define BT_PSM_AVCTP        0x0017u
 
 // Host states and errors. Values reach hosts (RADIO.BT_AUDIO_STATUS): append only.
 enum { BT_HOST_IDLE = 0, BT_HOST_CONFIG, BT_HOST_READY };
 enum { BT_HE_NONE = 0, BT_HE_CMD, BT_HE_KEY_SIZE, BT_HE_SECURITY, BT_HE_PAIRING, BT_HE_QUEUE, BT_HE_L2CAP,
-       BT_HE_AVDTP, BT_HE_PAGE };
+       BT_HE_AVDTP, BT_HE_PAGE, BT_HE_AVRCP };
 // AVDTP stream states (RADIO.BT_AUDIO_STATUS). Append only.
 enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
 // Scan enable bits, as Write_Scan_Enable takes them.
@@ -48,6 +50,11 @@ typedef struct {
     uint16_t did_product, did_version;   // Device ID record
     // Reconnect paging order: the i-th bonded address, false past the last. NULL: never pages.
     bool (*bond_at)(void *ctx, uint8_t i, uint8_t addr[6]);
+    // AVRCP absolute volume, 0..127. vol_get returns known (<= 127) while it is still the DSPi's level,
+    // so a phone's own value is never echoed back rounded; vol_set applies v and returns vol_get(v).
+    // NULL: volume is fixed at 127 and the host never opens AVCTP itself.
+    uint8_t (*vol_get)(void *ctx, uint8_t known);
+    uint8_t (*vol_set)(void *ctx, uint8_t v);
 } BtHostOps;
 
 typedef struct {
@@ -59,7 +66,7 @@ typedef struct {
 } BtL2Chan;
 enum { BT_CH_FREE = 0, BT_CH_SECURITY, BT_CH_CONFIG, BT_CH_OPEN, BT_CH_WAIT };   // WAIT: our request, ident ours
 enum { BT_CFG_SENT = 1, BT_CFG_OURS_OK = 2, BT_CFG_THEIRS_OK = 4 };
-enum { BT_ROLE_NONE = 0, BT_ROLE_SDP, BT_ROLE_AV_SIG, BT_ROLE_AV_MEDIA };
+enum { BT_ROLE_NONE = 0, BT_ROLE_SDP, BT_ROLE_AV_SIG, BT_ROLE_AV_MEDIA, BT_ROLE_AVCTP };
 
 // Counters (RADIO.BT_AUDIO_STATUS, by index). Append only.
 enum {
@@ -80,6 +87,21 @@ typedef struct {
     uint16_t rtp_q8;                             // RTP ticks per audio sample, Q8, last in-order pair
     uint16_t seq_drops;                          // packets the sequence check discarded (old, or a jump on probation)
 } BtMediaStats;
+
+// AVRCP Target (current_architecture.md "AVRCP absolute volume"). One AVCTP channel.
+typedef struct {
+    uint8_t  ch;             // channel index + 1, 0 none
+    uint8_t  vol;            // the absolute volume the phone last set or was told
+    uint8_t  reg;            // BT_RC_REG | label of the phone's held volume registration
+    uint8_t  flags;          // BT_RC_*
+    uint8_t  frag;           // BT_RC_REG | label of a fragmented command being discarded
+    uint8_t  frag_sub, frag_op;   // its AV/C subunit and opcode, for the NOT_IMPLEMENTED at its end
+    uint16_t acc;            // labels still owed the ACCEPTED of a SetAbsoluteVolume (queue was full)
+    uint32_t open_at;        // BT_RC_ARMED: when the host opens AVCTP itself if the phone has not
+} BtAvrcp;
+#define BT_RC_REG           0x10u
+enum { BT_RC_INTERIM = 1, BT_RC_SET = 2, BT_RC_TRIED = 4, BT_RC_ARMED = 8 };   // TRIED, ARMED: per link
+#define BT_RC_OPEN_US       3000000u    // after the media channel opens; phones normally open AVCTP sooner
 
 typedef struct {
     uint8_t  state;          // BT_AV_*
@@ -126,6 +148,7 @@ typedef struct {
     uint32_t retry_at;       // when the bond in retry is paged again (bt_host_tick() clock)
     uint8_t  retry;          // BT_RETRY_* | bond index of a phone that may still hold the link we lost
     uint8_t  retry_left;     // seconds of the retry window left (BT_RETRY_*_S charged per retry)
+    BtAvrcp  rc;
     BtHostOps ops;
     uint8_t  cmdq[BT_CMDQ_BYTES];
     uint8_t  aclq[BT_ACLQ_BYTES];
@@ -160,7 +183,8 @@ void bt_host_disconnect(BtHost *h);   // drops the link, if any, with one Discon
 // The unit name changed: Write_Local_Name and the EIR go again through the command queue, if the
 // controller already has them. Safe in any state; repeated calls before the sends coalesce.
 void bt_host_rename(BtHost *h);
-// The reconnect's clock: pages a bond in retry once its wait has passed. Call often (a 0.5 s jitter is fine).
+// The reconnect's clock: pages a bond in retry once its wait has passed; also how a local volume change
+// reaches the phone (bt_rc_kick()). Call often (a 0.5 s jitter is fine).
 void bt_host_tick(BtHost *h, uint32_t now_us);
 // One HCI packet from the controller (event or ACL), received at now_us.
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us);
@@ -178,12 +202,21 @@ void bt_l2_acl(BtHost *h, const uint8_t *p, uint16_t n);
 void bt_l2_reset(BtHost *h);
 void bt_l2_security(BtHost *h, bool ok);
 void bt_l2_disconnect(BtHost *h, uint8_t idx);
-int bt_l2_connect(BtHost *h, uint8_t role);   // our AVDTP Connection Request: 1 queued, 0 no room yet, -1 give up
+int bt_l2_connect(BtHost *h, uint8_t role);   // our AVDTP or AVCTP Connection Request: 1 queued, 0 no room yet, -1 give up
 void bt_sdp_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_av_open(BtHost *h, uint8_t idx);
 void bt_av_closed(BtHost *h, uint8_t idx);
 void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_av_reset(BtHost *h);
 bool bt_av_send(BtHost *h);   // the AVDTP command of the reconnect phase; false when no room yet
+void bt_rc_open(BtHost *h, uint8_t idx);
+void bt_rc_closed(BtHost *h, uint8_t idx);
+void bt_rc_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
+void bt_rc_reset(BtHost *h);
+void bt_rc_kick(BtHost *h, uint32_t now_us);   // owed replies, a local volume change, the AVCTP open fallback
+
+// Absolute volume (0..127) and a level 0..top (0 silent, top 0 dB), linear in dB; each inverts the other.
+uint8_t bt_rc_level(uint8_t vol, uint8_t top);
+uint8_t bt_rc_vol(uint8_t level, uint8_t top);
 
 #endif // BT_HOST_H

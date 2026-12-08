@@ -232,7 +232,7 @@ if (DSPI_RADIO)
                       radio/bt_ring.c radio/bt_hci.c radio/bt_ctl.c radio/wifi_join.c radio/wifi_scan.c radio/radio_store.c
                       radio/net_ip.c radio/net_tcp.c radio/net_dhcp.c radio/net_mdns.c radio/ctrl_wire.c radio/ctrl_radio.c
                       radio/radio_pio_bus.c radio/radio_port.c radio/sbc_dec.c radio/bt_host.c radio/bt_l2cap.c
-                      radio/bt_sdp.c radio/bt_avdtp.c radio/bt_play.c wireless.c bt_audio.c vendor/vc_page_radio.c)
+                      radio/bt_sdp.c radio/bt_avdtp.c radio/bt_avrcp.c radio/bt_play.c wireless.c bt_audio.c vendor/vc_page_radio.c)
     target_sources(DSPi PRIVATE ${RADIO_SOURCES} radio/radio_blob.S ${RADIO_BLOBS})
     if (PICO_PLATFORM STREQUAL "rp2040")
         target_sources(DSPi PRIVATE radio/sbc_dec_m0.S)

@@ -344,11 +344,12 @@ static void sdp_tests(uint16_t lcid) {
     bool found = false;
     for (uint16_t i = 0; i + sizeof want_proto <= have; i++) found |= !memcmp(all + i, want_proto, sizeof want_proto);
     CHECK(found, "AVDTP 1.3 in the protocol list");
-    // ServiceSearchRequest for L2CAP: the SDP server and A2DP records.
+    // ServiceSearchRequest for L2CAP: the SDP server, A2DP and both AVRCP records.
     uint8_t ss[] = { 0x02, 0x00, 0x02, 0x00, 0x08, 0x35, 0x03, 0x19, 0x01, 0x00, 0x00, 0x10, 0x00 };
     phone_pdu(lcid, ss, sizeof ss, 1021);
-    CHECK(host_pdu() && g_pdu[0] == 0x03 && be16(g_pdu + 5) == 2 && be16(g_pdu + 7) == 2 &&
-              g_pdu[12] == 0x00 && g_pdu[14] == 0x01 && g_pdu[16] == 0x01, "search: two handles");
+    CHECK(host_pdu() && g_pdu[0] == 0x03 && be16(g_pdu + 5) == 4 && be16(g_pdu + 7) == 4 &&
+              g_pdu[12] == 0x00 && g_pdu[14] == 0x01 && g_pdu[16] == 0x01 && g_pdu[20] == 0x03 && g_pdu[24] == 0x04,
+          "search: four handles");
     // 128-bit form of the Device ID UUID.
     uint8_t s128[] = { 0x02, 0x00, 0x03, 0x00, 0x16, 0x35, 0x11, 0x1C, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x10,
                        0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB, 0x00, 0x05, 0x00 };
@@ -727,10 +728,13 @@ static void security_paths(void) {
     evt(0x16, p, 6);
     EXPECT_CMD(0x040E);
     cc(0x040E, 0, p, 6);
-    // Unknown PSM, echo, information, unknown signalling code.
-    wr16(d, 0x0017);
+    // Unknown PSMs (AVCTP browsing among them), echo, information, unknown signalling code.
+    wr16(d, 0x001B);
     sigcmd(0x02, d, 4);
-    CHECK(host_pdu() && rd16(g_pdu + 8) == 2, "PSM not supported");
+    CHECK(host_pdu() && rd16(g_pdu + 8) == 2, "PSM not supported: AVCTP browsing");
+    wr16(d, 0x0003);
+    sigcmd(0x02, d, 4);
+    CHECK(host_pdu() && rd16(g_pdu + 8) == 2, "PSM not supported: RFCOMM");
     uint8_t e[3] = { 1, 2, 3 };
     sigcmd(0x08, e, 3);
     CHECK(host_pdu() && g_pdu[0] == 0x09 && g_pdu_n == 7 && g_pdu[6] == 3, "echo");
@@ -815,7 +819,9 @@ static void open_quiet(uint16_t psm, uint16_t rcid) {
 
 static void fuzz(int rounds) {
     uint8_t b[1100];
+    unsigned rc_rounds = 0;
     for (int r = 0; r < rounds; r++) {
+        rc_rounds += g_h.rc.ch != 0;
         if (!g_h.connected) {
             uint8_t c[11] = { 0 };
             wr16(c + 1, HANDLE);
@@ -838,6 +844,7 @@ static void fuzz(int rounds) {
                 uint8_t st[3] = { 0x20, 0x07, 1 << 2 };
                 phone_pdu(sig, st, 3, 1021);
             }
+            if (rnd() & 1) open_quiet(BT_PSM_AVCTP, 0x0043);
         }
         int kind = (int)(rnd() % 6);
         uint16_t n = (uint16_t)(rnd() % 300);
@@ -849,11 +856,20 @@ static void fuzz(int rounds) {
             bt_host_rx(&g_h, BT_PKT_ACL, b, n, g_now);
         } else if (kind == 2) {   // signalling command with a valid frame
             sigcmd((uint8_t)(rnd() % 12), b, (uint16_t)(n % 40));
-        } else {   // payload on an open channel (SDP, AVDTP signalling or media)
+        } else {   // payload on an open channel (SDP, AVDTP signalling or media, AVCTP)
+            if (g_h.rc.ch && n >= 14 && (rnd() & 1)) {   // mostly well-formed AVRCP, to reach the PDUs
+                static const uint8_t pdus[6] = { 0x10, 0x31, 0x50, 0x20, 0x40, 0x41 };
+                b[0] &= 0xF2;
+                b[1] = 0x11; b[2] = 0x0E;
+                b[3] = (uint8_t)(rnd() & 3u ? rnd() % 4u : b[3]);
+                b[4] = 0x48; b[5] = rnd() & 3u ? 0x00 : 0x7C; b[6] = 0x00; b[7] = 0x19; b[8] = 0x58;
+                b[9] = pdus[rnd() % 6u]; b[10] = 0; b[11] = 0; b[12] = (uint8_t)(rnd() & 1u ? n - 13u : rnd() % 8u);
+                b[13] = rnd() & 1u ? 0x0D : b[13];
+            }
             for (unsigned i = 0; i < BT_L2_CHANS; i++)
                 if (g_h.ch[i].state == BT_CH_OPEN && (rnd() & 1)) phone_pdu(g_h.ch[i].lcid, b, n, (uint16_t)(1 + rnd() % 400));
             if (kind == 5) {
-                uint8_t d[4] = { BT_PSM_AVDTP, 0, (uint8_t)rnd(), 0x00 };
+                uint8_t d[4] = { rnd() & 1 ? BT_PSM_AVDTP : BT_PSM_AVCTP, 0, (uint8_t)rnd(), 0x00 };
                 sigcmd(0x02, d, 4);
             }
         }
@@ -861,6 +877,7 @@ static void fuzz(int rounds) {
         drain();
         if (rnd() % 50 == 0) disconnect();
     }
+    printf("fuzz: %u of %d rounds with AVCTP open\n", rc_rounds, rounds);
 }
 
 // True when g_out is Write_Local_Name or Write_EIR carrying exactly want as the name.
@@ -1230,7 +1247,7 @@ static uint16_t rc_to_discover(unsigned bond) {
 }
 
 static void reconnect_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL };
     uint16_t conns0, sig;
 
     // 1. The newest bond answers: through Open and the media channel; the phone then starts.
@@ -1495,7 +1512,7 @@ static void retry_page(unsigned bond, uint32_t wait, int line) {
 #define RETRY_PAGE_T(b) retry_page(b, BT_RETRY_TIMEOUT_US, __LINE__)
 
 static void retry_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL };
 
     // 1. The newest bond refuses with 0x0B: the others still get their single page first, then it is
     // retried every 3 s until the 40 s window is spent (13 pages) and the window ends.
@@ -1714,8 +1731,10 @@ static void retry_tests(void) {
 }
 
 // Random answers along the reconnect path: pages, security, our channel requests, AVDTP replies.
-static void rc_fuzz(int rounds) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at };
+static uint8_t t_vol_get(void *ctx, uint8_t known);
+static uint8_t t_vol_set(void *ctx, uint8_t v);
+static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fallback takes part
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set };
     uint8_t b[300];
     unsigned phases[16] = { 0 };
     rc_ready(&ops);
@@ -1795,10 +1814,385 @@ static void rc_fuzz(int rounds) {
     printf("\n");
 }
 
+// ---- AVRCP absolute volume (bt_avrcp.c) ----
+
+// A DSPi user volume of levels 0..60 (1 dB each), as bt_audio.c maps it; g_level_max models an owner
+// (LG Sound Sync) holding it down, so the value actually set differs from the phone's.
+static uint8_t g_level = 30, g_level_max = 60;
+static int g_vol_sets;
+static uint8_t t_vol_get(void *ctx, uint8_t known) {
+    (void)ctx;
+    return known <= 127u && bt_rc_level(known, 60) == g_level ? known : bt_rc_vol(g_level, 60);
+}
+static uint8_t t_vol_set(void *ctx, uint8_t v) {
+    g_vol_sets++;
+    uint8_t l = bt_rc_level(v, 60);
+    g_level = l > g_level_max ? g_level_max : l;
+    return t_vol_get(ctx, v);
+}
+
+static uint16_t g_rc_lcid, g_rc_pcid;
+static void rc_send(uint8_t b0, const uint8_t *f, uint16_t n) {
+    uint8_t p[700] = { b0, 0x11, 0x0E };
+    memcpy(p + 3, f, n);
+    phone_pdu(g_rc_lcid, p, (uint16_t)(3u + n), 1021);
+}
+static void rc_cmd(uint8_t label, const uint8_t *f, uint16_t n) { rc_send((uint8_t)(label << 4), f, n); }
+
+static void rc_reply(uint8_t label, const uint8_t *want, uint16_t wn, int line) {
+    bool got = host_pdu();
+    CHECK(got && g_pdu_cid == g_rc_pcid && g_pdu[0] == (uint8_t)(label << 4 | 2) && g_pdu[1] == 0x11 && g_pdu[2] == 0x0E &&
+              g_pdu_n == 3u + wn && !memcmp(g_pdu + 3, want, wn),
+          "line %d: AVRCP reply label %u (got %d bytes, 0x%02X 0x%02X 0x%02X 0x%02X)", line, label, got ? g_pdu_n : -1,
+          g_pdu[0], g_pdu[3], g_pdu[4], g_pdu[5]);
+}
+#define RC_REPLY(label, ...)                                  \
+    do {                                                      \
+        const uint8_t w_[] = { __VA_ARGS__ };                 \
+        rc_reply(label, w_, (uint16_t)sizeof w_, __LINE__);   \
+    } while (0)
+#define RC_CMD(label, ...)                                    \
+    do {                                                      \
+        const uint8_t c_[] = { __VA_ARGS__ };                 \
+        rc_cmd(label, c_, (uint16_t)sizeof c_);               \
+    } while (0)
+
+static unsigned avctp_chans(void) {
+    unsigned k = 0;
+    for (unsigned i = 0; i < BT_L2_CHANS; i++) k += g_h.ch[i].state != BT_CH_FREE && g_h.ch[i].psm == BT_PSM_AVCTP;
+    return k;
+}
+
+static void avrcp_mapping(void) {
+    static const uint8_t tops[] = { 60, 1, 30, 100, 127 };
+    for (unsigned t = 0; t < sizeof tops; t++) {
+        uint8_t top = tops[t];
+        bool mono = true, inv = true;
+        for (unsigned v = 1; v <= 127; v++) mono &= bt_rc_level((uint8_t)v, top) >= bt_rc_level((uint8_t)(v - 1), top);
+        for (unsigned l = 0; l <= top; l++) {
+            inv &= bt_rc_level(bt_rc_vol((uint8_t)l, top), top) == l;
+            if (l) mono &= bt_rc_vol((uint8_t)l, top) > bt_rc_vol((uint8_t)(l - 1), top);
+        }
+        CHECK(bt_rc_level(0, top) == 0 && bt_rc_level(127, top) == top && bt_rc_vol(0, top) == 0 && bt_rc_vol(top, top) == 127,
+              "mapping endpoints, top %u: 0 silent, 127 at 0 dB", top);
+        CHECK(mono && inv, "mapping monotonic and each inverts the other, top %u", top);
+    }
+    CHECK(bt_rc_level(255, 60) == 60 && bt_rc_vol(200, 60) == 127, "mapping clamps out-of-range input");
+    CHECK(bt_rc_level(64, 60) == 30 && bt_rc_vol(30, 60) == 64 && bt_rc_level(8, 60) == 4, "mapping linear in dB: 64 is -30 dB");
+}
+
+// SDP: both AVRCP records whole, and the bumped database state.
+static void avrcp_sdp(uint16_t lcid) {
+    uint8_t q[] = { 0x06, 0x00, 0x30, 0x00, 0x0F, 0x35, 0x03, 0x19, 0x11, 0x0E, 0x02, 0x00, 0x35, 0x05, 0x0A,
+                    0x00, 0x00, 0xFF, 0xFF, 0x00 };
+    phone_pdu(lcid, q, sizeof q, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x07 && g_pdu[7 + be16(g_pdu + 5)] == 0, "AVRCP search answered in one part");
+    static const uint8_t tg[] = { 0x35, 0x40, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x03, 0x09, 0x00, 0x01, 0x35, 0x03,
+                                  0x19, 0x11, 0x0C, 0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00,
+                                  0x17, 0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04, 0x09, 0x00, 0x05, 0x35, 0x03, 0x19,
+                                  0x10, 0x02, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x06,
+                                  0x09, 0x03, 0x11, 0x09, 0x00, 0x02 };
+    static const uint8_t ct[] = { 0x35, 0x43, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x04, 0x09, 0x00, 0x01, 0x35, 0x06,
+                                  0x19, 0x11, 0x0E, 0x19, 0x11, 0x0F, 0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01,
+                                  0x00, 0x09, 0x00, 0x17, 0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04, 0x09, 0x00, 0x05,
+                                  0x35, 0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E,
+                                  0x09, 0x01, 0x06, 0x09, 0x03, 0x11, 0x09, 0x00, 0x01 };
+    uint16_t cnt = be16(g_pdu + 5);
+    const uint8_t *a = g_pdu + 7;
+    CHECK(sizeof tg == 66 && sizeof ct == 69 && cnt == 2u + sizeof tg + sizeof ct && a[0] == 0x35 && a[1] == cnt - 2u &&
+              !memcmp(a + 2, tg, sizeof tg) && !memcmp(a + 2 + sizeof tg, ct, sizeof ct),
+          "0x110E matches the Target (66 B, Category 2) and the Controller (69 B, Category 1) byte for byte (%u)", cnt);
+    // The Target alone by its class; every record from PublicBrowseRoot (as iOS asks) fits one scratch.
+    uint8_t ss[] = { 0x02, 0x00, 0x31, 0x00, 0x08, 0x35, 0x03, 0x19, 0x11, 0x0C, 0x00, 0x10, 0x00 };
+    phone_pdu(lcid, ss, sizeof ss, 1021);
+    CHECK(host_pdu() && be16(g_pdu + 7) == 1 && be16(g_pdu + 11) == 0x0003, "0x110C finds the Target only");
+    uint8_t all[] = { 0x06, 0x00, 0x32, 0x00, 0x0F, 0x35, 0x03, 0x19, 0x10, 0x02, 0x02, 0x00, 0x35, 0x05, 0x0A,
+                      0x00, 0x00, 0xFF, 0xFF, 0x00 };
+    phone_pdu(lcid, all, sizeof all, 1021);
+    bool ok = host_pdu() && g_pdu[0] == 0x07;
+    uint16_t total = ok ? be16(g_pdu + 5) : 0, recs = 0;
+    for (uint16_t o = 3; ok && o < total;) {   // the outer sequence's records
+        uint16_t l = g_pdu[7 + o] == 0x35 ? (uint16_t)(2u + g_pdu[8 + o]) : 0u;
+        if (!l) break;
+        recs++;
+        o = (uint16_t)(o + l);
+    }
+    CHECK(ok && g_pdu[7] == 0x36 && recs == 5, "browse root: all five records (%u, %u bytes)", recs, total);
+    uint8_t st[] = { 0x04, 0x00, 0x33, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x35, 0x03, 0x09, 0x02, 0x01, 0x00 };
+    phone_pdu(lcid, st, sizeof st, 1021);
+    CHECK(host_pdu() && g_pdu[0] == 0x05 && be16(g_pdu + 5) == 10 && g_pdu[12] == 0x0A && g_pdu[16] == 0x02,
+          "ServiceDatabaseState bumped to 2");
+}
+
+static void avrcp_tests(void) {
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set };
+    avrcp_mapping();
+
+    // Not encrypted: pending, and refused (security block) when authentication fails.
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    uint8_t d[4];
+    wr16(d, BT_PSM_AVCTP);
+    wr16(d + 2, 0x0060);
+    sigcmd(0x02, d, 4);
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    CHECK(host_pdu() && g_pdu[0] == 0x03 && rd16(g_pdu + 8) == 1 && rd16(g_pdu + 10) == 1, "AVCTP unencrypted: pending");
+    uint8_t ac[3] = { 0x05 };
+    wr16(ac + 1, HANDLE);
+    evt(0x06, ac, 3);
+    CHECK(host_pdu() && g_pdu[0] == 0x03 && rd16(g_pdu + 8) == 3 && !g_h.rc.ch && !avctp_chans(),
+          "AVCTP refused when the link cannot be encrypted");
+    disconnect();
+
+    // Encrypted: SDP, then the phone's AVCTP channel.
+    connect(k_phone);
+    encrypt(16);
+    avrcp_sdp(open_chan(BT_PSM_SDP, 0x0040, 672));
+    g_rc_pcid = 0x0060;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    CHECK(g_rc_lcid && g_h.rc.ch && g_h.ch[g_h.rc.ch - 1].lcid == g_rc_lcid, "AVCTP open on the encrypted link");
+    CHECK(open_chan(BT_PSM_AVCTP, 0x0061, 672) == 0 && rd16(g_pdu + 8) == 4 && avctp_chans() == 1, "a second AVCTP channel: no resources");
+
+    // Unit and subunit info, capabilities.
+    RC_CMD(1, 0x01, 0xFF, 0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF);
+    RC_REPLY(1, 0x0C, 0xFF, 0x30, 0x07, 0x48, 0x00, 0x19, 0x58);
+    RC_CMD(2, 0x01, 0xFF, 0x31, 0x07, 0xFF, 0xFF, 0xFF, 0xFF);
+    RC_REPLY(2, 0x0C, 0xFF, 0x31, 0x07, 0x48, 0xFF, 0xFF, 0xFF);
+    RC_CMD(3, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x02);
+    RC_REPLY(3, 0x0C, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x05, 0x02, 0x01, 0x00, 0x19, 0x58);
+    RC_CMD(4, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03);
+    RC_REPLY(4, 0x0C, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x03, 0x03, 0x01, 0x0D);
+    RC_CMD(5, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x05);
+    RC_REPLY(5, 0x0A, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x01);
+    RC_CMD(6, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x03);   // CONTROL, not STATUS
+    RC_REPLY(6, 0x0A, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x00);
+
+    // Registration: INTERIM with the DSPi's volume; one CHANGED on a local change, then none until re-registered.
+    g_level = 30;
+    RC_CMD(7, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x05, 0x0D, 0x00, 0x00, 0x00, 0x00);
+    RC_REPLY(7, 0x0F, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0D, 64);
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && (g_h.rc.reg & BT_RC_REG), "nothing changed: nothing sent, registration held");
+    g_level = 40;
+    bt_host_tick(&g_h, g_now);
+    RC_REPLY(7, 0x0D, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0D, bt_rc_vol(40, 60));
+    g_level = 50;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && !(g_h.rc.reg & BT_RC_REG), "registration spent: no second CHANGED");
+    RC_CMD(8, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x05, 0x0D, 0x00, 0x00, 0x00, 0x00);
+    RC_REPLY(8, 0x0F, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0D, bt_rc_vol(50, 60));
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "re-registered with the current volume: nothing more");
+
+    // SetAbsoluteVolume: applied through the ops, the phone's own value acknowledged, no echo.
+    int sets0 = g_vol_sets;
+    RC_CMD(9, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 100);
+    RC_REPLY(9, 0x09, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 100);
+    CHECK(g_vol_sets == sets0 + 1 && g_level == 47 && (g_h.rc.flags & BT_RC_SET), "phone's 100 sets level 47 (%u)", g_level);
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && (g_h.rc.reg & BT_RC_REG), "the phone's own change is not echoed; registration still held");
+    RC_CMD(10, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 0xFF);   // reserved bit 7 set
+    RC_REPLY(10, 0x09, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 0x7F);
+    CHECK(g_level == 60, "127: 0 dB");
+    RC_CMD(11, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 0);
+    RC_REPLY(11, 0x09, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 0);
+    CHECK(g_level == 0, "0: silent");
+    g_level_max = 50;   // another owner holds the volume down: the answer is what was actually set
+    RC_CMD(12, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 127);
+    RC_REPLY(12, 0x09, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, bt_rc_vol(50, 60));
+    g_level_max = 60;
+    RC_CMD(13, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x02, 50, 0);   // wrong length
+    RC_REPLY(13, 0x0A, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 0x01);
+    // A slider drag: a burst of commands, every one answered with its own value, the last one applied.
+    for (uint8_t i = 0; i < 12; i++) RC_CMD(i, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, (uint8_t)(10u * i));
+    for (uint8_t i = 0; i < 12; i++) RC_REPLY(i, 0x09, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, (uint8_t)(10u * i));
+    CHECK(!tx() && g_level == bt_rc_level(110, 60), "burst: twelve answers, level of the last (%u)", g_level);
+
+    // Everything else, answered properly.
+    RC_CMD(1, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x20, 0x00, 0x00, 0x01, 0x00);   // GetElementAttributes
+    RC_REPLY(1, 0x0A, 0x48, 0x00, 0x00, 0x19, 0x58, 0x20, 0x00, 0x00, 0x01, 0x00);
+    CHECK(g_h.err == BT_HE_AVRCP && g_h.err_status == 0x20, "unknown PDU noted");
+    RC_CMD(2, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00);
+    RC_REPLY(2, 0x0A, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x01, 0x01);   // playback status: not ours
+    CHECK(g_h.rc.reg == (BT_RC_REG | 8), "an unsupported registration leaves the volume one held");
+    RC_CMD(3, 0x00, 0x48, 0x7C, 0x44, 0x00);   // PASS THROUGH play
+    RC_REPLY(3, 0x08, 0x48, 0x7C, 0x44, 0x00);
+    RC_CMD(4, 0x00, 0x48, 0x7C, 0x41, 0x00);   // PASS THROUGH volume up
+    RC_REPLY(4, 0x08, 0x48, 0x7C, 0x41, 0x00);
+    RC_CMD(5, 0x01, 0x48, 0x00, 0x00, 0x11, 0x22, 0x10, 0x00, 0x00, 0x01, 0x03);   // another company
+    RC_REPLY(5, 0x08, 0x48, 0x00, 0x00, 0x11, 0x22, 0x10, 0x00, 0x00, 0x01, 0x03);
+    RC_CMD(6, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x01, 0x00, 0x01, 0x03);   // AVRCP packet type start
+    RC_REPLY(6, 0x0A, 0x48, 0x00, 0x00, 0x19, 0x58, 0x10, 0x00, 0x00, 0x01, 0x00);
+    uint8_t ipid[3] = { 0x70, 0x11, 0x0F };   // another profile: header back with IPID, no body
+    phone_pdu(g_rc_lcid, ipid, 3, 1021);
+    CHECK(host_pdu() && g_pdu_n == 3 && g_pdu[0] == 0x73 && g_pdu[1] == 0x11 && g_pdu[2] == 0x0F, "invalid PID: IPID");
+    rc_send(0x82, (const uint8_t[]){ 0x09, 0x48, 0x00 }, 3);   // a response from the phone
+    CHECK(!tx(), "responses ignored");
+    // AVCTP fragments: start, a stray continue of another label, end; one NOT_IMPLEMENTED after the end.
+    uint8_t st[16] = { 0x94, 3, 0x11, 0x0E, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x20 };
+    phone_pdu(g_rc_lcid, st, 16, 1021);
+    uint8_t co[8] = { 0xA8, 1, 2, 3 }, en[8] = { 0x9C, 4, 5, 6 };
+    phone_pdu(g_rc_lcid, co, 8, 1021);
+    co[0] = 0x98;
+    phone_pdu(g_rc_lcid, co, 8, 1021);
+    CHECK(!tx(), "fragments: nothing until the end");
+    phone_pdu(g_rc_lcid, en, 8, 1021);
+    RC_REPLY(9, 0x08, 0x48, 0x00);
+    phone_pdu(g_rc_lcid, en, 8, 1021);
+    CHECK(!tx(), "a second end: nothing");
+
+    // Back-pressure: with no credits the queue fills; the ACCEPTED and a CHANGED wait, then go in order.
+    g_h.acl_credits = 0;
+    uint16_t full0 = g_h.n[BT_N_QUEUE_FULL];
+    uint8_t e[64] = { 0 };
+    for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 64);
+    full0 = g_h.n[BT_N_QUEUE_FULL];
+    for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 0);   // the last bytes too
+    CHECK(g_h.n[BT_N_QUEUE_FULL] > full0 && g_h.aclq_len + 24u > BT_ACLQ_BYTES, "queue full (%u B)", g_h.aclq_len);
+    RC_CMD(3, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 20);
+    CHECK(g_level == bt_rc_level(20, 60) && g_h.rc.acc == 1u << 3, "applied, answer owed");
+    g_level = 55;
+    bt_host_tick(&g_h, g_now);
+    CHECK(g_h.rc.reg == (BT_RC_REG | 8), "CHANGED owed, registration held");
+    g_h.acl_credits = 3;
+    int got = 0;
+    while (tx()) {
+        uint16_t cid = rd16(g_out + 6);
+        if (cid == g_rc_pcid) {
+            uint8_t *f = g_out + 8 + 3;
+            if (got == 0) CHECK((g_out[8] >> 4) == 3 && f[0] == 0x09 && f[6] == 0x50 && f[10] == 20, "owed ACCEPTED first");
+            if (got == 1) CHECK((g_out[8] >> 4) == 8 && f[0] == 0x0D && f[11] == bt_rc_vol(55, 60), "then the CHANGED");
+            got++;
+        }
+        nocp(1);
+    }
+    CHECK(got == 2 && !g_h.rc.acc && !g_h.rc.reg, "both owed replies sent once (%d)", got);
+
+    // Link down and host restart reset AVRCP.
+    disconnect();
+    CHECK(!g_h.rc.ch && !g_h.rc.reg && !g_h.rc.acc && !g_h.rc.flags && !avctp_chans(), "link down resets AVRCP");
+    g_h.rc.reg = BT_RC_REG;
+    g_h.rc.acc = 5;
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    CHECK(!g_h.rc.reg && !g_h.rc.acc && !g_h.rc.ch, "host restart resets AVRCP");
+}
+
+// Reconnect: the paged phone's A2DP up through the media channel, with volume offered.
+static const uint8_t k_sbc_sep[2] = { 6 << 2, 0x00 };
+static void rc_a2dp_up(const BtHostOps *ops) {
+    rc_ready(ops);
+    uint16_t sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_sbc_sep, 2);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_phone_sbc, 10);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+    EXPECT_AV(BT_INI_OPEN, 0x06);
+    phone_av_rsp(sig, BT_INI_OPEN, 0x06, 2, NULL, 0);
+    phone_accepts(0x0071, BT_L2_MTU_MEDIA);
+    CHECK(g_h.av.media && g_h.ini == 0 && !tx() && (g_h.rc.flags & BT_RC_ARMED), "reconnected, AVCTP fallback armed");
+}
+
+// Our AVCTP Connection Request; its ident in *ident, our CID returned.
+static uint16_t our_avctp_req(uint8_t *ident) {
+    CHECK(host_pdu() && g_pdu_cid == 1 && g_pdu[0] == 0x02 && rd16(g_pdu + 4) == BT_PSM_AVCTP, "our AVCTP Connection Request");
+    *ident = g_pdu[1];
+    return rd16(g_pdu + 6);
+}
+
+static void avrcp_reconnect_tests(void) {
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set };
+    uint8_t ident;
+
+    // 1. The phone opens AVCTP itself (Android does, as A2DP acceptor too): the DSPi never opens one.
+    rc_a2dp_up(&ops);
+    g_now += 1000000u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "1 s in: waiting for the phone");
+    g_rc_pcid = 0x0062;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    CHECK(g_h.rc.ch && avctp_chans() == 1, "the phone's AVCTP open");
+    g_now += 10000000u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "never opened by the DSPi as well");
+    disconnect();
+
+    // 2. The phone opens none: the DSPi does, 3 s after the media channel; then registration works.
+    rc_a2dp_up(&ops);
+    g_now += BT_RC_OPEN_US - 100000u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "not before 3 s");
+    g_now += 200000u;
+    bt_host_tick(&g_h, g_now);
+    uint16_t lcid = our_avctp_req(&ident);
+    conn_rsp(ident, 0x0072, lcid, 0);
+    CHECK(host_pdu() && g_pdu[0] == 0x04 && rd16(g_pdu + 4) == 0x0072, "our configuration");
+    uint8_t our_ident = g_pdu[1], dd[8], r6[6];
+    wr16(dd, lcid);
+    wr16(dd + 2, 0);
+    dd[4] = 0x01; dd[5] = 2; wr16(dd + 6, 672);
+    sigcmd(0x04, dd, 8);
+    CHECK(host_pdu() && g_pdu[0] == 0x05 && rd16(g_pdu + 8) == 0, "phone's configuration accepted");
+    wr16(r6, lcid);
+    wr16(r6 + 2, 0);
+    wr16(r6 + 4, 0);
+    l2_reply(0x05, our_ident, r6, 6);
+    CHECK(g_h.rc.ch && avctp_chans() == 1 && g_h.ch[g_h.rc.ch - 1].lcid == lcid, "our AVCTP open");
+    g_rc_lcid = lcid;
+    g_rc_pcid = 0x0072;
+    g_level = 20;
+    RC_CMD(0, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x05, 0x0D, 0x00, 0x00, 0x00, 0x00);
+    RC_REPLY(0, 0x0F, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0D, bt_rc_vol(20, 60));
+    g_now += 10000000u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "one AVCTP open per link");
+    disconnect();
+
+    // 3. Collision, the phone refusing ours (AOSP, its own outgoing in progress): the phone's channel is the one.
+    rc_a2dp_up(&ops);
+    g_now += BT_RC_OPEN_US + 1000u;
+    bt_host_tick(&g_h, g_now);
+    lcid = our_avctp_req(&ident);
+    g_rc_pcid = 0x0063;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    CHECK(g_rc_lcid && g_h.rc.ch && avctp_chans() == 1, "collision: the phone's accepted, ours given up");
+    conn_rsp(ident, 0, lcid, 4);
+    CHECK(!tx() && g_h.rc.ch && avctp_chans() == 1, "the phone's refusal of ours changes nothing");
+    disconnect();
+
+    // 4. Collision, the phone accepting ours as well (a passive Target): ours is disconnected at once.
+    rc_a2dp_up(&ops);
+    g_now += BT_RC_OPEN_US + 1000u;
+    bt_host_tick(&g_h, g_now);
+    lcid = our_avctp_req(&ident);
+    g_rc_pcid = 0x0064;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    conn_rsp(ident, 0x0074, lcid, 0);
+    CHECK(host_pdu() && g_pdu[0] == 0x06 && rd16(g_pdu + 4) == 0x0074 && rd16(g_pdu + 6) == lcid,
+          "the late success of ours is disconnected");
+    CHECK(!tx() && g_h.rc.ch && avctp_chans() == 1 && g_h.ch[g_h.rc.ch - 1].rcid == g_rc_pcid, "one AVCTP channel, the phone's");
+    RC_CMD(1, 0x01, 0xFF, 0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF);
+    RC_REPLY(1, 0x0C, 0xFF, 0x30, 0x07, 0x48, 0x00, 0x19, 0x58);
+    disconnect();
+
+    // 5. The phone refuses our AVCTP: not asked again on this link.
+    rc_a2dp_up(&ops);
+    g_now += BT_RC_OPEN_US + 1000u;
+    bt_host_tick(&g_h, g_now);
+    lcid = our_avctp_req(&ident);
+    conn_rsp(ident, 0, lcid, 2);
+    g_now += 10000000u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && !g_h.rc.ch && !avctp_chans() && g_h.connected, "refused: the link stays, no second request");
+    disconnect();
+}
+
 // An unset device name reads back empty; the controller must still get a non-empty name and EIR.
 static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
-    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL };
+    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL, NULL, NULL };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
     for (unsigned i = 0; i < sizeof ops_seq / sizeof ops_seq[0]; i++) {
@@ -1812,7 +2206,7 @@ static void empty_name(void) {
 }
 
 int main(int argc, char **argv) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.acl_credits == 3, "ACL credits capped at three");
     config_script();
@@ -1845,6 +2239,8 @@ int main(int argc, char **argv) {
     retry_tests();
     rc_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     printf("reconnect fuzz: connections %u, L2CAP connections %u, AVDTP signals %u\n", g_h.n[BT_N_CONNS], g_h.n[BT_N_L2_CONNS], g_h.n[BT_N_AV_SIGNALS]);
+    avrcp_tests();
+    avrcp_reconnect_tests();
     empty_name();   // last: it re-initialises the shared host
     return test_summary("bt_host_test");
 }

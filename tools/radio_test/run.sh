@@ -15,7 +15,7 @@ mkdir -p "$WORK"
 
 SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
       "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
-      "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/sbc_dec.c" "$RADIO/bt_play.c"
+      "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/bt_avrcp.c" "$RADIO/sbc_dec.c" "$RADIO/bt_play.c"
       "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c")
 # The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all

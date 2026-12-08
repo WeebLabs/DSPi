@@ -368,6 +368,7 @@ static void round_start(BtHost *h) {
 }
 
 void bt_host_tick(BtHost *h, uint32_t now_us) {
+    bt_rc_kick(h, now_us);
     if (BT_INI_PH(h->ini) != BT_INI_WAIT || (int32_t)(now_us - h->retry_at) < 0) return;
     h->retry |= BT_RETRY_OUT;
     bt_host_ini(h, BT_INI(BT_INI_PAGE, h->retry & BT_INI_ARG));
@@ -673,4 +674,5 @@ void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t 
         bt_l2_acl(h, p, (uint16_t)(len + BT_ACL_HDR));
     }
     ini_kick(h);
+    bt_rc_kick(h, now_us);
 }

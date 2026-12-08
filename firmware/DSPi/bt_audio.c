@@ -215,6 +215,29 @@ static bool bond_at(void *ctx, uint8_t i, uint8_t addr[6]) {
 
 static void name_fn(char out[32]) { device_name_get(out); }
 
+// AVRCP absolute volume drives the user volume only (never mute or the master ceiling): level 0 silent
+// to CENTER_VOLUME_INDEX at 0 dB, 1 dB a level. Called inside bt_host_rx() and bt_host_tick(), main loop.
+static uint8_t user_level(void) {
+    int32_t v = (int32_t)audio_state.volume + (int32_t)CENTER_VOLUME_INDEX * 256;
+    if (v < 0) v = 0;
+    if (v > (int32_t)CENTER_VOLUME_INDEX * 256) v = (int32_t)CENTER_VOLUME_INDEX * 256;
+    return (uint8_t)(v >> 8);
+}
+
+static uint8_t vol_get(void *ctx, uint8_t known) {
+    (void)ctx;
+    uint8_t lvl = user_level();
+    return known <= 127u && bt_rc_level(known, CENTER_VOLUME_INDEX) == lvl ? known : bt_rc_vol(lvl, CENTER_VOLUME_INDEX);
+}
+
+static uint8_t vol_set(void *ctx, uint8_t v) {
+    uint8_t lvl = bt_rc_level(v, CENTER_VOLUME_INDEX);
+    // A phone idling behind another input must not move what is playing: its slider snaps back instead.
+    if (active_input_source != INPUT_SOURCE_BLUETOOTH) return vol_get(ctx, 0xFFu);
+    if (lvl != user_level()) update_user_volume((float)lvl - (float)CENTER_VOLUME_INDEX);
+    return vol_get(ctx, v);
+}
+
 static uint32_t rate_of(const uint8_t sbc[4]) { return sbc[0] & 0x10u ? 48000u : 44100u; }
 static uint16_t spf_of(const uint8_t sbc[4]) {
     uint8_t b = sbc[1] & 0x80u ? 4u : sbc[1] & 0x40u ? 8u : sbc[1] & 0x20u ? 12u : 16u;
@@ -445,6 +468,8 @@ static void lease_take(void) {
     o->did_product = USB_PRODUCT_ID;
     o->did_version = FW_VERSION_PACKED;
     o->bond_at = bond_at;
+    o->vol_get = vol_get;
+    o->vol_set = vol_set;
     l->bond_pending = false;
     // A fresh host counts streams from 0: a playout still selected must not miss its first.
     s_starts = s_auto_seen = 0;
@@ -566,7 +591,8 @@ static void play_poll(BtSel *s) {
 }
 
 // Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock,
-// the pause threshold, and the reconnect retry tick: all ride the LED heartbeat's 0.5 s full pass).
+// the pause threshold, the reconnect retry tick and the AVRCP volume follow: all ride the LED
+// heartbeat's 0.5 s full pass).
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -952,6 +978,7 @@ static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
 _Static_assert(124u + 2u * BT_N_COUNT <= 164u, "BT_AUDIO_STATUS: counters reach the sequence fields at 164");
+_Static_assert(BT_L2_CHANS < 16u, "BT_AUDIO_STATUS byte 17: the channel count stays in its low nibble");
 
 // Little-endian fields; layout in pages/radio.def (BT_AUDIO_STATUS).
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
@@ -982,6 +1009,9 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         out[15] = h->key_size;
         out[16] = h->av.state;
         for (unsigned i = 0; i < BT_L2_CHANS; i++) out[17] += h->ch[i].state == BT_CH_OPEN;
+        const BtAvrcp *rc = &h->rc;   // the high bits of the channel count byte: AVRCP (pages/radio.def)
+        out[17] |= (uint8_t)((rc->ch ? 0x10u : 0u) | (rc->reg & BT_RC_REG ? 0x20u : 0u) | (rc->flags & BT_RC_SET ? 0x40u : 0u) |
+                             (rc->acc || (rc->flags & BT_RC_INTERIM) ? 0x80u : 0u));
         memcpy(out + 18, h->av.sbc, 4);
         memcpy(out + 22, m->last_hdr, 3);
         const uint32_t a[7] = { m->packets, m->bytes, m->gaps, m->frames, m->frame_errs, m->max_gap_us, m->worst_late_us };

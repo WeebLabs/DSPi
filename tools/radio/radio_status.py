@@ -991,7 +991,7 @@ def fmt_stream(d):
 BT_AF = [(1, "on"), (2, "leased"), (4, "ready"), (8, "connected"), (16, "encrypted"), (32, "streaming"),
          (64, "airplay-holds"), (128, "bond-queued")]
 BT_HOST_STATES = ["IDLE", "CONFIG", "READY"]
-BT_HE = ["NONE", "CMD", "KEY_SIZE", "SECURITY", "PAIRING", "QUEUE", "L2CAP", "AVDTP", "PAGE"]
+BT_HE = ["NONE", "CMD", "KEY_SIZE", "SECURITY", "PAIRING", "QUEUE", "L2CAP", "AVDTP", "PAGE", "AVRCP"]
 BT_AV = ["IDLE", "CONFIGURED", "OPEN", "STREAMING"]
 BT_N = ["events", "acl_in", "acl_out", "cmds", "cmd_fails", "conns", "conn_rejects", "disconnects", "pairings",
         "key_found", "key_missing", "pin_rejects", "l2_conns", "l2_rejects", "sdp_reqs", "av_signals", "av_rejects",
@@ -1032,7 +1032,10 @@ def cmd_bt_audio(dev, setting):
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
     print(f"link       phone {peer}, last disconnect reason 0x{r[14]:02x}, key size {r[15]}; AVDTP "
-          f"{name_of(BT_AV, r[16])}, L2CAP channels open {r[17]}")
+          f"{name_of(BT_AV, r[16])}, L2CAP channels open {r[17] & 15}")
+    rc = [n for b, n in ((16, "AVCTP open"), (32, "volume registered"), (64, "phone set volume"),
+                         (128, "volume reply queued")) if r[17] & b]
+    print(f"avrcp      {', '.join(rc) if rc else 'no AVCTP channel'}")
     if any(r[18:22]):
         print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
               f"(bitpool {r[23]})")
