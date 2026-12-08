@@ -597,6 +597,9 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_LIMITER_RELEASE] = "Lim Rel", [CS_NOUN_LIMITER_LINK] = "Lim Link",
     [CS_NOUN_LIMITER_GR] = "Lim GR",       [CS_NOUN_PRESET_SAVE] = "Save",
     [CS_NOUN_OUTPUT_LATENCY] = "Latency",
+    [CS_NOUN_BT_PLAY] = "BT Play",         [CS_NOUN_BT_PAUSE] = "BT Pause",
+    [CS_NOUN_BT_STOP] = "BT Stop",         [CS_NOUN_BT_NEXT] = "BT Next",
+    [CS_NOUN_BT_PREV] = "BT Prev",         [CS_NOUN_BT_PLAY_PAUSE] = "BT Toggle",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",

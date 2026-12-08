@@ -1,6 +1,7 @@
 /*
  * bt_avrcp.c: AVCTP and AVRCP of the Bluetooth host (see bt_host.h): one control channel, the
- * Target's absolute volume (Category 2), and the proper refusal of everything else.
+ * Target's absolute volume (Category 2), the Controller's pass-through transport commands to the phone,
+ * and the proper refusal of everything else.
  * Protocol: AVCTP 1.4 and AVRCP 1.6 (big-endian); research_bluetooth.md 6.
  */
 #include "bt_host.h"
@@ -15,7 +16,8 @@
 enum { PKT_SINGLE = 0, PKT_START, PKT_CONTINUE, PKT_END };
 enum { CT_CONTROL = 0x0, CT_STATUS = 0x1, CT_NOTIFY = 0x3 };
 enum { R_NOT_IMPL = 0x8, R_ACCEPTED = 0x9, R_REJECTED = 0xA, R_STABLE = 0xC, R_CHANGED = 0xD, R_INTERIM = 0xF };
-enum { OP_VENDOR = 0x00, OP_UNIT_INFO = 0x30, OP_SUBUNIT_INFO = 0x31 };
+enum { OP_VENDOR = 0x00, OP_UNIT_INFO = 0x30, OP_SUBUNIT_INFO = 0x31, OP_PASS = 0x7C };
+enum { PT_PLAY = 0x44, PT_STOP = 0x45, PT_PAUSE = 0x46, PT_FORWARD = 0x4B, PT_BACKWARD = 0x4C, PT_RELEASED = 0x80 };
 enum { PDU_GET_CAPS = 0x10, PDU_REGISTER = 0x31, PDU_SET_VOLUME = 0x50 };
 enum { ST_INVALID_CMD = 0x00, ST_INVALID_PARAM = 0x01 };
 
@@ -165,11 +167,50 @@ static void command(BtHost *h, uint8_t label, const uint8_t *f, uint16_t n) {
     }
 }
 
+// The phone's answer to one of our presses. An accepted pause or stop holds for this stream only, since a
+// phone may keep AVDTP streaming for a while after it pauses.
+static void pass_rsp(BtHost *h, uint8_t code, uint8_t op) {
+    BtAvrcp *r = &h->rc;
+    r->pt = (uint8_t)((r->pt & 0x0Fu) | code << 4);
+    if (code != R_ACCEPTED) return;
+    if (op == PT_PLAY) {
+        r->flags &= (uint8_t)~BT_RC_PAUSED;
+    } else if (op == PT_PAUSE || op == PT_STOP) {
+        r->flags |= BT_RC_PAUSED;
+        r->paused = h->ms.starts;
+    }
+}
+
+bool bt_rc_toggle_pauses(const BtHost *h) {
+    const BtAvrcp *r = &h->rc;
+    return h->av.state == BT_AV_STREAMING && !((r->flags & BT_RC_PAUSED) && r->paused == h->ms.starts);
+}
+
+int bt_rc_pass(BtHost *h, uint8_t action) {
+    static const uint8_t k_op[BT_PT_TOGGLE] = { 0, PT_PLAY, PT_PAUSE, PT_STOP, PT_FORWARD, PT_BACKWARD };
+    BtAvrcp *r = &h->rc;
+    if (action == BT_PT_TOGGLE) action = bt_rc_toggle_pauses(h) ? BT_PT_PAUSE : BT_PT_PLAY;
+    if (!r->ch || action == BT_PT_NONE || action >= BT_PT_TOGGLE) return -1;
+    uint8_t f[5] = { CT_CONTROL, SUB_PANEL, OP_PASS, k_op[action], 0 };
+    // Both or neither: a press queued without its release would read as a held button.
+    if (!h->connected || h->aclq_len + 2u * (2u + BT_ACL_HDR + BT_L2_HDR + 3u + sizeof f) > BT_ACLQ_BYTES) return 0;
+    for (unsigned i = 0; i < 2; i++, f[3] |= PT_RELEASED) {
+        uint8_t label = r->pt & 0x0Fu;
+        r->pt = (uint8_t)((label + 1u) & 0x0Fu);   // the answer field now waits for this press
+        send(h, (uint8_t)(label << 4), PID_AVRCP, f, sizeof f, 0);
+    }
+    return 1;
+}
+
 void bt_rc_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n) {
     BtAvrcp *r = &h->rc;
     if (r->ch != idx + 1u || n < 1) return;
     uint8_t label = p[0] >> 4, type = (uint8_t)((p[0] >> 2) & 3u);
-    if (p[0] & 0x02u) return;   // a response: the host sends no commands
+    if (p[0] & 0x02u) {   // a response: only the answers to our presses are read
+        if (type == PKT_SINGLE && n >= 7u && be16(p + 1) == PID_AVRCP && p[5] == OP_PASS && !(p[6] & PT_RELEASED))
+            pass_rsp(h, p[3] & 0x0Fu, p[6]);
+        return;
+    }
     if (type == PKT_CONTINUE || type == PKT_END) {   // AVCTP fragments: dropped, the end answered
         if (r->frag != (BT_RC_REG | label)) return;
         if (type == PKT_END) {

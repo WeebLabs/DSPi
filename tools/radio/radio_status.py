@@ -36,7 +36,7 @@ DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
 RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
-RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG = 0x0D54, 0x0D55
+RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG, RADIO_BT_REMOTE = 0x0D54, 0x0D55, 0x0D56
 RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
@@ -1011,6 +1011,32 @@ def fmt_sbc(e):
     return f"{freq} {mode} {blocks} blocks {sub} subbands {alloc} bitpool {e[2]}..{e[3]}"
 
 
+BT_REMOTE = {"play": 1, "pause": 2, "stop": 3, "next": 4, "previous": 5, "toggle": 6}
+BT_PT_ANSWER = {0: "none yet", 8: "not implemented", 9: "accepted", 10: "rejected", 15: "interim"}
+
+
+def fmt_bt_remote(g):
+    """RADIO.BT_REMOTE GET: transport command and delay report state (layout: pages/radio.def)."""
+    last = next((k for k, v in BT_REMOTE.items() if v == g[1]), "none")
+    dr = ("not configured" if not g[0] & 4 else
+          f"configured, {'last sent ' + format(struct.unpack_from('<H', g, 4)[0] / 10, '.1f') + ' ms' if g[0] & 8 else 'none sent yet'}"
+          f"{', accepted' if g[0] & 16 else ', rejected' if g[0] & 32 else ''}")
+    return (f"remote     AVRCP {'open' if g[0] & 1 else 'closed'}; toggle sends {'pause' if g[0] & 2 else 'play'}; "
+            f"last {last}, answer {BT_PT_ANSWER.get(g[2], g[2])}, {g[3]} presses sent\n"
+            f"delay      report {dr}; sink delay now {struct.unpack_from('<H', g, 6)[0] / 10:.1f} ms")
+
+
+def cmd_bt_remote(dev, action):
+    try:
+        dev.pset(RADIO_BT_REMOTE, bytes([BT_REMOTE[action]]))
+    except Exception as e:   # PagedStall: VC_ERR_STATE without an AVRCP channel, VC_ERR_BUSY queue full
+        print(f"refused: {e}")
+        return 1
+    time.sleep(0.3)   # the phone's answer to the press
+    print(fmt_bt_remote(bytes(dev.pget(RADIO_BT_REMOTE, length=8))))
+    return 0
+
+
 def cmd_bt_audio(dev, setting):
     if setting is not None:
         cur = bytes(dev.pget(RADIO_BT_CONFIG, length=4))[0]
@@ -1032,10 +1058,11 @@ def cmd_bt_audio(dev, setting):
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
     print(f"link       phone {peer}, last disconnect reason 0x{r[14]:02x}, key size {r[15]}; AVDTP "
-          f"{name_of(BT_AV, r[16])}, L2CAP channels open {r[17] & 15}")
+          f"{name_of(BT_AV, r[16] & 15)}, L2CAP channels open {r[17] & 15}")
     rc = [n for b, n in ((16, "AVCTP open"), (32, "volume registered"), (64, "phone set volume"),
                          (128, "volume reply queued")) if r[17] & b]
     print(f"avrcp      {', '.join(rc) if rc else 'no AVCTP channel'}")
+    print(fmt_bt_remote(bytes(dev.pget(RADIO_BT_REMOTE, length=8))))
     if any(r[18:22]):
         print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
               f"(bitpool {r[23]})")
@@ -1464,7 +1491,7 @@ NAME_CHECK = "Radio Name Check \u00e9".encode()   # dummy, with a two-byte UTF-8
 def bt_audio_raw(dev):
     r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
     ncount, = struct.unpack_from("<H", r, 122)
-    return dict(host=r[1], av=r[16], flags=r[0], n=struct.unpack_from(f"<{ncount}H", r, 124))
+    return dict(host=r[1], av=r[16] & 15, flags=r[0], n=struct.unpack_from(f"<{ncount}H", r, 124))
 
 
 def snoop_names(dev):
@@ -1588,6 +1615,9 @@ def main(argv=None):
                          "or off stores the setting first; auto lets a phone reach the unit whatever the input and "
                          "switch the input to Bluetooth when it starts playing, manual (the default) keeps it "
                          "unreachable unless Bluetooth is the input")
+    ap.add_argument("--bt-remote", choices=list(BT_REMOTE),
+                    help="send an AVRCP transport command to the connected phone, then print its answer and the "
+                         "delay report state")
     ap.add_argument("--bt-inject", nargs="?", const="", metavar="MODE[,JITTER,PPM,STALL]",
                     help="bench: Bluetooth tone injector (Bluetooth must be the input); 0 stops, 1 starts at "
                          "44.1 kHz, 2 at 48 kHz, 3 and 4 the same in an iPhone's arrival pattern; jitter and stall "
@@ -1630,6 +1660,8 @@ def main(argv=None):
             return cmd_airplay(dev, a.airplay or None, a.clear, a.latency)
         if a.bt_audio is not None:
             return cmd_bt_audio(dev, a.bt_audio or None)
+        if a.bt_remote:
+            return cmd_bt_remote(dev, a.bt_remote)
         if a.bt_inject is not None:
             return cmd_bt_inject(dev, a.bt_inject or None)
         if a.bt_prof is not None:

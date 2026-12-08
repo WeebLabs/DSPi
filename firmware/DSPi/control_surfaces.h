@@ -117,6 +117,9 @@
  * Caps v22 appends OUTPUT_LATENCY (80), a deferred enum over the output
  * latency options via OUTPUT.LATENCY.  No structure sizes change.
  *
+ * Caps v23 appends the Bluetooth transport triggers (81-86) via
+ * RADIO.BT_REMOTE.  Radio builds only: elsewhere their action mask is empty.
+ *
  * See Documentation/Features/control_surfaces_spec.md.
  */
 
@@ -255,6 +258,13 @@ typedef enum {
     CS_NOUN_PRESET_SAVE    = 79, // trigger (save live state to the active preset)
     // --- caps v22 additions ---
     CS_NOUN_OUTPUT_LATENCY = 80, // enum 0..6 = OutputLatencyId - 1 (requested option)
+    // --- caps v23 additions (triggers; noun - 80 = RADIO.BT_REMOTE action) ---
+    CS_NOUN_BT_PLAY        = 81,
+    CS_NOUN_BT_PAUSE       = 82,
+    CS_NOUN_BT_STOP        = 83,
+    CS_NOUN_BT_NEXT        = 84,
+    CS_NOUN_BT_PREV        = 85,
+    CS_NOUN_BT_PLAY_PAUSE  = 86,
     CS_NOUN_COUNT
 } CsNoun;
 

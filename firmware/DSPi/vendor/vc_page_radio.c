@@ -433,5 +433,18 @@ static VcResult radio_bt_config_set(VcCtx *c) {
     return (VcResult)wireless_bt_set(c->in[0]);
 }
 
+static VcResult radio_bt_remote_get(VcCtx *c) {
+    if (!wireless_present()) return VC_OK;
+    bt_audio_remote_status(c->out);
+    return VC_OK;
+}
+
+static VcResult radio_bt_remote_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    if (c->in[0] == 0 || c->in[0] > 6) return VC_ERR_VALUE;
+    int r = bt_audio_remote(c->in[0]);
+    return r > 0 ? VC_OK : r == 0 ? VC_ERR_BUSY : VC_ERR_STATE;
+}
+
 #define VC_PAGE_DEF "pages/radio.def"
 #include "vc_page_table.inc"

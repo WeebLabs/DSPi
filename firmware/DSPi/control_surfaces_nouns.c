@@ -111,6 +111,14 @@ extern volatile bool sync_started;
 // deepest threshold the reading no longer tells a listener anything new.
 #define CS_LIMITER_GR_MAX_DB       30.0f
 
+// Bluetooth transport triggers need the radio image; same greyed-out
+// pattern as ADAT.
+#ifdef DSPI_RADIO
+#define CS_BT_ACTS  CS_ACT_BIT(CS_ACT_TRIGGER)
+#else
+#define CS_BT_ACTS  0
+#endif
+
 // Latency enum value v is option ID v + 1; the IDs are dense from 1.
 #define CS_LATENCY_COUNT  OUTPUT_LATENCY_8MS
 
@@ -275,6 +283,12 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_OUTPUT_LATENCY]  = { CS_KIND_ENUM, CS_LATENCY_COUNT, CS_ENUM_RW, 0, 0,
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_NDF_DEFERRED },
+    [CS_NOUN_BT_PLAY]         = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_PAUSE]        = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_STOP]         = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_NEXT]         = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_PREV]         = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_PLAY_PAUSE]   = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -637,6 +651,15 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             u = (uint8_t)((int)value + 1);
             len = 1;
             break;
+#ifdef DSPI_RADIO
+        // No AVRCP channel answers VC_ERR_STATE: a press with no phone is dropped, not retried.
+        case CS_NOUN_BT_PLAY: case CS_NOUN_BT_PAUSE: case CS_NOUN_BT_STOP:
+        case CS_NOUN_BT_NEXT: case CS_NOUN_BT_PREV: case CS_NOUN_BT_PLAY_PAUSE:
+            id = VC_RADIO_BT_REMOTE;
+            u = (uint8_t)(noun - CS_NOUN_OUTPUT_LATENCY);
+            len = 1;
+            break;
+#endif
         case CS_NOUN_CLIP:          id = VC_MEAS_CLIP_CLEAR;       len = 0; break;
         case CS_NOUN_DAC_MUTE_TEST: id = VC_OUTPUT_DAC_MUTE_TEST;  len = 0; break;
         case CS_NOUN_SIGGEN:

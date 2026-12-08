@@ -1,7 +1,7 @@
 /*
  * bt_host.h: Bluetooth Classic host above bt_ctl.c (SDK-free, no bus, no clock of its own):
- * HCI events and commands, one ACL link, L2CAP basic mode, SDP server, AVDTP SBC sink, AVRCP
- * absolute volume.
+ * HCI events and commands, one ACL link, L2CAP basic mode, SDP server, AVDTP SBC sink with delay
+ * reporting, AVRCP absolute volume and transport commands.
  * Everything here lives in a lease; packets in through bt_host_rx(), out through bt_host_tx().
  * Design: current_architecture.md "Bluetooth audio"; plan: wifi_bluetooth/bluetooth_audio_subplan.md.
  */
@@ -55,6 +55,8 @@ typedef struct {
     // NULL: volume is fixed at 127 and the host never opens AVCTP itself.
     uint8_t (*vol_get)(void *ctx, uint8_t known);
     uint8_t (*vol_set)(void *ctx, uint8_t v);
+    // Sink delay, arrival to output, in 0.1 ms (AVDTP delay reporting). NULL: delay reporting is not offered.
+    uint16_t (*delay_get)(void *ctx);
 } BtHostOps;
 
 typedef struct {
@@ -96,12 +98,16 @@ typedef struct {
     uint8_t  flags;          // BT_RC_*
     uint8_t  frag;           // BT_RC_REG | label of a fragmented command being discarded
     uint8_t  frag_sub, frag_op;   // its AV/C subunit and opcode, for the NOT_IMPLEMENTED at its end
+    uint8_t  pt;             // pass-through we send: next label (low 4 bits), the phone's answer to the last press (high 4)
     uint16_t acc;            // labels still owed the ACCEPTED of a SetAbsoluteVolume (queue was full)
+    uint16_t paused;         // BT_RC_PAUSED: ms.starts when the phone accepted our pause or stop
     uint32_t open_at;        // BT_RC_ARMED: when the host opens AVCTP itself if the phone has not
 } BtAvrcp;
 #define BT_RC_REG           0x10u
-enum { BT_RC_INTERIM = 1, BT_RC_SET = 2, BT_RC_TRIED = 4, BT_RC_ARMED = 8 };   // TRIED, ARMED: per link
+enum { BT_RC_INTERIM = 1, BT_RC_SET = 2, BT_RC_TRIED = 4, BT_RC_ARMED = 8, BT_RC_PAUSED = 16 };   // TRIED, ARMED: per link
 #define BT_RC_OPEN_US       3000000u    // after the media channel opens; phones normally open AVCTP sooner
+// Transport actions we send as AVRCP pass-through (RADIO.BT_REMOTE values). Append only.
+enum { BT_PT_NONE = 0, BT_PT_PLAY, BT_PT_PAUSE, BT_PT_STOP, BT_PT_NEXT, BT_PT_PREV, BT_PT_TOGGLE, BT_PT_COUNT };
 
 typedef struct {
     uint8_t  state;          // BT_AV_*
@@ -117,7 +123,15 @@ typedef struct {
     uint32_t pos, t0_us, last_us, ts_prev, floor_t, win_t;   // pos: samples since the anchor
     int32_t  late_min;       // the arrival line: slew limited, so a start-up burst cannot drag it down
     int32_t  win_min[2];     // earliest arrival in this and the previous second
+    uint8_t  dr;             // BT_DR_*: delay reporting on this stream configuration
+    uint8_t  dr_at;          // last report or look at the delay, in 2^20 us units (wraps; only spacing is read)
+    uint16_t dr_sent;        // that report's delay, 0.1 ms
 } BtAvdtp;
+// Delay reporting (AVDTP 1.3 8.19; current_architecture.md "AVRCP transport commands and delay reporting").
+enum { BT_DR_ON = 1, BT_DR_SENT = 2, BT_DR_ACK = 4, BT_DR_NAK = 8 };
+#define BT_DR_LABEL         15u     // our Delay Report's transaction label; the reconnect's commands use 6 to 9
+#define BT_DR_STEP          20u     // 2 ms: a smaller move from the last report is not sent
+#define BT_DR_GAP           2u      // looks and reports at least two 2^20 us ticks (over 1 s) apart
 
 // Small offsets for the fields bt_host_tx_due() and bt_ctl.c rx_gap() read from RAM: ops stays below them.
 typedef struct {
@@ -184,7 +198,7 @@ void bt_host_disconnect(BtHost *h);   // drops the link, if any, with one Discon
 // controller already has them. Safe in any state; repeated calls before the sends coalesce.
 void bt_host_rename(BtHost *h);
 // The reconnect's clock: pages a bond in retry once its wait has passed; also how a local volume change
-// reaches the phone (bt_rc_kick()). Call often (a 0.5 s jitter is fine).
+// and a moved sink delay reach the phone. Call often (a 0.5 s jitter is fine).
 void bt_host_tick(BtHost *h, uint32_t now_us);
 // One HCI packet from the controller (event or ACL), received at now_us.
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us);
@@ -209,11 +223,15 @@ void bt_av_closed(BtHost *h, uint8_t idx);
 void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_av_reset(BtHost *h);
 bool bt_av_send(BtHost *h);   // the AVDTP command of the reconnect phase; false when no room yet
+void bt_av_kick(BtHost *h, uint32_t now_us);   // a delay report owed, or one the delay has moved away from
 void bt_rc_open(BtHost *h, uint8_t idx);
 void bt_rc_closed(BtHost *h, uint8_t idx);
 void bt_rc_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_rc_reset(BtHost *h);
 void bt_rc_kick(BtHost *h, uint32_t now_us);   // owed replies, a local volume change, the AVCTP open fallback
+// One BT_PT_* action as a pass-through press and release: 1 queued, 0 no queue room, -1 no AVCTP channel.
+int bt_rc_pass(BtHost *h, uint8_t action);
+bool bt_rc_toggle_pauses(const BtHost *h);   // BT_PT_TOGGLE would send pause now
 
 // Absolute volume (0..127) and a level 0..top (0 silent, top 0 dB), linear in dB; each inverts the other.
 uint8_t bt_rc_level(uint8_t vol, uint8_t top);

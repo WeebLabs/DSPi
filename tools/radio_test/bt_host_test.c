@@ -783,6 +783,15 @@ static void fragmentation_and_credits(void) {
     disconnect();
 }
 
+// Sink delay the host reports (0.1 ms), as bt_audio.c's delay_get would give it.
+static uint16_t g_delay = 2400;
+static int g_delay_calls;
+static uint16_t t_delay(void *ctx) {
+    (void)ctx;
+    g_delay_calls++;
+    return g_delay;
+}
+
 static uint32_t g_rng = 99;
 static uint32_t rnd(void) {
     g_rng ^= g_rng << 13;
@@ -832,11 +841,11 @@ static void fuzz(int rounds) {
             open_quiet(BT_PSM_SDP, 0x0040);
             open_quiet(BT_PSM_AVDTP, 0x0041);
             if (rnd() & 1) {   // a configured, open stream with its media channel
-                uint8_t cfg[12] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+                uint8_t cfg[14] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53, 0x08, 0 };
                 uint8_t sq[16] = { 0x00, 0x03 };
-                memcpy(sq + 2, cfg, 12);
+                memcpy(sq + 2, cfg, 14);
                 uint16_t sig = g_h.av.sig ? g_h.ch[g_h.av.sig - 1].lcid : 0;
-                phone_pdu(sig, sq, 14, 1021);
+                phone_pdu(sig, sq, rnd() & 1 ? 16 : 14, 1021);   // with delay reporting, or without
                 uint8_t op[3] = { 0x10, 0x06, 1 << 2 };
                 phone_pdu(sig, op, 3, 1021);
                 drain();
@@ -873,7 +882,10 @@ static void fuzz(int rounds) {
                 sigcmd(0x02, d, 4);
             }
         }
+        if (rnd() % 16 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(rnd() % (BT_PT_COUNT + 1u)));
+        if (rnd() % 8 == 0) g_delay = (uint16_t)rnd();
         g_now += rnd() % 50000u;
+        if (rnd() % 4 == 0) bt_host_tick(&g_h, g_now);
         drain();
         if (rnd() % 50 == 0) disconnect();
     }
@@ -1247,7 +1259,7 @@ static uint16_t rc_to_discover(unsigned bond) {
 }
 
 static void reconnect_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL };
     uint16_t conns0, sig;
 
     // 1. The newest bond answers: through Open and the media channel; the phone then starts.
@@ -1512,7 +1524,7 @@ static void retry_page(unsigned bond, uint32_t wait, int line) {
 #define RETRY_PAGE_T(b) retry_page(b, BT_RETRY_TIMEOUT_US, __LINE__)
 
 static void retry_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL };
 
     // 1. The newest bond refuses with 0x0B: the others still get their single page first, then it is
     // retried every 3 s until the 40 s window is spent (13 pages) and the window ends.
@@ -1734,7 +1746,7 @@ static void retry_tests(void) {
 static uint8_t t_vol_get(void *ctx, uint8_t known);
 static uint8_t t_vol_set(void *ctx, uint8_t v);
 static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fallback takes part
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, t_delay };
     uint8_t b[300];
     unsigned phases[16] = { 0 };
     rc_ready(&ops);
@@ -1752,9 +1764,14 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
         } else if (g_h.av.sig && ph >= BT_INI_DISCOVER && ph <= BT_INI_OPEN && (g_h.ini & BT_INI_SENT) && (rnd() & 1)) {
             static const uint8_t sigs[4] = { 0x01, 0x02, 0x03, 0x06 };   // a phone answering us properly, mostly
             uint16_t lc = g_h.ch[g_h.av.sig - 1].lcid;
-            uint8_t msg = rnd() % 5 ? 2 : 3, e2[2] = { 0, 0x31 };
+            uint8_t msg = rnd() % 5 ? 2 : 3, e2[2] = { 0, 0x31 }, caps[12];
+            memcpy(caps, rnd() % 3 ? k_phone_sbc : k_aac, 10);
+            caps[10] = 0x08;
+            caps[11] = 0;
+            uint8_t csig = (g_h.ini & 1u) ? 0x02 : 0x0C;
+            if (ph == BT_INI_CAPS && !(g_h.ini & 1u) && rnd() % 4 == 0) msg = 1;   // AVDTP 1.0: General Reject
             if (ph == BT_INI_DISCOVER) phone_av_rsp(lc, ph, 0x01, msg, k_seps, 8);
-            else if (ph == BT_INI_CAPS) phone_av_rsp(lc, ph, 0x02, msg, rnd() % 3 ? k_phone_sbc : k_aac, 10);
+            else if (ph == BT_INI_CAPS) phone_av_rsp(lc, ph, msg == 1 && (rnd() & 1) ? 0 : csig, msg, caps, msg == 1 ? 0 : rnd() & 1 ? 12 : 10);
             else phone_av_rsp(lc, ph, sigs[ph - BT_INI_DISCOVER], msg, e2, msg == 2 ? 0 : 2);
             drain();
         } else if (g_h.connected && ph == BT_INI_AUTH && (rnd() & 1)) {
@@ -1802,6 +1819,12 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
         } else {
             conn_request(rnd() & 1 ? k_other : k_bonds[rnd() % 3]);
         }
+        if (g_h.av.sig && rnd() % 16 == 0) {   // the phone answering a delay report, or a transport press
+            uint8_t rr[2] = { (uint8_t)(BT_DR_LABEL << 4 | (rnd() % 3 ? 2u : 3u)), 0x0D };
+            phone_pdu(g_h.ch[g_h.av.sig - 1].lcid, rr, 2, 1021);
+        }
+        if (rnd() % 16 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(rnd() % (BT_PT_COUNT + 1u)));
+        if (rnd() % 8 == 0) g_delay = (uint16_t)(2000u + rnd() % 1000u);
         g_now += rnd() % 50000u;
         if (rnd() % 4 == 0) g_now += rnd() % BT_RETRY_EXISTS_US;
         bt_host_tick(&g_h, g_now);
@@ -1924,8 +1947,74 @@ static void avrcp_sdp(uint16_t lcid) {
           "ServiceDatabaseState bumped to 2");
 }
 
+// Our PASS THROUGH press and release (Controller role): label, operation, then the release bit.
+static void expect_pass(uint8_t label, uint8_t op, int line) {
+    for (int k = 0; k < 2; k++, label = (uint8_t)((label + 1u) & 15u)) {
+        bool got = host_pdu();
+        uint8_t want[8] = { (uint8_t)(label << 4), 0x11, 0x0E, 0x00, 0x48, 0x7C, (uint8_t)(op | (k ? 0x80u : 0u)), 0x00 };
+        CHECK(got && g_pdu_cid == g_rc_pcid && g_pdu_n == 8 && !memcmp(g_pdu, want, 8),
+              "line %d: pass-through %s 0x%02X label %u (got %d bytes, 0x%02X 0x%02X)", line, k ? "release" : "press", op, label,
+              got ? g_pdu_n : -1, g_pdu[0], g_pdu[6]);
+    }
+}
+#define EXPECT_PASS(label, op) expect_pass(label, op, __LINE__)
+
+static void pass_through_tests(void) {
+    CHECK(bt_rc_pass(&g_h, BT_PT_NONE) == -1 && bt_rc_pass(&g_h, BT_PT_COUNT) == -1 && !tx(), "no such action: refused");
+    uint8_t l = g_h.rc.pt & 15u;
+    CHECK(bt_rc_pass(&g_h, BT_PT_PLAY) == 1, "play queued");
+    EXPECT_PASS(l, 0x44);
+    RC_CMD(5, 0x00, 0x48, 0x7C, 0x44, 0x00);   // the phone's own press still answered NOT_IMPLEMENTED in between
+    RC_REPLY(5, 0x08, 0x48, 0x7C, 0x44, 0x00);
+    rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x44, 0x00 }, 5);
+    CHECK(!tx() && (g_h.rc.pt >> 4) == 9, "press accepted, no reply to a response");
+    rc_send((uint8_t)(((l + 1) & 15) << 4 | 2), (const uint8_t[]){ 0x0A, 0x48, 0x7C, 0xC4, 0x00 }, 5);
+    CHECK(!tx() && (g_h.rc.pt >> 4) == 9, "the release's answer does not overwrite the press's");
+    const uint8_t ops[5] = { 0x44, 0x46, 0x45, 0x4B, 0x4C };
+    for (uint8_t a = BT_PT_PLAY; a <= BT_PT_PREV; a++) {
+        l = g_h.rc.pt & 15u;
+        CHECK(bt_rc_pass(&g_h, a) == 1, "action %u queued", a);
+        EXPECT_PASS(l, ops[a - 1]);
+    }
+    // Toggle: play while not streaming; pause while streaming, until the phone accepts a pause on this stream.
+    uint8_t st0 = g_h.av.state;
+    uint16_t starts0 = g_h.ms.starts;
+    CHECK(!bt_rc_toggle_pauses(&g_h), "not streaming: toggle plays");
+    l = g_h.rc.pt & 15u;
+    bt_rc_pass(&g_h, BT_PT_TOGGLE);
+    EXPECT_PASS(l, 0x44);
+    g_h.av.state = BT_AV_STREAMING;
+    CHECK(bt_rc_toggle_pauses(&g_h), "streaming: toggle pauses");
+    l = g_h.rc.pt & 15u;
+    bt_rc_pass(&g_h, BT_PT_TOGGLE);
+    EXPECT_PASS(l, 0x46);
+    rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x0F, 0x48, 0x7C, 0x46, 0x00 }, 5);
+    CHECK((g_h.rc.pt >> 4) == 15 && bt_rc_toggle_pauses(&g_h), "interim: not yet a pause");
+    rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x46, 0x00 }, 5);
+    CHECK(!bt_rc_toggle_pauses(&g_h), "pause accepted, the stream still running: toggle plays");
+    l = g_h.rc.pt & 15u;
+    bt_rc_pass(&g_h, BT_PT_TOGGLE);
+    EXPECT_PASS(l, 0x44);
+    rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x44, 0x00 }, 5);
+    CHECK(bt_rc_toggle_pauses(&g_h), "play accepted: toggle pauses again");
+    l = g_h.rc.pt & 15u;
+    bt_rc_pass(&g_h, BT_PT_STOP);
+    EXPECT_PASS(l, 0x45);
+    rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x45, 0x00 }, 5);
+    CHECK(!bt_rc_toggle_pauses(&g_h), "stop accepted: toggle plays");
+    g_h.ms.starts++;   // the phone starts a new stream (from its own screen)
+    CHECK(bt_rc_toggle_pauses(&g_h), "a new stream: the old pause no longer counts");
+    for (int i = 0; i < 9; i++) {   // labels wrap through 15
+        l = g_h.rc.pt & 15u;
+        bt_rc_pass(&g_h, BT_PT_NEXT);
+        EXPECT_PASS(l, 0x4B);
+    }
+    g_h.av.state = st0;
+    g_h.ms.starts = starts0;
+}
+
 static void avrcp_tests(void) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
     avrcp_mapping();
 
     // Not encrypted: pending, and refused (security block) when authentication fails.
@@ -2043,6 +2132,8 @@ static void avrcp_tests(void) {
     phone_pdu(g_rc_lcid, en, 8, 1021);
     CHECK(!tx(), "a second end: nothing");
 
+    pass_through_tests();
+
     // Back-pressure: with no credits the queue fills; the ACCEPTED and a CHANGED wait, then go in order.
     g_h.acl_credits = 0;
     uint16_t full0 = g_h.n[BT_N_QUEUE_FULL];
@@ -2051,6 +2142,8 @@ static void avrcp_tests(void) {
     full0 = g_h.n[BT_N_QUEUE_FULL];
     for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 0);   // the last bytes too
     CHECK(g_h.n[BT_N_QUEUE_FULL] > full0 && g_h.aclq_len + 24u > BT_ACLQ_BYTES, "queue full (%u B)", g_h.aclq_len);
+    uint8_t pt0 = g_h.rc.pt;
+    CHECK(bt_rc_pass(&g_h, BT_PT_NEXT) == 0 && g_h.rc.pt == pt0, "press with no room for press and release: neither queued");
     RC_CMD(3, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 20);
     CHECK(g_level == bt_rc_level(20, 60) && g_h.rc.acc == 1u << 3, "applied, answer owed");
     g_level = 55;
@@ -2073,6 +2166,7 @@ static void avrcp_tests(void) {
     // Link down and host restart reset AVRCP.
     disconnect();
     CHECK(!g_h.rc.ch && !g_h.rc.reg && !g_h.rc.acc && !g_h.rc.flags && !avctp_chans(), "link down resets AVRCP");
+    CHECK(bt_rc_pass(&g_h, BT_PT_PLAY) == -1 && !tx(), "no AVCTP channel: a press is refused, nothing sent");
     g_h.rc.reg = BT_RC_REG;
     g_h.rc.acc = 5;
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
@@ -2103,7 +2197,7 @@ static uint16_t our_avctp_req(uint8_t *ident) {
 }
 
 static void avrcp_reconnect_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, NULL };
     uint8_t ident;
 
     // 1. The phone opens AVCTP itself (Android does, as A2DP acceptor too): the DSPi never opens one.
@@ -2189,10 +2283,184 @@ static void avrcp_reconnect_tests(void) {
     disconnect();
 }
 
+// ---- AVDTP delay reporting (bt_avdtp.c) ----
+
+static void expect_dr(uint8_t seid, uint16_t v, int line) {
+    bool got = host_pdu();
+    CHECK(got && g_pdu_n == 5 && g_pdu[0] == (uint8_t)(BT_DR_LABEL << 4) && g_pdu[1] == 0x0D && g_pdu[2] == (uint8_t)(seid << 2) &&
+              be16(g_pdu + 3) == v,
+          "line %d: delay report SEID %u %u (got %d bytes 0x%02X 0x%02X, %u)", line, seid, v, got ? g_pdu_n : -1, g_pdu[0], g_pdu[1],
+          got ? be16(g_pdu + 3) : 0);
+}
+#define EXPECT_DR(seid, v) expect_dr(seid, v, __LINE__)
+
+static void dr_acceptor_tests(void) {
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, t_delay };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    encrypt(16);
+    uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 672);
+    uint8_t seid[1] = { 1 << 2 };
+    CHECK(av(sig, 0x02, seid, 1) == 2 && g_pdu_n == 12, "Get Capabilities: no delay reporting (an AVDTP 1.3 category)");
+    CHECK(av(sig, 0x0C, seid, 1) == 2 && g_pdu_n == 14 && g_pdu[12] == 0x08 && g_pdu[13] == 0,
+          "Get All Capabilities: delay reporting last, LOSC 0");
+    uint8_t cfg[16] = { 1 << 2, 3 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53, 0x08, 1 };
+    CHECK(av(sig, 0x03, cfg, 15) == 3 && g_pdu[2] == 0x08 && g_pdu[3] == 0x29, "delay reporting with a body: rejected");
+    cfg[13] = 0;
+    g_delay = 2400;
+    g_delay_calls = 0;
+    CHECK(av(sig, 0x03, cfg, 14) == 2 && (g_h.av.dr & BT_DR_ON), "Set Configuration with delay reporting accepted");
+    EXPECT_DR(3, 2400);
+    CHECK(!tx() && g_h.av.dr == (BT_DR_ON | BT_DR_SENT) && g_h.av.dr_sent == 2400 && g_delay_calls == 1,
+          "the initial report, right after the accept, once");
+    CHECK(av(sig, 0x04, seid, 1) == 2 && g_pdu_n == 14 && g_pdu[12] == 0x08 && g_pdu[13] == 0, "Get Configuration shows it");
+    phone_av_rsp(sig, BT_DR_LABEL, 0x0D, 2, NULL, 0);
+    CHECK(!tx() && (g_h.av.dr & BT_DR_ACK) && !(g_h.av.dr & BT_DR_NAK), "the phone accepted it");
+    // Follow: nothing within the gap; under the step only a look; a real move once the gap has passed.
+    g_delay = 2600;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && g_delay_calls == 1, "within the gap: the delay is not even read");
+    g_now += 2200000u;
+    g_delay = 2410;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && g_delay_calls == 2, "1 ms move: not sent");
+    g_delay = 2600;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && g_delay_calls == 2, "the look restarts the gap");
+    g_now += 2200000u;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_DR(3, 2600);
+    CHECK(!(g_h.av.dr & (BT_DR_ACK | BT_DR_NAK)), "a new report clears the old answer");
+    phone_av_rsp(sig, BT_DR_LABEL, 0x0D, 3, (const uint8_t[]){ 0x31 }, 1);
+    CHECK((g_h.av.dr & BT_DR_NAK) && !(g_h.av.dr & BT_DR_ACK), "the phone rejected it");
+    phone_av_rsp(sig, BT_DR_LABEL, 0x0C, 2, NULL, 0);
+    CHECK(!tx() && (g_h.av.dr & BT_DR_NAK), "another signal on our label is not the report's answer");
+    for (int i = 0; i < 10; i++) {   // a delay swinging every tick: one report per gap at most
+        g_now += 300000u;
+        g_delay = (uint16_t)(i & 1 ? 2000 : 3000);
+        bt_host_tick(&g_h, g_now);
+        drain();
+    }
+    CHECK(g_h.ms.packets == 0, "no media");
+    CHECK(av(sig, 0x0D, seid, 1) == 1, "a delay report from the phone (a source's signal): general reject");
+    // Reported in OPEN and STREAMING too; IDLE stops it.
+    CHECK(av(sig, 0x06, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "open");
+    g_now += 2200000u;
+    g_delay = 3500;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_DR(3, 3500);
+    CHECK(av(sig, 0x0A, seid, 1) == 2 && g_h.av.state == BT_AV_IDLE, "abort");
+    g_now += 2200000u;
+    g_delay = 4500;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "idle: nothing reported");
+    // A configuration without delay reporting reports nothing.
+    g_delay_calls = 0;
+    CHECK(av(sig, 0x03, cfg, 12) == 2 && !g_h.av.dr, "configured without delay reporting");
+    g_now += 2200000u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && !g_delay_calls, "not configured: never read, never sent");
+    CHECK(av(sig, 0x04, seid, 1) == 2 && g_pdu_n == 12, "Get Configuration without it");
+    CHECK(av(sig, 0x0A, seid, 1) == 2, "abort");
+    // The initial report waits for queue room, then goes.
+    g_h.acl_credits = 0;
+    uint8_t e[64] = { 0 };
+    uint16_t full0 = g_h.n[BT_N_QUEUE_FULL];
+    for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 64);
+    full0 = g_h.n[BT_N_QUEUE_FULL];
+    for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 0);
+    uint8_t pk[20] = { (uint8_t)(g_label << 4), 0x03 };   // no room for an echo reply: none for the report either
+    memcpy(pk + 2, cfg, 14);
+    phone_pdu(sig, pk, 16, 1021);
+    CHECK(g_h.av.state == BT_AV_CONFIGURED && (g_h.av.dr & (BT_DR_ON | BT_DR_SENT)) == BT_DR_ON, "configured, the report owed");
+    g_h.acl_credits = 3;
+    drain();   // each completed packet event in: the owed report goes once it fits
+    CHECK((g_h.av.dr & BT_DR_SENT) && g_h.av.dr_sent == g_delay, "owed report sent once room came back");
+    disconnect();
+    CHECK(!g_h.av.dr, "link down clears delay reporting");
+}
+
+static void dr_initiator_tests(void) {
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, t_delay };
+    uint8_t caps[12];
+    memcpy(caps, k_phone_sbc, 10);
+    caps[10] = 0x08;
+    caps[11] = 0;
+    static const uint8_t want_cfg[14] = { 6 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53, 0x08, 0 };
+
+    // 1. The phone offers delay reporting: configured with it, the initial report before Open.
+    rc_ready(&ops);
+    uint16_t sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_sbc_sep, 2);
+    EXPECT_AV(BT_INI_CAPS, 0x0C);
+    CHECK(g_pdu[2] == 6 << 2, "Get All Capabilities of SEID 6");
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, caps, 12);   // Get Capabilities' signal: not the answer we wait for
+    CHECK(!tx(), "an answer to the wrong signal is ignored");
+    phone_av_rsp(sig, BT_INI_CAPS, 0x0C, 2, caps, 12);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    CHECK(g_pdu_n == 16 && !memcmp(g_pdu + 2, want_cfg, 14), "Set Configuration with delay reporting");
+    g_delay = 1900;
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+    EXPECT_DR(6, 1900);
+    EXPECT_AV(BT_INI_OPEN, 0x06);
+    phone_av_rsp(sig, BT_DR_LABEL, 0x0D, 2, NULL, 0);
+    CHECK((g_h.av.dr & BT_DR_ACK) && BT_INI_PH(g_h.ini) == BT_INI_OPEN, "report accepted mid-procedure, Open still awaited");
+    phone_av_rsp(sig, BT_INI_OPEN, 0x06, 2, NULL, 0);
+    phone_accepts(0x0071, BT_L2_MTU_MEDIA);
+    CHECK(g_h.av.media && g_h.ini == 0 && !tx(), "reconnected");
+    disconnect();
+
+    // 2. Get All Capabilities answered without delay reporting: configured without it, no report.
+    rc_ready(&ops);
+    sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_sbc_sep, 2);
+    EXPECT_AV(BT_INI_CAPS, 0x0C);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x0C, 2, k_phone_sbc, 10);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    CHECK(g_pdu_n == 14 && !memcmp(g_pdu + 2, want_cfg, 12), "Set Configuration without delay reporting");
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+    EXPECT_AV(BT_INI_OPEN, 0x06);
+    CHECK(!g_h.av.dr, "no delay reporting");
+    disconnect();
+
+    // 3. An AVDTP 1.0 phone: General Reject (signal 0 or its own), then plain Get Capabilities for the same SEID.
+    for (int k = 0; k < 3; k++) {
+        rc_ready(&ops);
+        sig = rc_to_discover(0);
+        phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_sbc_sep, 2);
+        EXPECT_AV(BT_INI_CAPS, 0x0C);
+        if (k == 0) phone_av_rsp(sig, BT_INI_CAPS, 0x00, 1, NULL, 0);
+        else if (k == 1) phone_av_rsp(sig, BT_INI_CAPS, 0x0C, 1, NULL, 0);
+        else phone_av_rsp(sig, BT_INI_CAPS, 0x0C, 3, (const uint8_t[]){ 0x19 }, 1);   // NOT_SUPPORTED_COMMAND
+        EXPECT_AV(BT_INI_CAPS, 0x02);
+        CHECK(g_pdu[2] == 6 << 2, "retried as Get Capabilities, same SEID (%d)", k);
+        phone_av_rsp(sig, BT_INI_CAPS, 0x00, 1, NULL, 0);
+        CHECK(!tx(), "a General Reject without the signal is not the plain retry's answer (%d)", k);
+        phone_av_rsp(sig, BT_INI_CAPS, 0x02, 3, (const uint8_t[]){ 0x12 }, 1);
+        EXPECT_AV(BT_INI_DISCOVER, 0x01);   // the plain retry refused too: the next endpoint
+        disconnect();
+    }
+
+    // 4. Get Capabilities fallback answered with SBC: configured without delay reporting even if listed.
+    rc_ready(&ops);
+    sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_sbc_sep, 2);
+    EXPECT_AV(BT_INI_CAPS, 0x0C);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x0C, 1, NULL, 0);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, caps, 12);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    CHECK(g_pdu_n == 14, "after Get Capabilities: no delay reporting asked");
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+    EXPECT_AV(BT_INI_OPEN, 0x06);
+    disconnect();
+}
+
 // An unset device name reads back empty; the controller must still get a non-empty name and EIR.
 static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
-    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL, NULL, NULL };
+    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
     for (unsigned i = 0; i < sizeof ops_seq / sizeof ops_seq[0]; i++) {
@@ -2206,7 +2474,7 @@ static void empty_name(void) {
 }
 
 int main(int argc, char **argv) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.acl_credits == 3, "ACL credits capped at three");
     config_script();
@@ -2224,6 +2492,7 @@ int main(int argc, char **argv) {
     EXPECT_CMD(0x0C1A);
     CHECK(g_out[3] == 0x02, "connectable only");
     cc(0x0C1A, 0, NULL, 0);
+    g_h.ops.delay_get = t_delay;   // the fuzz takes delay reporting and transport presses in as well
     fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     printf("fuzz: media packets %u, SDP requests %u, AVDTP signals %u\n", g_h.ms.packets, g_h.n[BT_N_SDP_REQS],
            g_h.n[BT_N_AV_SIGNALS]);
@@ -2241,6 +2510,8 @@ int main(int argc, char **argv) {
     printf("reconnect fuzz: connections %u, L2CAP connections %u, AVDTP signals %u\n", g_h.n[BT_N_CONNS], g_h.n[BT_N_L2_CONNS], g_h.n[BT_N_AV_SIGNALS]);
     avrcp_tests();
     avrcp_reconnect_tests();
+    dr_acceptor_tests();
+    dr_initiator_tests();
     empty_name();   // last: it re-initialises the shared host
     return test_summary("bt_host_test");
 }

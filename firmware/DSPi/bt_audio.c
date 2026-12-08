@@ -13,6 +13,7 @@
 #include "dsp_pipeline.h"
 #include "input_servo.h"
 #include "input_source_names.h"
+#include "limiter.h"
 #include "output_latency.h"
 #include "usb_audio.h"
 #include "usb_descriptors.h"
@@ -100,6 +101,8 @@ static uint8_t    s_settle;      // after bt_audio_flash_restart(): 1 waits for 
 static uint32_t   s_settle_us, s_settle_depth;   // when the settle ends (or ended), and the depth it withholds
 static uint32_t   s_rs_us, s_rs_pushed, s_rs_ovf, s_rs_trim;   // at the restart: time, frames in, drop counts
 static int32_t    s_rs_q;        // samples queued at the restart and in slot 0's ring
+static uint16_t   s_dr_play;     // the playout's share of the sink delay when last measured, 0.1 ms; 0 none yet
+static uint8_t    s_rc_last, s_rc_sent;   // RADIO.BT_REMOTE: the last action asked, and presses sent
 
 #ifdef DSPI_RADIO_BENCH
 // DIAG.BT_HEADROOM wValue 2: the last BT_TRACE_N playout moves (layout in pages/diag.def).
@@ -293,6 +296,23 @@ static uint32_t ring_cover_us(void) {
     return (uint32_t)((uint64_t)(output_ring_target_frames + output_ring_block_cap / 2u) * 1000000u / fs);
 }
 
+// Sink delay for AVDTP delay reporting, 0.1 ms: playout queue (depth plus half a packet, the average
+// fill), SBC synthesis (5 x subbands samples), output ring cover and the limiter's lookahead when engaged.
+static uint16_t delay_get(void *ctx) {
+    (void)ctx;
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    const BtPlay *p = s_sel ? &s_sel->play : NULL;
+    uint32_t rate = h ? rate_of(h->av.sbc) : 44100u, fs = audio_state.freq ? audio_state.freq : 48000u;
+    // 32-bit products: depth plus half a packet stays far under the 429,000 samples that would overflow.
+    if (p && p->depth && p->pkt && p->rate)   // a flash restart's settle holds depth at 0: the last stands
+        s_dr_play = (uint16_t)((p->depth + p->pkt / 2u) * 10000u / p->rate);
+    uint32_t us = s_dr_play ? s_dr_play * 100u : BT_PLAY_DEPTH_MS * 1000u + (h ? 4u * spf_of(h->av.sbc) : 512u) * 1000000u / rate;
+    uint32_t sub = h && (h->av.sbc[1] & 0x08u) ? 4u : 8u;
+    us += 5u * sub * 1000000u / rate + ring_cover_us() + limiter_latency_samples() * 1000000u / fs;
+    us /= 100u;
+    return (uint16_t)(us > 0xFFFFu ? 0xFFFFu : us);
+}
+
 static void gap_limit(BtSel *s) { s->gap_us = (uint16_t)(ring_cover_us() + BT_PLAY_PAUSE_MARGIN_US); }
 
 // The pull stopped (flash write, reset) while the stream ran: what the outputs could not cover is time
@@ -470,9 +490,11 @@ static void lease_take(void) {
     o->bond_at = bond_at;
     o->vol_get = vol_get;
     o->vol_set = vol_set;
+    o->delay_get = delay_get;
     l->bond_pending = false;
     // A fresh host counts streams from 0: a playout still selected must not miss its first.
     s_starts = s_auto_seen = 0;
+    s_dr_play = 0;
     s_bt = l;
     bt_ctl_attach(&s_rb->bt, &l->link);
 }
@@ -591,8 +613,8 @@ static void play_poll(BtSel *s) {
 }
 
 // Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock,
-// the pause threshold, the reconnect retry tick and the AVRCP volume follow: all ride the LED
-// heartbeat's 0.5 s full pass).
+// the pause threshold, the reconnect retry tick, the AVRCP volume follow and the delay report follow:
+// all ride the LED heartbeat's 0.5 s full pass).
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -622,6 +644,31 @@ void bt_audio_poll(bool busy) {
     reach_sync(s_bt);
     bt_host_tick(&s_bt->host, time_us_32());
     auto_switch(&s_bt->host);
+}
+
+int bt_audio_remote(uint8_t action) {
+    if (!s_bt) return -1;
+    int r = bt_rc_pass(&s_bt->host, action);
+    if (r > 0) {
+        s_rc_last = action;
+        s_rc_sent++;
+    }
+    return r;
+}
+
+void bt_audio_remote_status(uint8_t out[BT_REMOTE_STATUS_LEN]) {
+    memset(out, 0, BT_REMOTE_STATUS_LEN);
+    out[1] = s_rc_last;
+    out[3] = s_rc_sent;
+    if (!s_bt) return;
+    const BtHost *h = &s_bt->host;
+    uint16_t now = delay_get(NULL);
+    out[0] = (uint8_t)((h->rc.ch ? 0x01u : 0u) | (bt_rc_toggle_pauses(h) ? 0x02u : 0u) | (h->av.dr & 0x0Fu) << 2);
+    out[2] = h->rc.pt >> 4;
+    out[4] = (uint8_t)h->av.dr_sent;
+    out[5] = (uint8_t)(h->av.dr_sent >> 8);
+    out[6] = (uint8_t)now;
+    out[7] = (uint8_t)(now >> 8);
 }
 
 // A host not yet configured reads the name in its own script, so only a live one needs telling.
@@ -1007,7 +1054,7 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         for (unsigned i = 0; i < 6; i++) out[8 + i] = h->peer[5 - i];
         out[14] = h->disc_reason;
         out[15] = h->key_size;
-        out[16] = h->av.state;
+        out[16] = (uint8_t)(h->av.state | (h->av.dr & 0x0Fu) << 4);   // high nibble: delay reporting (pages/radio.def)
         for (unsigned i = 0; i < BT_L2_CHANS; i++) out[17] += h->ch[i].state == BT_CH_OPEN;
         const BtAvrcp *rc = &h->rc;   // the high bits of the channel count byte: AVRCP (pages/radio.def)
         out[17] |= (uint8_t)((rc->ch ? 0x10u : 0u) | (rc->reg & BT_RC_REG ? 0x20u : 0u) | (rc->flags & BT_RC_SET ? 0x40u : 0u) |

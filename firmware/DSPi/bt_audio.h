@@ -39,6 +39,10 @@ void bt_audio_bond_apply(RadioStoreRec *n);
 // Bonds forgotten (wireless.c, after the write): drops the link and the unwritten bond.
 void bt_audio_unpair(void);
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]);
+// RADIO.BT_REMOTE: an AVRCP pass-through press (BT_PT_*); 1 sent, 0 queue full, -1 no AVRCP channel.
+int bt_audio_remote(uint8_t action);
+#define BT_REMOTE_STATUS_LEN 8u
+void bt_audio_remote_status(uint8_t out[BT_REMOTE_STATUS_LEN]);   // layout in pages/radio.def
 
 // Bluetooth as the input source (main.c). Select claims INPUT_ARENA_WIRELESS for the playout;
 // deselect stops it, releases the arena and parks the clock trim.

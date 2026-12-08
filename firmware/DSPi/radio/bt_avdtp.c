@@ -1,7 +1,7 @@
 /*
  * bt_avdtp.c: AVDTP of the Bluetooth host (see bt_host.h): one SBC sink endpoint, stream signalling
- * as acceptor and, after a reconnect page, as initiator; media packet statistics, and the frames
- * handed to playout (bt_play.c).
+ * as acceptor and, after a reconnect page, as initiator; delay reports; media packet statistics, and the
+ * frames handed to playout (bt_play.c).
  * Protocol: AVDTP 1.3 and A2DP 1.3; research_bluetooth.md 5 and 6.
  */
 #include "bt_host.h"
@@ -16,6 +16,7 @@ enum { E_BAD_ACP_SEID = 0x12, E_SEP_IN_USE = 0x13, E_UNSUPPORTED_CONFIG = 0x29, 
 #define SEID          1u
 #define CAT_TRANSPORT 0x01u
 #define CAT_CODEC     0x07u
+#define CAT_DELAY     0x08u
 #define RELOCK_US     5000000u
 #define LEAK_US       5000u      // the line rises 1 us and may fall 5 us per this long (200 and 1000 ppm)
 #define WIN_US        1000000u
@@ -24,7 +25,9 @@ enum { E_BAD_ACP_SEID = 0x12, E_SEP_IN_USE = 0x13, E_UNSUPPORTED_CONFIG = 0x29, 
 #define SEQ_GAP_US    500000u    // after this long without media, an out-of-window sequence starts afresh
 
 // 44.1 and 48 kHz only (A2DP makes both mandatory for a sink); the pipeline runs neither 16 nor 32 kHz.
-static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0x3F, 0xFF, 2, BT_SBC_MAX_BITPOOL };
+// Delay reporting last: Get Capabilities stops before it (AVDTP 1.3 keeps 1.3 categories to Get All).
+static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0x3F, 0xFF, 2, BT_SBC_MAX_BITPOOL, CAT_DELAY, 0 };
+#define CAPS_BASIC    (sizeof k_caps - 2u)
 static const uint16_t k_hyp_ms[BT_HYP] = { 20, 40, 60, 100, 150, 200, 300 };
 static const uint16_t k_gap_ms[BT_GAP_BINS - 1] = { 10, 20, 50, 100, 200 };
 
@@ -67,12 +70,15 @@ static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat)
     if (n < 2 || (d[0] >> 2) != SEID) return E_BAD_ACP_SEID;
     if (h->av.state != BT_AV_IDLE) return E_SEP_IN_USE;
     const uint8_t *sbc = NULL;
+    uint8_t dr = 0;
     for (uint16_t o = 2; o + 2u <= n; o = (uint16_t)(o + 2u + d[o + 1])) {
         if (o + 2u + d[o + 1] > n) return E_UNSUPPORTED_CONFIG;
         if (d[o] == CAT_CODEC) {
             *cat = CAT_CODEC;
             if (d[o + 1] != 6 || d[o + 2] != 0x00 || d[o + 3] != 0x00 || !sbc_ok(d + o + 4)) return E_UNSUPPORTED_CONFIG;
             sbc = d + o + 4;
+        } else if (d[o] == CAT_DELAY && !d[o + 1] && h->ops.delay_get) {
+            dr = BT_DR_ON;
         } else if (d[o] != CAT_TRANSPORT) {
             *cat = d[o];
             return E_UNSUPPORTED_CONFIG;
@@ -82,12 +88,20 @@ static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat)
     h->av.int_seid = (uint8_t)(d[1] >> 2);
     memcpy(h->av.sbc, sbc, 4);
     h->av.state = BT_AV_CONFIGURED;
+    h->av.dr = dr;   // the initial report goes after the accept, at the end of the packet (bt_host_rx)
+    h->av.dr_sent = 0;
     return 0;
 }
 
 // ---- initiator, after a reconnect page: Discover, Get Capabilities, Set Configuration, Open ----
 
 static const uint8_t k_ini_sig[4] = { SIG_DISCOVER, SIG_GET_CAPS, SIG_SET_CONFIG, SIG_OPEN };
+
+// CAPS arg 0 asks Get All Capabilities, to see delay reporting; arg 1 is the plain fallback for AVDTP 1.0 to 1.2.
+static uint8_t ini_sig(uint8_t v) {
+    uint8_t ph = BT_INI_PH(v);
+    return ph == BT_INI_CAPS && !(v & 1u) ? SIG_GET_ALL_CAPS : k_ini_sig[ph - BT_INI_DISCOVER];
+}
 
 static uint8_t low_bit(uint8_t v) { return (uint8_t)(v & -v); }
 
@@ -103,7 +117,7 @@ static bool sbc_pick(const uint8_t *c, uint8_t out[4]) {
 }
 
 bool bt_av_send(BtHost *h) {
-    uint8_t ph = BT_INI_PH(h->ini), d[12], n = 1;
+    uint8_t ph = BT_INI_PH(h->ini), d[14], n = 1;
     BtAvdtp *a = &h->av;
     d[0] = (uint8_t)(a->int_seid << 2);
     if (ph == BT_INI_DISCOVER) n = 0;
@@ -111,9 +125,11 @@ bool bt_av_send(BtHost *h) {
         const uint8_t c[10] = { SEID << 2, CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, a->sbc[0], a->sbc[1], a->sbc[2] };
         memcpy(d + 1, c, sizeof c);
         d[11] = a->sbc[3];
-        n = 12;
+        d[12] = CAT_DELAY;
+        d[13] = 0;
+        n = (h->ini & 1u) ? 14 : 12;   // arg 1: the phone offered delay reporting
     }
-    if (!put(h, ph, k_ini_sig[ph - BT_INI_DISCOVER], MSG_CMD, d, n)) return false;
+    if (!put(h, ph, ini_sig(h->ini), MSG_CMD, d, n)) return false;
     if (ph == BT_INI_SETCONF) a->state = BT_AV_CONFIGURED;   // ours from here: a phone's Set Configuration finds it in use
     return true;
 }
@@ -136,30 +152,44 @@ static uint8_t next_source(const uint8_t *d, uint16_t n, uint8_t after) {
     return best;
 }
 
-static const uint8_t *sbc_caps(const uint8_t *d, uint16_t n) {
+// The first capability of category cat, NULL when none.
+static const uint8_t *cap_find(const uint8_t *d, uint16_t n, uint8_t cat) {
     for (uint16_t o = 0; o + 2u <= n && o + 2u + d[o + 1] <= n; o = (uint16_t)(o + 2u + d[o + 1]))
-        if (d[o] == CAT_CODEC && d[o + 1] >= 6 && (d[o + 2] >> 4) == 0 && d[o + 3] == 0x00) return d + o + 4;
+        if (d[o] == cat) return d + o;
     return NULL;
 }
 
-// An answer to our command: the label is the phase, so anything else is stale.
-static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, bool ok, const uint8_t *d, uint16_t n) {
-    uint8_t ph = BT_INI_PH(h->ini);
-    if (ph < BT_INI_DISCOVER || ph > BT_INI_OPEN || !(h->ini & BT_INI_SENT) || label != ph || sig != k_ini_sig[ph - BT_INI_DISCOVER])
+static const uint8_t *sbc_caps(const uint8_t *d, uint16_t n) {
+    const uint8_t *c = cap_find(d, n, CAT_CODEC);
+    return c && c[1] >= 6 && (c[2] >> 4) == 0 && c[3] == 0x00 ? c + 4 : NULL;
+}
+
+// An answer to our command: the label is the phase, so anything else is stale. A General Reject of Get
+// All Capabilities may carry no signal identifier (AVDTP 1.0), so the label alone matches it.
+static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t type, const uint8_t *d, uint16_t n) {
+    uint8_t ph = BT_INI_PH(h->ini), v = h->ini;
+    bool all = ph == BT_INI_CAPS && !(v & 1u), ok = msg == MSG_ACCEPT && type == 0;
+    if (ph < BT_INI_DISCOVER || ph > BT_INI_OPEN || !(v & BT_INI_SENT) || label != ph ||
+        (sig != ini_sig(v) && !(all && msg == MSG_GEN_REJECT)))
         return;
     BtAvdtp *a = &h->av;
     const uint8_t *c;
     switch (ph) {
     case BT_INI_DISCOVER:
         if (!ok || !(a->int_seid = next_source(d, n, a->int_seid))) ini_end(h, sig);   // no SBC source to use
-        else bt_host_ini(h, BT_INI(BT_INI_CAPS, 0));
+        else bt_host_ini(h, BT_INI(BT_INI_CAPS, h->ops.delay_get ? 0 : 1));
         break;
     case BT_INI_CAPS:   // not SBC, or nothing in common: the next endpoint, found by discovering again
-        if (ok && (c = sbc_caps(d, n)) != NULL && sbc_pick(c, a->sbc)) bt_host_ini(h, BT_INI(BT_INI_SETCONF, 0));
+        if (ok && (c = sbc_caps(d, n)) != NULL && sbc_pick(c, a->sbc))
+            bt_host_ini(h, BT_INI(BT_INI_SETCONF, all && h->ops.delay_get && cap_find(d, n, CAT_DELAY) ? 1 : 0));
+        else if (all) bt_host_ini(h, BT_INI(BT_INI_CAPS, 1));   // retried as plain Get Capabilities
         else bt_host_ini(h, BT_INI(BT_INI_DISCOVER, 0));
         break;
     case BT_INI_SETCONF:
         if (ok) {
+            a->dr = (v & 1u) ? BT_DR_ON : 0;
+            a->dr_sent = 0;
+            bt_av_kick(h, h->now_us);   // the initial report goes before Open
             bt_host_ini(h, BT_INI(BT_INI_OPEN, 0));
         } else {
             a->state = BT_AV_IDLE;
@@ -181,7 +211,10 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     if (n < 2) return;
     uint8_t label = p[0] >> 4, type = (uint8_t)((p[0] >> 2) & 3u), msg = p[0] & 3u, sig = p[1] & 0x3Fu;
     if (msg != MSG_CMD) {
-        ini_rsp(h, label, sig, msg == MSG_ACCEPT && type == 0, p + 2, (uint16_t)(n - 2u));
+        if (label == BT_DR_LABEL && sig == SIG_DELAY_REPORT && (h->av.dr & BT_DR_SENT))
+            h->av.dr = (uint8_t)((h->av.dr & ~(BT_DR_ACK | BT_DR_NAK)) | (msg == MSG_ACCEPT ? BT_DR_ACK : BT_DR_NAK));
+        else
+            ini_rsp(h, label, sig, msg, type, p + 2, (uint16_t)(n - 2u));
         return;
     }
     h->n[BT_N_AV_SIGNALS]++;
@@ -206,7 +239,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     }
     case SIG_GET_CAPS:
     case SIG_GET_ALL_CAPS:
-        if (seid_ok) rsp(h, label, sig, MSG_ACCEPT, k_caps, sizeof k_caps);
+        if (seid_ok) rsp(h, label, sig, MSG_ACCEPT, k_caps, sig == SIG_GET_ALL_CAPS && h->ops.delay_get ? sizeof k_caps : CAPS_BASIC);
         else reject1(h, label, sig, 0, E_BAD_ACP_SEID, false);
         break;
     case SIG_SET_CONFIG:
@@ -216,10 +249,10 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         break;
     case SIG_GET_CONFIG:
         if (seid_ok && st != BT_AV_IDLE) {
-            uint8_t c[10];
+            uint8_t c[12] = { [10] = CAT_DELAY };
             memcpy(c, k_caps, 6);
             memcpy(c + 6, h->av.sbc, 4);
-            rsp(h, label, sig, MSG_ACCEPT, c, sizeof c);
+            rsp(h, label, sig, MSG_ACCEPT, c, (h->av.dr & BT_DR_ON) ? 12u : 10u);
         } else {
             reject1(h, label, sig, 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, false);
         }
@@ -268,7 +301,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         h->av.state = BT_AV_IDLE;
         rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
         break;
-    default:   // security control, delay report (not offered) and anything newer
+    default:   // security control, delay report (a source's signal) and anything newer
         rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
         break;
     }
@@ -424,6 +457,24 @@ void bt_av_closed(BtHost *h, uint8_t idx) {
 void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n) {
     if (h->av.sig == idx + 1u) signal(h, p, n);
     else if (h->av.media == idx + 1u) media(h, p, n);
+}
+
+void bt_av_kick(BtHost *h, uint32_t now_us) {
+    BtAvdtp *a = &h->av;
+    uint8_t t = (uint8_t)(now_us >> 20);
+    if (!(a->dr & BT_DR_ON) || a->state == BT_AV_IDLE || !h->ops.delay_get) return;
+    if ((a->dr & BT_DR_SENT) && (uint8_t)(t - a->dr_at) < BT_DR_GAP) return;   // before the call: ticks are frequent
+    uint16_t v = h->ops.delay_get(h->ops.ctx);
+    uint16_t move = v > a->dr_sent ? (uint16_t)(v - a->dr_sent) : (uint16_t)(a->dr_sent - v);
+    if ((a->dr & BT_DR_SENT) && move < BT_DR_STEP) {
+        a->dr_at = t;   // checked: the next look is a gap away
+        return;
+    }
+    const uint8_t d[3] = { (uint8_t)(a->int_seid << 2), (uint8_t)(v >> 8), (uint8_t)v };
+    if (!put(h, BT_DR_LABEL, SIG_DELAY_REPORT, MSG_CMD, d, 3)) return;
+    a->dr = (uint8_t)((a->dr & ~(BT_DR_ACK | BT_DR_NAK)) | BT_DR_SENT);
+    a->dr_sent = v;
+    a->dr_at = t;
 }
 
 void bt_av_reset(BtHost *h) { memset(&h->av, 0, sizeof h->av); }
