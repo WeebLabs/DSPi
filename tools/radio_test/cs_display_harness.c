@@ -1,0 +1,435 @@
+/*
+ * cs_display_harness.c: the real display driver (control_surfaces_display.c, included whole) against an
+ * emulated panel. The I2C bytes it sends are decoded into what the glass would show: HD44780 DDRAM behind a
+ * PCF8574, or SSD1306 pixels read back into glyphs. Fake Bluetooth now playing text and track times.
+ *
+ *   cs_display_harness           sample frames of the now playing pages (16x2, 20x4, 128x64)
+ *   cs_display_harness --check   assertions only: panel equals the driver's lines, rows step in phase
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "control_surfaces_display.c"
+
+// ---- Fake world --------------------------------------------------------------------------------------------
+
+static const char *g_np[3] = {"", "", ""};
+static uint8_t g_seq = 1;
+static uint32_t g_pos0 = CS_TEXT_UNKNOWN, g_len = CS_TEXT_UNKNOWN, g_t;   // g_t: harness ms
+
+const char *bt_audio_np_text(uint8_t f) { return f < 3 ? g_np[f] : ""; }
+uint8_t bt_audio_np_seq(void) { return g_seq; }
+uint8_t bt_audio_np_state(void) { return BT_AUDIO_NP_PLAYING; }
+void bt_audio_np_progress(uint32_t *pos, uint32_t *len) {
+    *pos = g_pos0 == CS_TEXT_UNKNOWN ? g_pos0 : g_pos0 + g_t;
+    *len = g_len;
+}
+
+// The firmware's Bluetooth rows of cs_noun_table, cut from control_surfaces_nouns.c by run.sh.
+#define CS_BOOL_RO  CS_ACT_BIT(CS_ACT_IND_EQUALS)
+#define CS_CONT_RO  (CS_ACT_BIT(CS_ACT_IND_ABOVE) | CS_ACT_BIT(CS_ACT_IND_LEVEL))
+#define CS_BT_ACTS  CS_ACT_BIT(CS_ACT_TRIGGER)
+#define CS_BT_RO    CS_BOOL_RO
+#define CS_BT_TEXT  CS_NDF_DISPLAY
+#define CS_BT_METER CS_CONT_RO
+#define Q8(x)  ((int16_t)((x) * 256 + ((x) >= 0 ? 0.5f : -0.5f)))
+const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
+#include "cs_bt_noun_rows.inc"
+};
+
+float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
+    (void)target, (void)index;
+    uint32_t pos, len;
+    bt_audio_np_progress(&pos, &len);
+    if (noun != CS_NOUN_BT_PROGRESS || pos == CS_TEXT_UNKNOWN || len == CS_TEXT_UNKNOWN) return 0.0f;
+    return (float)pos * 100.0f / (float)len;
+}
+bool cs_noun_span(uint8_t noun, float *lo, float *hi) {   // percent nouns only, as the BT rows need
+    const CsNounDesc *nd = &cs_noun_table[noun];
+    if (nd->kind != CS_KIND_CONTINUOUS || nd->unit != CS_UNIT_PERCENT) return false;
+    *lo = nd->min_q / 256.0f, *hi = nd->max_q / 256.0f;
+    return *hi > *lo;
+}
+bool cs_unit_is_log(uint8_t unit) { (void)unit; return false; }
+uint8_t cs_noun_validate_target_ch(uint8_t n, uint8_t c, uint8_t i) { (void)n, (void)c, (void)i; return 0; }
+uint8_t cs_validate_grouped_target(const CsBinding *b) { (void)b; return 1; }
+bool control_surfaces_busy(void) { return false; }
+const CsMacro *control_surfaces_get_macro(uint8_t i) { (void)i; return NULL; }
+const char *control_surfaces_get_name(uint8_t i) { (void)i; return ""; }
+const CsGroupConfig *control_surfaces_group_config(void) { static CsGroupConfig g; return &g; }
+void preset_get_cs_display(CsDisplayFlash *d) { memset(d, 0, sizeof *d); }
+uint8_t preset_get_name(uint8_t s, char *n) { (void)s, (void)n; return 1; }
+const char *preset_stored_device_name(void) { return ""; }
+const char *preset_stored_input_source_name(uint8_t s) { (void)s; return ""; }
+void gpio_set_function(unsigned g, int f) { (void)g, (void)f; }
+void gpio_pull_up(unsigned g) { (void)g; }
+
+// ---- I2C capture and panel emulation -----------------------------------------------------------------------
+
+#define NO_WORD 0xFFFFFFFFu
+static i2c_hw_t g_hw = {NO_WORD, 0, 0, 0, 0};
+static struct i2c_inst { int n; } g_i2c0, g_i2c1;
+i2c_inst_t *const i2c0 = &g_i2c0, *const i2c1 = &g_i2c1;
+i2c_hw_t *i2c_get_hw(i2c_inst_t *i) { (void)i; return &g_hw; }
+unsigned i2c_init(i2c_inst_t *i, unsigned b) { (void)i; return b; }
+void i2c_deinit(i2c_inst_t *i) { (void)i; }
+
+static uint8_t g_ddram[128], g_ac;   // HD44780
+static bool g_mode8 = true, g_half, g_cgram;
+static uint8_t g_hi, g_prev = 0;
+static uint8_t g_fb[8][132], g_page, g_col;   // SSD1306 / SH1106
+static int g_ox_state;                        // 0 control byte next, 1 command, 2 command argument, 3 data
+
+static void hd_byte(uint8_t b, bool rs) {
+    if (!rs) {
+        if (b & 0x80) g_ac = b & 0x7F, g_cgram = false;
+        else if (b & 0x40) g_cgram = true;
+        else if (b == 0x01) memset(g_ddram, ' ', sizeof g_ddram), g_ac = 0;
+        return;
+    }
+    if (!g_cgram) g_ddram[g_ac++ & 0x7F] = b;
+}
+
+static void panel_word(uint32_t w) {
+    const DispModelDesc *m = &s_models[s_model];
+    uint8_t b = (uint8_t)w;
+    if (m->pcf) {
+        if ((g_prev & PCF_EN) && !(b & PCF_EN)) {   // the falling enable latches a nibble
+            uint8_t nib = b >> 4;
+            bool rs = b & PCF_RS;
+            if (g_mode8) {
+                if (nib == 0x2) g_mode8 = false;
+            } else if (!g_half) {
+                g_hi = nib, g_half = true;
+            } else {
+                g_half = false;
+                hd_byte((uint8_t)(g_hi << 4 | nib), rs);
+            }
+        }
+        g_prev = b;
+        return;
+    }
+    // Graphic: a transaction is a control byte, then command bytes or data bytes; STOP ends it.
+    static uint8_t cmd;
+    if (g_ox_state == 0) g_ox_state = b == 0x40 ? 3 : 1;
+    else if (g_ox_state == 3) {
+        if (g_col < 132) g_fb[g_page][g_col++] = b;
+    } else if (g_ox_state == 1) {
+        cmd = b;
+        if ((b & 0xF0) == 0xB0) g_page = b & 7;
+        else if (b < 0x10) g_col = (uint8_t)((g_col & 0xF0) | b);
+        else if (b < 0x20) g_col = (uint8_t)((g_col & 0x0F) | (b & 0x0F) << 4);
+    }
+    (void)cmd;
+    if (w & TXW_STOP) g_ox_state = 0;
+}
+
+static void capture(void) {
+    if (g_hw.data_cmd != NO_WORD) panel_word(g_hw.data_cmd);
+    g_hw.data_cmd = NO_WORD;
+}
+size_t i2c_get_write_available(i2c_inst_t *i) {
+    (void)i;
+    capture();   // the word written since the last call
+    return 16;
+}
+
+static void tick(void) {
+    cs_display_tick();
+    capture();
+    g_t++;
+}
+
+// Glyph of 5 font columns, or '\0' when none matches.
+static char glyph(const uint8_t c[5]) {
+    for (int k = 0; k < 95; k++)
+        if (!memcmp(s_font[k], c, 5)) return (char)(32 + k);
+    return 0;
+}
+
+// Text row r of the panel as the glass shows it; bar cells print as '#' (full) or 1-4 (partial fifths).
+static void panel_row(uint8_t r, char *out, char *inv) {
+    const DispModelDesc *m = &s_models[s_model];
+    memset(inv, ' ', 22);
+    if (!m->graphic) {
+        for (uint8_t c = 0; c < m->cols; c++) {
+            uint8_t ch = g_ddram[(s_hd_rows[r] + c) & 0x7F];
+            out[c] = ch == DISP_BAR_SUBCOL ? '#' : ch >= 1 && ch < DISP_BAR_SUBCOL ? (char)('0' + ch) : (char)ch;
+        }
+        out[m->cols] = 0;
+        return;
+    }
+    uint8_t off = m->graphic == 2 ? 2 : 0;
+    bool large = s_view_large && (r == m->value_row || r == m->value_row + 1u);
+    uint8_t pitch = large ? 10 : 6, n = large ? DISP_LARGE_COLS : DISP_MAX_COLS;
+    if (large && r == m->value_row + 1u) { out[0] = 0; inv[0] = 0; return; }   // printed with its top half
+    for (uint8_t c = 0; c < n; c++) {
+        uint8_t g[5];
+        bool hl = false;
+        for (uint8_t x = 0; x < 5; x++) {
+            uint8_t px = (uint8_t)(c * pitch + (large ? 2 * x : x));
+            bool h = (r == m->value_row || (large && r == m->value_row + 1u)) && px < s_bar_px;   // the inverted run
+            hl |= h;
+            if (large) {
+                uint8_t t = g_fb[r][px + off], b = g_fb[r + 1][px + off];
+                if (h) t = (uint8_t)~t, b = (uint8_t)~b;
+                uint8_t v = 0;
+                for (int k = 0; k < 4; k++) v |= (uint8_t)(((t >> (2 * k)) & 1) << k | ((b >> (2 * k)) & 1) << (k + 4));
+                g[x] = v;
+            } else {
+                g[x] = h ? (uint8_t)~g_fb[r][px + off] : g_fb[r][px + off];
+            }
+        }
+        char ch = glyph(g);
+        out[c] = ch ? ch : '%';
+        inv[c] = hl ? '=' : ' ';
+    }
+    out[n] = 0;
+    inv[n] = 0;
+}
+
+static void show(const char *title) {
+    const DispModelDesc *m = &s_models[s_model];
+    uint8_t w = m->graphic ? DISP_MAX_COLS : m->cols;
+    printf("  %s\n  +", title);
+    for (uint8_t i = 0; i < w; i++) putchar('-');
+    printf("+\n");
+    for (uint8_t r = 0; r < m->rows; r++) {
+        char row[24], inv[24];
+        panel_row(r, row, inv);
+        if (m->graphic && s_view_large && r == m->value_row + 1u) continue;
+        bool big = m->graphic && s_view_large && r == m->value_row;
+        printf("  |%-*s|%s\n", w, row, big ? "  (large, 2 pages)" : "");
+        if (m->graphic && strchr(inv, '=')) printf("  |%-*s|  (inverted bar run)\n", w, inv);
+    }
+    printf("  +");
+    for (uint8_t i = 0; i < w; i++) putchar('-');
+    printf("+\n");
+}
+
+// ---- Scenarios --------------------------------------------------------------------------------------------
+
+static void setup(uint8_t model, uint8_t noun, uint8_t pflags, uint8_t cflags) {
+    cs_display_detach();
+    cs_display_reset();
+    memset(g_ddram, ' ', sizeof g_ddram);
+    memset(g_fb, 0, sizeof g_fb);
+    g_mode8 = true, g_half = false, g_prev = 0, g_ox_state = 0;
+    CsDisplayPage p = {noun, 0, 0, (uint8_t)(CS_DPAGE_ACTIVE | pflags)};
+    uint8_t st = control_surfaces_apply_display_page(0, &p);
+    if (st) { printf("page %u flags 0x%02x refused: status %u\n", noun, pflags, st); exit(1); }
+    CsBinding b;
+    memset(&b, 0, sizeof b);
+    b.index = model;
+    b.gpio[0] = 4, b.gpio[1] = 5;
+    cs_display_attach(&b);
+    CsDisplayCfg c = {CS_DMODE_FIXED, 0, 30, 20, 0, cflags, 100, {0, 0}};
+    control_surfaces_apply_display_cfg(&c);
+    g_t = 0;
+    while (s_state != DSTATE_LIVE) tick();
+    for (int i = 0; i < 200; i++) tick();   // the first render on the glass
+    g_t = 0;
+    s_txt_key = 0;   // the scroll clock starts with the harness clock
+    s_render_now = true;
+    tick();
+    g_t = 0;
+}
+
+static void track(const char *t, const char *a, const char *al, uint32_t pos, uint32_t len) {
+    g_np[0] = t, g_np[1] = a, g_np[2] = al;
+    g_seq++;
+    g_pos0 = pos, g_len = len;
+}
+
+static void run_to(uint32_t ms) { while (g_t < ms) tick(); }
+
+// A page brought up on a track already playing, so no track change pop covers the first frames.
+static void page(uint8_t model, uint8_t noun, uint8_t pflags, uint8_t cflags, const char *t, const char *a,
+                 const char *al, uint32_t pos, uint32_t len) {
+    track(t, a, al, pos, len);
+    setup(model, noun, pflags, cflags);
+}
+
+static void frames(const char *what, const uint32_t *at, int n) {
+    printf("\n%s\n", what);
+    for (int i = 0; i < n; i++) {
+        char t[48];
+        run_to(at[i]);
+        snprintf(t, sizeof t, "t = %u.%03u s", at[i] / 1000, at[i] % 1000);
+        show(t);
+    }
+}
+
+static const char *k_model_name[] = {"", "16x2 LCD (HD44780 + PCF8574)", "20x4 LCD (HD44780 + PCF8574)", "", "", "",
+                                     "128x64 OLED (SSD1306)"};
+
+#define QUEEN "Bohemian Rhapsody (Remastered 2011)", "Queen", "A Night at the Opera (2011 Remaster)"
+
+static void samples(void) {
+    static const uint32_t t92[] = {0, 1990, 2050, 2400, 4100, 9000};
+    static const uint32_t t93[] = {0, 1990, 2050, 5000, 9000, 12800};
+    const uint8_t models[] = {CS_DISP_MODEL_LCD1602, CS_DISP_MODEL_LCD2004, CS_DISP_MODEL_SSD1306_128X64};
+    char what[160];
+    for (unsigned k = 0; k < 3; k++) {
+        for (int bar = 0; bar < 2; bar++) {
+            page(models[k], CS_NOUN_BT_NOW_PLAYING, bar ? CS_DPAGE_BAR : 0, 0, QUEEN, 83000, 355000);
+            snprintf(what, sizeof what, "== 92 Now Playing, %s, %s", k_model_name[models[k]], bar ? "bar" : "no bar");
+            frames(what, t92, 6);
+        }
+    }
+    page(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_LARGE | CS_DPAGE_BAR, 0, QUEEN, 83000, 355000);
+    frames("== 92 Now Playing, 128x64 OLED, LARGE and bar", t92, 2);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR, 0, "Echoes", "Pink Floyd", "Meddle",
+         3600000 - 1500, 3700000);
+    frames("== 92, 16x2, bar: an hour-long track (hours from the start, so the line keeps its shape)",
+           (const uint32_t[]){0, 2500}, 2);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR, 0, QUEEN, 83000, 355000);
+    cs_display_set_edit(true);
+    frames("== 92, 16x2, bar, edit armed (read-only lock marker)", (const uint32_t[]){100}, 1);
+    page(CS_DISP_MODEL_LCD2004, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR, 0, QUEEN, 83000, 355000);
+    cs_display_set_edit(true);
+    frames("== 92, 20x4, bar, edit armed", (const uint32_t[]){100}, 1);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_NOW_PLAYING, 0, 0, "", "", "", CS_TEXT_UNKNOWN, CS_TEXT_UNKNOWN);
+    frames("== 92, 16x2, no phone", (const uint32_t[]){0}, 1);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_NOW_PLAYING, 0, 0, "", "Daft Punk", "", 5000, CS_TEXT_UNKNOWN);
+    frames("== 92, 16x2, artist only, no track length", (const uint32_t[]){0}, 1);
+
+    for (unsigned k = 0; k < 3; k++) {
+        bool oled = models[k] == CS_DISP_MODEL_SSD1306_128X64;
+        page(models[k], CS_NOUN_BT_TRACK, oled ? CS_DPAGE_LARGE : 0, 0, QUEEN, 0, 355000);
+        snprintf(what, sizeof what, "== 93 BT Track, %s%s: both lines scroll in phase", k_model_name[models[k]],
+                 oled ? ", LARGE" : "");
+        frames(what, t93, 6);
+    }
+    page(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_TRACK, 0, 0, QUEEN, 0, 355000);
+    frames("== 93 BT Track, 128x64 OLED, small font", (const uint32_t[]){0, 5000}, 2);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TRACK, 0, 0, "Get Lucky", "Daft Punk", "Get Lucky - Single", 0, 248000);
+    frames("== 93, 16x2, a single (the album repeats the title, dropped)", (const uint32_t[]){0}, 1);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TRACK, 0, 0, "", "Daft Punk", "Random Access Memories", 0, 248000);
+    frames("== 93, 16x2, no title (the label stands in)", (const uint32_t[]){0}, 1);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TRACK, 0, 0, "", "", "", 0, 248000);
+    frames("== 93, 16x2, nothing", (const uint32_t[]){0}, 1);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TRACK, 0,
+         CS_DALIGN_CENTRE << CS_DCFG_LABEL_ALIGN_SHIFT | CS_DALIGN_CENTRE << CS_DCFG_VALUE_ALIGN_SHIFT, "Hey Jude",
+         "The Beatles", "", 0, 248000);
+    cs_display_set_edit(true);
+    frames("== 93, 16x2, both lines centred, edit armed", (const uint32_t[]){100}, 1);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TRACK, 0, CS_DALIGN_RIGHT << CS_DCFG_VALUE_ALIGN_SHIFT, QUEEN, 0, 248000);
+    cs_display_set_edit(true);
+    frames("== 93, 16x2, value right-aligned, edit armed, long text", (const uint32_t[]){100, 2500}, 2);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TITLE, 0, 0, QUEEN, 0, 248000);
+    frames("== 87 BT Title, 16x2 (unchanged)", (const uint32_t[]){0, 2000, 8400}, 3);
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_PLAYING, 0, 0, QUEEN, 0, 248000);
+    CsDisplayPage q = {CS_NOUN_BT_TRACK, 0, 0, CS_DPAGE_ACTIVE};
+    control_surfaces_apply_display_page(1, &q);
+    track("Don't Stop Me Now", "Queen", "Jazz", 0, 209000);
+    frames("== a new track pops the 93 page over the BT Playing page (2 s hold)", (const uint32_t[]){50, 300, 2500}, 3);
+}
+
+// ---- Checks -------------------------------------------------------------------------------------------------
+
+static int g_fail, g_checks;
+static void check(bool ok, const char *fmt, ...) {
+    g_checks++;
+    if (ok) return;
+    va_list ap;
+    va_start(ap, fmt);
+    printf("FAIL: ");
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+    g_fail++;
+}
+
+// Whenever no row is pending, the glass equals the driver's lines; over a long run no row stays pending for
+// long and both rows of a two-line page change together.
+static void check_run(uint8_t model, uint8_t noun, uint8_t pflags, const char *t, const char *a, const char *al) {
+    setup(model, noun, pflags, 0);
+    track(t, a, al, 0, 600000);
+    const DispModelDesc *m = &s_models[model];
+    char last[8][24] = {{0}};
+    uint32_t settled = 0, changes = 0, both = 0, run = 0, worst_run = 0;
+    for (uint32_t ms = 0; ms < 120000; ms++) {
+        tick();
+        if (s_dirty || s_row_cur != 0xFF) {
+            run++;
+            continue;
+        }
+        if (run > worst_run) worst_run = run;
+        run = 0;
+        settled++;
+        char row[24], inv[24];
+        int changed = 0;
+        for (uint8_t r = 0; r < m->rows; r++) {
+            panel_row(r, row, inv);
+            if (strcmp(row, last[r])) changed |= 1 << r, strcpy(last[r], row);
+        }
+        bool lab = changed & (1 << m->label_row), val = changed & (1 << m->value_row);
+        if (lab || val) {
+            changes++;
+            both += lab && val;
+        }
+        // The glass shows the driver's lines.
+        if (!m->graphic) {
+            panel_row(m->label_row, row, inv);
+            check(!strncmp(row, s_label_out, m->cols) || (int)strlen(s_label_out) < m->cols,
+                  "model %u noun %u at %u ms: label row \"%s\" vs \"%s\"", model, noun, ms, row, s_label_out);
+        }
+    }
+    check(settled > 100000, "model %u noun %u: the rows settle (%u of 120000 ms idle)", model, noun, settled);
+    check(changes > 100, "model %u noun %u: the text moves (%u changes)", model, noun, changes);
+    if (noun == CS_NOUN_BT_TRACK) check(both > changes / 3, "model %u: both rows step together (%u of %u)", model, both, changes);
+    check(worst_run < 50, "model %u noun %u: the longest busy stretch is %u ms", model, noun, worst_run);
+    printf("  model %u noun %u flags 0x%02x: %u visible changes, %u with both rows; rows pending %u of 120000 ms, "
+           "at most %u ms in a row (the FIFO drains at once: no bus timing)\n", model, noun, pflags, changes, both,
+           120000 - settled, worst_run);
+}
+
+static void checks(void) {
+    const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
+    const char *al = "A Night at the Opera (2011 Remaster) longer";
+    check_run(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TRACK, 0, t, a, al);
+    check_run(CS_DISP_MODEL_LCD2004, CS_NOUN_BT_TRACK, 0, t, a, al);
+    check_run(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_TRACK, CS_DPAGE_LARGE, t, a, al);
+    check_run(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR, t, a, al);
+    check_run(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR | CS_DPAGE_LARGE, t, a, al);
+    // A bar on a text page without one is refused; the now playing page takes it.
+    CsDisplayPage p = {CS_NOUN_BT_TRACK, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "93 with a bar: refused");
+    p.noun = CS_NOUN_BT_TITLE;
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "87 with a bar: refused");
+    p.noun = CS_NOUN_BT_NOW_PLAYING;
+    check(control_surfaces_apply_display_page(1, &p) == 0, "92 with a bar: taken");
+    // The pop picks 93, then 92, then 87, wherever configured.
+    static const struct { uint8_t pages[3]; uint8_t want; } pops[] = {
+        {{CS_NOUN_BT_TITLE, CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_TRACK}, CS_NOUN_BT_TRACK},
+        {{CS_NOUN_BT_TITLE, CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_PROGRESS}, CS_NOUN_BT_NOW_PLAYING},
+        {{CS_NOUN_BT_TITLE, CS_NOUN_BT_ARTIST, CS_NOUN_BT_PROGRESS}, CS_NOUN_BT_TITLE},
+    };
+    for (unsigned i = 0; i < sizeof pops / sizeof pops[0]; i++) {
+        setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_PLAYING, 0, 0);
+        for (uint8_t k = 0; k < 3; k++) {
+            CsDisplayPage q = {pops[i].pages[k], 0, 0, CS_DPAGE_ACTIVE};
+            control_surfaces_apply_display_page((uint8_t)(k + 1), &q);
+        }
+        static const char *const titles[] = {"Song A", "Song B", "Song C"};
+        track(titles[i], "Band", "Album", 0, 200000);
+        run_to(300);
+        check(s_ov_active && s_ov_item.noun == pops[i].want, "pop %u: overlay %u, want %u", i, s_ov_item.noun, pops[i].want);
+        g_seq++;   // same title: no pop
+        s_ov_active = false;
+        run_to(600);
+        check(!s_ov_active, "pop %u: an unchanged title does not pop", i);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--check")) {
+        checks();
+        printf("cs_display_harness: %d checks, %d failed: %s\n", g_checks, g_fail, g_fail ? "FAIL" : "PASS");
+        return g_fail != 0;
+    }
+    samples();
+    return 0;
+}

@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -353,11 +353,13 @@ carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
 ### 5.3 Text pages (caps v24)
-*Last updated: 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
+*Last updated: 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
 
-A text noun (`CS_KIND_TEXT`) has no value, only a line of text. The only
-ones are `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), what the connected
-phone says it is playing, and they exist in radio builds only. Their action
+A text noun (`CS_KIND_TEXT`) has no value, only text. The only ones are
+`BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), one field of what the
+connected phone says it is playing on the value line, and the two-line pages
+`BT_NOW_PLAYING` (92) and `BT_TRACK` (93) ("Two-line pages" below). They exist
+in radio builds only. Their action
 mask is 0 and their `dflags` carry `CS_NDF_DISPLAY` (`0x02`), so a page may
 show them but no control, indicator, macro or CYCLE_ALL can use them. In a
 build without a radio `dflags` reads 0 and a page naming one is refused with
@@ -383,31 +385,119 @@ is folded before layout (`control_surfaces_text.c`, both tables in flash):
 **Placeholder.** Empty text (no phone, no AVRCP channel, a phone that sends
 no metadata, or an empty field) renders `--`.
 
-**Scroll.** Text wider than its value line scrolls left one column per step:
+**Two-line pages (92, 93).** These put the track on the label line in place
+of the noun label, so the panel shows two lines of track:
+
+| Noun | Label line | Value line |
+|---|---|---|
+| `BT_NOW_PLAYING` (92) | `Title - Artist` | the track times, exactly as `BT_PROGRESS` shows them |
+| `BT_TRACK` (93) | the title | `Artist - Album` |
+
+- A joined line skips an empty field with its separator, so there is never a
+  leading, trailing or doubled ` - `: a title alone reads as the title, an
+  artist alone as the artist. Each field is folded, then trimmed of leading
+  and trailing spaces, so a field of spaces or control characters is empty.
+- `BT_TRACK` drops the album when it repeats the title, compared after the
+  fold and without regard to case, alone or followed by ` - Single`. A single
+  is the commonest case (Spotify sends the title as the album, Apple Music
+  appends ` - Single`), and the title is already on the line above, so the
+  album would only spend columns. An album that merely contains the title
+  (`Song - EP`, `Song (Deluxe)`) is kept, and the artist is never compared
+  (`Weezer - Weezer` is real information).
+- Empty label line: the noun label stands in (`Now Playing`, `BT Track`).
+  Empty value line on 93: `--`. 92 always has its times (`--` with no
+  position).
+- Lengths: the longest joined line is 113 columns (63-byte title, ` - `,
+  47-byte artist); `BT_TRACK`'s value line is at most 97. Folding never
+  lengthens the text, so every length and offset fits `uint8_t` and the line
+  is built in one 114-byte buffer (`BT_AUDIO_NP_LINE_MAX`), on the stack only
+  while a render composes it.
+- The label line is always the small font and never carries the edit marker,
+  so it is `cols` wide (21 on a graphic panel); label alignment places a line
+  that fits. The value line follows the value rules: 12 columns for LARGE on a
+  graphic panel, less the marker room while edit is armed (a lock, `!`, since
+  both are read-only), value alignment for a line that fits.
+- 4-row character panels use rows 1 and 2 as for any page; graphic panels
+  put the label line on page row 0 and the value line on row 3 (rows 3-4 for
+  LARGE), or row 2 on a 128x32.
+- Level bar: `BT_NOW_PLAYING` takes `CS_DPAGE_BAR` and its bar is the track
+  progress, the value `BT_PROGRESS` feeds a bar (the display reads the bar of
+  92 from noun 91; `cs_noun_get()` is unchanged and still reads 0 for a text
+  noun). A 4-row panel draws it on row 3, a graphic panel as the inverted run
+  behind the times. On a 2-row panel the times merge into the label line as
+  for 91, tight form first, with 9 columns of the line reserved for the track
+  rather than 91's 5 for the label, but never fewer than 7 for the times (an
+  hour-long elapsed time): `Bohemian Rh 1:23` on 16 columns, since
+  `1:23/3:45` does not fit 7. The scrolling track window is whatever the times
+  leave, so it changes width (and restarts its scroll) only when the times
+  change their width. `BT_TRACK` and 87-89 have no span, so a page asking for
+  a bar on them is refused with `CS_STATUS_INVALID_PAGE`, at the wire and at
+  boot, as before.
+- The host-change poll skips read-only nouns, so a ticking position never pops
+  92 or 93.
+
+**Scroll.** Text wider than its line scrolls left one column per step:
 the start is held 2 s, each step lasts 350 ms, the end is held 1.5 s, then
-the text jumps back to its start. The width is the line's columns (12 for a
+the text jumps back to its start. The same timeline serves every text line,
+the long joined ones included. The width is the line's columns (12 for a
 LARGE value on a graphic panel) less the edit marker room, so arming edit
 does not make scrolled text collide with a marker. The scroll restarts from
 the start whenever the text changes, the page or window width changes, or the
 text leaves the screen and comes back.
 
-The step is set by the slowest bus a display can sit on. A scroll step dirties
-one value line, which the driver rewrites whole:
+Both lines of a two-line page run on one clock: they hold, step and return
+together, timed by the line with the most to scroll, and a shorter line waits
+at its end until the longer has finished (`cs_text_scroll_span()`). A line
+that fits never moves. In phase was chosen over a clock per line because a
+step then costs one render and one movement for the eye, the bus carries the
+same bytes either way, and two lines stepping out of step look restless; the
+shorter line simply rests on its end. The value line of 92 (the times) is not
+text and refreshes through the ordinary render without touching the clock.
+
+The step is set by the slowest bus a display can sit on and by the panel
+itself. A scroll step dirties one value line, which the driver rewrites whole:
 
 | Model | One step costs | Share of a 350 ms step |
 |---|---|---|
 | HD44780 behind a PCF8574, 100 kHz | address write (5 B) plus 4 B per column (1 + 4 x 16 = 65 B, or 81 B at 20 columns), 9 bits a byte: about 6.4 ms (16 columns), 7.7 ms (20) | about 2 % |
 | SSD1306 / SH1106, 400 kHz, LARGE value | two page rows of about 135 ring words each, drained at most 16 words per 1 ms tick: about 18 ms | about 5 % |
 
-So a step leaves the bus idle about 95 % of the time and every other row
-change still lands on time. A step never tears: the render that applies it
+A two-line page that steps both lines at once rewrites both:
+
+| Model | Both lines step | Share of a 350 ms step |
+|---|---|---|
+| HD44780 behind a PCF8574, 100 kHz | two rows of 70 B (16 columns) or 86 B (20): about 12.6 ms or 15.5 ms | about 4 % |
+| SSD1306 / SH1106, 400 kHz, small font | two page rows: about 17 ms | about 5 % |
+| SSD1306 / SH1106, 400 kHz, LARGE value (93) | the label page row and the two value page rows: about 26 ms | about 7.5 % |
+
+On 92 the label line steps alone (6.3-7.7 ms on the LCDs, about 8.5 ms on a
+graphic panel) and the times add one value rewrite a second.
+
+So a step leaves the bus idle about 92 % of the time even in the worst case
+and every other row change still lands on time. A step never tears: the render that applies it
 starts only when the previous row has gone out whole, and the step is due
 from the 1 ms tick rather than the 32-tick render decimation, so steps stay
-evenly spaced.
+evenly spaced. With two lines on one clock their step is due at the same
+tick, so one forced render covers both, and the second row goes out right
+after the first while no render may start (a render waits for the row in
+flight and only refreshes a row still queued), so neither tears nor starves.
+
+The step stays at 350 ms and the end still jumps back rather than wrapping.
+Faster would fit the bus (even 100 ms is about a quarter of it on the worst
+panel), but an HD44780's twisted-nematic glass takes a few hundred ms to
+settle, longer when cold, so faster steps smear rather than read faster. A
+wrap with a gap would shorten nothing that matters here: the longest line is
+113 columns, a 37 s round on 16 columns (2 + 96 x 0.35 + 1.5 s), against a
+track of several minutes, the title is at the start where the round begins,
+and the 1.5 s hold shows the artist (92) or album (93) at rest. Keeping one
+timeline also keeps 87-89 exactly as they were.
 
 **Track change pop.** When the title changes to a non-empty one, the overlay
-shows the `BT_TITLE` page for `overlay_hold`, but only when such a page is
-configured (untargeted, not grouped). `CS_DCFG_OVERLAY_ANY` does not
+shows the fullest now playing page configured for `overlay_hold`: the
+`BT_TRACK` page, else the `BT_NOW_PLAYING` page, else the `BT_TITLE` page, and
+only when such a page is configured (untargeted, not grouped). `BT_TRACK` comes
+first because at a new track it names the track most fully (title, artist and
+album), while 92 would show `0:00` beside the title and artist. `CS_DCFG_OVERLAY_ANY` does not
 synthesize one, since it covers items the user adjusts, not tracks. No pop
 happens while edit is armed (the overlay would become the edited item), for
 the title already playing when the display comes up, or when the text clears.
@@ -443,13 +533,28 @@ inverted run) only when its cell or pixel moves. No forced render, no full
 redraw, and the text scroll clock is untouched (it belongs to the text nouns
 alone). Rows never tear, since a render waits for the row in flight. The
 host-change poll skips read-only nouns, so a ticking position never pops the
-overlay; the `BT_TITLE` pop at a track change is unchanged.
+overlay; the pop at a track change is unchanged by it.
 
 **Cost.** Radio builds only: the fold and scroll module is about 0.8 KB of
 flash, 285 B of it the two tables, plus 14 B of statics in the display module
 (the scroll clock and the pop's last seen title). The folded text is a 64 B
 stack buffer during a render. The progress formatter adds about 0.6 KB of
 flash and no statics. Plain builds carry only the five noun rows and labels.
+The two-line pages (2026-12-08) add the join and the shared clock: about
+1 KB of flash and 4 B of statics (the second line's length, width and
+offset, and the shared span); the line buffer grows to 114 B and lives in its
+own out-of-line frame so it never adds to the render's formatting stack (the
+measured frame sizes are in `current_architecture.md`). Plain builds add only
+the two noun rows and labels.
+
+**Host harness.** `tools/radio_test/cs_display_harness.c` builds the real
+`control_surfaces_display.c` on the host against an emulated panel (HD44780
+DDRAM behind the PCF8574, SSD1306 pixels read back into glyphs) with fake
+now playing text. Run with no argument it prints frames of these pages on
+16x2, 20x4 and 128x64 panels; `run.sh` runs it with `--check`, which asserts
+the glass matches the driver's lines whenever the bus is idle, both lines of
+93 step together, a bar on 93 or 87 is refused while 92 takes one, and the
+pop's preference.
 
 ## 6. Driver architecture
 

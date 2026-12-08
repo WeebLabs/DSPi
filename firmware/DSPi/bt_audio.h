@@ -49,6 +49,7 @@ void bt_audio_now_playing(uint8_t out[BT_NOW_PLAYING_LEN]);       // RADIO.BT_NO
 // Now playing for the control surfaces. Text: 0 title, 1 artist, 2 album, UTF-8, "" when there is none.
 // The pointer stays valid; the text behind it changes when bt_audio_np_seq() moves.
 #define BT_AUDIO_NP_TEXT_MAX 64u   // the longest field with its NUL
+#define BT_AUDIO_NP_LINE_MAX 114u  // two fields joined by " - " (the title and the longer other), with the NUL
 enum { BT_AUDIO_NP_NONE = 0, BT_AUDIO_NP_STOPPED, BT_AUDIO_NP_PAUSED, BT_AUDIO_NP_PLAYING };
 const char *bt_audio_np_text(uint8_t field);
 uint8_t bt_audio_np_seq(void);

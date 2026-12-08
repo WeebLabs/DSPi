@@ -1,7 +1,8 @@
 /*
- * cs_text_test.c: the display's text fold (UTF-8 to the font's ASCII), the scroll timeline and the track
- * progress line (firmware/DSPi/control_surfaces_text.c). Optional argument: random fold rounds.
+ * cs_text_test.c: the display's text fold (UTF-8 to the font's ASCII), the joined track lines, the scroll
+ * timeline and the track progress line (firmware/DSPi/control_surfaces_text.c). Optional argument: fuzz rounds.
  */
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,172 @@ static void fold_fuzz(int rounds) {
     CHECK(bad == 0, "fold fuzz: %d of %d outputs printable, terminated, within cap", rounds - bad, rounds);
 }
 
+
+// The firmware's field caps with their NUL (radio/bt_host.h) and the joined line's (bt_audio.h).
+#define TITLE_CAP  64
+#define ARTIST_CAP 48
+#define LINE_CAP   114
+
+static void join_is(const char *a, const char *b, const char *dup, uint8_t cap, const char *want, int line) {
+    char out[256];
+    memset(out, 0x55, sizeof out);
+    uint8_t n = cs_text_join(a, b, dup, out, cap);
+    CHECK(n == strlen(want) && !strcmp(out, want) && out[cap] == 0x55, "line %d: join gave \"%s\" (%u), want \"%s\"",
+          line, out, n, want);
+}
+#define JOIN(a, b, dup, want) join_is(a, b, dup, LINE_CAP, want, __LINE__)
+
+static void join_tests(void) {
+    // Every combination of the two fields present and absent, with and without a dup to test against.
+    JOIN("Song", "Band", NULL, "Song - Band");
+    JOIN("Song", "", NULL, "Song");
+    JOIN("", "Band", NULL, "Band");
+    JOIN("", "", NULL, "");
+    JOIN(NULL, NULL, NULL, "");
+    JOIN("Song", NULL, NULL, "Song");
+    JOIN(NULL, "Band", NULL, "Band");
+    JOIN("Band", "Album", "Song", "Band - Album");
+    JOIN("Band", "", "Song", "Band");
+    JOIN("", "Album", "Song", "Album");
+    JOIN("", "", "Song", "");
+    JOIN("Band", "Album", "", "Band - Album");     // no title: nothing to repeat
+    JOIN("Band", "Album", NULL, "Band - Album");
+    // A single's album repeats the title: dropped, also with Apple's " - Single", in any case and padding.
+    JOIN("Band", "Song", "Song", "Band");
+    JOIN("Band", "SONG", "song", "Band");
+    JOIN("Band", "  Song ", " Song", "Band");
+    JOIN("Band", "Song - Single", "Song", "Band");
+    JOIN("Band", "song - SINGLE", "Song", "Band");
+    JOIN("", "Song - Single", "Song", "");
+    JOIN("", "Song", "Song", "");
+    JOIN("Band", "Song - EP", "Song", "Band - Song - EP");          // an EP holds more than the title
+    JOIN("Band", "Song - Singles", "Song", "Band - Song - Singles");
+    JOIN("Band", "Song - Sin", "Song", "Band - Song - Sin");          // a part of the suffix is not it
+    JOIN("Band", "Song -", "Song", "Band - Song -");
+    JOIN("Band", "Song  - Single", "Song", "Band - Song  - Single");  // nor with the spacing changed
+    JOIN("Band", "Song (Deluxe)", "Song", "Band - Song (Deluxe)");
+    JOIN("Band", "Son", "Song", "Band - Son");
+    JOIN("Band", "Songs", "Song", "Band - Songs");
+    JOIN("Band", "Song", "Songs", "Band - Song");
+    JOIN("Band", " - Single", "", "Band - - Single");               // an empty title repeats nothing
+    JOIN("Weezer", "Weezer", "Buddy Holly", "Weezer - Weezer");     // only the title counts, not the artist
+    JOIN("Beyonc\xC3\xA9", "D\xC3\xA9j\xC3\xA0 Vu", "DEJA VU", "Beyonce");   // compared after the fold
+    // Fields are folded and trimmed; a field of spaces or controls is empty.
+    JOIN("  Song  ", "\tBand\n", NULL, "Song - Band");
+    JOIN("   ", "Band", NULL, "Band");
+    JOIN("Song", " \t ", NULL, "Song");
+    JOIN("\xE2\x80\x8B", "Band", NULL, "Band");                     // a zero-width space alone
+    JOIN("Mot\xC3\xB6rhead \xE2\x80\x94 Live", "Lemmy\xE2\x80\xA6", NULL, "Motorhead - Live - Lemmy...");
+    JOIN("\xF0\x9F\x8E\xB5", "Band", NULL, "? - Band");
+    // Cut short by the cap, never past it: a lone separator is never left behind.
+    join_is("Song", "Band", NULL, 5, "Song", __LINE__);
+    join_is("Song", "Band", NULL, 8, "Song", __LINE__);
+    join_is("Song", "Band", NULL, 9, "Song - B", __LINE__);
+    join_is("Song", "Band", NULL, 1, "", __LINE__);
+    join_is("", "Band", NULL, 3, "Ba", __LINE__);
+    char z = 'Z';
+    CHECK(cs_text_join("a", "b", NULL, &z, 0) == 0 && z == 'Z', "cap 0: nothing written");
+
+    // The longest fields: 63 + 3 + 47 = 113 columns, inside the firmware's line buffer with room for the NUL.
+    char t[TITLE_CAP], a[ARTIST_CAP], out[LINE_CAP + 8];
+    memset(t, 'T', sizeof t - 1);
+    t[sizeof t - 1] = 0;
+    memset(a, 'A', sizeof a - 1);
+    a[sizeof a - 1] = 0;
+    memset(out, 0x55, sizeof out);
+    uint8_t n = cs_text_join(t, a, NULL, out, LINE_CAP);
+    CHECK(n == 113 && out[113] == 0 && out[63] == ' ' && out[64] == '-' && out[66] == 'A' && (uint8_t)out[114] == 0x55,
+          "title 63 and artist 47: %u columns", n);
+    n = cs_text_join(a, a, t, out, LINE_CAP);
+    CHECK(n == 97 && out[97] == 0, "artist 47 and album 47: %u columns", n);
+}
+
+// The join as specified, from strings already folded: trim each, drop empties, drop b repeating dup.
+static void ref_trim(char *s) {
+    size_t i = 0, n = strlen(s);
+    while (i < n && s[i] == ' ') i++;
+    while (n > i && s[n - 1] == ' ') n--;
+    memmove(s, s + i, n - i);
+    s[n - i] = 0;
+}
+
+static bool ref_same(const char *b, const char *d) {
+    size_t nb = strlen(b), nd = strlen(d);
+    if (!nd || nb < nd) return false;
+    for (size_t i = 0; i < nd; i++)
+        if (tolower((unsigned char)b[i]) != tolower((unsigned char)d[i])) return false;
+    if (nb == nd) return true;
+    if (nb != nd + 9) return false;
+    for (size_t i = 0; i < 9; i++)
+        if (tolower((unsigned char)b[nd + i]) != " - single"[i]) return false;
+    return true;
+}
+
+static uint32_t g_jrng = 99;
+static int jrnd(int m) {
+    g_jrng = g_jrng * 1103515245u + 12345u;
+    return (int)((g_jrng >> 8) % (uint32_t)m);
+}
+
+static void rand_field(char *f, int cap, const char *like) {
+    int n = jrnd(4) == 0 ? 0 : jrnd(cap);
+    if (like && jrnd(3) == 0) {   // often a near copy, so the repeat rule is exercised
+        snprintf(f, (size_t)cap, jrnd(2) ? "%s" : " %s - single ", like);
+        for (char *c = f; *c; c++)
+            if (jrnd(4) == 0) *c = (char)toupper((unsigned char)*c);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        int k = jrnd(6);
+        f[i] = (char)(k == 0 ? ' ' : k == 1 ? 0x80 + jrnd(64) : k == 2 ? 0xC2 + jrnd(30) : k == 3 ? '-' : 'a' + jrnd(26));
+    }
+    f[n] = 0;
+}
+
+static void join_fuzz(int rounds) {
+    int bad = 0;
+    for (int r = 0; r < rounds; r++) {
+        char t[TITLE_CAP], a[ARTIST_CAP], b[ARTIST_CAP];
+        rand_field(t, TITLE_CAP, NULL);
+        rand_field(a, ARTIST_CAP, NULL);
+        rand_field(b, ARTIST_CAP, t);
+        // Reference from each field folded alone (the fold itself is tested above).
+        char ft[TITLE_CAP], fa[ARTIST_CAP], fb[ARTIST_CAP], want[LINE_CAP * 2], got[LINE_CAP + 8];
+        cs_text_fold(t, ft, sizeof ft);
+        cs_text_fold(a, fa, sizeof fa);
+        cs_text_fold(b, fb, sizeof fb);
+        ref_trim(ft), ref_trim(fa), ref_trim(fb);
+        bool dup = r & 1;
+        if (dup && ref_same(fb, ft)) fb[0] = 0;
+        snprintf(want, sizeof want, "%s%s%s", fa, fa[0] && fb[0] ? " - " : "", fb);
+        memset(got, 0x55, sizeof got);
+        uint8_t n = cs_text_join(a, b, dup ? t : NULL, got, LINE_CAP);
+        bool ok = n == strlen(want) && !strcmp(got, want) && (uint8_t)got[LINE_CAP] == 0x55;
+        for (uint8_t i = 0; i < n; i++) ok &= got[i] >= 32 && got[i] <= 126;
+        ok &= !n || (got[0] != ' ' && got[n - 1] != ' ');
+        uint8_t cap1 = (uint8_t)(1 + jrnd(LINE_CAP));
+        memset(got, 0x55, sizeof got);
+        uint8_t n1 = cs_text_join(a, b, dup ? t : NULL, got, cap1);
+        ok &= n1 < cap1 && got[n1] == 0 && (uint8_t)got[cap1] == 0x55 && !strncmp(got, want, n1);
+        // The title on its own row (BT Track) and the title with the artist (Now Playing).
+        n = cs_text_join(t, a, NULL, got, LINE_CAP);
+        snprintf(want, sizeof want, "%s%s%s", ft, ft[0] && fa[0] ? " - " : "", fa);
+        ok &= n == strlen(want) && !strcmp(got, want) && n < LINE_CAP;
+        n = cs_text_join(t, NULL, NULL, got, TITLE_CAP);
+        ok &= n == strlen(ft) && !strcmp(got, ft);
+        // Any cap: within it, terminated, a prefix of the uncut line that never stops inside the separator.
+        uint8_t cap = (uint8_t)(1 + jrnd(LINE_CAP));
+        memset(got, 0x55, sizeof got);
+        n = cs_text_join(t, a, NULL, got, cap);
+        ok &= n < cap && got[n] == 0 && (uint8_t)got[cap] == 0x55 && !strncmp(got, want, n);
+        size_t lt = strlen(ft);
+        ok &= !(lt && fa[0] && n > lt && n <= lt + 3u);
+        bad += !ok;
+        if (!ok && bad < 4) printf("  join fuzz round %d: \"%s\" want \"%s\"\n", r, got, want);
+    }
+    CHECK(bad == 0, "join fuzz: %d of %d rounds as the reference", rounds - bad, rounds);
+}
+
 static void scroll_tests(void) {
     CHECK(cs_text_scroll(16, 16, 5000) == 0 && cs_text_scroll(3, 16, 9999) == 0 && cs_text_scroll(40, 0, 3000) == 0,
           "fits, or no room: never scrolls");
@@ -101,7 +268,7 @@ static void scroll_tests(void) {
     CHECK(cs_text_scroll(17, 16, 2000) == 1 && cs_text_scroll(17, 16, 3499) == 1 && cs_text_scroll(17, 16, 3500) == 0,
           "one step: shown from 2 s to 3.5 s");
     bool ok = true;
-    for (uint8_t len = 1; len < 64; len++) {
+    for (uint8_t len = 1; len < 120; len++) {
         for (uint8_t w = 1; w <= 21; w++) {
             uint8_t prev = 0;
             uint32_t period = len > w ? CS_TEXT_HOLD_MS + (len - w - 1u) * CS_TEXT_STEP_MS + CS_TEXT_END_MS : 1u;
@@ -115,6 +282,48 @@ static void scroll_tests(void) {
         }
     }
     CHECK(ok, "every length and width: one column at a time, never past the end, the end reached");
+}
+
+
+// Two rows on one clock (the two-line pages): they step at the same instants, the shorter waits at its end,
+// both are back at the start together. Every width a line can have, at the longest joined line (113).
+static void span_tests(void) {
+    bool ok = true;
+    int combos = 0;
+    for (uint8_t w0 = 1; w0 <= 21; w0++) {
+        for (uint8_t w1 = 1; w1 <= 21; w1++) {
+            uint8_t lens[][2] = { {113, 97}, {63, 97}, {113, 0}, {20, 21}, {17, 113}, {5, 5} };
+            for (unsigned c = 0; c < sizeof lens / sizeof lens[0]; c++) {
+                uint8_t l0 = lens[c][0], l1 = lens[c][1];
+                uint8_t o0 = l0 > w0 ? (uint8_t)(l0 - w0) : 0, o1 = l1 > w1 ? (uint8_t)(l1 - w1) : 0;
+                uint8_t span = o0 > o1 ? o0 : o1;
+                uint32_t period = span ? CS_TEXT_HOLD_MS + (span - 1u) * CS_TEXT_STEP_MS + CS_TEXT_END_MS : 1u;
+                uint8_t p0 = 0, p1 = 0;
+                for (uint32_t t = 0; t <= period; t += 25) {
+                    uint8_t a = cs_text_scroll_span(l0, w0, span, t), b = cs_text_scroll_span(l1, w1, span, t);
+                    ok &= a <= o0 && b <= o1;
+                    if (t < period) {
+                        ok &= a >= p0 && a <= p0 + 1u && b >= p1 && b <= p1 + 1u;
+                        // In phase: a row that has not reached its end moves exactly when the other does.
+                        if (a != p0 && p1 < o1) ok &= b != p1;
+                        if (b != p1 && p0 < o0) ok &= a != p0;
+                        // The longer row matches the single-row timeline exactly.
+                        if (o0 == span) ok &= a == cs_text_scroll(l0, w0, t);
+                        if (o1 == span) ok &= b == cs_text_scroll(l1, w1, t);
+                    }
+                    if (t + 25 > period - CS_TEXT_END_MS && t < period) ok &= a == o0 && b == o1;   // both at their end
+                    p0 = a, p1 = b;
+                }
+                ok &= cs_text_scroll_span(l0, w0, span, period) == 0 && cs_text_scroll_span(l1, w1, span, period) == 0;
+                combos++;
+            }
+        }
+    }
+    CHECK(ok, "two rows on one clock: %d width and length pairs in phase, each to its end, back together", combos);
+    CHECK(cs_text_scroll_span(113, 16, 0, 5000) == 0 && cs_text_scroll_span(113, 0, 97, 5000) == 0, "no span or no room");
+    // 113 columns through 16: 97 steps, 2 + 96 x 0.35 + 1.5 = 37.1 s round.
+    CHECK(cs_text_scroll(113, 16, 2000 + 95 * 350) == 96 && cs_text_scroll(113, 16, 2000 + 96 * 350) == 97 &&
+          cs_text_scroll(113, 16, 37099) == 97 && cs_text_scroll(113, 16, 37100) == 0, "113 in 16: a 37.1 s round");
 }
 
 static void prog_is(uint32_t pos, uint32_t len, uint8_t w, bool tight, const char *want, int line) {
@@ -166,7 +375,10 @@ static void progress_tests(void) {
 int main(int argc, char **argv) {
     fold_tests();
     fold_fuzz(argc > 1 ? atoi(argv[1]) : 200000);
+    join_tests();
+    join_fuzz(argc > 1 ? atoi(argv[1]) : 200000);
     scroll_tests();
+    span_tests();
     progress_tests();
     return test_summary("cs_text_test");
 }

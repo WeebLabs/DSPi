@@ -737,6 +737,8 @@ void bt_audio_now_playing(uint8_t out[BT_NOW_PLAYING_LEN]) {
 
 _Static_assert(BT_AUDIO_NP_TEXT_MAX == BT_NP_TITLE && BT_NP_TITLE >= BT_NP_ARTIST && BT_NP_TITLE >= BT_NP_ALBUM,
                "the longest now playing field");
+_Static_assert(BT_AUDIO_NP_LINE_MAX == BT_NP_TITLE + 3u + BT_NP_ARTIST - 1u && BT_NP_ARTIST >= BT_NP_ALBUM,
+               "the longest joined line");
 const char *bt_audio_np_text(uint8_t field) {
     if (!s_bt || field > 2) return "";
     const BtNowPlaying *np = &s_bt->host.np;

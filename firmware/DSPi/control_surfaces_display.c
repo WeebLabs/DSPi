@@ -606,7 +606,8 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_PREV] = "BT Prev",         [CS_NOUN_BT_PLAY_PAUSE] = "BT Toggle",
     [CS_NOUN_BT_TITLE] = "BT Title",       [CS_NOUN_BT_ARTIST] = "BT Artist",
     [CS_NOUN_BT_ALBUM] = "BT Album",       [CS_NOUN_BT_PLAYING] = "BT Playing",
-    [CS_NOUN_BT_PROGRESS] = "BT Progress",
+    [CS_NOUN_BT_PROGRESS] = "BT Progress", [CS_NOUN_BT_NOW_PLAYING] = "Now Playing",
+    [CS_NOUN_BT_TRACK] = "BT Track",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -944,10 +945,21 @@ static bool disp_bar_line(void) {
     return s_view_bar && s_models[s_model].bar_row != DISP_NO_BAR_ROW;
 }
 
+// The noun a page's bar plots: its own, except the now playing page, whose bar is the track progress.
+static uint8_t disp_bar_noun(uint8_t noun) {
+#ifdef DSPI_RADIO
+    if (noun == CS_NOUN_BT_NOW_PLAYING) return CS_NOUN_BT_PROGRESS;
+#endif
+    return noun;
+}
+
 // Fraction of the item's full range the live value sits at, 0..1; log-unit
 // nouns map logarithmically, as the IND_LEVEL meter LEDs do.  False when the
 // noun has no usable span or the read failed.
-static bool disp_bar_norm(const CsDisplayPage *p, float *out) {
+static bool disp_bar_norm(const CsDisplayPage *page, float *out) {
+    CsDisplayPage q = *page;
+    const CsDisplayPage *p = &q;
+    q.noun = disp_bar_noun(page->noun);
     float lo, hi;
     if (!cs_noun_span(p->noun, &lo, &hi)) return false;
     bool ok;
@@ -1000,29 +1012,72 @@ static void disp_bar_cells(char *out, uint8_t w, float norm) {
 }
 
 #ifdef DSPI_RADIO
-// Text pages (spec, "Text pages"): the scroll clock of the text on screen, and the track change pop.
-static uint32_t s_txt_key;   // noun, text change count and window of the scrolling text; 0 none shown
+// Text pages (spec, "Text pages"): one scroll clock for the text lines on screen, and the track change pop.
+static uint32_t s_txt_key;   // noun, text change count and both line widths of the text shown; 0 none shown
 static uint32_t s_txt_t0;    // s_ms when that text came on screen
-static uint8_t  s_txt_len, s_txt_w, s_txt_off;   // as last rendered; len 0 when no text is shown
+static uint8_t  s_txt_len[2], s_txt_w[2], s_txt_off[2];   // label and value line as last rendered; len 0 not text
+static uint8_t  s_txt_span;  // the widest overflow of the two: both lines step on its timeline
 static uint8_t  s_np_seq;    // now playing change count the pop last saw
 static uint16_t s_np_hash;   // and its title
 
-// The window of a text noun's folded text that is on screen now, or the placeholder.
-static void disp_text_value(uint8_t noun, char *out, uint8_t w) {
-    char full[BT_AUDIO_NP_TEXT_MAX];   // folding never lengthens the text
-    uint8_t len = cs_text_fold(bt_audio_np_text((uint8_t)(noun - CS_NOUN_BT_TITLE)), full, sizeof(full));
-    if (len == 0) { snprintf(out, (size_t)w + 1, "--"); return; }
-    uint32_t key = noun | (uint32_t)bt_audio_np_seq() << 8 | (uint32_t)w << 16;
+// Full text of line r (0 label, 1 value) of a text page; 0 where that line shows no text.
+static uint8_t disp_np_line(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+    const char *title = bt_audio_np_text(0), *artist = bt_audio_np_text(1);
+    if (noun == CS_NOUN_BT_NOW_PLAYING) return r ? 0u : cs_text_join(title, artist, NULL, out, cap);
+    if (noun == CS_NOUN_BT_TRACK)
+        return r ? cs_text_join(artist, bt_audio_np_text(2), title, out, cap) : cs_text_join(title, NULL, NULL, out, cap);
+    return r ? cs_text_fold(bt_audio_np_text((uint8_t)(noun - CS_NOUN_BT_TITLE)), out, cap) : 0u;
+}
+
+// A text page's lines as on screen now: lw and vw are the label and value widths, 0 where the line is not
+// text. An empty label keeps the noun label, an empty value reads "--". Out of line: the buffer stays off
+// the render's stack while it formats.
+static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label, uint8_t lw, char *value,
+                                                      uint8_t vw) {
+    char full[BT_AUDIO_NP_LINE_MAX];
+    char *const dst[2] = {label, value};
+    const uint8_t w[2] = {lw, vw};
+    uint8_t span = 0;
+    for (uint8_t r = 0; r < 2; r++) {
+        s_txt_len[r] = w[r] ? disp_np_line(noun, r, full, sizeof(full)) : 0u;
+        s_txt_w[r] = w[r];
+        if (s_txt_len[r] > w[r] && s_txt_len[r] - w[r] > span) span = (uint8_t)(s_txt_len[r] - w[r]);
+    }
+    uint32_t key = noun | (uint32_t)bt_audio_np_seq() << 8 | (uint32_t)lw << 16 | (uint32_t)vw << 24;
     if (key != s_txt_key) {
         s_txt_key = key;
         s_txt_t0 = s_ms;
     }
-    s_txt_len = len;
-    s_txt_w = w;
-    s_txt_off = cs_text_scroll(len, w, s_ms - s_txt_t0);
-    uint8_t k = (uint8_t)(len - s_txt_off < w ? len - s_txt_off : w);
-    memcpy(out, full + s_txt_off, k);
-    out[k] = '\0';
+    s_txt_span = span;
+    for (uint8_t r = 0; r < 2; r++) {
+        uint8_t len = s_txt_len[r];
+        s_txt_off[r] = 0;
+        if (!len) {
+            if (r && vw) memcpy(value, "--", 3);
+            continue;
+        }
+        disp_np_line(noun, r, full, sizeof(full));
+        uint8_t off = s_txt_off[r] = cs_text_scroll_span(len, w[r], span, s_ms - s_txt_t0);
+        uint8_t k = (uint8_t)(len - off < w[r] ? len - off : w[r]);
+        memcpy(dst[r], full + off, k);
+        dst[r][k] = '\0';
+    }
+}
+
+// A line's next scroll step is due.
+static bool disp_text_due(void) {
+    for (uint8_t r = 0; r < 2; r++)
+        if (s_txt_len[r] > s_txt_w[r] &&
+            cs_text_scroll_span(s_txt_len[r], s_txt_w[r], s_txt_span, s_ms - s_txt_t0) != s_txt_off[r])
+            return true;
+    return false;
+}
+
+// Label columns a merged 2-row line leaves beside a vw-column value (disp_render's merge, below).
+static uint8_t disp_merged_room(uint8_t w, uint8_t vw, char marker) {
+    if (vw > w) vw = w;
+    if (marker && w >= vw + 2u) return (uint8_t)(w - vw - 2u);
+    return (uint8_t)(vw < w ? w - vw - 1u : 0u);
 }
 
 static uint16_t disp_hash(const char *t) {
@@ -1046,7 +1101,7 @@ static void disp_render(void) {
     char bar[DISP_MAX_COLS + 1] = "";
     bool large = false, bar_on = false;
 #ifdef DSPI_RADIO
-    s_txt_len = 0;
+    s_txt_len[0] = s_txt_len[1] = 0;
 #endif
     float norm = 0.0f;
     char marker = 0;         // edit marker glyph, 0 while unarmed
@@ -1058,30 +1113,34 @@ static void disp_render(void) {
         // A read-only item shows a lock instead of the adjust chevron.
         if (s_edit)
             marker = disp_item_readonly(&cs_noun_table[it.noun]) ? '!' : '>';
-#ifdef DSPI_RADIO
-        // A text noun has no value: its text replaces the one formatted above.
-        if (cs_noun_table[it.noun].kind == CS_KIND_TEXT) {
-            uint8_t w = (large && m->graphic) ? DISP_LARGE_COLS : m->cols;
-            w = (uint8_t)(w - disp_marker_room(w, disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT),
-                                               marker));
-            disp_text_value(it.noun, value, w);
-        }
-        // Progress is a percent for the bar; its line shows the times. A merged line keeps the label 5 columns.
-        if (it.noun == CS_NOUN_BT_PROGRESS) {
-            bool tight = bar_on && m->bar_row == m->value_row;
-            uint8_t w = tight ? (uint8_t)(m->cols - 5) : (large && m->graphic) ? DISP_LARGE_COLS : m->cols;
-            w = (uint8_t)(w - (tight ? (marker ? 2 : 0)
-                                     : disp_marker_room(w, disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT),
-                                                        marker)));
-            uint32_t pos, len;
-            bt_audio_np_progress(&pos, &len);
-            cs_text_progress(pos, len, value, w, tight);
-        }
-#endif
         // A bar row on a 2-row panel costs the value its own line, so the
         // two share the label row: compact prefixes, value flush right.
         bool merged = bar_on && m->bar_row == m->value_row;
+#ifdef DSPI_RADIO
+        uint8_t vroom = (large && m->graphic) ? DISP_LARGE_COLS : m->cols;
+        vroom = (uint8_t)(vroom - disp_marker_room(vroom, disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT),
+                                                   marker));
+        // Times instead of a percent (91, and 92 under its track line). A merged line keeps the label 5 columns,
+        // the track 9 but never below the 7 of an hour-long elapsed time.
+        if (it.noun == CS_NOUN_BT_PROGRESS || it.noun == CS_NOUN_BT_NOW_PLAYING) {
+            uint8_t keep = it.noun == CS_NOUN_BT_PROGRESS ? 5u : 9u;
+            uint8_t w = merged ? (uint8_t)(m->cols - keep - (marker ? 2 : 0)) : vroom;
+            if (merged && keep == 9u && w < 7u) w = 7u;
+            uint32_t pos, len;
+            bt_audio_np_progress(&pos, &len);
+            cs_text_progress(pos, len, value, w, merged);
+        }
+#endif
         disp_format_label_ex(&it, label, sizeof(label), merged);
+#ifdef DSPI_RADIO
+        // A text noun has no value: its text replaces the one formatted above. 92 and 93 put the track on the
+        // label line too (merged only for 92, the one text page with a bar).
+        if (cs_noun_table[it.noun].kind == CS_KIND_TEXT) {
+            bool two = it.noun == CS_NOUN_BT_NOW_PLAYING || it.noun == CS_NOUN_BT_TRACK;
+            uint8_t lw = !two ? 0u : merged ? disp_merged_room(m->cols, (uint8_t)strlen(value), marker) : m->cols;
+            disp_text_lines(it.noun, label, lw, value, it.noun == CS_NOUN_BT_NOW_PLAYING ? 0u : vroom);
+        }
+#endif
         if (merged) {
             disp_tighten_value(value);
             uint8_t w = m->cols;
@@ -1149,7 +1208,7 @@ static void disp_render(void) {
         disp_dirty_line(DISP_LINE_BAR);
     }
 #ifdef DSPI_RADIO
-    if (s_txt_len == 0) s_txt_key = 0;   // text coming back on screen scrolls from its start
+    if (!s_txt_len[0] && !s_txt_len[1]) s_txt_key = 0;   // text coming back on screen scrolls from its start
 #endif
 }
 
@@ -1175,9 +1234,10 @@ static int disp_find_page(uint8_t noun, uint8_t target, uint8_t index, bool grou
 }
 
 #ifdef DSPI_RADIO
-// A new title pops its page, only where one is configured (OVERLAY_ANY covers adjustments, not tracks),
+// A new title pops the fullest now playing page configured (OVERLAY_ANY covers adjustments, not tracks),
 // and not while edit is armed: the overlay would take the edit's item.
 static void disp_np_poll(bool seed) {
+    static const uint8_t k_pages[] = {CS_NOUN_BT_TRACK, CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_TITLE};
     uint8_t q = bt_audio_np_seq();
     if (q == s_np_seq && !seed) return;
     s_np_seq = q;
@@ -1185,7 +1245,8 @@ static void disp_np_poll(bool seed) {
     uint16_t h = disp_hash(t);
     bool moved = h != s_np_hash;
     s_np_hash = h;
-    int pg = disp_find_page(CS_NOUN_BT_TITLE, 0, 0, false);
+    int pg = -1;
+    for (uint8_t i = 0; i < sizeof(k_pages) && pg < 0; i++) pg = disp_find_page(k_pages[i], 0, 0, false);
     if (!seed && moved && t[0] && !s_edit && pg >= 0) disp_pop(&s_disp.pages[pg]);
 }
 #endif
@@ -1265,7 +1326,7 @@ static uint8_t disp_validate_page(const CsDisplayPage *p) {
     // A bar plots a position within a range; bools and enums have none.
     if (p->flags & CS_DPAGE_BAR) {
         float lo, hi;
-        if (!cs_noun_span(p->noun, &lo, &hi)) return CS_STATUS_INVALID_PAGE;
+        if (!cs_noun_span(disp_bar_noun(p->noun), &lo, &hi)) return CS_STATUS_INVALID_PAGE;
     }
     if (p->noun == CS_NOUN_DISPLAY_PAGE || p->noun == CS_NOUN_DISPLAY_EDIT ||
         p->noun == CS_NOUN_PAGE_VALUE)
@@ -1571,8 +1632,7 @@ void cs_display_tick(void) {
     }
 #ifdef DSPI_RADIO
     // A scroll step is due: render now rather than at the next decimated pass, so steps stay even.
-    if (s_txt_len > s_txt_w && cs_text_scroll(s_txt_len, s_txt_w, s_ms - s_txt_t0) != s_txt_off)
-        s_render_now = true;
+    if (disp_text_due()) s_render_now = true;
 #endif
 
     // Render only while no row is mid-transmission: swapping the line

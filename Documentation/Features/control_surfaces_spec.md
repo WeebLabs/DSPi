@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -116,9 +116,15 @@ may show although its `actions` mask is 0. `BT_PLAYING` is a read-only bool.
 Noun 91, `BT_PROGRESS`, joined caps v24 before v24 shipped (no caps bump):
 how far through the track the phone is, a read-only CONT percent 0-100 for
 the level bar and the meter indicators, which a display page shows as times
-(`1:23 / 3:45`). All five work only in radio builds; elsewhere every field
-that could make them usable reads 0. No structure or stored-config changes;
-`noun_count` reads 92.
+(`1:23 / 3:45`). Nouns 92 and 93, `BT_NOW_PLAYING` and `BT_TRACK`, also
+joined caps v24 before it shipped (no caps bump): two more `CS_KIND_TEXT`
+nouns with `CS_NDF_DISPLAY`, display pages that show the track on two lines
+(`Title - Artist` over the track times, and the title over `Artist - Album`;
+`control_surfaces_display_spec.md`, "Text pages"). A host that already knows
+`CS_KIND_TEXT` and `CS_NDF_DISPLAY` needs nothing new for them beyond reading
+`noun_count`. All seven work only in radio builds; elsewhere every field that
+could make them usable reads 0. No structure or stored-config changes;
+`noun_count` reads 94.
 
 Writing style note: this doc avoids em-dashes per project convention.
 
@@ -281,7 +287,7 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
 | 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-91 at caps v24; read `noun_count`) |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -365,7 +371,7 @@ reads `max_bindings`. See `control_surfaces_aux_spec.md`.
 
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23 and 0-91 at caps v24).
+Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23 and 0-93 at caps v24).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
@@ -822,6 +828,8 @@ Action-mask groups used below:
 | `BT_ALBUM` | 89 | TEXT | - | up to 47 bytes; as `BT_TITLE` | - | none (0) |
 | `BT_PLAYING` | 90 | BOOL | - | radio builds only (mask 0 elsewhere) | - | BOOL-RO |
 | `BT_PROGRESS` | 91 | CONT | PERCENT | 0..100 %, read-only; radio builds only (mask 0 elsewhere) | - | CONT-RO |
+| `BT_NOW_PLAYING` | 92 | TEXT | - | two lines: `Title - Artist` over the track times; takes a level bar (track progress); as `BT_TITLE` | - | none (0) |
+| `BT_TRACK` | 93 | TEXT | - | two lines: the title over `Artist - Album`; as `BT_TITLE` | - | none (0) |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -931,6 +939,7 @@ target and dispatches it.
 | `BT_TITLE`, `BT_ARTIST`, `BT_ALBUM` | (read-only, `RADIO.BT_NOW_PLAYING`) | The phone's AVRCP track title, artist and album, for display pages only (`control_surfaces_display_spec.md`, "Text pages"). No value: an indicator, encoder or button cannot bind them, and `CYCLE_ALL` skips them. Empty (shown as `--`) with no phone, no AVRCP channel, or a phone that sends no metadata. |
 | `BT_PLAYING` | (read-only) | 1 while the phone reports playing (or seeking), 0 when stopped, paused or unknown. With no play status from the phone it falls back to the stream: 1 while it streams, unless the phone accepted our pause on that stream. Drives `IND_EQUALS` (a "playing" LED). A display shows `--`, `Stopped`, `Paused` or `Playing`. |
 | `BT_PROGRESS` | (read-only, `RADIO.BT_NOW_PLAYING` bytes 164-171) | Elapsed time as a percent of the track length, 0 to 100, from the phone's AVRCP GetPlayStatus and track attributes, interpolated between the phone's reports. 0 while the length or the position is unknown (no phone, no AVRCP channel, a phone that gives neither). A percent rather than seconds, because the bar and `IND_LEVEL` need a fixed span and tracks have none: the level bar draws elapsed over total, `IND_LEVEL` brightens through the track, and `IND_ABOVE` with a threshold (say 90 %) lights near its end. A display page shows the times instead (`control_surfaces_display_spec.md`, "Text pages"). Never pops the overlay: it is read-only, which the host-change poll skips. |
+| `BT_NOW_PLAYING`, `BT_TRACK` | (read-only, `RADIO.BT_NOW_PLAYING`) | Two-line display pages of the same track (`control_surfaces_display_spec.md`, "Text pages"). 92 shows `Title - Artist` on the label line and the track times of `BT_PROGRESS` on the value line, and its level bar, the one bar a text page may have, draws the track progress. 93 shows the title on the label line and `Artist - Album` on the value line, dropping an album that repeats the title (a single). Empty fields are skipped with their separator; an empty label line shows the noun label. No value: like `BT_TITLE`, nothing can bind them and `CYCLE_ALL` skips them. A new track pops 93 if configured, else 92, else `BT_TITLE`. |
 
 ### 5.1 Enum stepping detail
 

@@ -120,8 +120,9 @@
  * Caps v23 appends the Bluetooth transport triggers (81-86) via
  * RADIO.BT_REMOTE.  Radio builds only: elsewhere their action mask is empty.
  *
- * Caps v24 appends Bluetooth now playing (87-91): three CS_KIND_TEXT nouns
- * for display pages, a read-only bool and the track progress (percent).
+ * Caps v24 appends Bluetooth now playing (87-93): three CS_KIND_TEXT nouns
+ * for display pages, a read-only bool, the track progress (percent) and two
+ * two-line CS_KIND_TEXT pages (92, 93, added before v24 shipped, so no bump).
  * Radio builds only.
  *
  * See Documentation/Features/control_surfaces_spec.md.
@@ -275,6 +276,8 @@ typedef enum {
     CS_NOUN_BT_ALBUM       = 89, // text
     CS_NOUN_BT_PLAYING     = 90, // bool: the phone is playing
     CS_NOUN_BT_PROGRESS    = 91, // continuous percent 0..100: elapsed over track length (read-only)
+    CS_NOUN_BT_NOW_PLAYING = 92, // text: "Title - Artist" over the track times; its bar is BT_PROGRESS
+    CS_NOUN_BT_TRACK       = 93, // text: the title over "Artist - Album"
     CS_NOUN_COUNT
 } CsNoun;
 

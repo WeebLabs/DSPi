@@ -78,13 +78,114 @@ uint8_t cs_text_fold(const char *s, char *out, uint8_t cap) {
     return n;
 }
 
-uint8_t cs_text_scroll(uint8_t len, uint8_t w, uint32_t t_ms) {
-    if (!w || len <= w) return 0;
-    uint32_t steps = (uint32_t)(len - w);
-    t_ms %= CS_TEXT_HOLD_MS + (steps - 1u) * CS_TEXT_STEP_MS + CS_TEXT_END_MS;
+uint8_t cs_text_scroll_span(uint8_t len, uint8_t w, uint8_t span, uint32_t t_ms) {
+    if (!w || len <= w || !span) return 0;
+    uint32_t own = (uint32_t)(len - w);
+    t_ms %= CS_TEXT_HOLD_MS + (span - 1u) * CS_TEXT_STEP_MS + CS_TEXT_END_MS;
     if (t_ms < CS_TEXT_HOLD_MS) return 0;
     uint32_t off = (t_ms - CS_TEXT_HOLD_MS) / CS_TEXT_STEP_MS + 1u;
-    return (uint8_t)(off < steps ? off : steps);
+    if (off > span) off = span;
+    return (uint8_t)(off < own ? off : own);
+}
+
+uint8_t cs_text_scroll(uint8_t len, uint8_t w, uint32_t t_ms) {
+    return cs_text_scroll_span(len, w, len > w ? (uint8_t)(len - w) : 0u, t_ms);
+}
+
+// A field folded and trimmed one character at a time, so comparing two needs no buffer.
+typedef struct {
+    const uint8_t *p;
+    uint8_t sp, dots;   // inner spaces and ellipsis dots still owed
+    char held;          // the character after those spaces
+    bool started;       // past the leading spaces
+} FoldIt;
+
+static void fold_it(FoldIt *it, const char *s) {
+    *it = (FoldIt){ (const uint8_t *)(s ? s : ""), 0, 0, 0, false };
+}
+
+// The next character of the trimmed fold, 0 at its end (trailing spaces never come out).
+static char fold_next(FoldIt *it) {
+    if (it->sp) return it->sp--, ' ';
+    if (it->held) {
+        char c = it->held;
+        it->held = 0;
+        return c;
+    }
+    if (it->dots) return it->dots--, '.';
+    uint8_t sp = 0;
+    while (*it->p) {
+        uint32_t cp;
+        it->p += utf8_next(it->p, &cp);
+        char c = fold_cp(cp);
+        if (c == DROP) continue;
+        if (c == ' ') {
+            sp = (uint8_t)(sp + it->started);
+            continue;
+        }
+        it->started = true;
+        if (c == DOTS) c = '.', it->dots = 2;
+        if (!sp) return c;
+        it->sp = (uint8_t)(sp - 1u), it->held = c;
+        return ' ';
+    }
+    return 0;
+}
+
+// s folded and trimmed into out; *cut when cap stopped it short (what fits is a prefix of the whole).
+static uint8_t fold_trim(const char *s, char *out, uint8_t cap, bool *cut) {
+    FoldIt it;
+    uint8_t n = 0;
+    char c;
+    fold_it(&it, s);
+    *cut = false;
+    if (!cap) return 0;
+    while ((c = fold_next(&it))) {
+        if (n + 1u >= cap) {
+            *cut = true;
+            break;
+        }
+        out[n++] = c;
+    }
+    while (n && out[n - 1u] == ' ') n--;
+    out[n] = '\0';
+    return n;
+}
+
+static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c; }
+
+// b repeats dup once both are folded and trimmed, alone or with " - Single" after it, in any case.
+static bool repeats(const char *b, const char *dup) {
+    static const char k_single[] = " - single";
+    FoldIt ib, id;
+    char cb, cd;
+    bool any = false;
+    fold_it(&ib, b);
+    fold_it(&id, dup);
+    while ((cd = fold_next(&id))) {
+        if (lower(fold_next(&ib)) != lower(cd)) return false;
+        any = true;
+    }
+    uint8_t i = 0;
+    while ((cb = fold_next(&ib))) {
+        if (i == sizeof k_single - 1u || lower(cb) != k_single[i]) return false;
+        i++;
+    }
+    return any && (i == 0 || i == sizeof k_single - 1u);
+}
+
+uint8_t cs_text_join(const char *a, const char *b, const char *dup, char *out, uint8_t cap) {
+    bool cut;
+    uint8_t n = fold_trim(a, out, cap, &cut);
+    unsigned at = n ? n + 3u : 0u;   // where b goes, after the separator
+    if (cut || at + 1u >= cap || (dup && repeats(b, dup))) return n;
+    uint8_t k = fold_trim(b, out + at, (uint8_t)(cap - at), &cut);
+    if (!k) {
+        out[n] = '\0';
+        return n;
+    }
+    if (n) out[n] = ' ', out[n + 1u] = '-', out[n + 2u] = ' ';
+    return (uint8_t)(at + k);
 }
 
 static uint8_t put_num(char *o, uint32_t v, uint8_t min_digits) {

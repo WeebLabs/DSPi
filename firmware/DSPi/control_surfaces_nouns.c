@@ -304,6 +304,8 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_PLAYING]      = { CS_KIND_BOOL, 0, CS_BT_RO, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_BT_PROGRESS]     = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, 0, Q8(100), CS_UNIT_PERCENT,
                                   CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_NOW_PLAYING]  = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_BT_TRACK]        = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
