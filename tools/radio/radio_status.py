@@ -36,7 +36,7 @@ DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
 RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
-RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG, RADIO_BT_REMOTE = 0x0D54, 0x0D55, 0x0D56
+RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D55, 0x0D56, 0x0D57
 RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
@@ -1026,6 +1026,31 @@ def fmt_bt_remote(g):
             f"delay      report {dr}; sink delay now {struct.unpack_from('<H', g, 6)[0] / 10:.1f} ms")
 
 
+BT_PLAY_STATUS = {0: "stopped", 1: "playing", 2: "paused", 3: "seeking forward", 4: "seeking back", 255: "error"}
+
+
+def fmt_bt_now_playing(g):
+    """RADIO.BT_NOW_PLAYING GET: the phone's track text and play status (layout: pages/radio.def)."""
+    text = [bytes(g[o:o + n]).split(b"\0", 1)[0].decode("utf-8", "replace") for o, n in ((4, 64), (68, 48), (116, 48))]
+    regs = [n for b, n in ((2, "track events"), (4, "play status events")) if g[0] & b]
+    refused = [n for b, n in ((8, "track events"), (16, "play status events")) if g[0] & b]
+    ps = BT_PLAY_STATUS.get(g[1], g[1]) if g[0] & 32 else "not reported"
+    lines = [f"playing    {'yes' if g[0] & 64 else 'no'} (phone: {ps}); registered for "
+             f"{', '.join(regs) or 'nothing'}{'; refused ' + ', '.join(refused) if refused else ''}; "
+             f"text changes {g[2]}{', request out' if g[0] & 128 else ''}"]
+    for label, t in zip(("title", "artist", "album"), text):
+        lines.append(f"{label:<10} {t!r}" if t else f"{label:<10} -")
+    return "\n".join(lines)
+
+
+def cmd_bt_now_playing(dev):
+    g = bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=164))
+    if not g[0] & 1:
+        print("no AVRCP channel (no phone, or the phone has not opened AVRCP)")
+    print(fmt_bt_now_playing(g))
+    return 0
+
+
 def cmd_bt_remote(dev, action):
     try:
         dev.pset(RADIO_BT_REMOTE, bytes([BT_REMOTE[action]]))
@@ -1063,6 +1088,7 @@ def cmd_bt_audio(dev, setting):
                          (128, "volume reply queued")) if r[17] & b]
     print(f"avrcp      {', '.join(rc) if rc else 'no AVCTP channel'}")
     print(fmt_bt_remote(bytes(dev.pget(RADIO_BT_REMOTE, length=8))))
+    print(fmt_bt_now_playing(bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=164))))
     if any(r[18:22]):
         print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
               f"(bitpool {r[23]})")
@@ -1618,6 +1644,8 @@ def main(argv=None):
     ap.add_argument("--bt-remote", choices=list(BT_REMOTE),
                     help="send an AVRCP transport command to the connected phone, then print its answer and the "
                          "delay report state")
+    ap.add_argument("--bt-now-playing", action="store_true",
+                    help="the connected phone's track title, artist, album and play status (AVRCP)")
     ap.add_argument("--bt-inject", nargs="?", const="", metavar="MODE[,JITTER,PPM,STALL]",
                     help="bench: Bluetooth tone injector (Bluetooth must be the input); 0 stops, 1 starts at "
                          "44.1 kHz, 2 at 48 kHz, 3 and 4 the same in an iPhone's arrival pattern; jitter and stall "
@@ -1662,6 +1690,8 @@ def main(argv=None):
             return cmd_bt_audio(dev, a.bt_audio or None)
         if a.bt_remote:
             return cmd_bt_remote(dev, a.bt_remote)
+        if a.bt_now_playing:
+            return cmd_bt_now_playing(dev)
         if a.bt_inject is not None:
             return cmd_bt_inject(dev, a.bt_inject or None)
         if a.bt_prof is not None:

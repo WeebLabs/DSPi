@@ -439,6 +439,12 @@ static VcResult radio_bt_remote_get(VcCtx *c) {
     return VC_OK;
 }
 
+static VcResult radio_bt_now_playing_get(VcCtx *c) {
+    if (!wireless_present()) return VC_OK;
+    bt_audio_now_playing(c->out);
+    return VC_OK;
+}
+
 static VcResult radio_bt_remote_set(VcCtx *c) {
     RADIO_SET_NEEDS_RADIO();
     if (c->in[0] == 0 || c->in[0] > 6) return VC_ERR_VALUE;

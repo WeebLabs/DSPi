@@ -1596,6 +1596,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.BT_AUDIO_STATUS` | 0x0D | 0x54 | none | 256 | `DSPI_RADIO` |  |
 | `RADIO.BT_CONFIG` | 0x0D | 0x55 | none | 4 | `DSPI_RADIO` |  |
 | `RADIO.BT_REMOTE` | 0x0D | 0x56 | none | 8 | `DSPI_RADIO` |  |
+| `RADIO.BT_NOW_PLAYING` | 0x0D | 0x57 | none | 164 | `DSPI_RADIO` |  |
 | `DIAG.CLOCK_DIAG` | 0xF0 | 0x10 | none | var | `DSPI_CLOCK_DIAG` | `ClockDiagPacket`. 226 on RP2040, 248 on RP2350 |
 | `DIAG.LOOPBACK_STATS` | 0xF0 | 0x20 | none | 8 | `DSPI_LOOPBACK` |  |
 | `DIAG.LOOP_PROF_SECTION` | 0xF0 | 0x30 | index | 4 | `DSPI_LOOP_PROF` |  |

@@ -28,6 +28,10 @@
 #include "tube.h"
 #include "limiter.h"
 #include "output_latency.h"
+#ifdef DSPI_RADIO
+#include "bt_audio.h"
+#include "control_surfaces_text.h"
+#endif
 
 #include "hardware/i2c.h"
 #include "hardware/gpio.h"
@@ -600,6 +604,8 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_PLAY] = "BT Play",         [CS_NOUN_BT_PAUSE] = "BT Pause",
     [CS_NOUN_BT_STOP] = "BT Stop",         [CS_NOUN_BT_NEXT] = "BT Next",
     [CS_NOUN_BT_PREV] = "BT Prev",         [CS_NOUN_BT_PLAY_PAUSE] = "BT Toggle",
+    [CS_NOUN_BT_TITLE] = "BT Title",       [CS_NOUN_BT_ARTIST] = "BT Artist",
+    [CS_NOUN_BT_ALBUM] = "BT Album",       [CS_NOUN_BT_PLAYING] = "BT Playing",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -750,6 +756,13 @@ static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
             snprintf(out, n, "Preset %d", (int)v + 1);
         return;
     }
+#ifdef DSPI_RADIO
+    if (p->noun == CS_NOUN_BT_PLAYING) {
+        static const char *const k_np[] = {"--", "Stopped", "Paused", "Playing"};
+        snprintf(out, n, "%s", k_np[bt_audio_np_state() & 3u]);
+        return;
+    }
+#endif
     if (p->noun == CS_NOUN_MACRO) {
         if ((int)v >= CS_MAX_MACROS) { snprintf(out, n, "Idle"); return; }
         const CsMacro *m = control_surfaces_get_macro((uint8_t)v);
@@ -894,11 +907,16 @@ static uint8_t disp_align(uint8_t mask, uint8_t shift) {
 // both around a centred one), one blank clear of the text.  Position comes
 // from the full width either way, so arming never moves the value; only a
 // value long enough to reach a marker gives up columns.
+// Columns the armed marker(s) take from a w-column line.
+static uint8_t disp_marker_room(uint8_t w, uint8_t align, char marker) {
+    return (marker && w >= 4) ? ((align == CS_DALIGN_CENTRE) ? 4 : 2) : 0;
+}
+
 static void disp_lay_out(char *s, uint8_t w, uint8_t align, char marker) {
     char out[DISP_MAX_COLS + 1];
     if (w > DISP_MAX_COLS) w = DISP_MAX_COLS;
-    if (w < 4) marker = 0;
-    uint8_t need = marker ? ((align == CS_DALIGN_CENTRE) ? 4 : 2) : 0;
+    uint8_t need = disp_marker_room(w, align, marker);
+    if (!need) marker = 0;
     uint8_t len = (uint8_t)strlen(s);
     if (len > w - need) len = (uint8_t)(w - need);
     if (len == 0) marker = 0;   // no lone marker on a blank line
@@ -980,6 +998,39 @@ static void disp_bar_cells(char *out, uint8_t w, float norm) {
     out[w] = '\0';
 }
 
+#ifdef DSPI_RADIO
+// Text pages (spec, "Text pages"): the scroll clock of the text on screen, and the track change pop.
+static uint32_t s_txt_key;   // noun, text change count and window of the scrolling text; 0 none shown
+static uint32_t s_txt_t0;    // s_ms when that text came on screen
+static uint8_t  s_txt_len, s_txt_w, s_txt_off;   // as last rendered; len 0 when no text is shown
+static uint8_t  s_np_seq;    // now playing change count the pop last saw
+static uint16_t s_np_hash;   // and its title
+
+// The window of a text noun's folded text that is on screen now, or the placeholder.
+static void disp_text_value(uint8_t noun, char *out, uint8_t w) {
+    char full[BT_AUDIO_NP_TEXT_MAX];   // folding never lengthens the text
+    uint8_t len = cs_text_fold(bt_audio_np_text((uint8_t)(noun - CS_NOUN_BT_TITLE)), full, sizeof(full));
+    if (len == 0) { snprintf(out, (size_t)w + 1, "--"); return; }
+    uint32_t key = noun | (uint32_t)bt_audio_np_seq() << 8 | (uint32_t)w << 16;
+    if (key != s_txt_key) {
+        s_txt_key = key;
+        s_txt_t0 = s_ms;
+    }
+    s_txt_len = len;
+    s_txt_w = w;
+    s_txt_off = cs_text_scroll(len, w, s_ms - s_txt_t0);
+    uint8_t k = (uint8_t)(len - s_txt_off < w ? len - s_txt_off : w);
+    memcpy(out, full + s_txt_off, k);
+    out[k] = '\0';
+}
+
+static uint16_t disp_hash(const char *t) {
+    uint16_t h = 0;
+    while (*t) h = (uint16_t)(h * 31u + (uint8_t)*t++);
+    return h;
+}
+#endif
+
 static void disp_render(void) {
     const DispModelDesc *m = &s_models[s_model];
     CsDisplayPage it;
@@ -993,6 +1044,9 @@ static void disp_render(void) {
     }
     char bar[DISP_MAX_COLS + 1] = "";
     bool large = false, bar_on = false;
+#ifdef DSPI_RADIO
+    s_txt_len = 0;
+#endif
     float norm = 0.0f;
     char marker = 0;         // edit marker glyph, 0 while unarmed
     if (disp_current_item(&it)) {
@@ -1003,6 +1057,15 @@ static void disp_render(void) {
         // A read-only item shows a lock instead of the adjust chevron.
         if (s_edit)
             marker = disp_item_readonly(&cs_noun_table[it.noun]) ? '!' : '>';
+#ifdef DSPI_RADIO
+        // A text noun has no value: its text replaces the one formatted above.
+        if (cs_noun_table[it.noun].kind == CS_KIND_TEXT) {
+            uint8_t w = (large && m->graphic) ? DISP_LARGE_COLS : m->cols;
+            w = (uint8_t)(w - disp_marker_room(w, disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT),
+                                               marker));
+            disp_text_value(it.noun, value, w);
+        }
+#endif
         // A bar row on a 2-row panel costs the value its own line, so the
         // two share the label row: compact prefixes, value flush right.
         bool merged = bar_on && m->bar_row == m->value_row;
@@ -1073,6 +1136,9 @@ static void disp_render(void) {
         strncpy(s_bar_out, bar, DISP_MAX_COLS);
         disp_dirty_line(DISP_LINE_BAR);
     }
+#ifdef DSPI_RADIO
+    if (s_txt_len == 0) s_txt_key = 0;   // text coming back on screen scrolls from its start
+#endif
 }
 
 // Overlay trigger shared by the dispatch hook and the host-change poll.
@@ -1095,6 +1161,22 @@ static int disp_find_page(uint8_t noun, uint8_t target, uint8_t index, bool grou
     }
     return -1;
 }
+
+#ifdef DSPI_RADIO
+// A new title pops its page, only where one is configured (OVERLAY_ANY covers adjustments, not tracks),
+// and not while edit is armed: the overlay would take the edit's item.
+static void disp_np_poll(bool seed) {
+    uint8_t q = bt_audio_np_seq();
+    if (q == s_np_seq && !seed) return;
+    s_np_seq = q;
+    const char *t = bt_audio_np_text(0);
+    uint16_t h = disp_hash(t);
+    bool moved = h != s_np_hash;
+    s_np_hash = h;
+    int pg = disp_find_page(CS_NOUN_BT_TITLE, 0, 0, false);
+    if (!seed && moved && t[0] && !s_edit && pg >= 0) disp_pop(&s_disp.pages[pg]);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Public content hooks (engine-facing)
@@ -1177,7 +1259,8 @@ static uint8_t disp_validate_page(const CsDisplayPage *p) {
         p->noun == CS_NOUN_PAGE_VALUE)
         return CS_STATUS_INVALID_PAGE;
     const CsNounDesc *nd = &cs_noun_table[p->noun];
-    if (nd->actions == 0) return CS_STATUS_INVALID_NOUN;   // platform-unavailable
+    if (nd->actions == 0 && !(nd->dflags & CS_NDF_DISPLAY))
+        return CS_STATUS_INVALID_NOUN;   // platform-unavailable
     if (p->flags & CS_DPAGE_GROUP) {
         CsBinding v;
         memset(&v, 0, sizeof(v));
@@ -1390,6 +1473,9 @@ void cs_display_tick(void) {
                 bool ok;
                 s_poll_cache[i] = disp_item_get(&s_disp.pages[i], &ok);
             }
+#ifdef DSPI_RADIO
+            disp_np_poll(true);   // the title already playing is no change
+#endif
         }
     } else if (s_state == DSTATE_LIVE) {
         if (s_row_cur == 0xFF && s_dirty) {
@@ -1467,7 +1553,15 @@ void cs_display_tick(void) {
                 disp_pop(p);
             }
         }
+#ifdef DSPI_RADIO
+        disp_np_poll(false);
+#endif
     }
+#ifdef DSPI_RADIO
+    // A scroll step is due: render now rather than at the next decimated pass, so steps stay even.
+    if (s_txt_len > s_txt_w && cs_text_scroll(s_txt_len, s_txt_w, s_ms - s_txt_t0) != s_txt_off)
+        s_render_now = true;
+#endif
 
     // Render only while no row is mid-transmission: swapping the line
     // buffers under an in-flight row would tear it (half old glyphs, half

@@ -63,6 +63,11 @@ echo "== bt_host_test (Bluetooth host over scripted HCI traces; fuzz: 20000 roun
 cc "${CFLAGS[@]}" -o "$WORK/bt_host_test" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
 "$WORK/bt_host_test" 20000 || status=1
 
+echo "== cs_text_test (display text fold and scroll; fold fuzz: 200000 strings)"
+cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$ROOT/firmware/DSPi/control_surfaces_text.c" -o "$WORK/control_surfaces_text.o"
+cc "${CFLAGS[@]}" -I"$ROOT/firmware/DSPi" -o "$WORK/cs_text_test" "$HERE/cs_text_test.c" "$ROOT/firmware/DSPi/control_surfaces_text.c"
+"$WORK/cs_text_test" 200000 || status=1
+
 echo "== bt_play_test (playout against simulated phones; ring fuzz: 200000 operations)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_play_test" "$HERE/bt_play_test.c" "$RADIO/sbc_dec.c" -lm
 "$WORK/bt_play_test" 200000 || status=1

@@ -120,6 +120,9 @@
  * Caps v23 appends the Bluetooth transport triggers (81-86) via
  * RADIO.BT_REMOTE.  Radio builds only: elsewhere their action mask is empty.
  *
+ * Caps v24 appends Bluetooth now playing (87-90): three CS_KIND_TEXT nouns
+ * for display pages and a read-only bool.  Radio builds only.
+ *
  * See Documentation/Features/control_surfaces_spec.md.
  */
 
@@ -265,6 +268,11 @@ typedef enum {
     CS_NOUN_BT_NEXT        = 84,
     CS_NOUN_BT_PREV        = 85,
     CS_NOUN_BT_PLAY_PAUSE  = 86,
+    // --- caps v24 additions (read-only; noun - 87 = text field of bt_audio_np_text) ---
+    CS_NOUN_BT_TITLE       = 87, // text
+    CS_NOUN_BT_ARTIST      = 88, // text
+    CS_NOUN_BT_ALBUM       = 89, // text
+    CS_NOUN_BT_PLAYING     = 90, // bool: the phone is playing
     CS_NOUN_COUNT
 } CsNoun;
 
@@ -272,6 +280,7 @@ typedef enum {
 #define CS_KIND_CONTINUOUS  0
 #define CS_KIND_BOOL        1
 #define CS_KIND_ENUM        2
+#define CS_KIND_TEXT        3   // free text with no value: display pages only (caps v24+)
 
 // Value units (CsNounDesc.unit).  Encoding of value/range fields and the
 // stepping law follow the unit; see the spec, section 2.1.
@@ -296,6 +305,7 @@ typedef enum {
 
 // Noun descriptor flags (CsNounDesc.dflags)
 #define CS_NDF_DEFERRED  0x01   // apply is deferred; engine steps from a target shadow
+#define CS_NDF_DISPLAY   0x02   // available to display pages although no action applies (caps v24+)
 
 // ---------------------------------------------------------------------------
 // Actions (the "Parameter" of a binding).  Wire/flash-persistent values.
@@ -672,7 +682,8 @@ typedef struct __attribute__((packed)) {
     uint8_t  kind;         // CS_KIND_*
     uint8_t  enum_count;   // CS_KIND_ENUM only
     uint16_t actions;      // CS_ACT_BIT mask this noun accepts (0 = unavailable
-                           // on this platform, e.g. ADAT_ACTIVE on RP2040)
+                           // on this platform, e.g. ADAT_ACTIVE on RP2040,
+                           // unless dflags has CS_NDF_DISPLAY)
     int16_t  min_q;        // CS_KIND_CONTINUOUS range, unit-encoded
     int16_t  max_q;
     uint8_t  unit;         // CS_UNIT_*

@@ -1824,6 +1824,15 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
             phone_pdu(g_h.ch[g_h.av.sig - 1].lcid, rr, 2, 1021);
         }
         if (rnd() % 16 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(rnd() % (BT_PT_COUNT + 1u)));
+        if (g_h.rc.ch && rnd() % 8 == 0) {   // the phone answering our now playing commands, any way at all
+            b[0] = (uint8_t)((12u + rnd() % 4u) << 4 | (rnd() & 0x0Du) | 2u);
+            b[1] = 0x11, b[2] = 0x0E, b[4] = 0x48, b[5] = 0x00, b[6] = 0x00, b[7] = 0x19, b[8] = 0x58;
+            b[9] = rnd() & 1 ? 0x20 : 0x31;
+            if (n < 14) n = 14;
+            phone_pdu(g_h.ch[g_h.rc.ch - 1].lcid, b, n, 1021);
+            CHECK(strnlen(g_h.np.title, BT_NP_TITLE) < BT_NP_TITLE && strnlen(g_h.np.album, BT_NP_ALBUM) < BT_NP_ALBUM,
+                  "fuzz: now playing text terminated");
+        }
         if (rnd() % 8 == 0) g_delay = (uint16_t)(2000u + rnd() % 1000u);
         g_now += rnd() % 50000u;
         if (rnd() % 4 == 0) g_now += rnd() % BT_RETRY_EXISTS_US;
@@ -1879,6 +1888,28 @@ static void rc_reply(uint8_t label, const uint8_t *want, uint16_t wn, int line) 
         const uint8_t c_[] = { __VA_ARGS__ };                 \
         rc_cmd(label, c_, (uint16_t)sizeof c_);               \
     } while (0)
+
+// Our vendor-dependent command (Controller role): label, command type, PDU, parameters.
+static void expect_ct(uint8_t label, uint8_t ct, uint8_t pdu, const uint8_t *d, uint8_t n, int line) {
+    bool got = host_pdu();
+    uint8_t want[40] = { (uint8_t)(label << 4), 0x11, 0x0E, ct, 0x48, 0x00, 0x00, 0x19, 0x58, pdu, 0x00, 0x00, n };
+    memcpy(want + 13, d, n);
+    CHECK(got && g_pdu_cid == g_rc_pcid && g_pdu_n == 13u + n && !memcmp(g_pdu, want, 13u + n),
+          "line %d: our AVRCP command label %u PDU 0x%02X (got %d bytes, 0x%02X 0x%02X)", line, label, pdu,
+          got ? g_pdu_n : -1, g_pdu[0], g_pdu[9]);
+}
+#define EXPECT_CT(label, ct, pdu, ...)                                    \
+    do {                                                                  \
+        const uint8_t d_[] = { __VA_ARGS__ };                             \
+        expect_ct(label, ct, pdu, d_, (uint8_t)sizeof d_, __LINE__);      \
+    } while (0)
+// The two registrations that follow every AVCTP open: track changed (label 12), play status (13).
+#define EXPECT_NP_REGS()                                                   \
+    do {                                                                   \
+        EXPECT_CT(BT_RC_LBL_TRACK, 0x03, 0x31, 0x02, 0, 0, 0, 0);          \
+        EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);           \
+    } while (0)
+#define EXPECT_ATTR_REQ() EXPECT_CT(BT_RC_LBL_ATTR, 0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3)
 
 static unsigned avctp_chans(void) {
     unsigned k = 0;
@@ -1949,7 +1980,7 @@ static void avrcp_sdp(uint16_t lcid) {
 
 // Our PASS THROUGH press and release (Controller role): label, operation, then the release bit.
 static void expect_pass(uint8_t label, uint8_t op, int line) {
-    for (int k = 0; k < 2; k++, label = (uint8_t)((label + 1u) & 15u)) {
+    for (int k = 0; k < 2; k++, label = (uint8_t)((label + 1u) % BT_RC_PT_LABELS)) {
         bool got = host_pdu();
         uint8_t want[8] = { (uint8_t)(label << 4), 0x11, 0x0E, 0x00, 0x48, 0x7C, (uint8_t)(op | (k ? 0x80u : 0u)), 0x00 };
         CHECK(got && g_pdu_cid == g_rc_pcid && g_pdu_n == 8 && !memcmp(g_pdu, want, 8),
@@ -1968,7 +1999,7 @@ static void pass_through_tests(void) {
     RC_REPLY(5, 0x08, 0x48, 0x7C, 0x44, 0x00);
     rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x44, 0x00 }, 5);
     CHECK(!tx() && (g_h.rc.pt >> 4) == 9, "press accepted, no reply to a response");
-    rc_send((uint8_t)(((l + 1) & 15) << 4 | 2), (const uint8_t[]){ 0x0A, 0x48, 0x7C, 0xC4, 0x00 }, 5);
+    rc_send((uint8_t)(((l + 1) % BT_RC_PT_LABELS) << 4 | 2), (const uint8_t[]){ 0x0A, 0x48, 0x7C, 0xC4, 0x00 }, 5);
     CHECK(!tx() && (g_h.rc.pt >> 4) == 9, "the release's answer does not overwrite the press's");
     const uint8_t ops[5] = { 0x44, 0x46, 0x45, 0x4B, 0x4C };
     for (uint8_t a = BT_PT_PLAY; a <= BT_PT_PREV; a++) {
@@ -2004,8 +2035,9 @@ static void pass_through_tests(void) {
     CHECK(!bt_rc_toggle_pauses(&g_h), "stop accepted: toggle plays");
     g_h.ms.starts++;   // the phone starts a new stream (from its own screen)
     CHECK(bt_rc_toggle_pauses(&g_h), "a new stream: the old pause no longer counts");
-    for (int i = 0; i < 9; i++) {   // labels wrap through 15
+    for (int i = 0; i < 9; i++) {   // labels wrap at 12, clear of the now playing commands' 12 to 15
         l = g_h.rc.pt & 15u;
+        CHECK(l < BT_RC_PT_LABELS, "press label %u below the fixed labels", l);
         bt_rc_pass(&g_h, BT_PT_NEXT);
         EXPECT_PASS(l, 0x4B);
     }
@@ -2042,6 +2074,7 @@ static void avrcp_tests(void) {
     g_rc_pcid = 0x0060;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
     CHECK(g_rc_lcid && g_h.rc.ch && g_h.ch[g_h.rc.ch - 1].lcid == g_rc_lcid, "AVCTP open on the encrypted link");
+    EXPECT_NP_REGS();   // left unanswered here: the Target tests below see no now playing traffic
     CHECK(open_chan(BT_PSM_AVCTP, 0x0061, 672) == 0 && rd16(g_pdu + 8) == 4 && avctp_chans() == 1, "a second AVCTP channel: no resources");
 
     // Unit and subunit info, capabilities.
@@ -2173,6 +2206,387 @@ static void avrcp_tests(void) {
     CHECK(!g_h.rc.reg && !g_h.rc.acc && !g_h.rc.ch, "host restart resets AVRCP");
 }
 
+// ---- Now playing (Controller): registrations, GetElementAttributes, the toggle from play status ----
+
+// The phone's answer to our vendor-dependent command: code, PDU, AVRCP packet type, declared parameter length.
+static void np_rsp(uint8_t label, uint8_t code, uint8_t pdu, uint8_t pkt, uint16_t len, const uint8_t *d, uint16_t n) {
+    uint8_t f[690] = { code, 0x48, 0x00, 0x00, 0x19, 0x58, pdu, pkt, (uint8_t)(len >> 8), (uint8_t)len };
+    memcpy(f + 10, d, n);
+    rc_send((uint8_t)(label << 4 | 2), f, (uint16_t)(10u + n));
+}
+#define NP_EVT(label, code, ...)                                                   \
+    do {                                                                           \
+        const uint8_t e_[] = { __VA_ARGS__ };                                      \
+        np_rsp(label, code, 0x31, 0, (uint16_t)sizeof e_, e_, (uint16_t)sizeof e_); \
+    } while (0)
+#define TRACK_ID 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+
+// One attribute at b + o: ID, UTF-8 (0x006A), the declared length, then n bytes of s. Returns the end.
+static uint16_t np_attr(uint8_t *b, uint16_t o, uint32_t id, const char *s, uint16_t n, uint16_t declared) {
+    const uint8_t hd[8] = { (uint8_t)(id >> 24), (uint8_t)(id >> 16), (uint8_t)(id >> 8), (uint8_t)id, 0, 0x6A,
+                            (uint8_t)(declared >> 8), (uint8_t)declared };
+    memcpy(b + o, hd, 8);
+    memcpy(b + o + 8, s, n);
+    return (uint16_t)(o + 8u + n);
+}
+// A whole STABLE answer of the attributes given (NULL: absent).
+static void np_attrs(const char *t, const char *a, const char *al) {
+    uint8_t b[600] = { 0 };
+    uint16_t o = 1;
+    const char *s[3] = { t, a, al };
+    for (unsigned i = 0; i < 3; i++) {
+        if (!s[i]) continue;
+        b[0]++;
+        o = np_attr(b, o, i + 1u, s[i], (uint16_t)strlen(s[i]), (uint16_t)strlen(s[i]));
+    }
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+}
+static bool np_is(const char *t, const char *a, const char *al) {
+    return !strcmp(g_h.np.title, t) && !strcmp(g_h.np.artist, a) && !strcmp(g_h.np.album, al);
+}
+static bool np_zero_tail(void) {   // every field NUL-terminated within its size and zero after
+    const char *f[3] = { g_h.np.title, g_h.np.artist, g_h.np.album };
+    const uint8_t cap[3] = { BT_NP_TITLE, BT_NP_ARTIST, BT_NP_ALBUM };
+    for (unsigned i = 0; i < 3; i++) {
+        size_t l = strnlen(f[i], cap[i]);
+        if (l >= cap[i]) return false;
+        for (size_t k = l; k < cap[i]; k++)
+            if (f[i][k]) return false;
+    }
+    return true;
+}
+static void np_title(const char *s, uint16_t n, uint16_t declared) {   // the title alone, as the only attribute
+    uint8_t b[600] = { 1 };
+    uint16_t o = np_attr(b, 1, 1, s, n, declared);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+}
+
+static void now_playing_tests(void) {
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    encrypt(16);
+    g_rc_pcid = 0x0060;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();
+    CHECK(!tx() && g_h.np.flags == (BT_NP_EV(0, BT_NP_OUT) | BT_NP_EV(1, BT_NP_OUT)), "AVCTP open: both registrations out");
+    g_h.av.state = BT_AV_STREAMING;   // only around the toggle checks: the tick would act on it
+    CHECK(bt_rc_toggle_pauses(&g_h), "no play status yet: the toggle guesses from the stream");
+    g_h.av.state = BT_AV_IDLE;
+
+    // Track INTERIM fetches the text at once; play INTERIM gives the status.
+    NP_EVT(BT_RC_LBL_TRACK, 0x0F, 0x02, TRACK_ID);
+    EXPECT_ATTR_REQ();
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x02);
+    CHECK(!tx() && (g_h.np.flags & BT_NP_PS_KNOWN) && g_h.np.ps == 2, "play INTERIM: paused, nothing sent");
+    g_h.av.state = BT_AV_STREAMING;
+    CHECK(!bt_rc_toggle_pauses(&g_h), "paused by the phone's word while still streaming: toggle plays");
+    g_h.av.state = BT_AV_IDLE;
+    uint8_t seq = g_h.np.seq;
+    np_attrs("Song", "Artist", "Album");
+    CHECK(np_is("Song", "Artist", "Album") && g_h.np.seq == (uint8_t)(seq + 1) && !(g_h.np.flags & BT_NP_ATTR_OUT) && !tx(),
+          "attributes stored, seq moved once");
+    np_attrs("Song", "Artist", "Album");
+    CHECK(g_h.np.seq == (uint8_t)(seq + 1), "the same answer again: seq still");
+
+    // Track CHANGED: registered again, fetched again; the INTERIM that follows fetches once more after the answer.
+    NP_EVT(BT_RC_LBL_TRACK, 0x0D, 0x02, TRACK_ID);
+    EXPECT_CT(BT_RC_LBL_TRACK, 0x03, 0x31, 0x02, 0, 0, 0, 0);
+    EXPECT_ATTR_REQ();
+    NP_EVT(BT_RC_LBL_TRACK, 0x0F, 0x02, TRACK_ID);
+    CHECK(!tx() && (g_h.np.flags & BT_NP_ATTR_OWED), "a request out: the next one waits");
+    np_attrs("Next", "Artist", NULL);
+    CHECK(np_is("Next", "Artist", "") && g_h.np.seq == (uint8_t)(seq + 2), "album gone, title new");
+    EXPECT_ATTR_REQ();
+    np_attrs("Next", "Artist", NULL);
+    CHECK(!tx() && g_h.np.seq == (uint8_t)(seq + 2), "answered, unchanged");
+
+    // Play CHANGED: registered again, the toggle follows; seeking counts as playing.
+    static const uint8_t ps_want[6] = { 0, 1, 0, 1, 1, 0 };
+    const uint8_t ps_val[6] = { 0, 1, 2, 3, 4, 0xFF };
+    for (unsigned i = 0; i < 6; i++) {
+        NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, ps_val[i]);
+        EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);
+        NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, ps_val[i]);
+        CHECK(!tx() && bt_rc_toggle_pauses(&g_h) == ps_want[i], "play status 0x%02X: toggle %s", ps_val[i],
+              ps_want[i] ? "pauses" : "plays");
+    }
+    NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, 0x01);
+    EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);
+    uint8_t l = g_h.rc.pt & 15u;
+    bt_rc_pass(&g_h, BT_PT_TOGGLE);
+    EXPECT_PASS(l, 0x46);
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x02, 0x01);
+    CHECK(!tx() && !(g_h.np.flags & BT_NP_EV(1, BT_NP_HELD)), "an INTERIM naming the other event: ignored");
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x01);
+
+    // Cuts at the field size land on a character boundary: 2-, 3- and 4-byte characters split, and one that fits.
+    char s[200];
+    struct { unsigned pad; const char *ch; unsigned want; } cuts[] = {
+        { 62, "\xC3\xA9", 62 }, { 61, "\xE2\x82\xAC", 61 }, { 60, "\xF0\x9F\x98\x80", 60 }, { 60, "\xE2\x82\xAC", 63 },
+        { 59, "\xF0\x9F\x98\x80", 63 }, { 63, "\xC3\xA9", 63 },
+    };
+    for (unsigned i = 0; i < sizeof cuts / sizeof cuts[0]; i++) {
+        memset(s, 'a', cuts[i].pad);
+        strcpy(s + cuts[i].pad, cuts[i].ch);
+        strcat(s, "tail");
+        np_title(s, (uint16_t)strlen(s), (uint16_t)strlen(s));
+        CHECK(strlen(g_h.np.title) == cuts[i].want && !memcmp(g_h.np.title, s, cuts[i].want) && np_zero_tail(),
+              "title cut %u: %zu bytes kept, want %u", i, strlen(g_h.np.title), cuts[i].want);
+    }
+    memset(s, 'b', 46);
+    strcpy(s + 46, "\xC3\xA9");
+    uint8_t b[600] = { 1 };
+    uint16_t o = np_attr(b, 1, 2, s, 48, 48);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+    CHECK(strlen(g_h.np.artist) == 46 && g_h.np.title[0] == 0 && np_zero_tail(), "artist cut at 47 on a boundary");
+    np_title("abc\xC3", 4, 10);   // the packet ends inside the value, mid character
+    CHECK(!strcmp(g_h.np.title, "abc"), "cut by the packet end: the split character dropped");
+    np_title("ab\0cd", 5, 5);
+    CHECK(!strcmp(g_h.np.title, "ab") && np_zero_tail(), "an embedded NUL ends the value");
+    np_title("\xE2\x82\xAC", 3, 3);
+    CHECK(!strcmp(g_h.np.title, "\xE2\x82\xAC"), "a whole character, not cut: kept");
+
+    // An AVRCP start: the first packet kept, the rest abandoned with AbortContinuingResponse.
+    memset(s, 'x', 200);
+    memcpy(s, "Long \xC3\xA9", 7);
+    b[0] = 1;
+    o = np_attr(b, 1, 1, s, 7, 300);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 1, o, b, o);
+    CHECK(!strcmp(g_h.np.title, "Long \xC3\xA9"), "AVRCP start: the first packet's part kept");
+    EXPECT_CT(BT_RC_LBL_ABORT, 0x00, 0x41, 0x20);
+    seq = g_h.np.seq;
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 2, 20, (const uint8_t *)"yyyyyyyyyyyyyyyyyyyy", 20);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 3, 20, (const uint8_t *)"zzzzzzzzzzzzzzzzzzzz", 20);
+    CHECK(!tx() && g_h.np.seq == seq && !strcmp(g_h.np.title, "Long \xC3\xA9"), "AVRCP continue and end: ignored");
+    np_rsp(BT_RC_LBL_ABORT, 0x09, 0x41, 0, 0, NULL, 0);
+    CHECK(!tx() && g_h.np.seq == seq, "the abort's answer: nothing");
+
+    // An AVCTP-fragmented answer: the first fragment read, its continue and end dropped.
+    {
+        uint8_t p[300] = { BT_RC_LBL_ATTR << 4 | 0x04 | 0x02, 3, 0x11, 0x0E, 0x0C, 0x48, 0x00, 0x00, 0x19, 0x58, 0x20, 0x00 };
+        uint8_t a[200] = { 1 };
+        uint16_t an = np_attr(a, 1, 1, "Fragged", 7, 500);
+        p[12] = 0x01, p[13] = 0xF5;   // the whole answer's length, past this fragment
+        memcpy(p + 14, a, an);
+        phone_pdu(g_rc_lcid, p, (uint16_t)(14u + an), 1021);
+        CHECK(!strcmp(g_h.np.title, "Fragged") && !tx(), "AVCTP start: the first fragment read, no abort");
+        seq = g_h.np.seq;
+        uint8_t c[40] = { BT_RC_LBL_ATTR << 4 | 0x08 | 0x02 };
+        memset(c + 1, 'q', 39);
+        phone_pdu(g_rc_lcid, c, 40, 1021);
+        c[0] = BT_RC_LBL_ATTR << 4 | 0x0C | 0x02;
+        phone_pdu(g_rc_lcid, c, 40, 1021);
+        CHECK(!tx() && g_h.np.seq == seq && !strcmp(g_h.np.title, "Fragged"), "AVCTP continue and end: dropped");
+        p[1] = 0;   // a start too short for its header
+        phone_pdu(g_rc_lcid, p, 3, 1021);
+        CHECK(!tx() && g_h.np.seq == seq, "a 3-byte AVCTP start: dropped");
+    }
+
+    // Malformed answers: none reaches past what arrived, and those not ours change nothing.
+    np_attrs("Base", "Who", "Where");
+    seq = g_h.np.seq;
+    b[0] = 9;   // the count says nine, one arrives
+    o = np_attr(b, 1, 1, "Base", 4, 4);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+    CHECK(np_is("Base", "", "") && g_h.np.seq == (uint8_t)(seq + 1), "a count that lies: what arrived, the rest absent");
+    np_attrs("Base", "Who", "Where");
+    seq = g_h.np.seq;
+    b[0] = 1;
+    o = np_attr(b, 1, 1, "Base", 4, 0xFFFF);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, 0xFFFF, b, o);
+    CHECK(np_is("Base", "", "") && np_zero_tail(), "value length 0xFFFF and parameter length 0xFFFF: clipped");
+    b[0] = 3;   // a duplicate and an unknown ID: the first title kept, artist from the third
+    o = np_attr(b, 1, 1, "First", 5, 5);
+    o = np_attr(b, o, 1, "Second", 6, 6);
+    o = np_attr(b, o, 7, "Genre", 5, 5);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+    CHECK(np_is("First", "", ""), "duplicate ID: the first kept; ID 7 ignored");
+    b[0] = 2;
+    o = np_attr(b, 1, 2, "Who", 3, 3);
+    b[o++] = 0, b[o++] = 0, b[o++] = 0;   // a header cut short after a whole attribute
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+    CHECK(np_is("", "Who", ""), "a header cut short: ignored");
+    seq = g_h.np.seq;
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, 0, NULL, 0);
+    CHECK(np_is("", "", "") && g_h.np.seq == (uint8_t)(seq + 1), "no parameters: nothing to show");
+    np_attrs("Base", "Who", "Where");
+    seq = g_h.np.seq;
+    rc_send(BT_RC_LBL_ATTR << 4 | 2, (const uint8_t[]){ 0x0C, 0x48, 0x00, 0x00, 0x19, 0x58, 0x20, 0x00, 0x00 }, 9);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x31, 0, 1, (const uint8_t[]){ 0 }, 1);   // wrong PDU for the label
+    {
+        uint8_t f[20] = { 0x0C, 0x48, 0x00, 0x00, 0x11, 0x22, 0x20, 0x00, 0x00, 0x01, 0x00 };   // another company
+        rc_send(BT_RC_LBL_ATTR << 4 | 2, f, 11);
+        f[4] = 0x19, f[5] = 0x58, f[2] = 0x7C;   // not vendor-dependent
+        rc_send(BT_RC_LBL_ATTR << 4 | 2, f, 11);
+        f[2] = 0x00;
+        rc_send(BT_RC_LBL_ATTR << 4 | 3, f, 11);   // IPID set
+        f[0] = 0x01;
+        rc_send(BT_RC_LBL_ATTR << 4, f, 11);   // a command, not a response: the Target refuses it
+        CHECK(host_pdu() && g_pdu[0] == (BT_RC_LBL_ATTR << 4 | 2) && g_pdu[3] == 0x0A, "a command on label 14: the Target's REJECTED");
+    }
+    uint8_t pt0 = g_h.rc.pt;
+    np_rsp(BT_RC_LBL_PLAY, 0x0C, 0x20, 0, 1, (const uint8_t[]){ 0 }, 1);    // attributes on the play label
+    np_rsp(BT_RC_LBL_TRACK, 0x0C, 0x20, 0, 1, (const uint8_t[]){ 0 }, 1);   // and on the track label
+    rc_send(BT_RC_LBL_TRACK << 4 | 2, (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x44, 0x00 }, 5);   // a pass answer on 12
+    rc_send(BT_RC_LBL_PLAY << 4 | 2, (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x46, 0x00 }, 5);
+    CHECK(!tx() && g_h.np.seq == seq && np_is("Base", "Who", "Where") && g_h.rc.pt == pt0,
+          "short, wrong PDU, wrong company, pass-through, IPID, wrong label: all ignored");
+
+    // A refused attribute request clears the text.
+    np_rsp(BT_RC_LBL_ATTR, 0x0A, 0x20, 0, 1, (const uint8_t[]){ 0x01 }, 1);
+    CHECK(np_is("", "", "") && g_h.np.seq == (uint8_t)(seq + 1), "REJECTED: text cleared");
+
+    // A request never answered is given up after about three seconds, then sent again.
+    NP_EVT(BT_RC_LBL_TRACK, 0x0D, 0x02, TRACK_ID);
+    EXPECT_CT(BT_RC_LBL_TRACK, 0x03, 0x31, 0x02, 0, 0, 0, 0);
+    EXPECT_ATTR_REQ();
+    NP_EVT(BT_RC_LBL_TRACK, 0x0F, 0x02, TRACK_ID);
+    g_now += 1000000;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && (g_h.np.flags & BT_NP_ATTR_OUT), "one second: still waiting");
+    g_now += 2300000;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_ATTR_REQ();
+    np_attrs("Late", "", "");
+    CHECK(np_is("Late", "", ""), "the retry's answer stored");
+
+    // Track events refused: the text once, then again at each play status change.
+    NP_EVT(BT_RC_LBL_TRACK, 0x0A, 0x02);
+    EXPECT_ATTR_REQ();
+    CHECK(g_h.np.flags & BT_NP_EV(0, BT_NP_OFF), "track refused: off for this channel");
+    np_attrs("Once", "", "");
+    NP_EVT(BT_RC_LBL_TRACK, 0x0D, 0x02, TRACK_ID);
+    CHECK(!tx(), "track off: a CHANGED is not ours");
+    NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, 0x02);
+    EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);
+    EXPECT_ATTR_REQ();
+    np_attrs("Twice", "", "");
+    CHECK(np_is("Twice", "", "") && !bt_rc_toggle_pauses(&g_h), "fetched on the play change; paused");
+    // Play events refused (NOT_IMPLEMENTED): the toggle goes back to its guess from the stream.
+    NP_EVT(BT_RC_LBL_PLAY, 0x08, 0x01);
+    g_h.av.state = BT_AV_STREAMING;
+    CHECK(!tx() && !(g_h.np.flags & BT_NP_PS_KNOWN) && bt_rc_toggle_pauses(&g_h), "play status gone: streaming, so pause");
+    g_h.av.state = BT_AV_IDLE;
+
+    // Owed registrations wait out a full queue, then go in order.
+    g_h.np.flags = BT_NP_EV(0, BT_NP_HELD);
+    g_h.acl_credits = 0;
+    uint16_t full0 = g_h.n[BT_N_QUEUE_FULL];
+    uint8_t e[64] = { 0 };
+    for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 64);
+    full0 = g_h.n[BT_N_QUEUE_FULL];
+    for (int i = 0; i < 40 && g_h.n[BT_N_QUEUE_FULL] == full0; i++) sigcmd(0x08, e, 0);
+    NP_EVT(BT_RC_LBL_TRACK, 0x0D, 0x02, TRACK_ID);
+    CHECK((g_h.np.flags & BT_NP_EV(0, BT_NP_OWED)) && (g_h.np.flags & BT_NP_ATTR_OWED), "queue full: both owed");
+    g_h.acl_credits = 3;
+    int got = 0;
+    while (tx()) {
+        if (rd16(g_out + 6) == g_rc_pcid) {
+            uint8_t lb = g_out[8] >> 4, pdu = g_out[8 + 3 + 6];
+            if (got == 0) CHECK(lb == BT_RC_LBL_TRACK && pdu == 0x31, "the registration first (%u 0x%02X)", lb, pdu);
+            if (got == 1) CHECK(lb == BT_RC_LBL_ATTR && pdu == 0x20, "then the request (%u 0x%02X)", lb, pdu);
+            got++;
+        }
+        nocp(1);
+    }
+    CHECK(got == 2 && (g_h.np.flags & BT_NP_ATTR_OUT), "both sent once (%d)", got);
+    np_attrs("Kept", "Who", "");
+
+    // bt_host_init and link down clear the text and move seq; the toggle guesses again.
+    seq = g_h.np.seq;
+    disconnect();
+    CHECK(np_is("", "", "") && g_h.np.seq == (uint8_t)(seq + 1) && !g_h.np.flags && !g_h.rc.ch, "link down: text gone, seq moved");
+}
+
+// Valid UTF-8 from a small pool of 1- to 4-byte characters; the length in bytes.
+static uint16_t np_rand_utf8(char *s, uint16_t max) {
+    static const char *pool[] = { "a", "Z", " ", "\xC3\xA9", "\xC5\x93", "\xE2\x80\x94", "\xE6\x97\xA5", "\xF0\x9F\x8E\xB5", "\xF0\x9D\x84\x9E" };
+    uint16_t n = 0;
+    while (n < max) {
+        const char *c = pool[rnd() % (sizeof pool / sizeof pool[0])];
+        size_t k = strlen(c);
+        if (n + k > max) break;
+        memcpy(s + n, c, k);
+        n = (uint16_t)(n + k);
+    }
+    return n;
+}
+// The longest prefix of v within cap - 1 bytes that ends on a character boundary.
+static uint16_t np_expect(const char *v, uint16_t n, uint8_t cap) {
+    uint16_t k = n < cap - 1u ? n : (uint16_t)(cap - 1u);
+    while (k && k < n && ((uint8_t)v[k] & 0xC0u) == 0x80u) k--;
+    return k;
+}
+
+// Random answers on the fixed labels; every well-formed attribute answer checked against an oracle.
+static void np_fuzz(int rounds) {
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    encrypt(16);
+    g_rc_pcid = 0x0061;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();
+    static const uint8_t pdus[4] = { 0x20, 0x31, 0x41, 0x10 }, codes[6] = { 0x0C, 0x0D, 0x0F, 0x0A, 0x08, 0x09 };
+    int oracles = 0, bad = 0;
+    for (int r = 0; r < rounds; r++) {
+        uint8_t b[600] = { 0 };
+        char v[3][200];
+        uint16_t vn[3] = { 0, 0, 0 }, o = 1;
+        unsigned kind = rnd() % 4;
+        if (kind == 0) {   // a well-formed STABLE answer: the oracle
+            const uint8_t cap[3] = { BT_NP_TITLE, BT_NP_ARTIST, BT_NP_ALBUM };
+            bool last_cut = rnd() & 1;
+            for (unsigned i = 0; i < 3; i++) {
+                vn[i] = np_rand_utf8(v[i], (uint16_t)(rnd() % 120));
+                uint16_t declared = (uint16_t)(i == 2 && last_cut ? vn[i] + rnd() % 300 : vn[i]);
+                o = np_attr(b, o, i + 1u, v[i], vn[i], declared);
+            }
+            b[0] = 3;
+            np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, (uint8_t)(rnd() % 4 == 0), (uint16_t)(rnd() & 1 ? o : 0xFFFF), b, o);
+            const char *f[3] = { g_h.np.title, g_h.np.artist, g_h.np.album };
+            bool ok = np_zero_tail();
+            for (unsigned i = 0; i < 3; i++) {
+                uint16_t k = np_expect(v[i], vn[i], cap[i]);
+                ok &= strlen(f[i]) == k && !memcmp(f[i], v[i], k);
+            }
+            if (!ok) bad++;
+            oracles++;
+        } else {   // anything on a fixed label: any packet type, code, PDU, length
+            uint8_t f[300], hn = 3;
+            uint16_t n = (uint16_t)(rnd() % 120);
+            for (uint16_t i = 0; i < n; i++) f[i] = (uint8_t)rnd();
+            uint8_t p[310] = { (uint8_t)((12u + rnd() % 4u) << 4 | (rnd() & 3u) << 2 | 2u | (rnd() % 8 == 0)) };
+            if (((p[0] >> 2) & 3u) == 1u) p[1] = (uint8_t)rnd(), hn = 4;
+            p[hn - 2] = 0x11, p[hn - 1] = rnd() % 16 ? 0x0E : 0x0F;
+            if (n >= 10 && rnd() % 4) {
+                const uint8_t hd[10] = { codes[rnd() % 6], 0x48, 0x00, 0x00, 0x19, 0x58, pdus[rnd() % 4], (uint8_t)(rnd() & 3u),
+                                         (uint8_t)(rnd() % 3 ? 0 : rnd()), (uint8_t)rnd() };
+                memcpy(f, hd, 10);
+                if (rnd() & 1) f[10] = (uint8_t)(rnd() % 4), f[11] = 0, f[12] = 0, f[13] = 0, f[14] = (uint8_t)(rnd() % 5);
+            }
+            memcpy(p + hn, f, n);
+            phone_pdu(g_rc_lcid, p, (uint16_t)(hn + n), 1021);
+            CHECK(np_zero_tail(), "fuzz round %d: fields NUL-terminated and zero after", r);
+        }
+        if (rnd() % 8 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(1u + rnd() % BT_PT_COUNT));
+        if (rnd() % 4 == 0) g_now += rnd() % 2000000u;
+        bt_host_tick(&g_h, g_now);
+        while (tx()) {   // presses below the fixed labels; our commands only on 12 to 15
+            if (g_type == BT_PKT_ACL && rd16(g_out + 6) == g_rc_pcid && (g_out[8] & 0x02u) == 0 && g_out[8 + 3 + 2] == 0x7C)
+                CHECK((g_out[8] >> 4) < BT_RC_PT_LABELS, "fuzz: press label %u below the fixed labels", g_out[8] >> 4);
+            if (g_type == BT_PKT_ACL) nocp(1);
+            else cc(rd16(g_out), 0, NULL, 0), cs(rd16(g_out), 0);
+        }
+    }
+    CHECK(bad == 0, "now playing fuzz: %d of %d well-formed answers stored as the oracle says", oracles - bad, oracles);
+    printf("now playing fuzz: %d rounds, %d checked against the oracle, seq %u\n", rounds, oracles, g_h.np.seq);
+    disconnect();
+}
+
 // Reconnect: the paged phone's A2DP up through the media channel, with volume offered.
 static const uint8_t k_sbc_sep[2] = { 6 << 2, 0x00 };
 static void rc_a2dp_up(const BtHostOps *ops) {
@@ -2208,6 +2622,7 @@ static void avrcp_reconnect_tests(void) {
     g_rc_pcid = 0x0062;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
     CHECK(g_h.rc.ch && avctp_chans() == 1, "the phone's AVCTP open");
+    EXPECT_NP_REGS();
     g_now += 10000000u;
     bt_host_tick(&g_h, g_now);
     CHECK(!tx(), "never opened by the DSPi as well");
@@ -2236,6 +2651,7 @@ static void avrcp_reconnect_tests(void) {
     CHECK(g_h.rc.ch && avctp_chans() == 1 && g_h.ch[g_h.rc.ch - 1].lcid == lcid, "our AVCTP open");
     g_rc_lcid = lcid;
     g_rc_pcid = 0x0072;
+    EXPECT_NP_REGS();
     g_level = 20;
     RC_CMD(0, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x05, 0x0D, 0x00, 0x00, 0x00, 0x00);
     RC_REPLY(0, 0x0F, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02, 0x0D, bt_rc_vol(20, 60));
@@ -2251,6 +2667,7 @@ static void avrcp_reconnect_tests(void) {
     lcid = our_avctp_req(&ident);
     g_rc_pcid = 0x0063;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();
     CHECK(g_rc_lcid && g_h.rc.ch && avctp_chans() == 1, "collision: the phone's accepted, ours given up");
     conn_rsp(ident, 0, lcid, 4);
     CHECK(!tx() && g_h.rc.ch && avctp_chans() == 1, "the phone's refusal of ours changes nothing");
@@ -2263,6 +2680,7 @@ static void avrcp_reconnect_tests(void) {
     lcid = our_avctp_req(&ident);
     g_rc_pcid = 0x0064;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();
     conn_rsp(ident, 0x0074, lcid, 0);
     CHECK(host_pdu() && g_pdu[0] == 0x06 && rd16(g_pdu + 4) == 0x0074 && rd16(g_pdu + 6) == lcid,
           "the late success of ours is disconnected");
@@ -2510,6 +2928,8 @@ int main(int argc, char **argv) {
     printf("reconnect fuzz: connections %u, L2CAP connections %u, AVDTP signals %u\n", g_h.n[BT_N_CONNS], g_h.n[BT_N_L2_CONNS], g_h.n[BT_N_AV_SIGNALS]);
     avrcp_tests();
     avrcp_reconnect_tests();
+    now_playing_tests();
+    np_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     dr_acceptor_tests();
     dr_initiator_tests();
     empty_name();   // last: it re-initialises the shared host

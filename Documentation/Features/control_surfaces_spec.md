@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -106,6 +106,16 @@ Caps v23 appends nouns 81-86, `BT_PLAY`, `BT_PAUSE`, `BT_STOP`, `BT_NEXT`,
 AVRCP transport command to the connected phone through `RADIO.BT_REMOTE`. They
 work only in radio builds (`DSPI_RADIO`); elsewhere their action masks read 0.
 No structure or stored-config changes; `noun_count` reads 87.
+
+Caps v24 appends nouns 87-90, `BT_TITLE`, `BT_ARTIST`, `BT_ALBUM` and
+`BT_PLAYING` (sections 2.5 and 4.3): what the connected phone is playing. The
+first three are the first text nouns, a new kind `CS_KIND_TEXT` (3) with no
+value and no action, shown only on a display page. They carry the new noun
+flag `CS_NDF_DISPLAY` (`0x02`) in `dflags`, which marks a noun a display page
+may show although its `actions` mask is 0. `BT_PLAYING` is a read-only bool.
+All four work only in radio builds; elsewhere every field that could make
+them usable reads 0. No structure or stored-config changes; `noun_count`
+reads 91.
 
 Writing style note: this doc avoids em-dashes per project convention.
 
@@ -268,7 +278,7 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
 | 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23; read `noun_count`) |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-90 at caps v24; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -352,19 +362,19 @@ reads `max_bindings`. See `control_surfaces_aux_spec.md`.
 
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22 and 0-86 at caps v23).
+Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23 and 0-90 at caps v24).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `kind` | `CS_KIND_CONTINUOUS` (0), `CS_KIND_BOOL` (1), `CS_KIND_ENUM` (2) |
+| 0 | 1 | `kind` | `CS_KIND_CONTINUOUS` (0), `CS_KIND_BOOL` (1), `CS_KIND_ENUM` (2), `CS_KIND_TEXT` (3, caps v24: a line of text with no value, display pages only) |
 | 1 | 1 | `enum_count` | valid enum values `0..enum_count-1` (`CS_KIND_ENUM` only) |
-| 2 | 2 | `actions` (uint16) | `CS_ACT_BIT` mask this noun accepts; **0 = noun unavailable on this platform** (e.g. `ADAT_ACTIVE` on RP2040) |
+| 2 | 2 | `actions` (uint16) | `CS_ACT_BIT` mask this noun accepts; **0 = noun unavailable on this platform** (e.g. `ADAT_ACTIVE` on RP2040), unless `dflags` has `CS_NDF_DISPLAY` |
 | 4 | 2 | `min_q` (int16) | continuous range low end, unit-encoded (2.1) |
 | 6 | 2 | `max_q` (int16) | continuous range high end |
 | 8 | 1 | `unit` | `CS_UNIT_*` (2.1) |
 | 9 | 1 | `target_kind` | `CS_TARGET_*` (4.4) |
 | 10 | 1 | `target_count` | valid `target` values `0..target_count-1`; 0 when untargeted |
-| 11 | 1 | `dflags` | `CS_NDF_DEFERRED` (`0x01`): apply is deferred; the engine steps from a target shadow (7.2) |
+| 11 | 1 | `dflags` | `CS_NDF_DEFERRED` (`0x01`): apply is deferred; the engine steps from a target shadow (7.2). `CS_NDF_DISPLAY` (`0x02`, caps v24): a display page may show the noun though `actions` is 0; nothing else may bind it |
 
 ### 2.6 `CsStatusPacket` (41 bytes)
 
@@ -677,7 +687,9 @@ pins -> PWM slice.
   `VC_ERR_ADDRESS` (a STALL on USB, the code in the status byte on UART/I2C).
 - A noun whose `actions == 0` is unavailable on this platform or build
   (`ADAT_ACTIVE` and the upmixer nouns on RP2040, the `BT_*` nouns without a
-  radio build); grey it out.
+  radio build); grey it out. Exception (caps v24): with `CS_NDF_DISPLAY` in
+  `dflags` the noun is available as a display page line only. A host that
+  predates v24 sees `actions == 0` and greys it out, which is safe.
 
 ### 4.2 Type table (`CsType` -> allowed actions, pins, class)
 
@@ -802,6 +814,10 @@ Action-mask groups used below:
 | `BT_NEXT` | 84 | BOOL | - | radio builds only | - | `TRIGGER` |
 | `BT_PREV` | 85 | BOOL | - | radio builds only | - | `TRIGGER` |
 | `BT_PLAY_PAUSE` | 86 | BOOL | - | radio builds only | - | `TRIGGER` |
+| `BT_TITLE` | 87 | TEXT | - | up to 63 bytes of UTF-8; `dflags` `CS_NDF_DISPLAY` in radio builds only | - | none (0) |
+| `BT_ARTIST` | 88 | TEXT | - | up to 47 bytes; as `BT_TITLE` | - | none (0) |
+| `BT_ALBUM` | 89 | TEXT | - | up to 47 bytes; as `BT_TITLE` | - | none (0) |
+| `BT_PLAYING` | 90 | BOOL | - | radio builds only (mask 0 elsewhere) | - | BOOL-RO |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -908,6 +924,8 @@ target and dispatches it.
 | `PRESET_SAVE` | `STORE.PRESET_SAVE` (zero-length SET, `wValue` = active slot) | `TRIGGER` saves the live state to the currently active preset slot via the deferred pipeline-safe path a host save takes. Device-global state (output config in independent mode, CS bindings) is not saved; those keep `STORE.OUTPUT_CONFIG_SAVE` and `CS.SAVE`. |
 | `OUTPUT_LATENCY` | `OUTPUT.LATENCY` (SET, 1-byte option ID = value + 1) | Requests an output latency option. Deferred (`CS_NDF_DEFERRED`): the main loop stores it in the directory and restarts every output together at the new target, exactly as a host SET does, so detents in flight coalesce and slot alignment is kept. Reads the *requested* option, not the one in force; a stream-only option (0.67 or 1 ms) chosen on USB input runs as 2 ms but still reads as chosen. INC+WRAP cycles. |
 | `BT_PLAY` .. `BT_PLAY_PAUSE` | `RADIO.BT_REMOTE` (SET, 1-byte action = noun - 80: 1 play, 2 pause, 3 stop, 4 next, 5 previous, 6 play/pause) | `TRIGGER` sends one AVRCP PASS THROUGH press and release to the connected phone. `BT_PLAY_PAUSE` sends pause while the phone streams, unless it already accepted a pause or stop on that stream, and play otherwise. With no AVRCP channel the press is dropped (`VC_ERR_STATE`, not retried); a full send queue answers `VC_ERR_BUSY`, which the engine retries. Reads 0. |
+| `BT_TITLE`, `BT_ARTIST`, `BT_ALBUM` | (read-only, `RADIO.BT_NOW_PLAYING`) | The phone's AVRCP track title, artist and album, for display pages only (`control_surfaces_display_spec.md`, "Text pages"). No value: an indicator, encoder or button cannot bind them, and `CYCLE_ALL` skips them. Empty (shown as `--`) with no phone, no AVRCP channel, or a phone that sends no metadata. |
+| `BT_PLAYING` | (read-only) | 1 while the phone reports playing (or seeking), 0 when stopped, paused or unknown. With no play status from the phone it falls back to the stream: 1 while it streams, unless the phone accepted our pause on that stream. Drives `IND_EQUALS` (a "playing" LED). A display shows `--`, `Stopped`, `Paused` or `Playing`. |
 
 ### 5.1 Enum stepping detail
 
@@ -1252,7 +1270,8 @@ All multi-byte fields little-endian. `slot` is 0-15. Field offsets per 2.2:
    header length.
 2. For each noun `n` in `0 .. noun_count-1`: GET `CS.NOUN_DESC`, `wValue=n` -> 12-byte
    `CsNounDesc`. Cache kind, unit, enum_count, range, target kind/count,
-   dflags, and the accepted-action mask. Skip nouns with `actions == 0`.
+   dflags, and the accepted-action mask. Skip nouns with `actions == 0`,
+   except in the display page picker, which also offers `CS_NDF_DISPLAY` nouns.
 3. Build the picker UI: for each type, offer the nouns whose action mask
    intersects the type's action mask; offer only the intersecting actions.
    For targeted nouns, offer a channel (and band) picker sized by

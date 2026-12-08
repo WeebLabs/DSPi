@@ -1,7 +1,7 @@
 /*
  * bt_host.h: Bluetooth Classic host above bt_ctl.c (SDK-free, no bus, no clock of its own):
  * HCI events and commands, one ACL link, L2CAP basic mode, SDP server, AVDTP SBC sink with delay
- * reporting, AVRCP absolute volume and transport commands.
+ * reporting, AVRCP absolute volume, transport commands and now playing.
  * Everything here lives in a lease; packets in through bt_host_rx(), out through bt_host_tx().
  * Design: current_architecture.md "Bluetooth audio"; plan: wifi_bluetooth/bluetooth_audio_subplan.md.
  */
@@ -98,7 +98,7 @@ typedef struct {
     uint8_t  flags;          // BT_RC_*
     uint8_t  frag;           // BT_RC_REG | label of a fragmented command being discarded
     uint8_t  frag_sub, frag_op;   // its AV/C subunit and opcode, for the NOT_IMPLEMENTED at its end
-    uint8_t  pt;             // pass-through we send: next label (low 4 bits), the phone's answer to the last press (high 4)
+    uint8_t  pt;             // pass-through we send: next label (low 4 bits, < BT_RC_PT_LABELS), the phone's answer to the last press (high 4)
     uint16_t acc;            // labels still owed the ACCEPTED of a SetAbsoluteVolume (queue was full)
     uint16_t paused;         // BT_RC_PAUSED: ms.starts when the phone accepted our pause or stop
     uint32_t open_at;        // BT_RC_ARMED: when the host opens AVCTP itself if the phone has not
@@ -108,6 +108,30 @@ enum { BT_RC_INTERIM = 1, BT_RC_SET = 2, BT_RC_TRIED = 4, BT_RC_ARMED = 8, BT_RC
 #define BT_RC_OPEN_US       3000000u    // after the media channel opens; phones normally open AVCTP sooner
 // Transport actions we send as AVRCP pass-through (RADIO.BT_REMOTE values). Append only.
 enum { BT_PT_NONE = 0, BT_PT_PLAY, BT_PT_PAUSE, BT_PT_STOP, BT_PT_NEXT, BT_PT_PREV, BT_PT_TOGGLE, BT_PT_COUNT };
+// Our AVCTP transaction labels: presses cycle below BT_RC_PT_LABELS, every other command has its own.
+#define BT_RC_PT_LABELS     12u
+enum { BT_RC_LBL_TRACK = 12, BT_RC_LBL_PLAY, BT_RC_LBL_ATTR, BT_RC_LBL_ABORT };
+
+// AVRCP Controller now playing (current_architecture.md "AVRCP now playing"). Text is UTF-8, NUL terminated,
+// cut at a character boundary; seq moves on every change of it and survives the clear when the link goes.
+#define BT_NP_TITLE         64u
+#define BT_NP_ARTIST        48u
+#define BT_NP_ALBUM         48u
+typedef struct {
+    uint16_t flags;          // BT_NP_*
+    uint8_t  ps;             // play status as the phone last reported it (AVRCP 1.6 6.7.1), with BT_NP_PS_KNOWN
+    uint8_t  seq;
+    uint8_t  at;             // BT_NP_ATTR_OUT: when the request went, in 2^20 us units (wraps)
+    char     title[BT_NP_TITLE], artist[BT_NP_ARTIST], album[BT_NP_ALBUM];
+} BtNowPlaying;
+// One nibble per event, track changed (BT_NP_EV(0, ...)) and play status (BT_NP_EV(1, ...)).
+enum { BT_NP_OWED = 1, BT_NP_OUT = 2, BT_NP_HELD = 4, BT_NP_OFF = 8 };   // OUT: sent, no INTERIM yet; OFF: refused
+#define BT_NP_EV(e, bit)    ((uint16_t)((bit) << 4 * (e)))
+#define BT_NP_ATTR_OWED     0x0100u
+#define BT_NP_ATTR_OUT      0x0200u
+#define BT_NP_ABORT_OWED    0x0400u
+#define BT_NP_PS_KNOWN      0x0800u
+#define BT_NP_ATTR_WAIT     3u           // 2^20 us ticks an unanswered attribute request blocks the next
 
 typedef struct {
     uint8_t  state;          // BT_AV_*
@@ -168,6 +192,7 @@ typedef struct {
     uint8_t  aclq[BT_ACLQ_BYTES];
     uint8_t  reasm[BT_L2_REASM];
     uint8_t  sdp[BT_SDP_SCRATCH];
+    BtNowPlaying np;
 } BtHost;
 
 // Reconnect round and the initiator path after it (current_architecture.md "Bluetooth reconnect").
@@ -231,7 +256,8 @@ void bt_rc_reset(BtHost *h);
 void bt_rc_kick(BtHost *h, uint32_t now_us);   // owed replies, a local volume change, the AVCTP open fallback
 // One BT_PT_* action as a pass-through press and release: 1 queued, 0 no queue room, -1 no AVCTP channel.
 int bt_rc_pass(BtHost *h, uint8_t action);
-bool bt_rc_toggle_pauses(const BtHost *h);   // BT_PT_TOGGLE would send pause now
+// BT_PT_TOGGLE would send pause now: the phone's play status when it reports one, else a guess from the stream.
+bool bt_rc_toggle_pauses(const BtHost *h);
 
 // Absolute volume (0..127) and a level 0..top (0 silent, top 0 dB), linear in dB; each inverts the other.
 uint8_t bt_rc_level(uint8_t vol, uint8_t top);

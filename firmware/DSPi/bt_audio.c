@@ -613,8 +613,8 @@ static void play_poll(BtSel *s) {
 }
 
 // Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock,
-// the pause threshold, the reconnect retry tick, the AVRCP volume follow and the delay report follow:
-// all ride the LED heartbeat's 0.5 s full pass).
+// the pause threshold, the reconnect retry tick, the AVRCP volume follow, the now playing request
+// timeout and the delay report follow: all ride the LED heartbeat's 0.5 s full pass).
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -669,6 +669,42 @@ void bt_audio_remote_status(uint8_t out[BT_REMOTE_STATUS_LEN]) {
     out[5] = (uint8_t)(h->av.dr_sent >> 8);
     out[6] = (uint8_t)now;
     out[7] = (uint8_t)(now >> 8);
+}
+
+void bt_audio_now_playing(uint8_t out[BT_NOW_PLAYING_LEN]) {
+    memset(out, 0, BT_NOW_PLAYING_LEN);
+    if (!s_bt) return;
+    const BtHost *h = &s_bt->host;
+    const BtNowPlaying *np = &h->np;
+    _Static_assert(4u + sizeof np->title + sizeof np->artist + sizeof np->album == BT_NOW_PLAYING_LEN, "layout");
+    uint16_t f = np->flags;
+    out[0] = (uint8_t)((h->rc.ch ? 0x01u : 0u) | (f & BT_NP_EV(0, BT_NP_HELD) ? 0x02u : 0u) |
+                       (f & BT_NP_EV(1, BT_NP_HELD) ? 0x04u : 0u) | (f & BT_NP_EV(0, BT_NP_OFF) ? 0x08u : 0u) |
+                       (f & BT_NP_EV(1, BT_NP_OFF) ? 0x10u : 0u) | (f & BT_NP_PS_KNOWN ? 0x20u : 0u) |
+                       (bt_rc_toggle_pauses(h) ? 0x40u : 0u) | (f & BT_NP_ATTR_OUT ? 0x80u : 0u));
+    out[1] = f & BT_NP_PS_KNOWN ? np->ps : 0xFFu;
+    out[2] = np->seq;
+    memcpy(out + 4, np->title, sizeof np->title);
+    memcpy(out + 4 + sizeof np->title, np->artist, sizeof np->artist);
+    memcpy(out + 4 + sizeof np->title + sizeof np->artist, np->album, sizeof np->album);
+}
+
+_Static_assert(BT_AUDIO_NP_TEXT_MAX == BT_NP_TITLE && BT_NP_TITLE >= BT_NP_ARTIST && BT_NP_TITLE >= BT_NP_ALBUM,
+               "the longest now playing field");
+const char *bt_audio_np_text(uint8_t field) {
+    if (!s_bt || field > 2) return "";
+    const BtNowPlaying *np = &s_bt->host.np;
+    return field == 0 ? np->title : field == 1 ? np->artist : np->album;
+}
+
+uint8_t bt_audio_np_seq(void) { return s_bt ? s_bt->host.np.seq : 0u; }
+
+uint8_t bt_audio_np_state(void) {
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    if (!h || !h->connected) return BT_AUDIO_NP_NONE;
+    if (bt_rc_toggle_pauses(h)) return BT_AUDIO_NP_PLAYING;
+    // AVRCP 1.6 6.7.1: 0 stopped; paused, an error and no report at all read as paused.
+    return (h->np.flags & BT_NP_PS_KNOWN) && h->np.ps == 0 ? BT_AUDIO_NP_STOPPED : BT_AUDIO_NP_PAUSED;
 }
 
 // A host not yet configured reads the name in its own script, so only a live one needs telling.

@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -101,8 +101,8 @@ persists the seeded state with it.
 `mode`: 0 = HOME_FIXED (show `home_page`), 1 = CYCLE_SELECTED (rotate the
 active pages at `dwell`), 2 = CYCLE_ALL (rotate the untargeted,
 platform-available nouns at `dwell`, no page table needed; MACRO and the
-three display nouns are skipped, and a rotation always renders in the small
-font).
+three display nouns are skipped, as are the text nouns (their action mask is
+0, s5.3), and a rotation always renders in the small font).
 
 The overlay is orthogonal to mode and enabled by default: when a monitored
 item changes, its page is shown for `overlay_hold`, then the home content
@@ -352,6 +352,72 @@ with the glyphs knocked out of it at 128 steps. This is why the model table
 carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
+### 5.3 Text pages (caps v24)
+*Last updated: 2026-12-08 (new)*
+
+A text noun (`CS_KIND_TEXT`) has no value, only a line of text. The only
+ones are `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), what the connected
+phone says it is playing, and they exist in radio builds only. Their action
+mask is 0 and their `dflags` carry `CS_NDF_DISPLAY` (`0x02`), so a page may
+show them but no control, indicator, macro or CYCLE_ALL can use them. In a
+build without a radio `dflags` reads 0 and a page naming one is refused with
+`CS_STATUS_INVALID_NOUN`. `BT_PLAYING` (90) is an ordinary read-only bool and
+renders as `--` (no phone), `Stopped`, `Paused` or `Playing`.
+
+**Fold.** The phone sends UTF-8 and the fonts are ASCII 32-126, so the text
+is folded before layout (`control_surfaces_text.c`, both tables in flash):
+
+- Latin-1 and Latin Extended-A letters (U+00C0-U+017F) become their base
+  letter: `Beyoncé` reads `Beyonce`, `Æ` `A`, `ß` `s`, `Ł` `L`. Latin-1
+  symbols (U+00A0-U+00BF) take the nearest ASCII (`©` `C`, `«` `<`, `¿` `?`).
+- General punctuation (U+2000-U+203A) becomes ASCII: curly quotes straight,
+  dashes `-`, the ellipsis `...`, spaces ` `. U+2212 (minus) is `-`.
+- Soft hyphen, zero-width characters, combining marks (U+0300-U+036F),
+  variation selectors and the BOM are dropped, so `e` plus a combining acute
+  reads `e`.
+- Controls become a space. Anything else, and every malformed, overlong or
+  surrogate sequence, becomes `?` (one per code point, or per bad byte).
+
+**Placeholder.** Empty text (no phone, no AVRCP channel, a phone that sends
+no metadata, or an empty field) renders `--`.
+
+**Scroll.** Text wider than its value line scrolls left one column per step:
+the start is held 2 s, each step lasts 350 ms, the end is held 1.5 s, then
+the text jumps back to its start. The width is the line's columns (12 for a
+LARGE value on a graphic panel) less the edit marker room, so arming edit
+does not make scrolled text collide with a marker. The scroll restarts from
+the start whenever the text changes, the page or window width changes, or the
+text leaves the screen and comes back.
+
+The step is set by the slowest bus a display can sit on. A scroll step dirties
+one value line, which the driver rewrites whole:
+
+| Model | One step costs | Share of a 350 ms step |
+|---|---|---|
+| HD44780 behind a PCF8574, 100 kHz | address write (5 B) plus 4 B per column (1 + 4 x 16 = 65 B, or 81 B at 20 columns), 9 bits a byte: about 6.4 ms (16 columns), 7.7 ms (20) | about 2 % |
+| SSD1306 / SH1106, 400 kHz, LARGE value | two page rows of about 135 ring words each, drained at most 16 words per 1 ms tick: about 18 ms | about 5 % |
+
+So a step leaves the bus idle about 95 % of the time and every other row
+change still lands on time. A step never tears: the render that applies it
+starts only when the previous row has gone out whole, and the step is due
+from the 1 ms tick rather than the 32-tick render decimation, so steps stay
+evenly spaced.
+
+**Track change pop.** When the title changes to a non-empty one, the overlay
+shows the `BT_TITLE` page for `overlay_hold`, but only when such a page is
+configured (untargeted, not grouped). `CS_DCFG_OVERLAY_ANY` does not
+synthesize one, since it covers items the user adjusts, not tracks. No pop
+happens while edit is armed (the overlay would become the edited item), for
+the title already playing when the display comes up, or when the text clears.
+A pop that also changes the title restarts the scroll, so a long title is held
+at its start for the whole 2 s default hold.
+
+**Cost.** Radio builds only: the fold and scroll module is about 0.8 KB of
+flash, 285 B of it the two tables, plus 14 B of statics in the display module
+(the scroll clock and the pop's last seen title). The folded text is a 64 B
+stack buffer during a render. Plain builds carry only the four noun rows and
+labels.
+
 ## 6. Driver architecture
 
 One byte-budget state machine on the existing 1 kHz tick, per the
@@ -430,7 +496,7 @@ the same free I2C instance, one display per device, all other binding fields
 0. Config: mode 0-2, `home_page` < 16, `dwell` >= 10 when a cycle mode is
 set, no unknown flag bits, reserved bytes 0.
 Page: ACTIVE implies the noun exists on this platform (non-empty action
-mask); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns
+mask, or `CS_NDF_DISPLAY` in its `dflags` for the text nouns of s5.3); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns
 (`CS_STATUS_INVALID_PAGE`); a non-ACTIVE record must be all-zero;
 target/index/group rules identical to bindings, and GROUP pages follow group
 edits exactly as grouped bindings do (a page whose group empties renders

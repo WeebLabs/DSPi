@@ -37,6 +37,9 @@
 #if PICO_RP2350
 #include "adat_output.h"
 #endif
+#ifdef DSPI_RADIO
+#include "bt_audio.h"
+#endif
 
 #include <math.h>
 
@@ -115,8 +118,12 @@ extern volatile bool sync_started;
 // pattern as ADAT.
 #ifdef DSPI_RADIO
 #define CS_BT_ACTS  CS_ACT_BIT(CS_ACT_TRIGGER)
+#define CS_BT_RO    CS_BOOL_RO
+#define CS_BT_TEXT  CS_NDF_DISPLAY
 #else
 #define CS_BT_ACTS  0
+#define CS_BT_RO    0
+#define CS_BT_TEXT  0
 #endif
 
 // Latency enum value v is option ID v + 1; the IDs are dense from 1.
@@ -289,6 +296,10 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_NEXT]         = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_BT_PREV]         = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_BT_PLAY_PAUSE]   = { CS_KIND_BOOL, 0, CS_BT_ACTS, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_TITLE]        = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_BT_ARTIST]       = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_BT_ALBUM]        = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_BT_PLAYING]      = { CS_KIND_BOOL, 0, CS_BT_RO, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -559,7 +570,10 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             float gr = (float)limiter_meter_centidb(target) * 0.01f;
             return (gr > CS_LIMITER_GR_MAX_DB) ? CS_LIMITER_GR_MAX_DB : gr;
         }
-        default: return 0.0f;
+#ifdef DSPI_RADIO
+        case CS_NOUN_BT_PLAYING:         return bt_audio_np_state() == BT_AUDIO_NP_PLAYING ? 1.0f : 0.0f;
+#endif
+        default: return 0.0f;   // text nouns have no value
     }
 }
 
