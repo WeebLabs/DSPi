@@ -234,13 +234,14 @@ static uint16_t open_chan(uint16_t psm, uint16_t rcid, uint16_t mtu) {
 }
 
 static void config_script(void) {
-    static const uint16_t ops[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43 };
+    static const uint16_t ops[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
         EXPECT_CMD(ops[i]);
         if (ops[i] == 0x0C13) CHECK(g_out[2] == 248 && !memcmp(g_out + 3, "DSPi Test", 10), "local name");
         if (ops[i] == 0x0C52) CHECK(g_out[4] == 10 && g_out[5] == 0x09 && !memcmp(g_out + 6, "DSPi Test", 9) &&
                                     g_out[15] == 3 && g_out[16] == 0x03 && rd16(g_out + 17) == 0x110B, "EIR");
         if (ops[i] == 0x0C24) CHECK(g_out[3] == 0x28 && g_out[4] == 0x04 && g_out[5] == 0x24, "class of device");
+        if (ops[i] == 0x0C18) CHECK(g_out[2] == 2 && rd16(g_out + 3) == 0x1400, "page timeout 3.2 s");
         CHECK(!tx(), "one command at a time");
         cc(ops[i], 0, NULL, 0);
     }
@@ -888,7 +889,7 @@ static void run_out(const char *want, int *names, int *eirs, int *total, int lin
 
 // The script up to and including the command at index stop, left unanswered.
 static void script_until(const BtHostOps *ops, unsigned stop) {
-    static const uint16_t seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43 };
+    static const uint16_t seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
     bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     for (unsigned i = 0; i <= stop; i++) {
         EXPECT_CMD(seq[i]);
@@ -978,7 +979,7 @@ static void rename_tests(const BtHostOps *ops) {
     CHECK(g_h.cmdq_len == 0, "early rename: nothing queued");
     cc(0x0C56, 0, NULL, 0);
     run_out("Early", &nm, &ei, &tot, __LINE__);
-    CHECK(nm == 1 && ei == 1 && tot == 7 && g_h.state == BT_HOST_READY, "early rename: no duplicate (%d %d %d)", nm, ei, tot);
+    CHECK(nm == 1 && ei == 1 && tot == 8 && g_h.state == BT_HOST_READY, "early rename: no duplicate (%d %d %d)", nm, ei, tot);
 
     // The name write out: it is redone after it, the script's EIR reads the new name, the steps carry on.
     set_name("Old");
@@ -996,6 +997,8 @@ static void rename_tests(const BtHostOps *ops) {
     cc(0x0C47, 0, NULL, 0);
     EXPECT_CMD(0x0C43);
     cc(0x0C43, 0, NULL, 0);
+    EXPECT_CMD(0x0C18);
+    cc(0x0C18, 0, NULL, 0);
     EXPECT_CMD(0x0C1A);
     cc(0x0C1A, 0, NULL, 0);
     CHECK(g_h.state == BT_HOST_READY && !tx(), "mid-script: ready, nothing more");
@@ -1006,11 +1009,11 @@ static void rename_tests(const BtHostOps *ops) {
     set_name("Late");
     bt_host_rename(&g_h);
     cc(0x0C52, 0, NULL, 0);
-    static const uint16_t after[] = { 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C1A };
-    for (unsigned i = 0; i < 5; i++) {
+    static const uint16_t after[] = { 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18, 0x0C1A };
+    for (unsigned i = 0; i < 6; i++) {
         EXPECT_CMD(after[i]);
         if (i < 2) CHECK(name_is("Late"), "late in the script: 0x%04X has the new name", after[i]);
-        CHECK(g_h.state == BT_HOST_CONFIG || i == 4, "late in the script: still configuring until the scan write");
+        CHECK(g_h.state == BT_HOST_CONFIG || i == 5, "late in the script: still configuring until the scan write");
         cc(after[i], 0, NULL, 0);
     }
     CHECK(g_h.state == BT_HOST_READY && !tx(), "late in the script: ready, nothing more");
@@ -1072,12 +1075,732 @@ static void reach_tests(const BtHostOps *ops) {
     CHECK(!tx(), "nothing more to send");
 }
 
+// ---- reconnect: paging bonded phones and the initiator path (bt_host.c ini_kick) ----
+static const uint8_t k_bonds[3][6] = { { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6 }, { 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6 },
+                                       { 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6 } };
+static uint8_t g_rc_bonds = 3;
+static bool rc_bond_at(void *ctx, uint8_t i, uint8_t a[6]) {
+    (void)ctx;
+    if (i >= g_rc_bonds) return false;
+    memcpy(a, k_bonds[i], 6);
+    return true;
+}
+static bool rc_bond_find(void *ctx, const uint8_t a[6], uint8_t key[16]) {
+    (void)ctx;
+    for (unsigned i = 0; i < g_rc_bonds; i++)
+        if (!memcmp(a, k_bonds[i], 6)) {
+            memset(key, 0x40 + (int)i, 16);
+            return true;
+        }
+    return false;
+}
+
+static void expect_page(const uint8_t a[6], int line) {
+    expect_cmd(0x0405, line);
+    CHECK(g_out[2] == 13 && !memcmp(g_out + 3, a, 6) && rd16(g_out + 9) == 0xCC18 && g_out[11] == 0x01 &&
+              g_out[15] == 0x01, "line %d: Create_Connection to the bond, R1, role switch allowed", line);
+    CHECK(!memcmp(g_h.peer, a, 6), "line %d: the paged address reads back", line);
+}
+#define EXPECT_PAGE(a) expect_page(a, __LINE__)
+
+// The script with bonds: the round's first page goes ahead of the scan write.
+static void rc_ready(const BtHostOps *ops) {
+    static const uint16_t seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
+    bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++) {
+        EXPECT_CMD(seq[i]);
+        cc(seq[i], 0, NULL, 0);
+    }
+    EXPECT_PAGE(k_bonds[0]);
+    cs(0x0405, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(g_h.state == BT_HOST_READY && !tx() && g_h.ini == (BT_INI(BT_INI_PAGE, 0) | BT_INI_SENT), "paging the newest bond");
+}
+
+static void conn_complete(const uint8_t a[6], uint8_t status, uint16_t handle) {
+    uint8_t c[11] = { status };
+    wr16(c + 1, handle);
+    memcpy(c + 3, a, 6);
+    c[9] = 0x01;
+    evt(0x03, c, 11);
+}
+
+static void conn_request(const uint8_t a[6]) {
+    uint8_t p[10];
+    memcpy(p, a, 6);
+    p[6] = 0x28; p[7] = 0x04; p[8] = 0x5A;
+    p[9] = 0x01;
+    evt(0x04, p, 10);
+}
+
+// The paged phone answered: authentication with its stored key, then encryption.
+static void rc_secure(unsigned bond) {
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    uint8_t p[6];
+    memcpy(p, k_bonds[bond], 6);
+    evt(0x17, p, 6);
+    EXPECT_CMD(0x040B);
+    CHECK(g_out[9] == 0x40 + bond, "the bond's own key");
+    cc(0x040B, 0, p, 6);
+    uint8_t ac[3] = { 0 };
+    wr16(ac + 1, HANDLE);
+    evt(0x06, ac, 3);
+    EXPECT_CMD(0x0413);
+    cs(0x0413, 0);
+    encrypt(16);
+}
+
+static void l2_reply(uint8_t code, uint8_t ident, const uint8_t *d, uint16_t n) {
+    uint8_t s[40] = { code, ident };
+    wr16(s + 2, n);
+    memcpy(s + 4, d, n);
+    phone_pdu(1, s, (uint16_t)(4u + n), 1021);
+}
+
+// Our Connection Request for AVDTP: returns our CID, its ident in *ident.
+static uint16_t our_conn_req(uint8_t *ident) {
+    CHECK(host_pdu() && g_pdu_cid == 1 && g_pdu[0] == 0x02 && rd16(g_pdu + 4) == BT_PSM_AVDTP, "our AVDTP Connection Request");
+    *ident = g_pdu[1];
+    return rd16(g_pdu + 6);
+}
+
+static void conn_rsp(uint8_t ident, uint16_t pcid, uint16_t lcid, uint16_t result) {
+    uint8_t r[8];
+    wr16(r, pcid);
+    wr16(r + 2, lcid);
+    wr16(r + 4, result);
+    wr16(r + 6, 0);
+    l2_reply(0x03, ident, r, 8);
+}
+
+// The phone accepts our channel, then configuration both ways. Returns our CID.
+static uint16_t phone_accepts(uint16_t pcid, uint16_t want_mtu) {
+    uint8_t ident;
+    uint16_t lcid = our_conn_req(&ident);
+    conn_rsp(ident, pcid, lcid, 1);
+    CHECK(!tx(), "pending: nothing from us");
+    conn_rsp(ident, pcid, lcid, 0);
+    CHECK(host_pdu() && g_pdu[0] == 0x04 && rd16(g_pdu + 4) == pcid && rd16(g_pdu + 10) == want_mtu, "our configuration (MTU %u)",
+          rd16(g_pdu + 10));
+    uint8_t our_ident = g_pdu[1];
+    uint8_t d[8];
+    wr16(d, lcid);
+    wr16(d + 2, 0);
+    d[4] = 0x01; d[5] = 2; wr16(d + 6, 895);
+    sigcmd(0x04, d, 8);
+    CHECK(host_pdu() && g_pdu[0] == 0x05 && rd16(g_pdu + 4) == pcid && rd16(g_pdu + 8) == 0, "phone's configuration accepted");
+    uint8_t r[6];
+    wr16(r, lcid);
+    wr16(r + 2, 0);
+    wr16(r + 4, 0);
+    l2_reply(0x05, our_ident, r, 6);
+    return lcid;
+}
+
+// Our AVDTP command on the signalling channel: label = phase.
+static void expect_av_cmd(uint8_t label, uint8_t sig, int line) {
+    bool got = host_pdu();
+    CHECK(got && g_pdu_cid == 0x0070 && g_pdu[0] == (uint8_t)(label << 4) && g_pdu[1] == sig,
+          "line %d: our AVDTP command %u label %u (got 0x%02X 0x%02X)", line, sig, label, got ? g_pdu[0] : 0, got ? g_pdu[1] : 0);
+}
+#define EXPECT_AV(label, sig) expect_av_cmd(label, sig, __LINE__)
+
+static void phone_av_rsp(uint16_t lcid, uint8_t label, uint8_t sig, uint8_t msg, const uint8_t *d, uint16_t n) {
+    uint8_t p[64] = { (uint8_t)(label << 4 | msg), sig };
+    memcpy(p + 2, d, n);
+    phone_pdu(lcid, p, (uint16_t)(2u + n), 1021);
+}
+
+// Endpoints: 1 in use, 2 a source (AAC, as Get Capabilities shows), 4 a sink, 6 an SBC source.
+static const uint8_t k_seps[8] = { 1 << 2 | 2, 0x00, 2 << 2, 0x00, 4 << 2, 0x08, 6 << 2, 0x00 };
+static const uint8_t k_aac[10] = { 0x01, 0, 0x07, 6, 0x00, 0x02, 0x80, 0x01, 0x8C, 0x84 };
+static const uint8_t k_phone_sbc[10] = { 0x01, 0, 0x07, 6, 0x00, 0x00, 0xFF, 0xFF, 2, 250 };
+
+// From a paged phone's answer to the signalling channel open and our Discover out. Returns our CID.
+static uint16_t rc_to_discover(unsigned bond) {
+    conn_complete(k_bonds[bond], 0, HANDLE);
+    CHECK(g_h.connected && BT_INI_PH(g_h.ini) == BT_INI_AUTH, "paged phone connected: ours to drive");
+    rc_secure(bond);
+    uint16_t sig = phone_accepts(0x0070, BT_L2_MTU_SIG);
+    CHECK(g_h.av.sig, "signalling channel open");
+    EXPECT_AV(BT_INI_DISCOVER, 0x01);
+    return sig;
+}
+
+static void reconnect_tests(void) {
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at };
+    uint16_t conns0, sig;
+
+    // 1. The newest bond answers: through Open and the media channel; the phone then starts.
+    rc_ready(&ops);
+    conns0 = g_h.n[BT_N_CONNS];
+    sig = rc_to_discover(0);
+    CHECK(g_h.n[BT_N_CONNS] == conns0 + 1u, "one connection counted");
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps, 8);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    CHECK(g_pdu[2] == 2 << 2, "capabilities of the first free source, SEID 2");
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_aac, 10);
+    EXPECT_AV(BT_INI_DISCOVER, 0x01);   // not SBC: discover again for the next
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps, 8);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    CHECK(g_pdu[2] == 6 << 2, "then SEID 6 (the sink at 4 skipped)");
+    phone_av_rsp(sig, 3, 0x02, 2, k_phone_sbc, 10);   // a stale label: ignored
+    CHECK(!tx(), "an answer with another label is not ours");
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_phone_sbc, 10);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    static const uint8_t want_cfg[12] = { 6 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53 };
+    CHECK(g_pdu_n == 14 && !memcmp(g_pdu + 2, want_cfg, 12) && g_h.av.state == BT_AV_CONFIGURED,
+          "Set Configuration: 44.1 kHz joint stereo, 16 blocks, 8 subbands, loudness, bitpool 2..53");
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+    EXPECT_AV(BT_INI_OPEN, 0x06);
+    CHECK(g_pdu[2] == 6 << 2, "Open the phone's endpoint");
+    phone_av_rsp(sig, BT_INI_OPEN, 0x06, 2, NULL, 0);
+    CHECK(g_h.av.state == BT_AV_OPEN, "open");
+    uint16_t med = phone_accepts(0x0071, BT_L2_MTU_MEDIA);
+    CHECK(g_h.av.media && g_h.ini == 0 && !tx(), "media channel open, procedure done, nothing more");
+    uint16_t starts0 = g_h.ms.starts;
+    uint8_t seid[1] = { 1 << 2 };
+    CHECK(av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING && g_h.ms.starts == starts0 + 1u,
+          "the phone starts: one stream start counted");
+    uint32_t pk0 = g_h.ms.packets;
+    g_now += 20000u;
+    media_packet(med, 7, 679);
+    CHECK(g_h.ms.packets == pk0 + 1u, "media flows");
+    // 9. A link that was up going down is never paged again.
+    disconnect();
+    CHECK(!tx() && g_h.ini == 0, "no page after a disconnect");
+
+    // 2. Page timeouts: each bond once, newest first, then the round ends.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x04, 0);
+    CHECK(g_h.err == BT_HE_PAGE && g_h.err_status == 0x04 && g_h.err_op == 0x0405, "page timeout noted");
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0x0C);   // refused outright: on to the next
+    EXPECT_PAGE(k_bonds[2]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[2], 0x04, 0);
+    CHECK(!tx() && g_h.ini == BT_INI(BT_INI_WAIT, 0) && g_h.retry == (BT_RETRY_ON | BT_RETRY_QUIET) && !g_h.connected,
+          "round over after the last bond; the newest, timed out, waits for its retry");
+    // A controller restart brings the host back to ready: one more round.
+    rc_ready(&ops);
+
+    // 3. Unreachable: the page cancelled ahead of the scan write; reachable again starts a fresh round.
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY);
+    EXPECT_CMD(0x0408);
+    CHECK(!memcmp(g_out + 3, k_bonds[0], 6) && BT_INI_PH(g_h.ini) == BT_INI_CANCEL, "Create_Connection_Cancel");
+    cc(0x0408, 0, k_bonds[0], 6);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_complete(k_bonds[0], 0x02, 0);
+    CHECK(!tx() && g_h.ini == 0, "cancelled: no next page");
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY | BT_SCAN_PAGE);
+    EXPECT_PAGE(k_bonds[0]);
+    cs(0x0405, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    // The race: the page completes after the cancel went out. It is dropped, not adopted.
+    bt_host_set_scan(&g_h, 0);
+    EXPECT_CMD(0x0408);
+    cc(0x0408, 0x0B, k_bonds[0], 6);   // already connected
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_complete(k_bonds[0], 0, 0x0C);
+    EXPECT_CMD(0x0406);
+    CHECK(rd16(g_out + 3) == 0x0C && !g_h.connected && g_h.ini == 0, "late success past a cancel: disconnected");
+    cs(0x0406, 0);
+    CHECK(!tx(), "nothing more");
+
+    // 4. A phone calling in during a page wins: cancel, then accept; the late page completion is dropped.
+    bt_host_set_scan(&g_h, BT_SCAN_PAGE);
+    EXPECT_PAGE(k_bonds[0]);
+    cs(0x0405, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_request(k_other);
+    EXPECT_CMD(0x0408);
+    cc(0x0408, 0, k_bonds[0], 6);
+    EXPECT_CMD(0x0409);
+    cs(0x0409, 0);
+    conn_complete(k_bonds[0], 0, 0x0C);
+    EXPECT_CMD(0x0406);
+    CHECK(rd16(g_out + 3) == 0x0C && !g_h.connected, "the page that completed anyway is dropped");
+    cs(0x0406, 0);
+    conn_complete(k_other, 0, HANDLE);
+    CHECK(g_h.connected && !memcmp(g_h.peer, k_other, 6) && g_h.ini == 0 && !tx(),
+          "the calling phone connected, as acceptor (nothing initiated)");
+    disconnect();
+    CHECK(!tx(), "and no page after it goes");
+    // The paged phone itself calls in: its link is kept whichever completes.
+    bt_host_set_scan(&g_h, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    bt_host_set_scan(&g_h, BT_SCAN_PAGE);
+    EXPECT_PAGE(k_bonds[0]);
+    cs(0x0405, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_request(k_bonds[0]);
+    EXPECT_CMD(0x0408);
+    cc(0x0408, 0, k_bonds[0], 6);
+    EXPECT_CMD(0x0409);
+    cs(0x0409, 0);
+    conn_complete(k_bonds[0], 0, HANDLE);
+    CHECK(g_h.connected && g_h.ini == 0 && !tx(), "same phone: link kept, the phone drives");
+    conn_complete(k_bonds[0], 0x0B, 0);
+    CHECK(g_h.connected && !tx(), "the other attempt failing changes nothing");
+    disconnect();
+
+    // 5. The paged phone forgot us: no pairing from a page, off the link, then the next bond.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0, HANDLE);
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    uint8_t p[7];
+    memcpy(p, k_bonds[0], 6);
+    evt(0x31, p, 6);   // the phone wants to pair
+    EXPECT_CMD(0x0434);
+    CHECK(!memcmp(g_out + 3, k_bonds[0], 6) && g_out[9] == 0x18, "IO capability negative reply: pairing not allowed");
+    cc(0x0434, 0, p, 6);
+    uint8_t ac[3] = { 0x06 };   // PIN or key missing
+    wr16(ac + 1, HANDLE);
+    evt(0x06, ac, 3);
+    EXPECT_CMD(0x0406);
+    CHECK(g_out[5] == 0x05 && BT_INI_PH(g_h.ini) == BT_INI_NEXT, "authentication failed: disconnect");
+    cs(0x0406, 0);
+    CHECK(!tx(), "no page while the link is up");
+    disconnect();
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[1], 0x04, 0);
+    EXPECT_PAGE(k_bonds[2]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[2], 0x04, 0);
+    CHECK(!tx() && g_h.ini == 0, "round over");
+
+    // 6. L2CAP: pending then refused. The link stays for the phone to drive.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0, HANDLE);
+    rc_secure(0);
+    uint8_t ident;
+    uint16_t lcid = our_conn_req(&ident);
+    conn_rsp(ident, 0, lcid, 1);
+    CHECK(!tx() && g_h.ini == (BT_INI(BT_INI_L2SIG, 0) | BT_INI_SENT), "pending: waiting");
+    uint16_t rej0 = g_h.n[BT_N_L2_REJECTS];
+    conn_rsp(ident, 0, lcid, 4);
+    CHECK(!tx() && g_h.ini == 0 && g_h.connected && g_h.ch[0].state == BT_CH_FREE && g_h.n[BT_N_L2_REJECTS] == rej0 + 1u &&
+              g_h.err == BT_HE_L2CAP, "refused: procedure over, link up");
+    // The phone then opens AVDTP itself: plain acceptor.
+    uint16_t asig = open_chan(BT_PSM_AVDTP, 0x0090, 672);
+    CHECK(asig && g_h.av.sig && g_h.ini == 0, "phone opens signalling itself");
+    disconnect();
+
+    // L2CAP collision: the phone's own Connection Request while ours waits. Ours is abandoned; its late
+    // success is disconnected.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0, HANDLE);
+    rc_secure(0);
+    lcid = our_conn_req(&ident);
+    asig = open_chan(BT_PSM_AVDTP, 0x0090, 672);
+    CHECK(asig && asig != lcid && g_h.av.sig && g_h.ini == 0, "the phone's channel signals");
+    conn_rsp(ident, 0x0091, lcid, 0);
+    CHECK(host_pdu() && g_pdu[0] == 0x06 && rd16(g_pdu + 4) == 0x0091 && rd16(g_pdu + 6) == lcid,
+          "our late channel: Disconnect Request");
+    CHECK(!tx(), "nothing more");
+    disconnect();
+
+    // 7. AVDTP collision: the phone discovers while our Discover is out. We stay acceptor.
+    rc_ready(&ops);
+    sig = rc_to_discover(0);
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_h.ini == 0, "phone's Discover answered, our procedure stopped");
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps, 8);
+    CHECK(!tx(), "our late Discover answer: ignored");
+    uint8_t cfg[12] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+    CHECK(av(sig, 0x03, cfg, 12) == 2 && g_h.av.state == BT_AV_CONFIGURED, "phone configures as before");
+    CHECK(av(sig, 0x06, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN && !tx(), "and opens");
+    disconnect();
+    // Past our Set Configuration the phone's own is refused (in use) and ours goes on.
+    rc_ready(&ops);
+    sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps + 6, 2);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_phone_sbc, 10);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    CHECK(av(sig, 0x03, cfg, 12) == 3 && g_pdu[3] == 0x13 && BT_INI_PH(g_h.ini) == BT_INI_SETCONF,
+          "phone's Set Configuration in use; ours stands");
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+    EXPECT_AV(BT_INI_OPEN, 0x06);
+    disconnect();
+
+    // 8. The phone rejects our Set Configuration; one with no SBC source at all.
+    rc_ready(&ops);
+    sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps + 6, 2);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_phone_sbc, 10);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    uint8_t e[2] = { 0x07, 0x29 };
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 3, e, 2);
+    CHECK(!tx() && g_h.ini == 0 && g_h.av.state == BT_AV_IDLE && g_h.connected && g_h.av.sig && g_h.err == BT_HE_AVDTP,
+          "rejected: idle, link and channel up, nothing more");
+    disconnect();
+    rc_ready(&ops);
+    sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps, 2);   // only an endpoint in use
+    CHECK(!tx() && g_h.ini == 0 && g_h.connected, "no usable source: ends cleanly");
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps, 8);
+    CHECK(!tx(), "and does not loop");
+    disconnect();
+
+    // 10. Back-pressure: a full command queue holds the next page until it drains.
+    rc_ready(&ops);
+    int filled = 0;
+    while (bt_host_cmd(&g_h, 0xFC3F, NULL, 0)) filled++;
+    conn_complete(k_bonds[0], 0x04, 0);
+    CHECK(g_h.ini == BT_INI(BT_INI_PAGE, 1), "next page owed, not queued");
+    int seen = 0;
+    while (tx()) {
+        uint16_t op = rd16(g_out);
+        if (op == 0x0405) {
+            CHECK(!memcmp(g_out + 3, k_bonds[1], 6), "the owed page goes once the queue drains");
+            seen++;
+            cs(op, 0);
+        } else {
+            cc(op, 0, NULL, 0);
+        }
+    }
+    CHECK(filled > 10 && seen == 1 && g_h.ini == (BT_INI(BT_INI_PAGE, 1) | BT_INI_SENT), "page sent once (%d filled)", filled);
+    bt_host_set_scan(&g_h, 0);
+    EXPECT_CMD(0x0408);
+    cc(0x0408, 0, k_bonds[1], 6);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_complete(k_bonds[1], 0x02, 0);
+    CHECK(!tx() && g_h.ini == 0, "back-pressure: cancelled cleanly");
+}
+
+// ---- reconnect retry: a phone still holding the link we lost answers 0x0B or ignores pages until it lets go ----
+#define RETRY_WAITING (g_h.ini == BT_INI(BT_INI_WAIT, 0) && !tx())
+static void retry_page(unsigned bond, uint32_t wait, int line) {
+    g_now += wait - 1u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "line %d: not before the retry interval", line);
+    g_now += 1u;
+    bt_host_tick(&g_h, g_now);
+    expect_page(k_bonds[bond], line);
+    CHECK(g_h.retry & BT_RETRY_OUT, "line %d: the page out is the retry", line);
+}
+#define RETRY_PAGE(b) retry_page(b, BT_RETRY_EXISTS_US, __LINE__)
+#define RETRY_PAGE_T(b) retry_page(b, BT_RETRY_TIMEOUT_US, __LINE__)
+
+static void retry_tests(void) {
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at };
+
+    // 1. The newest bond refuses with 0x0B: the others still get their single page first, then it is
+    // retried every 3 s until the 40 s window is spent (13 pages) and the window ends.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    CHECK(g_h.retry == (BT_RETRY_ON | 0) && g_h.retry_left == BT_RETRY_WINDOW_S - BT_RETRY_EXISTS_S && g_h.err_status == 0x0B, "bond 0 armed for retry");
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[1], 0x0B, 0);   // a second refusal in the round: a single attempt
+    EXPECT_PAGE(k_bonds[2]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[2], 0x04, 0);
+    CHECK(RETRY_WAITING && (g_h.retry & BT_INI_ARG) == 0, "round over: waiting to retry bond 0 only");
+    unsigned pages = 0;
+    while (BT_INI_PH(g_h.ini) == BT_INI_WAIT) {
+        RETRY_PAGE(0);
+        pages++;
+        if (pages & 1u) {
+            cs(0x0405, 0x0B);   // our controller's refusal counts the same
+        } else {
+            cs(0x0405, 0);
+            conn_complete(k_bonds[0], 0x0B, 0);
+        }
+        CHECK(!tx(), "no other bond paged by the retry");
+    }
+    CHECK(pages == 13u && g_h.ini == 0 && g_h.retry == 0, "window over after %u retry pages", pages);
+    g_now += 10u * BT_RETRY_EXISTS_US;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "nothing after the window");
+
+    // 2. The newest bond ignores the page (0x04): after the others, 3 retry pages 10 s apart, then over.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x04, 0);
+    CHECK(g_h.retry == (BT_RETRY_ON | BT_RETRY_QUIET) && g_h.retry_left == BT_RETRY_WINDOW_S - BT_RETRY_TIMEOUT_S,
+          "timeout on the newest: armed, spaced wide");
+    for (unsigned b = 1; b < 3; b++) {
+        EXPECT_PAGE(k_bonds[b]);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[b], 0x04, 0);   // timeouts past index 0: one page each
+    }
+    CHECK(RETRY_WAITING && (g_h.retry & BT_INI_ARG) == 0, "waiting to retry bond 0");
+    pages = 0;
+    while (BT_INI_PH(g_h.ini) == BT_INI_WAIT) {
+        RETRY_PAGE_T(0);
+        pages++;
+        cs(0x0405, 0);
+        conn_complete(k_bonds[0], 0x04, 0);
+    }
+    CHECK(pages == 3u && g_h.ini == 0 && g_h.retry == 0 && !tx(), "timeouts: %u retry pages, then over", pages);
+    bt_host_tick(&g_h, g_now + 10u * BT_RETRY_TIMEOUT_US);
+    CHECK(!tx(), "nothing after the window");
+
+    // Mixed outcomes: each retry spaced by the latest, all from one 40 s budget (6 retry pages here).
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x04, 0);
+    for (unsigned b = 1; b < 3; b++) {
+        EXPECT_PAGE(k_bonds[b]);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[b], 0x0C, 0);
+    }
+    static const uint8_t outcome[6] = { 0x0B, 0x04, 0x0B, 0x0B, 0x0B, 0x0B };
+    static const uint32_t wait[6] = { BT_RETRY_TIMEOUT_US, BT_RETRY_EXISTS_US, BT_RETRY_TIMEOUT_US, BT_RETRY_EXISTS_US,
+                                      BT_RETRY_EXISTS_US, BT_RETRY_EXISTS_US };
+    for (unsigned k = 0; k < 6; k++) {
+        CHECK(RETRY_WAITING, "mixed: waiting before retry %u", k);
+        retry_page(0, wait[k], __LINE__);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[0], outcome[k], 0);
+    }
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0 && g_h.err_status == 0x0B, "mixed: window spent after 6 retry pages");
+    // A retry page failing otherwise ends it at once.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    for (unsigned b = 1; b < 3; b++) {
+        EXPECT_PAGE(k_bonds[b]);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[b], 0x04, 0);
+    }
+    RETRY_PAGE(0);
+    cs(0x0405, 0x0C);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "other failure on the retry: over");
+
+    // Multi-bond: only index 0 retries on a timeout, and a 0x0B later in the round takes the retry over.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0C, 0);
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[1], 0x04, 0);
+    EXPECT_PAGE(k_bonds[2]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[2], 0x04, 0);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "timeouts past index 0: no retry");
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x04, 0);
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[1], 0x0B, 0);
+    CHECK(g_h.retry == (BT_RETRY_ON | 1) && g_h.retry_left == BT_RETRY_WINDOW_S - BT_RETRY_EXISTS_S, "0x0B on bond 1 takes over");
+    EXPECT_PAGE(k_bonds[2]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[2], 0x0B, 0);
+    CHECK(g_h.retry == (BT_RETRY_ON | 1), "a second 0x0B does not");
+    RETRY_PAGE(1);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[1], 0, HANDLE);
+    CHECK(g_h.connected && BT_INI_PH(g_h.ini) == BT_INI_AUTH && g_h.retry == 0, "bond 1 answers its retry");
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    disconnect();
+    CHECK(!tx(), "no page after that link");
+
+    // A timed-out newest bond: unreachable during its wait drops it.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x04, 0);
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0);
+    bt_host_set_scan(&g_h, 0);
+    EXPECT_CMD(0x0408);
+    cc(0x0408, 0, k_bonds[1], 6);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_complete(k_bonds[1], 0x02, 0);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "unreachable mid-round: no retry left");
+    bt_host_tick(&g_h, g_now + 2u * BT_RETRY_TIMEOUT_US);
+    CHECK(!tx(), "and none sent");
+
+    // 3. The retried phone lets go: connected and driven; a key refusal then ends the round, no next bond.
+    g_rc_bonds = 1;
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    CHECK(RETRY_WAITING, "one bond: waiting at once");
+    RETRY_PAGE(0);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[0], 0, HANDLE);
+    CHECK(g_h.connected && BT_INI_PH(g_h.ini) == BT_INI_AUTH && g_h.retry == 0, "retry answered: ours to drive");
+    EXPECT_CMD(0x0411);
+    cs(0x0411, 0);
+    uint8_t ac[3] = { 0x06 };
+    wr16(ac + 1, HANDLE);
+    evt(0x06, ac, 3);
+    EXPECT_CMD(0x0406);
+    CHECK(g_h.ini == 0, "authentication failed: no next bond after a retry");
+    cs(0x0406, 0);
+    disconnect();
+    g_now += 2u * BT_RETRY_EXISTS_US;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "never paged again after that link");
+    // And the full path through to Discover.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    RETRY_PAGE(0);
+    cs(0x0405, 0);
+    rc_to_discover(0);
+    disconnect();
+    bt_host_tick(&g_h, g_now + 2u * BT_RETRY_EXISTS_US);
+    CHECK(!tx() && g_h.ini == 0, "link up then down: no retry");
+
+    // 4. Unreachable while waiting: the retry is dropped; back to reachable is a fresh round.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(g_h.ini == 0 && g_h.retry == 0, "unreachable: wait dropped");
+    bt_host_tick(&g_h, g_now + 2u * BT_RETRY_EXISTS_US);
+    CHECK(!tx(), "no retry page");
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY | BT_SCAN_PAGE);
+    EXPECT_PAGE(k_bonds[0]);
+    CHECK(g_h.retry == 0, "a fresh round");
+    cs(0x0405, 0);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    // Unreachable while a retry page is out: cancelled, then over.
+    conn_complete(k_bonds[0], 0x0B, 0);
+    RETRY_PAGE(0);
+    cs(0x0405, 0);
+    bt_host_set_scan(&g_h, 0);
+    EXPECT_CMD(0x0408);
+    cc(0x0408, 0, k_bonds[0], 6);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    conn_complete(k_bonds[0], 0x02, 0);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "retry page cancelled: over");
+    bt_host_tick(&g_h, g_now + 2u * BT_RETRY_EXISTS_US);
+    CHECK(!tx(), "and stays over");
+
+    // 5. A phone calling in while we wait wins; its link going down brings no retry.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    conn_request(k_other);
+    EXPECT_CMD(0x0409);
+    cs(0x0409, 0);
+    CHECK(g_h.ini == 0 && g_h.retry == 0, "incoming: wait dropped");
+    conn_complete(k_other, 0, HANDLE);
+    CHECK(g_h.connected && g_h.ini == 0 && !tx(), "acceptor link, nothing initiated");
+    bt_host_tick(&g_h, g_now + 2u * BT_RETRY_EXISTS_US);
+    CHECK(!tx(), "no retry page while linked");
+    disconnect();
+    bt_host_tick(&g_h, g_now + 4u * BT_RETRY_EXISTS_US);
+    CHECK(!tx() && g_h.ini == 0, "nor after the link goes");
+    g_rc_bonds = 3;
+
+    // 6. A bond list shrunk under the wait: the retry finds no bond and ends.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    for (unsigned b = 1; b < 3; b++) {
+        EXPECT_PAGE(k_bonds[b]);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[b], 0x04, 0);
+    }
+    g_rc_bonds = 0;
+    g_now += BT_RETRY_EXISTS_US;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "bond gone: retry over");
+    g_rc_bonds = 3;
+}
+
+// Random answers along the reconnect path: pages, security, our channel requests, AVDTP replies.
+static void rc_fuzz(int rounds) {
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at };
+    uint8_t b[300];
+    unsigned phases[16] = { 0 };
+    rc_ready(&ops);
+    for (int r = 0; r < rounds; r++) {
+        if (!g_h.connected && !g_h.ini) {
+            bt_host_set_scan(&g_h, 0);
+            drain();
+            bt_host_set_scan(&g_h, BT_SCAN_PAGE);
+            drain();
+        }
+        uint8_t ph = BT_INI_PH(g_h.ini);
+        if (!g_h.connected && (ph == BT_INI_PAGE || ph == BT_INI_CANCEL)) {
+            conn_complete(g_h.peer, rnd() % 4 ? 0 : ph == BT_INI_PAGE ? (rnd() & 1 ? 0x04 : 0x0B) : 0x02, rnd() % 4 ? HANDLE : 0x0C);
+            drain();
+        } else if (g_h.av.sig && ph >= BT_INI_DISCOVER && ph <= BT_INI_OPEN && (g_h.ini & BT_INI_SENT) && (rnd() & 1)) {
+            static const uint8_t sigs[4] = { 0x01, 0x02, 0x03, 0x06 };   // a phone answering us properly, mostly
+            uint16_t lc = g_h.ch[g_h.av.sig - 1].lcid;
+            uint8_t msg = rnd() % 5 ? 2 : 3, e2[2] = { 0, 0x31 };
+            if (ph == BT_INI_DISCOVER) phone_av_rsp(lc, ph, 0x01, msg, k_seps, 8);
+            else if (ph == BT_INI_CAPS) phone_av_rsp(lc, ph, 0x02, msg, rnd() % 3 ? k_phone_sbc : k_aac, 10);
+            else phone_av_rsp(lc, ph, sigs[ph - BT_INI_DISCOVER], msg, e2, msg == 2 ? 0 : 2);
+            drain();
+        } else if (g_h.connected && ph == BT_INI_AUTH && (rnd() & 1)) {
+            uint8_t ac[3] = { rnd() % 3 ? 0 : 0x06 };
+            wr16(ac + 1, HANDLE);
+            evt(0x06, ac, 3);
+            drain();
+        }
+        uint16_t n = (uint16_t)(rnd() % 60);
+        for (uint16_t i = 0; i < n; i++) b[i] = (uint8_t)rnd();
+        unsigned kind = rnd() % 8;
+        if (kind == 0) {
+            bt_host_rx(&g_h, BT_PKT_EVT, b, n, g_now);
+        } else if (kind == 1 && g_h.connected) {
+            encrypt(16);
+        } else if (kind == 2 && g_h.av.sig) {   // an answer or command on signalling, label near ours
+            b[0] = (uint8_t)((rnd() % 3 ? BT_INI_PH(g_h.ini) : rnd()) << 4 | (rnd() & 3u));
+            b[1] = (uint8_t)(rnd() % 14);
+            if (n < 2) n = 2;
+            if (rnd() & 1) memcpy(b + 2, k_seps, n - 2u < 8u ? n - 2u : 8u);
+            phone_pdu(g_h.ch[g_h.av.sig - 1].lcid, b, n, 1021);
+        } else if (kind == 3) {
+            for (unsigned i = 0; i < BT_L2_CHANS; i++) {
+                BtL2Chan *c = &g_h.ch[i];
+                if (c->state == BT_CH_WAIT) conn_rsp(rnd() % 4 ? c->ident : (uint8_t)rnd(), (uint16_t)(0x70 + i), c->lcid, (uint16_t)(rnd() % 3 ? 0 : rnd() % 5));
+                else if (c->state == BT_CH_CONFIG) {
+                    uint8_t d[4];
+                    wr16(d, c->lcid);
+                    wr16(d + 2, 0);
+                    sigcmd(0x04, d, 4);
+                    uint8_t rr[10] = { 0x05, g_h.l2_ident, 6, 0 };
+                    wr16(rr + 4, c->lcid);
+                    phone_pdu(1, rr, 10, 1021);
+                }
+            }
+        } else if (kind == 4) {
+            sigcmd((uint8_t)(rnd() % 12), b, (uint16_t)(n % 40));
+        } else if (kind == 5 && rnd() % 8 == 0) {
+            uint8_t d[4] = { 0 };
+            wr16(d + 1, g_h.handle);
+            d[3] = 0x13;
+            evt(0x05, d, 4);
+        } else if (kind == 6) {
+            bt_host_set_scan(&g_h, (uint8_t)(rnd() & 3u));
+        } else {
+            conn_request(rnd() & 1 ? k_other : k_bonds[rnd() % 3]);
+        }
+        g_now += rnd() % 50000u;
+        if (rnd() % 4 == 0) g_now += rnd() % BT_RETRY_EXISTS_US;
+        bt_host_tick(&g_h, g_now);
+        drain();
+        CHECK(!g_h.retry || !g_h.connected, "fuzz: no retry armed while linked");
+        phases[BT_INI_PH(g_h.ini) & 15u]++;
+    }
+    printf("reconnect fuzz: rounds ending in each phase:");
+    for (unsigned i = 0; i <= BT_INI_WAIT; i++) printf(" %u", phases[i]);
+    printf("\n");
+}
+
 // An unset device name reads back empty; the controller must still get a non-empty name and EIR.
 static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
-    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0 };
+    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
-    static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43 };
+    static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
     for (unsigned i = 0; i < sizeof ops_seq / sizeof ops_seq[0]; i++) {
         EXPECT_CMD(ops_seq[i]);
         if (ops_seq[i] == 0x0C13) CHECK(!memcmp(g_out + 3, "DSPi", 5), "empty name: local name falls back");
@@ -1089,7 +1812,7 @@ static void empty_name(void) {
 }
 
 int main(int argc, char **argv) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110 };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.acl_credits == 3, "ACL credits capped at three");
     config_script();
@@ -1118,6 +1841,10 @@ int main(int argc, char **argv) {
     CHECK(g_h.ms.starts == 9, "stream starts survive a host restart, so the playout sees the next start (%u)", g_h.ms.starts);
     rename_tests(&ops);
     reach_tests(&ops);
+    reconnect_tests();
+    retry_tests();
+    rc_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
+    printf("reconnect fuzz: connections %u, L2CAP connections %u, AVDTP signals %u\n", g_h.n[BT_N_CONNS], g_h.n[BT_N_L2_CONNS], g_h.n[BT_N_AV_SIGNALS]);
     empty_name();   // last: it re-initialises the shared host
     return test_summary("bt_host_test");
 }

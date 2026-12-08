@@ -1,6 +1,6 @@
 /*
- * bt_audio.c: see bt_audio.h. The host's working memory is a lease on the tail of the input
- * capture arena; while Bluetooth is the input, the playout holds the rest of the arena
+ * bt_audio.c: see bt_audio.h. The host's working memory is its own .bss, held behind every input;
+ * while Bluetooth is the input, the playout holds the input capture arena
  * ("Bluetooth audio" in current_architecture.md).
  */
 #include "bt_audio.h"
@@ -8,6 +8,7 @@
 #include <string.h>
 #include "config.h"
 #include "audio_input.h"
+#include "input_capture_arena.h"
 #include "audio_pipeline.h"
 #include "dsp_pipeline.h"
 #include "input_servo.h"
@@ -38,16 +39,11 @@ typedef struct {
     bool     bond_pending;
     uint8_t  bond[RADIO_STORE_BOND_LEN];
 } BtLease;
+static BtLease s_lease;
 
-// The lease ends the arena, so the playout gets everything in front of it.
-#define BT_LEASE_OFF ((uint32_t)(sizeof(InputCaptureArena) - sizeof(BtLease)) & ~7u)
-// Past every member of the inputs it coexists with (and at least the AirPlay lease offset).
-#if PICO_RP2350
-_Static_assert(BT_LEASE_OFF >= 8192u, "ADAT ring reaches the Bluetooth lease");
-#else
-_Static_assert(BT_LEASE_OFF >= 4096u, "I2S ring reaches the Bluetooth lease");
-#endif
-_Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= BT_LEASE_OFF, "USB slots reach the Bluetooth lease");
+// The playout span ends 4,960 B short of the arena: depth and headroom were tuned on this span,
+// and a longer ring raises the RP2040 depth at 48 kHz. The tail stays unused.
+#define BT_SEL_END ((uint32_t)sizeof(InputCaptureArena) - 4960u)
 
 #ifdef DSPI_RADIO_BENCH
 typedef struct {
@@ -81,7 +77,8 @@ typedef struct {
 #define BT_SEL_RING_OFF ((sizeof(BtSel) + 7u) & ~7u)
 // The ring size is what the headroom runs measured; a field that grows the span costs a frame on RP2040.
 _Static_assert(BT_SEL_RING_OFF == ((sizeof(BtPlay) + 32u + 7u) & ~7u), "BtSel grew past its padding");
-_Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_LEASE_OFF, "Bluetooth playout fits the arena");
+_Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_SEL_END && !(BT_SEL_END & 7u),
+               "Bluetooth playout fits the arena");
 
 #define DECODE_SLICE_US 60u        // no further step past this, judged by the last: keeps slices under 100 us
 #define DECODE_START    32u        // stage room (samples) that starts a slice: fewer, longer slices
@@ -90,7 +87,7 @@ _Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_LEASE_OFF,
 
 enum { B_ADDR = RADIO_BOND_ADDR, B_KEY = RADIO_BOND_KEY, B_TYPE = RADIO_BOND_TYPE, B_SEQ = RADIO_BOND_SEQ };
 
-static BtLease   *s_bt;       // the lease, NULL when none
+static BtLease   *s_bt;       // &s_lease while the host is held, NULL when none
 static BtSel     *s_sel;      // the playout, NULL unless Bluetooth is the input
 static RadioBoot *s_rb;
 static uint8_t    s_cfg;
@@ -138,17 +135,9 @@ volatile bool     bt_audio_live;
 volatile bool     bt_audio_on_input;
 volatile uint16_t bt_audio_cpu_q8;
 
-static BtLease *lease(void) { return (BtLease *)(void *)((uint8_t *)&input_capture_arena + BT_LEASE_OFF); }
 static BtSel *sel_mem(void) { return (BtSel *)(void *)&input_capture_arena; }
 
-static inline bool fits(InputArenaOwner o) {
-#if PICO_RP2350
-    return o == INPUT_ARENA_USB || o == INPUT_ARENA_ADAT || o == INPUT_ARENA_WIRELESS;
-#else
-    return o == INPUT_ARENA_USB || o == INPUT_ARENA_I2S || o == INPUT_ARENA_WIRELESS;
-#endif
-}
-
+// The one case that still withholds the host (BT_AF_NO_ARENA): AirPlay and Bluetooth never run together.
 static inline bool airplay_holds(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     return airplay_leased();
@@ -195,6 +184,33 @@ static void bond_new(void *ctx, const uint8_t addr[6], const uint8_t key[16], ui
     memcpy(l->bond + B_KEY, key, 16);
     l->bond[B_TYPE] = type;
     l->bond_pending = wireless_bt_bond_queue() == 0;
+}
+
+// Reconnect paging order: a bond not yet written (the newest), then the stored ones by sequence, newest first.
+static bool bond_at(void *ctx, uint8_t i, uint8_t addr[6]) {
+    const BtLease *l = ctx;
+    const uint8_t *pend = l->bond_pending ? l->bond + B_ADDR : NULL;
+    if (pend && i-- == 0) {
+        memcpy(addr, pend, 6);
+        return true;
+    }
+    const RadioStoreRec *r = wireless_store();
+    for (uint32_t below = 0x10000u; r;) {
+        const uint8_t *best = NULL;
+        uint16_t top = 0;
+        for (unsigned k = 0; k < RADIO_STORE_BONDS; k++) {
+            const uint8_t *b = r->bonds[k];
+            uint16_t s = seq_of(b);
+            if (s > top && s < below && !(pend && memcmp(b + B_ADDR, pend, 6) == 0)) best = b, top = s;
+        }
+        if (!best) break;
+        if (i-- == 0) {
+            memcpy(addr, best + B_ADDR, 6);
+            return true;
+        }
+        below = top;
+    }
+    return false;
 }
 
 static void name_fn(char out[32]) { device_name_get(out); }
@@ -415,11 +431,12 @@ static void settle_poll(BtSel *s, uint32_t t) {
 }
 
 static void lease_take(void) {
-    BtLease *l = lease();
+    BtLease *l = &s_lease;
     memset(&l->link, 0, sizeof l->link);
     l->link.host = &l->host;
     l->link.scan = scan_want(reachable());
-    BtHostOps *o = &l->link.ops;
+    memset(&l->host, 0, sizeof l->host);
+    BtHostOps *o = &l->host.ops;   // kept by every bt_host_init() the link runs
     o->bond_find = bond_find;
     o->bond_new = bond_new;
     o->name = name_fn;
@@ -427,8 +444,8 @@ static void lease_take(void) {
     o->ctx = l;
     o->did_product = USB_PRODUCT_ID;
     o->did_version = FW_VERSION_PACKED;
+    o->bond_at = bond_at;
     l->bond_pending = false;
-    memset(&l->host, 0, sizeof l->host);
     // A fresh host counts streams from 0: a playout still selected must not miss its first.
     s_starts = s_auto_seen = 0;
     s_bt = l;
@@ -548,8 +565,8 @@ static void play_poll(BtSel *s) {
     refresh_live();
 }
 
-// Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window
-// clock, which may then close one pass later, and the pause threshold, refreshed each window).
+// Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock,
+// the pause threshold, and the reconnect retry tick: all ride the LED heartbeat's 0.5 s full pass).
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -565,7 +582,7 @@ bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     }
     const BtLease *l = s_bt;
     if (l) return l->host.ms.starts != s_auto_seen || reach_due(l);
-    return fits(input_arena_get_owner()) && !airplay_holds();
+    return !airplay_holds();
 }
 
 void bt_audio_poll(bool busy) {
@@ -573,20 +590,17 @@ void bt_audio_poll(bool busy) {
     if (!(s_cfg & BT_CFG_ON)) return;
     if (s_sel) play_poll(s_sel);
     if (!s_bt) {
-        if (!fits(input_arena_get_owner()) || airplay_holds()) return;
+        if (airplay_holds()) return;
         lease_take();
     }
     reach_sync(s_bt);
+    bt_host_tick(&s_bt->host, time_us_32());
     auto_switch(&s_bt->host);
 }
 
 // A host not yet configured reads the name in its own script, so only a live one needs telling.
 void bt_audio_rename(void) {
     if (s_bt) bt_host_rename(&s_bt->host);
-}
-
-void bt_audio_arena_claim(InputArenaOwner owner) {
-    if (s_bt && !fits(owner)) lease_end();
 }
 
 // ---- Bluetooth as the input source ----
@@ -604,7 +618,7 @@ void bt_audio_select(void) {
     memset(&bt_headroom, 0, sizeof bt_headroom);
     bt_headroom_clear();
 #endif
-    bt_play_init(&s->play, (uint8_t *)s + BT_SEL_RING_OFF, BT_LEASE_OFF - BT_SEL_RING_OFF);
+    bt_play_init(&s->play, (uint8_t *)s + BT_SEL_RING_OFF, BT_SEL_END - BT_SEL_RING_OFF);
     s->win_us = time_us_32();
     gap_limit(s);
     s_skip_seen = slot_skipped_frames(0);
@@ -944,7 +958,7 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     memset(out, 0, BT_AUDIO_STATUS_LEN);
     const BtCtl *c = &s_rb->bt;
     uint8_t f = s_cfg & BT_CFG_ON ? BT_AF_ON : 0u;
-    if ((s_cfg & BT_CFG_ON) && !s_bt && (!fits(input_arena_get_owner()) || airplay_holds())) f |= BT_AF_NO_ARENA;
+    if ((s_cfg & BT_CFG_ON) && !s_bt && airplay_holds()) f |= BT_AF_NO_ARENA;
     if (c->state == BT_STATE_READY) f |= BT_AF_READY;
     if (wireless_bt_pending() & 0x200u) f |= BT_AF_BOND_QUEUED;
     const RadioStoreRec *r = wireless_store();

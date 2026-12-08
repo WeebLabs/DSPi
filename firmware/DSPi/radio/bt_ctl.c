@@ -251,7 +251,7 @@ static inline uint32_t rx_gap(const BtHost *h) {
 
 // The host restarts after each controller READY.
 static RADIO_COLD void link_restart(BtCtl *c, BtLink *l) {
-    bt_host_init(l->host, &l->ops, l->scan, c->hci.info.acl_len, c->hci.info.acl_num);
+    bt_host_init(l->host, &l->host->ops, l->scan, c->hci.info.acl_len, c->hci.info.acl_num);
     l->readies = c->readies;
     l->rx_len = l->tx_total = 0;
     l->rx_stage = l->tx_stage = 0;

@@ -1,6 +1,7 @@
 /*
  * bt_l2cap.c: L2CAP of the Bluetooth host (see bt_host.h): ACL reassembly, the signalling
- * channel (connect, configure, disconnect, echo, information) and basic-mode channels.
+ * channel (connect, configure, disconnect, echo, information) and basic-mode channels; the
+ * AVDTP channels the reconnect opens as initiator.
  * Protocol: Core Vol 3 Part A; research_bluetooth.md 3.
  */
 #include "bt_host.h"
@@ -96,6 +97,21 @@ static void accept_chan(BtHost *h, BtL2Chan *c) {
     conf_req(h, c);
 }
 
+static void new_cid(BtHost *h, BtL2Chan *c) {
+    do {
+        h->l2_next_cid = h->l2_next_cid < 0x0040u ? 0x0040u : h->l2_next_cid;
+        c->lcid = h->l2_next_cid++;
+    } while (by_lcid(h, c->lcid));
+}
+
+static void disc_req(BtHost *h, uint16_t rcid, uint16_t lcid) {
+    uint8_t *p = sig(h, SIG_DISC_REQ, next_ident(h), 4);
+    if (!p) return;
+    wr16(p, rcid);
+    wr16(p + 2, lcid);
+    sig_done(h, 4);
+}
+
 static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
     if (n < 4) return;
     uint16_t psm = rd16(d), rcid = rd16(d + 2);
@@ -105,6 +121,11 @@ static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
     }
     uint8_t role = BT_ROLE_SDP, av = 0;
     BtL2Chan *c = NULL;
+    for (unsigned i = 0; psm == BT_PSM_AVDTP && i < BT_L2_CHANS; i++) {
+        if (h->ch[i].state != BT_CH_WAIT || h->ch[i].role != BT_ROLE_AV_SIG) continue;
+        memset(&h->ch[i], 0, sizeof h->ch[i]);   // the phone signals instead: a late success of ours is disconnected
+        h->ini = 0;
+    }
     for (unsigned i = 0; i < BT_L2_CHANS; i++) {
         if (!c && h->ch[i].state == BT_CH_FREE) c = &h->ch[i];
         if (h->ch[i].state != BT_CH_FREE && h->ch[i].psm == BT_PSM_AVDTP) av++;
@@ -115,10 +136,7 @@ static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
         conn_rsp(h, ident, 0, rcid, CONN_NO_RES, 0);
         return;
     }
-    do {
-        h->l2_next_cid = h->l2_next_cid < 0x0040u ? 0x0040u : h->l2_next_cid;
-        c->lcid = h->l2_next_cid++;
-    } while (by_lcid(h, c->lcid));
+    new_cid(h, c);
     c->rcid = rcid;
     c->psm = psm;
     c->role = role;
@@ -131,6 +149,65 @@ static void conn_req(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
         return;
     }
     accept_chan(h, c);
+}
+
+// The reconnect's channels: signalling once the link is encrypted, media once our Open is accepted.
+int bt_l2_connect(BtHost *h, uint8_t role) {
+    BtL2Chan *c = NULL;
+    for (unsigned i = 0; i < BT_L2_CHANS; i++) {
+        BtL2Chan *k = &h->ch[i];
+        if (role == BT_ROLE_AV_SIG && k->state != BT_CH_FREE && k->psm == BT_PSM_AVDTP) return -1;   // the phone's
+        if (!c && k->state == BT_CH_FREE) c = k;
+    }
+    if (!c) return -1;
+    uint8_t ident = next_ident(h);
+    uint8_t *p = sig(h, SIG_CONN_REQ, ident, 4);
+    if (!p) return 0;
+    new_cid(h, c);
+    wr16(p, BT_PSM_AVDTP);
+    wr16(p + 2, c->lcid);
+    sig_done(h, 4);
+    c->psm = BT_PSM_AVDTP;
+    c->role = role;
+    c->rmtu = 672u;
+    c->ident = ident;
+    c->state = BT_CH_WAIT;
+    h->n[BT_N_L2_CONNS]++;
+    return 1;
+}
+
+static BtL2Chan *ours(BtHost *h, uint8_t ident) {
+    for (unsigned i = 0; i < BT_L2_CHANS; i++)
+        if (h->ch[i].state == BT_CH_WAIT && h->ch[i].ident == ident) return &h->ch[i];
+    return NULL;
+}
+
+// The phone refused our channel: it stays the phone's to drive, the link stays up.
+static void refused(BtHost *h, BtL2Chan *c, uint16_t result) {
+    memset(c, 0, sizeof *c);
+    h->n[BT_N_L2_REJECTS]++;
+    h->err = BT_HE_L2CAP;
+    h->err_status = (uint8_t)result;
+    uint8_t ph = BT_INI_PH(h->ini);
+    if (ph == BT_INI_L2SIG || ph == BT_INI_L2MEDIA) h->ini = 0;
+}
+
+static void conn_rsp_in(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
+    if (n < 8) return;
+    uint16_t dcid = rd16(d), scid = rd16(d + 2), result = rd16(d + 4);
+    BtL2Chan *c = ours(h, ident);
+    if (!c || c->lcid != scid) {
+        if (result == CONN_OK && dcid && !by_lcid(h, scid)) disc_req(h, dcid, scid);   // one we gave up on
+        return;
+    }
+    if (result == CONN_PENDING) return;
+    if (result != CONN_OK) {
+        refused(h, c, result);
+        return;
+    }
+    c->rcid = dcid;
+    c->state = BT_CH_CONFIG;
+    conf_req(h, c);
 }
 
 void bt_l2_security(BtHost *h, bool ok) {
@@ -149,7 +226,7 @@ void bt_l2_security(BtHost *h, bool ok) {
 static void conf_req_in(BtHost *h, uint8_t ident, const uint8_t *d, uint16_t n) {
     if (n < 4) return;
     BtL2Chan *c = by_lcid(h, rd16(d));
-    if (!c || c->state == BT_CH_SECURITY) {
+    if (!c || c->state == BT_CH_SECURITY || c->state == BT_CH_WAIT) {
         uint8_t *p = sig(h, SIG_REJECT, ident, 6);   // invalid CID
         if (!p) return;
         wr16(p, 0x0002u);
@@ -201,12 +278,7 @@ static void conf_rsp_in(BtHost *h, const uint8_t *d, uint16_t n) {
 void bt_l2_disconnect(BtHost *h, uint8_t idx) {
     BtL2Chan *c = &h->ch[idx];
     if (c->state == BT_CH_FREE) return;
-    uint8_t *p = sig(h, SIG_DISC_REQ, next_ident(h), 4);
-    if (p) {
-        wr16(p, c->rcid);
-        wr16(p + 2, c->lcid);
-        sig_done(h, 4);
-    }
+    if (c->state != BT_CH_WAIT) disc_req(h, c->rcid, c->lcid);
     free_chan(h, c);
 }
 
@@ -221,6 +293,12 @@ static void signal(BtHost *h, const uint8_t *s, uint16_t n) {
         case SIG_CONN_REQ: conn_req(h, ident, d, len); break;
         case SIG_CONF_REQ: conf_req_in(h, ident, d, len); break;
         case SIG_CONF_RSP: conf_rsp_in(h, d, len); break;
+        case SIG_CONN_RSP: conn_rsp_in(h, ident, d, len); break;
+        case SIG_REJECT: {
+            BtL2Chan *c = ours(h, ident);
+            if (c) refused(h, c, 0xFFFFu);
+            break;
+        }
         case SIG_DISC_REQ: {
             if (len < 4) break;
             BtL2Chan *c = by_lcid(h, rd16(d));
@@ -232,8 +310,6 @@ static void signal(BtHost *h, const uint8_t *s, uint16_t n) {
             break;
         }
         case SIG_DISC_RSP:
-        case SIG_REJECT:
-        case SIG_CONN_RSP:
         case SIG_ECHO_RSP:
         case SIG_INFO_RSP:
             break;

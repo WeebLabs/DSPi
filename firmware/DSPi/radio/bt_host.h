@@ -30,7 +30,7 @@
 // Host states and errors. Values reach hosts (RADIO.BT_AUDIO_STATUS): append only.
 enum { BT_HOST_IDLE = 0, BT_HOST_CONFIG, BT_HOST_READY };
 enum { BT_HE_NONE = 0, BT_HE_CMD, BT_HE_KEY_SIZE, BT_HE_SECURITY, BT_HE_PAIRING, BT_HE_QUEUE, BT_HE_L2CAP,
-       BT_HE_AVDTP };
+       BT_HE_AVDTP, BT_HE_PAGE };
 // AVDTP stream states (RADIO.BT_AUDIO_STATUS). Append only.
 enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
 // Scan enable bits, as Write_Scan_Enable takes them.
@@ -46,6 +46,8 @@ typedef struct {
     void (*media)(void *ctx, const uint8_t *frames, uint16_t flen, uint8_t cnt);
     void *ctx;
     uint16_t did_product, did_version;   // Device ID record
+    // Reconnect paging order: the i-th bonded address, false past the last. NULL: never pages.
+    bool (*bond_at)(void *ctx, uint8_t i, uint8_t addr[6]);
 } BtHostOps;
 
 typedef struct {
@@ -55,7 +57,7 @@ typedef struct {
     uint8_t  ident;                   // of the peer's Connection Request, while its reply waits
     uint8_t  role;                    // BT_ROLE_*
 } BtL2Chan;
-enum { BT_CH_FREE = 0, BT_CH_SECURITY, BT_CH_CONFIG, BT_CH_OPEN };
+enum { BT_CH_FREE = 0, BT_CH_SECURITY, BT_CH_CONFIG, BT_CH_OPEN, BT_CH_WAIT };   // WAIT: our request, ident ours
 enum { BT_CFG_SENT = 1, BT_CFG_OURS_OK = 2, BT_CFG_THEIRS_OK = 4 };
 enum { BT_ROLE_NONE = 0, BT_ROLE_SDP, BT_ROLE_AV_SIG, BT_ROLE_AV_MEDIA };
 
@@ -95,8 +97,8 @@ typedef struct {
     int32_t  win_min[2];     // earliest arrival in this and the previous second
 } BtAvdtp;
 
+// Small offsets for the fields bt_host_tx_due() and bt_ctl.c rx_gap() read from RAM: ops stays below them.
 typedef struct {
-    BtHostOps ops;
     uint8_t  state, step;    // BT_HOST_*, config script step
     uint8_t  scan, scan_set; // wanted and last written Write_Scan_Enable (0xFF never)
     bool     waiting;        // a command is out
@@ -115,18 +117,42 @@ typedef struct {
     uint16_t n[BT_N_COUNT];
     BtL2Chan ch[BT_L2_CHANS];
     uint8_t  l2_ident;
+    uint8_t  ini;            // reconnect: BT_INI(phase, arg); sits in what was padding
     uint16_t l2_next_cid;
     uint16_t reasm_len, reasm_want;   // bytes held, whole PDU length (header included)
     BtAvdtp  av;
     BtMediaStats ms;
     uint32_t now_us;         // arrival time of the packet being handled (bt_host_rx caller)
+    uint32_t retry_at;       // when the bond in retry is paged again (bt_host_tick() clock)
+    uint8_t  retry;          // BT_RETRY_* | bond index of a phone that may still hold the link we lost
+    uint8_t  retry_left;     // seconds of the retry window left (BT_RETRY_*_S charged per retry)
+    BtHostOps ops;
     uint8_t  cmdq[BT_CMDQ_BYTES];
     uint8_t  aclq[BT_ACLQ_BYTES];
     uint8_t  reasm[BT_L2_REASM];
     uint8_t  sdp[BT_SDP_SCRATCH];
 } BtHost;
 
-// Starts the configuration script. acl_len and acl_num as Read_Buffer_Size reported them.
+// Reconnect round and the initiator path after it (current_architecture.md "Bluetooth reconnect").
+// AVDTP commands carry the phase as their transaction label.
+enum { BT_INI_NONE = 0, BT_INI_PAGE, BT_INI_CANCEL, BT_INI_AUTH, BT_INI_NEXT, BT_INI_L2SIG, BT_INI_DISCOVER,
+       BT_INI_CAPS, BT_INI_SETCONF, BT_INI_OPEN, BT_INI_L2MEDIA, BT_INI_WAIT };   // WAIT: for the retry tick
+#define BT_INI_SENT         0x08u    // the phase's packet is queued; clear: owed, sent when the queue takes it
+#define BT_INI_ARG          0x07u    // PAGE, AUTH, NEXT: bond index; CANCEL: 1 when the incoming phone is the paged one
+#define BT_INI(ph, arg)     ((uint8_t)((ph) << 4 | (arg)))
+#define BT_INI_PH(v)        ((uint8_t)((v) >> 4))
+#define BT_RETRY_ON         0x80u    // a bond in retry: paged again after the round, until it answers or runs out
+#define BT_RETRY_OUT        0x40u    // the page out is that retry
+#define BT_RETRY_QUIET      0x20u    // its last page timed out (a 0x0B elsewhere in the round takes the retry over)
+// The window outlasts the phones' 20 to 32 s supervision timeouts (40.96 s ceiling). A timeout is
+// charged its 3.2 s page too, so it gets 3 retries at most: bounded airtime when the phone is away.
+#define BT_RETRY_WINDOW_S   40u
+#define BT_RETRY_EXISTS_US  3000000u     // after 0x0B, which answers at once
+#define BT_RETRY_EXISTS_S   3u
+#define BT_RETRY_TIMEOUT_US 10000000u    // after a page timeout
+#define BT_RETRY_TIMEOUT_S  13u
+
+// Starts the configuration script. acl_len and acl_num as Read_Buffer_Size reported them; ops may be &h->ops.
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num);
 // Without BT_SCAN_PAGE wanted, a connection request that still arrives is rejected.
 void bt_host_set_scan(BtHost *h, uint8_t scan);
@@ -134,6 +160,8 @@ void bt_host_disconnect(BtHost *h);   // drops the link, if any, with one Discon
 // The unit name changed: Write_Local_Name and the EIR go again through the command queue, if the
 // controller already has them. Safe in any state; repeated calls before the sends coalesce.
 void bt_host_rename(BtHost *h);
+// The reconnect's clock: pages a bond in retry once its wait has passed. Call often (a 0.5 s jitter is fine).
+void bt_host_tick(BtHost *h, uint32_t now_us);
 // One HCI packet from the controller (event or ACL), received at now_us.
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us);
 // Next packet the credits allow: copied to out (cap bytes), its HCI type in *type. 0 when none.
@@ -143,16 +171,19 @@ bool bt_host_tx_due(const BtHost *h);
 // Internal, between the bt_*.c files of the host.
 bool bt_host_cmd(BtHost *h, uint16_t op, const uint8_t *p, uint8_t n);
 bool bt_host_secure(BtHost *h);   // true when the link is encrypted; else starts pairing
+void bt_host_ini(BtHost *h, uint8_t ini);   // sets the reconnect phase and sends what it owes
 uint8_t *bt_l2_alloc(BtHost *h, uint16_t cid, uint16_t n);   // payload space, NULL when full
 void bt_l2_commit(BtHost *h, uint16_t n);                    // n <= the allocated length
 void bt_l2_acl(BtHost *h, const uint8_t *p, uint16_t n);
 void bt_l2_reset(BtHost *h);
 void bt_l2_security(BtHost *h, bool ok);
 void bt_l2_disconnect(BtHost *h, uint8_t idx);
+int bt_l2_connect(BtHost *h, uint8_t role);   // our AVDTP Connection Request: 1 queued, 0 no room yet, -1 give up
 void bt_sdp_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_av_open(BtHost *h, uint8_t idx);
 void bt_av_closed(BtHost *h, uint8_t idx);
 void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_av_reset(BtHost *h);
+bool bt_av_send(BtHost *h);   // the AVDTP command of the reconnect phase; false when no room yet
 
 #endif // BT_HOST_H

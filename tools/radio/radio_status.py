@@ -989,9 +989,9 @@ def fmt_stream(d):
 
 # RADIO.BT_AUDIO_STATUS (layout: firmware/DSPi/vendor/pages/radio.def; names: radio/bt_host.h).
 BT_AF = [(1, "on"), (2, "leased"), (4, "ready"), (8, "connected"), (16, "encrypted"), (32, "streaming"),
-         (64, "no-memory"), (128, "bond-queued")]
+         (64, "airplay-holds"), (128, "bond-queued")]
 BT_HOST_STATES = ["IDLE", "CONFIG", "READY"]
-BT_HE = ["NONE", "CMD", "KEY_SIZE", "SECURITY", "PAIRING", "QUEUE", "L2CAP", "AVDTP"]
+BT_HE = ["NONE", "CMD", "KEY_SIZE", "SECURITY", "PAIRING", "QUEUE", "L2CAP", "AVDTP", "PAGE"]
 BT_AV = ["IDLE", "CONFIGURED", "OPEN", "STREAMING"]
 BT_N = ["events", "acl_in", "acl_out", "cmds", "cmd_fails", "conns", "conn_rejects", "disconnects", "pairings",
         "key_found", "key_missing", "pin_rejects", "l2_conns", "l2_rejects", "sdp_reqs", "av_signals", "av_rejects",

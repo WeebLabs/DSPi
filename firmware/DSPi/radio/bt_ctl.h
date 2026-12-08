@@ -76,8 +76,7 @@ enum { LINK_RX_READ = 0, LINK_RX_SKIP, LINK_RX_DISPATCH };
 enum { LINK_TX_ROOM = 0, LINK_TX_WRITE, LINK_TX_PUBLISH };
 
 typedef struct {
-    BtHost  *host;
-    BtHostOps ops;            // for the host's restart after each controller READY
+    BtHost  *host;            // its ops carry over each restart after a controller READY
     uint8_t  scan;            // Write_Scan_Enable value the host runs with
     uint8_t  rx_type;
     uint16_t readies;         // BtCtl readies the host was started for

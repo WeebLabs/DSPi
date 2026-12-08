@@ -1,6 +1,7 @@
 /*
- * bt_avdtp.c: AVDTP acceptor of the Bluetooth host (see bt_host.h): one SBC sink endpoint,
- * stream signalling, media packet statistics, and the frames handed to playout (bt_play.c).
+ * bt_avdtp.c: AVDTP of the Bluetooth host (see bt_host.h): one SBC sink endpoint, stream signalling
+ * as acceptor and, after a reconnect page, as initiator; media packet statistics, and the frames
+ * handed to playout (bt_play.c).
  * Protocol: AVDTP 1.3 and A2DP 1.3; research_bluetooth.md 5 and 6.
  */
 #include "bt_host.h"
@@ -31,15 +32,19 @@ static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static bool one_bit(uint8_t v) { return v && !(v & (v - 1u)); }
 
-static void rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, const uint8_t *d, uint16_t n) {
-    if (!h->av.sig) return;
+static bool put(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, const uint8_t *d, uint16_t n) {
+    if (!h->av.sig) return false;
     uint8_t *p = bt_l2_alloc(h, h->ch[h->av.sig - 1u].rcid, (uint16_t)(2u + n));
-    if (!p) return;
+    if (!p) return false;
     p[0] = (uint8_t)(label << 4 | msg);
     p[1] = sig;
     if (n) memcpy(p + 2, d, n);
     bt_l2_commit(h, (uint16_t)(2u + n));
-    if (msg != MSG_ACCEPT) {
+    return true;
+}
+
+static void rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, const uint8_t *d, uint16_t n) {
+    if (put(h, label, sig, msg, d, n) && msg != MSG_ACCEPT) {
         h->n[BT_N_AV_REJECTS]++;
         h->err = BT_HE_AVDTP;
         h->err_status = sig;
@@ -80,11 +85,111 @@ static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat)
     return 0;
 }
 
+// ---- initiator, after a reconnect page: Discover, Get Capabilities, Set Configuration, Open ----
+
+static const uint8_t k_ini_sig[4] = { SIG_DISCOVER, SIG_GET_CAPS, SIG_SET_CONFIG, SIG_OPEN };
+
+static uint8_t low_bit(uint8_t v) { return (uint8_t)(v & -v); }
+
+// Our pick from the phone's SBC capabilities: 44.1 kHz, joint stereo, 16 blocks, 8 subbands, loudness
+// first, the bitpool range both sides take. False when nothing overlaps.
+static bool sbc_pick(const uint8_t *c, uint8_t out[4]) {
+    uint8_t f = c[0] & 0x30u, b = c[1] & 0xF0u, sb = c[1] & 0x0Cu, a = c[1] & 0x03u;
+    out[0] = (uint8_t)((f & 0x20u ? 0x20u : f) | low_bit(c[0] & 0x0Fu));
+    out[1] = (uint8_t)(low_bit(b) | (sb & 0x04u ? 0x04u : sb) | (a & 0x01u ? 0x01u : a));
+    out[2] = c[2] > 2u ? c[2] : 2u;
+    out[3] = c[3] < BT_SBC_MAX_BITPOOL ? c[3] : BT_SBC_MAX_BITPOOL;
+    return sbc_ok(out);
+}
+
+bool bt_av_send(BtHost *h) {
+    uint8_t ph = BT_INI_PH(h->ini), d[12], n = 1;
+    BtAvdtp *a = &h->av;
+    d[0] = (uint8_t)(a->int_seid << 2);
+    if (ph == BT_INI_DISCOVER) n = 0;
+    if (ph == BT_INI_SETCONF) {
+        const uint8_t c[10] = { SEID << 2, CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, a->sbc[0], a->sbc[1], a->sbc[2] };
+        memcpy(d + 1, c, sizeof c);
+        d[11] = a->sbc[3];
+        n = 12;
+    }
+    if (!put(h, ph, k_ini_sig[ph - BT_INI_DISCOVER], MSG_CMD, d, n)) return false;
+    if (ph == BT_INI_SETCONF) a->state = BT_AV_CONFIGURED;   // ours from here: a phone's Set Configuration finds it in use
+    return true;
+}
+
+// The procedure ends with the link and channel up, for the phone to drive.
+static void ini_end(BtHost *h, uint8_t sig) {
+    h->ini = 0;
+    h->err = BT_HE_AVDTP;
+    h->err_status = sig;
+}
+
+// The source endpoint after int_seid, lowest SEID first: audio, source, not in use. 0 when none.
+static uint8_t next_source(const uint8_t *d, uint16_t n, uint8_t after) {
+    uint8_t best = 0;
+    for (uint16_t i = 0; i + 1u < n; i += 2) {
+        uint8_t seid = d[i] >> 2;
+        if ((d[i] & 2u) || (d[i + 1] >> 4) != 0 || (d[i + 1] & 0x08u) || seid <= after) continue;
+        if (!best || seid < best) best = seid;
+    }
+    return best;
+}
+
+static const uint8_t *sbc_caps(const uint8_t *d, uint16_t n) {
+    for (uint16_t o = 0; o + 2u <= n && o + 2u + d[o + 1] <= n; o = (uint16_t)(o + 2u + d[o + 1]))
+        if (d[o] == CAT_CODEC && d[o + 1] >= 6 && (d[o + 2] >> 4) == 0 && d[o + 3] == 0x00) return d + o + 4;
+    return NULL;
+}
+
+// An answer to our command: the label is the phase, so anything else is stale.
+static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, bool ok, const uint8_t *d, uint16_t n) {
+    uint8_t ph = BT_INI_PH(h->ini);
+    if (ph < BT_INI_DISCOVER || ph > BT_INI_OPEN || !(h->ini & BT_INI_SENT) || label != ph || sig != k_ini_sig[ph - BT_INI_DISCOVER])
+        return;
+    BtAvdtp *a = &h->av;
+    const uint8_t *c;
+    switch (ph) {
+    case BT_INI_DISCOVER:
+        if (!ok || !(a->int_seid = next_source(d, n, a->int_seid))) ini_end(h, sig);   // no SBC source to use
+        else bt_host_ini(h, BT_INI(BT_INI_CAPS, 0));
+        break;
+    case BT_INI_CAPS:   // not SBC, or nothing in common: the next endpoint, found by discovering again
+        if (ok && (c = sbc_caps(d, n)) != NULL && sbc_pick(c, a->sbc)) bt_host_ini(h, BT_INI(BT_INI_SETCONF, 0));
+        else bt_host_ini(h, BT_INI(BT_INI_DISCOVER, 0));
+        break;
+    case BT_INI_SETCONF:
+        if (ok) {
+            bt_host_ini(h, BT_INI(BT_INI_OPEN, 0));
+        } else {
+            a->state = BT_AV_IDLE;
+            ini_end(h, sig);
+        }
+        break;
+    default:
+        if (ok) {
+            a->state = BT_AV_OPEN;
+            bt_host_ini(h, BT_INI(BT_INI_L2MEDIA, 0));   // the Open initiator opens the media channel
+        } else {
+            ini_end(h, sig);
+        }
+        break;
+    }
+}
+
 static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     if (n < 2) return;
     uint8_t label = p[0] >> 4, type = (uint8_t)((p[0] >> 2) & 3u), msg = p[0] & 3u, sig = p[1] & 0x3Fu;
-    if (msg != MSG_CMD) return;   // we send no commands, so answers are not ours
+    if (msg != MSG_CMD) {
+        ini_rsp(h, label, sig, msg == MSG_ACCEPT && type == 0, p + 2, (uint16_t)(n - 2u));
+        return;
+    }
     h->n[BT_N_AV_SIGNALS]++;
+    // The phone signalling first wins; past our Set Configuration only a stream change it makes stops us.
+    uint8_t ph = BT_INI_PH(h->ini), before = h->av.state;
+    bool ini = ph >= BT_INI_DISCOVER && ph <= BT_INI_L2MEDIA;
+    bool committed = ph > BT_INI_SETCONF || (ph == BT_INI_SETCONF && (h->ini & BT_INI_SENT));
+    if (ini && !committed) h->ini = 0;
     if (type != 0) {   // fragmented commands: nothing this endpoint takes is that long
         rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
         return;
@@ -167,6 +272,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
         break;
     }
+    if (ini && h->av.state != before) h->ini = 0;
 }
 
 static const uint32_t k_rates[4] = { 16000u, 32000u, 44100u, 48000u };
@@ -295,15 +401,19 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
 }
 
 void bt_av_open(BtHost *h, uint8_t idx) {
+    uint8_t ph = BT_INI_PH(h->ini);
     if (h->ch[idx].role == BT_ROLE_AV_SIG) h->av.sig = (uint8_t)(idx + 1u);
     else h->av.media = (uint8_t)(idx + 1u);
     if (h->ch[idx].role == BT_ROLE_AV_MEDIA) h->av.seq_ok = h->av.seq_probe = false;
+    if (ph == BT_INI_L2SIG && h->ch[idx].role == BT_ROLE_AV_SIG) bt_host_ini(h, BT_INI(BT_INI_DISCOVER, 0));
+    else if (ph == BT_INI_L2MEDIA && h->ch[idx].role == BT_ROLE_AV_MEDIA) h->ini = 0;   // done: the phone sends Start
 }
 
 void bt_av_closed(BtHost *h, uint8_t idx) {
     if (h->av.sig == idx + 1u) {
         uint8_t m = h->av.media;
         bt_av_reset(h);
+        if (BT_INI_PH(h->ini) >= BT_INI_DISCOVER && BT_INI_PH(h->ini) <= BT_INI_L2MEDIA) h->ini = 0;
         if (m) bt_l2_disconnect(h, (uint8_t)(m - 1u));
     } else if (h->av.media == idx + 1u) {
         h->av.media = 0;

@@ -28,7 +28,7 @@ bool airplay_due(void);              // false: airplay_poll() would change nothi
 void airplay_rename(void);           // the unit name changed: the advertised instance follows
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);
-bool airplay_leased(void);   // the arena tail is AirPlay's (Bluetooth audio leases the same span)
+bool airplay_leased(void);   // the arena tail is AirPlay's (while it is, the Bluetooth host is withheld)
 void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
 // Jitter ring and stream statistics (RADIO.AIRPLAY_STREAM): which 0 this session, 1 every session.
 void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which);

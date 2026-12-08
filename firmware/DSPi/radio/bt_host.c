@@ -1,6 +1,7 @@
 /*
  * bt_host.c: HCI part of the Bluetooth host (see bt_host.h): configuration script, command and
- * ACL credits, connection accept, Secure Simple Pairing as NoInputNoOutput, link keys.
+ * ACL credits, connection accept, Secure Simple Pairing as NoInputNoOutput, link keys, and the
+ * reconnect round that pages bonded phones.
  * Opcodes and events: Core Vol 4 Part E 7.x; sequence: research_bluetooth.md 1 and 2.
  */
 #include "bt_host.h"
@@ -10,7 +11,9 @@
 
 #include <string.h>
 
+#define OP_CREATE_CONN      0x0405u
 #define OP_DISCONNECT       0x0406u
+#define OP_CREATE_CANCEL    0x0408u
 #define OP_ACCEPT_CONN      0x0409u
 #define OP_REJECT_CONN      0x040Au
 #define OP_LINK_KEY_REPLY   0x040Bu
@@ -20,9 +23,11 @@
 #define OP_SET_ENCRYPTION   0x0413u
 #define OP_IO_CAP_REPLY     0x042Bu
 #define OP_USER_CONFIRM     0x042Cu
+#define OP_IO_CAP_NEG       0x0434u
 #define OP_DEF_LINK_POLICY  0x080Fu
 #define OP_EVENT_MASK       0x0C01u
 #define OP_LOCAL_NAME       0x0C13u
+#define OP_PAGE_TIMEOUT     0x0C18u
 #define OP_SCAN_ENABLE      0x0C1Au
 #define OP_COD              0x0C24u
 #define OP_INQ_SCAN_TYPE    0x0C43u
@@ -47,14 +52,19 @@
 #define REASON_AUTH_FAIL    0x05u
 #define REASON_RESOURCES    0x0Du
 #define REASON_USER_ENDED   0x13u
+#define REASON_NO_PAIRING   0x18u
 #define STATUS_UNKNOWN_CONN 0x02u
+#define STATUS_PAGE_TIMEOUT 0x04u
+#define STATUS_CONN_EXISTS  0x0Bu     // from a phone still holding a link we lost (a quick restart), or our controller
+#define PAGE_TIMEOUT_SLOTS  0x1400u     // 3.2 s: the controller ends each page, the host has no clock
+#define ACL_PACKET_TYPES    0xCC18u     // DM1 DH1 DM3 DH3 DM5 DH5, EDR allowed
 #define MIN_KEY_SIZE        7u
 #define COD_SPEAKER         0x240428u   // decision B9: rendering + audio, audio/video, loudspeaker
 #define IO_NO_IN_NO_OUT     0x03u
 #define AUTH_GENERAL_BOND   0x04u       // general bonding, no MITM (Just Works)
 
 static const uint8_t k_event_mask[8] = { 0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D };
-enum { S_MASK = 0, S_SSP, S_POLICY, S_COD, S_NAME, S_EIR, S_PAGE_TYPE, S_INQ_TYPE, S_COUNT };
+enum { S_MASK = 0, S_SSP, S_POLICY, S_COD, S_NAME, S_EIR, S_PAGE_TYPE, S_INQ_TYPE, S_PAGE_TO, S_COUNT };
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static void wr16(uint8_t *p, uint16_t v) {
@@ -104,11 +114,11 @@ static void cmd_addr(BtHost *h, uint16_t op, const uint8_t addr[6], const uint8_
     bt_host_cmd(h, op, p, (uint8_t)(6u + n));
 }
 
-static void cmd_handle(BtHost *h, uint16_t op, uint8_t extra, bool has_extra) {
+static bool cmd_handle(BtHost *h, uint16_t op, uint8_t extra, bool has_extra) {
     uint8_t p[3];
     wr16(p, h->handle);
     p[2] = extra;
-    bt_host_cmd(h, op, p, has_extra ? 3u : 2u);
+    return bt_host_cmd(h, op, p, has_extra ? 3u : 2u);
 }
 
 // ---- L2CAP allocation: [u16 queue length][ACL header][L2CAP header][payload] ----
@@ -193,6 +203,7 @@ static uint16_t script_cmd(BtHost *h, uint8_t *o) {
     case S_EIR: return name_cmd(h, OP_EIR, o);
     case S_PAGE_TYPE: op = OP_PAGE_SCAN_TYPE; p[0] = 1; n = 1; break;   // interlaced
     case S_INQ_TYPE: op = OP_INQ_SCAN_TYPE; p[0] = 1; n = 1; break;
+    case S_PAGE_TO: op = OP_PAGE_TIMEOUT; wr16(p, PAGE_TIMEOUT_SLOTS); n = 2; break;
     default: return 0;
     }
     wr16(o, op);
@@ -278,35 +289,172 @@ static void link_down(BtHost *h) {
     h->aclq_len = 0;
 }
 
-static void disconnect(BtHost *h, uint8_t reason) {
+static bool disconnect_handle(BtHost *h, uint16_t handle, uint8_t reason) {
     uint8_t p[3];
-    wr16(p, h->handle);
+    wr16(p, handle);
     p[2] = reason;
-    h->disc_sent = bt_host_cmd(h, OP_DISCONNECT, p, 3);
+    return bt_host_cmd(h, OP_DISCONNECT, p, 3);
 }
+
+static void disconnect(BtHost *h, uint8_t reason) { h->disc_sent = disconnect_handle(h, h->handle, reason); }
 
 void bt_host_disconnect(BtHost *h) {
     if (h->connected && !h->disc_sent) disconnect(h, REASON_USER_ENDED);
+}
+
+// ---- reconnect round: page bonded phones, newest first, each once ----
+
+static void page_at(BtHost *h, uint8_t i) { h->ini = i <= BT_INI_ARG ? BT_INI(BT_INI_PAGE, i) : 0u; }
+
+// Each phase sends at most one packet; one the queue refused goes at the next packet in (its queue drains).
+static void ini_kick(BtHost *h) {
+    uint8_t v = h->ini, ph = BT_INI_PH(v), arg = v & BT_INI_ARG;
+    if (ph == BT_INI_NEXT) {   // the paged phone refused our key: off the link, then the next bond
+        if (h->connected && !h->disc_sent) disconnect(h, REASON_AUTH_FAIL);
+        return;
+    }
+    if (!ph || ph == BT_INI_WAIT || (v & BT_INI_SENT)) return;
+    if (ph == BT_INI_PAGE ? h->connected : ph >= BT_INI_AUTH && (!h->connected || h->disc_sent)) {
+        h->ini = 0;
+        return;
+    }
+    bool sent;
+    switch (ph) {
+    case BT_INI_PAGE: {
+        uint8_t p[13];
+        if (!h->ops.bond_at || !h->ops.bond_at(h->ops.ctx, arg, p)) {   // the round is over
+            if (h->retry & BT_RETRY_OUT) h->retry = 0;   // the bond in retry is gone
+            h->ini = h->retry ? BT_INI(BT_INI_WAIT, 0) : 0u;
+            return;
+        }
+        memcpy(h->peer, p, 6);   // reads back as the phone being paged
+        wr16(p + 6, ACL_PACKET_TYPES);
+        p[8] = 0x01;   // page scan repetition R1 (1.28 s), the phones' default
+        p[9] = p[10] = p[11] = 0;   // reserved, clock offset unknown
+        p[12] = 0x01;   // the phone may take central: A2DP sources want it
+        sent = bt_host_cmd(h, OP_CREATE_CONN, p, 13);
+        break;
+    }
+    case BT_INI_CANCEL: sent = bt_host_cmd(h, OP_CREATE_CANCEL, h->peer, 6); break;
+    case BT_INI_AUTH:
+        if (bt_host_secure(h)) {
+            bt_host_ini(h, BT_INI(BT_INI_L2SIG, 0));
+            return;
+        }
+        sent = h->auth_pending;
+        break;
+    case BT_INI_L2SIG:
+    case BT_INI_L2MEDIA: {
+        int r = bt_l2_connect(h, ph == BT_INI_L2SIG ? BT_ROLE_AV_SIG : BT_ROLE_AV_MEDIA);
+        if (r < 0) {
+            h->ini = 0;
+            return;
+        }
+        sent = r > 0;
+        break;
+    }
+    default: sent = bt_av_send(h); break;
+    }
+    if (sent) h->ini |= BT_INI_SENT;
+}
+
+void bt_host_ini(BtHost *h, uint8_t ini) {
+    h->ini = ini;
+    ini_kick(h);
+}
+
+static void round_start(BtHost *h) {
+    if (h->state == BT_HOST_READY && (h->scan & BT_SCAN_PAGE) && !h->connected && !h->ini) bt_host_ini(h, BT_INI(BT_INI_PAGE, 0));
+}
+
+void bt_host_tick(BtHost *h, uint32_t now_us) {
+    if (BT_INI_PH(h->ini) != BT_INI_WAIT || (int32_t)(now_us - h->retry_at) < 0) return;
+    h->retry |= BT_RETRY_OUT;
+    bt_host_ini(h, BT_INI(BT_INI_PAGE, h->retry & BT_INI_ARG));
+}
+
+// Not connectable any more: a page out is cancelled. A link already up is reach_sync()'s to drop.
+static void round_stop(BtHost *h) {
+    uint8_t ph = BT_INI_PH(h->ini);
+    h->retry = 0;
+    if (ph == BT_INI_WAIT) h->ini = 0;
+    if (ph == BT_INI_PAGE) {
+        if (h->ini & BT_INI_SENT) bt_host_ini(h, BT_INI(BT_INI_CANCEL, 0));
+        else h->ini = 0;
+    } else if (ph == BT_INI_NEXT) {
+        h->ini = 0;
+        if (h->connected && !h->disc_sent) disconnect(h, REASON_AUTH_FAIL);
+    }
+}
+
+// The link went down: only a paged phone that refused our key goes on to the next bond.
+static void link_gone(BtHost *h) {
+    link_down(h);
+    uint8_t v = h->ini;
+    h->ini = 0;
+    if (BT_INI_PH(v) == BT_INI_NEXT) {
+        page_at(h, v & BT_INI_ARG);
+        ini_kick(h);
+    }
+}
+
+// Schedules the next retry page, spaced for the outcome; false once the window cannot pay for it.
+static bool retry_next(BtHost *h, uint8_t status) {
+    bool exists = status == STATUS_CONN_EXISTS;
+    uint8_t cost = exists ? BT_RETRY_EXISTS_S : status == STATUS_PAGE_TIMEOUT ? BT_RETRY_TIMEOUT_S : 0xFFu;
+    if (cost > h->retry_left) return false;
+    h->retry_left = (uint8_t)(h->retry_left - cost);
+    h->retry_at = h->now_us + (exists ? BT_RETRY_EXISTS_US : BT_RETRY_TIMEOUT_US);
+    h->retry = (uint8_t)((h->retry & ~(BT_RETRY_OUT | BT_RETRY_QUIET)) | BT_RETRY_ON | (exists ? 0u : BT_RETRY_QUIET));
+    return true;
+}
+
+// A phone still holding the link we lost answers 0x0B or ignores the page until its supervision
+// timeout drops it: one bond is paged again after the round (see "Bluetooth reconnect").
+static void page_failed(BtHost *h, uint8_t status) {
+    note(h, BT_HE_PAGE, OP_CREATE_CONN, status);
+    uint8_t i = h->ini & BT_INI_ARG;
+    if (BT_INI_PH(h->ini) != BT_INI_PAGE) {
+        h->ini = h->retry = 0;   // a cancel: the round was already over
+    } else if (h->retry & BT_RETRY_OUT) {
+        if (!retry_next(h, status)) h->retry = 0;
+        h->ini = h->retry ? BT_INI(BT_INI_WAIT, 0) : 0u;
+    } else {
+        bool exists = status == STATUS_CONN_EXISTS;
+        if (exists ? !h->retry || (h->retry & BT_RETRY_QUIET) : !h->retry && !i && status == STATUS_PAGE_TIMEOUT) {
+            h->retry = (uint8_t)i;
+            h->retry_left = BT_RETRY_WINDOW_S;
+            if (!retry_next(h, status)) h->retry = 0;
+        }
+        page_at(h, (uint8_t)(i + 1u));
+    }
+    ini_kick(h);
 }
 
 static void security_done(BtHost *h, bool ok) {
     h->auth_pending = false;
     if (!ok) note(h, BT_HE_SECURITY, 0, 0);
     bt_l2_security(h, ok);
+    if (BT_INI_PH(h->ini) != BT_INI_AUTH) return;
+    if (ok) {
+        bt_host_ini(h, BT_INI(BT_INI_L2SIG, 0));
+        return;
+    }
+    uint8_t next = (uint8_t)((h->ini & BT_INI_ARG) + 1u);   // the phone forgot us: never re-pair from a page
+    h->ini = next <= BT_INI_ARG ? BT_INI(BT_INI_NEXT, next) : 0u;
+    if (h->connected && !h->disc_sent) disconnect(h, REASON_AUTH_FAIL);
 }
 
 bool bt_host_secure(BtHost *h) {
     if (h->encrypted) return true;
-    if (!h->auth_pending) {
-        h->auth_pending = true;
-        cmd_handle(h, OP_AUTH_REQ, 0, false);
-    }
+    if (!h->auth_pending) h->auth_pending = cmd_handle(h, OP_AUTH_REQ, 0, false);
     return false;
 }
 
 static uint16_t script_op(uint8_t step) {
     static const uint16_t ops[S_COUNT] = { OP_EVENT_MASK, OP_SSP_MODE, OP_DEF_LINK_POLICY, OP_COD,
-                                           OP_LOCAL_NAME, OP_EIR, OP_PAGE_SCAN_TYPE, OP_INQ_SCAN_TYPE };
+                                           OP_LOCAL_NAME, OP_EIR, OP_PAGE_SCAN_TYPE, OP_INQ_SCAN_TYPE,
+                                           OP_PAGE_TIMEOUT };
     return step < S_COUNT ? ops[step] : 0u;
 }
 
@@ -317,8 +465,12 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
         if (op == OP_AUTH_REQ || op == OP_SET_ENCRYPTION || op == OP_KEY_SIZE) security_done(h, false);
         if (op == OP_DISCONNECT) {   // retried by the next bt_host_disconnect(); an unknown handle is already gone
             h->disc_sent = false;
-            if (status == STATUS_UNKNOWN_CONN && h->connected) link_down(h);
+            if (status == STATUS_UNKNOWN_CONN && h->connected) link_gone(h);
         }
+        uint8_t ph = BT_INI_PH(h->ini);
+        if (op == OP_CREATE_CONN && (ph == BT_INI_PAGE || ph == BT_INI_CANCEL)) page_failed(h, status);
+        // No page left to cancel: its Connection Complete has been and gone. One already up still reports.
+        if (op == OP_CREATE_CANCEL && ph == BT_INI_CANCEL && status != STATUS_CONN_EXISTS) h->ini = 0;
     } else if (op == OP_KEY_SIZE && rn >= 3) {
         h->key_size = r[2];
         if (h->key_size < MIN_KEY_SIZE) {
@@ -331,7 +483,10 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
         }
     }
     if (h->state == BT_HOST_CONFIG && op == script_op(h->step)) {
-        if (++h->step >= S_COUNT) h->state = BT_HOST_READY;
+        if (++h->step >= S_COUNT) {
+            h->state = BT_HOST_READY;
+            round_start(h);
+        }
     }
 }
 
@@ -361,27 +516,55 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         if (len < 10) break;
         // ACL, nobody else, and connectable as wanted (a scan 0 not yet written lets a page through)
         bool ok = q[9] == 0x01 && !h->connected && h->state == BT_HOST_READY && (h->scan & BT_SCAN_PAGE);
+        uint8_t ph = BT_INI_PH(h->ini), same = memcmp(q, h->peer, 6) == 0;
+        if (ok) h->retry = 0;
+        if (ok && ph == BT_INI_WAIT) {
+            h->ini = 0;
+        } else if (ok && ph == BT_INI_PAGE) {   // the phone coming to us wins: cancel queued ahead of the accept
+            if (h->ini & BT_INI_SENT) bt_host_ini(h, BT_INI(BT_INI_CANCEL, same));
+            else h->ini = 0;
+        } else if (ok && ph == BT_INI_CANCEL) {
+            h->ini |= same;
+        }
         uint8_t x = ok ? 0x01u : REASON_RESOURCES;   // accept: stay peripheral; reject: decision B10
         cmd_addr(h, ok ? OP_ACCEPT_CONN : OP_REJECT_CONN, q, &x, 1);
         if (!ok) h->n[BT_N_CONN_REJECTS]++;
         break;
     }
-    case EVT_CONN_COMPLETE:
+    case EVT_CONN_COMPLETE: {
         if (len < 11 || q[9] != 0x01) break;
+        uint8_t v = h->ini, ph = BT_INI_PH(v);
+        bool ours = (ph == BT_INI_PAGE || ph == BT_INI_CANCEL) && memcmp(q + 3, h->peer, 6) == 0;
+        uint16_t handle = rd16(q + 1) & 0x0FFFu;
         if (q[0] == 0) {
+            // One link only. A page that completed past its cancel goes, unless that phone is the one calling us.
+            if (h->connected && handle == h->handle) break;   // the link we have, reported twice
+            if (h->connected || (ours && ph == BT_INI_CANCEL && !(v & 1u))) {
+                disconnect_handle(h, handle, REASON_USER_ENDED);
+                if (!h->connected) h->ini = 0;
+                break;
+            }
             link_down(h);
             h->connected = true;
-            h->handle = rd16(q + 1) & 0x0FFFu;
+            h->handle = handle;
             memcpy(h->peer, q + 3, 6);
             h->disc_reason = 0;
             h->n[BT_N_CONNS]++;
+            h->ini = 0;   // any link ends the round; only our own page goes on to drive it
+            // A retried phone refusing our key ends the round (index 7 has no next).
+            uint8_t arg = h->retry & BT_RETRY_OUT ? BT_INI_ARG : v & BT_INI_ARG;
+            h->retry = 0;
+            if (ours && ph == BT_INI_PAGE) bt_host_ini(h, BT_INI(BT_INI_AUTH, arg));
+        } else if (ours) {
+            page_failed(h, q[0]);
         }
         break;
+    }
     case EVT_DISCONNECTED:
         if (len < 4 || q[0] || !h->connected || (rd16(q + 1) & 0x0FFFu) != h->handle) break;
         h->disc_reason = q[3];
         h->n[BT_N_DISCONNECTS]++;
-        link_down(h);
+        link_gone(h);
         break;
     case EVT_AUTH_COMPLETE:
         if (len < 3 || !h->connected) break;
@@ -433,6 +616,11 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         break;
     case EVT_IO_CAP_REQUEST: {
         if (len < 6) break;
+        if (BT_INI_PH(h->ini) == BT_INI_AUTH) {   // a phone we paged without our key: no new pairing
+            uint8_t r = REASON_NO_PAIRING;
+            cmd_addr(h, OP_IO_CAP_NEG, q, &r, 1);
+            break;
+        }
         uint8_t x[3] = { IO_NO_IN_NO_OUT, 0x00, AUTH_GENERAL_BOND };
         cmd_addr(h, OP_IO_CAP_REPLY, q, x, 3);
         break;
@@ -451,9 +639,10 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
 
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num) {
     uint16_t starts = h->ms.starts;   // bt_audio.c follows this count; a controller restart must not rewind it
+    BtHostOps o = *ops;               // ops may be h's own (bt_ctl.c restarts the host with them)
     memset(h, 0, sizeof *h);
     h->ms.starts = starts;
-    h->ops = *ops;
+    h->ops = o;
     h->scan = scan;
     h->scan_set = 0xFF;
     h->cmd_credits = 1;
@@ -465,7 +654,13 @@ void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_le
     h->state = BT_HOST_CONFIG;
 }
 
-void bt_host_set_scan(BtHost *h, uint8_t scan) { h->scan = scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE); }
+// Connectable again (reachable, or the setting) starts a round; no longer connectable ends one.
+void bt_host_set_scan(BtHost *h, uint8_t scan) {
+    uint8_t was = h->scan;
+    h->scan = scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE);
+    if (!(h->scan & BT_SCAN_PAGE)) round_stop(h);
+    else if (!(was & BT_SCAN_PAGE)) round_start(h);
+}
 
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us) {
     h->now_us = now_us;
@@ -477,4 +672,5 @@ void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t 
         h->n[BT_N_ACL_IN]++;
         bt_l2_acl(h, p, (uint16_t)(len + BT_ACL_HDR));
     }
+    ini_kick(h);
 }

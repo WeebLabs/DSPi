@@ -13,7 +13,6 @@
 #include "airplay.h"
 #endif
 #if defined(DSPI_RADIO)
-#include "bt_audio.h"
 #include "config.h"   // RADIO_LOOP_RAM
 #else
 #define RADIO_LOOP_RAM(fn) fn
@@ -40,9 +39,6 @@ static InputArenaOwner arena_owner = INPUT_ARENA_USB;
 void input_arena_claim(InputArenaOwner owner) {
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_arena_claim(owner);   // before the new owner's buffers can reach the AirPlay lease
-#endif
-#if defined(DSPI_RADIO)
-    bt_audio_arena_claim(owner);   // the same for the Bluetooth lease
 #endif
     // A second live owner would write another receiver's ring; fail loudly at
     // the start that broke the exclusivity invariant, not later in the audio.
