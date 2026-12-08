@@ -43,7 +43,7 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]);
 int bt_audio_remote(uint8_t action);
 #define BT_REMOTE_STATUS_LEN 8u
 void bt_audio_remote_status(uint8_t out[BT_REMOTE_STATUS_LEN]);   // layout in pages/radio.def
-#define BT_NOW_PLAYING_LEN 164u
+#define BT_NOW_PLAYING_LEN 172u
 void bt_audio_now_playing(uint8_t out[BT_NOW_PLAYING_LEN]);       // RADIO.BT_NOW_PLAYING, layout in pages/radio.def
 
 // Now playing for the control surfaces. Text: 0 title, 1 artist, 2 album, UTF-8, "" when there is none.
@@ -53,6 +53,9 @@ enum { BT_AUDIO_NP_NONE = 0, BT_AUDIO_NP_STOPPED, BT_AUDIO_NP_PAUSED, BT_AUDIO_N
 const char *bt_audio_np_text(uint8_t field);
 uint8_t bt_audio_np_seq(void);
 uint8_t bt_audio_np_state(void);   // BT_AUDIO_NP_*: NONE without a phone; the phone's report, else the toggle's guess
+// Live track position and length in ms, each BT_AUDIO_NP_UNKNOWN when the phone has given none.
+#define BT_AUDIO_NP_UNKNOWN 0xFFFFFFFFu
+void bt_audio_np_progress(uint32_t *pos_ms, uint32_t *len_ms);
 
 // Bluetooth as the input source (main.c). Select claims INPUT_ARENA_WIRELESS for the playout;
 // deselect stops it, releases the arena and parks the clock trim.

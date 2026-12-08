@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -353,7 +353,7 @@ carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
 ### 5.3 Text pages (caps v24)
-*Last updated: 2026-12-08 (new)*
+*Last updated: 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
 
 A text noun (`CS_KIND_TEXT`) has no value, only a line of text. The only
 ones are `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), what the connected
@@ -362,7 +362,9 @@ mask is 0 and their `dflags` carry `CS_NDF_DISPLAY` (`0x02`), so a page may
 show them but no control, indicator, macro or CYCLE_ALL can use them. In a
 build without a radio `dflags` reads 0 and a page naming one is refused with
 `CS_STATUS_INVALID_NOUN`. `BT_PLAYING` (90) is an ordinary read-only bool and
-renders as `--` (no phone), `Stopped`, `Paused` or `Playing`.
+renders as `--` (no phone), `Stopped`, `Paused` or `Playing`. `BT_PROGRESS`
+(91) is an ordinary read-only percent that renders as times ("Track progress"
+below).
 
 **Fold.** The phone sends UTF-8 and the fonts are ASCII 32-126, so the text
 is folded before layout (`control_surfaces_text.c`, both tables in flash):
@@ -412,11 +414,42 @@ the title already playing when the display comes up, or when the text clears.
 A pop that also changes the title restarts the scroll, so a long title is held
 at its start for the whole 2 s default hold.
 
+**Track progress.** `BT_PROGRESS` (91) is an ordinary read-only CONT noun
+(percent 0-100, the share of the track elapsed), so its page takes
+`CS_DPAGE_BAR` like any meter and the bar draws elapsed over total with the
+existing bar code: character cells on a character module, the inverted run
+behind the value on a graphic panel. Its value line shows times instead of the
+percent, formatted by `cs_text_progress()` in `control_surfaces_text.c`:
+
+- `1:23 / 3:45`, elapsed then total, seconds truncated on both.
+- Hours, `0:12:34 / 1:02:03`, on both times once the length reaches an hour
+  (with no length, once the elapsed time does), so the line never changes
+  shape at the hour.
+- The widest form that fits the line wins: with the spaces, then without
+  (`1:23/3:45`), then the elapsed time alone. A LARGE value on a graphic
+  panel has 12 columns, so `12:34 / 45:00` shows as `12:34/45:00` and an
+  hour-long track as its elapsed time alone; a 16-column LCD fits
+  `1:02:03/2:03:04`. The edit marker's room comes off first, as for text.
+- On a 2-row panel with the bar on (the value merged into the label row) the
+  form without spaces is tried first and the label keeps 5 columns
+  (`BT P 1:23/3:45` on 16 columns).
+- No length: the elapsed time alone. No position (no phone, or a phone that
+  gives none): `--`. The bar is empty while either is unknown.
+
+The value refreshes through the ordinary render: every 32 ms render compares
+the formatted line with what was sent, so the value row is rewritten only
+when the seconds change, about once a second, and the bar row (or the
+inverted run) only when its cell or pixel moves. No forced render, no full
+redraw, and the text scroll clock is untouched (it belongs to the text nouns
+alone). Rows never tear, since a render waits for the row in flight. The
+host-change poll skips read-only nouns, so a ticking position never pops the
+overlay; the `BT_TITLE` pop at a track change is unchanged.
+
 **Cost.** Radio builds only: the fold and scroll module is about 0.8 KB of
 flash, 285 B of it the two tables, plus 14 B of statics in the display module
 (the scroll clock and the pop's last seen title). The folded text is a 64 B
-stack buffer during a render. Plain builds carry only the four noun rows and
-labels.
+stack buffer during a render. The progress formatter adds about 0.6 KB of
+flash and no statics. Plain builds carry only the five noun rows and labels.
 
 ## 6. Driver architecture
 

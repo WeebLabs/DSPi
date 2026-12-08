@@ -86,3 +86,52 @@ uint8_t cs_text_scroll(uint8_t len, uint8_t w, uint32_t t_ms) {
     uint32_t off = (t_ms - CS_TEXT_HOLD_MS) / CS_TEXT_STEP_MS + 1u;
     return (uint8_t)(off < steps ? off : steps);
 }
+
+static uint8_t put_num(char *o, uint32_t v, uint8_t min_digits) {
+    char d[10];
+    uint8_t k = 0;
+    do {
+        d[k++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v || k < min_digits);
+    for (uint8_t i = 0; i < k; i++) o[i] = d[k - 1u - i];
+    return k;
+}
+
+// m:ss, or h:mm:ss with hours (up to 1193 h, 10 columns).
+static uint8_t put_time(char *o, uint32_t ms, bool hours) {
+    uint32_t s = ms / 1000u, m = s / 60u;
+    uint8_t n = hours ? put_num(o, m / 60u, 1) : 0u;
+    if (hours) o[n++] = ':';
+    n = (uint8_t)(n + put_num(o + n, hours ? m % 60u : m, hours ? 2u : 1u));
+    o[n++] = ':';
+    return (uint8_t)(n + put_num(o + n, s % 60u, 2));
+}
+
+uint8_t cs_text_progress(uint32_t pos_ms, uint32_t len_ms, char *out, uint8_t w, bool tight) {
+    char b[24];   // two 10-column times and " / "
+    uint8_t n;
+    if (pos_ms == CS_TEXT_UNKNOWN) {
+        b[0] = b[1] = '-';
+        n = 2;
+    } else {
+        bool known = len_ms != CS_TEXT_UNKNOWN, hours = (known ? len_ms : pos_ms) >= 3600000u;
+        uint8_t e = put_time(b, pos_ms, hours);
+        n = e;
+        if (known) {
+            char t[10];
+            uint8_t tn = put_time(t, len_ms, hours);
+            bool sp = !tight && e + 3u + tn <= w;
+            if (e + (sp ? 3u : 1u) + tn <= w) {
+                if (sp) b[n++] = ' ';
+                b[n++] = '/';
+                if (sp) b[n++] = ' ';
+                for (uint8_t i = 0; i < tn; i++) b[n++] = t[i];
+            }
+        }
+    }
+    if (n > w) n = w;
+    for (uint8_t i = 0; i < n; i++) out[i] = b[i];
+    out[n] = '\0';
+    return n;
+}

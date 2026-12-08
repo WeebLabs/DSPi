@@ -606,6 +606,7 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_PREV] = "BT Prev",         [CS_NOUN_BT_PLAY_PAUSE] = "BT Toggle",
     [CS_NOUN_BT_TITLE] = "BT Title",       [CS_NOUN_BT_ARTIST] = "BT Artist",
     [CS_NOUN_BT_ALBUM] = "BT Album",       [CS_NOUN_BT_PLAYING] = "BT Playing",
+    [CS_NOUN_BT_PROGRESS] = "BT Progress",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -1064,6 +1065,17 @@ static void disp_render(void) {
             w = (uint8_t)(w - disp_marker_room(w, disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT),
                                                marker));
             disp_text_value(it.noun, value, w);
+        }
+        // Progress is a percent for the bar; its line shows the times. A merged line keeps the label 5 columns.
+        if (it.noun == CS_NOUN_BT_PROGRESS) {
+            bool tight = bar_on && m->bar_row == m->value_row;
+            uint8_t w = tight ? (uint8_t)(m->cols - 5) : (large && m->graphic) ? DISP_LARGE_COLS : m->cols;
+            w = (uint8_t)(w - (tight ? (marker ? 2 : 0)
+                                     : disp_marker_room(w, disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT),
+                                                        marker)));
+            uint32_t pos, len;
+            bt_audio_np_progress(&pos, &len);
+            cs_text_progress(pos, len, value, w, tight);
         }
 #endif
         // A bar row on a 2-row panel costs the value its own line, so the

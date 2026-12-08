@@ -1040,11 +1040,28 @@ def fmt_bt_now_playing(g):
              f"text changes {g[2]}{', request out' if g[0] & 128 else ''}"]
     for label, t in zip(("title", "artist", "album"), text):
         lines.append(f"{label:<10} {t!r}" if t else f"{label:<10} -")
+    length, pos = struct.unpack_from("<2I", g, 164)
+    pf = g[3]
+    notes = [n for b, n in ((1, "advancing"), (2, "length from track attributes"), (4, "request out"),
+                            (8, "phone gives no position")) if pf & b]
+    lines.append(f"progress   {fmt_track_time(pos)} / {fmt_track_time(length)}"
+                 f"{' (' + ', '.join(notes) + ')' if notes else ''}")
     return "\n".join(lines)
 
 
+BT_NOW_PLAYING_LEN = 172
+
+
+def fmt_track_time(ms):
+    """m:ss or h:mm:ss; '--' for 0xFFFFFFFF (unknown)."""
+    if ms == 0xFFFFFFFF:
+        return "--"
+    s = ms // 1000
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
 def cmd_bt_now_playing(dev):
-    g = bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=164))
+    g = bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=BT_NOW_PLAYING_LEN))
     if not g[0] & 1:
         print("no AVRCP channel (no phone, or the phone has not opened AVRCP)")
     print(fmt_bt_now_playing(g))
@@ -1088,7 +1105,7 @@ def cmd_bt_audio(dev, setting):
                          (128, "volume reply queued")) if r[17] & b]
     print(f"avrcp      {', '.join(rc) if rc else 'no AVCTP channel'}")
     print(fmt_bt_remote(bytes(dev.pget(RADIO_BT_REMOTE, length=8))))
-    print(fmt_bt_now_playing(bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=164))))
+    print(fmt_bt_now_playing(bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=BT_NOW_PLAYING_LEN))))
     if any(r[18:22]):
         print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
               f"(bitpool {r[23]})")
@@ -1645,7 +1662,7 @@ def main(argv=None):
                     help="send an AVRCP transport command to the connected phone, then print its answer and the "
                          "delay report state")
     ap.add_argument("--bt-now-playing", action="store_true",
-                    help="the connected phone's track title, artist, album and play status (AVRCP)")
+                    help="the connected phone's track title, artist, album, play status, elapsed time and length (AVRCP)")
     ap.add_argument("--bt-inject", nargs="?", const="", metavar="MODE[,JITTER,PPM,STALL]",
                     help="bench: Bluetooth tone injector (Bluetooth must be the input); 0 stops, 1 starts at "
                          "44.1 kHz, 2 at 48 kHz, 3 and 4 the same in an iPhone's arrival pattern; jitter and stall "

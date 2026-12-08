@@ -1825,13 +1825,16 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
         }
         if (rnd() % 16 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(rnd() % (BT_PT_COUNT + 1u)));
         if (g_h.rc.ch && rnd() % 8 == 0) {   // the phone answering our now playing commands, any way at all
-            b[0] = (uint8_t)((12u + rnd() % 4u) << 4 | (rnd() & 0x0Du) | 2u);
+            b[0] = (uint8_t)((11u + rnd() % 5u) << 4 | (rnd() & 0x0Du) | 2u);
             b[1] = 0x11, b[2] = 0x0E, b[4] = 0x48, b[5] = 0x00, b[6] = 0x00, b[7] = 0x19, b[8] = 0x58;
-            b[9] = rnd() & 1 ? 0x20 : 0x31;
+            b[9] = (const uint8_t[]){ 0x20, 0x31, 0x30 }[rnd() % 3];
             if (n < 14) n = 14;
             phone_pdu(g_h.ch[g_h.rc.ch - 1].lcid, b, n, 1021);
-            CHECK(strnlen(g_h.np.title, BT_NP_TITLE) < BT_NP_TITLE && strnlen(g_h.np.album, BT_NP_ALBUM) < BT_NP_ALBUM,
-                  "fuzz: now playing text terminated");
+            uint32_t p = bt_rc_np_pos(&g_h, g_now);
+            CHECK(strnlen(g_h.np.title, BT_NP_TITLE) < BT_NP_TITLE && strnlen(g_h.np.album, BT_NP_ALBUM) < BT_NP_ALBUM &&
+                      (g_h.np.len_ms == BT_NP_UNKNOWN || p == BT_NP_UNKNOWN || p <= g_h.np.len_ms) &&
+                      (!(g_h.np.pf & BT_NP_POS_STALE) || (g_h.np.pf & BT_NP_POS_OUT)),
+                  "fuzz: now playing text terminated, position within the length, stale only while out");
         }
         if (rnd() % 8 == 0) g_delay = (uint16_t)(2000u + rnd() % 1000u);
         g_now += rnd() % 50000u;
@@ -1909,7 +1912,9 @@ static void expect_ct(uint8_t label, uint8_t ct, uint8_t pdu, const uint8_t *d, 
         EXPECT_CT(BT_RC_LBL_TRACK, 0x03, 0x31, 0x02, 0, 0, 0, 0);          \
         EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);           \
     } while (0)
-#define EXPECT_ATTR_REQ() EXPECT_CT(BT_RC_LBL_ATTR, 0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3)
+#define EXPECT_ATTR_REQ()                                                                                         \
+    EXPECT_CT(BT_RC_LBL_ATTR, 0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 7)
+#define EXPECT_STATUS_REQ() expect_ct(BT_RC_LBL_STATUS, 0x01, 0x30, (const uint8_t *)"", 0, __LINE__)
 
 static unsigned avctp_chans(void) {
     unsigned k = 0;
@@ -2025,6 +2030,7 @@ static void pass_through_tests(void) {
     CHECK(!bt_rc_toggle_pauses(&g_h), "pause accepted, the stream still running: toggle plays");
     l = g_h.rc.pt & 15u;
     bt_rc_pass(&g_h, BT_PT_TOGGLE);
+    EXPECT_STATUS_REQ();   // the guess went to playing at the interim: the position is asked for (never answered here)
     EXPECT_PASS(l, 0x44);
     rc_send((uint8_t)(l << 4 | 2), (const uint8_t[]){ 0x09, 0x48, 0x7C, 0x44, 0x00 }, 5);
     CHECK(bt_rc_toggle_pauses(&g_h), "play accepted: toggle pauses again");
@@ -2275,9 +2281,10 @@ static void now_playing_tests(void) {
     CHECK(bt_rc_toggle_pauses(&g_h), "no play status yet: the toggle guesses from the stream");
     g_h.av.state = BT_AV_IDLE;
 
-    // Track INTERIM fetches the text at once; play INTERIM gives the status.
+    // Track INTERIM fetches the text and asks for the position at once; play INTERIM gives the status.
     NP_EVT(BT_RC_LBL_TRACK, 0x0F, 0x02, TRACK_ID);
     EXPECT_ATTR_REQ();
+    EXPECT_STATUS_REQ();   // never answered in these tests: progress_tests() covers its answers
     NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x02);
     CHECK(!tx() && (g_h.np.flags & BT_NP_PS_KNOWN) && g_h.np.ps == 2, "play INTERIM: paused, nothing sent");
     g_h.av.state = BT_AV_STREAMING;
@@ -2400,9 +2407,9 @@ static void now_playing_tests(void) {
     b[0] = 3;   // a duplicate and an unknown ID: the first title kept, artist from the third
     o = np_attr(b, 1, 1, "First", 5, 5);
     o = np_attr(b, o, 1, "Second", 6, 6);
-    o = np_attr(b, o, 7, "Genre", 5, 5);
+    o = np_attr(b, o, 6, "Genre", 5, 5);
     np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
-    CHECK(np_is("First", "", ""), "duplicate ID: the first kept; ID 7 ignored");
+    CHECK(np_is("First", "", ""), "duplicate ID: the first kept; ID 6 ignored");
     b[0] = 2;
     o = np_attr(b, 1, 2, "Who", 3, 3);
     b[o++] = 0, b[o++] = 0, b[o++] = 0;   // a header cut short after a whole attribute
@@ -2449,6 +2456,7 @@ static void now_playing_tests(void) {
     g_now += 2300000;
     bt_host_tick(&g_h, g_now);
     EXPECT_ATTR_REQ();
+    EXPECT_STATUS_REQ();   // the one the track change owed, behind the first, which timed out too
     np_attrs("Late", "", "");
     CHECK(np_is("Late", "", ""), "the retry's answer stored");
 
@@ -2500,6 +2508,295 @@ static void now_playing_tests(void) {
     CHECK(np_is("", "", "") && g_h.np.seq == (uint8_t)(seq + 1) && !g_h.np.flags && !g_h.rc.ch, "link down: text gone, seq moved");
 }
 
+// ---- Now playing progress: GetPlayStatus, the playing time attribute and the position anchor ----
+
+#define U32_BE(v) (uint8_t)((v) >> 24), (uint8_t)((v) >> 16), (uint8_t)((v) >> 8), (uint8_t)(v)
+static void np_status_rsp(uint8_t code, uint32_t len, uint32_t pos, uint8_t ps) {
+    const uint8_t d[9] = { U32_BE(len), U32_BE(pos), ps };
+    np_rsp(BT_RC_LBL_STATUS, code, 0x30, 0, 9, d, 9);
+}
+// A title and a playing time (attribute 7) of n bytes, declared as declared (more than n: cut by the packet end).
+static void np_attrs_ms(const char *ms, uint16_t n, uint16_t declared) {
+    uint8_t b[600] = { 2 };
+    uint16_t o = np_attr(b, 1, 1, "T", 1, 1);
+    o = np_attr(b, o, 7, ms, n, declared);
+    np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+}
+static uint32_t pos_now(void) { return bt_rc_np_pos(&g_h, g_now); }
+static void align_now(void) { g_now = (g_now | 0xFFFFFu) + 1u; }   // the request clock's 2^20 us tick starts here
+// The heartbeat: a tick every 0.5 s for us, everything sent drained unanswered. Returns the GetPlayStatus count.
+static int tick_for(uint32_t us) {
+    int asks = 0;
+    for (uint32_t t = 0; t < us; t += 500000u) {
+        g_now += 500000u;
+        bt_host_tick(&g_h, g_now);
+        while (tx()) {
+            if (g_type != BT_PKT_ACL) {
+                cc(rd16(g_out), 0, NULL, 0), cs(rd16(g_out), 0);
+                continue;
+            }
+            if (rd16(g_out + 6) == g_rc_pcid && (g_out[8] >> 4) == BT_RC_LBL_STATUS && g_out[8 + 3 + 6] == 0x30) asks++;
+            nocp(1);
+        }
+    }
+    return asks;
+}
+// A play status CHANGED: registered again and asked; then the INTERIM of the new registration.
+static void np_play_change(uint8_t ps, int line) {
+    NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, ps);
+    expect_ct(BT_RC_LBL_PLAY, 0x03, 0x31, (const uint8_t[]){ 0x01, 0, 0, 0, 0 }, 5, line);
+    expect_ct(BT_RC_LBL_STATUS, 0x01, 0x30, (const uint8_t *)"", 0, line);
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, ps);
+    CHECK(!tx(), "line %d: the INTERIM after a change asks nothing more", line);
+}
+#define NP_PLAY_CHANGE(ps) np_play_change(ps, __LINE__)
+#define NP_U BT_NP_UNKNOWN
+
+static void progress_tests(void) {
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    encrypt(16);
+    g_rc_pcid = 0x0062;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();
+    CHECK(!tx() && pos_now() == NP_U && g_h.np.len_ms == NP_U && !g_h.np.pf, "AVCTP open: no progress, nothing asked yet");
+
+    // The first play report asks once; the answer anchors the position, which runs while playing.
+    align_now();
+    uint32_t t0 = g_now;
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x01);
+    EXPECT_STATUS_REQ();
+    CHECK(!tx() && (g_h.np.pf & BT_NP_POS_OUT) && (g_h.np.pf & BT_NP_RUN), "play INTERIM playing: one request, running");
+    np_status_rsp(0x0C, 225000, 83000, 1);
+    CHECK(!tx() && g_h.np.len_ms == 225000 && pos_now() == 83000 && !(g_h.np.pf & (BT_NP_POS_OWED | BT_NP_POS_OUT)),
+          "answer: length and position stored");
+    g_now = t0 + 1500000;
+    CHECK(pos_now() == 84500, "1.5 s on, playing: 84.5 s (%u)", pos_now());
+    g_now = t0 + 10400000;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx(), "10.4 s after the ask: no periodic ask yet");
+    g_now = t0 + 10500000;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_STATUS_REQ();
+    CHECK(pos_now() == 93500, "the periodic ask leaves the anchor running (%u)", pos_now());
+    np_status_rsp(0x0C, 225000, 150000, 1);   // the phone was seeked meanwhile
+    CHECK(pos_now() == 150000, "a seek on the phone: the answer moves the position");
+
+    // Pause: frozen at the change at once, then the phone's own figure; no periodic asks while paused.
+    g_now += 2000000;
+    NP_PLAY_CHANGE(0x02);
+    CHECK(!(g_h.np.pf & BT_NP_RUN) && pos_now() == 152000, "paused: frozen where it was (%u)", pos_now());
+    g_now += 5000000;
+    CHECK(pos_now() == 152000, "paused 5 s: still frozen");
+    np_status_rsp(0x0C, 225000, 151800, 2);
+    CHECK(pos_now() == 151800 && g_h.np.ps == 2, "the phone's position while paused");
+    CHECK(tick_for(60000000) == 0 && pos_now() == 151800, "paused a minute: no asks, no movement");
+
+    // Resume: runs from the frozen position at once, then the phone's figure.
+    NP_PLAY_CHANGE(0x01);
+    g_now += 2000000;
+    CHECK((g_h.np.pf & BT_NP_RUN) && pos_now() == 153800, "resumed: running from the pause (%u)", pos_now());
+    np_status_rsp(0x0C, 225000, 154000, 1);
+    CHECK(pos_now() == 154000, "resumed: the phone's figure");
+
+    // A request out when the state changes: its answer is dropped and the request goes again.
+    NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, 0x02);
+    EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);
+    EXPECT_STATUS_REQ();
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x02);
+    NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, 0x01);
+    EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);
+    CHECK(!tx() && (g_h.np.pf & BT_NP_POS_STALE) && (g_h.np.pf & BT_NP_POS_OWED), "changed while out: stale, owed again");
+    uint32_t before = pos_now();
+    np_status_rsp(0x0C, 225000, 99999, 2);
+    CHECK(pos_now() == before && g_h.np.ps == 1 && (g_h.np.pf & BT_NP_RUN), "the stale answer: dropped, still playing");
+    EXPECT_STATUS_REQ();
+    np_status_rsp(0x0C, 225000, 160000, 1);
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x01);
+    CHECK(!tx() && pos_now() == 160000, "the fresh answer stored");
+
+    // Attribute 7 beats the play status length; without it the play status length stands.
+    NP_EVT(BT_RC_LBL_TRACK, 0x0F, 0x02, TRACK_ID);
+    EXPECT_ATTR_REQ();
+    CHECK(!tx(), "track INTERIM with the position known: no ask");
+    np_attrs("A", "B", "C");
+    CHECK(g_h.np.len_ms == 225000 && !(g_h.np.pf & BT_NP_LEN_ATTR), "no playing time: the play status length stands");
+    NP_EVT(BT_RC_LBL_TRACK, 0x0D, 0x02, TRACK_ID);
+    CHECK(pos_now() == NP_U && g_h.np.len_ms == NP_U, "track CHANGED: length and position cleared at once");
+    EXPECT_CT(BT_RC_LBL_TRACK, 0x03, 0x31, 0x02, 0, 0, 0, 0);
+    EXPECT_ATTR_REQ();
+    EXPECT_STATUS_REQ();
+    np_attrs_ms("180000", 6, 6);
+    CHECK(g_h.np.len_ms == 180000 && (g_h.np.pf & BT_NP_LEN_ATTR) && pos_now() == NP_U, "attribute 7: the length");
+    np_status_rsp(0x0C, 999999, 1000, 1);
+    CHECK(g_h.np.len_ms == 180000 && pos_now() == 1000, "the play status length does not replace attribute 7");
+    NP_EVT(BT_RC_LBL_TRACK, 0x0F, 0x02, TRACK_ID);
+    EXPECT_ATTR_REQ();
+    np_attrs("T", NULL, NULL);
+    CHECK(g_h.np.len_ms == NP_U && !(g_h.np.pf & BT_NP_LEN_ATTR), "attribute 7 gone: its length goes with it");
+    CHECK(!tx() && pos_now() == 1000, "position untouched by attributes");
+
+    // Attribute 7 parsing.
+    static const struct { const char *s; uint16_t n, declared; uint32_t want; } ms[] = {
+        { "225013", 6, 6, 225013 }, { "", 0, 0, NP_U }, { "abc", 3, 3, NP_U }, { "12a", 3, 3, NP_U }, { "0", 1, 1, NP_U },
+        { "000123", 6, 6, 123 }, { "4294967294", 10, 10, 4294967294u }, { "4294967295", 10, 10, NP_U },
+        { "99999999999", 11, 11, NP_U }, { "18446744073709551617", 20, 20, NP_U }, { "123\0junk", 8, 8, 123 },
+        { " 123", 4, 4, NP_U }, { "-5", 2, 2, NP_U }, { "1.5", 3, 3, NP_U }, { "123", 3, 6, NP_U },
+        { "\xC3\xA9", 2, 2, NP_U }, { "1", 1, 1, 1 },
+    };
+    for (unsigned i = 0; i < sizeof ms / sizeof ms[0]; i++) {
+        np_attrs_ms("777", 3, 3);
+        np_attrs_ms(ms[i].s, ms[i].n, ms[i].declared);
+        CHECK(g_h.np.len_ms == ms[i].want && !!(g_h.np.pf & BT_NP_LEN_ATTR) == (ms[i].want != NP_U),
+              "playing time %u: %u, want %u", i, g_h.np.len_ms, ms[i].want);
+    }
+
+    // Four attributes cut short: text kept, a cut or missing playing time leaves the play status length.
+    g_h.np.len_ms = 200000;
+    g_h.np.pf &= (uint8_t)~BT_NP_LEN_ATTR;
+    {
+        uint8_t b[600] = { 4 };
+        char al[200];
+        memset(al, 'm', sizeof al);
+        uint16_t o = np_attr(b, 1, 1, "Title", 5, 5);
+        o = np_attr(b, o, 2, "Artist", 6, 6);
+        o = np_attr(b, o, 3, "Album", 5, 5);
+        o = np_attr(b, o, 7, "2400", 2, 6);   // the AVRCP start ends inside the playing time
+        np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 1, o, b, o);
+        CHECK(np_is("Title", "Artist", "Album") && g_h.np.len_ms == 200000, "playing time cut: text kept, length kept");
+        EXPECT_CT(BT_RC_LBL_ABORT, 0x00, 0x41, 0x20);
+        o = np_attr(b, 1, 1, "Title", 5, 5);
+        o = np_attr(b, o, 2, "Artist", 6, 6);
+        o = np_attr(b, o, 3, al, 150, 400);   // a long album runs past the end: no playing time at all
+        np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 1, o, b, o);
+        CHECK(strlen(g_h.np.album) == BT_NP_ALBUM - 1u && g_h.np.len_ms == 200000 && np_zero_tail(),
+              "a long album pushes attribute 7 out: album cut, length kept");
+        EXPECT_CT(BT_RC_LBL_ABORT, 0x00, 0x41, 0x20);
+        o = np_attr(b, 1, 1, "Title", 5, 5);
+        o = np_attr(b, o, 2, "Artist", 6, 6);
+        o = np_attr(b, o, 3, "Album", 5, 5);
+        o = np_attr(b, o, 7, "240000", 6, 6);
+        b[o++] = 0, b[o++] = 0;   // a fifth header cut short
+        np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, 0, o, b, o);
+        CHECK(g_h.np.len_ms == 240000 && !tx(), "four whole attributes, then junk: the length from attribute 7");
+    }
+    np_attrs_ms("180000", 6, 6);
+
+    // Clamp: the position stops at a known length.
+    NP_PLAY_CHANGE(0x01);
+    g_h.np.pf &= (uint8_t)~BT_NP_LEN_ATTR;
+    np_status_rsp(0x0C, 10000, 9000, 1);
+    g_now += 5000000;
+    CHECK(pos_now() == 10000, "5 s on with 1 s left: clamped to the length (%u)", pos_now());
+
+    // Not supported: 0xFFFFFFFF, REJECTED and NOT_IMPLEMENTED stop the periodic asks, not the asks at changes.
+    NP_PLAY_CHANGE(0x01);
+    np_status_rsp(0x0C, NP_U, NP_U, 1);
+    CHECK(pos_now() == NP_U && g_h.np.len_ms == NP_U && (g_h.np.pf & BT_NP_NOSUP) && (g_h.np.pf & BT_NP_RUN),
+          "0xFFFFFFFF: no position, no length, no periodic asks");
+    CHECK(tick_for(30000000) == 0, "playing 30 s without a position: no asks");
+    NP_PLAY_CHANGE(0x02);
+    np_status_rsp(0x0A, 0, 0, 0);
+    CHECK(pos_now() == NP_U && (g_h.np.pf & BT_NP_NOSUP) && !(g_h.np.pf & BT_NP_POS_OUT), "REJECTED: nothing learned");
+    g_h.np.pf &= (uint8_t)~BT_NP_NOSUP;   // only to test the next refusal: it holds for the channel
+    NP_PLAY_CHANGE(0x01);
+    np_status_rsp(0x08, 0, 0, 0);
+    CHECK(pos_now() == NP_U && (g_h.np.pf & BT_NP_NOSUP), "NOT_IMPLEMENTED: no periodic asks");
+    g_h.np.pf &= (uint8_t)~BT_NP_NOSUP;
+
+    // Short and malformed answers. Only a whole STABLE single packet with the PDU, on label 11, is read.
+    NP_PLAY_CHANGE(0x01);
+    np_status_rsp(0x0C, 300000, 5000, 1);
+    NP_PLAY_CHANGE(0x01);
+    {
+        const uint8_t d[9] = { U32_BE(300000u), U32_BE(7777u), 1 };
+        np_rsp(BT_RC_LBL_STATUS, 0x0C, 0x30, 1, 9, d, 9);    // an AVRCP start
+        np_rsp(BT_RC_LBL_STATUS, 0x0C, 0x20, 0, 9, d, 9);    // the wrong PDU
+        np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x30, 0, 9, d, 9);      // the right PDU on the attribute label
+        np_rsp(BT_RC_LBL_TRACK, 0x0C, 0x30, 0, 9, d, 9);     // and on a registration label
+        rc_send(BT_RC_LBL_STATUS << 4 | 3, (const uint8_t[]){ 0x0C, 0x48, 0x00, 0x00, 0x19, 0x58, 0x30, 0, 0, 9 }, 10);   // IPID
+        CHECK(!tx() && (g_h.np.pf & BT_NP_POS_OUT) && pos_now() != 7777 && g_h.np.len_ms == 300000,
+              "start, wrong PDU, wrong label, IPID: ignored, still waiting");
+        np_rsp(BT_RC_LBL_STATUS, 0x0C, 0x30, 0, 9, d, 5);    // declares 9, 5 arrive
+        CHECK(!(g_h.np.pf & BT_NP_POS_OUT) && pos_now() != 7777 && g_h.np.len_ms == 300000, "short: the request ends, nothing learned");
+        np_rsp(BT_RC_LBL_STATUS, 0x0C, 0x30, 0, 9, d, 9);
+        CHECK(pos_now() != 7777, "an answer nobody asked for: ignored");
+        NP_PLAY_CHANGE(0x01);
+        np_rsp(BT_RC_LBL_STATUS, 0x0F, 0x30, 0, 9, d, 9);    // INTERIM is no answer to a STATUS command
+        CHECK(!(g_h.np.pf & BT_NP_POS_OUT) && pos_now() != 7777, "INTERIM: the request ends, nothing learned");
+        NP_PLAY_CHANGE(0x01);
+        np_rsp(BT_RC_LBL_STATUS, 0x0C, 0x30, 0, 0xFFFF, d, 9);   // a parameter length that lies, all 9 there
+        CHECK(pos_now() == 7777, "a parameter length past the packet: clipped to what arrived, read");
+    }
+
+    // Timeout: about three seconds, then given up; a request owed behind it goes then.
+    align_now();
+    NP_PLAY_CHANGE(0x02);
+    g_now += 2000000;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && (g_h.np.pf & BT_NP_POS_OUT), "2 s: still waiting");
+    g_now += 1200000;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && !(g_h.np.pf & BT_NP_POS_OUT), "3.2 s: given up, paused so nothing resent");
+    np_status_rsp(0x0C, 300000, 1, 2);
+    CHECK(pos_now() != 1, "the late answer: ignored");
+    align_now();
+    NP_PLAY_CHANGE(0x01);
+    NP_EVT(BT_RC_LBL_PLAY, 0x0D, 0x01, 0x02);
+    EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);
+    CHECK(!tx(), "changed with one out: owed behind it");
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x02);
+    g_now += 3200000;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_STATUS_REQ();
+    np_status_rsp(0x0C, 300000, 42000, 2);
+    CHECK(pos_now() == 42000, "the resend after the timeout answered");
+    NP_PLAY_CHANGE(0x01);
+    CHECK(tick_for(11000000) == 1, "playing, the phone silent: asked again about every 10.5 s");
+
+    // 32-bit microsecond wrap: two hours of play with the phone silent, crossing it twice, still exact.
+    g_now = 0xFFFFFFFFu - 700000u;
+    NP_PLAY_CHANGE(0x01);
+    np_status_rsp(0x0C, 0, 1000, 1);   // length 0: unknown, nothing clamps
+    CHECK(g_h.np.len_ms == NP_U, "length 0: unknown");
+    for (int h = 0; h < 2; h++) tick_for(3600000000u);
+    CHECK(pos_now() == 1000u + 7200000u, "two hours across two wraps: %u", pos_now());
+    // A pause across a wrap stays frozen; play resumes from it.
+    NP_PLAY_CHANGE(0x02);
+    np_status_rsp(0x0C, 0, 500000, 2);
+    tick_for(3600000000u);
+    tick_for(1200000000u);
+    CHECK(pos_now() == 500000, "paused 80 minutes across a wrap: frozen (%u)", pos_now());
+    NP_PLAY_CHANGE(0x01);
+    g_now += 1000;
+    CHECK(pos_now() == 500001, "resumed: runs on from the pause (%u)", pos_now());
+    np_status_rsp(0x0C, 0, 500000, 1);
+
+    // Play events refused: the stream guess drives the clock; the phone's play status in the answer is not stored.
+    NP_EVT(BT_RC_LBL_PLAY, 0x08, 0x01);
+    EXPECT_STATUS_REQ();   // the guess (not streaming) stopped the clock: asked
+    CHECK(!(g_h.np.flags & BT_NP_PS_KNOWN) && !(g_h.np.pf & BT_NP_RUN), "play status refused: the guess, not streaming");
+    np_status_rsp(0x0C, 0, 600000, 1);
+    CHECK(!(g_h.np.flags & BT_NP_PS_KNOWN) && !(g_h.np.pf & BT_NP_RUN) && pos_now() == 600000,
+          "the answer's play status ignored once play events are refused");
+    g_h.av.state = BT_AV_STREAMING;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_STATUS_REQ();
+    np_status_rsp(0x0C, 0, 600000, 2);
+    g_now += 3000;
+    CHECK((g_h.np.pf & BT_NP_RUN) && pos_now() == 600003, "streaming: the clock runs (%u)", pos_now());
+    g_h.av.state = BT_AV_IDLE;
+    bt_host_tick(&g_h, g_now);
+    EXPECT_STATUS_REQ();
+    g_now += 5000;
+    CHECK(!(g_h.np.pf & BT_NP_RUN) && pos_now() == 600003, "the stream stops: frozen (%u)", pos_now());
+
+    disconnect();
+    CHECK(pos_now() == NP_U && g_h.np.len_ms == NP_U && !g_h.np.pf, "link down: progress cleared");
+}
+
 // Valid UTF-8 from a small pool of 1- to 4-byte characters; the length in bytes.
 static uint16_t np_rand_utf8(char *s, uint16_t max) {
     static const char *pool[] = { "a", "Z", " ", "\xC3\xA9", "\xC5\x93", "\xE2\x80\x94", "\xE6\x97\xA5", "\xF0\x9F\x8E\xB5", "\xF0\x9D\x84\x9E" };
@@ -2530,22 +2827,30 @@ static void np_fuzz(int rounds) {
     g_rc_pcid = 0x0061;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
     EXPECT_NP_REGS();
-    static const uint8_t pdus[4] = { 0x20, 0x31, 0x41, 0x10 }, codes[6] = { 0x0C, 0x0D, 0x0F, 0x0A, 0x08, 0x09 };
-    int oracles = 0, bad = 0;
+    static const uint8_t pdus[5] = { 0x20, 0x31, 0x41, 0x10, 0x30 }, codes[6] = { 0x0C, 0x0D, 0x0F, 0x0A, 0x08, 0x09 };
+    int oracles = 0, bad = 0, pos_oracles = 0, asks = 0;
     for (int r = 0; r < rounds; r++) {
         uint8_t b[600] = { 0 };
         char v[3][200];
         uint16_t vn[3] = { 0, 0, 0 }, o = 1;
-        unsigned kind = rnd() % 4;
+        unsigned kind = rnd() % 5;
         if (kind == 0) {   // a well-formed STABLE answer: the oracle
             const uint8_t cap[3] = { BT_NP_TITLE, BT_NP_ARTIST, BT_NP_ALBUM };
-            bool last_cut = rnd() & 1;
+            bool last_cut = rnd() & 1, with_ms = !last_cut && (rnd() & 1);
             for (unsigned i = 0; i < 3; i++) {
                 vn[i] = np_rand_utf8(v[i], (uint16_t)(rnd() % 120));
                 uint16_t declared = (uint16_t)(i == 2 && last_cut ? vn[i] + rnd() % 300 : vn[i]);
                 o = np_attr(b, o, i + 1u, v[i], vn[i], declared);
             }
             b[0] = 3;
+            uint32_t ms = 1u + rnd() % 3600000u, len0 = g_h.np.len_ms;
+            bool attr0 = (g_h.np.pf & BT_NP_LEN_ATTR) != 0;
+            char d[12];
+            if (with_ms) {   // never after a cut album, which would swallow it
+                int dn = snprintf(d, sizeof d, "%u", ms);
+                o = np_attr(b, o, 7, d, (uint16_t)dn, (uint16_t)dn);
+                b[0] = 4;
+            }
             np_rsp(BT_RC_LBL_ATTR, 0x0C, 0x20, (uint8_t)(rnd() % 4 == 0), (uint16_t)(rnd() & 1 ? o : 0xFFFF), b, o);
             const char *f[3] = { g_h.np.title, g_h.np.artist, g_h.np.album };
             bool ok = np_zero_tail();
@@ -2553,17 +2858,28 @@ static void np_fuzz(int rounds) {
                 uint16_t k = np_expect(v[i], vn[i], cap[i]);
                 ok &= strlen(f[i]) == k && !memcmp(f[i], v[i], k);
             }
+            uint32_t want = with_ms ? ms : attr0 ? BT_NP_UNKNOWN : len0;
+            ok &= g_h.np.len_ms == want;
             if (!ok) bad++;
             oracles++;
+        } else if (kind == 1 && (g_h.np.pf & (BT_NP_POS_OUT | BT_NP_POS_STALE)) == BT_NP_POS_OUT) {
+            // A well-formed GetPlayStatus answer to the request out: the position oracle.
+            uint32_t len = rnd() % 8 ? rnd() % 600000u : (rnd() & 1 ? 0u : BT_NP_UNKNOWN);
+            uint32_t pos = rnd() % 8 ? rnd() % 700000u : BT_NP_UNKNOWN;
+            uint32_t len_want = g_h.np.pf & BT_NP_LEN_ATTR ? g_h.np.len_ms : len ? len : BT_NP_UNKNOWN;
+            np_status_rsp(0x0C, len, pos, (uint8_t)(rnd() % 5));
+            uint32_t p_want = pos == BT_NP_UNKNOWN ? pos : len_want != BT_NP_UNKNOWN && pos > len_want ? len_want : pos;
+            if (g_h.np.len_ms != len_want || bt_rc_np_pos(&g_h, g_now) != p_want || (g_h.np.pf & BT_NP_POS_OUT)) bad++;
+            pos_oracles++;
         } else {   // anything on a fixed label: any packet type, code, PDU, length
             uint8_t f[300], hn = 3;
             uint16_t n = (uint16_t)(rnd() % 120);
             for (uint16_t i = 0; i < n; i++) f[i] = (uint8_t)rnd();
-            uint8_t p[310] = { (uint8_t)((12u + rnd() % 4u) << 4 | (rnd() & 3u) << 2 | 2u | (rnd() % 8 == 0)) };
+            uint8_t p[310] = { (uint8_t)((11u + rnd() % 5u) << 4 | (rnd() & 3u) << 2 | 2u | (rnd() % 8 == 0)) };
             if (((p[0] >> 2) & 3u) == 1u) p[1] = (uint8_t)rnd(), hn = 4;
             p[hn - 2] = 0x11, p[hn - 1] = rnd() % 16 ? 0x0E : 0x0F;
             if (n >= 10 && rnd() % 4) {
-                const uint8_t hd[10] = { codes[rnd() % 6], 0x48, 0x00, 0x00, 0x19, 0x58, pdus[rnd() % 4], (uint8_t)(rnd() & 3u),
+                const uint8_t hd[10] = { codes[rnd() % 6], 0x48, 0x00, 0x00, 0x19, 0x58, pdus[rnd() % 5], (uint8_t)(rnd() & 3u),
                                          (uint8_t)(rnd() % 3 ? 0 : rnd()), (uint8_t)rnd() };
                 memcpy(f, hd, 10);
                 if (rnd() & 1) f[10] = (uint8_t)(rnd() % 4), f[11] = 0, f[12] = 0, f[13] = 0, f[14] = (uint8_t)(rnd() % 5);
@@ -2573,17 +2889,38 @@ static void np_fuzz(int rounds) {
             CHECK(np_zero_tail(), "fuzz round %d: fields NUL-terminated and zero after", r);
         }
         if (rnd() % 8 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(1u + rnd() % BT_PT_COUNT));
+        if (rnd() % 16 == 0) g_h.av.state = rnd() & 1 ? BT_AV_STREAMING : BT_AV_IDLE;   // the toggle's guess moves
         if (rnd() % 4 == 0) g_now += rnd() % 2000000u;
-        bt_host_tick(&g_h, g_now);
-        while (tx()) {   // presses below the fixed labels; our commands only on 12 to 15
+        while (tx()) {   // what the answers above queued
             if (g_type == BT_PKT_ACL && rd16(g_out + 6) == g_rc_pcid && (g_out[8] & 0x02u) == 0 && g_out[8 + 3 + 2] == 0x7C)
                 CHECK((g_out[8] >> 4) < BT_RC_PT_LABELS, "fuzz: press label %u below the fixed labels", g_out[8] >> 4);
             if (g_type == BT_PKT_ACL) nocp(1);
             else cc(rd16(g_out), 0, NULL, 0), cs(rd16(g_out), 0);
         }
+        bool out = (g_h.np.pf & BT_NP_POS_OUT) && (uint8_t)((g_now >> 20) - g_h.np.pos_at) < BT_NP_ATTR_WAIT;   // not timed out
+        bt_host_tick(&g_h, g_now);
+        uint32_t p = bt_rc_np_pos(&g_h, g_now);
+        CHECK((g_h.np.len_ms == BT_NP_UNKNOWN || p == BT_NP_UNKNOWN || p <= g_h.np.len_ms) &&
+                  (!(g_h.np.pf & BT_NP_POS_STALE) || (g_h.np.pf & BT_NP_POS_OUT)) &&
+                  (p == BT_NP_UNKNOWN || !(g_h.np.pf & BT_NP_RUN) || (int32_t)(g_now - g_h.np.pos_us) < (int32_t)BT_NP_ROLL_US),
+              "fuzz round %d: position within the length, stale only while out, anchor never near a wrap", r);
+        while (tx()) {   // presses below the fixed labels; one GetPlayStatus at a time
+            if (g_type == BT_PKT_ACL && rd16(g_out + 6) == g_rc_pcid && (g_out[8] & 0x02u) == 0 && g_out[8 + 3 + 2] == 0x7C)
+                CHECK((g_out[8] >> 4) < BT_RC_PT_LABELS, "fuzz: press label %u below the fixed labels", g_out[8] >> 4);
+            if (g_type == BT_PKT_ACL && rd16(g_out + 6) == g_rc_pcid && (g_out[8] >> 4) == BT_RC_LBL_STATUS &&
+                g_out[8 + 3 + 6] == 0x30) {
+                CHECK(!out, "fuzz round %d: GetPlayStatus sent while one was out", r);
+                out = true;
+                asks++;
+            }
+            if (g_type == BT_PKT_ACL) nocp(1);
+            else cc(rd16(g_out), 0, NULL, 0), cs(rd16(g_out), 0);
+        }
     }
-    CHECK(bad == 0, "now playing fuzz: %d of %d well-formed answers stored as the oracle says", oracles - bad, oracles);
-    printf("now playing fuzz: %d rounds, %d checked against the oracle, seq %u\n", rounds, oracles, g_h.np.seq);
+    CHECK(bad == 0, "now playing fuzz: %d of %d well-formed answers stored as the oracle says", oracles + pos_oracles - bad,
+          oracles + pos_oracles);
+    printf("now playing fuzz: %d rounds, %d attribute and %d play status answers checked against the oracle, %d asks, seq %u\n",
+           rounds, oracles, pos_oracles, asks, g_h.np.seq);
     disconnect();
 }
 
@@ -2929,6 +3266,7 @@ int main(int argc, char **argv) {
     avrcp_tests();
     avrcp_reconnect_tests();
     now_playing_tests();
+    progress_tests();
     np_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     dr_acceptor_tests();
     dr_initiator_tests();

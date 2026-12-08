@@ -1,6 +1,6 @@
 /*
- * cs_text_test.c: the display's text fold (UTF-8 to the font's ASCII) and the scroll timeline
- * (firmware/DSPi/control_surfaces_text.c). Optional argument: random fold rounds.
+ * cs_text_test.c: the display's text fold (UTF-8 to the font's ASCII), the scroll timeline and the track
+ * progress line (firmware/DSPi/control_surfaces_text.c). Optional argument: random fold rounds.
  */
 #include <stdbool.h>
 #include <stdlib.h>
@@ -117,9 +117,56 @@ static void scroll_tests(void) {
     CHECK(ok, "every length and width: one column at a time, never past the end, the end reached");
 }
 
+static void prog_is(uint32_t pos, uint32_t len, uint8_t w, bool tight, const char *want, int line) {
+    char out[32];
+    memset(out, 0x55, sizeof out);
+    uint8_t n = cs_text_progress(pos, len, out, w, tight);
+    CHECK(n == strlen(want) && !strcmp(out, want) && n <= w, "line %d: progress \"%s\" (%u) in %u, want \"%s\"", line, out, n,
+          w, want);
+}
+#define PROG(pos, len, w, tight, want) prog_is(pos, len, w, tight, want, __LINE__)
+#define UNK CS_TEXT_UNKNOWN
+
+static void progress_tests(void) {
+    PROG(83000, 225000, 21, false, "1:23 / 3:45");
+    PROG(83999, 225999, 21, false, "1:23 / 3:45");            // seconds truncate, both alike
+    PROG(0, 225000, 21, false, "0:00 / 3:45");
+    PROG(225000, 225000, 12, false, "3:45 / 3:45");           // the large font's 12 columns
+    PROG(754000, 2700000, 12, false, "12:34/45:00");          // 13 with spaces: the tight form
+    PROG(754000, 2700000, 13, false, "12:34 / 45:00");
+    PROG(83000, 225000, 9, false, "1:23/3:45");
+    PROG(83000, 225000, 8, false, "1:23");                    // too narrow for both: elapsed alone
+    PROG(83000, 225000, 21, true, "1:23/3:45");               // tight asked for: never the spaces
+    PROG(3599000, 3599000, 21, false, "59:59 / 59:59");
+    PROG(754000, 3600000, 21, false, "0:12:34 / 1:00:00");    // hours once the length reaches one, on both
+    PROG(3723000, 7384000, 16, false, "1:02:03/2:03:04");     // a 16-column line
+    PROG(3723000, 7384000, 12, false, "1:02:03");
+    PROG(83000, UNK, 21, false, "1:23");                      // no length: elapsed alone
+    PROG(3723000, UNK, 21, false, "1:02:03");                 // and hours from the elapsed time
+    PROG(UNK, 225000, 21, false, "--");
+    PROG(UNK, UNK, 21, false, "--");
+    PROG(4294967294u, 4294967294u, 21, false, "1193:02:47/1193:02:47");   // the largest values fit 21 columns
+    PROG(4294967294u, UNK, 21, false, "1193:02:47");
+    PROG(4294967294u, 225000, 21, false, "71582:47 / 3:45");  // past the length (callers clamp): still in bounds
+    PROG(83000, 225000, 3, false, "1:2");                     // narrower than any form: cut to the width
+    PROG(83000, 225000, 0, false, "");
+    bool ok = true;
+    char out[32];
+    for (uint32_t i = 0; i < 200000; i++) {   // every width, any value: within w, NUL-terminated, starts with elapsed
+        uint32_t pos = i % 7 == 0 ? UNK : (uint32_t)rand() * 7919u, len = i % 5 == 0 ? UNK : (uint32_t)rand() * 104729u;
+        uint8_t w = (uint8_t)(i % 22);
+        memset(out, 0x55, sizeof out);
+        uint8_t n = cs_text_progress(pos, len, out, w, i & 1);
+        ok &= n <= w && out[n] == 0 && strlen(out) == n;
+        for (uint8_t k = 0; k < n; k++) ok &= (out[k] >= '0' && out[k] <= '9') || out[k] == ':' || out[k] == '/' || out[k] == ' ' || out[k] == '-';
+    }
+    CHECK(ok, "random positions, lengths and widths: within the width, digits and separators only");
+}
+
 int main(int argc, char **argv) {
     fold_tests();
     fold_fuzz(argc > 1 ? atoi(argv[1]) : 200000);
     scroll_tests();
+    progress_tests();
     return test_summary("cs_text_test");
 }

@@ -20,7 +20,8 @@ enum { CT_CONTROL = 0x0, CT_STATUS = 0x1, CT_NOTIFY = 0x3 };
 enum { R_NOT_IMPL = 0x8, R_ACCEPTED = 0x9, R_REJECTED = 0xA, R_STABLE = 0xC, R_CHANGED = 0xD, R_INTERIM = 0xF };
 enum { OP_VENDOR = 0x00, OP_UNIT_INFO = 0x30, OP_SUBUNIT_INFO = 0x31, OP_PASS = 0x7C };
 enum { PT_PLAY = 0x44, PT_STOP = 0x45, PT_PAUSE = 0x46, PT_FORWARD = 0x4B, PT_BACKWARD = 0x4C, PT_RELEASED = 0x80 };
-enum { PDU_GET_CAPS = 0x10, PDU_GET_ATTRS = 0x20, PDU_REGISTER = 0x31, PDU_ABORT = 0x41, PDU_SET_VOLUME = 0x50 };
+enum { PDU_GET_CAPS = 0x10, PDU_GET_ATTRS = 0x20, PDU_PLAY_STATUS = 0x30, PDU_REGISTER = 0x31, PDU_ABORT = 0x41,
+       PDU_SET_VOLUME = 0x50 };
 enum { PS_PLAYING = 1, PS_FWD_SEEK = 3, PS_REV_SEEK = 4 };
 enum { ST_INVALID_CMD = 0x00, ST_INVALID_PARAM = 0x01 };
 
@@ -208,33 +209,86 @@ int bt_rc_pass(BtHost *h, uint8_t action) {
     return 1;
 }
 
-// ---- Now playing (Controller): registrations, the attribute request and its answer ----
+// ---- Now playing (Controller): registrations, the attribute and play status requests and their answers ----
 
 static const uint8_t k_np_event[2] = { EVT_TRACK, EVT_PLAY };
 static const uint8_t k_np_cap[3] = { BT_NP_TITLE, BT_NP_ARTIST, BT_NP_ALBUM };
 
 static char *np_field(BtNowPlaying *np, unsigned i) { return i == 0 ? np->title : i == 1 ? np->artist : np->album; }
 
-// Empties the text and status, keeping seq moving so a reader sees the text go.
+// Empties the text, status and progress, keeping seq moving so a reader sees the text go.
 static void np_clear(BtHost *h) {
     BtNowPlaying *np = &h->np;
     uint8_t seq = (uint8_t)(np->seq + (np->title[0] || np->artist[0] || np->album[0]));
     memset(np, 0, sizeof *np);
     np->seq = seq;
+    np->len_ms = np->pos_ms = BT_NP_UNKNOWN;
+}
+
+// The position advances while the phone says it plays; without its play status, while the toggle guesses so.
+static bool np_runs(const BtHost *h) {
+    if (h->np.flags & BT_NP_PS_KNOWN) return h->np.ps == PS_PLAYING;
+    return bt_rc_toggle_pauses(h);
+}
+
+// A GetPlayStatus is wanted. One already out was asked before the change, so its answer is dropped.
+static void np_ask(BtNowPlaying *np) {
+    if (np->pf & BT_NP_POS_OUT) np->pf |= BT_NP_POS_STALE;
+    np->pf |= BT_NP_POS_OWED;
+}
+
+// The first report of a registration, or its refusal: ask only if nothing is known or on its way.
+static void np_ask_first(BtNowPlaying *np) {
+    if (np->pos_ms == BT_NP_UNKNOWN && !(np->pf & (BT_NP_POS_OWED | BT_NP_POS_OUT))) np_ask(np);
+}
+
+uint32_t bt_rc_np_pos(const BtHost *h, uint32_t now_us) {
+    const BtNowPlaying *np = &h->np;
+    uint32_t p = np->pos_ms;
+    if (p == BT_NP_UNKNOWN || !h->rc.ch) return BT_NP_UNKNOWN;   // no channel: np may be a zeroed host's
+    int32_t d = (int32_t)(now_us - np->pos_us);   // np_follow() keeps it under 2^30 while running
+    if ((np->pf & BT_NP_RUN) && d > 0) {
+        uint32_t ms = (uint32_t)d / 1000u;
+        p = ms < BT_NP_UNKNOWN - 1u - p ? p + ms : BT_NP_UNKNOWN - 1u;
+    }
+    return np->len_ms != BT_NP_UNKNOWN && p > np->len_ms ? np->len_ms : p;
+}
+
+// Moves a running anchor to now when the run state changes or before it ages past BT_NP_ROLL_US, so the
+// position never rests on a 32-bit microsecond difference that has wrapped. A run change also asks again.
+static void np_follow(BtHost *h, uint32_t now_us) {
+    BtNowPlaying *np = &h->np;
+    bool run = np_runs(h), was = (np->pf & BT_NP_RUN) != 0;
+    int32_t d = (int32_t)(now_us - np->pos_us);
+    if (was && np->pos_ms != BT_NP_UNKNOWN && d > 0 && (run != was || (uint32_t)d >= BT_NP_ROLL_US)) {
+        uint32_t ms = (uint32_t)d / 1000u;
+        np->pos_ms = ms < BT_NP_UNKNOWN - 1u - np->pos_ms ? np->pos_ms + ms : BT_NP_UNKNOWN - 1u;
+        np->pos_us += ms * 1000u;
+    }
+    if (run == was) return;
+    np->pf ^= BT_NP_RUN;
+    np->pos_us = now_us;
+    np_ask(np);
 }
 
 // A vendor-dependent command of ours: one single AVCTP packet.
 static bool ct_send(BtHost *h, uint8_t label, uint8_t ct, uint8_t pdu, const uint8_t *d, uint8_t n) {
-    uint8_t f[10 + 21] = { ct, SUB_PANEL, OP_VENDOR, 0x00, 0x19, 0x58, pdu, 0x00, 0x00, n };
-    memcpy(f + 10, d, n);
+    uint8_t f[10 + 25] = { ct, SUB_PANEL, OP_VENDOR, 0x00, 0x19, 0x58, pdu, 0x00, 0x00, n };
+    if (n) memcpy(f + 10, d, n);
     return send(h, (uint8_t)(label << 4), PID_AVRCP, f, (uint16_t)(10u + n), 0);
 }
 
-// Owed registrations, an abort, then the attribute request (one at a time; one never answered is given up).
+// Owed registrations, an abort, the attribute request, then GetPlayStatus (each one at a time; one never
+// answered is given up). While playing, GetPlayStatus is asked again every BT_NP_POS_EVERY ticks.
 static void np_kick(BtHost *h, uint32_t now_us) {
     BtNowPlaying *np = &h->np;
     uint8_t now = (uint8_t)(now_us >> 20);
     if ((np->flags & BT_NP_ATTR_OUT) && (uint8_t)(now - np->at) >= BT_NP_ATTR_WAIT) np->flags &= (uint16_t)~BT_NP_ATTR_OUT;
+    if ((np->pf & BT_NP_POS_OUT) && (uint8_t)(now - np->pos_at) >= BT_NP_ATTR_WAIT)
+        np->pf &= (uint8_t)~(BT_NP_POS_OUT | BT_NP_POS_STALE);
+    if ((np->pf & (BT_NP_RUN | BT_NP_NOSUP | BT_NP_POS_OWED | BT_NP_POS_OUT)) == BT_NP_RUN &&
+        (uint8_t)(now - np->pos_at) >= BT_NP_POS_EVERY)
+        np->pf |= BT_NP_POS_OWED;
     for (unsigned e = 0; e < 2; e++) {
         if (!(np->flags & BT_NP_EV(e, BT_NP_OWED))) continue;
         uint8_t d[5] = { k_np_event[e], 0, 0, 0, 0 };   // no playback interval: neither event is a position
@@ -247,11 +301,17 @@ static void np_kick(BtHost *h, uint32_t now_us) {
         np->flags &= (uint16_t)~BT_NP_ABORT_OWED;
     }
     if ((np->flags & (BT_NP_ATTR_OWED | BT_NP_ATTR_OUT)) == BT_NP_ATTR_OWED) {
-        // The playing track (identifier 0), three attributes: title, artist, album.
-        static const uint8_t k_req[21] = { 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3 };
+        // The playing track (identifier 0): title, artist, album, playing time. A cut answer loses the
+        // playing time first, which GetPlayStatus also gives.
+        static const uint8_t k_req[25] = { 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 7 };
         if (!ct_send(h, BT_RC_LBL_ATTR, CT_STATUS, PDU_GET_ATTRS, k_req, sizeof k_req)) return;
         np->flags = (uint16_t)((np->flags & ~BT_NP_ATTR_OWED) | BT_NP_ATTR_OUT);
         np->at = now;
+    }
+    if ((np->pf & (BT_NP_POS_OWED | BT_NP_POS_OUT)) == BT_NP_POS_OWED) {
+        if (!ct_send(h, BT_RC_LBL_STATUS, CT_STATUS, PDU_PLAY_STATUS, NULL, 0)) return;
+        np->pf = (uint8_t)((np->pf & ~BT_NP_POS_OWED) | BT_NP_POS_OUT);
+        np->pos_at = now;
     }
 }
 
@@ -276,25 +336,48 @@ static uint16_t np_keep(const uint8_t *v, uint16_t n, bool cut, uint8_t cap) {
     return n - (j - 1u) >= need ? n : (uint16_t)(j - 1u);
 }
 
+// Playing time (attribute 7): ASCII decimal ms up to an embedded NUL. Anything else, 0, a value past
+// 0xFFFFFFFE, or one the packet cut, is no length.
+static uint32_t np_ms(const uint8_t *v, uint16_t n, bool cut) {
+    if (!v || cut) return BT_NP_UNKNOWN;
+    uint32_t x = 0;
+    uint16_t i = 0;
+    for (; i < n && v[i]; i++) {
+        uint8_t c = (uint8_t)(v[i] - '0');
+        if (c > 9u || x > (BT_NP_UNKNOWN - 1u - c) / 10u) return BT_NP_UNKNOWN;
+        x = x * 10u + c;
+    }
+    return x ? x : BT_NP_UNKNOWN;
+}
+
 // GetElementAttributes answer: a count, then per attribute u32 ID, u16 character set, u16 length, the value.
 // Only what arrived is read: an attribute past the end is absent, a value the end cuts is kept as far as it goes.
 static void np_parse(BtHost *h, const uint8_t *d, uint16_t n) {
     BtNowPlaying *np = &h->np;
-    const uint8_t *v[3] = { NULL, NULL, NULL };
-    uint16_t vl[3] = { 0, 0, 0 };
-    bool cut[3] = { false, false, false };
+    const uint8_t *v[4] = { NULL, NULL, NULL, NULL };   // title, artist, album, playing time
+    uint16_t vl[4] = { 0, 0, 0, 0 };
+    bool cut[4] = { false, false, false, false };
     uint16_t i = 1;
     for (uint8_t k = n ? d[0] : 0u; k && i + 8u <= n; k--) {
         uint32_t id = be32(d + i);
         uint16_t len = be16(d + i + 6), left = (uint16_t)(n - i - 8u);
         i = (uint16_t)(i + 8u);
         uint16_t take = len < left ? len : left;
-        if (id >= 1u && id <= 3u && !v[id - 1u]) {
-            v[id - 1u] = d + i;
-            vl[id - 1u] = take;
-            cut[id - 1u] = take < len;
+        unsigned a = id >= 1u && id <= 3u ? id - 1u : id == 7u ? 3u : 4u;
+        if (a < 4u && !v[a]) {
+            v[a] = d + i;
+            vl[a] = take;
+            cut[a] = take < len;
         }
         i = (uint16_t)(i + take);
+    }
+    uint32_t len = np_ms(v[3], vl[3], cut[3]);
+    if (len != BT_NP_UNKNOWN) {
+        np->len_ms = len;
+        np->pf |= BT_NP_LEN_ATTR;
+    } else if (np->pf & BT_NP_LEN_ATTR) {   // a GetPlayStatus length, unlike this one, is never cleared here
+        np->len_ms = BT_NP_UNKNOWN;
+        np->pf &= (uint8_t)~BT_NP_LEN_ATTR;
     }
     bool moved = false;
     for (unsigned f = 0; f < 3; f++) {
@@ -323,11 +406,46 @@ static void np_event(BtHost *h, unsigned e, uint8_t code, const uint8_t *d, uint
         np->flags &= (uint16_t)~(out | held);
         np->flags |= code == R_INTERIM ? held : BT_NP_EV(e, BT_NP_OWED);
         if (e == 0 || (np->flags & BT_NP_EV(0, BT_NP_OFF))) np->flags |= BT_NP_ATTR_OWED;
+        if (code == R_INTERIM) {
+            np_ask_first(np);
+        } else {
+            if (e == 0) {   // a new track: nothing of the last one's progress holds
+                np->len_ms = np->pos_ms = BT_NP_UNKNOWN;
+                np->pf &= (uint8_t)~BT_NP_LEN_ATTR;
+            }
+            np_ask(np);
+        }
     } else if (code == R_REJECTED || code == R_NOT_IMPL) {
         np->flags = (uint16_t)((np->flags & ~(out | held)) | BT_NP_EV(e, BT_NP_OFF));
         if (e == 0) np->flags |= BT_NP_ATTR_OWED;   // the text once, then at each play status change
         else np->flags &= (uint16_t)~BT_NP_PS_KNOWN;   // no longer followed: the toggle goes back to its guess
+        np_ask_first(np);
     }
+}
+
+// GetPlayStatus answer: u32 song length, u32 song position (ms, 0xFFFFFFFF not supported), u8 play status.
+// Its length stands only without attribute 7; its play status only while play status events are not refused.
+static void np_status(BtHost *h, uint8_t code, const uint8_t *d, uint16_t n) {
+    BtNowPlaying *np = &h->np;
+    uint8_t pf = np->pf;
+    if (!(pf & BT_NP_POS_OUT)) return;   // timed out, or never asked
+    np->pf = (uint8_t)(pf & ~(BT_NP_POS_OUT | BT_NP_POS_STALE));
+    if (pf & BT_NP_POS_STALE) return;    // asked before a change; the one owed since asks again
+    if (code == R_REJECTED || code == R_NOT_IMPL) {
+        np->pf |= BT_NP_NOSUP;
+        return;
+    }
+    if (code != R_STABLE || n < 9u) return;
+    if (!(np->flags & BT_NP_EV(1, BT_NP_OFF))) {
+        np->ps = d[8];
+        np->flags |= BT_NP_PS_KNOWN;
+    }
+    uint32_t len = be32(d), pos = be32(d + 4);
+    if (!(np->pf & BT_NP_LEN_ATTR)) np->len_ms = len ? len : BT_NP_UNKNOWN;
+    if (pos == BT_NP_UNKNOWN) np->pf |= BT_NP_NOSUP;
+    np->pos_ms = pos;
+    np->pos_us = h->now_us;
+    np->pf = (uint8_t)(np_runs(h) ? np->pf | BT_NP_RUN : np->pf & ~BT_NP_RUN);
 }
 
 // A response to one of our commands, matched by its label and then its opcode or PDU. Of an AVCTP-fragmented
@@ -349,6 +467,8 @@ static void rsp_in(BtHost *h, uint8_t label, uint8_t type, const uint8_t *p, uin
     if (pl > fn - 10u) pl = (uint16_t)(fn - 10u);   // an AVCTP start, or a length that lies
     if (label == BT_RC_LBL_TRACK || label == BT_RC_LBL_PLAY) {
         if (pdu == PDU_REGISTER && pkt == PKT_SINGLE) np_event(h, label - BT_RC_LBL_TRACK, code, f + 10, pl);
+    } else if (label == BT_RC_LBL_STATUS) {
+        if (pdu == PDU_PLAY_STATUS && pkt == PKT_SINGLE) np_status(h, code, f + 10, pl);
     } else if (label == BT_RC_LBL_ATTR && pdu == PDU_GET_ATTRS && (pkt == PKT_SINGLE || pkt == PKT_START)) {
         // Continuations are never asked for: an AVRCP start is read as far as it goes, then the rest abandoned.
         h->np.flags &= (uint16_t)~BT_NP_ATTR_OUT;
@@ -417,7 +537,7 @@ static bool vol_kick(BtHost *h) {
     return true;
 }
 
-// The Target's replies go first, then our own now playing commands.
+// The Target's replies go first, then our own now playing commands. The anchor follows either way.
 void bt_rc_kick(BtHost *h, uint32_t now_us) {
     BtAvrcp *r = &h->rc;
     if (!r->ch) {   // the open fallback, once per link, only where volume is offered
@@ -430,6 +550,7 @@ void bt_rc_kick(BtHost *h, uint32_t now_us) {
         }
         return;
     }
+    np_follow(h, now_us);
     if (vol_kick(h)) np_kick(h, now_us);
 }
 

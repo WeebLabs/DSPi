@@ -109,21 +109,32 @@ enum { BT_RC_INTERIM = 1, BT_RC_SET = 2, BT_RC_TRIED = 4, BT_RC_ARMED = 8, BT_RC
 // Transport actions we send as AVRCP pass-through (RADIO.BT_REMOTE values). Append only.
 enum { BT_PT_NONE = 0, BT_PT_PLAY, BT_PT_PAUSE, BT_PT_STOP, BT_PT_NEXT, BT_PT_PREV, BT_PT_TOGGLE, BT_PT_COUNT };
 // Our AVCTP transaction labels: presses cycle below BT_RC_PT_LABELS, every other command has its own.
-#define BT_RC_PT_LABELS     12u
-enum { BT_RC_LBL_TRACK = 12, BT_RC_LBL_PLAY, BT_RC_LBL_ATTR, BT_RC_LBL_ABORT };
+#define BT_RC_PT_LABELS     11u
+enum { BT_RC_LBL_STATUS = 11, BT_RC_LBL_TRACK, BT_RC_LBL_PLAY, BT_RC_LBL_ATTR, BT_RC_LBL_ABORT };
 
 // AVRCP Controller now playing (current_architecture.md "AVRCP now playing"). Text is UTF-8, NUL terminated,
 // cut at a character boundary; seq moves on every change of it and survives the clear when the link goes.
 #define BT_NP_TITLE         64u
 #define BT_NP_ARTIST        48u
 #define BT_NP_ALBUM         48u
+#define BT_NP_UNKNOWN       0xFFFFFFFFu   // len_ms, pos_ms: no value
 typedef struct {
+    uint32_t len_ms;         // track length: attribute 7, else GetPlayStatus
+    uint32_t pos_ms;         // position at pos_us; it advances from there while BT_NP_RUN (bt_rc_np_pos())
+    uint32_t pos_us;         // never more than BT_NP_ROLL_US behind while running, so readers never see a wrap
     uint16_t flags;          // BT_NP_*
     uint8_t  ps;             // play status as the phone last reported it (AVRCP 1.6 6.7.1), with BT_NP_PS_KNOWN
     uint8_t  seq;
     uint8_t  at;             // BT_NP_ATTR_OUT: when the request went, in 2^20 us units (wraps)
+    uint8_t  pf;             // BT_NP_POS_* and friends
+    uint8_t  pos_at;         // when the last GetPlayStatus went, in 2^20 us units (wraps)
     char     title[BT_NP_TITLE], artist[BT_NP_ARTIST], album[BT_NP_ALBUM];
 } BtNowPlaying;
+// pf: GetPlayStatus owed, out, out but asked before a change (its answer is dropped); RUN: the position
+// advances; NOSUP: no position from this phone, so no periodic asks; LEN_ATTR: len_ms came from attribute 7.
+enum { BT_NP_POS_OWED = 1, BT_NP_POS_OUT = 2, BT_NP_POS_STALE = 4, BT_NP_RUN = 8, BT_NP_NOSUP = 16, BT_NP_LEN_ATTR = 32 };
+#define BT_NP_POS_EVERY     10u          // 2^20 us ticks between GetPlayStatus asks while playing (10.5 s)
+#define BT_NP_ROLL_US       0x40000000u  // a running anchor older than this moves forward
 // One nibble per event, track changed (BT_NP_EV(0, ...)) and play status (BT_NP_EV(1, ...)).
 enum { BT_NP_OWED = 1, BT_NP_OUT = 2, BT_NP_HELD = 4, BT_NP_OFF = 8 };   // OUT: sent, no INTERIM yet; OFF: refused
 #define BT_NP_EV(e, bit)    ((uint16_t)((bit) << 4 * (e)))
@@ -258,6 +269,8 @@ void bt_rc_kick(BtHost *h, uint32_t now_us);   // owed replies, a local volume c
 int bt_rc_pass(BtHost *h, uint8_t action);
 // BT_PT_TOGGLE would send pause now: the phone's play status when it reports one, else a guess from the stream.
 bool bt_rc_toggle_pauses(const BtHost *h);
+// Track position at now_us (ms, clamped to a known length), BT_NP_UNKNOWN when the phone has given none.
+uint32_t bt_rc_np_pos(const BtHost *h, uint32_t now_us);
 
 // Absolute volume (0..127) and a level 0..top (0 silent, top 0 dB), linear in dB; each inverts the other.
 uint8_t bt_rc_level(uint8_t vol, uint8_t top);

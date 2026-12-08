@@ -612,9 +612,10 @@ static void play_poll(BtSel *s) {
     refresh_live();
 }
 
-// Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock,
-// the pause threshold, the reconnect retry tick, the AVRCP volume follow, the now playing request
-// timeout and the delay report follow: all ride the LED heartbeat's 0.5 s full pass).
+// Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock, the
+// pause threshold, the reconnect retry tick, the AVRCP volume follow, the now playing request timeouts,
+// the periodic GetPlayStatus and its anchor, and the delay report follow: all ride the LED heartbeat's
+// 0.5 s full pass).
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -671,13 +672,22 @@ void bt_audio_remote_status(uint8_t out[BT_REMOTE_STATUS_LEN]) {
     out[7] = (uint8_t)(now >> 8);
 }
 
+static void put32(uint8_t *p, uint32_t v);
+
 void bt_audio_now_playing(uint8_t out[BT_NOW_PLAYING_LEN]) {
     memset(out, 0, BT_NOW_PLAYING_LEN);
+    uint32_t pos, len;
+    bt_audio_np_progress(&pos, &len);
+    put32(out + 164, len);
+    put32(out + 168, pos);
     if (!s_bt) return;
     const BtHost *h = &s_bt->host;
     const BtNowPlaying *np = &h->np;
-    _Static_assert(4u + sizeof np->title + sizeof np->artist + sizeof np->album == BT_NOW_PLAYING_LEN, "layout");
+    _Static_assert(4u + sizeof np->title + sizeof np->artist + sizeof np->album + 8u == BT_NOW_PLAYING_LEN, "layout");
     uint16_t f = np->flags;
+    uint8_t pf = h->rc.ch ? np->pf : 0u;
+    out[3] = (uint8_t)((pf & BT_NP_RUN ? 0x01u : 0u) | (pf & BT_NP_LEN_ATTR ? 0x02u : 0u) |
+                       (pf & BT_NP_POS_OUT ? 0x04u : 0u) | (pf & BT_NP_NOSUP ? 0x08u : 0u));
     out[0] = (uint8_t)((h->rc.ch ? 0x01u : 0u) | (f & BT_NP_EV(0, BT_NP_HELD) ? 0x02u : 0u) |
                        (f & BT_NP_EV(1, BT_NP_HELD) ? 0x04u : 0u) | (f & BT_NP_EV(0, BT_NP_OFF) ? 0x08u : 0u) |
                        (f & BT_NP_EV(1, BT_NP_OFF) ? 0x10u : 0u) | (f & BT_NP_PS_KNOWN ? 0x20u : 0u) |
@@ -698,6 +708,14 @@ const char *bt_audio_np_text(uint8_t field) {
 }
 
 uint8_t bt_audio_np_seq(void) { return s_bt ? s_bt->host.np.seq : 0u; }
+
+_Static_assert(BT_AUDIO_NP_UNKNOWN == BT_NP_UNKNOWN, "one sentinel");
+void bt_audio_np_progress(uint32_t *pos_ms, uint32_t *len_ms) {
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    bool on = h && h->rc.ch && h->np.len_ms;   // a host not yet through bt_rc_reset() holds zeros
+    *len_ms = on ? h->np.len_ms : BT_NP_UNKNOWN;
+    *pos_ms = h ? bt_rc_np_pos(h, time_us_32()) : BT_NP_UNKNOWN;
+}
 
 uint8_t bt_audio_np_state(void) {
     const BtHost *h = s_bt ? &s_bt->host : NULL;
