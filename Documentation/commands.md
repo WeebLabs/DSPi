@@ -449,7 +449,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0x0D | `RADIO` | 1 | 26 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0x0D | `RADIO` | 1 | 27 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
 | 0xF0 | `DIAG` | 1 | 37 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
@@ -1996,6 +1996,7 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 | 0x11 | `FW_VERSION` | G | none | 80 | - |  | Radio firmware 'ver' string, NUL padded (build: `DSPI_RADIO` only) |
 | 0x12 | `BUS_STATS` | G | none | 52 | - |  | u32 x13: transfers, F2 in, F2 out, status errors, credit stalls, worst poll us, worst boot step us, discards, ioctl timeouts, worst and best boot ms, events, frame errors (build: `DSPI_RADIO` only) |
 | 0x13 | `RESTART` | S0 | none | - | 0 | USB_ONLY, RESTART | Power-cycle the radio and boot it again (build: `DSPI_RADIO` only) |
+| 0x14 | `PRESENCE` | G | none | 8 | - |  | u8 1 no radio fitted (plain Pico; the radio stays off and RADIO.STATUS error is NO_RADIO 17), 0 radio assumed present; u8 0; u16 GPIO 29 ADC mean with GPIO 25 low and the pull-down on, the same with the pull-up on, the plain-board threshold (counts, 3.3 V full scale 4095; no radio when the pull-down mean is above it) (build: `DSPI_RADIO` only) |
 | 0x20 | `WIFI_SSID` | G, S | none | 33 | 1-32 | SET_USB_ONLY | GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT (build: `DSPI_RADIO` only) |
 | 0x21 | `WIFI_PASSPHRASE` | S | index | - | 1-32 | USB_ONLY | SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK (build: `DSPI_RADIO` only) |
 | 0x22 | `WIFI_COUNTRY` | G, S | none | 6 | 2 | DEFERRED, FLASH, RESTART, WIRED_ONLY | GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio (build: `DSPI_RADIO` only) |
@@ -2585,6 +2586,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | PIPELINE_STATS | [`SYS.PIPELINE_STATS`](#6-sys-0x01) | `0x0143` |  |
 | PLATFORM | [`SYS.PLATFORM`](#6-sys-0x01) | `0x0120` |  |
 | PREAMP | [`ROUTE.PREAMP`](#10-route-0x05) | `0x0540` |  |
+| PRESENCE | [`RADIO.PRESENCE`](#17a-radio-0x0d) | `0x0D14` | `DSPI_RADIO` |
 | PRESET_ACTIVE | [`STORE.PRESET_ACTIVE`](#7-store-0x02) | `0x0214` |  |
 | PRESET_DELETE | [`STORE.PRESET_DELETE`](#7-store-0x02) | `0x0212` |  |
 | PRESET_LOAD | [`STORE.PRESET_LOAD`](#7-store-0x02) | `0x0211` |  |

@@ -14,6 +14,10 @@ _Static_assert(AIRPLAY_STATUS_LEN == 92u, "RADIO.AIRPLAY_STATUS length");
 #endif
 #include "hardware/timer.h"
 
+// No radio fitted (wireless_probe()): every SET refuses before it reaches state wireless_init() never
+// set up, and GETs that would read through its pointers reply with zeros.
+#define RADIO_SET_NEEDS_RADIO() do { if (!wireless_present()) return VC_ERR_UNSUPPORTED; } while (0)
+
 static VcResult radio_status_get(VcCtx *c) {
     const RadioBoot *rb = wireless_radio();
     vc_out_u8(c, 0, rb->state);
@@ -34,6 +38,15 @@ static VcResult radio_status_get(VcCtx *c) {
     vc_out_u16(c, 22, rb->error_detail);
     vc_out_u32(c, 24, (uint32_t)rb->ioctl_status);
     vc_out_u32(c, 28, wireless_radio_uptime_ms());
+    return VC_OK;
+}
+
+// Layout: pages/radio.def; method and rule: current_architecture.md "Radio presence probe".
+static VcResult radio_presence_get(VcCtx *c) {
+    vc_out_u8(c, 0, wireless_absent ? 1u : 0u);
+    vc_out_u16(c, 2, wireless_probe_adc[0]);
+    vc_out_u16(c, 4, wireless_probe_adc[1]);
+    vc_out_u16(c, 6, WIRELESS_PROBE_PLAIN_MIN);
     return VC_OK;
 }
 
@@ -106,10 +119,12 @@ static VcResult radio_wifi_ssid_get(VcCtx *c) {
 }
 
 static VcResult radio_wifi_ssid_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     return (VcResult)wireless_wifi_ssid_set(c->in, (uint8_t)c->in_len);
 }
 
 static VcResult radio_wifi_key_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     if (c->addr > 1) return VC_ERR_ADDRESS;
     return (VcResult)wireless_wifi_key_set((uint8_t)c->addr, c->in, (uint8_t)c->in_len);
 }
@@ -124,12 +139,17 @@ static VcResult radio_wifi_country_get(VcCtx *c) {
 }
 
 static VcResult radio_wifi_country_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     return (VcResult)wireless_wifi_country_set((const char *)c->in);
 }
 
-static VcResult radio_wifi_commit_set(VcCtx *c) { return (VcResult)wireless_wifi_commit(c->in[0]); }
+static VcResult radio_wifi_commit_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    return (VcResult)wireless_wifi_commit(c->in[0]);
+}
 
 static VcResult radio_wifi_forget_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     return (VcResult)wireless_wifi_forget(c->in[0]);   // scope above 2: VC_ERR_VALUE
 }
 
@@ -171,6 +191,7 @@ static VcResult radio_wifi_enable_get(VcCtx *c) {
 }
 
 static VcResult radio_wifi_enable_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     if (c->in[0] > 1) return VC_ERR_VALUE;
     return (VcResult)wireless_wifi_enable_set(c->in[0] != 0);
 }
@@ -191,6 +212,7 @@ static VcResult radio_wifi_scan_get(VcCtx *c) {
 }
 
 static VcResult radio_wifi_scan_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     return (VcResult)wireless_wifi_scan(c->in[0], c->in + 1, (uint8_t)(c->in_len - 1));
 }
 
@@ -280,11 +302,15 @@ static VcResult radio_ctrl_config_get(VcCtx *c) {
 }
 
 static VcResult radio_ctrl_config_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     if (c->in[1]) return VC_ERR_VALUE;
     return (VcResult)wireless_ctrl_config_set(c->in[0], vc_in_u16(c, 2));
 }
 
-static VcResult radio_ctrl_token_set(VcCtx *c) { return (VcResult)wireless_ctrl_token_set(c->in); }
+static VcResult radio_ctrl_token_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    return (VcResult)wireless_ctrl_token_set(c->in);
+}
 
 static VcResult radio_ctrl_status_get(VcCtx *c) {
     const CtrlWire *w = ctrl_radio_state();
@@ -326,6 +352,7 @@ static VcResult radio_ctrl_holder_get(VcCtx *c) {
 
 // Pushes go to the holder's socket, so only the holder may subscribe; reads are open to any transport.
 static VcResult radio_telemetry_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     if (c->src != CTRL_SOURCE_UDP) return VC_ERR_BLOCKED;
     return ctrl_radio_telem_set(c->in, c->in_len);
 }
@@ -347,11 +374,13 @@ static VcResult radio_airplay_config_get(VcCtx *c) {
 }
 
 static VcResult radio_airplay_config_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     if (c->in[0] > 1) return VC_ERR_VALUE;
     return (VcResult)wireless_airplay_set(c->in[0] != 0);
 }
 
 static VcResult radio_airplay_status_get(VcCtx *c) {
+    if (!wireless_present()) return VC_OK;   // airplay_init() never ran
     airplay_status(c->out);
     return VC_OK;
 }
@@ -363,6 +392,7 @@ static VcResult radio_airplay_stream_get(VcCtx *c) {
 }
 
 static VcResult radio_airplay_stream_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     uint8_t f = c->in[0];
     uint16_t ms = c->in_len >= 3 ? (uint16_t)(c->in[1] | c->in[2] << 8) : 0u;
     if (f & ~3u || ((f & 2u) && (c->in_len < 3 || (ms && (ms < 20u || ms > 2000u))))) return VC_ERR_VALUE;
@@ -373,11 +403,13 @@ static VcResult radio_airplay_stream_set(VcCtx *c) {
 
 static VcResult radio_restart_set(VcCtx *c) {
     (void)c;
+    RADIO_SET_NEEDS_RADIO();
     wireless_restart(false);
     return VC_OK;
 }
 
 static VcResult radio_bt_audio_status_get(VcCtx *c) {
+    if (!wireless_present()) return VC_OK;   // bt_audio_init() never ran
     bt_audio_status(c->out);
     return VC_OK;
 }
@@ -392,6 +424,7 @@ static VcResult radio_bt_config_get(VcCtx *c) {
 }
 
 static VcResult radio_bt_config_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
     if (c->in[0] & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
     // The input must leave Bluetooth before the sink goes off (the playout would lose its host).
     if (!(c->in[0] & BT_CFG_ON) && (active_input_source == INPUT_SOURCE_BLUETOOTH ||

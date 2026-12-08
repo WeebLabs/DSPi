@@ -266,6 +266,7 @@ static VcResult diag_radio_verify_get(VcCtx *c) {
 
 static VcResult diag_radio_verify_set(VcCtx *c) {
     (void)c;
+    if (!wireless_present()) return VC_ERR_UNSUPPORTED;   // wireless_init() never ran
     wireless_restart(true);
     return VC_OK;
 }

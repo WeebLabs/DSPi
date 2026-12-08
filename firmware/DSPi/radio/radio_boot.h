@@ -58,7 +58,8 @@ typedef enum {
     X(RADIO_STEP_GPIO)              \
     X(RADIO_STEP_UP)
 
-// Error codes. Values reach hosts (RADIO.STATUS): append only.
+// Error codes. Values reach hosts (RADIO.STATUS): append only. NO_RADIO is set only by the boot
+// presence probe (wireless.c), with the state left OFF; no boot ever reports it.
 #define RADIO_ERROR_LIST(X)         \
     X(RADIO_E_NONE)                 \
     X(RADIO_E_NO_PATTERN)           \
@@ -76,7 +77,8 @@ typedef enum {
     X(RADIO_E_IOCTL_TIMEOUT)        \
     X(RADIO_E_CLM)                  \
     X(RADIO_E_BUS)                  \
-    X(RADIO_E_NO_BLOB)
+    X(RADIO_E_NO_BLOB)              \
+    X(RADIO_E_NO_RADIO)
 
 #define RADIO_ENUM_ENTRY(n) n,
 typedef enum { RADIO_STEP_LIST(RADIO_ENUM_ENTRY) RADIO_STEP_COUNT } RadioStep;

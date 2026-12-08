@@ -10,6 +10,9 @@ VC_CMD(0x12, BUS_STATS, radio_bus_stats_get, VC_NONE,
        NONE, 52, 0, 0, 0, 0, "u32 x13: transfers, F2 in, F2 out, status errors, credit stalls, worst poll us, worst boot step us, discards, ioctl timeouts, worst and best boot ms, events, frame errors")
 VC_CMD(0x13, RESTART, VC_NONE, radio_restart_set,
        NONE, 0, 0, 0, VC_F_USB_ONLY | VC_F_RESTART, 0, "Power-cycle the radio and boot it again")
+// Boot presence probe (current_architecture.md "Radio presence probe"). With no radio every RADIO SET is VC_ERR_UNSUPPORTED.
+VC_CMD(0x14, PRESENCE, radio_presence_get, VC_NONE,
+       NONE, 8, 0, 0, 0, 0, "u8 1 no radio fitted (plain Pico; the radio stays off and RADIO.STATUS error is NO_RADIO 17), 0 radio assumed present; u8 0; u16 GPIO 29 ADC mean with GPIO 25 low and the pull-down on, the same with the pull-up on, the plain-board threshold (counts, 3.3 V full scale 4095; no radio when the pull-down mean is above it)")
 // Wi-Fi join (Phase 2). State and reason numbers: radio/wifi_join.h. The key is never readable.
 VC_CMD(0x20, WIFI_SSID, radio_wifi_ssid_get, radio_wifi_ssid_set,
        NONE, 33, 1, 32, VC_F_SET_USB_ONLY, 0, "GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT")

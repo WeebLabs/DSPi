@@ -21,6 +21,7 @@ from tools.radio.wifi_setup import (REASONS, STATES, WIFI_COMMIT, WIFI_COUNTRY, 
 
 # Numeric ids (page << 8 | cmd) so the tool works before dspi_commands.json is regenerated.
 RADIO_STATUS, RADIO_FW_VERSION, RADIO_BUS_STATS, RADIO_RESTART = 0x0D10, 0x0D11, 0x0D12, 0x0D13
+RADIO_PRESENCE = 0x0D14
 RADIO_BT_STATUS = 0x0D50
 RADIO_WIFI_SCAN, RADIO_WIFI_SCAN_RESULTS = 0x0D27, 0x0D28
 SCAN_STATES = "IDLE WAITING RUNNING DONE FAILED".split()
@@ -58,7 +59,7 @@ RADIO_PAGE, DIAG_PAGE = 0x0D, 0xF0
 ST_OFF, ST_BOOTING, ST_UP, ST_ERROR = range(4)
 STATE_NAMES = ["OFF", "BOOTING", "UP", "ERROR"]
 ERROR_NAMES = ("NONE NO_PATTERN TEST_RW BUS_CONFIG F1_RW ALP_TIMEOUT CHIP_ID CORE_RESET UPLOAD CORE_UP "
-               "HT_TIMEOUT F2_TIMEOUT IOCTL IOCTL_TIMEOUT CLM BUS NO_BLOB").split()
+               "HT_TIMEOUT F2_TIMEOUT IOCTL IOCTL_TIMEOUT CLM BUS NO_BLOB NO_RADIO").split()
 STEP_NAMES = ("NONE POWER_OFF POWER_ON TEST_POLL TEST_RW BUS_CONFIG ALP_REQ ALP_WAIT CHIP_ID CORES_DOWN "
               "UPLOAD_FW VERIFY_FW UPLOAD_NVRAM CORE_UP HT_WAIT F2_WAIT CLOCK_SETUP CLM CLM_STATUS COUNTRY "
               "TUNE EVENTS WLC_UP PM MAC VERSION GPIO UP").split()
@@ -126,6 +127,17 @@ def get_bt_status(dev):
 def has_bt(dev):
     gets, _ = dev.paged_commands().get(RADIO_PAGE, (frozenset(), frozenset()))
     return (RADIO_BT_STATUS & 0xFF) in gets
+
+
+def fmt_presence(dev):
+    """The boot probe's verdict and GPIO 29 readings, or None on firmware without RADIO.PRESENCE."""
+    gets, _ = dev.paged_commands().get(RADIO_PAGE, (frozenset(), frozenset()))
+    if (RADIO_PRESENCE & 0xFF) not in gets:
+        return None
+    absent, _, down, up, limit = struct.unpack("<BBHHH", dev.pget(RADIO_PRESENCE, length=8))
+    volts = lambda n: f"{n} ({n * 3.3 / 4095:.2f} V)"
+    return (f"presence   {'NO RADIO FITTED' if absent else 'radio assumed present'}  GPIO 29 pull-down "
+            f"{volts(down)}, pull-up {volts(up)}, threshold {volts(limit)}")
 
 
 def mac_plus_one(mac):
@@ -239,6 +251,9 @@ def wait_up(dev, timeout_s=5.0):
 def cmd_status(dev, bt=False):
     s = get_status(dev)
     print(fmt_status(s))
+    presence = fmt_presence(dev)
+    if presence:
+        print(presence)
     print(f"version    {get_version(dev) if s['state'] == ST_UP else '(radio not up)'}")
     print("bus stats")
     print(fmt_stats(get_bus_stats(dev)))

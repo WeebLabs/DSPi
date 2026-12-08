@@ -29,6 +29,11 @@
 #include "airplay.h"
 #endif
 
+#include "hardware/adc.h"
+#include "hardware/resets.h"
+#include "hardware/structs/io_bank0.h"
+#include "hardware/structs/pads_bank0.h"
+#include "hardware/structs/sio.h"
 #include "hardware/timer.h"
 
 #include <stdio.h>
@@ -122,6 +127,53 @@ _Static_assert(sizeof k_mdns_txt + sizeof usb_descriptor_str_serial - 1u <= 72u,
 static void mdns_config(void) {
     const CtrlWire *w = ctrl_radio_state();
     net_mdns_config(&s_mdns, w->enabled, w->port, time_us_32());
+}
+
+// ---- Presence probe ("Radio presence probe" in current_architecture.md) ----
+#define PROBE_CS_PIN     25u   // radio CS on a W board, where only its high level connects the VSYS divider
+#define PROBE_SENSE_PIN  29u   // VSYS/3 on a plain Pico; radio clock on a W board
+#define PROBE_SAMPLES    8u
+#define PROBE_SETTLE_US  1000u
+
+bool     wireless_absent;
+uint16_t wireless_probe_adc[2];
+
+static uint16_t probe_mean(void) {
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < PROBE_SAMPLES; i++) sum += adc_read();
+    return (uint16_t)(sum / PROBE_SAMPLES);
+}
+
+void wireless_probe(void) {
+    const uint32_t bit = 1u << PROBE_CS_PIN;
+    uint32_t pad_cs = pads_bank0_hw->io[PROBE_CS_PIN], pad_sense = pads_bank0_hw->io[PROBE_SENSE_PIN];
+    uint32_t ctrl_cs = io_bank0_hw->io[PROBE_CS_PIN].ctrl, ctrl_sense = io_bank0_hw->io[PROBE_SENSE_PIN].ctrl;
+    uint32_t oe = sio_hw->gpio_oe & bit, out = sio_hw->gpio_out & bit;
+
+    gpio_init(PROBE_CS_PIN);   // output latch 0, so the pin goes low as it turns output
+    gpio_set_dir(PROBE_CS_PIN, GPIO_OUT);
+    adc_init();
+    adc_gpio_init(PROBE_SENSE_PIN);   // input buffer off: no RP2350-E9 latch on the pull-down
+    adc_select_input(PROBE_SENSE_PIN - ADC_BASE_PIN);
+    gpio_pull_down(PROBE_SENSE_PIN);
+    busy_wait_us(PROBE_SETTLE_US);
+    wireless_probe_adc[0] = probe_mean();
+    gpio_pull_up(PROBE_SENSE_PIN);
+    busy_wait_us(PROBE_SETTLE_US);
+    wireless_probe_adc[1] = probe_mean();
+    wireless_absent = wireless_probe_adc[0] > WIRELESS_PROBE_PLAIN_MIN;
+
+    // Back to the state the runtime left. Function first, so RP2350 pad isolation latches an undriven pin.
+    io_bank0_hw->io[PROBE_CS_PIN].ctrl = ctrl_cs;
+    io_bank0_hw->io[PROBE_SENSE_PIN].ctrl = ctrl_sense;
+    sio_hw->gpio_clr = bit & ~out;
+    sio_hw->gpio_set = out;
+    sio_hw->gpio_oe_clr = bit & ~oe;
+    sio_hw->gpio_oe_set = oe;
+    pads_bank0_hw->io[PROBE_CS_PIN] = pad_cs;
+    pads_bank0_hw->io[PROBE_SENSE_PIN] = pad_sense;
+    reset_unreset_block_num_wait_blocking(RESET_ADC);   // the runtime leaves the ADC out of reset at reset values
+    if (wireless_absent) s_radio.error = RADIO_E_NO_RADIO;
 }
 
 void wireless_claim_pio(void) { radio_pio_bus_claim_pio(); }
@@ -733,6 +785,7 @@ uint8_t wireless_wifi_enable_set(bool on) {
 
 // Decision D2: keep the network and bonds, switch wireless control off. Writes only on a change.
 void wireless_factory_reset(void) {
+    if (wireless_absent) return;   // nothing may queue a radio settings write without a radio
     const RadioStoreRec *r = wireless_store();
     if ((r && (r->ctrl_enable || r->airplay || r->bt_cfg)) || (s_ops & (OP_CTRL | OP_AIRPLAY | OP_BT))) {
         s_ops &= (uint16_t)~(OP_CTRL | OP_AIRPLAY | OP_BT);

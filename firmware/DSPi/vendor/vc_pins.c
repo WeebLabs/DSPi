@@ -23,6 +23,9 @@
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
 #include "pico/audio_pwm_multi.h"   // audio_pwm_pin_pair_slice
+#ifdef DSPI_RADIO
+#include "wireless.h"   // wireless_present(): a plain Pico running the radio image gets the plain pin rules
+#endif
 
 // Platform defaults for each pin output, in output_pins[] order (same values
 // as the initializer in usb_audio.c). OUTPUT pin SETs map PIN_RESET_TO_DEFAULT through it.
@@ -42,13 +45,13 @@ bool is_valid_gpio_pin(uint8_t pin) {
 #ifdef DSPI_PLATFORM_PINS
 #ifdef DSPI_RADIO
     // The CYW43439 bus (radio/radio_port.h): a platform table must not hand these out.
-    if ((pin >= 23 && pin <= 25) || pin == 29) return false;
+    if (wireless_present() && ((pin >= 23 && pin <= 25) || pin == 29)) return false;
 #endif
     return dspi_platform_pin_valid(DSPI_PIN_FN_ANY, pin);
 #else
     if (pin >= 23 && pin <= 25) return false;   // Power/LED
 #if PICO_RP2350 && defined(DSPI_RADIO)
-    return pin <= 28;                           // GPIO 29 is the radio clock
+    return pin <= 28 || (pin == 29 && !wireless_present());   // GPIO 29 is the radio clock
 #elif PICO_RP2350
     return pin <= 29;
 #else
@@ -268,7 +271,7 @@ static void add_ctrl_claims(PinState *st) {
     pin_state_add(st, i.scl_pin, PIN_FN_I2C_CTRL, 0, 1, i_live ? PIN_CLAIM_ACTIVE : PIN_CLAIM_STORED, 0);
 #ifdef DSPI_RADIO
     static const uint8_t radio_pins[4] = { 23, 24, 25, 29 };
-    for (uint8_t k = 4 - PIN_RADIO_CLAIMS; k < 4; k++)
+    for (uint8_t k = 4 - PIN_RADIO_CLAIMS; k < 4 && wireless_present(); k++)
         pin_state_add(st, radio_pins[k], PIN_FN_RADIO, 0, k, PIN_CLAIM_ACTIVE, 0);
 #endif
 }
