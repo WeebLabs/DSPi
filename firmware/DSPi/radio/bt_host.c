@@ -46,6 +46,8 @@
 
 #define REASON_AUTH_FAIL    0x05u
 #define REASON_RESOURCES    0x0Du
+#define REASON_USER_ENDED   0x13u
+#define STATUS_UNKNOWN_CONN 0x02u
 #define MIN_KEY_SIZE        7u
 #define COD_SPEAKER         0x240428u   // decision B9: rendering + audio, audio/video, loudspeaker
 #define IO_NO_IN_NO_OUT     0x03u
@@ -270,10 +272,21 @@ uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
 
 static void link_down(BtHost *h) {
     bt_l2_reset(h);
-    h->connected = h->encrypted = h->auth_pending = false;
+    h->connected = h->encrypted = h->auth_pending = h->disc_sent = false;
     h->key_size = 0;
     h->acl_credits = h->acl_credits_max;
     h->aclq_len = 0;
+}
+
+static void disconnect(BtHost *h, uint8_t reason) {
+    uint8_t p[3];
+    wr16(p, h->handle);
+    p[2] = reason;
+    h->disc_sent = bt_host_cmd(h, OP_DISCONNECT, p, 3);
+}
+
+void bt_host_disconnect(BtHost *h) {
+    if (h->connected && !h->disc_sent) disconnect(h, REASON_USER_ENDED);
 }
 
 static void security_done(BtHost *h, bool ok) {
@@ -302,11 +315,15 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
         h->n[BT_N_CMD_FAILS]++;
         note(h, BT_HE_CMD, op, status);
         if (op == OP_AUTH_REQ || op == OP_SET_ENCRYPTION || op == OP_KEY_SIZE) security_done(h, false);
+        if (op == OP_DISCONNECT) {   // retried by the next bt_host_disconnect(); an unknown handle is already gone
+            h->disc_sent = false;
+            if (status == STATUS_UNKNOWN_CONN && h->connected) link_down(h);
+        }
     } else if (op == OP_KEY_SIZE && rn >= 3) {
         h->key_size = r[2];
         if (h->key_size < MIN_KEY_SIZE) {
             note(h, BT_HE_KEY_SIZE, op, h->key_size);
-            cmd_handle(h, OP_DISCONNECT, REASON_AUTH_FAIL, true);
+            disconnect(h, REASON_AUTH_FAIL);
             security_done(h, false);
         } else {
             h->encrypted = true;
@@ -342,7 +359,8 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         break;
     case EVT_CONN_REQUEST: {
         if (len < 10) break;
-        bool ok = q[9] == 0x01 && !h->connected && h->state == BT_HOST_READY;   // ACL, nobody else
+        // ACL, nobody else, and connectable as wanted (a scan 0 not yet written lets a page through)
+        bool ok = q[9] == 0x01 && !h->connected && h->state == BT_HOST_READY && (h->scan & BT_SCAN_PAGE);
         uint8_t x = ok ? 0x01u : REASON_RESOURCES;   // accept: stay peripheral; reject: decision B10
         cmd_addr(h, ok ? OP_ACCEPT_CONN : OP_REJECT_CONN, q, &x, 1);
         if (!ok) h->n[BT_N_CONN_REJECTS]++;

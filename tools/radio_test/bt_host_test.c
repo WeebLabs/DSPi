@@ -1022,6 +1022,56 @@ static void rename_tests(const BtHostOps *ops) {
     set_name("DSPi Test");
 }
 
+// Unreachable (bt_audio.c reach_sync()): scan 0, the link dropped with one Disconnect, a page that still
+// arrives rejected; a failed Disconnect is retried, one for an unknown handle takes the link down.
+static void reach_tests(const BtHostOps *ops) {
+    bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    bt_host_set_scan(&g_h, 0);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 0 && !tx(), "unreachable: scan 0 written");
+    cc(0x0C1A, 0, NULL, 0);
+    bt_host_disconnect(&g_h);
+    EXPECT_CMD(0x0406);
+    CHECK(rd16(g_out + 3) == HANDLE && g_out[5] == 0x13 && g_h.disc_sent, "unreachable: Disconnect, user ended");
+    bt_host_disconnect(&g_h);
+    CHECK(!tx() && g_h.cmdq_len == 0, "unreachable: one Disconnect while it is out");
+    cs(0x0406, 0);
+    bt_host_disconnect(&g_h);
+    CHECK(!tx(), "unreachable: none again before the link is down");
+    disconnect();
+    CHECK(!g_h.disc_sent, "unreachable: the flag goes with the link");
+    bt_host_disconnect(&g_h);
+    CHECK(!tx() && g_h.cmdq_len == 0, "unreachable: no link, nothing sent");
+
+    uint16_t rej = g_h.n[BT_N_CONN_REJECTS];
+    uint8_t p[10];
+    memcpy(p, k_phone, 6);
+    p[6] = p[7] = p[8] = 0;
+    p[9] = 0x01;
+    evt(0x04, p, 10);
+    EXPECT_CMD(0x040A);
+    CHECK(g_h.n[BT_N_CONN_REJECTS] == rej + 1u && !g_h.connected, "unreachable: a page that still arrives is rejected");
+    cs(0x040A, 0);
+
+    // Reachable again: the stored scan, and a phone is accepted.
+    bt_host_set_scan(&g_h, BT_SCAN_PAGE);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == BT_SCAN_PAGE, "reachable again: connectable written");
+    cc(0x0C1A, 0, NULL, 0);
+    connect(k_phone);
+    bt_host_disconnect(&g_h);
+    EXPECT_CMD(0x0406);
+    cs(0x0406, 0x0C);   // command disallowed: the link stays, the next call sends again
+    CHECK(g_h.connected && !g_h.disc_sent, "failed Disconnect: link kept, retry owed");
+    bt_host_disconnect(&g_h);
+    EXPECT_CMD(0x0406);
+    cs(0x0406, 0x02);   // unknown connection: already gone
+    CHECK(!g_h.connected && !g_h.disc_sent, "Disconnect of an unknown handle: link down");
+    CHECK(!tx(), "nothing more to send");
+}
+
 // An unset device name reads back empty; the controller must still get a non-empty name and EIR.
 static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
@@ -1067,6 +1117,7 @@ int main(int argc, char **argv) {
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.ms.starts == 9, "stream starts survive a host restart, so the playout sees the next start (%u)", g_h.ms.starts);
     rename_tests(&ops);
+    reach_tests(&ops);
     empty_name();   // last: it re-initialises the shared host
     return test_summary("bt_host_test");
 }

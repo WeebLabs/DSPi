@@ -625,13 +625,8 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
     // Input source, as the pin validation left it (a switch whose pins could not
     // claim was dropped there).
     {
-        uint8_t src = pc.input_source;
-        // Gate on selectable: the block install above runs first.
-        if (input_source_selectable(src) && src != active_input_source) {
-            pending_input_source = src;
-            __dmb();
-            input_source_change_pending = true;
-        }
+        // Gated on selectable inside: the block install above runs first.
+        input_source_request(pc.input_source);
     }
 
     // I2S input rate.  Store only; the bulk_params_pending handler in main.c

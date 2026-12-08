@@ -286,6 +286,9 @@ static inline bool input_source_selectable(uint8_t src) {
     return spdif_input_enabled(spdif_index_for_source(src));
 }
 
+// The deferred switch (main.c applies it) that every requester shares. False: src is not selectable.
+bool input_source_request(uint8_t src);
+
 // Input block switches as one mask, the wire and flash encoding.
 #define INPUT_ENABLE_SPDIF  0x01u
 #define INPUT_ENABLE_I2S    0x02u

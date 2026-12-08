@@ -107,6 +107,7 @@ typedef struct {
     uint16_t err_op;
     // The one ACL link.
     bool     connected, encrypted, auth_pending;
+    bool     disc_sent;      // a Disconnect for this link is queued or out
     uint8_t  peer[6];        // least significant byte first, as HCI carries it
     uint8_t  key_size, disc_reason;
     uint16_t handle;
@@ -127,7 +128,9 @@ typedef struct {
 
 // Starts the configuration script. acl_len and acl_num as Read_Buffer_Size reported them.
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num);
+// Without BT_SCAN_PAGE wanted, a connection request that still arrives is rejected.
 void bt_host_set_scan(BtHost *h, uint8_t scan);
+void bt_host_disconnect(BtHost *h);   // drops the link, if any, with one Disconnect until it is down
 // The unit name changed: Write_Local_Name and the EIR go again through the command queue, if the
 // controller already has them. Safe in any state; repeated calls before the sends coalesce.
 void bt_host_rename(BtHost *h);

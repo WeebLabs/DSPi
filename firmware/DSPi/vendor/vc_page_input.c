@@ -38,11 +38,7 @@ static VcResult input_source_set(VcCtx *c) {
     if (src == INPUT_SOURCE_ADAT) return VC_ERR_UNSUPPORTED;
 #endif
     // An enabled block already holds its pins, so a switch needs no pin check.
-    if (!input_source_selectable(src)) return VC_ERR_STATE;
-    pending_input_source = src;
-    __dmb();
-    input_source_change_pending = true;
-    return VC_OK;
+    return input_source_request(src) ? VC_OK : VC_ERR_STATE;
 }
 
 static VcResult input_status_get(VcCtx *c) {

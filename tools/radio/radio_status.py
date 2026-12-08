@@ -1013,7 +1013,11 @@ def fmt_sbc(e):
 
 def cmd_bt_audio(dev, setting):
     if setting is not None:
-        cfg = {"off": 0, "on": 7, "hidden": 5}[setting]
+        cur = bytes(dev.pget(RADIO_BT_CONFIG, length=4))[0]
+        if setting in ("auto", "manual"):   # the auto switch bit alone, the rest as stored
+            cfg = cur | 8 if setting == "auto" else cur & ~8
+        else:   # on and hidden keep the stored auto switch bit
+            cfg = {"off": 0, "on": 7 | (cur & 8), "hidden": 5 | (cur & 8)}[setting]
         dev.pset(RADIO_BT_CONFIG, bytes([cfg]))
         for _ in range(50):
             if not bytes(dev.pget(RADIO_BT_CONFIG, length=4))[1] & 1:
@@ -1023,7 +1027,7 @@ def cmd_bt_audio(dev, setting):
     r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
     flags = " ".join(n for b, n in BT_AF if r[0] & b) or "off"
     op = struct.unpack_from("<H", r, 4)[0]
-    print(f"bt audio   stored 0x{c[0]:02x} (1 on, 2 discoverable, 4 connectable){' (write queued)' if c[1] & 1 else ''}; "
+    print(f"bt audio   stored 0x{c[0]:02x} (1 on, 2 discoverable, 4 connectable, 8 auto switch){' (write queued)' if c[1] & 1 else ''}; "
           f"live: {flags}; host {name_of(BT_HOST_STATES, r[1])}, last error {name_of(BT_HE, r[2])} "
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
@@ -1576,9 +1580,11 @@ def main(argv=None):
                     help="rename the unit to a dummy over USB, read back each radio name, restore the name")
     ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off"],
                     help="AirPlay receiver status; on or off stores the enable first")
-    ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden"],
+    ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden", "auto", "manual"],
                     help="Bluetooth audio sink status; on (discoverable, connectable), hidden (connectable only) "
-                         "or off stores the setting first")
+                         "or off stores the setting first; auto lets a phone reach the unit whatever the input and "
+                         "switch the input to Bluetooth when it starts playing, manual (the default) keeps it "
+                         "unreachable unless Bluetooth is the input")
     ap.add_argument("--bt-inject", nargs="?", const="", metavar="MODE[,JITTER,PPM,STALL]",
                     help="bench: Bluetooth tone injector (Bluetooth must be the input); 0 stops, 1 starts at "
                          "44.1 kHz, 2 at 48 kHz, 3 and 4 the same in an iPhone's arrival pattern; jitter and stall "

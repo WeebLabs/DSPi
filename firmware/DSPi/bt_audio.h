@@ -18,7 +18,9 @@ struct RadioBoot;
 #define BT_CFG_ON           0x01u   // the audio sink host runs (it leases working memory)
 #define BT_CFG_DISCOVERABLE 0x02u
 #define BT_CFG_CONNECTABLE  0x04u
-#define BT_CFG_MASK         0x07u
+// Clear: reachable only while Bluetooth is the input. Set: always, and a stream start switches the input.
+#define BT_CFG_AUTO_SWITCH  0x08u
+#define BT_CFG_MASK         0x0Fu
 
 // RADIO.BT_AUDIO_STATUS flags.
 enum { BT_AF_ON = 0x01, BT_AF_LEASED = 0x02, BT_AF_READY = 0x04, BT_AF_CONNECTED = 0x08, BT_AF_ENCRYPTED = 0x10,

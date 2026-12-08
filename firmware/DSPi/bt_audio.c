@@ -95,6 +95,7 @@ static BtSel     *s_sel;      // the playout, NULL unless Bluetooth is the input
 static RadioBoot *s_rb;
 static uint8_t    s_cfg;
 static uint16_t   s_starts;   // stream starts already followed
+static uint16_t   s_auto_seen;   // stream starts auto_switch() already saw
 static uint32_t   s_skip_seen;   // slot 0's skipped frames as skip_trueup() last saw them
 static int32_t    s_ahead;       // samples pull_gap() dropped that no skip has matched yet
 static bool       s_armed;       // a lock handshake finished on this stream: only then is a stop or skip owed
@@ -156,8 +157,16 @@ static inline bool airplay_holds(void) {
 #endif
 }
 
-static uint8_t scan_of(uint8_t cfg) {
-    return (uint8_t)((cfg & BT_CFG_DISCOVERABLE ? BT_SCAN_INQUIRY : 0u) | (cfg & BT_CFG_CONNECTABLE ? BT_SCAN_PAGE : 0u));
+// Reachable: AUTO_SWITCH set, or Bluetooth the input or a pending switch's target. Inlined for the RAM poll gate.
+static inline __attribute__((always_inline)) bool reachable(void) {
+    return (s_cfg & BT_CFG_AUTO_SWITCH) || active_input_source == INPUT_SOURCE_BLUETOOTH ||
+           (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH);
+}
+
+_Static_assert(BT_CFG_DISCOVERABLE == BT_SCAN_INQUIRY << 1 && BT_CFG_CONNECTABLE == BT_SCAN_PAGE << 1,
+               "bt_cfg scan bits sit one above Write_Scan_Enable's");
+static inline __attribute__((always_inline)) uint8_t scan_want(bool reach) {
+    return reach ? (uint8_t)((s_cfg >> 1) & (BT_SCAN_INQUIRY | BT_SCAN_PAGE)) : 0u;
 }
 
 static uint16_t seq_of(const uint8_t *b) { return (uint16_t)(b[B_SEQ] | (b[B_SEQ + 1] << 8)); }
@@ -409,7 +418,7 @@ static void lease_take(void) {
     BtLease *l = lease();
     memset(&l->link, 0, sizeof l->link);
     l->link.host = &l->host;
-    l->link.scan = scan_of(s_cfg);
+    l->link.scan = scan_want(reachable());
     BtHostOps *o = &l->link.ops;
     o->bond_find = bond_find;
     o->bond_new = bond_new;
@@ -420,7 +429,8 @@ static void lease_take(void) {
     o->did_version = FW_VERSION_PACKED;
     l->bond_pending = false;
     memset(&l->host, 0, sizeof l->host);
-    s_starts = 0;   // a fresh host counts streams from 0: a playout still selected must not miss its first
+    // A fresh host counts streams from 0: a playout still selected must not miss its first.
+    s_starts = s_auto_seen = 0;
     s_bt = l;
     bt_ctl_attach(&s_rb->bt, &l->link);
 }
@@ -434,13 +444,36 @@ static void lease_end(void) {
 
 void bt_audio_init(RadioBoot *rb) { s_rb = rb; }
 
+// Unreachable keeps the lease (and a bond not yet written): scan 0 and the link dropped.
+// link.scan is what a controller restart starts the host with.
+static void reach_sync(BtLease *l) {
+    bool r = reachable();
+    uint8_t scan = scan_want(r);
+    if (l->link.scan != scan) {
+        l->link.scan = scan;
+        bt_host_set_scan(&l->host, scan);
+    }
+    if (!r) bt_host_disconnect(&l->host);
+}
+
+static inline __attribute__((always_inline)) bool reach_due(const BtLease *l) {
+    bool r = reachable();
+    return l->link.scan != scan_want(r) || (!r && l->host.connected && !l->host.disc_sent);
+}
+
+// A stream start while another input plays: the switch a host would request, unless one is already
+// pending (the host's choice wins). Never switches back.
+static void auto_switch(const BtHost *h) {
+    if (h->ms.starts == s_auto_seen) return;
+    s_auto_seen = h->ms.starts;   // a start already stopped again switches nothing
+    if (h->av.state == BT_AV_STREAMING && (s_cfg & BT_CFG_AUTO_SWITCH) && !input_source_change_pending)
+        input_source_request(INPUT_SOURCE_BLUETOOTH);
+}
+
 void bt_audio_config(uint8_t cfg) {
     s_cfg = cfg & BT_CFG_MASK;
     if (!(s_cfg & BT_CFG_ON) && s_bt) lease_end();
-    if (s_bt) {
-        s_bt->link.scan = scan_of(s_cfg);
-        bt_host_set_scan(&s_bt->host, s_bt->link.scan);
-    }
+    if (s_bt) reach_sync(s_bt);
     wireless_wake();   // a lease to take or end, or a scan command to send
 }
 
@@ -530,7 +563,9 @@ bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
         bool live = bt_play_ready(p);
         if (live != bt_audio_live || (!live && bt_audio_cpu_q8)) return true;
     }
-    return !s_bt && fits(input_arena_get_owner()) && !airplay_holds();
+    const BtLease *l = s_bt;
+    if (l) return l->host.ms.starts != s_auto_seen || reach_due(l);
+    return fits(input_arena_get_owner()) && !airplay_holds();
 }
 
 void bt_audio_poll(bool busy) {
@@ -541,6 +576,8 @@ void bt_audio_poll(bool busy) {
         if (!fits(input_arena_get_owner()) || airplay_holds()) return;
         lease_take();
     }
+    reach_sync(s_bt);
+    auto_switch(&s_bt->host);
 }
 
 // A host not yet configured reads the name in its own script, so only a live one needs telling.
@@ -579,6 +616,7 @@ void bt_audio_select(void) {
     s_starts = s_bt ? (uint16_t)(s_bt->host.ms.starts - 1u) : 0u;   // a stream already running starts now
     sync_stream(s);
     refresh_live();
+    wireless_wake();   // reachable now: the stored scan bits apply again
 }
 
 void bt_audio_deselect(void) {
@@ -588,6 +626,7 @@ void bt_audio_deselect(void) {
     cpu_share_clear();
     input_arena_release(INPUT_ARENA_WIRELESS);
     input_servo_reset();   // park the VCXO; no longer tracking
+    wireless_wake();   // without AUTO_SWITCH: scan 0 and the link dropped
 }
 
 bool bt_audio_locked(void) {

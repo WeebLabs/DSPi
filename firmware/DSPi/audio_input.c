@@ -8,6 +8,7 @@
 #include "audio_input.h"
 #include "input_capture_arena.h"
 #include "pico/stdlib.h"
+#include "hardware/sync.h"
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 #endif
@@ -110,6 +111,15 @@ uint8_t i2s_clock_mode = I2S_CLOCK_MODE_MASTER;
 // Deferred input source switch
 volatile bool input_source_change_pending = false;
 volatile uint8_t pending_input_source = INPUT_SOURCE_USB;
+
+bool input_source_request(uint8_t src) {
+    if (!input_source_selectable(src)) return false;
+    // The active source is still queued: it replaces a switch already pending, and main.c drops a no-op.
+    pending_input_source = src;
+    __dmb();
+    input_source_change_pending = true;
+    return true;
+}
 
 // Deferred I2S clock-mode apply (handled in main loop)
 volatile bool i2s_clock_mode_change_pending = false;
