@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "bt_host.h"
+#include "bt_auto.h"
 #include "bt_hci.h"
 #include "bt_play.h"
 #include "sbc_dec.h"
@@ -20,6 +21,7 @@ static uint32_t g_now = 1000;
 static const uint8_t k_phone[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
 static const uint8_t k_other[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
 #define HANDLE 0x000Bu
+#define T_BT 5u   // the Bluetooth input as the return tests number it
 
 // ---- test bond store and callbacks ----
 static uint8_t g_bond_addr[6], g_bond_key[16], g_bond_type;
@@ -1748,7 +1750,9 @@ static uint8_t t_vol_set(void *ctx, uint8_t v);
 static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fallback takes part
     BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, t_delay };
     uint8_t b[300];
-    unsigned phases[16] = { 0 };
+    unsigned phases[16] = { 0 }, gones = 0, returns = 0;
+    uint8_t ret = BT_AUTO_NONE, target = 0;
+    bool auto_on = true;
     rc_ready(&ops);
     for (int r = 0; r < rounds; r++) {
         if (!g_h.connected && !g_h.ini) {
@@ -1825,7 +1829,7 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
         }
         if (rnd() % 16 == 0) (void)bt_rc_pass(&g_h, (uint8_t)(rnd() % (BT_PT_COUNT + 1u)));
         if (g_h.rc.ch && rnd() % 8 == 0) {   // the phone answering our now playing commands, any way at all
-            b[0] = (uint8_t)((11u + rnd() % 5u) << 4 | (rnd() & 0x0Du) | 2u);
+            b[0] = (uint8_t)((BT_RC_LBL_STATUS + rnd() % (16u - BT_RC_LBL_STATUS)) << 4 | (rnd() & 0x0Du) | 2u);
             b[1] = 0x11, b[2] = 0x0E, b[4] = 0x48, b[5] = 0x00, b[6] = 0x00, b[7] = 0x19, b[8] = 0x58;
             b[9] = (const uint8_t[]){ 0x20, 0x31, 0x30 }[rnd() % 3];
             if (n < 14) n = 14;
@@ -1843,10 +1847,28 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
         drain();
         CHECK(!g_h.retry || !g_h.connected, "fuzz: no retry armed while linked");
         phases[BT_INI_PH(g_h.ini) & 15u]++;
+        // The return rule alongside: the auto switch arms on a stream, a hand choice or auto off drops it.
+        bool gone = bt_auto_link_gone(&g_h, true);
+        if (gone) {
+            bool open = false;
+            for (unsigned i = 0; i < BT_L2_CHANS; i++) open |= g_h.ch[i].state != BT_CH_FREE;
+            CHECK(!open && !g_h.av.sig && !g_h.rc.ch && g_h.av.state == BT_AV_IDLE, "fuzz: gone with nothing of the link left");
+            gones++;
+        }
+        unsigned act = rnd() % 32;
+        if ((g_h.av.state == BT_AV_STREAMING || act == 2) && auto_on) ret = bt_auto_arm(ret, target, T_BT), target = T_BT;
+        else if (act == 0) ret = BT_AUTO_NONE, target = (uint8_t)(rnd() % 6);   // a hand choice
+        else if (act == 1) auto_on = !auto_on;
+        uint8_t was = ret, back = bt_auto_return(&ret, auto_on, target, T_BT, gone);
+        CHECK(!back || (gone && auto_on && target == T_BT && back == was && ret == BT_AUTO_NONE),
+              "fuzz: a return only with the link gone, auto switch on and Bluetooth playing, spent once");
+        CHECK(!was || ret == was || ret == BT_AUTO_NONE, "fuzz: the arm only kept or dropped by the return rule");
+        if (back) target = (uint8_t)(back - 1u), returns++;
     }
     printf("reconnect fuzz: rounds ending in each phase:");
     for (unsigned i = 0; i <= BT_INI_WAIT; i++) printf(" %u", phases[i]);
     printf("\n");
+    printf("reconnect fuzz: %u rounds with the link gone, %u returns\n", gones, returns);
 }
 
 // ---- AVRCP absolute volume (bt_avrcp.c) ----
@@ -1906,11 +1928,14 @@ static void expect_ct(uint8_t label, uint8_t ct, uint8_t pdu, const uint8_t *d, 
         const uint8_t d_[] = { __VA_ARGS__ };                             \
         expect_ct(label, ct, pdu, d_, (uint8_t)sizeof d_, __LINE__);      \
     } while (0)
-// The two registrations that follow every AVCTP open: track changed (label 12), play status (13).
+// The registrations that follow every AVCTP open: track changed (label 11), play status (12), and the
+// playback position (13) with its interval in seconds.
+#define EXPECT_POS_REG() EXPECT_CT(BT_RC_LBL_POS, 0x03, 0x31, 0x05, 0, 0, 0, BT_NP_POS_IVL_S)
 #define EXPECT_NP_REGS()                                                   \
     do {                                                                   \
         EXPECT_CT(BT_RC_LBL_TRACK, 0x03, 0x31, 0x02, 0, 0, 0, 0);          \
         EXPECT_CT(BT_RC_LBL_PLAY, 0x03, 0x31, 0x01, 0, 0, 0, 0);           \
+        EXPECT_POS_REG();                                                  \
     } while (0)
 #define EXPECT_ATTR_REQ()                                                                                         \
     EXPECT_CT(BT_RC_LBL_ATTR, 0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 7)
@@ -2276,7 +2301,8 @@ static void now_playing_tests(void) {
     g_rc_pcid = 0x0060;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
     EXPECT_NP_REGS();
-    CHECK(!tx() && g_h.np.flags == (BT_NP_EV(0, BT_NP_OUT) | BT_NP_EV(1, BT_NP_OUT)), "AVCTP open: both registrations out");
+    CHECK(!tx() && g_h.np.flags == (BT_NP_EV(0, BT_NP_OUT) | BT_NP_EV(1, BT_NP_OUT) | BT_NP_EV(2, BT_NP_OUT)),
+          "AVCTP open: all three registrations out");
     g_h.av.state = BT_AV_STREAMING;   // only around the toggle checks: the tick would act on it
     CHECK(bt_rc_toggle_pauses(&g_h), "no play status yet: the toggle guesses from the stream");
     g_h.av.state = BT_AV_IDLE;
@@ -2431,7 +2457,7 @@ static void now_playing_tests(void) {
         rc_send(BT_RC_LBL_ATTR << 4 | 3, f, 11);   // IPID set
         f[0] = 0x01;
         rc_send(BT_RC_LBL_ATTR << 4, f, 11);   // a command, not a response: the Target refuses it
-        CHECK(host_pdu() && g_pdu[0] == (BT_RC_LBL_ATTR << 4 | 2) && g_pdu[3] == 0x0A, "a command on label 14: the Target's REJECTED");
+        CHECK(host_pdu() && g_pdu[0] == (BT_RC_LBL_ATTR << 4 | 2) && g_pdu[3] == 0x0A, "a command on the attribute label: the Target's REJECTED");
     }
     uint8_t pt0 = g_h.rc.pt;
     np_rsp(BT_RC_LBL_PLAY, 0x0C, 0x20, 0, 1, (const uint8_t[]){ 0 }, 1);    // attributes on the play label
@@ -2561,6 +2587,8 @@ static void progress_tests(void) {
     g_rc_pcid = 0x0062;
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
     EXPECT_NP_REGS();
+    // The fallback when the phone refuses the position event (pos_event_tests() covers the refusal itself).
+    g_h.np.flags = (uint16_t)((g_h.np.flags & ~BT_NP_EV(2, BT_NP_OUT)) | BT_NP_EV(2, BT_NP_OFF));
     CHECK(!tx() && pos_now() == NP_U && g_h.np.len_ms == NP_U && !g_h.np.pf, "AVCTP open: no progress, nothing asked yet");
 
     // The first play report asks once; the answer anchors the position, which runs while playing.
@@ -2706,7 +2734,7 @@ static void progress_tests(void) {
     CHECK(pos_now() == NP_U && (g_h.np.pf & BT_NP_NOSUP), "NOT_IMPLEMENTED: no periodic asks");
     g_h.np.pf &= (uint8_t)~BT_NP_NOSUP;
 
-    // Short and malformed answers. Only a whole STABLE single packet with the PDU, on label 11, is read.
+    // Short and malformed answers. Only a whole STABLE single packet with the PDU, on its own label, is read.
     NP_PLAY_CHANGE(0x01);
     np_status_rsp(0x0C, 300000, 5000, 1);
     NP_PLAY_CHANGE(0x01);
@@ -2797,6 +2825,180 @@ static void progress_tests(void) {
     CHECK(pos_now() == NP_U && g_h.np.len_ms == NP_U && !g_h.np.pf, "link down: progress cleared");
 }
 
+// ---- The playback position event (0x05): registered with the others, it replaces the periodic asks ----
+
+static void pos_event_tests(void) {
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    encrypt(16);
+    g_rc_pcid = 0x0063;
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();   // the third registration: event 0x05 with a 30 s interval on label 13
+    CHECK(!tx() && (g_h.np.flags & BT_NP_EV(2, BT_NP_OUT)), "position registration out");
+    CHECK(!(g_h.np.flags & BT_NP_EV(2, BT_NP_HELD | BT_NP_OFF)), "registration out: neither held nor refused");
+
+    // Its INTERIM anchors the position; the play INTERIM's first ask still goes once.
+    align_now();
+    uint32_t t0 = g_now;
+    NP_EVT(BT_RC_LBL_PLAY, 0x0F, 0x01, 0x01);
+    EXPECT_STATUS_REQ();
+    NP_EVT(BT_RC_LBL_POS, 0x0F, 0x05, U32_BE(83000u));
+    CHECK(!tx() && (g_h.np.flags & BT_NP_EV(2, BT_NP_HELD)) && pos_now() == 83000 && (g_h.np.pf & BT_NP_RUN),
+          "position INTERIM: anchored at 83 s, running, nothing sent");
+    np_status_rsp(0x0C, 225000, 83000, 1);
+    g_now = t0 + 1500000;
+    CHECK(pos_now() == 84500, "1.5 s on: 84.5 s (%u)", pos_now());
+    CHECK(tick_for(60000000) == 0, "registered, playing a minute with no CHANGED: no periodic asks");
+
+    // CHANGED (the interval, or a seek): the payload is the new anchor; registered again, no GetPlayStatus.
+    uint32_t t1 = g_now;
+    uint8_t seq = g_h.np.seq;
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x05, U32_BE(150000u));
+    CHECK(pos_now() == 150000 && (g_h.np.flags & BT_NP_EV(2, BT_NP_OUT)), "CHANGED: anchored at the payload, registered again");
+    EXPECT_POS_REG();
+    CHECK(!tx(), "CHANGED: only the registration goes");
+    NP_EVT(BT_RC_LBL_POS, 0x0F, 0x05, U32_BE(150000u));
+    g_now = t1 + 2000000;
+    CHECK(!tx() && pos_now() == 152000, "the new INTERIM: still running from the anchor (%u)", pos_now());
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x05, U32_BE(10000u));   // a seek backwards
+    EXPECT_POS_REG();
+    CHECK(!tx() && pos_now() == 10000, "seek back: the payload wins (%u)", pos_now());
+    NP_EVT(BT_RC_LBL_POS, 0x0F, 0x05, U32_BE(10000u));
+    CHECK(g_h.np.seq == seq, "position events and seeks leave the text count alone, so no notify event");
+
+    // Paused: the anchor freezes; a CHANGED while paused anchors without running.
+    NP_PLAY_CHANGE(0x02);
+    np_status_rsp(0x0C, 225000, 10000, 2);
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x05, U32_BE(20000u));
+    EXPECT_POS_REG();
+    g_now += 5000000;
+    CHECK(pos_now() == 20000 && !(g_h.np.pf & BT_NP_RUN), "paused: a CHANGED anchors, frozen (%u)", pos_now());
+    NP_EVT(BT_RC_LBL_POS, 0x0F, 0x05, U32_BE(20000u));
+    CHECK(tick_for(60000000) == 0, "paused a minute, registered: no asks");
+    NP_PLAY_CHANGE(0x01);
+    np_status_rsp(0x0C, 225000, 20000, 1);
+
+    // 0xFFFFFFFF: no track selected. Unknown, but the event stays registered and the asks stay off.
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x05, U32_BE(0xFFFFFFFFu));
+    EXPECT_POS_REG();
+    NP_EVT(BT_RC_LBL_POS, 0x0F, 0x05, U32_BE(0xFFFFFFFFu));
+    CHECK(pos_now() == NP_U && !(g_h.np.pf & BT_NP_NOSUP) && (g_h.np.flags & BT_NP_EV(2, BT_NP_HELD)),
+          "0xFFFFFFFF: position unknown, not refused");
+    CHECK(tick_for(30000000) == 0, "unknown while registered: no periodic asks");
+
+    // Short, the wrong event ID, and an answer on another label: ignored.
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x05, 0, 0, 1);
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x01, U32_BE(5000u));
+    NP_EVT(BT_RC_LBL_TRACK, 0x0D, 0x05, U32_BE(5000u));
+    CHECK(pos_now() == NP_U && (g_h.np.flags & BT_NP_EV(2, BT_NP_HELD)), "short, wrong event, wrong label: ignored");
+    while (tx()) nocp(1);   // the wrong label's track event is not ours to judge here
+
+    // Refused: REJECTED leaves it off, and GetPlayStatus runs every 10.5 s while playing in its place.
+    NP_EVT(BT_RC_LBL_POS, 0x0D, 0x05, U32_BE(40000u));
+    EXPECT_POS_REG();
+    NP_EVT(BT_RC_LBL_POS, 0x0A, 0x05);
+    CHECK((g_h.np.flags & BT_NP_EV(2, BT_NP_OFF)) && !(g_h.np.flags & BT_NP_EV(2, BT_NP_HELD | BT_NP_OUT)) &&
+              (g_h.np.flags & BT_NP_PS_KNOWN),
+          "REJECTED: off; the play status stays known");
+    EXPECT_STATUS_REQ();   // the fallback: the last ask was over 10.5 s ago, so the first one is due at once
+    np_status_rsp(0x0C, 225000, 40000, 1);
+    CHECK(!tx() && pos_now() == 40000, "refused: one ask, answered");
+    align_now();
+    CHECK(tick_for(22000000) == 2, "refused, playing 22 s: asked every 10.5 s");
+    disconnect();
+
+    // NOT_IMPLEMENTED on a fresh channel with nothing known: one ask at once, then periodic.
+    connect(k_phone);
+    encrypt(16);
+    g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
+    EXPECT_NP_REGS();
+    NP_EVT(BT_RC_LBL_POS, 0x08, 0x05);
+    EXPECT_STATUS_REQ();
+    CHECK((g_h.np.flags & BT_NP_EV(2, BT_NP_OFF)), "NOT_IMPLEMENTED: off, the first ask goes");
+    disconnect();
+    CHECK(!g_h.np.flags, "link down: the registrations go with it");
+}
+
+// ---- Bluetooth return on disconnect: when the link counts as gone, and the arm the auto switch keeps ----
+
+static bool t_gone(void) { return bt_auto_link_gone(&g_h, true); }
+static void return_tests(void) {
+    // The rule, as bt_audio.c drives it: armed only by a move, spent once, dropped by anything else.
+    uint8_t ret = BT_AUTO_NONE;   // a reboot: zeroed .bss is nothing armed
+    CHECK(bt_auto_return(&ret, true, T_BT, T_BT, true) == BT_AUTO_NONE, "reboot: nothing to return to");
+    ret = bt_auto_arm(ret, T_BT, T_BT);
+    CHECK(ret == BT_AUTO_NONE, "Bluetooth chosen by hand, then a stream start: not armed");
+    ret = bt_auto_arm(ret, 0, T_BT);
+    CHECK(ret == 1, "auto switch from USB: armed with USB");
+    ret = bt_auto_arm(ret, T_BT, T_BT);
+    CHECK(ret == 1, "pause and resume on Bluetooth: the arm kept");
+    CHECK(bt_auto_return(&ret, true, T_BT, T_BT, false) == BT_AUTO_NONE && ret == 1, "link up (paused, suspended): held");
+    CHECK(bt_auto_return(&ret, true, T_BT, T_BT, true) == 1 && ret == BT_AUTO_NONE, "link gone: back to USB, spent");
+    CHECK(bt_auto_return(&ret, true, T_BT, T_BT, true) == BT_AUTO_NONE, "spent: nothing a second time");
+    ret = bt_auto_arm(ret, 3, T_BT);
+    CHECK(bt_auto_return(&ret, false, T_BT, T_BT, true) == BT_AUTO_NONE && ret == BT_AUTO_NONE, "auto switch off: dropped");
+    ret = bt_auto_arm(ret, 3, T_BT);
+    CHECK(bt_auto_return(&ret, true, 2, T_BT, true) == BT_AUTO_NONE && ret == BT_AUTO_NONE,
+          "another input playing or queued: dropped, nothing requested");
+    ret = bt_auto_arm(ret, 3, T_BT);
+    uint8_t r = bt_auto_return(&ret, true, T_BT, T_BT, true);
+    CHECK(r == 4 && ret == BT_AUTO_NONE, "the previous input (3) is requested once; if refused, Bluetooth stays");
+    ret = bt_auto_arm(BT_AUTO_NONE, 0, T_BT);
+    CHECK(bt_auto_flags(NULL, ret) == BT_NOTE_F_ARMED && bt_auto_flags(NULL, BT_AUTO_NONE) == 0, "the armed flag");
+
+    // When the link is gone: the real host through its states.
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL };
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    CHECK(!t_gone(), "host configuring (a controller restart): held");
+    config_script();
+    CHECK(t_gone() && !bt_auto_link_gone(&g_h, false), "ready, no phone: gone, but never with the controller down");
+    connect(k_phone);
+    encrypt(16);
+    CHECK(!t_gone() && bt_auto_play(&g_h) != 0, "connected: held");
+    uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 895);
+    uint8_t cfg[12] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 }, seid[1] = { 1 << 2 };
+    CHECK(av(sig, 0x03, cfg, 12) == 2 && av(sig, 0x06, seid, 1) == 2, "configured and opened");
+    open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING && !t_gone(), "streaming: held");
+    CHECK(bt_auto_flags(&g_h, 1) == (BT_NOTE_F_CONNECTED | BT_NOTE_F_STREAMING | BT_NOTE_F_ARMED), "flags while streaming");
+    CHECK(av(sig, 0x09, seid, 1) == 2 && g_h.av.state != BT_AV_STREAMING && !t_gone(), "suspended (a pause): held");
+    CHECK(av(sig, 0x08, seid, 1) == 2 && !t_gone(), "media closed: held while the link stays");
+    disconnect();
+    CHECK(t_gone() && bt_auto_play(&g_h) == 0 && bt_auto_flags(&g_h, 0) == 0, "the phone disconnects: gone");
+
+    // A reconnect round, a stale-link retry waiting to page, and the retry window ending.
+    BtHostOps rops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL };
+    rc_ready(&rops);
+    CHECK(!t_gone(), "paging the newest bond: held");
+    conn_complete(k_bonds[0], 0x0B, 0);   // the controller still holds a stale link to it
+    CHECK(!t_gone(), "0x0B: retry armed, the round goes on: held");
+    for (unsigned b = 1; b < 3; b++) {
+        EXPECT_PAGE(k_bonds[b]);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[b], 0x04, 0);
+    }
+    CHECK(RETRY_WAITING && !t_gone(), "round over, waiting to retry: held");
+    RETRY_PAGE(0);
+    CHECK(!t_gone(), "the retry page out: held");
+    cs(0x0405, 0);
+    conn_complete(k_bonds[0], 0x00, HANDLE);
+    CHECK(g_h.connected && !t_gone(), "the retry reaches the phone: held, no return then a second switch");
+    disconnect();
+    while (tx()) {}   // the reconnect's own steps: not under test here
+    rc_ready(&rops);
+    conn_complete(k_bonds[0], 0x0B, 0);
+    for (unsigned b = 1; b < 3; b++) {
+        EXPECT_PAGE(k_bonds[b]);
+        cs(0x0405, 0);
+        conn_complete(k_bonds[b], 0x04, 0);
+    }
+    RETRY_PAGE(0);
+    cs(0x0405, 0x0C);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0 && t_gone(), "the retry ends without the phone: gone");
+}
+
 // Valid UTF-8 from a small pool of 1- to 4-byte characters; the length in bytes.
 static uint16_t np_rand_utf8(char *s, uint16_t max) {
     static const char *pool[] = { "a", "Z", " ", "\xC3\xA9", "\xC5\x93", "\xE2\x80\x94", "\xE6\x97\xA5", "\xF0\x9F\x8E\xB5", "\xF0\x9D\x84\x9E" };
@@ -2828,7 +3030,7 @@ static void np_fuzz(int rounds) {
     g_rc_lcid = open_chan(BT_PSM_AVCTP, g_rc_pcid, 672);
     EXPECT_NP_REGS();
     static const uint8_t pdus[5] = { 0x20, 0x31, 0x41, 0x10, 0x30 }, codes[6] = { 0x0C, 0x0D, 0x0F, 0x0A, 0x08, 0x09 };
-    int oracles = 0, bad = 0, pos_oracles = 0, asks = 0;
+    int oracles = 0, bad = 0, pos_oracles = 0, ev_oracles = 0, asks = 0;
     for (int r = 0; r < rounds; r++) {
         uint8_t b[600] = { 0 };
         char v[3][200];
@@ -2871,18 +3073,25 @@ static void np_fuzz(int rounds) {
             uint32_t p_want = pos == BT_NP_UNKNOWN ? pos : len_want != BT_NP_UNKNOWN && pos > len_want ? len_want : pos;
             if (g_h.np.len_ms != len_want || bt_rc_np_pos(&g_h, g_now) != p_want || (g_h.np.pf & BT_NP_POS_OUT)) bad++;
             pos_oracles++;
+        } else if (kind == 2 && (g_h.np.flags & BT_NP_EV(2, BT_NP_OUT | BT_NP_HELD)) && rnd() % 2) {
+            // A well-formed position event: its payload is the anchor, whatever the play state.
+            uint32_t pos = rnd() % 8 ? rnd() % 700000u : BT_NP_UNKNOWN;
+            NP_EVT(BT_RC_LBL_POS, rnd() & 1 ? 0x0F : 0x0D, 0x05, U32_BE(pos));
+            uint32_t len = g_h.np.len_ms, want = pos != BT_NP_UNKNOWN && len != BT_NP_UNKNOWN && pos > len ? len : pos;
+            if (bt_rc_np_pos(&g_h, g_now) != want) bad++;
+            pos_oracles++, ev_oracles++;
         } else {   // anything on a fixed label: any packet type, code, PDU, length
             uint8_t f[300], hn = 3;
             uint16_t n = (uint16_t)(rnd() % 120);
             for (uint16_t i = 0; i < n; i++) f[i] = (uint8_t)rnd();
-            uint8_t p[310] = { (uint8_t)((11u + rnd() % 5u) << 4 | (rnd() & 3u) << 2 | 2u | (rnd() % 8 == 0)) };
+            uint8_t p[310] = { (uint8_t)((BT_RC_LBL_STATUS + rnd() % (16u - BT_RC_LBL_STATUS)) << 4 | (rnd() & 3u) << 2 | 2u | (rnd() % 8 == 0)) };
             if (((p[0] >> 2) & 3u) == 1u) p[1] = (uint8_t)rnd(), hn = 4;
             p[hn - 2] = 0x11, p[hn - 1] = rnd() % 16 ? 0x0E : 0x0F;
             if (n >= 10 && rnd() % 4) {
                 const uint8_t hd[10] = { codes[rnd() % 6], 0x48, 0x00, 0x00, 0x19, 0x58, pdus[rnd() % 5], (uint8_t)(rnd() & 3u),
                                          (uint8_t)(rnd() % 3 ? 0 : rnd()), (uint8_t)rnd() };
                 memcpy(f, hd, 10);
-                if (rnd() & 1) f[10] = (uint8_t)(rnd() % 4), f[11] = 0, f[12] = 0, f[13] = 0, f[14] = (uint8_t)(rnd() % 5);
+                if (rnd() & 1) f[10] = (uint8_t)(rnd() % 6), f[11] = 0, f[12] = 0, f[13] = 0, f[14] = (uint8_t)(rnd() % 5);
             }
             memcpy(p + hn, f, n);
             phone_pdu(g_rc_lcid, p, (uint16_t)(hn + n), 1021);
@@ -2919,8 +3128,8 @@ static void np_fuzz(int rounds) {
     }
     CHECK(bad == 0, "now playing fuzz: %d of %d well-formed answers stored as the oracle says", oracles + pos_oracles - bad,
           oracles + pos_oracles);
-    printf("now playing fuzz: %d rounds, %d attribute and %d play status answers checked against the oracle, %d asks, seq %u\n",
-           rounds, oracles, pos_oracles, asks, g_h.np.seq);
+    printf("now playing fuzz: %d rounds, %d attribute, %d play status and %d position event answers checked against the "
+           "oracle, %d asks, seq %u\n", rounds, oracles, pos_oracles - ev_oracles, ev_oracles, asks, g_h.np.seq);
     disconnect();
 }
 
@@ -3267,6 +3476,8 @@ int main(int argc, char **argv) {
     avrcp_reconnect_tests();
     now_playing_tests();
     progress_tests();
+    pos_event_tests();
+    return_tests();
     np_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     dr_acceptor_tests();
     dr_initiator_tests();

@@ -59,7 +59,7 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 
 ### 3.3 Event IDs
 
-*Last updated: 2026-11-15 (rows for 0x08-0x0B, 0x0F and 0x10 added from `notify.h` / `notify.c`).*
+*Last updated: 2026-12-08 (rows for 0x12-0x14 added from `notify.h` / `notify.c`; earlier rows 2026-11-15).*
 
 | ID   | Name                          | Class        | Description |
 |------|-------------------------------|--------------|-------------|
@@ -81,7 +81,10 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 | 0x0F | `NOTIFY_EVT_INPUT_SOURCE_NAME`| Discrete     | An input source name was stored. 40-byte packet `[ver=2, 0x0F, 0, seq, source_id, src, 0, 0, name (32 bytes)]`; name all zero when cleared. See `input_source_names_spec.md`. |
 | 0x10 | `NOTIFY_EVT_DEVICE_NAME`      | Discrete     | The board name was stored. 40-byte packet `[ver=2, 0x10, 0, seq, 0, src, 0, 0, name (32 bytes)]`. See `device_name_spec.md`. |
 | 0x11 | `NOTIFY_EVT_PIN_MAP_CHANGED`  | Coalesced    | The pin map generation changed. 8-byte packet `[ver=2, 0x11, 0, seq, generation (LE32)]`. See `pin_availability_query_spec.md`. |
-| 0x12..0x7F | reserved (coalesceable) |              | |
+| 0x12 | `NOTIFY_EVT_RADIO`            | Coalesced    | Radio builds only. The Wi-Fi link state changed. 8-byte packet `[ver=2, 0x12, 0, seq, subsystem (0 = Wi-Fi), state, reason, 0]`. See `current_architecture.md`. |
+| 0x13 | `NOTIFY_EVT_BT_STATE`         | Coalesced    | Radio builds only. The Bluetooth link, play state or return arm changed, or the auto switch moved the input. 8-byte packet `[ver=2, 0x13, 0, seq, link, play, moved, return]`. `link` bits: 0x01 phone connected, 0x02 streaming, 0x04 AVRCP open, 0x08 return armed. `play`: 0 no phone, 1 stopped, 2 paused, 3 playing. `moved` bits (ORed across a coalesced burst): 0x01 the auto switch moved the input to Bluetooth, 0x02 it returned to the previous input. `return`: the input the auto switch would return to, 0xFF none. Sent once per change, never for the ticking track position or a seek. See `current_architecture.md` "Bluetooth return on disconnect". |
+| 0x14 | `NOTIFY_EVT_BT_NOW_PLAYING`   | Coalesced    | Radio builds only. The now playing text changed: GET `RADIO.BT_NOW_PLAYING`. 8-byte packet `[ver=2, 0x14, 0, seq, text change count (byte 2 of the GET reply), 0, 0, 0]`. |
+| 0x15..0x7F | reserved (coalesceable) |              | |
 | 0x80..0xFF | reserved (discrete)     |              | |
 
 > **Note on discrete IDs below 0x80.** The original design reserved `0x80..0xFF`

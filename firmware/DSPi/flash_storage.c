@@ -4749,11 +4749,7 @@ static void apply_slot_to_live(const PresetSlot *slot) {
     // Input source (V13+)
     if (slot->version >= 13) {
         uint8_t src = slot->input_source;
-        if (input_source_valid(src) && src != active_input_source) {
-            pending_input_source = src;
-            __dmb();
-            input_source_change_pending = true;
-        }
+        if (input_source_valid(src) && src != active_input_source) input_source_queue(src, INPUT_REQ_HAND);
     }
     // V12 and earlier: leave input source at current value (USB by default)
 
@@ -5748,11 +5744,8 @@ static void apply_factory_defaults(void) {
     // Input source: default to USB through the deferred switch handler, never by
     // writing active_input_source.  Only the handler restores the USB rate and
     // nominal dividers.  Also retargets an in-flight switch to another source.
-    if (active_input_source != INPUT_SOURCE_USB || input_source_change_pending) {
-        pending_input_source = INPUT_SOURCE_USB;
-        __dmb();
-        input_source_change_pending = true;
-    }
+    if (active_input_source != INPUT_SOURCE_USB || input_source_change_pending)
+        input_source_queue(INPUT_SOURCE_USB, INPUT_REQ_HAND);
 
     // LG Sound Sync — reset to firmware default (off).  Run through the
     // public setter so any side-effects (demote, restore vol_mul) fire

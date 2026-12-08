@@ -14,10 +14,12 @@
 #include "input_servo.h"
 #include "input_source_names.h"
 #include "limiter.h"
+#include "notify.h"
 #include "output_latency.h"
 #include "usb_audio.h"
 #include "usb_descriptors.h"
 #include "wireless.h"
+#include "radio/bt_auto.h"
 #include "radio/bt_play.h"
 #include "radio/bt_prof.h"
 #include "radio/radio_boot.h"
@@ -103,6 +105,8 @@ static uint32_t   s_rs_us, s_rs_pushed, s_rs_ovf, s_rs_trim;   // at the restart
 static int32_t    s_rs_q;        // samples queued at the restart and in slot 0's ring
 static uint16_t   s_dr_play;     // the playout's share of the sink delay when last measured, 0.1 ms; 0 none yet
 static uint8_t    s_rc_last, s_rc_sent;   // RADIO.BT_REMOTE: the last action asked, and presses sent
+static uint8_t    s_ret;         // the input the auto switch left, plus one (BT_AUTO_NONE): RAM only
+static BtNote     s_note;
 
 #ifdef DSPI_RADIO_BENCH
 // DIAG.BT_HEADROOM wValue 2: the last BT_TRACE_N playout moves (layout in pages/diag.def).
@@ -525,17 +529,44 @@ static inline __attribute__((always_inline)) bool reach_due(const BtLease *l) {
     return l->link.scan != scan_want(r) || (!r && l->host.connected && !l->host.disc_sent);
 }
 
+// The notify events: Bluetooth state on any change of it or a move, now playing when its count moves.
+static void bt_note(void) {
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    uint8_t moved, link = bt_auto_flags(h, s_ret), play = h ? bt_auto_play(h) : 0u;
+    uint8_t due = bt_note_due(&s_note, link, play, bt_audio_np_seq(), &moved);
+    if (due & BT_NOTE_STATE) notify_push_bt_state(link, play, moved, s_ret != BT_AUTO_NONE ? (uint8_t)(s_ret - 1u) : 0xFFu);
+    if (due & BT_NOTE_TEXT) notify_push_bt_now_playing(s_note.seq);
+}
+
 // A stream start while another input plays: the switch a host would request, unless one is already
-// pending (the host's choice wins). Never switches back.
+// pending (the host's choice wins). The input it leaves is remembered for the return.
 static void auto_switch(const BtHost *h) {
     if (h->ms.starts == s_auto_seen) return;
     s_auto_seen = h->ms.starts;   // a start already stopped again switches nothing
-    if (h->av.state == BT_AV_STREAMING && (s_cfg & BT_CFG_AUTO_SWITCH) && !input_source_change_pending)
-        input_source_request(INPUT_SOURCE_BLUETOOTH);
+    if (h->av.state != BT_AV_STREAMING || !(s_cfg & BT_CFG_AUTO_SWITCH) || input_source_change_pending) return;
+    uint8_t from = active_input_source;
+    if (!input_source_request(INPUT_SOURCE_BLUETOOTH, INPUT_REQ_BT_AUTO)) return;
+    s_ret = bt_auto_arm(s_ret, from, INPUT_SOURCE_BLUETOOTH);
+    if (from != INPUT_SOURCE_BLUETOOTH) s_note.moved |= BT_NOTE_M_AUTO;
+}
+
+// The phone's link is gone for good after an auto switch: back through the same deferred switch.
+// An input no longer selectable keeps Bluetooth.
+static void auto_return(const BtHost *h) {
+    uint8_t target = input_source_change_pending ? pending_input_source : active_input_source;
+    bool gone = bt_auto_link_gone(h, s_rb->bt.state == BT_STATE_READY);
+    uint8_t r = bt_auto_return(&s_ret, (s_cfg & BT_CFG_AUTO_SWITCH) != 0, target, INPUT_SOURCE_BLUETOOTH, gone);
+    if (r != BT_AUTO_NONE && input_source_request((uint8_t)(r - 1u), INPUT_REQ_BT_AUTO)) s_note.moved |= BT_NOTE_M_RETURN;
+}
+
+void bt_audio_input_chosen(void) {
+    s_ret = BT_AUTO_NONE;   // any context: the next poll's bt_note() reports the dropped arm
 }
 
 void bt_audio_config(uint8_t cfg) {
     s_cfg = cfg & BT_CFG_MASK;
+    // The return belongs to the auto switch, and turning Bluetooth off is a hand choice like any other.
+    if ((s_cfg & (BT_CFG_ON | BT_CFG_AUTO_SWITCH)) != (BT_CFG_ON | BT_CFG_AUTO_SWITCH)) s_ret = BT_AUTO_NONE;
     if (!(s_cfg & BT_CFG_ON) && s_bt) lease_end();
     if (s_bt) reach_sync(s_bt);
     wireless_wake();   // a lease to take or end, or a scan command to send
@@ -612,10 +643,9 @@ static void play_poll(BtSel *s) {
     refresh_live();
 }
 
-// Errs towards true: a false must mean bt_audio_poll() would change nothing (save the window clock, the
-// pause threshold, the reconnect retry tick, the AVRCP volume follow, the now playing request timeouts,
-// the periodic GetPlayStatus and its anchor, and the delay report follow: all ride the LED heartbeat's
-// 0.5 s full pass).
+// Errs towards true: a false must mean bt_audio_poll() would change nothing, save the work that rides the
+// LED heartbeat's 0.5 s full pass: window clock, pause threshold, bt_host_tick() (retry, AVRCP and delay
+// report follows), the auto switch's return and the Bluetooth notify events.
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
@@ -636,7 +666,10 @@ bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
 
 void bt_audio_poll(bool busy) {
     (void)busy;
-    if (!(s_cfg & BT_CFG_ON)) return;
+    if (!(s_cfg & BT_CFG_ON)) {
+        bt_note();   // the lease ended with the sink: one event says the phone is gone
+        return;
+    }
     if (s_sel) play_poll(s_sel);
     if (!s_bt) {
         if (airplay_holds()) return;
@@ -645,6 +678,8 @@ void bt_audio_poll(bool busy) {
     reach_sync(s_bt);
     bt_host_tick(&s_bt->host, time_us_32());
     auto_switch(&s_bt->host);
+    auto_return(&s_bt->host);
+    bt_note();
 }
 
 int bt_audio_remote(uint8_t action) {
@@ -687,7 +722,8 @@ void bt_audio_now_playing(uint8_t out[BT_NOW_PLAYING_LEN]) {
     uint16_t f = np->flags;
     uint8_t pf = h->rc.ch ? np->pf : 0u;
     out[3] = (uint8_t)((pf & BT_NP_RUN ? 0x01u : 0u) | (pf & BT_NP_LEN_ATTR ? 0x02u : 0u) |
-                       (pf & BT_NP_POS_OUT ? 0x04u : 0u) | (pf & BT_NP_NOSUP ? 0x08u : 0u));
+                       (pf & BT_NP_POS_OUT ? 0x04u : 0u) | (pf & BT_NP_NOSUP ? 0x08u : 0u) |
+                       (f & BT_NP_EV(2, BT_NP_HELD) ? 0x10u : 0u) | (f & BT_NP_EV(2, BT_NP_OFF) ? 0x20u : 0u));
     out[0] = (uint8_t)((h->rc.ch ? 0x01u : 0u) | (f & BT_NP_EV(0, BT_NP_HELD) ? 0x02u : 0u) |
                        (f & BT_NP_EV(1, BT_NP_HELD) ? 0x04u : 0u) | (f & BT_NP_EV(0, BT_NP_OFF) ? 0x08u : 0u) |
                        (f & BT_NP_EV(1, BT_NP_OFF) ? 0x10u : 0u) | (f & BT_NP_PS_KNOWN ? 0x20u : 0u) |
@@ -717,13 +753,8 @@ void bt_audio_np_progress(uint32_t *pos_ms, uint32_t *len_ms) {
     *pos_ms = h ? bt_rc_np_pos(h, time_us_32()) : BT_NP_UNKNOWN;
 }
 
-uint8_t bt_audio_np_state(void) {
-    const BtHost *h = s_bt ? &s_bt->host : NULL;
-    if (!h || !h->connected) return BT_AUDIO_NP_NONE;
-    if (bt_rc_toggle_pauses(h)) return BT_AUDIO_NP_PLAYING;
-    // AVRCP 1.6 6.7.1: 0 stopped; paused, an error and no report at all read as paused.
-    return (h->np.flags & BT_NP_PS_KNOWN) && h->np.ps == 0 ? BT_AUDIO_NP_STOPPED : BT_AUDIO_NP_PAUSED;
-}
+_Static_assert(BT_AUDIO_NP_STOPPED == 1 && BT_AUDIO_NP_PAUSED == 2 && BT_AUDIO_NP_PLAYING == 3, "bt_auto_play()");
+uint8_t bt_audio_np_state(void) { return s_bt ? bt_auto_play(&s_bt->host) : (uint8_t)BT_AUDIO_NP_NONE; }
 
 // A host not yet configured reads the name in its own script, so only a live one needs telling.
 void bt_audio_rename(void) {

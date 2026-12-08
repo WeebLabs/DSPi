@@ -109,8 +109,8 @@ enum { BT_RC_INTERIM = 1, BT_RC_SET = 2, BT_RC_TRIED = 4, BT_RC_ARMED = 8, BT_RC
 // Transport actions we send as AVRCP pass-through (RADIO.BT_REMOTE values). Append only.
 enum { BT_PT_NONE = 0, BT_PT_PLAY, BT_PT_PAUSE, BT_PT_STOP, BT_PT_NEXT, BT_PT_PREV, BT_PT_TOGGLE, BT_PT_COUNT };
 // Our AVCTP transaction labels: presses cycle below BT_RC_PT_LABELS, every other command has its own.
-#define BT_RC_PT_LABELS     11u
-enum { BT_RC_LBL_STATUS = 11, BT_RC_LBL_TRACK, BT_RC_LBL_PLAY, BT_RC_LBL_ATTR, BT_RC_LBL_ABORT };
+#define BT_RC_PT_LABELS     10u
+enum { BT_RC_LBL_STATUS = 10, BT_RC_LBL_TRACK, BT_RC_LBL_PLAY, BT_RC_LBL_POS, BT_RC_LBL_ATTR, BT_RC_LBL_ABORT };
 
 // AVRCP Controller now playing (current_architecture.md "AVRCP now playing"). Text is UTF-8, NUL terminated,
 // cut at a character boundary; seq moves on every change of it and survives the clear when the link goes.
@@ -132,16 +132,19 @@ typedef struct {
 } BtNowPlaying;
 // pf: GetPlayStatus owed, out, out but asked before a change (its answer is dropped); RUN: the position
 // advances; NOSUP: no position from this phone, so no periodic asks; LEN_ATTR: len_ms came from attribute 7.
+// Periodic asks run only once the phone refuses the position event (BT_NP_EV(2, ...)).
 enum { BT_NP_POS_OWED = 1, BT_NP_POS_OUT = 2, BT_NP_POS_STALE = 4, BT_NP_RUN = 8, BT_NP_NOSUP = 16, BT_NP_LEN_ATTR = 32 };
 #define BT_NP_POS_EVERY     10u          // 2^20 us ticks between GetPlayStatus asks while playing (10.5 s)
+#define BT_NP_POS_IVL_S     30u          // seconds; 3 packets each, about half the fallback asks (2 per 10.5 s)
 #define BT_NP_ROLL_US       0x40000000u  // a running anchor older than this moves forward
-// One nibble per event, track changed (BT_NP_EV(0, ...)) and play status (BT_NP_EV(1, ...)).
+// One nibble per event, as their labels run: track changed 0, play status 1, playback position 2.
 enum { BT_NP_OWED = 1, BT_NP_OUT = 2, BT_NP_HELD = 4, BT_NP_OFF = 8 };   // OUT: sent, no INTERIM yet; OFF: refused
 #define BT_NP_EV(e, bit)    ((uint16_t)((bit) << 4 * (e)))
-#define BT_NP_ATTR_OWED     0x0100u
-#define BT_NP_ATTR_OUT      0x0200u
-#define BT_NP_ABORT_OWED    0x0400u
-#define BT_NP_PS_KNOWN      0x0800u
+#define BT_NP_EVENTS        3u
+#define BT_NP_ATTR_OWED     0x1000u
+#define BT_NP_ATTR_OUT      0x2000u
+#define BT_NP_ABORT_OWED    0x4000u
+#define BT_NP_PS_KNOWN      0x8000u
 #define BT_NP_ATTR_WAIT     3u           // 2^20 us ticks an unanswered attribute request blocks the next
 
 typedef struct {

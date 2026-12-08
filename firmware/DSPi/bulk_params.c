@@ -626,7 +626,9 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
     // claim was dropped there).
     {
         // Gated on selectable inside: the block install above runs first.
-        input_source_request(pc.input_source);
+        // A bulk apply that restates the input already playing or queued is not a choice of input.
+        uint8_t target = input_source_change_pending ? pending_input_source : active_input_source;
+        input_source_request(pc.input_source, pc.input_source == target ? INPUT_REQ_RESTATE : INPUT_REQ_HAND);
     }
 
     // I2S input rate.  Store only; the bulk_params_pending handler in main.c

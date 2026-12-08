@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """UDP control transport tool for radio builds: discover, provision over USB, and the Phase 4 bench
-checks (wired-only list, bad tokens, soak, chunked bulk, notifications, the one-controller duel, telemetry). Run with
+checks (wired-only list, bad tokens, soak, chunked bulk, notifications, the one-controller duel, telemetry),
+and `listen`, which prints every notification as it arrives. Run with
 /Users/weeblabs/venv/bin/python from the repo root. Wire format: current_architecture.md, "UDP control
 transport (Phase 4)" and "One network controller". The token lives only in the --token-file given; nothing
 here prints it. A missing token file sends a zero token, which only open mode accepts.
@@ -515,6 +516,53 @@ def cmd_notify(a):
     return 0 if ok and len(ok) == len(lat) and max(ok) < 50 and gone and 9.5 < gone < 10.8 else 1
 
 
+# Notify event names by ID (notification_protocol_v2_spec.md section 3.3).
+EVENTS = {0x02: "PARAM_CHANGED", 0x03: "BULK_INVALIDATED", 0x04: "PRESET_LOADED", 0x05: "INPUT_FORMAT",
+          0x07: "SIGGEN_STATE", 0x08: "ADAT_STATE", 0x09: "I2S_SLAVE_STATE", 0x0A: "CS_IR_LEARN",
+          0x0B: "ADAT_INPUT_STATE", 0x0C: "CS_AUX", 0x0D: "RTA_CONFIG", 0x0E: "SPDIF_FORMAT",
+          0x0F: "INPUT_SOURCE_NAME", 0x10: "DEVICE_NAME", 0x11: "PIN_MAP_CHANGED", 0x12: "RADIO",
+          0x13: "BT_STATE", 0x14: "BT_NOW_PLAYING"}
+BT_PLAY = ("no phone", "stopped", "paused", "playing")
+
+
+def describe_note(p):
+    """One notify packet as a line; the Bluetooth events decoded field by field."""
+    if len(p) < 4:
+        return f"short packet {p.hex()}"
+    head = f"seq {p[3]:3d} {EVENTS.get(p[1], f'event 0x{p[1]:02X}')}"
+    if p[1] == 0x13 and len(p) >= 8:
+        link = [n for b, n in ((1, "connected"), (2, "streaming"), (4, "avrcp"), (8, "return armed")) if p[4] & b]
+        moved = [n for b, n in ((1, "auto switch to Bluetooth"), (2, "returned")) if p[6] & b]
+        ret = "none" if p[7] == 0xFF else str(p[7])
+        play = BT_PLAY[p[5]] if p[5] < len(BT_PLAY) else str(p[5])
+        return (f"{head}: link [{', '.join(link) or 'down'}] play {play} moved [{', '.join(moved) or '-'}] "
+                f"return input {ret}")
+    if p[1] == 0x14 and len(p) >= 8:
+        return f"{head}: text change count {p[4]} (GET RADIO.BT_NOW_PLAYING)"
+    if p[1] == 0x12 and len(p) >= 8:
+        return f"{head}: subsystem {p[4]} state {p[5]} reason {p[6]}"
+    return f"{head}: {p[4:].hex()}"
+
+
+def cmd_listen(a):
+    """Hold control and print every notification as it arrives, until Ctrl-C or --secs."""
+    lk = link(a)
+    t0 = last = time.monotonic()
+    print("listening; Ctrl-C to stop")
+    try:
+        while not a.secs or time.monotonic() - t0 < a.secs:
+            if time.monotonic() - last > 3.0:   # the holder lapses after 10 s without a request
+                lk.hello()
+                last = time.monotonic()
+            lk._recv(-1, time.monotonic() + 0.2)
+            for t, p in lk.notes:
+                print(f"{t - t0:9.3f} s  {describe_note(p)}", flush=True)
+            lk.notes.clear()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def cmd_duel(a):
     """Two clients from one process on two sockets: claim, IN_USE with the holder's name, take, the
     control-taken notice, BYE and reclaim, lapse, and takeovers in the middle of chunked bulk transfers.
@@ -941,6 +989,8 @@ def main():
     p.add_argument("--top", type=int, default=15)
     p = sub.add_parser("notify")
     p.add_argument("--n", type=int, default=20)
+    p = sub.add_parser("listen", help="hold control and print every notification, Bluetooth events decoded")
+    p.add_argument("--secs", type=float, default=0.0, help="stop after this many seconds (0: until Ctrl-C)")
     p = sub.add_parser("telemetry", help="subscribe to telemetry push and measure it, or run the old polling "
                                          "pattern for comparison")
     p.add_argument("--mode", choices=("push", "poll", "both"), default="push")

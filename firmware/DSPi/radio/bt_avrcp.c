@@ -13,6 +13,7 @@
 #define SUB_UNIT      0xFFu
 #define EVT_PLAY      0x01u
 #define EVT_TRACK     0x02u
+#define EVT_POS       0x05u
 #define EVT_VOLUME    0x0Du
 #define VOL_NONE      0xFFu    // vol_get(): no value the phone holds
 enum { PKT_SINGLE = 0, PKT_START, PKT_CONTINUE, PKT_END };
@@ -211,7 +212,9 @@ int bt_rc_pass(BtHost *h, uint8_t action) {
 
 // ---- Now playing (Controller): registrations, the attribute and play status requests and their answers ----
 
-static const uint8_t k_np_event[2] = { EVT_TRACK, EVT_PLAY };
+static const uint8_t k_np_event[BT_NP_EVENTS] = { EVT_TRACK, EVT_PLAY, EVT_POS };
+_Static_assert(BT_RC_LBL_TRACK + BT_NP_EVENTS == BT_RC_LBL_ATTR && BT_NP_EV(BT_NP_EVENTS, 1) == BT_NP_ATTR_OWED,
+               "one label and one flag nibble per event, below the other now playing flags");
 static const uint8_t k_np_cap[3] = { BT_NP_TITLE, BT_NP_ARTIST, BT_NP_ALBUM };
 
 static char *np_field(BtNowPlaying *np, unsigned i) { return i == 0 ? np->title : i == 1 ? np->artist : np->album; }
@@ -235,6 +238,14 @@ static bool np_runs(const BtHost *h) {
 static void np_ask(BtNowPlaying *np) {
     if (np->pf & BT_NP_POS_OUT) np->pf |= BT_NP_POS_STALE;
     np->pf |= BT_NP_POS_OWED;
+}
+
+// A position from the phone (GetPlayStatus or the position event) anchors at its packet's arrival.
+static void np_anchor(BtHost *h, uint32_t pos) {
+    BtNowPlaying *np = &h->np;
+    np->pos_ms = pos;
+    np->pos_us = h->now_us;
+    np->pf = (uint8_t)(np_runs(h) ? np->pf | BT_NP_RUN : np->pf & ~BT_NP_RUN);
 }
 
 // The first report of a registration, or its refusal: ask only if nothing is known or on its way.
@@ -279,7 +290,7 @@ static bool ct_send(BtHost *h, uint8_t label, uint8_t ct, uint8_t pdu, const uin
 }
 
 // Owed registrations, an abort, the attribute request, then GetPlayStatus (each one at a time; one never
-// answered is given up). While playing, GetPlayStatus is asked again every BT_NP_POS_EVERY ticks.
+// answered is given up). Once the position event is refused, GetPlayStatus is asked every BT_NP_POS_EVERY ticks.
 static void np_kick(BtHost *h, uint32_t now_us) {
     BtNowPlaying *np = &h->np;
     uint8_t now = (uint8_t)(now_us >> 20);
@@ -287,11 +298,11 @@ static void np_kick(BtHost *h, uint32_t now_us) {
     if ((np->pf & BT_NP_POS_OUT) && (uint8_t)(now - np->pos_at) >= BT_NP_ATTR_WAIT)
         np->pf &= (uint8_t)~(BT_NP_POS_OUT | BT_NP_POS_STALE);
     if ((np->pf & (BT_NP_RUN | BT_NP_NOSUP | BT_NP_POS_OWED | BT_NP_POS_OUT)) == BT_NP_RUN &&
-        (uint8_t)(now - np->pos_at) >= BT_NP_POS_EVERY)
+        (np->flags & BT_NP_EV(2, BT_NP_OFF)) && (uint8_t)(now - np->pos_at) >= BT_NP_POS_EVERY)
         np->pf |= BT_NP_POS_OWED;
-    for (unsigned e = 0; e < 2; e++) {
+    for (unsigned e = 0; e < BT_NP_EVENTS; e++) {
         if (!(np->flags & BT_NP_EV(e, BT_NP_OWED))) continue;
-        uint8_t d[5] = { k_np_event[e], 0, 0, 0, 0 };   // no playback interval: neither event is a position
+        uint8_t d[5] = { k_np_event[e], 0, 0, 0, e == 2 ? BT_NP_POS_IVL_S : 0u };   // interval: the position's only
         if (!ct_send(h, (uint8_t)(BT_RC_LBL_TRACK + e), CT_NOTIFY, PDU_REGISTER, d, 5)) return;
         np->flags = (uint16_t)((np->flags & ~BT_NP_EV(e, BT_NP_OWED)) | BT_NP_EV(e, BT_NP_OUT));
     }
@@ -393,18 +404,23 @@ static void np_parse(BtHost *h, const uint8_t *d, uint16_t n) {
 
 // RegisterNotification answers. A CHANGED spends the registration (AVRCP 1.6 6.7.2), so it is sent again;
 // a refusal is final for this channel. Without track events the text follows play status changes instead.
+// A position event carries the position (0xFFFFFFFF: no track), which anchors at once and asks nothing.
 static void np_event(BtHost *h, unsigned e, uint8_t code, const uint8_t *d, uint16_t n) {
     BtNowPlaying *np = &h->np;
     uint16_t out = BT_NP_EV(e, BT_NP_OUT), held = BT_NP_EV(e, BT_NP_HELD);
     if (!(np->flags & (out | held))) return;   // no registration of ours waits for this
     if (code == R_INTERIM || code == R_CHANGED) {
-        if (n < 2u || d[0] != k_np_event[e]) return;
+        if (n < (e == 2 ? 5u : 2u) || d[0] != k_np_event[e]) return;
         if (e == 1) {
             np->ps = d[1];
             np->flags |= BT_NP_PS_KNOWN;
         }
         np->flags &= (uint16_t)~(out | held);
         np->flags |= code == R_INTERIM ? held : BT_NP_EV(e, BT_NP_OWED);
+        if (e == 2) {
+            np_anchor(h, be32(d + 1));
+            return;
+        }
         if (e == 0 || (np->flags & BT_NP_EV(0, BT_NP_OFF))) np->flags |= BT_NP_ATTR_OWED;
         if (code == R_INTERIM) {
             np_ask_first(np);
@@ -418,7 +434,7 @@ static void np_event(BtHost *h, unsigned e, uint8_t code, const uint8_t *d, uint
     } else if (code == R_REJECTED || code == R_NOT_IMPL) {
         np->flags = (uint16_t)((np->flags & ~(out | held)) | BT_NP_EV(e, BT_NP_OFF));
         if (e == 0) np->flags |= BT_NP_ATTR_OWED;   // the text once, then at each play status change
-        else np->flags &= (uint16_t)~BT_NP_PS_KNOWN;   // no longer followed: the toggle goes back to its guess
+        else if (e == 1) np->flags &= (uint16_t)~BT_NP_PS_KNOWN;   // not followed: the toggle guesses again
         np_ask_first(np);
     }
 }
@@ -443,9 +459,7 @@ static void np_status(BtHost *h, uint8_t code, const uint8_t *d, uint16_t n) {
     uint32_t len = be32(d), pos = be32(d + 4);
     if (!(np->pf & BT_NP_LEN_ATTR)) np->len_ms = len ? len : BT_NP_UNKNOWN;
     if (pos == BT_NP_UNKNOWN) np->pf |= BT_NP_NOSUP;
-    np->pos_ms = pos;
-    np->pos_us = h->now_us;
-    np->pf = (uint8_t)(np_runs(h) ? np->pf | BT_NP_RUN : np->pf & ~BT_NP_RUN);
+    np_anchor(h, pos);
 }
 
 // A response to one of our commands, matched by its label and then its opcode or PDU. Of an AVCTP-fragmented
@@ -465,7 +479,7 @@ static void rsp_in(BtHost *h, uint8_t label, uint8_t type, const uint8_t *p, uin
     uint8_t pdu = f[6], pkt = f[7] & 3u;
     uint16_t pl = be16(f + 8);
     if (pl > fn - 10u) pl = (uint16_t)(fn - 10u);   // an AVCTP start, or a length that lies
-    if (label == BT_RC_LBL_TRACK || label == BT_RC_LBL_PLAY) {
+    if (label >= BT_RC_LBL_TRACK && label < BT_RC_LBL_TRACK + BT_NP_EVENTS) {
         if (pdu == PDU_REGISTER && pkt == PKT_SINGLE) np_event(h, label - BT_RC_LBL_TRACK, code, f + 10, pl);
     } else if (label == BT_RC_LBL_STATUS) {
         if (pdu == PDU_PLAY_STATUS && pkt == PKT_SINGLE) np_status(h, code, f + 10, pl);
@@ -562,7 +576,7 @@ void bt_rc_open(BtHost *h, uint8_t idx) {
     r->flags = (uint8_t)(keep | BT_RC_TRIED);
     r->vol = vol_now(h, VOL_NONE);
     np_clear(h);
-    h->np.flags = BT_NP_EV(0, BT_NP_OWED) | BT_NP_EV(1, BT_NP_OWED);
+    h->np.flags = BT_NP_EV(0, BT_NP_OWED) | BT_NP_EV(1, BT_NP_OWED) | BT_NP_EV(2, BT_NP_OWED);
 }
 
 // The phone closed AVCTP with the link up: it is not reopened on this link.

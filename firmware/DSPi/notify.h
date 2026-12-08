@@ -114,6 +114,12 @@
 // v2 radio link state changed (wireless builds). Coalesced.  Packet (8 bytes):
 // [ver=2, evt=0x12, flags=0, seq, subsystem (0 = Wi-Fi), state, reason, 0]
 #define NOTIFY_EVT_RADIO             0x12
+// v2 Bluetooth state changed (radio builds). Coalesced; moves are ORed until sent.  Packet (8 bytes):
+// [ver=2, evt=0x13, flags=0, seq, link flags, play state, moved, return input (0xFF none)]
+#define NOTIFY_EVT_BT_STATE          0x13
+// v2 Bluetooth now playing text changed: GET RADIO.BT_NOW_PLAYING (radio builds). Coalesced.
+// Packet (8 bytes): [ver=2, evt=0x14, flags=0, seq, text change count, 0, 0, 0]
+#define NOTIFY_EVT_BT_NOW_PLAYING    0x14
 #endif
 
 // v2 protocol version byte (first byte of every v2 packet)
@@ -224,6 +230,9 @@ void notify_push_pin_map_changed(uint32_t generation);
 #ifdef DSPI_RADIO
 // Radio link state (NOTIFY_EVT_RADIO); a queued unsent entry is refreshed.  Main loop only.
 void notify_push_radio(uint8_t subsystem, uint8_t state, uint8_t reason);
+// Bluetooth state and now playing (NOTIFY_EVT_BT_*), each refreshing a queued unsent entry. Main loop only.
+void notify_push_bt_state(uint8_t link, uint8_t play, uint8_t moved, uint8_t ret);
+void notify_push_bt_now_playing(uint8_t text_seq);
 #endif
 
 // ---------------------------------------------------------------------------

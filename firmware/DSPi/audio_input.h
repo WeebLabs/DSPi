@@ -29,6 +29,7 @@ typedef enum {
 #if DSPI_RADIO
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_BLUETOOTH
 bool bt_audio_selectable(void);
+void bt_audio_input_chosen(void);   // a switch queued by hand: the auto switch's way back is forgotten
 #else
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_MAX
 #endif
@@ -286,8 +287,13 @@ static inline bool input_source_selectable(uint8_t src) {
     return spdif_input_enabled(spdif_index_for_source(src));
 }
 
+// Who asks for a switch. Anything queued by hand (host, control, preset, bulk, factory reset) forgets
+// the input the Bluetooth auto switch would return to ("Bluetooth return on disconnect").
+enum { INPUT_REQ_HAND = 0, INPUT_REQ_BT_AUTO = 1, INPUT_REQ_RESTATE = 2 };
 // The deferred switch (main.c applies it) that every requester shares. False: src is not selectable.
-bool input_source_request(uint8_t src);
+bool input_source_request(uint8_t src, uint8_t by);
+// The same with no selectable check (main.c consumes an unselectable target as a no-op).
+void input_source_queue(uint8_t src, uint8_t by);
 
 // Input block switches as one mask, the wire and flash encoding.
 #define INPUT_ENABLE_SPDIF  0x01u

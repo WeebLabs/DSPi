@@ -30,6 +30,7 @@ for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
+printf '#include "bt_auto.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
 echo "ok"
 
 status=0
@@ -62,6 +63,10 @@ done
 echo "== bt_host_test (Bluetooth host over scripted HCI traces; fuzz: 20000 rounds)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_host_test" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
 "$WORK/bt_host_test" 20000 || status=1
+
+echo "== bt_notify_test (Bluetooth notify events through notify.c)"
+cc "${CFLAGS[@]}" -DDSPI_RADIO=1 -I"$HERE/stubs" -I"$ROOT/firmware/DSPi" -o "$WORK/bt_notify_test" "$HERE/bt_notify_test.c" "$ROOT/firmware/DSPi/notify.c"
+"$WORK/bt_notify_test" || status=1
 
 echo "== cs_text_test (display text fold and scroll; fold fuzz: 200000 strings)"
 cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$ROOT/firmware/DSPi/control_surfaces_text.c" -o "$WORK/control_surfaces_text.o"

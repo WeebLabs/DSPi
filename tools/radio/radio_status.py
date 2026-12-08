@@ -1043,7 +1043,8 @@ def fmt_bt_now_playing(g):
     length, pos = struct.unpack_from("<2I", g, 164)
     pf = g[3]
     notes = [n for b, n in ((1, "advancing"), (2, "length from track attributes"), (4, "request out"),
-                            (8, "phone gives no position")) if pf & b]
+                            (8, "phone gives no position"), (16, "position events registered"),
+                            (32, "position events refused: asked every 10.5 s")) if pf & b]
     lines.append(f"progress   {fmt_track_time(pos)} / {fmt_track_time(length)}"
                  f"{' (' + ', '.join(notes) + ')' if notes else ''}")
     return "\n".join(lines)

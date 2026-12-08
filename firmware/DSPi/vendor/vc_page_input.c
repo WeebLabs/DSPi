@@ -33,12 +33,13 @@ static VcResult input_source_get(VcCtx *c) {
 static VcResult input_source_set(VcCtx *c) {
     uint8_t src = vc_in_u8(c, 0);
     if (!input_source_valid(src)) return VC_ERR_VALUE;
-    if (src == active_input_source) return VC_OK;
 #if !PICO_RP2350
     if (src == INPUT_SOURCE_ADAT) return VC_ERR_UNSUPPORTED;
 #endif
+    // The active source is queued too: it is a choice by hand, and it replaces a switch still pending.
     // An enabled block already holds its pins, so a switch needs no pin check.
-    return input_source_request(src) ? VC_OK : VC_ERR_STATE;
+    if (input_source_request(src, INPUT_REQ_HAND) || src == active_input_source) return VC_OK;
+    return VC_ERR_STATE;
 }
 
 static VcResult input_status_get(VcCtx *c) {
