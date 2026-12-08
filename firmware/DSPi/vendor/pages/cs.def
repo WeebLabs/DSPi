@@ -54,7 +54,7 @@ VC_CMD(0x62, AUX_ALL, cs_aux_all_get, VC_NONE,
        NONE, 48, 0, 0, 0, 0, "16 state bytes then 16 levels; non-aux slots read zero")
 
 VC_CMD(0x70, DISPLAY_CONFIG, cs_display_config_get, cs_display_config_set,
-       NONE, 12, 12, 12, VC_F_DEFERRED, 0, "Display mode, timing, brightness and flags")
+       NONE, 12, 12, 12, VC_F_DEFERRED, 0, "Display mode, timing, brightness, flags and text scroll step")
 VC_CMD(0x71, DISPLAY_CAPS, cs_display_caps_get, VC_NONE,
        NONE, 4, 0, 0, 0, 0, "Display page count and model count")
 VC_CMD(0x72, DISPLAY_PAGE, cs_display_page_get, cs_display_page_set,

@@ -17,6 +17,7 @@
 static const char *g_np[3] = {"", "", ""};
 static uint8_t g_seq = 1;
 static uint32_t g_pos0 = CS_TEXT_UNKNOWN, g_len = CS_TEXT_UNKNOWN, g_t;   // g_t: harness ms
+static uint8_t g_scroll;   // CsDisplayCfg.scroll_step the next setup() applies
 
 const char *bt_audio_np_text(uint8_t f) { return f < 3 ? g_np[f] : ""; }
 uint8_t bt_audio_np_seq(void) { return g_seq; }
@@ -26,7 +27,8 @@ void bt_audio_np_progress(uint32_t *pos, uint32_t *len) {
     *len = g_len;
 }
 
-// The firmware's Bluetooth rows of cs_noun_table, cut from control_surfaces_nouns.c by run.sh.
+// The firmware's Bluetooth rows of cs_noun_table and the other trigger nouns (CLIP, DAC_MUTE_TEST,
+// PRESET_RELOAD, PRESET_SAVE), cut from control_surfaces_nouns.c by run.sh.
 #define CS_BOOL_RO  CS_ACT_BIT(CS_ACT_IND_EQUALS)
 #define CS_CONT_RO  (CS_ACT_BIT(CS_ACT_IND_ABOVE) | CS_ACT_BIT(CS_ACT_IND_LEVEL))
 #define CS_BT_ACTS  CS_ACT_BIT(CS_ACT_TRIGGER)
@@ -35,7 +37,7 @@ void bt_audio_np_progress(uint32_t *pos, uint32_t *len) {
 #define CS_BT_METER CS_CONT_RO
 #define Q8(x)  ((int16_t)((x) * 256 + ((x) >= 0 ? 0.5f : -0.5f)))
 const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
-#include "cs_bt_noun_rows.inc"
+#include "cs_noun_rows.inc"
 };
 
 float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
@@ -58,7 +60,8 @@ bool control_surfaces_busy(void) { return false; }
 const CsMacro *control_surfaces_get_macro(uint8_t i) { (void)i; return NULL; }
 const char *control_surfaces_get_name(uint8_t i) { (void)i; return ""; }
 const CsGroupConfig *control_surfaces_group_config(void) { static CsGroupConfig g; return &g; }
-void preset_get_cs_display(CsDisplayFlash *d) { memset(d, 0, sizeof *d); }
+static CsDisplayFlash g_stored;   // the blob in flash, all zero unless a check stores one
+void preset_get_cs_display(CsDisplayFlash *d) { *d = g_stored; }
 uint8_t preset_get_name(uint8_t s, char *n) { (void)s, (void)n; return 1; }
 const char *preset_stored_device_name(void) { return ""; }
 const char *preset_stored_input_source_name(uint8_t s) { (void)s; return ""; }
@@ -224,8 +227,8 @@ static void setup(uint8_t model, uint8_t noun, uint8_t pflags, uint8_t cflags) {
     b.index = model;
     b.gpio[0] = 4, b.gpio[1] = 5;
     cs_display_attach(&b);
-    CsDisplayCfg c = {CS_DMODE_FIXED, 0, 30, 20, 0, cflags, 100, {0, 0}};
-    control_surfaces_apply_display_cfg(&c);
+    CsDisplayCfg c = {CS_DMODE_FIXED, 0, 30, 20, 0, cflags, 100, g_scroll, 0};
+    if (control_surfaces_apply_display_cfg(&c)) { printf("config refused\n"); exit(1); }
     g_t = 0;
     while (s_state != DSTATE_LIVE) tick();
     for (int i = 0; i < 200; i++) tick();   // the first render on the glass
@@ -386,6 +389,151 @@ static void check_run(uint8_t model, uint8_t noun, uint8_t pflags, const char *t
            120000 - settled, worst_run);
 }
 
+// Times the value row of a 16x2 title page changes on the glass over one round; returns the count.
+static int step_times(uint32_t *at, int cap, uint32_t until) {
+    char last[24] = "", row[24], inv[24];
+    int n = 0;
+    panel_row(s_models[CS_DISP_MODEL_LCD1602].value_row, last, inv);
+    while (g_t < until && n < cap) {
+        tick();
+        if (s_dirty || s_row_cur != 0xFF) continue;
+        panel_row(s_models[CS_DISP_MODEL_LCD1602].value_row, row, inv);
+        if (strcmp(row, last)) strcpy(last, row), at[n++] = g_t;
+    }
+    return n;
+}
+
+// The step set in the config is the interval seen on the glass: the start held 2 s, then a column each step.
+static void step_run(uint8_t scroll, uint32_t want) {
+    g_scroll = scroll;
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TITLE, 0, 0, "Under Pressure (Remastered)", "Queen", "", 0, 200000);
+    uint8_t span = s_txt_span;
+    uint32_t at[64];
+    int n = step_times(at, 64, CS_TEXT_HOLD_MS + (span - 1u) * want + CS_TEXT_END_MS + 10);
+    bool ok = n == span + 1 && at[0] >= CS_TEXT_HOLD_MS && at[0] <= CS_TEXT_HOLD_MS + 2;
+    for (int i = 1; ok && i < span; i++) ok = at[i] - at[i - 1] == want;
+    ok = ok && n == span + 1 && at[n - 1] - at[n - 2] == CS_TEXT_END_MS;
+    check(ok, "scroll byte %u: %d changes over %u columns, first at %u ms, then %u ms apart, %u ms to jump back", scroll,
+          n, span, n ? at[0] : 0, n > 1 ? at[1] - at[0] : 0, n > 1 ? at[n - 1] - at[n - 2] : 0);
+    printf("  scroll byte %3u: %u columns stepped %u ms apart on the glass, first at %u ms\n", scroll, span,
+           n > 1 ? at[1] - at[0] : 0, n ? at[0] : 0);
+    g_scroll = 0;
+}
+
+// Nouns that only fire a command are never pages; a trigger noun with a readable state stays one.
+static void trigger_checks(void) {
+    static const uint8_t refused[] = {CS_NOUN_DAC_MUTE_TEST, CS_NOUN_PRESET_RELOAD, CS_NOUN_PRESET_SAVE, CS_NOUN_BT_PLAY,
+                                      CS_NOUN_BT_PAUSE, CS_NOUN_BT_STOP, CS_NOUN_BT_NEXT, CS_NOUN_BT_PREV,
+                                      CS_NOUN_BT_PLAY_PAUSE};
+    for (unsigned i = 0; i < sizeof refused; i++) {
+        CsDisplayPage p = {refused[i], 0, 0, CS_DPAGE_ACTIVE};
+        check(cs_noun_table[refused[i]].actions == CS_ACT_BIT(CS_ACT_TRIGGER) &&
+                  control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE,
+              "trigger-only noun %u refused as a page", refused[i]);
+    }
+    int only = 0;
+    for (uint8_t n = 0; n < CS_NOUN_COUNT; n++) only += cs_noun_table[n].actions == CS_ACT_BIT(CS_ACT_TRIGGER);
+    check(only == (int)sizeof refused, "%d trigger-only nouns in the table, %u listed", only, (unsigned)sizeof refused);
+    CsDisplayPage clip = {CS_NOUN_CLIP, 0, 0, CS_DPAGE_ACTIVE};
+    check(control_surfaces_apply_display_page(1, &clip) == 0, "CLIP (trigger and a state) taken as a page");
+
+    // CYCLE_ALL never lands on a trigger-only noun.
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TITLE, 0, 0);
+    CsDisplayCfg c = s_disp.cfg;
+    c.mode = CS_DMODE_CYCLE_ALL, c.dwell = 10;
+    check(control_surfaces_apply_display_cfg(&c) == 0, "CYCLE_ALL taken");
+    bool seen_trig = false, seen_clip = false;
+    for (uint32_t ms = 0; ms < (uint32_t)CS_NOUN_COUNT * 1000u + 2000u; ms++) {
+        tick();
+        seen_trig |= disp_trigger_only(&cs_noun_table[s_cycle_noun]);
+        seen_clip |= s_cycle_noun == CS_NOUN_CLIP;
+    }
+    check(!seen_trig && seen_clip, "CYCLE_ALL skips trigger-only nouns (CLIP %s)", seen_clip ? "shown" : "missing");
+
+    // A stored trigger page is dropped alone at load; the rest of the config survives and a dropped home
+    // page falls back to the first page left.
+    memset(&g_stored, 0, sizeof g_stored);
+    g_stored.version = CS_DISPLAY_CONFIG_VERSION;
+    g_stored.cfg = (CsDisplayCfg){CS_DMODE_FIXED, 1, 30, 20, 77, 0, 100, 60, 0};
+    g_stored.pages[0] = (CsDisplayPage){CS_NOUN_PRESET_SAVE, 0, 0, CS_DPAGE_ACTIVE};
+    g_stored.pages[1] = (CsDisplayPage){CS_NOUN_BT_NEXT, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE};
+    g_stored.pages[2] = (CsDisplayPage){CS_NOUN_CLIP, 0, 0, CS_DPAGE_ACTIVE};
+    g_stored.pages[3] = (CsDisplayPage){CS_NOUN_BT_TITLE, 0, 0, CS_DPAGE_ACTIVE};
+    cs_display_detach();
+    cs_display_reset();
+    cs_display_load_stored();
+    check(cs_display_page_mask() == 0x000C && !memcmp(&s_disp.pages[2], &g_stored.pages[2], sizeof(CsDisplayPage)) &&
+              !memcmp(&s_disp.pages[3], &g_stored.pages[3], sizeof(CsDisplayPage)),
+          "stored trigger pages dropped, the others kept (mask 0x%04x)", cs_display_page_mask());
+    CsDisplayCfg want = g_stored.cfg;
+    want.home_page = 2;
+    check(!memcmp(&s_disp.cfg, &want, sizeof want), "the stored config survives, home page moved to the first left");
+    check(s_cur_page == 2, "a dropped home page falls back to the first page left (page %u)", s_cur_page);
+    CsBinding b;
+    memset(&b, 0, sizeof b);
+    b.index = CS_DISP_MODEL_LCD1602, b.gpio[0] = 4, b.gpio[1] = 5;
+    cs_display_attach(&b);
+    g_t = 0;
+    while (s_state != DSTATE_LIVE && g_t < 5000) tick();
+    run_to(g_t + 300);
+    CsDisplayPage cur;
+    check(cs_display_resolve_current(&cur) && cur.noun == CS_NOUN_CLIP && cs_display_current_page() == 2,
+          "the display shows the fallback page after attach (page %u)", cs_display_current_page());
+    g_stored.cfg.home_page = 3;
+    cs_display_load_stored();
+    check(s_cur_page == 3 && s_disp.cfg.home_page == 3, "a surviving home page is kept (page %u)", s_cur_page);
+    // Every stored page dropped: home goes to 0, where attach seeds the default pages.
+    memset(g_stored.pages, 0, sizeof g_stored.pages);
+    g_stored.pages[5] = (CsDisplayPage){CS_NOUN_PRESET_RELOAD, 0, 0, CS_DPAGE_ACTIVE};
+    g_stored.cfg.home_page = 5;
+    cs_display_detach();
+    cs_display_load_stored();
+    check(cs_display_page_mask() == 0 && s_disp.cfg.home_page == 0, "the only page dropped: home 0");
+    memset(&g_stored, 0, sizeof g_stored);
+}
+
+static void step_checks(void) {
+    step_run(0, CS_TEXT_STEP_MS);
+    step_run(CS_DCFG_SCROLL_MIN, 100);
+    step_run(60, 600);
+    step_run(CS_DCFG_SCROLL_MAX, 2500);
+    // Out of range or a dirty reserved byte is refused and leaves the config as it was.
+    CsDisplayCfg c = s_disp.cfg;
+    uint8_t was = c.scroll_step;
+    static const uint8_t bad[] = {1, 9, 251, 255};
+    for (unsigned i = 0; i < sizeof bad; i++) {
+        c.scroll_step = bad[i];
+        check(control_surfaces_apply_display_cfg(&c) == CS_STATUS_INVALID_VALUE && s_disp.cfg.scroll_step == was,
+              "scroll byte %u refused", bad[i]);
+    }
+    c.scroll_step = 60, c.reserved = 1;
+    check(control_surfaces_apply_display_cfg(&c) == CS_STATUS_INVALID_VALUE && s_disp.cfg.scroll_step == was,
+          "reserved byte 11 still refused");
+    c.reserved = 0;
+    check(control_surfaces_apply_display_cfg(&c) == 0 && s_disp.cfg.scroll_step == 60, "scroll byte 60 taken");
+    // A change mid-scroll restarts the line from its start on the new timeline.
+    g_scroll = 0;
+    page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TITLE, 0, 0, "Under Pressure (Remastered)", "Queen", "", 0, 200000);
+    run_to(CS_TEXT_HOLD_MS + 4 * CS_TEXT_STEP_MS + 10);
+    uint32_t t0 = g_t, at[4];
+    c = s_disp.cfg;
+    c.scroll_step = CS_DCFG_SCROLL_MAX;
+    control_surfaces_apply_display_cfg(&c);
+    int n = step_times(at, 4, t0 + CS_TEXT_HOLD_MS + 2500 + 10);
+    check(n == 3 && at[0] - t0 <= 40 && s_txt_off[1] == 2 && at[1] - t0 >= CS_TEXT_HOLD_MS &&
+              at[1] - t0 <= CS_TEXT_HOLD_MS + 40 && at[2] - at[1] == 2500,
+          "a step change mid-scroll: back to the start, held 2 s, then 2.5 s steps (%d changes, first %u ms after)", n,
+          n ? at[0] - t0 : 0);
+    // A stored blob with a byte out of range loads as the default; one in range loads as stored.
+    g_stored.cfg.scroll_step = 7;
+    cs_display_load_stored();
+    check(s_disp.cfg.scroll_step == 0, "stored scroll byte 7 loads as 0");
+    g_stored.cfg.scroll_step = 120;
+    cs_display_load_stored();
+    check(s_disp.cfg.scroll_step == 120, "stored scroll byte 120 loads as stored");
+    memset(&g_stored, 0, sizeof g_stored);
+}
+
 static void checks(void) {
     const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
     const char *al = "A Night at the Opera (2011 Remaster) longer";
@@ -422,6 +570,8 @@ static void checks(void) {
         run_to(600);
         check(!s_ov_active, "pop %u: an unchanged title does not pop", i);
     }
+    step_checks();
+    trigger_checks();
 }
 
 int main(int argc, char **argv) {

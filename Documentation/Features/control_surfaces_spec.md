@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -125,6 +125,16 @@ nouns with `CS_NDF_DISPLAY`, display pages that show the track on two lines
 `noun_count`. All seven work only in radio builds; elsewhere every field that
 could make them usable reads 0. No structure or stored-config changes;
 `noun_count` reads 94.
+Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
+reserved) is `scroll_step`, the text page scroll time per column in 10 ms
+units, 0 the default 350 ms, else 10-250 (`control_surfaces_display_spec.md`
+s2.2 and "Text pages"). Every build stores and returns it; only radio builds
+have text pages to scroll. Firmware before v24 rejects a non-zero byte there,
+so a host should write it only when caps reads 24 or more. From v24 a noun
+whose `actions` is exactly the TRIGGER bit (DAC_MUTE_TEST, PRESET_RELOAD,
+PRESET_SAVE, and the Bluetooth triggers 81-86 on radio builds) is refused as
+a display page and skipped by CYCLE_ALL; hosts should leave such nouns out of
+their page pickers (`control_surfaces_display_spec.md` s1.3).
 
 Writing style note: this doc avoids em-dashes per project convention.
 

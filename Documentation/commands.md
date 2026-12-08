@@ -1664,7 +1664,7 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 | 0x60 | `AUX_STATE` | G, S | CS slot | 1 | 1 |  | Aux output on or off |
 | 0x61 | `AUX_LEVEL` | G, S | CS slot | 2 | 2 |  | Aux PWM level, 8.8 percent, clamped to 100 |
 | 0x62 | `AUX_ALL` | G | none | 48 | - |  | 16 state bytes then 16 levels; non-aux slots read zero |
-| 0x70 | `DISPLAY_CONFIG` | G, S | none | 12 | 12 | DEFERRED | Display mode, timing, brightness and flags |
+| 0x70 | `DISPLAY_CONFIG` | G, S | none | 12 | 12 | DEFERRED | Display mode, timing, brightness, flags and text scroll step |
 | 0x71 | `DISPLAY_CAPS` | G | none | 4 | - |  | Display page count and model count |
 | 0x72 | `DISPLAY_PAGE` | G, S | CS page | 4 | 4 | DEFERRED | One display page; all zero is empty |
 | 0x73 | `DISPLAY_STATUS` | G | none | 8 | - |  | Link state, shown page, live model and I2C NAK count |
@@ -1858,9 +1858,10 @@ The display is a binding of type 8. Its GPIO 0 is SDA, GPIO 1 is SCL and the ind
 | 6 | u8 | Brightness |
 | 7 | u8 | Flags: bit 0 overlay for any change, bit 1 edits need arming, bits 3:2 label alignment, bits 5:4 value alignment (0 left, 1 centre, 2 right) |
 | 8 | u16 | Edit timeout, 0.1 s |
-| 10 | u8[2] | Reserved, write 0 |
+| 10 | u8 | Text scroll step, 10 ms a column: 0 is the default 350 ms, else 10 to 250 (0.1 to 2.5 s). Other values are refused |
+| 11 | u8 | Reserved, write 0 |
 
-`CS.DISPLAY_CAPS` (4 bytes) is the page count (16), the model count (9) and 2 reserved bytes. `CS.DISPLAY_PAGE` (4 bytes, address = page 0 to 15) is noun, target, index and flags (`0x01` active, `0x02` group, `0x04` large, `0x08` bar). All zero is an empty page.
+`CS.DISPLAY_CAPS` (4 bytes) is the page count (16), the model count (9) and 2 reserved bytes. `CS.DISPLAY_PAGE` (4 bytes, address = page 0 to 15) is noun, target, index and flags (`0x01` active, `0x02` group, `0x04` large, `0x08` bar). All zero is an empty page. A noun whose only action is trigger (it fires a command and has no value) is refused as a page.
 
 `CS.DISPLAY_STATUS` (8 bytes).
 

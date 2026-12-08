@@ -78,18 +78,18 @@ uint8_t cs_text_fold(const char *s, char *out, uint8_t cap) {
     return n;
 }
 
-uint8_t cs_text_scroll_span(uint8_t len, uint8_t w, uint8_t span, uint32_t t_ms) {
-    if (!w || len <= w || !span) return 0;
+uint8_t cs_text_scroll_span(uint8_t len, uint8_t w, uint8_t span, uint32_t step_ms, uint32_t t_ms) {
+    if (!w || len <= w || !span || !step_ms) return 0;
     uint32_t own = (uint32_t)(len - w);
-    t_ms %= CS_TEXT_HOLD_MS + (span - 1u) * CS_TEXT_STEP_MS + CS_TEXT_END_MS;
+    t_ms %= CS_TEXT_HOLD_MS + (span - 1u) * step_ms + CS_TEXT_END_MS;
     if (t_ms < CS_TEXT_HOLD_MS) return 0;
-    uint32_t off = (t_ms - CS_TEXT_HOLD_MS) / CS_TEXT_STEP_MS + 1u;
+    uint32_t off = (t_ms - CS_TEXT_HOLD_MS) / step_ms + 1u;
     if (off > span) off = span;
     return (uint8_t)(off < own ? off : own);
 }
 
 uint8_t cs_text_scroll(uint8_t len, uint8_t w, uint32_t t_ms) {
-    return cs_text_scroll_span(len, w, len > w ? (uint8_t)(len - w) : 0u, t_ms);
+    return cs_text_scroll_span(len, w, len > w ? (uint8_t)(len - w) : 0u, CS_TEXT_STEP_MS, t_ms);
 }
 
 // A field folded and trimmed one character at a time, so comparing two needs no buffer.

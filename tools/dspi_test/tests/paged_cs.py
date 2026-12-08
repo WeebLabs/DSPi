@@ -88,7 +88,8 @@ def pcs_reads_shape(dev, profile, chk):
     cfg = dev.pget("CS.DISPLAY_CONFIG")
     chk.eq(len(cfg), 12, "DISPLAY_CONFIG length")
     chk.ok(cfg[1] < caps[0], f"DISPLAY_CONFIG home page {cfg[1]} below the page count {caps[0]}")
-    chk.eq(cfg[10:], b"\0\0", "DISPLAY_CONFIG reserved")
+    chk.ok(cfg[10] == 0 or 10 <= cfg[10] <= 250, f"DISPLAY_CONFIG scroll step {cfg[10]} is 0 or 10-250")
+    chk.eq(cfg[11], 0, "DISPLAY_CONFIG reserved")
     for p in range(lim["pages"]):
         chk.eq(len(dev.pget("CS.DISPLAY_PAGE", addr=p)), 4, f"DISPLAY_PAGE {p} length")
     ds = dev.pget("CS.DISPLAY_STATUS")
@@ -274,6 +275,7 @@ def pcs_preview_roundtrip_and_save(dev, profile, chk):
 
         cfg = bytearray(snap["display"])
         cfg[6] ^= 1                                   # brightness, one step
+        cfg[10] = 60 if cfg[10] != 60 else 0          # scroll step, 600 ms or the default
         put("CS.DISPLAY_CONFIG", bytes(cfg), 0, 0x50)
         chk.eq(dev.pget("CS.DISPLAY_CONFIG"), bytes(cfg), "DISPLAY_CONFIG round trip")
         chk.eq(dev.pget("CS.DISPLAY_CAPS")[0], lim["pages"], "DISPLAY_CAPS unchanged by a config write")

@@ -712,6 +712,11 @@ static void fmt_fix1(char *out, size_t n, float v) {
     snprintf(out, n, "%s%d.%d", neg ? "-" : "", q / 10, q % 10);
 }
 
+// A noun that only fires a command has no value to show (label over "Off"), so it is never a page.
+static bool disp_trigger_only(const CsNounDesc *nd) {
+    return nd->actions == CS_ACT_BIT(CS_ACT_TRIGGER);
+}
+
 static bool disp_item_readonly(const CsNounDesc *nd) {
     const uint16_t writers = CS_ACT_BIT(CS_ACT_ADJUST) | CS_ACT_BIT(CS_ACT_STEP) |
         CS_ACT_BIT(CS_ACT_INC) | CS_ACT_BIT(CS_ACT_DEC) | CS_ACT_BIT(CS_ACT_SET) |
@@ -1057,7 +1062,8 @@ static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label,
             continue;
         }
         disp_np_line(noun, r, full, sizeof(full));
-        uint8_t off = s_txt_off[r] = cs_text_scroll_span(len, w[r], span, s_ms - s_txt_t0);
+        uint8_t off = s_txt_off[r] = cs_text_scroll_span(len, w[r], span, cs_text_step_ms(s_disp.cfg.scroll_step),
+                                                         s_ms - s_txt_t0);
         uint8_t k = (uint8_t)(len - off < w[r] ? len - off : w[r]);
         memcpy(dst[r], full + off, k);
         dst[r][k] = '\0';
@@ -1066,9 +1072,10 @@ static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label,
 
 // A line's next scroll step is due.
 static bool disp_text_due(void) {
+    uint32_t step = cs_text_step_ms(s_disp.cfg.scroll_step);
     for (uint8_t r = 0; r < 2; r++)
         if (s_txt_len[r] > s_txt_w[r] &&
-            cs_text_scroll_span(s_txt_len[r], s_txt_w[r], s_txt_span, s_ms - s_txt_t0) != s_txt_off[r])
+            cs_text_scroll_span(s_txt_len[r], s_txt_w[r], s_txt_span, step, s_ms - s_txt_t0) != s_txt_off[r])
             return true;
     return false;
 }
@@ -1334,6 +1341,7 @@ static uint8_t disp_validate_page(const CsDisplayPage *p) {
     const CsNounDesc *nd = &cs_noun_table[p->noun];
     if (nd->actions == 0 && !(nd->dflags & CS_NDF_DISPLAY))
         return CS_STATUS_INVALID_NOUN;   // platform-unavailable
+    if (disp_trigger_only(nd)) return CS_STATUS_INVALID_PAGE;
     if (p->flags & CS_DPAGE_GROUP) {
         CsBinding v;
         memset(&v, 0, sizeof(v));
@@ -1362,9 +1370,14 @@ uint8_t control_surfaces_apply_display_cfg(const CsDisplayCfg *c) {
         ((c->flags & CS_DCFG_VALUE_ALIGN) >> CS_DCFG_VALUE_ALIGN_SHIFT)
             > CS_DALIGN_RIGHT)
         return CS_STATUS_INVALID_VALUE;
-    if (c->reserved[0] || c->reserved[1]) return CS_STATUS_INVALID_VALUE;
+    if (c->reserved) return CS_STATUS_INVALID_VALUE;
+    if (c->scroll_step && (c->scroll_step < CS_DCFG_SCROLL_MIN || c->scroll_step > CS_DCFG_SCROLL_MAX))
+        return CS_STATUS_INVALID_VALUE;
     if (c->mode != CS_DMODE_FIXED && c->dwell < 10)
         return CS_STATUS_INVALID_VALUE;
+#ifdef DSPI_RADIO
+    if (c->scroll_step != s_disp.cfg.scroll_step) s_txt_key = 0;   // restart the scroll on the new timeline
+#endif
     s_disp.cfg = *c;
     if (s_disp.cfg.mode == CS_DMODE_FIXED) s_cur_page = s_disp.cfg.home_page;
     s_cycle_at = s_ms + (uint32_t)s_disp.cfg.dwell * 100u;
@@ -1436,13 +1449,26 @@ void cs_display_load_stored(void) {
                          CS_DCFG_LABEL_ALIGN | CS_DCFG_VALUE_ALIGN);
     if (s_disp.cfg.mode != CS_DMODE_FIXED && s_disp.cfg.dwell < 10)
         s_disp.cfg.dwell = 10;
+    if (s_disp.cfg.scroll_step && (s_disp.cfg.scroll_step < CS_DCFG_SCROLL_MIN ||
+                                   s_disp.cfg.scroll_step > CS_DCFG_SCROLL_MAX))
+        s_disp.cfg.scroll_step = 0;
     // Full noun/target validation happens HERE, not in the flash sanitizer
     // (it is platform-dependent): a blob written by a different build must
     // never hand the render or PAGE_VALUE paths an out-of-range index.
+    uint16_t dropped = 0;
     for (uint8_t i = 0; i < CS_MAX_DISPLAY_PAGES; i++) {
         if (!(s_disp.pages[i].flags & CS_DPAGE_ACTIVE)) continue;
-        if (disp_validate_page(&s_disp.pages[i]) != PIN_CONFIG_SUCCESS)
+        if (disp_validate_page(&s_disp.pages[i]) != PIN_CONFIG_SUCCESS) {
             memset(&s_disp.pages[i], 0, sizeof(s_disp.pages[i]));
+            dropped |= (uint16_t)(1u << i);
+        }
+    }
+    // A dropped home page moves to the first page left, or to 0 where attach seeds pages into an empty table.
+    if (dropped & (1u << s_disp.cfg.home_page)) {
+        uint16_t m = cs_display_page_mask();
+        uint8_t h = 0;
+        while (m && !(m & (1u << h))) h++;
+        s_disp.cfg.home_page = h;
     }
     s_cur_page = s_disp.cfg.home_page;
 }
@@ -1600,7 +1626,7 @@ void cs_display_tick(void) {
             for (uint8_t i = 0; i < CS_NOUN_COUNT; i++) {
                 n = (uint8_t)((n + 1) % CS_NOUN_COUNT);
                 const CsNounDesc *nd = &cs_noun_table[n];
-                if (nd->actions == 0 || nd->target_kind != CS_TARGET_NONE) continue;
+                if (nd->actions == 0 || nd->target_kind != CS_TARGET_NONE || disp_trigger_only(nd)) continue;
                 if (n == CS_NOUN_DISPLAY_PAGE || n == CS_NOUN_DISPLAY_EDIT ||
                     n == CS_NOUN_PAGE_VALUE || n == CS_NOUN_MACRO) continue;
                 break;

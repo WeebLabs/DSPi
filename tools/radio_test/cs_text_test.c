@@ -300,7 +300,7 @@ static void span_tests(void) {
                 uint32_t period = span ? CS_TEXT_HOLD_MS + (span - 1u) * CS_TEXT_STEP_MS + CS_TEXT_END_MS : 1u;
                 uint8_t p0 = 0, p1 = 0;
                 for (uint32_t t = 0; t <= period; t += 25) {
-                    uint8_t a = cs_text_scroll_span(l0, w0, span, t), b = cs_text_scroll_span(l1, w1, span, t);
+                    uint8_t a = cs_text_scroll_span(l0, w0, span, CS_TEXT_STEP_MS, t), b = cs_text_scroll_span(l1, w1, span, CS_TEXT_STEP_MS, t);
                     ok &= a <= o0 && b <= o1;
                     if (t < period) {
                         ok &= a >= p0 && a <= p0 + 1u && b >= p1 && b <= p1 + 1u;
@@ -314,16 +314,74 @@ static void span_tests(void) {
                     if (t + 25 > period - CS_TEXT_END_MS && t < period) ok &= a == o0 && b == o1;   // both at their end
                     p0 = a, p1 = b;
                 }
-                ok &= cs_text_scroll_span(l0, w0, span, period) == 0 && cs_text_scroll_span(l1, w1, span, period) == 0;
+                ok &= cs_text_scroll_span(l0, w0, span, CS_TEXT_STEP_MS, period) == 0 && cs_text_scroll_span(l1, w1, span, CS_TEXT_STEP_MS, period) == 0;
                 combos++;
             }
         }
     }
     CHECK(ok, "two rows on one clock: %d width and length pairs in phase, each to its end, back together", combos);
-    CHECK(cs_text_scroll_span(113, 16, 0, 5000) == 0 && cs_text_scroll_span(113, 0, 97, 5000) == 0, "no span or no room");
+    CHECK(cs_text_scroll_span(113, 16, 0, CS_TEXT_STEP_MS, 5000) == 0 &&
+          cs_text_scroll_span(113, 0, 97, CS_TEXT_STEP_MS, 5000) == 0 && cs_text_scroll_span(113, 16, 97, 0, 5000) == 0,
+          "no span, no room or no step");
     // 113 columns through 16: 97 steps, 2 + 96 x 0.35 + 1.5 = 37.1 s round.
     CHECK(cs_text_scroll(113, 16, 2000 + 95 * 350) == 96 && cs_text_scroll(113, 16, 2000 + 96 * 350) == 97 &&
           cs_text_scroll(113, 16, 37099) == 97 && cs_text_scroll(113, 16, 37100) == 0, "113 in 16: a 37.1 s round");
+}
+
+// Reference timeline in 64 bits, for any step.
+static uint8_t ref_scroll(uint8_t len, uint8_t w, uint8_t span, uint32_t step, uint32_t t) {
+    if (!w || len <= w || !span || !step) return 0;
+    uint64_t tt = t % ((uint64_t)CS_TEXT_HOLD_MS + (uint64_t)(span - 1u) * step + CS_TEXT_END_MS);
+    if (tt < CS_TEXT_HOLD_MS) return 0;
+    uint64_t off = (tt - CS_TEXT_HOLD_MS) / step + 1u, own = (uint64_t)(len - w);
+    if (off > span) off = span;
+    return (uint8_t)(off < own ? off : own);
+}
+
+// The step set from the display config (CsDisplayCfg.scroll_step, 10 ms units, 0 the default).
+static void step_tests(void) {
+    CHECK(cs_text_step_ms(0) == CS_TEXT_STEP_MS && cs_text_step_ms(35) == 350 && cs_text_step_ms(10) == 100 &&
+          cs_text_step_ms(60) == 600 && cs_text_step_ms(250) == 2500, "step of the config byte: 0 is 350 ms, else 10 ms units");
+    bool ok = true;
+    for (uint8_t len = 1; len < 120; len++)
+        for (uint8_t w = 1; w <= 21; w++) {
+            uint8_t span = len > w ? (uint8_t)(len - w) : 0u;
+            for (uint32_t t = 0; t < 50000; t += 7)
+                ok &= cs_text_scroll_span(len, w, span, cs_text_step_ms(0), t) == cs_text_scroll(len, w, t) &&
+                      cs_text_scroll_span(len, w, span, 350, t) == ref_scroll(len, w, span, 350, t);
+        }
+    CHECK(ok, "the default step (byte 0) gives the old timeline at every length, width and time");
+    // 20 columns through 16 at each step: held 2 s, a column each step, held 1.5 s at the end, then back.
+    static const uint8_t steps[] = {10, 11, 35, 60, 249, 250};
+    for (unsigned i = 0; i < sizeof steps; i++) {
+        uint32_t st = cs_text_step_ms(steps[i]), period = CS_TEXT_HOLD_MS + 3u * st + CS_TEXT_END_MS;
+        ok = cs_text_scroll_span(20, 16, 4, st, 1999) == 0 && cs_text_scroll_span(20, 16, 4, st, 2000) == 1;
+        for (uint32_t k = 1; k < 4; k++)
+            ok &= cs_text_scroll_span(20, 16, 4, st, 2000 + k * st - 1) == k &&
+                  cs_text_scroll_span(20, 16, 4, st, 2000 + k * st) == k + 1;
+        ok &= cs_text_scroll_span(20, 16, 4, st, period - 1) == 4 && cs_text_scroll_span(20, 16, 4, st, period) == 0 &&
+              cs_text_scroll_span(20, 16, 4, st, period + 2000) == 1;
+        CHECK(ok, "20 in 16 at %u ms a column: a step every %u ms, a %u ms round", st, st, period);
+    }
+    // The slowest step on the longest line: 113 through 16 at 2.5 s, 2 + 96 x 2.5 + 1.5 = 243.5 s round.
+    uint32_t st = cs_text_step_ms(250);
+    CHECK(cs_text_scroll_span(113, 16, 97, st, 2000 + 95 * st) == 96 &&
+          cs_text_scroll_span(113, 16, 97, st, 2000 + 96 * st) == 97 && cs_text_scroll_span(113, 16, 97, st, 243499) == 97 &&
+          cs_text_scroll_span(113, 16, 97, st, 243500) == 0, "113 in 16 at 2.5 s: a 243.5 s round");
+    // Against the 64-bit reference at and past the extremes, to the end of the 32-bit clock.
+    static const uint32_t big[] = {1, 100, 350, 2500, 10000};
+    static const uint8_t lens[][3] = {{113, 16, 97}, {113, 1, 112}, {255, 1, 254}, {120, 12, 108}, {40, 21, 19}};
+    ok = true;
+    uint32_t x = 12345;
+    for (unsigned b = 0; b < sizeof big / sizeof big[0]; b++)
+        for (unsigned l = 0; l < sizeof lens / sizeof lens[0]; l++)
+            for (int r = 0; r < 20000; r++) {
+                x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+                uint32_t t = r < 3 ? UINT32_MAX - (uint32_t)r : x;
+                uint8_t o = cs_text_scroll_span(lens[l][0], lens[l][1], lens[l][2], big[b], t);
+                ok &= o == ref_scroll(lens[l][0], lens[l][1], lens[l][2], big[b], t) && o + lens[l][1] <= lens[l][0];
+            }
+    CHECK(ok, "steps of 1 ms to 10 s, lines to 255 columns, any 32-bit time: as the 64-bit reference, never past the end");
 }
 
 static void prog_is(uint32_t pos, uint32_t len, uint8_t w, bool tight, const char *want, int line) {
@@ -379,6 +437,7 @@ int main(int argc, char **argv) {
     join_fuzz(argc > 1 ? atoi(argv[1]) : 200000);
     scroll_tests();
     span_tests();
+    step_tests();
     progress_tests();
     return test_summary("cs_text_test");
 }

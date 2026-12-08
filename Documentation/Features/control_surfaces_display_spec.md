@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -68,6 +68,16 @@ flags}`. Flags: bit0 = ACTIVE (all-zero record = empty slot), bit1 = GROUP
 value pixel-doubled on graphic OLEDs; ignored on character modules), bit3 =
 BAR (draw a level bar for the value; continuous nouns only, rejected with
 `CS_STATUS_INVALID_PAGE` on bools and enums, see s5.2).
+
+A noun whose action mask is exactly TRIGGER (it fires a command and has no
+value, so a page would show its label over `Off`) is refused as a page with
+`CS_STATUS_INVALID_PAGE` (caps v24). The rule reads the mask, so it follows
+the platform: today it covers DAC_MUTE_TEST (26), PRESET_RELOAD (48) and
+PRESET_SAVE (79) on every build, and the Bluetooth transport triggers 81-86
+on radio builds (elsewhere their mask is 0, already refused as
+`CS_STATUS_INVALID_NOUN`). A trigger noun with any other action, such as CLIP
+(8, TRIGGER plus IND_EQUALS), stays a valid page. Hosts should hide
+trigger-only nouns from their page pickers from caps v24.
 Rendering is generic: the label line is the item's name, the value line its
 value formatted by unit (dB, Hz, percent, ms, on/off, enum name). Labels
 come from a flash string table per noun; targeted pages prefix the channel
@@ -102,7 +112,8 @@ persists the seeded state with it.
 active pages at `dwell`), 2 = CYCLE_ALL (rotate the untargeted,
 platform-available nouns at `dwell`, no page table needed; MACRO and the
 three display nouns are skipped, as are the text nouns (their action mask is
-0, s5.3), and a rotation always renders in the small font).
+0, s5.3) and the trigger-only nouns (s1.3), and a rotation always renders in
+the small font).
 
 The overlay is orthogonal to mode and enabled by default: when a monitored
 item changes, its page is shown for `overlay_hold`, then the home content
@@ -114,7 +125,9 @@ returns. An overlay always renders its value LARGE on graphic models.
   grouped}`; the overlay shows the matching configured page, or a synthesized
   generic page when the adjusted item has none and `CS_DCFG_OVERLAY_ANY` is
   set. A knob always gives feedback, even for items the user never
-  configured. MACRO, DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE never pop as
+  configured. A trigger-only noun can have no configured page, so its press
+  pops only through `CS_DCFG_OVERLAY_ANY`, as before: the synthesized page
+  shows its label over `Off` (for example `Save` / `Off`) for the hold. MACRO, DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE never pop as
   themselves; a PAGE_VALUE edit pops the item it resolved to, because that
   dispatch goes through the ordinary op path.
 - **Host-side changes**: a compare-poll every 128 ticks (~8 Hz) over the
@@ -186,7 +199,8 @@ rejected with `CS_STATUS_DISPLAY_IN_USE`.
 | 6 | 1 | `brightness` | 0-255; OLED contrast, applied by the init script (0 = the driver default) |
 | 7 | 1 | `flags` | bit0 = overlay includes unconfigured dispatches; bit1 = PAGE_VALUE gated behind edit mode (steps navigate while unarmed); bits 3:2 = label alignment, bits 5:4 = value alignment (0 left, 1 centre, 2 right; 3 reserved and rejected) |
 | 8 | 2 | `edit_timeout` | edit-mode inactivity auto-disarm, 0.1 s units (0 = manual only) |
-| 10 | 2 | `reserved` | write 0 |
+| 10 | 1 | `scroll_step` | text page scroll, 10 ms a column (s5.3): 0 = the default 350 ms, else 10-250 (0.1-2.5 s); 1-9 and 251-255 are rejected. Caps v24 |
+| 11 | 1 | `reserved` | write 0 |
 
 Brightness reaches the panel through the init script, so a change takes
 effect on the next attach or after an I2C fault re-init; character modules
@@ -353,7 +367,7 @@ carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
 ### 5.3 Text pages (caps v24)
-*Last updated: 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
+*Last updated: 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
 
 A text noun (`CS_KIND_TEXT`) has no value, only text. The only ones are
 `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), one field of what the
@@ -439,7 +453,10 @@ of the noun label, so the panel shows two lines of track:
 **Scroll.** Text wider than its line scrolls left one column per step:
 the start is held 2 s, each step lasts 350 ms, the end is held 1.5 s, then
 the text jumps back to its start. The same timeline serves every text line,
-the long joined ones included. The width is the line's columns (12 for a
+the long joined ones included. The step is the display config's
+`scroll_step` (s2.2), 0.1 s to 2.5 s a column in 10 ms units, with 0 meaning
+the 350 ms default; the two holds stay fixed. A config that changes the step
+restarts the scroll from the start on the new timeline. The width is the line's columns (12 for a
 LARGE value on a graphic panel) less the edit marker room, so arming edit
 does not make scrolled text collide with a marker. The scroll restarts from
 the start whenever the text changes, the page or window width changes, or the
@@ -473,6 +490,17 @@ A two-line page that steps both lines at once rewrites both:
 On 92 the label line steps alone (6.3-7.7 ms on the LCDs, about 8.5 ms on a
 graphic panel) and the times add one value rewrite a second.
 
+At the fastest step the host may set, 100 ms, the same rows take a larger
+share. Two 20-column LCD rows (2 x 86 B x 9 bits at 100 kHz) are about
+15.5 ms, 16 % of the step; at 100 kHz the bus, not the ring, is the limit
+(about 11 B leave a millisecond against 16 words queued a tick). The LARGE
+93 page on a graphic panel is three page rows of about 135 words drained 16
+a tick, about 26 ms or 26 %. In the second the 92 times change as well, one
+more value rewrite (about 17 ms graphic, 7.7 ms LCD) lands in the same
+100 ms, so the worst case is about 43 % busy and the ring is empty well
+before the next step is due. Steps stay evenly spaced, nothing starves, and
+100 ms stays the floor on every model.
+
 So a step leaves the bus idle about 92 % of the time even in the worst case
 and every other row change still lands on time. A step never tears: the render that applies it
 starts only when the previous row has gone out whole, and the step is due
@@ -482,10 +510,13 @@ tick, so one forced render covers both, and the second row goes out right
 after the first while no render may start (a render waits for the row in
 flight and only refreshes a row still queued), so neither tears nor starves.
 
-The step stays at 350 ms and the end still jumps back rather than wrapping.
-Faster would fit the bus (even 100 ms is about a quarter of it on the worst
-panel), but an HD44780's twisted-nematic glass takes a few hundred ms to
-settle, longer when cold, so faster steps smear rather than read faster. A
+The default step is 350 ms and the end still jumps back rather than
+wrapping. Faster fits the bus (above), but an HD44780's twisted-nematic glass
+takes a few hundred ms to settle, longer when cold, so steps much under
+300 ms smear on a character LCD rather than read faster; OLEDs follow at any
+allowed step. The owner found 350 ms a little fast on character LCDs, hence
+the setting: slower steps only lengthen the round (113 columns on 16 at 2.5 s
+a column is a 243.5 s round, well inside the timeline's 32-bit arithmetic). A
 wrap with a gap would shorten nothing that matters here: the longest line is
 113 columns, a 37 s round on 16 columns (2 + 96 x 0.35 + 1.5 s), against a
 track of several minutes, the title is at the start where the round begins,
@@ -545,7 +576,9 @@ The two-line pages (2026-12-08) add the join and the shared clock: about
 offset, and the shared span); the line buffer grows to 114 B and lives in its
 own out-of-line frame so it never adds to the render's formatting stack (the
 measured frame sizes are in `current_architecture.md`). Plain builds add only
-the two noun rows and labels.
+the two noun rows and labels. The scroll step setting adds no RAM; plain
+builds carry only its range check at apply and load (a few dozen bytes of
+flash).
 
 **Host harness.** `tools/radio_test/cs_display_harness.c` builds the real
 `control_surfaces_display.c` on the host against an emulated panel (HD44780
@@ -613,7 +646,16 @@ shows nothing until configured: the display feature is idle and page seeding
 migration. `dir_sanitize_cs_display()` resets the whole blob on an
 implausible version or dirty reserved bytes, clamps `mode` and `home_page`,
 and clears any page carrying unknown flag bits; noun validity is
-platform-dependent and checked at apply/render time. The display binding
+platform-dependent and checked at apply/render time. `CsDisplayCfg.scroll_step`
+needs no version bump: older firmware only ever stored 0 there (its apply
+rejected a non-zero byte), which is the default. Loading a stored step outside
+0 or 10-250 sets it to 0. A stored page that fails validation at load (a
+page saved before trigger-only nouns were refused, or a noun this build lacks)
+is cleared alone; the rest of the config and the other pages stay. If it was
+the home page, `home_page` moves to the first page left, or to 0 when none is
+left (attach then seeds the default pages there, s1.3), so the display never
+comes up blank. The directory copy keeps the old page until the next
+`CS.SAVE` writes the live set. The display binding
 itself lives in the ordinary binding table as today, and `preset_set_cs_all`
 persists the blob in the same single directory write as bindings, names, IR
 commands, groups and macros.
@@ -632,9 +674,11 @@ commands, groups and macros.
 Display binding: model 1..8, address 0 or 0x08-0x77, SDA even / SCL odd on
 the same free I2C instance, one display per device, all other binding fields
 0. Config: mode 0-2, `home_page` < 16, `dwell` >= 10 when a cycle mode is
-set, no unknown flag bits, reserved bytes 0.
+set, no unknown flag bits, `scroll_step` 0 or 10-250, `reserved` (byte 11)
+0. Every failure is `CS_STATUS_INVALID_VALUE` and leaves the config unchanged.
 Page: ACTIVE implies the noun exists on this platform (non-empty action
-mask, or `CS_NDF_DISPLAY` in its `dflags` for the text nouns of s5.3); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns
+mask, or `CS_NDF_DISPLAY` in its `dflags` for the text nouns of s5.3) and
+its mask is not TRIGGER alone (`CS_STATUS_INVALID_PAGE`, s1.3); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns
 (`CS_STATUS_INVALID_PAGE`); a non-ACTIVE record must be all-zero;
 target/index/group rules identical to bindings, and GROUP pages follow group
 edits exactly as grouped bindings do (a page whose group empties renders

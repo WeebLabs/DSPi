@@ -6547,7 +6547,7 @@ groups and macros load before bindings, since bindings validate against
 groups.
 
 ### I2C display component (caps v10-v13, `CS.DISPLAY_*`)
-*Last updated: 2026-12-08 (two-line now playing pages 92 and 93 on one scroll clock). Previously 2026-12-08 (the `BT_PROGRESS` page shows elapsed and total times). Previously 2026-12-08 (text pages for the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (control plumbing on `CS.DISPLAY_*`; the caps bytes moved to `CS.DISPLAY_CAPS`). Previously 2026-09-05 (CS_DPAGE_BAR added to the directory sanitize mask, so saved level-bar pages survive a boot; 2026-08-24: alignment-aware edit marker placement; caps v13: level bars; caps v11: per-line alignment, edit markers)*
+*Last updated: 2026-12-08 (trigger-only nouns refused as pages, see "Trigger-only nouns" below). Previously 2026-12-08 (text scroll step set by `CsDisplayCfg.scroll_step`, byte 10). Previously 2026-12-08 (two-line now playing pages 92 and 93 on one scroll clock). Previously 2026-12-08 (the `BT_PROGRESS` page shows elapsed and total times). Previously 2026-12-08 (text pages for the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (control plumbing on `CS.DISPLAY_*`; the caps bytes moved to `CS.DISPLAY_CAPS`). Previously 2026-09-05 (CS_DPAGE_BAR added to the directory sanitize mask, so saved level-bar pages survive a boot; 2026-08-24: alignment-aware edit marker placement; caps v13: level bars; caps v11: per-line alignment, edit markers)*
 
 Wire detail (every struct, status code, model table and command payload) is in
 `Documentation/Features/control_surfaces_display_spec.md`; this subsection
@@ -6697,7 +6697,7 @@ one 4-byte record, and `CS.DISPLAY_STATUS` returns the 8-byte `CsDisplayStatus`
 count). At boot the display blob loads before the bindings, so a stored
 display binding's attach sees its stored pages and does not re-seed.
 
-**Text pages (2026-12-08, caps v24, radio builds).** *Last updated: 2026-12-08 (two-line pages 92 and 93, one scroll clock for two lines, the pop's preference, stack and RAM). Previously 2026-12-08 (the progress page). Previously 2026-12-08 (new)*
+**Text pages (2026-12-08, caps v24, radio builds).** *Last updated: 2026-12-08 (the scroll step from the display config, see "Scroll step" below). Previously 2026-12-08 (two-line pages 92 and 93, one scroll clock for two lines, the pop's preference, stack and RAM). Previously 2026-12-08 (the progress page). Previously 2026-12-08 (new)*
 The Bluetooth now playing nouns 87 to 89 are the first text nouns
 (`CS_KIND_TEXT`): no value, and a page is their only use (`CS_NDF_DISPLAY`
 lets `disp_validate_page()` accept a noun whose action mask is 0). The
@@ -6706,8 +6706,8 @@ window of it chosen by `cs_text_scroll()`, both in the SDK-free
 `control_surfaces_text.c` (radio builds only, tables in flash). The scroll
 clock is a few statics keyed on noun, text change count and window width, so
 a text change, a width change or the text leaving the screen restarts it.
-The tick sets `s_render_now` when a step falls due, so steps keep the 350 ms
-pace rather than the 32-tick decimation, and a render still starts only with
+The tick sets `s_render_now` when a step falls due, so steps keep the
+configured pace (350 ms by default) rather than the 32-tick decimation, and a render still starts only with
 no row in flight, so a step never tears. A changed title pops the configured
 `BT_TITLE` page through `disp_pop()` from the 128-tick poll, never while edit
 is armed. Everything runs in the main-loop tick; nothing is in the audio path
@@ -6753,6 +6753,69 @@ the render's `snprintf()` calls. On RP2040 radio `cs_display_tick()` is 256 B
 `cs_text_join()` 72 B and `fold_trim()` 56 B: 584 B for the deepest text path,
 against about 570 B for the `snprintf()` path below the same tick, which was
 the deepest before at about 610 B, so the main-loop worst case does not grow.
+
+*Scroll step (2026-12-08, caps v24, all builds store it; last updated 2026-12-08).*
+Byte 10 of `CsDisplayCfg`, formerly `reserved[0]`, is `scroll_step`: the time
+per column in 10 ms units, 0 meaning the 350 ms default, valid 0 and 10-250
+(`CS_DCFG_SCROLL_MIN` / `_MAX`, 0.1-2.5 s). Byte 11 stays `reserved`. No size,
+directory or `CS_DISPLAY_CONFIG_VERSION` change: older firmware's apply
+rejected a non-zero byte there, so every stored config and every host that
+writes zeros keeps the old timeline. Validation follows the other config
+fields: `control_surfaces_apply_display_cfg()` rejects 1-9, 251-255 or a
+non-zero byte 11 with `CS_STATUS_INVALID_VALUE` (config unchanged), and
+`cs_display_load_stored()` sets an out-of-range stored step to 0 as it clamps
+`dwell`. `dir_sanitize_cs_display()` is unchanged; its reserved check covers
+the blob header, not the config. The byte travels with the rest of the 12 B
+everywhere `CsDisplayCfg` goes (the `CS.DISPLAY_CONFIG` GET/SET preview,
+`CS.SAVE` in the 80 B blob, `CS.REVERT` and boot through the load); bulk
+params do not carry the display config.
+
+On radio builds the step is a parameter of `cs_text_scroll_span()`
+(`step_ms`, from `cs_text_step_ms()` in `control_surfaces_text.h`); the holds
+(2 s start, 1.5 s end) stay constants and `cs_text_scroll()` keeps the
+default for its callers in the host tests. At the slowest step the longest
+round is 2 + 96 x 2.5 + 1.5 = 243.5 s for 113 columns on 16, and the
+arithmetic is 32-bit safe to a 10 s step on 255 columns. An apply that
+changes the step clears `s_txt_key`, so a scrolling line restarts from its
+start on the new timeline instead of jumping to the offset the new step gives
+for the elapsed time. The bus arithmetic at 100 ms is in the display spec s5.3:
+worst case about 43 % busy, so 100 ms stays the floor on every model.
+
+Memory (2026-12-08, all five builds, clean): RAM unchanged everywhere (free
+RAM 96,204 / 154,144 / 66,276 / 130,400 / 56,472 B for RP2040, RP2350,
+RP2040 radio, RP2350 radio and RP2040 radio bench; `.data` still ends at
+0x2001bfe0 on RP2040 radio). Flash +32 B (RP2040), +24 B (RP2350), +168 B
+(RP2040 radio), +104 B (RP2350 radio), +168 B (RP2040 radio bench). Plain
+builds carry only the range checks. Stack on RP2040 radio: the fifth argument
+adds 8 B to `cs_display_tick()` (264 B) and to `disp_text_lines()` (208 B), so
+the deepest text path is about 600 B, still under the 610 B the main loop
+reached before the two-line pages.
+
+*Trigger-only nouns (2026-12-08, caps v24, all builds; last updated 2026-12-08).*
+A noun whose action mask is exactly `CS_ACT_BIT(CS_ACT_TRIGGER)` fires a
+command and has no value, so `disp_trigger_only()` keeps it off the display:
+`disp_validate_page()` refuses it with `CS_STATUS_INVALID_PAGE` (the status
+the DISPLAY_PAGE / DISPLAY_EDIT / PAGE_VALUE refusal uses), and the CYCLE_ALL
+rotation skips it. The rule reads the mask, so it follows the build: DAC_MUTE_TEST
+(26), PRESET_RELOAD (48) and PRESET_SAVE (79) everywhere, the Bluetooth
+triggers 81-86 on radio builds (plain builds already refuse those as
+platform-unavailable). CLIP (8) also takes IND_EQUALS and stays a page.
+`cs_display_load_stored()` already cleared a stored page that fails
+validation; it now also moves a cleared home page to the first page left
+(or to 0 when none is left, where attach seeds the defaults), so a display
+whose home page was a trigger never comes up on the board name alone. The
+rest of the config is untouched, and the directory copy keeps the old page
+until the next `CS.SAVE`. The overlay is unchanged: with
+`CS_DCFG_OVERLAY_ANY` a trigger press still pops a synthesized page (label
+over `Off`); without it a trigger now never pops, since no page for it can
+exist. `CS_NOUN_DISPLAY_PAGE` steps through configured pages only, so it
+needs no change.
+
+Memory (2026-12-08, all five builds, clean, cumulative with the scroll step
+above): RAM unchanged; flash +104 B (RP2040), +112 B (RP2350), +104 B
+(RP2040 radio), +112 B (RP2350 radio), +104 B (RP2040 radio bench) for this
+change, so the two together are +136 / +136 / +272 / +216 / +272 B. The
+main-loop stack frames are unchanged.
 
 ### Auxiliary outputs (caps v18, `CS.AUX_*`)
 *Last updated: 2026-11-16 (runtime SETs on `CS.AUX_STATE` / `CS.AUX_LEVEL`, refusals as `VcResult` codes, `CS.AUX_ALL`). Previously 2026-09-07 (reworked as binding-slot components: CS_TYPE_AUX_OUT 9 / CS_TYPE_AUX_PWM 10, nouns 68-69 target the slot, 8.8 level, commands 0x04-0x07, directory V21; caps v17's pinless table never shipped)*
@@ -7083,7 +7146,7 @@ The per-command storage is one `uint32_t` per command built into the image, inde
 - **wIndex page test.** `tools/windex_page_test.py` checks that a host stack delivers the page byte intact. It sends refused requests to several pages and reads them back through `SYS.LAST_RESULT`. Procedure in `Documentation/Features/windex_page_test.md`.
 
 ## Vendor Command Reference
-*Last updated: 2026-12-08 (`RADIO.BT_NOW_PLAYING` byte 3 bits 16 and 32, position event registered or refused, length unchanged; an `INPUT.SOURCE` SET of the active input now queues a no-op that replaces a pending switch; no new command). Previously 2026-12-08 (`RADIO.BT_NOW_PLAYING` 0x57, GET 164 B, radio builds only: the phone's track title, artist, album and play status; `RADIO.BT_REMOTE` byte 0 bit 2 now follows the phone's play status when it reports one, length unchanged; 306 in the registry). Previously 2026-12-08 (`RADIO.BT_REMOTE` 0x56, radio builds only: AVRCP transport commands to the phone and the delay report state; `RADIO.BT_AUDIO_STATUS` byte 16 carries delay reporting flags in its high nibble, lengths unchanged; 305 in the registry). Previously 2026-12-08 (`RADIO.BT_AUDIO_STATUS` byte 17 carries AVRCP flags in its high bits and last error 9 is `BT_HE_AVRCP`; lengths unchanged, no new command). Previously 2026-12-08 (`RADIO.BT_CONFIG` bit 8, auto switch; lengths unchanged, no new command). Previously 2026-12-07 (`RADIO.PRESENCE` 0x14, radio builds only: the boot presence probe's verdict and readings; with no radio fitted every RADIO SET is `VC_ERR_UNSUPPORTED`; 304 in the registry). Previously 2026-12-07 (`RADIO.TELEMETRY` 0x47, radio builds only: telemetry push subscription; 303 in the registry). Previously 2026-12-06 (`VC_F_WIRED_ONLY` dropped from `OUTPUT.PIN`, `PIN_R`, `ADAT_TX_PIN` and `DAC_MUTE_CONFIG`; no new command). Previously 2026-12-06 (`RADIO.CTRL_HOLDER` 0x46, radio builds only; `RADIO.CTRL_CONFIG` open-mode bit; 302 in the registry). Previously 2026-12-06 (`RADIO.WIFI_FORGET` scope 2, Bluetooth pairings only; no new command). Previously 2026-12-06 (bench `DIAG.BT_HEADROOM` 0x80, `DSPI_RADIO_BENCH` builds only; 301 in the registry). Previously 2026-12-05 (bench `DIAG.BT_PROF` 0x7F, `DSPI_BT_PROF` builds only; 300 in the registry). Previously 2026-12-04 (`RADIO.BT_AUDIO_STATUS` 256 B; bench `DIAG.BT_INJECT` modes 3 and 4; bench `DIAG.RADIO_PATH_PROF` 56 B with the `btc_mode` read-back and an optional `btc_mode` write). Previously 2026-12-04 (`RADIO.BT_AUDIO_STATUS` 236 B; bench `DIAG.BT_INJECT`; 299 in the registry). Previously 2026-12-04 (bench `DIAG.USB_EP0_STATE`; 298 in the registry). Previously 2026-12-04 (Bluetooth audio: `RADIO.BT_AUDIO_STATUS`, `RADIO.BT_CONFIG`, bench `DIAG.RADIO_SBC_BENCH`; 297 in the registry). Previously 2026-12-04 (AirPlay stage 5: `RADIO.AIRPLAY_STREAM`, bench `DIAG.RADIO_PATH_PROF` 52 B; 294 in the registry). Previously 2026-12-04 (AirPlay stage 4: `RADIO.AIRPLAY_CONFIG`, `RADIO.AIRPLAY_STATUS` and bench `DIAG.RADIO_PATH_PROF`; 293 in the registry). Previously 2026-12-04 (AirPlay stages 2 and 3: bench `DIAG.RADIO_BIG_STATUS` and `DIAG.RADIO_RSA_BENCH`; 290 in the registry). Previously 2026-12-04 (AirPlay stage 1: bench `DIAG.RADIO_TCP_STATUS`; 288 in the registry). Previously 2026-12-03 (Phase 5: `RADIO.MDNS_STATUS`; 19 `RADIO` commands, 287 in the registry). Previously 2026-12-03 (Phase 4: `RADIO.CTRL_CONFIG`, `CTRL_TOKEN`, `CTRL_STATUS`, flag `VC_F_WIRED_ONLY`; 18 `RADIO` and 28 `DIAG` commands, 286 in the registry). Previously 2026-12-03 (page map: `RADIO.NET_STATUS` and bench `DIAG.RADIO_NET_RENEW`, 15 `RADIO` and 26 `DIAG` commands). Previously 2026-12-03 (page map: bench `DIAG.RADIO_POLL_PEAKS`, 25 `DIAG` commands in the registry). Previously 2026-12-03 (page map: `RADIO` Wi-Fi scan commands, radio builds only). Previously 2026-12-03 (page map: Phase 2 Wi-Fi commands and bench USB health, radio builds only). Previously 2026-12-03 (page map: `RADIO.BT_STATUS` and `DIAG.BT_SNOOP_READ`, radio builds only). Previously 2026-12-03 (page map: `RADIO` page 0x0D and two `DIAG` radio bench commands, radio builds only). Previously 2026-12-02 (page map: OUTPUT 12 / 16 commands with the PWM commands; totals 209 / 240). Previously 2026-12-02 (page map: SYS revision 2, 19 commands). Previously 2026-11-16 (phase 5: the 1.1.6 opcode table is replaced by the page map; the per-command reference is generated into `Documentation/commands.md`). Previously 2026-11-16 (marked as the 1.1.6 opcode space); 2026-11-16 (`REQ_GET_STATUS` loop-profiler selectors removed); 2026-11-05 (`REQ_GET_STATUS` wValue 32-33: S/PDIF measured rate, VCXO trim); 2026-11-01 (0x56/0x57 board name); 2026-10-31 (0x54/0x55 input source names replace the retired legacy channel gain/mute; 0x56/0x57 unassigned); 2026-10-23 (0x03 `REQ_OUTPUT_LATENCY`, one opcode for both directions; `REQ_GET_STATUS` wValue 26-28 ring health readouts); 2026-10-02 (0xC4 `SET_MCK_ENABLE` now rejects an enable onto a claimed pin with PIN_IN_USE); 2026-09-22 (0x52 also saves the output limiter settings device-wide; output limiter: 0x81 `REQ_LIMITER`, one opcode for both directions; 2026-09-20: tube preamp: parameter indices now 0-13; the 0x81 saturation meter is removed and 0x81 is unallocated again; 2026-09-18: tube preamp: indexed 0x3E/0x3F; 2026-09-12: RTA V3 bass capability and 82-byte band frames; 2026-09-07: Control Surfaces auxiliary outputs are now 0x04-0x07 slot-indexed with an 8.8 level; 0x02 and 0x03 removed; spectrum analyser V2 bank/fast-only bins, 0x08-0x0F; 2026-09-04: subharmonic synthesizer widened to 0x10-0x1F, 0x2C-0x2F and 0xA9-0xAE; 2026-09-02: subharmonic synthesizer 0x10-0x1A; REQ_GET_BUILD_INFO 0x80 added 2026-09-01: 64-byte git/date build stamp)*
+*Last updated: 2026-12-08 (`CS.DISPLAY_PAGE` refuses a trigger-only noun with `CS_STATUS_INVALID_PAGE`; `CS.DISPLAY_CONFIG` byte 10 is the text scroll step, 10 ms units, 0 the default 350 ms, length unchanged). Previously 2026-12-08 (`RADIO.BT_NOW_PLAYING` byte 3 bits 16 and 32, position event registered or refused, length unchanged; an `INPUT.SOURCE` SET of the active input now queues a no-op that replaces a pending switch; no new command). Previously 2026-12-08 (`RADIO.BT_NOW_PLAYING` 0x57, GET 164 B, radio builds only: the phone's track title, artist, album and play status; `RADIO.BT_REMOTE` byte 0 bit 2 now follows the phone's play status when it reports one, length unchanged; 306 in the registry). Previously 2026-12-08 (`RADIO.BT_REMOTE` 0x56, radio builds only: AVRCP transport commands to the phone and the delay report state; `RADIO.BT_AUDIO_STATUS` byte 16 carries delay reporting flags in its high nibble, lengths unchanged; 305 in the registry). Previously 2026-12-08 (`RADIO.BT_AUDIO_STATUS` byte 17 carries AVRCP flags in its high bits and last error 9 is `BT_HE_AVRCP`; lengths unchanged, no new command). Previously 2026-12-08 (`RADIO.BT_CONFIG` bit 8, auto switch; lengths unchanged, no new command). Previously 2026-12-07 (`RADIO.PRESENCE` 0x14, radio builds only: the boot presence probe's verdict and readings; with no radio fitted every RADIO SET is `VC_ERR_UNSUPPORTED`; 304 in the registry). Previously 2026-12-07 (`RADIO.TELEMETRY` 0x47, radio builds only: telemetry push subscription; 303 in the registry). Previously 2026-12-06 (`VC_F_WIRED_ONLY` dropped from `OUTPUT.PIN`, `PIN_R`, `ADAT_TX_PIN` and `DAC_MUTE_CONFIG`; no new command). Previously 2026-12-06 (`RADIO.CTRL_HOLDER` 0x46, radio builds only; `RADIO.CTRL_CONFIG` open-mode bit; 302 in the registry). Previously 2026-12-06 (`RADIO.WIFI_FORGET` scope 2, Bluetooth pairings only; no new command). Previously 2026-12-06 (bench `DIAG.BT_HEADROOM` 0x80, `DSPI_RADIO_BENCH` builds only; 301 in the registry). Previously 2026-12-05 (bench `DIAG.BT_PROF` 0x7F, `DSPI_BT_PROF` builds only; 300 in the registry). Previously 2026-12-04 (`RADIO.BT_AUDIO_STATUS` 256 B; bench `DIAG.BT_INJECT` modes 3 and 4; bench `DIAG.RADIO_PATH_PROF` 56 B with the `btc_mode` read-back and an optional `btc_mode` write). Previously 2026-12-04 (`RADIO.BT_AUDIO_STATUS` 236 B; bench `DIAG.BT_INJECT`; 299 in the registry). Previously 2026-12-04 (bench `DIAG.USB_EP0_STATE`; 298 in the registry). Previously 2026-12-04 (Bluetooth audio: `RADIO.BT_AUDIO_STATUS`, `RADIO.BT_CONFIG`, bench `DIAG.RADIO_SBC_BENCH`; 297 in the registry). Previously 2026-12-04 (AirPlay stage 5: `RADIO.AIRPLAY_STREAM`, bench `DIAG.RADIO_PATH_PROF` 52 B; 294 in the registry). Previously 2026-12-04 (AirPlay stage 4: `RADIO.AIRPLAY_CONFIG`, `RADIO.AIRPLAY_STATUS` and bench `DIAG.RADIO_PATH_PROF`; 293 in the registry). Previously 2026-12-04 (AirPlay stages 2 and 3: bench `DIAG.RADIO_BIG_STATUS` and `DIAG.RADIO_RSA_BENCH`; 290 in the registry). Previously 2026-12-04 (AirPlay stage 1: bench `DIAG.RADIO_TCP_STATUS`; 288 in the registry). Previously 2026-12-03 (Phase 5: `RADIO.MDNS_STATUS`; 19 `RADIO` commands, 287 in the registry). Previously 2026-12-03 (Phase 4: `RADIO.CTRL_CONFIG`, `CTRL_TOKEN`, `CTRL_STATUS`, flag `VC_F_WIRED_ONLY`; 18 `RADIO` and 28 `DIAG` commands, 286 in the registry). Previously 2026-12-03 (page map: `RADIO.NET_STATUS` and bench `DIAG.RADIO_NET_RENEW`, 15 `RADIO` and 26 `DIAG` commands). Previously 2026-12-03 (page map: bench `DIAG.RADIO_POLL_PEAKS`, 25 `DIAG` commands in the registry). Previously 2026-12-03 (page map: `RADIO` Wi-Fi scan commands, radio builds only). Previously 2026-12-03 (page map: Phase 2 Wi-Fi commands and bench USB health, radio builds only). Previously 2026-12-03 (page map: `RADIO.BT_STATUS` and `DIAG.BT_SNOOP_READ`, radio builds only). Previously 2026-12-03 (page map: `RADIO` page 0x0D and two `DIAG` radio bench commands, radio builds only). Previously 2026-12-02 (page map: OUTPUT 12 / 16 commands with the PWM commands; totals 209 / 240). Previously 2026-12-02 (page map: SYS revision 2, 19 commands). Previously 2026-11-16 (phase 5: the 1.1.6 opcode table is replaced by the page map; the per-command reference is generated into `Documentation/commands.md`). Previously 2026-11-16 (marked as the 1.1.6 opcode space); 2026-11-16 (`REQ_GET_STATUS` loop-profiler selectors removed); 2026-11-05 (`REQ_GET_STATUS` wValue 32-33: S/PDIF measured rate, VCXO trim); 2026-11-01 (0x56/0x57 board name); 2026-10-31 (0x54/0x55 input source names replace the retired legacy channel gain/mute; 0x56/0x57 unassigned); 2026-10-23 (0x03 `REQ_OUTPUT_LATENCY`, one opcode for both directions; `REQ_GET_STATUS` wValue 26-28 ring health readouts); 2026-10-02 (0xC4 `SET_MCK_ENABLE` now rejects an enable onto a claimed pin with PIN_IN_USE); 2026-09-22 (0x52 also saves the output limiter settings device-wide; output limiter: 0x81 `REQ_LIMITER`, one opcode for both directions; 2026-09-20: tube preamp: parameter indices now 0-13; the 0x81 saturation meter is removed and 0x81 is unallocated again; 2026-09-18: tube preamp: indexed 0x3E/0x3F; 2026-09-12: RTA V3 bass capability and 82-byte band frames; 2026-09-07: Control Surfaces auxiliary outputs are now 0x04-0x07 slot-indexed with an 8.8 level; 0x02 and 0x03 removed; spectrum analyser V2 bank/fast-only bins, 0x08-0x0F; 2026-09-04: subharmonic synthesizer widened to 0x10-0x1F, 0x2C-0x2F and 0xA9-0xAE; 2026-09-02: subharmonic synthesizer 0x10-0x1A; REQ_GET_BUILD_INFO 0x80 added 2026-09-01: 64-byte git/date build stamp)*
 
 This section is the map of the command space. The per-command reference (number, directions, address, sizes, flags, doc line for every command) is `Documentation/commands.md`, whose tables are generated from `firmware/DSPi/vendor/pages/*.def`. The same data is machine-readable in `Documentation/protocol/dspi_commands.json`. Neither is edited by hand. `Documentation/protocol/legacy_map.json` maps every 1.1.6 opcode to its 1.1.7 command.
 

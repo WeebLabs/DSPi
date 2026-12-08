@@ -123,7 +123,9 @@
  * Caps v24 appends Bluetooth now playing (87-93): three CS_KIND_TEXT nouns
  * for display pages, a read-only bool, the track progress (percent) and two
  * two-line CS_KIND_TEXT pages (92, 93, added before v24 shipped, so no bump).
- * Radio builds only.
+ * Radio builds only.  Also in v24: CsDisplayCfg byte 10 becomes scroll_step,
+ * the text scroll time per column (0 = the old 350 ms), stored on every build,
+ * and a noun whose action mask is TRIGGER alone is refused as a display page.
  *
  * See Documentation/Features/control_surfaces_spec.md.
  */
@@ -402,6 +404,10 @@ typedef enum {
 #define CS_DCFG_LABEL_ALIGN_SHIFT  2
 #define CS_DCFG_VALUE_ALIGN_SHIFT  4
 
+// CsDisplayCfg.scroll_step range, 10 ms units (caps v24); 0 keeps the 350 ms default.
+#define CS_DCFG_SCROLL_MIN   10     // 100 ms
+#define CS_DCFG_SCROLL_MAX   250    // 2.5 s
+
 // Horizontal alignment, both CS_DCFG_*_ALIGN fields.  Encoding 3 is
 // reserved; the renderer treats it as LEFT.
 #define CS_DALIGN_LEFT    0
@@ -613,7 +619,8 @@ typedef struct __attribute__((packed)) {
     uint8_t  brightness;    // 0-255; OLED contrast / backlight where supported
     uint8_t  flags;         // CS_DCFG_*
     uint16_t edit_timeout;  // edit-mode auto-disarm, 0.1 s units; 0 = manual only
-    uint8_t  reserved[2];   // write 0
+    uint8_t  scroll_step;   // text scroll, 10 ms a column: 0 = 350 ms, else CS_DCFG_SCROLL_MIN..MAX
+    uint8_t  reserved;      // write 0
 } CsDisplayCfg;             // 12 bytes
 
 // One display page; 4 bytes, wire (CS.DISPLAY_PAGE) and flash.
