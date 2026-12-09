@@ -6862,7 +6862,7 @@ one 4-byte record, and `CS.DISPLAY_STATUS` returns the 8-byte `CsDisplayStatus`
 count). At boot the display blob loads before the bindings, so a stored
 display binding's attach sees its stored pages and does not re-seed.
 
-**Text pages (2026-12-08, caps v24, radio builds).** *Last updated: 2026-12-08 (the scroll step from the display config, see "Scroll step" below). Previously 2026-12-08 (two-line pages 92 and 93, one scroll clock for two lines, the pop's preference, stack and RAM). Previously 2026-12-08 (the progress page). Previously 2026-12-08 (new)*
+**Text pages (2026-12-08, caps v24, radio builds).** *Last updated: 2026-12-09 (a title change pops a synthesized Now Playing under OVERLAY_ANY when no now playing page is configured). Previously 2026-12-08 (the scroll step from the display config, see "Scroll step" below). Previously 2026-12-08 (two-line pages 92 and 93, one scroll clock for two lines, the pop's preference, stack and RAM). Previously 2026-12-08 (the progress page). Previously 2026-12-08 (new)*
 The Bluetooth now playing nouns 87 to 89 are the first text nouns
 (`CS_KIND_TEXT`): no value, and a page is their only use (`CS_NDF_DISPLAY`
 lets `disp_validate_page()` accept a noun whose action mask is 0). The
@@ -6873,9 +6873,11 @@ clock is a few statics keyed on noun, text change count and window width, so
 a text change, a width change or the text leaving the screen restarts it.
 The tick sets `s_render_now` when a step falls due, so steps keep the
 configured pace (350 ms by default) rather than the 32-tick decimation, and a render still starts only with
-no row in flight, so a step never tears. A changed title pops the configured
-`BT_TITLE` page through `disp_pop()` from the 128-tick poll, never while edit
-is armed. Everything runs in the main-loop tick; nothing is in the audio path
+no row in flight, so a step never tears. A changed title pops the fullest configured
+now playing page (`BT_TRACK`, then `BT_NOW_PLAYING`, then `BT_TITLE`) through
+`disp_pop()` from the 128-tick poll, never while edit is armed. With none
+configured, `CS_DCFG_OVERLAY_ANY` pops a synthesized `BT_NOW_PLAYING` item
+instead. Everything runs in the main-loop tick; nothing is in the audio path
 or an interrupt. Fold table, timings and the bus arithmetic for the 350 ms
 step are in `control_surfaces_display_spec.md` s5.3.
 

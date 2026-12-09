@@ -611,7 +611,11 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
-                                            "SPDIF 2", "SPDIF 3", "SPDIF 4"};
+                                            "SPDIF 2", "SPDIF 3", "SPDIF 4",
+#ifdef DSPI_RADIO
+                                            "Bluetooth",
+#endif
+};
 static const char *const s_rate_label[]  = {"44.1 kHz", "48 kHz", "96 kHz"};
 static const char *const s_xf_preset_label[] = {"Default", "Chu Moy", "Meier", "Custom"};
 static const char *const s_lev_speed_label[] = {"Slow", "Medium", "Fast"};
@@ -650,7 +654,7 @@ _Static_assert(sizeof(s_filter_type_label) == sizeof(s_filter_type_large),
 // Growing one of these enums must break the build here, not silently
 // reintroduce the numeric fallback on the front panel.
 #define DISP_N(t)  (sizeof(t) / sizeof((t)[0]))
-_Static_assert(DISP_N(s_input_label) == INPUT_SOURCE_MAX + 1,
+_Static_assert(DISP_N(s_input_label) == INPUT_SOURCE_LAST + 1,
                "input-source names must cover the enum");
 _Static_assert(DISP_N(s_filter_type_label) == FILTER_HIGHPASS1 + 1,
                "filter-type names must cover the PEQ types");
@@ -1241,8 +1245,8 @@ static int disp_find_page(uint8_t noun, uint8_t target, uint8_t index, bool grou
 }
 
 #ifdef DSPI_RADIO
-// A new title pops the fullest now playing page configured (OVERLAY_ANY covers adjustments, not tracks),
-// and not while edit is armed: the overlay would take the edit's item.
+// A new title pops the fullest now playing page configured, else a synthesized Now Playing under
+// OVERLAY_ANY. Never while edit is armed: the overlay would take the edit's item.
 static void disp_np_poll(bool seed) {
     static const uint8_t k_pages[] = {CS_NOUN_BT_TRACK, CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_TITLE};
     uint8_t q = bt_audio_np_seq();
@@ -1252,9 +1256,15 @@ static void disp_np_poll(bool seed) {
     uint16_t h = disp_hash(t);
     bool moved = h != s_np_hash;
     s_np_hash = h;
+    if (seed || !moved || !t[0] || s_edit) return;
     int pg = -1;
     for (uint8_t i = 0; i < sizeof(k_pages) && pg < 0; i++) pg = disp_find_page(k_pages[i], 0, 0, false);
-    if (!seed && moved && t[0] && !s_edit && pg >= 0) disp_pop(&s_disp.pages[pg]);
+    if (pg >= 0) {
+        disp_pop(&s_disp.pages[pg]);
+    } else if (s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY) {
+        CsDisplayPage it = {CS_NOUN_BT_NOW_PLAYING, 0, 0, CS_DPAGE_ACTIVE};
+        disp_pop(&it);
+    }
 }
 #endif
 
