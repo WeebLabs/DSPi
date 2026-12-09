@@ -37,6 +37,10 @@ void cs_display_load_stored(void);
 void cs_display_note_adjust(uint8_t noun, uint8_t target, uint8_t index,
                             bool grouped);
 
+// A change made from off the device (a phone's volume): pops like an adjustment but leaves an armed
+// edit alone and does not extend its timeout.
+void cs_display_note_remote(uint8_t noun, uint8_t target, uint8_t index);
+
 // Page / edit state for the DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE
 // nouns.  All are no-ops / idle reads without a live component.
 uint8_t  cs_display_current_page(void);      // 0xFF = none / synthesized

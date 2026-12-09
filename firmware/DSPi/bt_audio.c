@@ -7,6 +7,7 @@
 
 #include <string.h>
 #include "config.h"
+#include "control_surfaces_display.h"
 #include "audio_input.h"
 #include "input_capture_arena.h"
 #include "audio_pipeline.h"
@@ -241,7 +242,10 @@ static uint8_t vol_set(void *ctx, uint8_t v) {
     uint8_t lvl = bt_rc_level(v, CENTER_VOLUME_INDEX);
     // A phone idling behind another input must not move what is playing: its slider snaps back instead.
     if (active_input_source != INPUT_SOURCE_BLUETOOTH) return vol_get(ctx, 0xFFu);
-    if (lvl != user_level()) update_user_volume((float)lvl - (float)CENTER_VOLUME_INDEX);
+    if (lvl != user_level()) {
+        update_user_volume((float)lvl - (float)CENTER_VOLUME_INDEX);
+        cs_display_note_remote(CS_NOUN_USER_VOLUME, 0, 0);
+    }
     return vol_get(ctx, v);
 }
 

@@ -6712,7 +6712,7 @@ groups and macros load before bindings, since bindings validate against
 groups.
 
 ### I2C display component (caps v10-v13, `CS.DISPLAY_*`)
-*Last updated: 2026-12-08 (trigger-only nouns refused as pages, see "Trigger-only nouns" below). Previously 2026-12-08 (text scroll step set by `CsDisplayCfg.scroll_step`, byte 10). Previously 2026-12-08 (two-line now playing pages 92 and 93 on one scroll clock). Previously 2026-12-08 (the `BT_PROGRESS` page shows elapsed and total times). Previously 2026-12-08 (text pages for the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (control plumbing on `CS.DISPLAY_*`; the caps bytes moved to `CS.DISPLAY_CAPS`). Previously 2026-09-05 (CS_DPAGE_BAR added to the directory sanitize mask, so saved level-bar pages survive a boot; 2026-08-24: alignment-aware edit marker placement; caps v13: level bars; caps v11: per-line alignment, edit markers)*
+*Last updated: 2026-12-09 (a Bluetooth volume change pops User Volume through `cs_display_note_remote()`). Previously 2026-12-08 (trigger-only nouns refused as pages, see "Trigger-only nouns" below). Previously 2026-12-08 (text scroll step set by `CsDisplayCfg.scroll_step`, byte 10). Previously 2026-12-08 (two-line now playing pages 92 and 93 on one scroll clock). Previously 2026-12-08 (the `BT_PROGRESS` page shows elapsed and total times). Previously 2026-12-08 (text pages for the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (control plumbing on `CS.DISPLAY_*`; the caps bytes moved to `CS.DISPLAY_CAPS`). Previously 2026-09-05 (CS_DPAGE_BAR added to the directory sanitize mask, so saved level-bar pages survive a boot; 2026-08-24: alignment-aware edit marker placement; caps v13: level bars; caps v11: per-line alignment, edit markers)*
 
 Wire detail (every struct, status code, model table and command payload) is in
 `Documentation/Features/control_surfaces_display_spec.md`; this subsection
@@ -6793,7 +6793,10 @@ that, an **event overlay** pops whatever just changed for `overlay_hold`:
 every op initiator in the engine calls `cs_display_note_adjust()`, so a knob,
 remote key or macro step gives feedback even for an item with no configured
 page (`CS_DCFG_OVERLAY_ANY`), and a ~8 Hz compare poll over the active pages
-catches host-side changes that no control caused. The three display nouns and
+catches host-side changes that no control caused. A Bluetooth phone's
+volume calls `cs_display_note_remote()` for User Volume, so it pops under
+`CS_DCFG_OVERLAY_ANY` too; that hook leaves an armed edit alone. USB host
+volume still pops only through a configured page. The three display nouns and
 `CS_NOUN_MACRO` never pop as themselves. The first attach on an empty page
 table seeds volume / preset / input source / sample rate and the timing
 defaults, marking the config dirty like any other live edit.
@@ -6862,7 +6865,7 @@ one 4-byte record, and `CS.DISPLAY_STATUS` returns the 8-byte `CsDisplayStatus`
 count). At boot the display blob loads before the bindings, so a stored
 display binding's attach sees its stored pages and does not re-seed.
 
-**Text pages (2026-12-08, caps v24, radio builds).** *Last updated: 2026-12-09 (a title change pops a synthesized Now Playing under OVERLAY_ANY when no now playing page is configured). Previously 2026-12-08 (the scroll step from the display config, see "Scroll step" below). Previously 2026-12-08 (two-line pages 92 and 93, one scroll clock for two lines, the pop's preference, stack and RAM). Previously 2026-12-08 (the progress page). Previously 2026-12-08 (new)*
+**Text pages (2026-12-08, caps v24, radio builds).** *Last updated: 2026-12-09 (a track change pop-up scrolls at 500 ms and holds for one scroll pass). Previously 2026-12-09 (a title change pops a synthesized Now Playing under OVERLAY_ANY when no now playing page is configured). Previously 2026-12-08 (the scroll step from the display config, see "Scroll step" below). Previously 2026-12-08 (two-line pages 92 and 93, one scroll clock for two lines, the pop's preference, stack and RAM). Previously 2026-12-08 (the progress page). Previously 2026-12-08 (new)*
 The Bluetooth now playing nouns 87 to 89 are the first text nouns
 (`CS_KIND_TEXT`): no value, and a page is their only use (`CS_NDF_DISPLAY`
 lets `disp_validate_page()` accept a noun whose action mask is 0). The
@@ -6877,7 +6880,11 @@ no row in flight, so a step never tears. A changed title pops the fullest config
 now playing page (`BT_TRACK`, then `BT_NOW_PLAYING`, then `BT_TITLE`) through
 `disp_pop()` from the 128-tick poll, never while edit is armed. With none
 configured, `CS_DCFG_OVERLAY_ANY` pops a synthesized `BT_NOW_PLAYING` item
-instead. Everything runs in the main-loop tick; nothing is in the audio path
+instead. A track pop-up (`s_ov_track`) scrolls at `CS_TEXT_POP_STEP_MS` (500 ms)
+whatever the page step, and stays past `overlay_hold` until its text has been
+through one pass: the 2 s start hold, every step and the 1.5 s end hold (3.5 s
+for text that fits). Any other pop replaces it, and when it ends the page
+underneath restarts its scroll on its own step. Everything runs in the main-loop tick; nothing is in the audio path
 or an interrupt. Fold table, timings and the bus arithmetic for the 350 ms
 step are in `control_surfaces_display_spec.md` s5.3.
 

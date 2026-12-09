@@ -218,6 +218,7 @@ static uint32_t   s_cycle_at = 0;
 static uint8_t    s_cycle_noun = 0;       // CYCLE_ALL cursor
 static bool       s_ov_active = false;
 static CsDisplayPage s_ov_item;           // overlay item (may be synthesized)
+static bool       s_ov_track = false;     // the overlay is a track change: own step, held for one scroll pass
 static uint32_t   s_ov_until = 0;
 static bool       s_edit = false;
 static uint32_t   s_edit_until = 0;
@@ -1038,6 +1039,17 @@ static uint8_t disp_np_line(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
     return r ? cs_text_fold(bt_audio_np_text((uint8_t)(noun - CS_NOUN_BT_TITLE)), out, cap) : 0u;
 }
 
+static uint32_t disp_text_step(void) {
+    return (s_ov_active && s_ov_track) ? CS_TEXT_POP_STEP_MS : cs_text_step_ms(s_disp.cfg.scroll_step);
+}
+
+// A track pop-up has shown its text through once: the start hold, every step, the end hold.
+static bool disp_text_pass_done(void) {
+    if (!s_txt_key) return true;
+    uint32_t steps = s_txt_span > 1u ? (uint32_t)(s_txt_span - 1u) * CS_TEXT_POP_STEP_MS : 0u;
+    return s_ms - s_txt_t0 >= CS_TEXT_HOLD_MS + steps + CS_TEXT_END_MS;
+}
+
 // A text page's lines as on screen now: lw and vw are the label and value widths, 0 where the line is not
 // text. An empty label keeps the noun label, an empty value reads "--". Out of line: the buffer stays off
 // the render's stack while it formats.
@@ -1066,8 +1078,7 @@ static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label,
             continue;
         }
         disp_np_line(noun, r, full, sizeof(full));
-        uint8_t off = s_txt_off[r] = cs_text_scroll_span(len, w[r], span, cs_text_step_ms(s_disp.cfg.scroll_step),
-                                                         s_ms - s_txt_t0);
+        uint8_t off = s_txt_off[r] = cs_text_scroll_span(len, w[r], span, disp_text_step(), s_ms - s_txt_t0);
         uint8_t k = (uint8_t)(len - off < w[r] ? len - off : w[r]);
         memcpy(dst[r], full + off, k);
         dst[r][k] = '\0';
@@ -1076,7 +1087,7 @@ static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label,
 
 // A line's next scroll step is due.
 static bool disp_text_due(void) {
-    uint32_t step = cs_text_step_ms(s_disp.cfg.scroll_step);
+    uint32_t step = disp_text_step();
     for (uint8_t r = 0; r < 2; r++)
         if (s_txt_len[r] > s_txt_w[r] &&
             cs_text_scroll_span(s_txt_len[r], s_txt_w[r], s_txt_span, step, s_ms - s_txt_t0) != s_txt_off[r])
@@ -1228,8 +1239,17 @@ static void disp_pop(const CsDisplayPage *item) {
     if (s_disp.cfg.overlay_hold == 0) return;
     s_ov_item = *item;
     s_ov_active = true;
+    s_ov_track = false;
     s_ov_until = s_ms + (uint32_t)s_disp.cfg.overlay_hold * 100u;
     s_render_now = true;
+}
+
+// A track pop-up stays past the hold until its text has scrolled through once.
+static bool disp_ov_may_end(void) {
+#ifdef DSPI_RADIO
+    if (s_ov_track) return disp_text_pass_done();
+#endif
+    return true;
 }
 
 // Find a configured page matching an adjusted item.
@@ -1259,18 +1279,29 @@ static void disp_np_poll(bool seed) {
     if (seed || !moved || !t[0] || s_edit) return;
     int pg = -1;
     for (uint8_t i = 0; i < sizeof(k_pages) && pg < 0; i++) pg = disp_find_page(k_pages[i], 0, 0, false);
-    if (pg >= 0) {
-        disp_pop(&s_disp.pages[pg]);
-    } else if (s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY) {
-        CsDisplayPage it = {CS_NOUN_BT_NOW_PLAYING, 0, 0, CS_DPAGE_ACTIVE};
-        disp_pop(&it);
-    }
+    CsDisplayPage it = {CS_NOUN_BT_NOW_PLAYING, 0, 0, CS_DPAGE_ACTIVE};
+    if (pg >= 0) it = s_disp.pages[pg];
+    else if (!(s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY)) return;
+    disp_pop(&it);
+    if (!s_ov_active) return;
+    s_ov_track = true;
+    s_txt_key = 0;   // scroll from the start on the pop-up's own step
 }
 #endif
 
 // ---------------------------------------------------------------------------
 // Public content hooks (engine-facing)
 // ---------------------------------------------------------------------------
+
+// The configured page for an item, else the item itself under OVERLAY_ANY.
+static void disp_pop_item(uint8_t noun, uint8_t target, uint8_t index, bool grouped) {
+    int pg = disp_find_page(noun, target, index, grouped);
+    if (pg < 0 && !(s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY)) return;
+    CsDisplayPage it = {noun, target, index,
+                        (uint8_t)(CS_DPAGE_ACTIVE | (grouped ? CS_DPAGE_GROUP : 0))};
+    if (pg >= 0) it = s_disp.pages[pg];
+    disp_pop(&it);
+}
 
 void cs_display_note_adjust(uint8_t noun, uint8_t target, uint8_t index,
                             bool grouped) {
@@ -1281,12 +1312,12 @@ void cs_display_note_adjust(uint8_t noun, uint8_t target, uint8_t index,
     // Any adjustment counts as edit activity, even one that will not pop.
     if (s_edit && s_disp.cfg.edit_timeout)
         s_edit_until = s_ms + (uint32_t)s_disp.cfg.edit_timeout * 100u;
-    int pg = disp_find_page(noun, target, index, grouped);
-    if (pg < 0 && !(s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY)) return;
-    CsDisplayPage it = {noun, target, index,
-                        (uint8_t)(CS_DPAGE_ACTIVE | (grouped ? CS_DPAGE_GROUP : 0))};
-    if (pg >= 0) it = s_disp.pages[pg];
-    disp_pop(&it);
+    disp_pop_item(noun, target, index, grouped);
+}
+
+void cs_display_note_remote(uint8_t noun, uint8_t target, uint8_t index) {
+    if (!s_attached || s_state != DSTATE_LIVE || s_edit) return;
+    disp_pop_item(noun, target, index, false);
 }
 
 uint8_t cs_display_current_page(void) {
@@ -1608,8 +1639,12 @@ void cs_display_tick(void) {
     if (s_state != DSTATE_LIVE) return;
 
     // Timers
-    if (s_ov_active && (int32_t)(s_ms - s_ov_until) >= 0) {
+    if (s_ov_active && (int32_t)(s_ms - s_ov_until) >= 0 && disp_ov_may_end()) {
         s_ov_active = false;
+#ifdef DSPI_RADIO
+        if (s_ov_track) s_txt_key = 0;   // the page underneath restarts on its own step
+#endif
+        s_ov_track = false;
         s_render_now = true;
     }
     if (s_edit && s_disp.cfg.edit_timeout &&

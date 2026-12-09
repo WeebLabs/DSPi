@@ -13,6 +13,7 @@
 #define CS_TEXT_HOLD_MS  2000u
 #define CS_TEXT_STEP_MS  350u    // the default step; both lines of a page cost at most ~26 ms of bus (spec, "Text pages")
 #define CS_TEXT_END_MS   1500u
+#define CS_TEXT_POP_STEP_MS 500u   // a track change pop-up, whatever the page step
 
 // Step of CsDisplayCfg.scroll_step (10 ms units, range-checked by the caller): 0 is the default.
 static inline uint32_t cs_text_step_ms(uint8_t scroll_step) {
