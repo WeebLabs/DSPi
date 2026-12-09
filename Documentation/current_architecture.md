@@ -6360,7 +6360,7 @@ both, as for every text noun. Outside radio builds their action mask and
 
 ### Dispatcher reuse via `CTRL_SOURCE_GPIO`
 
-*Last updated: 2026-11-16 (dispatch through the paged commands).*
+*Last updated: 2026-12-09 (`INPUT_SOURCE` covers Bluetooth: enum_count is `INPUT_SOURCE_LAST + 1`). Previously 2026-11-16 (dispatch through the paged commands).*
 
 Every control action is applied by dispatching the same paged vendor command a
 host would send, through `vc_set()` with a fourth control source,
@@ -6400,7 +6400,9 @@ Q step in octaves (default one-twelfth octave). Enums that are sparse at run
 time step across the values on offer rather than the raw index range
 (`cs_enum_step`): `PRESET` skips empty slots, `DISPLAY_PAGE` inactive pages,
 and `INPUT_SOURCE` sources that fail `input_source_selectable()`, meaning a
-disabled optional SPDIF (2-4) and ADAT when disabled or unsupported. The skip
+disabled optional SPDIF (2-4), ADAT when disabled or unsupported, and
+Bluetooth while its sink is off. The noun's `enum_count` is `INPUT_SOURCE_LAST + 1`,
+so a radio build steps, sets and indicates Bluetooth (7); hosts size their pickers from it. The skip
 is what makes `CS_FLAG_WRAP` work at the ends: without it a step lands on a
 value whose setter silently refuses it, and the control reads as dead.
 Deferred nouns (`CS_NDF_DEFERRED`)

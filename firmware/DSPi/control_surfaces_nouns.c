@@ -156,7 +156,7 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_PRESET]          = { CS_KIND_ENUM, PRESET_SLOTS, CS_ENUM_RW, 0, 0,
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_NDF_DEFERRED },
-    [CS_NOUN_INPUT_SOURCE]    = { CS_KIND_ENUM, INPUT_SOURCE_MAX + 1, CS_ENUM_RW, 0, 0,
+    [CS_NOUN_INPUT_SOURCE]    = { CS_KIND_ENUM, INPUT_SOURCE_LAST + 1, CS_ENUM_RW, 0, 0,
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_NDF_DEFERRED },
     [CS_NOUN_CLIP]            = { CS_KIND_BOOL, 0,
                                   CS_ACT_BIT(CS_ACT_TRIGGER) | CS_ACT_BIT(CS_ACT_IND_EQUALS),
