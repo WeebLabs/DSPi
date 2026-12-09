@@ -196,7 +196,7 @@ endif()
 # DSPI_RADIO: Pico W / Pico 2 W variant with the from-scratch CYW43439 driver (radio/).
 # The blobs are extracted from DSPI_RADIO_FW_DIR into the build dir and checked against
 # pinned hashes; nothing blob-derived is in the repo. Design: current_architecture.md.
-option(DSPI_RADIO "Build the Pico W / Pico 2 W radio variant (RADIO page)" OFF)
+option(DSPI_RADIO "Build the radio image (RADIO page); runs on boards without a radio too" ON)
 option(DSPI_RADIO_BENCH "Add the radio bench commands (DIAG.RADIO_*); needs DSPI_RADIO" OFF)
 set(DSPI_RADIO_FW_DIR "$ENV{HOME}/.pico-sdk/sdk/2.2.0/lib/cyw43-driver/firmware" CACHE PATH
     "cyw43-driver firmware directory the radio blobs are extracted from")

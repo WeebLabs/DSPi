@@ -20,6 +20,16 @@ add_compile_definitions(PICO_FLASH_SPI_CLKDIV=6)
 # XIP setup (CLKDIV≈3) stays in force.  The RP2350 override is done at runtime
 # in DSPi/flash_clkdiv.c by writing QMI registers directly.
 
+# The shipping image is the radio build, which detects at boot whether a radio is fitted.
+# Its board must be a W one; pass -DPICO_BOARD=pico or pico2 with -DDSPI_RADIO=OFF for a plain image.
+if (NOT DEFINED PICO_BOARD AND NOT DEFINED ENV{PICO_BOARD})
+    if (PICO_PLATFORM MATCHES "^rp2350" OR "$ENV{PICO_PLATFORM}" MATCHES "^rp2350")
+        set(PICO_BOARD pico2_w)
+    else()
+        set(PICO_BOARD pico_w)
+    endif()
+endif()
+
 # Pull in PICO SDK (must be before project)
 include(pico_sdk_import.cmake)
 
