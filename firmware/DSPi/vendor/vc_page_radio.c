@@ -409,7 +409,9 @@ static VcResult radio_restart_set(VcCtx *c) {
 }
 
 static VcResult radio_bt_audio_status_get(VcCtx *c) {
+#ifndef DSPI_RADIO_BENCH
     if (!wireless_present()) return VC_OK;   // bt_audio_init() never ran
+#endif   // bench: bt_audio_status() copes, and reports the injector's playout
     bt_audio_status(c->out);
     return VC_OK;
 }

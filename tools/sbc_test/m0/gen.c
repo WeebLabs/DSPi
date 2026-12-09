@@ -58,6 +58,31 @@ static void mksig(int16_t *pcm, int n, int chs, int kind, int rate) {
         }
 }
 
+// What the records exercise in the 8-subband two-channel path; the check scripts require each count.
+static void coverage(void) {
+    SbcDec d;
+    memset(&d, 0, sizeof d);
+    unsigned trunc = 0, f8 = 0, wide = 0, joint = 0, tight = 0, skip = 0;
+    for (size_t pos = 0; pos + 3 <= g_n;) {
+        uint8_t op = g_buf[pos];
+        uint16_t len = (uint16_t)(g_buf[pos + 1] | (g_buf[pos + 2] << 8));
+        const uint8_t *fr = g_buf + pos + 3;
+        pos += 3u + len;
+        int r = sbc_dec_begin(&d, fr, len);
+        if (r == SBC_E_SHORT) trunc++;
+        if (r < 0 || d.h.subbands != 8 || d.h.channels != 2) continue;
+        f8++;
+        unsigned w = 0;
+        for (unsigned i = 0; i < 16; i++) w += d.bits[i >> 3][i & 7u] > 12;
+        wide += w * d.h.blocks;
+        joint += d.join != 0;
+        tight += 8u * (unsigned)r - (d.pos + d.h.blocks * d.blkbits) < 8u;   // the last byte holds sample bits
+        skip += (op & 4) != 0;
+    }
+    printf("coverage: truncated %u, 8-subband stereo frames %u, wide samples %u, joint frames %u, "
+           "frames read to the last byte %u, first block skipped %u\n", trunc, f8, wide, joint, tight, skip);
+}
+
 int main(int argc, char **argv) {
     static const int rates[4] = { 16000, 32000, 44100, 48000 };
     int16_t pcm[16 * 8 * 2];
@@ -79,7 +104,8 @@ int main(int argc, char **argv) {
                             for (int f = 0; f < frames; f++) {
                                 mksig(pcm, B * M, chs, (f / 3) % 4, rates[freq]);
                                 int len = sbc_ref_encode(&e, pcm, fr);
-                                put((uint8_t)((f == 0) | ((f & 1) ? 2 : 0) | ((rnd() & 4) ? 2 : 0)), fr, len);
+                                put((uint8_t)((f == 0) | ((f & 1) ? 2 : 0) | ((rnd() & 4) ? 2 : 0) | (f % 5 == 2 ? 4 : 0)),
+                                    fr, len);
                                 nfr++;
                             }
                         }
@@ -99,9 +125,10 @@ int main(int argc, char **argv) {
             fr[3] = (uint8_t)k;
             rr = sbc_dec_begin(&d, fr, (uint16_t)n);
         }
-        put((uint8_t)(((r % 7) == 0) | ((r & 2) ? 2 : 0)), fr, n);
+        put((uint8_t)(((r % 7) == 0) | ((r & 2) ? 2 : 0) | (r % 5 == 3 ? 4 : 0)), fr, n);
         nfr++;
     }
+    coverage();
     FILE *f = fopen("in.bin", "wb");
     if (!f) return 1;
     fwrite(g_buf, 1, g_n, f);

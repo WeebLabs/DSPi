@@ -234,6 +234,13 @@ if (DSPI_RADIO)
                       radio/radio_pio_bus.c radio/radio_port.c radio/sbc_dec.c radio/bt_host.c radio/bt_l2cap.c
                       radio/bt_sdp.c radio/bt_avdtp.c radio/bt_avrcp.c radio/bt_play.c wireless.c bt_audio.c vendor/vc_page_radio.c
                       control_surfaces_text.c)
+    # The M33 kernels link right after sbc_dec.c: the measured RAM layout, and the order the 3,256 B .data
+    # budget was set on (other orders pad the 16-byte-aligned kernels differently).
+    if (NOT PICO_PLATFORM STREQUAL "rp2040")
+        list(FIND RADIO_SOURCES radio/sbc_dec.c SBC_AT)
+        math(EXPR SBC_AT "${SBC_AT} + 1")
+        list(INSERT RADIO_SOURCES ${SBC_AT} radio/sbc_dec_m33.S)
+    endif()
     target_sources(DSPi PRIVATE ${RADIO_SOURCES} radio/radio_blob.S ${RADIO_BLOBS})
     if (PICO_PLATFORM STREQUAL "rp2040")
         target_sources(DSPi PRIVATE radio/sbc_dec_m0.S)
@@ -283,6 +290,17 @@ if (DSPI_BT_PROF)
         message(FATAL_ERROR "DSPI_BT_PROF needs DSPI_RADIO")
     endif()
     target_compile_definitions(DSPi PRIVATE DSPI_BT_PROF=1)
+endif()
+
+# DSPI_SBC_PROF (bench instrumentation, RP2350): DWT cycle laps of the SBC decoder stages
+# (radio/sbc_prof.h), read through DIAG.RADIO_SBC_PROF. Separate from DSPI_RADIO_BENCH so the plain
+# bench keeps its timing; builds without it are byte-identical.
+option(DSPI_SBC_PROF "Build the SBC decoder stage profiler (DIAG.RADIO_SBC_PROF); needs DSPI_RADIO_BENCH, RP2350" OFF)
+if (DSPI_SBC_PROF)
+    if (NOT DSPI_RADIO_BENCH OR PICO_PLATFORM STREQUAL "rp2040")
+        message(FATAL_ERROR "DSPI_SBC_PROF needs DSPI_RADIO_BENCH on RP2350")
+    endif()
+    target_compile_definitions(DSPi PRIVATE DSPI_SBC_PROF=1)
 endif()
 
 # DSPI_EQ_PROF (bench instrumentation, RP2350): DWT cycle totals around every

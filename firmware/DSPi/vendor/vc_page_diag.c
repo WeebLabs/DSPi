@@ -25,6 +25,10 @@
 #ifdef DSPI_BT_PROF
 #include "bt_audio.h"
 #endif
+#ifdef DSPI_SBC_PROF
+#include "radio/sbc_prof.h"
+#include "hardware/clocks.h"
+#endif
 #ifdef DSPI_AC3_BENCH
 #include "ac3_bench.h"
 #include "dts_prof.h"
@@ -451,6 +455,31 @@ static VcResult diag_radio_sbc_get(VcCtx *c) {
 static VcResult diag_radio_sbc_set(VcCtx *c) {
     return sbc_bench_start(c->in[0]) == 0 ? VC_OK : VC_ERR_STATE;
 }
+#endif
+
+#ifdef DSPI_SBC_PROF
+static VcResult diag_radio_sbc_prof_get(VcCtx *c) {
+    if (c->addr >= SBC_PROF_KINDS) return VC_ERR_ADDRESS;
+    const SbcProfKind *k = &sbc_prof.k[c->addr];
+    vc_out_u8(c, 0, SBC_PROF_STAGES);
+    vc_out_u8(c, 1, (uint8_t)c->addr);
+    vc_out_u32(c, 4, clock_get_hz(clk_sys));
+    vc_out_u32(c, 8, k->frames);
+    vc_out_u32(c, 12, k->frames ? k->min : 0);
+    vc_out_u32(c, 16, k->max);
+    vc_out_u32(c, 20, (uint32_t)k->total);
+    vc_out_u32(c, 24, (uint32_t)(k->total >> 32));
+    for (unsigned i = 0; i < SBC_PROF_STAGES; i++) {
+        vc_out_u32(c, (uint16_t)(28u + 8u * i), (uint32_t)k->stage[i]);
+        vc_out_u32(c, (uint16_t)(32u + 8u * i), (uint32_t)(k->stage[i] >> 32));
+    }
+    vc_out_u32(c, 76, k->xacc);
+    vc_out_u32(c, 80, k->xhit);
+    vc_out_u32(c, 84, sbc_prof.lap_cyc);
+    vc_out_u32(c, 88, sbc_prof.lap_ram_cyc);
+    return VC_OK;
+}
+_Static_assert(SBC_PROF_STAGES == 6, "DIAG.RADIO_SBC_PROF carries six stages");
 #endif
 
 #ifdef DSPI_RADIO_BENCH

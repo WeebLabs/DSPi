@@ -1626,6 +1626,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.BT_INJECT` | 0xF0 | 0x7E | none | 16 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.BT_PROF` | 0xF0 | 0x7F | index | 256 | `DSPI_BT_PROF` |  |
 | `DIAG.BT_HEADROOM` | 0xF0 | 0x80 | index | 256 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.RADIO_SBC_PROF` | 0xF0 | 0x81 | index | 92 | `DSPI_SBC_PROF` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

@@ -31,6 +31,8 @@ if [ -n "$n" ] && [ "$n" = "$w" ]; then echo "SBC_WIDE: identical ($n)"; else ec
 
 echo "== Thumb-1 decoder under QEMU"
 "$HERE/m0_check.sh" "$WORK/m0" || status=1
+echo "== Cortex-M33 kernels under QEMU"
+"$HERE/m33_check.sh" "$WORK/m33" || status=1
 
 FF="$(command -v ffmpeg || true)"
 if [ -z "$FF" ]; then

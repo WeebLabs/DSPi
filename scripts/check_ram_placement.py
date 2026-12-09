@@ -32,8 +32,8 @@ RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
 # "Memory Layout" (history of every raise is there).
 DATA_BUDGET = {"rp2040": 82128, "rp2350": 118448}
 # Radio builds only: the SBC decoder's RAM set plus the radio hot path ("Radio hot path in RAM"),
-# exactly their measured .data cost in the largest radio variant.
-RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632}
+# exactly their measured .data cost in the largest radio variant. RP2350 adds 3,256 B for the M33 kernels.
+RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632 + 3256}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {
@@ -258,6 +258,11 @@ RADIO_RP2040_EXTRA = [
     ("sbc_synth8_m0", False),
     ("k_rows8", False),
 ]
+# RP2350 radio builds only: the Thumb-2 unpack and synthesis kernels (radio/sbc_dec_m33.S).
+RADIO_RP2350_EXTRA = [
+    ("sbc_unpack8_m33", False),
+    ("sbc_synth8_m33", False),
+]
 
 # PWM output library: checked only once the image links it (any audio_pwm_* symbol), so an
 # image without PWM output reports one INFO line instead of a FAIL per entry.
@@ -342,7 +347,7 @@ def hot_list(platform, loopback, radio):
     if loopback:
         entries += LOOPBACK_EXTRA
     if radio:
-        entries += RADIO_EXTRA + (RADIO_RP2040_EXTRA if platform == "rp2040" else [])
+        entries += RADIO_EXTRA + (RADIO_RP2040_EXTRA if platform == "rp2040" else RADIO_RP2350_EXTRA)
     return entries
 
 def run(cmd):

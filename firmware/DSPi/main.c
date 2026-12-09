@@ -2630,6 +2630,9 @@ int main(void) {
                 loop_counter = 0;
                 gpio_xor_mask(1u << 25);
             }
+#ifdef DSPI_RADIO_BENCH
+            bt_audio_bench_poll();   // the injector's playout, which no wireless poll ticks here
+#endif
         }
 #endif
         LOOP_PROF(LP_TRANSPORTS);

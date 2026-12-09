@@ -643,22 +643,25 @@ static void play_poll(BtSel *s) {
     refresh_live();
 }
 
+// play_poll() could act at now. Inlined so the RAM poll gate keeps it in its own body.
+static inline __attribute__((always_inline)) bool play_due(const BtSel *s, uint32_t now) {
+    const BtPlay *p = &s->play;
+    if (bt_play_tick_due(p, now) || now - s->win_us >= 1000000u) return true;
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    if (!injecting(s) && (h && h->av.state == BT_AV_STREAMING ? h->ms.starts != s_starts
+                                                                : p->state != BT_PLAY_IDLE && !p->ending))
+        return true;
+    bool live = bt_play_ready(p);
+    return live != bt_audio_live || (!live && bt_audio_cpu_q8);
+}
+
 // Errs towards true: a false must mean bt_audio_poll() would change nothing, save the work that rides the
 // LED heartbeat's 0.5 s full pass: window clock, pause threshold, bt_host_tick() (retry, AVRCP and delay
 // report follows), the auto switch's return and the Bluetooth notify events.
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (!(s_cfg & BT_CFG_ON)) return false;
     const BtSel *s = s_sel;
-    if (s) {
-        const BtPlay *p = &s->play;
-        if (bt_play_tick_due(p, now) || now - s->win_us >= 1000000u) return true;
-        const BtHost *h = s_bt ? &s_bt->host : NULL;
-        if (!injecting(s) && (h && h->av.state == BT_AV_STREAMING ? h->ms.starts != s_starts
-                                                                    : p->state != BT_PLAY_IDLE && !p->ending))
-            return true;
-        bool live = bt_play_ready(p);
-        if (live != bt_audio_live || (!live && bt_audio_cpu_q8)) return true;
-    }
+    if (s && play_due(s, now)) return true;
     const BtLease *l = s_bt;
     if (l) return l->host.ms.starts != s_auto_seen || reach_due(l);
     return !airplay_holds();
@@ -681,6 +684,14 @@ void bt_audio_poll(bool busy) {
     auto_return(&s_bt->host);
     bt_note();
 }
+
+#ifdef DSPI_RADIO_BENCH
+void bt_audio_bench_poll(void) {
+    BTP(bt_prof.passes++;)
+    BtSel *s = s_sel;
+    if (s && play_due(s, time_us_32())) play_poll(s);
+}
+#endif
 
 int bt_audio_remote(uint8_t action) {
     if (!s_bt) return -1;
@@ -765,7 +776,12 @@ void bt_audio_rename(void) {
 
 // ---- Bluetooth as the input source ----
 
-bool bt_audio_selectable(void) { return (s_cfg & BT_CFG_ON) != 0; }
+bool bt_audio_selectable(void) {
+#ifdef DSPI_RADIO_BENCH
+    if (wireless_absent) return true;   // the injector's playout on a plain Pico: no host, no lease
+#endif
+    return (s_cfg & BT_CFG_ON) != 0;
+}
 
 void bt_audio_select(void) {
     if (s_sel) return;
@@ -1117,10 +1133,13 @@ _Static_assert(BT_L2_CHANS < 16u, "BT_AUDIO_STATUS byte 17: the channel count st
 // Little-endian fields; layout in pages/radio.def (BT_AUDIO_STATUS).
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     memset(out, 0, BT_AUDIO_STATUS_LEN);
-    const BtCtl *c = &s_rb->bt;
     uint8_t f = s_cfg & BT_CFG_ON ? BT_AF_ON : 0u;
     if ((s_cfg & BT_CFG_ON) && !s_bt && airplay_holds()) f |= BT_AF_NO_ARENA;
-    if (c->state == BT_STATE_READY) f |= BT_AF_READY;
+#ifdef DSPI_RADIO_BENCH
+    if (s_rb && s_rb->bt.state == BT_STATE_READY) f |= BT_AF_READY;   // no radio: bt_audio_init() never ran
+#else
+    if (s_rb->bt.state == BT_STATE_READY) f |= BT_AF_READY;
+#endif
     if (wireless_bt_pending() & 0x200u) f |= BT_AF_BOND_QUEUED;
     const RadioStoreRec *r = wireless_store();
     out[25] = r ? (uint8_t)radio_store_bond_count(r) : 0u;

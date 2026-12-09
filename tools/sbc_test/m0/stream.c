@@ -1,5 +1,5 @@
 // Decodes a record stream (op, little-endian length, frame) and emits every result. Built on the
-// host for the C path and for QEMU's Cortex-M3 for the Thumb-1 path; op bit 0 resets, bit 1 is PCM16.
+// host for the C path and under QEMU for the kernels; op bit 0 resets, bit 1 is PCM16, bit 2 skips block 0.
 #include "sbc_dec.h"
 
 #include <stddef.h>
@@ -19,6 +19,7 @@ void run_stream(const uint8_t *in, size_t n) {
         int32_t r = sbc_dec_begin(&g_d, fr, len);
         emit(&r, 4);
         if (r < 0) continue;
+        if (op & 4) sbc_dec_skip_block(&g_d);
         if (op & 2) {
             int16_t lr[16];
             while (sbc_dec_block16(&g_d, lr)) emit(lr, 4u * g_d.h.subbands);

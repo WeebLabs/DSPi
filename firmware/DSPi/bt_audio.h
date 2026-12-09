@@ -84,6 +84,9 @@ void bt_audio_inject_get(uint8_t out[16]);
 #define BT_HEADROOM_PAGES 3u   // wValue 0 meter, 1 candidate rooms, 2 move trace; radio_status.py reads them all
 void bt_audio_headroom_get(uint8_t out[BT_HEADROOM_LEN], uint16_t page);
 void bt_audio_headroom_clear(void);
+// Each main-loop pass with no radio fitted: the playout's share of bt_audio_poll(), under the same gate.
+// With no radio, Bluetooth is selectable for the injector only ("Bluetooth injector without a radio").
+void bt_audio_bench_poll(void);
 #endif
 
 #ifdef DSPI_BT_PROF

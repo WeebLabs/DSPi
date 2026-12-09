@@ -5,6 +5,7 @@
 #include "sbc_dec.h"
 #include "radio_ram.h"
 #include "bt_prof.h"
+#include "sbc_prof.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -17,6 +18,12 @@
 #define SBC_ASM 1
 #else
 #define SBC_ASM 0
+#endif
+// Cortex-M33 firmware runs the 8-subband stereo unpack and synthesis from sbc_dec_m33.S.
+#if defined(__ARM_ARCH_8M_MAIN__) && SBC_WIDE && !defined(SBC_DEC_TEST_HOOK)
+#define SBC_ASM33 1
+#else
+#define SBC_ASM33 0
 #endif
 // RADIO_SBC_RAM marks the measured RAM set; widening it needs the radio RAM budget raised too.
 // SBC_COLD keeps a helper out of a RAM-placed caller, so paths phones do not use stay in flash.
@@ -206,6 +213,7 @@ void sbc_dec_reset(SbcDec *d) {
 }
 
 int RADIO_SBC_RAM(sbc_dec_begin)(SbcDec *d, const uint8_t *p, uint16_t n) {
+    SBC_PROF_MARK();
     d->p = NULL;
     int len = sbc_parse_header(p, n, &d->h);
     if (len < 0) return len;
@@ -232,11 +240,13 @@ int RADIO_SBC_RAM(sbc_dec_begin)(SbcDec *d, const uint8_t *p, uint16_t n) {
     }
     d->join = join & (uint8_t)((1u << (M - 1u)) - 1u);   // the last subband is never joint
     if (crc != p[3]) return SBC_E_CRC;
+    SBC_PROF_LAP(SBC_PROF_BEGIN);
     if (h->mode < SBC_MODE_STEREO) {
         for (uint8_t ch = 0; ch < h->channels; ch++) allocate(d, ch, 1);
     } else {
         allocate(d, 0, 2);
     }
+    SBC_PROF_LAP(SBC_PROF_ALLOC);
     uint16_t bb = 0;
     for (uint8_t ch = 0; ch < h->channels; ch++)
         for (uint8_t s = 0; s < h->subbands; s++) bb = (uint16_t)(bb + d->bits[ch][s]);
@@ -244,6 +254,7 @@ int RADIO_SBC_RAM(sbc_dec_begin)(SbcDec *d, const uint8_t *p, uint16_t n) {
     d->p = p;
     d->pos = (uint16_t)((8u + nibs) * 4u);   // header, CRC, flags and scale factors are 8 + nibs nibbles
     d->block = 0;
+    SBC_PROF_LAP(SBC_PROF_BEGIN);
     return len;
 }
 
@@ -273,12 +284,49 @@ static const uint32_t RADIO_SBC_RAM(k_dq)[13][2] = { { 0, 0 }, { 0, 0 }, DQ(2), 
 _Static_assert(FS == 3, "sbc_dec_m0.S shifts by 25 - sf and saturates at 15 + OFRAC");
 _Static_assert(offsetof(SbcDec, sf) == offsetof(SbcDec, bits) + 16, "sbc_unpack_m0() reads sf at bits + 16");
 _Static_assert(sizeof(((SbcDec *)0)->v[0]) == 80, "sbc_dec_m0.S: history rows are 80 B, slots 8 B");
+#if SBC_ASM || SBC_ASM33
+_Static_assert(offsetof(SbcDec, h.len) == 10 && offsetof(SbcDec, join) == 12 && offsetof(SbcDec, bits) == 14 &&
+               offsetof(SbcDec, p) == 48 && offsetof(SbcDec, pos) == 52 && offsetof(SbcDec, blkbits) == 54,
+               "sbc_unpack8_m0() and sbc_unpack8_m33() field offsets");
+#endif
+
+#if SBC_ASM33
+// Per-frame sample table of sbc_unpack8_m33() in pair order (channel 0 then 1 of each subband): the
+// sample is (q m + a) >> s, a carrying the rounding. Layout: current_architecture.md "SBC M33 unpack kernel".
+typedef struct { uint32_t xo, m, a, s; } SbcSmp;   // xo: 32 - b, bit offset in the block << 16
+typedef struct {
+    SbcSmp t[16];
+    uint32_t wide;        // bit ch * 8 + sb: above 12 bits, t keeps q (m 1, a 0, s 0)
+    const SbcDec *d;      // the decoder it was built for; NULL when stale
+} SbcTab;
+_Static_assert(offsetof(SbcTab, wide) == 256, "sbc_unpack8_m33() reads wide at 256");
+static SbcTab s_tab;
+void sbc_unpack8_m33(SbcDec *d, int32_t *s, const SbcTab *tab, const uint32_t *recip);
+
+static SBC_COLD void prep8(const SbcDec *d) {
+    uint32_t o = 0, wide = 0;
+    for (unsigned i = 0; i < 16u; i++) {
+        uint32_t b = d->bits[i >> 3][i & 7u], sf = d->sf[i >> 3][i & 7u];
+        SbcSmp *e = &s_tab.t[2u * (i & 7u) + (i >> 3)];
+        e->xo = (32u - b) | o << 16;
+        o += b;
+        e->m = 0, e->a = 0, e->s = 0;   // b 0 reads nothing (a shift of 32) and gives 0
+        if (b > 12u) {
+            e->m = 1;
+            wide |= 1u << i;
+        } else if (b) {
+            e->m = k_dq[b][0];
+            e->a = k_dq[b][1] + (1u << (28u - FS - sf));
+            e->s = 29u - FS - sf;
+        }
+    }
+    s_tab.wide = wide;
+    s_tab.d = d;
+}
+#endif
 
 #if SBC_ASM
 void sbc_unpack8_m0(SbcDec *d, int32_t *s, const uint32_t *dq, const uint32_t *recip);
-_Static_assert(offsetof(SbcDec, h.len) == 10 && offsetof(SbcDec, join) == 12 && offsetof(SbcDec, bits) == 14 &&
-               offsetof(SbcDec, p) == 48 && offsetof(SbcDec, pos) == 52 && offsetof(SbcDec, blkbits) == 54,
-               "sbc_unpack8_m0() field offsets");
 uint32_t sbc_unpack_m0(const uint8_t *bits, int32_t *s, unsigned n, SbcBits *br, const uint32_t *dq);
 #define UNPACK(d, ch, s, n, r) sbc_unpack_m0((d)->bits[ch], (s), (n), (r), k_dq[0])
 #else
@@ -323,6 +371,13 @@ static inline __attribute__((always_inline)) int32_t dequant_wide(uint32_t q, ui
 #if SBC_ASM
 void sbc_window_m0(const int32_t *hv, const int32_t *w, const uint16_t *rows, int32_t *out, unsigned m);
 void sbc_synth8_m0(int32_t *v, const int32_t *s, void *out, unsigned hd, const int32_t *w);
+#define SBC_SYNTH8 sbc_synth8_m0
+#elif SBC_ASM33
+void sbc_synth8_m33(int32_t *v, const int32_t *s, void *out, unsigned hd, const int32_t *w);
+#define SBC_SYNTH8 sbc_synth8_m33
+#if defined(DSPI_SBC_PROF) && defined(PICO_RP2350) && PICO_RP2350
+_Static_assert(offsetof(SbcProf, cur) == 4 && SBC_PROF_MATRIX == 4, "sbc_dec_m33.S laps sbc_prof.cur[4] at 20");
+#endif
 #endif
 
 // Q31 to PCM16, rounded half up and saturated (the playout's conversion).
@@ -465,12 +520,14 @@ static inline __attribute__((always_inline)) void unpack_block(SbcDec *d, int32_
 #endif
         }
     d->pos = (uint16_t)(d->pos + d->blkbits);
+    SBC_PROF_LAP(SBC_PROF_UNPACK);
     for (uint32_t j = d->join, sb = 0; j; j >>= 1, sb++)
         if (j & 1u) {
             int32_t a = s[0][sb], b = s[1][sb];
             s[0][sb] = a + b;
             s[1][sb] = a - b;
         }
+    SBC_PROF_LAP(SBC_PROF_JOINT);
 }
 
 // One block into out0 and out1 (Q31), or into lr (PCM16 pairs) when out0 is NULL. M and chs are
@@ -478,31 +535,43 @@ static inline __attribute__((always_inline)) void unpack_block(SbcDec *d, int32_
 static inline __attribute__((always_inline)) bool dec_block_at(SbcDec *d, int32_t *out0, int32_t *out1, int16_t *lr,
                                                               uint8_t M, uint8_t chs) {
     if (!d->p || d->block >= d->h.blocks) return false;
+    SBC_PROF_MARK();
     int32_t s[SBC_MAX_CH][SBC_MAX_SB];
 #if SBC_ASM
     if (M == 8 && chs == 2) sbc_unpack8_m0(d, s[0], k_dq[0], k_recip);
     else
+#elif SBC_ASM33
+    if (M == 8 && chs == 2) {   // unpack and joint stereo in one kernel: one profiler stage
+        if (d->block == 0 || s_tab.d != d) prep8(d);
+        sbc_unpack8_m33(d, s[0], &s_tab, k_recip);
+        SBC_PROF_LAP(SBC_PROF_UNPACK);
+    } else
 #endif
         unpack_block(d, s, M, chs);
     BTP(bt_prof.dec_mark = time_us_32();)   // unpack ends, synthesis starts (DEC_UNPACK / DEC_SYNTH)
     uint8_t hd = d->head = d->head ? (uint8_t)(d->head - 1u) : 9u;
     d->block++;
-#if SBC_ASM
-    if (M == 8 && chs == 2) {   // matrixing and window of both channels, to PCM16 or (out | 1) Q31
+#ifdef SBC_SYNTH8
+    // Matrixing and window of both channels, to PCM16 or (out | 1) Q31. The M33 kernel laps MATRIX itself.
+    if (M == 8 && chs == 2) {
         if (!out0) {
-            sbc_synth8_m0(&d->v[0][0][0], s[0], lr, hd, &k_win8[0][10u - hd]);
+            SBC_SYNTH8(&d->v[0][0][0], s[0], lr, hd, &k_win8[0][10u - hd]);
+            SBC_PROF_LAP(SBC_PROF_WINDOW);
             return true;
         }
         int32_t o[SBC_MAX_CH][SBC_MAX_SB];
-        sbc_synth8_m0(&d->v[0][0][0], s[0], (uint8_t *)o + 1, hd, &k_win8[0][10u - hd]);
+        SBC_SYNTH8(&d->v[0][0][0], s[0], (uint8_t *)o + 1, hd, &k_win8[0][10u - hd]);
         memcpy(out0, o[0], sizeof o[0]);
         memcpy(out1, o[1], sizeof o[1]);
+        SBC_PROF_LAP(SBC_PROF_WINDOW);
         return true;
     }
 #endif
     matrix(d, 0, s[0]);
     if (chs == 2) matrix(d, 1, s[1]);
+    SBC_PROF_LAP(SBC_PROF_MATRIX);
     synth(d, M == 8 ? &k_win8[0][10u - hd] : &k_win4[0][10u - hd], out0, out1, lr);
+    SBC_PROF_LAP(SBC_PROF_WINDOW);
     return true;
 }
 
@@ -522,6 +591,9 @@ bool SBC_ASM_RAM(sbc_dec_block16)(SbcDec *d, int16_t *lr) {
 
 bool sbc_dec_skip_block(SbcDec *d) {
     if (!d->p || d->block >= d->h.blocks) return false;
+#if SBC_ASM33
+    s_tab.d = NULL;   // prep8() runs at block 0, so a skipped block 0 would leave the last frame's table
+#endif
     d->pos = (uint16_t)(d->pos + d->blkbits);
     d->block++;
     return true;
