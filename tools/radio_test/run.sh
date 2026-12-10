@@ -16,7 +16,7 @@ mkdir -p "$WORK"
 SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
       "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
       "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/bt_avrcp.c" "$RADIO/sbc_dec.c" "$RADIO/bt_play.c"
-      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c")
+      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c" "$RADIO/radio_id.c")
 # The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
         -DDSPI_RADIO_BENCH -I"$RADIO" -I"$HERE")
@@ -37,7 +37,7 @@ status=0
 build() {  # name
     cc "${CFLAGS[@]}" -o "$WORK/$1" "$HERE/$1.c" "$HERE/fake_radio.c" "${SRCS[@]}"
 }
-for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test net_ip_test net_tcp_test net_dhcp_test net_mdns_test ctrl_wire_test radio_big_test; do
+for t in radio_sdpcm_test radio_bus_test bt_hci_test bt_ring_test radio_boot_test wifi_join_test wifi_scan_test radio_store_test net_ip_test net_tcp_test net_dhcp_test net_mdns_test ctrl_wire_test radio_big_test radio_id_test; do
     build "$t"
 done
 
@@ -54,6 +54,7 @@ echo "== net_dhcp_test";    "$WORK/net_dhcp_test" || status=1
 echo "== net_mdns_test (fuzz: 200000 packets)"; "$WORK/net_mdns_test" 200000 || status=1
 echo "== ctrl_wire_test (fuzz: 200000 datagrams)"; "$WORK/ctrl_wire_test" 200000 || status=1
 echo "== radio_big_test";   "$WORK/radio_big_test" || status=1
+echo "== radio_id_test (boot ID check, bit-banged, against a pin-level model)"; "$WORK/radio_id_test" || status=1
 # The same join and lease runs with the poll gate's pass: the Wi-Fi share only when radio_boot_wifi_due().
 for t in wifi_join_test net_dhcp_test; do
     cc "${CFLAGS[@]}" -DRADIO_TEST_GATED -o "$WORK/${t}_gated" "$HERE/$t.c" "$HERE/fake_radio.c" "${SRCS[@]}"

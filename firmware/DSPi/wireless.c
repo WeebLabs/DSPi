@@ -6,6 +6,7 @@
 #include "wireless.h"
 #include "audio_pipeline.h"
 #include "bt_audio.h"
+#include "radio/radio_id.h"
 #include "radio/radio_pio_bus.h"
 #include "radio/radio_port.h"
 #include "radio/radio_store.h"
@@ -130,13 +131,18 @@ static void mdns_config(void) {
 }
 
 // ---- Presence probe ("Radio presence probe" in current_architecture.md) ----
+#define PROBE_REG_ON_PIN 23u   // WL_REG_ON on a W board; regulator mode select on a plain Pico
+#define PROBE_DATA_PIN   24u   // gSPI data on a W board; VBUS sense on a plain Pico
 #define PROBE_CS_PIN     25u   // radio CS on a W board, where only its high level connects the VSYS divider
 #define PROBE_SENSE_PIN  29u   // VSYS/3 on a plain Pico; radio clock on a W board
 #define PROBE_SAMPLES    8u
 #define PROBE_SETTLE_US  1000u
+_Static_assert(PROBE_REG_ON_PIN == RADIO_PIN_REG_ON && PROBE_DATA_PIN == RADIO_PIN_DATA &&
+               PROBE_CS_PIN == RADIO_PIN_CS && PROBE_SENSE_PIN == RADIO_PIN_CLK, "probe pins are the radio pins");
 
 bool     wireless_absent;
 uint16_t wireless_probe_adc[2];
+uint8_t  wireless_probe_id;
 
 static uint16_t probe_mean(void) {
     uint32_t sum = 0;
@@ -144,11 +150,47 @@ static uint16_t probe_mean(void) {
     return (uint16_t)(sum / PROBE_SAMPLES);
 }
 
+static void id_reg_on(void *c, bool high) { (void)c; gpio_put(PROBE_REG_ON_PIN, high); }
+static void id_cs(void *c, bool high) { (void)c; gpio_put(PROBE_CS_PIN, high); }
+static void id_clk(void *c, bool high) { (void)c; gpio_put(PROBE_SENSE_PIN, high); }
+static void id_data_out(void *c, bool high) {
+    (void)c;
+    gpio_put(PROBE_DATA_PIN, high);
+    gpio_set_dir(PROBE_DATA_PIN, GPIO_OUT);
+}
+static void id_data_release(void *c) { (void)c; gpio_set_dir(PROBE_DATA_PIN, GPIO_IN); }
+static bool id_data_in(void *c) { (void)c; return gpio_get(PROBE_DATA_PIN); }
+static void id_wait_us(void *c, uint32_t us) { (void)c; busy_wait_us(us); }
+static const RadioIdPins k_id_pins = {
+    .reg_on = id_reg_on, .cs = id_cs, .clk = id_clk, .data_out = id_data_out,
+    .data_release = id_data_release, .data_in = id_data_in, .wait_us = id_wait_us,
+};
+
+// The ADC saw the plain-board divider: ask the radio itself over SIO (the PIO bus is not set up yet).
+static bool probe_ask_radio(void) {
+    gpio_init(PROBE_REG_ON_PIN);   // output latch 0: low as it turns output, so the radio stays off
+    gpio_set_dir(PROBE_REG_ON_PIN, GPIO_OUT);
+    gpio_put(PROBE_CS_PIN, 1);
+    gpio_init(PROBE_DATA_PIN);
+    gpio_set_dir(PROBE_DATA_PIN, GPIO_OUT);
+    gpio_set_pulls(PROBE_DATA_PIN, false, true);   // as radio_pio_bus.c op_attach()
+    gpio_set_input_hysteresis_enabled(PROBE_DATA_PIN, true);
+    gpio_init(PROBE_SENSE_PIN);
+    gpio_disable_pulls(PROBE_SENSE_PIN);
+    gpio_set_dir(PROBE_SENSE_PIN, GPIO_OUT);
+    return radio_id_check(&k_id_pins, NULL);
+}
+
 void wireless_probe(void) {
-    const uint32_t bit = 1u << PROBE_CS_PIN;
-    uint32_t pad_cs = pads_bank0_hw->io[PROBE_CS_PIN], pad_sense = pads_bank0_hw->io[PROBE_SENSE_PIN];
-    uint32_t ctrl_cs = io_bank0_hw->io[PROBE_CS_PIN].ctrl, ctrl_sense = io_bank0_hw->io[PROBE_SENSE_PIN].ctrl;
-    uint32_t oe = sio_hw->gpio_oe & bit, out = sio_hw->gpio_out & bit;
+    static const uint8_t pins[4] = { PROBE_REG_ON_PIN, PROBE_DATA_PIN, PROBE_CS_PIN, PROBE_SENSE_PIN };
+    const uint32_t bits = (1u << PROBE_REG_ON_PIN) | (1u << PROBE_DATA_PIN) | (1u << PROBE_CS_PIN) |
+                          (1u << PROBE_SENSE_PIN);
+    uint32_t pad[4], ctrl[4];
+    for (unsigned i = 0; i < 4; i++) {
+        pad[i] = pads_bank0_hw->io[pins[i]];
+        ctrl[i] = io_bank0_hw->io[pins[i]].ctrl;
+    }
+    uint32_t oe = sio_hw->gpio_oe & bits, out = sio_hw->gpio_out & bits;
 
     gpio_init(PROBE_CS_PIN);   // output latch 0, so the pin goes low as it turns output
     gpio_set_dir(PROBE_CS_PIN, GPIO_OUT);
@@ -162,16 +204,21 @@ void wireless_probe(void) {
     busy_wait_us(PROBE_SETTLE_US);
     wireless_probe_adc[1] = probe_mean();
     wireless_absent = wireless_probe_adc[0] > WIRELESS_PROBE_PLAIN_MIN;
+    if (wireless_absent) {
+        wireless_probe_id = WIRELESS_PROBE_ID_RAN;
+        if (probe_ask_radio()) {
+            wireless_probe_id |= WIRELESS_PROBE_ID_ANSWERED;
+            wireless_absent = false;
+        }
+    }
 
     // Back to the state the runtime left. Function first, so RP2350 pad isolation latches an undriven pin.
-    io_bank0_hw->io[PROBE_CS_PIN].ctrl = ctrl_cs;
-    io_bank0_hw->io[PROBE_SENSE_PIN].ctrl = ctrl_sense;
-    sio_hw->gpio_clr = bit & ~out;
+    for (unsigned i = 0; i < 4; i++) io_bank0_hw->io[pins[i]].ctrl = ctrl[i];
+    sio_hw->gpio_clr = bits & ~out;
     sio_hw->gpio_set = out;
-    sio_hw->gpio_oe_clr = bit & ~oe;
+    sio_hw->gpio_oe_clr = bits & ~oe;
     sio_hw->gpio_oe_set = oe;
-    pads_bank0_hw->io[PROBE_CS_PIN] = pad_cs;
-    pads_bank0_hw->io[PROBE_SENSE_PIN] = pad_sense;
+    for (unsigned i = 0; i < 4; i++) pads_bank0_hw->io[pins[i]] = pad[i];
     reset_unreset_block_num_wait_blocking(RESET_ADC);   // the runtime leaves the ADC out of reset at reset values
     if (wireless_absent) s_radio.error = RADIO_E_NO_RADIO;
 }

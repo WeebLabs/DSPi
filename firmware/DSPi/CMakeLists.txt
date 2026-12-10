@@ -231,7 +231,7 @@ if (DSPI_RADIO)
     set(RADIO_SOURCES radio/radio_bus.c radio/radio_sdpcm.c radio/radio_svc.c radio/radio_boot.c
                       radio/bt_ring.c radio/bt_hci.c radio/bt_ctl.c radio/wifi_join.c radio/wifi_scan.c radio/radio_store.c
                       radio/net_ip.c radio/net_tcp.c radio/net_dhcp.c radio/net_mdns.c radio/ctrl_wire.c radio/ctrl_radio.c
-                      radio/radio_pio_bus.c radio/radio_port.c radio/sbc_dec.c radio/bt_host.c radio/bt_l2cap.c
+                      radio/radio_pio_bus.c radio/radio_port.c radio/radio_id.c radio/sbc_dec.c radio/bt_host.c radio/bt_l2cap.c
                       radio/bt_sdp.c radio/bt_avdtp.c radio/bt_avrcp.c radio/bt_play.c wireless.c bt_audio.c vendor/vc_page_radio.c
                       control_surfaces_text.c)
     # The M33 kernels link right after sbc_dec.c: the measured RAM layout, and the order the 3,256 B .data

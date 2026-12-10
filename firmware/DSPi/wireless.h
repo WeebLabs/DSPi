@@ -15,13 +15,17 @@
 #include "radio/bt_prof.h"
 
 // Radio presence ("Radio presence probe" in current_architecture.md). wireless_probe() runs first in
-// main() and sets wireless_absent only on positive evidence of a plain Pico; until then it reads present.
+// main() and sets wireless_absent only when the ADC sees a plain Pico and the radio does not answer.
 void wireless_probe(void);
 extern bool wireless_absent;
 static inline bool wireless_present(void) { return !wireless_absent; }
 // Probe ADC means in counts: [0] GPIO 29 pulled down, [1] pulled up (RADIO.PRESENCE).
 extern uint16_t wireless_probe_adc[2];
 #define WIRELESS_PROBE_PLAIN_MIN 310u   // 0.25 V at the 3.3 V reference: above this the divider is there
+// ID check (radio/radio_id.c), run only when the ADC saw the divider: a radio that answers overrules it.
+extern uint8_t wireless_probe_id;
+#define WIRELESS_PROBE_ID_RAN       0x01u
+#define WIRELESS_PROBE_ID_ANSWERED  0x02u
 
 void wireless_claim_pio(void);       // first in core0_init(): before any PIO1 program loads
 void wireless_claim_dma(void);       // right after usb_sound_card_init()

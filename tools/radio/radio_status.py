@@ -134,10 +134,13 @@ def fmt_presence(dev):
     gets, _ = dev.paged_commands().get(RADIO_PAGE, (frozenset(), frozenset()))
     if (RADIO_PRESENCE & 0xFF) not in gets:
         return None
-    absent, _, down, up, limit = struct.unpack("<BBHHH", dev.pget(RADIO_PRESENCE, length=8))
+    absent, idc, down, up, limit = struct.unpack("<BBHHH", dev.pget(RADIO_PRESENCE, length=8))
     volts = lambda n: f"{n} ({n * 3.3 / 4095:.2f} V)"
+    # Byte 1 was 0 before the ID check existed, which reads as "not run".
+    check = ("ID check not run" if not idc & 1 else
+             "ID check: radio answered" if idc & 2 else "ID check: no answer")
     return (f"presence   {'NO RADIO FITTED' if absent else 'radio assumed present'}  GPIO 29 pull-down "
-            f"{volts(down)}, pull-up {volts(up)}, threshold {volts(limit)}")
+            f"{volts(down)}, pull-up {volts(up)}, threshold {volts(limit)}; {check}")
 
 
 def mac_plus_one(mac):

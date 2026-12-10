@@ -44,6 +44,7 @@ static VcResult radio_status_get(VcCtx *c) {
 // Layout: pages/radio.def; method and rule: current_architecture.md "Radio presence probe".
 static VcResult radio_presence_get(VcCtx *c) {
     vc_out_u8(c, 0, wireless_absent ? 1u : 0u);
+    vc_out_u8(c, 1, wireless_probe_id);
     vc_out_u16(c, 2, wireless_probe_adc[0]);
     vc_out_u16(c, 4, wireless_probe_adc[1]);
     vc_out_u16(c, 6, WIRELESS_PROBE_PLAIN_MIN);
