@@ -41,7 +41,7 @@ static void test_layout(void) {
     RadioStoreRec r;
     radio_store_defaults(&r);
     CHECK(r.magic == RADIO_STORE_MAGIC && r.version == 1 && r.size == 384 && memcmp(r.country, "XX", 2) == 0 &&
-          r.wifi_enable == 1 && r.ctrl_enable == 0 && r.wifi.ssid_len == 0, "defaults");
+          r.wifi_enable == 1 && r.ctrl_enable == RADIO_CTRL_OPEN && r.wifi.ssid_len == 0, "defaults");
     put(&r);
     CHECK(radio_store_view(sector, sizeof sector) == (const RadioStoreRec *)sector, "defaults read back");
     CHECK(radio_store_view(sector, 100) == NULL, "short view refused");

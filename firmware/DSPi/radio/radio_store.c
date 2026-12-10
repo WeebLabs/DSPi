@@ -12,6 +12,7 @@ void radio_store_defaults(RadioStoreRec *r) {
     r->country[0] = 'X';
     r->country[1] = 'X';
     r->wifi_enable = 1;
+    r->ctrl_enable = RADIO_CTRL_OPEN;  // open mode on by default; UDP control itself stays off
     radio_store_seal(r);
 }
 
