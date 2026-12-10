@@ -19,7 +19,7 @@ VC_CMD(0x20, WIFI_SSID, radio_wifi_ssid_get, radio_wifi_ssid_set,
 VC_CMD(0x21, WIFI_PASSPHRASE, VC_NONE, radio_wifi_key_set,
        INDEX, 0, 1, 32, VC_F_USB_ONLY, 0, "SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK")
 VC_CMD(0x22, WIFI_COUNTRY, radio_wifi_country_get, radio_wifi_country_set,
-       NONE, 6, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART | VC_F_WIRED_ONLY, 0, "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio")
+       NONE, 6, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio")
 VC_CMD(0x23, WIFI_COMMIT, VC_NONE, radio_wifi_commit_set,
        NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join")
 VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
@@ -27,7 +27,7 @@ VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
 VC_CMD(0x25, WIFI_STATUS, radio_wifi_status_get, VC_NONE,
        NONE, 40, 0, 0, 0, 0, "u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason")
 VC_CMD(0x26, WIFI_ENABLE, radio_wifi_enable_get, radio_wifi_enable_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_FLASH | VC_F_WIRED_ONLY, 0, "u8 0 or 1: join the stored network")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_FLASH, 0, "u8 0 or 1: join the stored network")
 // Wi-Fi scan. Flag and state numbers: radio/wifi_scan.h. Results live in the transient region.
 VC_CMD(0x27, WIFI_SCAN, radio_wifi_scan_get, radio_wifi_scan_set,
        NONE, 16, 1, 33, 0, 0, "GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results")

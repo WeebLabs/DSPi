@@ -91,14 +91,6 @@ uint8_t radio_store_finish(RadioStoreRec *r, uint8_t security, bool key_new) {
     return WIFI_R_NONE;
 }
 
-bool radio_store_factory(RadioStoreRec *r) {
-    if (!r->ctrl_enable && !r->airplay && !r->bt_cfg) return false;
-    r->ctrl_enable = 0;
-    r->airplay = 0;
-    r->bt_cfg = 0;
-    return true;
-}
-
 void radio_store_forget(RadioStoreRec *r, bool all) {
     if (all) {
         radio_store_defaults(r);

@@ -699,9 +699,10 @@ def cmd_wifi_test(dev, which):
             check(stored == cc and s and s["state"] == ST_UP and b and b["state"] == BT_READY,
                   f"country {cc}: stored, radio UP, Bluetooth READY")
 
-    if which in ("d2", "all"):
+    if which in ("factory", "all"):
         dev.pset(WIFI_COUNTRY, b"GB")
         wait_write(dev)
+        ctrl0 = dev.pget(DIAG_RADIO_CTRL)[0]
         dev.pset(DIAG_RADIO_CTRL, b"\x07")
         wait_write(dev)
         check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "control bits stored, open mode included")
@@ -709,8 +710,10 @@ def cmd_wifi_test(dev, which):
         dev.pset(STORE_FACTORY_RESET)
         time.sleep(1.0)
         wait_write(dev)
-        check(dev.pget(DIAG_RADIO_CTRL)[0] == 0, "D2: factory reset turns wireless control and open mode off")
-        check(get_ssid(dev) == ssid and get_country(dev)[0] == "GB", "D2: network and country kept")
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "factory reset keeps wireless control and open mode")
+        check(get_ssid(dev) == ssid and get_country(dev)[0] == "GB", "factory reset keeps network and country")
+        dev.pset(DIAG_RADIO_CTRL, bytes([ctrl0]))
+        wait_write(dev)
 
     if which in ("forget-bt", "all"):
         def kept():   # stored settings scope 2 must leave alone; no key, token or phone address
@@ -1687,9 +1690,9 @@ def main(argv=None):
                     help="with --airplay: fixed latency of the next stream (0 the ring's default, else 20 to 2000)")
     ap.add_argument("--scan", nargs="?", const="", metavar="SSID",
                     help="scan for Wi-Fi networks; an SSID also probes for that (hidden) network")
-    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "d2", "forget-bt", "forget",
+    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "factory", "forget-bt", "forget",
                                             "all"],
-                    help="credential-free Wi-Fi checks with dummy values (d2 and forget need a bench build; "
+                    help="credential-free Wi-Fi checks with dummy values (factory and forget need a bench build; "
                          "forget-bt and all erase every Bluetooth pairing)")
     a = ap.parse_args(argv)
     try:
@@ -1699,7 +1702,7 @@ def main(argv=None):
                     [DIAG_NET_RENEW] if a.renew else [DIAG_BT_INJECT] if a.bt_inject is not None else
                     [DIAG_BT_PROF] if a.bt_prof is not None else
                     [DIAG_BT_HEADROOM] if a.bt_headroom is not None else
-                    [DIAG_RADIO_CTRL] if a.wifi_test in ("d2", "forget", "all") else [])
+                    [DIAG_RADIO_CTRL] if a.wifi_test in ("factory", "forget", "all") else [])
         if a.usb:
             return cmd_usb(dev)
         if a.airplay is not None:

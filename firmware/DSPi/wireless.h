@@ -89,7 +89,6 @@ uint8_t wireless_bt_set(uint8_t cfg);
 uint16_t wireless_bt_pending(void);
 uint8_t wireless_bt_bond_queue(void);   // the stored record in flash, NULL when none
 uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
-void wireless_factory_reset(void);           // decision D2; safe before wireless_init()
 uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);
 // Wireless control (Phase 4). Both queue a settings write and return a VcResult. The token is
 // write-only: nothing reads it back.

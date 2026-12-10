@@ -619,7 +619,7 @@ The preset store, the startup policy, IO configuration persistence, factory rese
 | 0x16 | `STARTUP` | G, S | none | 2 | 2 | DEFERRED, FLASH, RESTART | Startup mode and default slot |
 | 0x20 | `OUTPUT_CONFIG_MODE` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | IO config persistence: 0 independent, 1 with preset; other values store 0 |
 | 0x21 | `OUTPUT_CONFIG_SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the live IO config to the device-wide block |
-| 0x30 | `FACTORY_RESET` | S0 | none | - | 0 | DEFERRED, RESTART, WIRED_ONLY | Reset the live state to factory defaults; stored presets are kept and no flash is written |
+| 0x30 | `FACTORY_RESET` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written |
 | 0x40 | `ALL_PARAMS` | G, S | none | 5920 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V38; a SET must be the whole struct |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
@@ -676,19 +676,19 @@ Input source selection, the S/PDIF, I2S and ADAT receivers, LG Sound Sync, AC-3 
 | 0x12 | `SOURCE_NAME` | G, S | source ID | 32 | 1-32 | DEFERRED, FLASH, RESTART | User name of one input source; a leading NUL clears it |
 | 0x20 | `SPDIF_RX_STATUS` | G | none | 16 | - |  | S/PDIF receiver status packet |
 | 0x21 | `SPDIF_RX_CH_STATUS` | G | none | 24 | - |  | S/PDIF channel status bytes |
-| 0x22 | `SPDIF_RX_PIN` | G, S | S/PDIF input | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | GPIO of one S/PDIF input; 0xFF restores its default |
+| 0x22 | `SPDIF_RX_PIN` | G, S | S/PDIF input | 1 | 1 | DEFERRED, RESTART | GPIO of one S/PDIF input; 0xFF restores its default |
 | 0x24 | `SPDIF_RX_CONFIG` | G | none | 7 | - |  | Input count limit, block switch, block count, then one GPIO per input |
 | 0x25 | `SPDIF_RX_PIN_AVAIL` | G | S/PDIF input | 24 | - |  | Pins one S/PDIF input could take: status, flags, generation, valid and free masks |
 | 0x26 | `SPDIF_RX_COUNT` | G, S | none | 1 | 1 |  | S/PDIF inputs in the block, 1 to 4; inputs 1 to N hold their pins while the block is on |
 | 0x27 | `SPDIF_RX_ENABLE` | G, S | none | 1 | 1 |  | S/PDIF input block switch, 0 or 1 |
 | 0x28 | `SPDIF_RX_BITSTREAM_STATUS` | G | none | 16 | - |  | IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info |
-| 0x30 | `I2S_RX_PIN` | G, S | I2S pair | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | Data GPIO of one I2S RX stereo pair; 0xFF restores its default |
+| 0x30 | `I2S_RX_PIN` | G, S | I2S pair | 1 | 1 | DEFERRED, RESTART | Data GPIO of one I2S RX stereo pair; 0xFF restores its default |
 | 0x31 | `I2S_RX_CHANNELS` | G, S | none | 1 | 1 | DEFERRED, RESTART | I2S input channel count, 2, 4, 6 or 8 |
 | 0x32 | `I2S_RX_RATE` | G, S | none | 4 | 4 | DEFERRED, RESTART | Selected I2S and ADAT master rate in Hz: 44100, 48000 or 96000 |
 | 0x33 | `I2S_RX_PIN_AVAIL` | G | I2S pair | 24 | - |  | Pins one I2S RX pair could take: status, flags, generation, valid and free masks |
 | 0x34 | `I2S_RX_ENABLE` | G, S | none | 1 | 1 |  | I2S input block switch, 0 or 1; on holds the clock pair and counted data pins |
 | 0x40 | `ADAT_RX_ENABLE` | G, S | none | 1 | 1 |  | ADAT input enable (build: `PICO_RP2350` only) |
-| 0x41 | `ADAT_RX_PIN` | G, S | none | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | ADAT input GPIO; 0xFF clears it while the input is disabled (build: `PICO_RP2350` only) |
+| 0x41 | `ADAT_RX_PIN` | G, S | none | 1 | 1 | DEFERRED, RESTART | ADAT input GPIO; 0xFF clears it while the input is disabled (build: `PICO_RP2350` only) |
 | 0x42 | `ADAT_RX_CLOCK_MODE` | G, S | none | 1 | 1 | DEFERRED, RESTART | ADAT input clock mode, 0 master or 1 slave (build: `PICO_RP2350` only) |
 | 0x43 | `ADAT_RX_STATUS` | G | none | 20 | - |  | ADAT input status packet (build: `PICO_RP2350` only) |
 | 0x44 | `ADAT_RX_PIN_AVAIL` | G | none | 24 | - |  | Pins the ADAT input could take: status, flags, generation, valid and free masks (build: `PICO_RP2350` only) |
@@ -1648,7 +1648,7 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 | 0x13 | `EXT_STATUS` | G | none | 24 | - |  | Group and macro limits, validity and the running macro |
 | 0x18 | `SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the whole live configuration |
 | 0x19 | `REVERT` | S0 | none | - | 0 | DEFERRED | Discard the live preview and re-apply the stored configuration |
-| 0x20 | `BINDING` | G, S | CS slot | 24 | 24 | DEFERRED, WIRED_ONLY | One binding, live preview |
+| 0x20 | `BINDING` | G, S | CS slot | 24 | 24 | DEFERRED | One binding, live preview |
 | 0x21 | `SLOT_NAME` | G, S | CS slot | 32 | 1-32 | DEFERRED | Slot name, NUL padded; a single NUL clears it |
 | 0x22 | `BINDING_PIN_AVAIL` | G | `(CS type << 8) \| slot` | 80 | - |  | Pins a binding of one type in one slot could take: status, flags, generation, masks, shareable |
 | 0x30 | `IR_CMD` | G, S | CS sub-slot | 16 | 16 | DEFERRED | One IR command, live preview |
@@ -1886,8 +1886,8 @@ The UART and I2C control transports. Both ship disabled. Their configuration is 
 
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
-| 0x10 | `UART_CONFIG` | G, S | none | 8 | 8 | SET_USB_ONLY, DEFERRED, FLASH, RESTART, WIRED_ONLY | Stored UART control config; the apply result is in STATUS |
-| 0x11 | `I2C_CONFIG` | G, S | none | 8 | 8 | SET_USB_ONLY, DEFERRED, FLASH, RESTART, WIRED_ONLY | Stored I2C target control config; the apply result is in STATUS |
+| 0x10 | `UART_CONFIG` | G, S | none | 8 | 8 | SET_USB_ONLY, DEFERRED, FLASH, RESTART | Stored UART control config; the apply result is in STATUS |
+| 0x11 | `I2C_CONFIG` | G, S | none | 8 | 8 | SET_USB_ONLY, DEFERRED, FLASH, RESTART | Stored I2C target control config; the apply result is in STATUS |
 | 0x12 | `STATUS` | G | none | 8 | - |  | Last apply result and live state of each control transport |
 | 0x13 | `UART_PIN_AVAIL` | G | none | 72 | - |  | UART TX and RX pins by instance: status, flags, generation, valid and free masks |
 | 0x14 | `I2C_PIN_AVAIL` | G | none | 72 | - |  | I2C SDA and SCL pins by instance: status, flags, generation, valid and free masks |
@@ -1934,14 +1934,14 @@ The I2S clock pins and clock mode, which I2S input and I2S output share, and the
 
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
-| 0x10 | `I2S_BCK_PIN` | G, S | role 0-1 | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | BCK GPIO of role 0 master or unified, 1 slave (LRCLK is BCK + 1); 0xFF restores the default |
-| 0x11 | `I2S_CLOCK_PIN_MODE` | G, S | none | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | 0 one clock pair for both modes, 1 a separate slave pair |
-| 0x12 | `I2S_CLOCK_MODE` | G, S | none | 1 | 1 | DEFERRED, RESTART, WIRED_ONLY | I2S clock mode, 0 master or 1 slave |
+| 0x10 | `I2S_BCK_PIN` | G, S | role 0-1 | 1 | 1 | DEFERRED, RESTART | BCK GPIO of role 0 master or unified, 1 slave (LRCLK is BCK + 1); 0xFF restores the default |
+| 0x11 | `I2S_CLOCK_PIN_MODE` | G, S | none | 1 | 1 | DEFERRED, RESTART | 0 one clock pair for both modes, 1 a separate slave pair |
+| 0x12 | `I2S_CLOCK_MODE` | G, S | none | 1 | 1 | DEFERRED, RESTART | I2S clock mode, 0 master or 1 slave |
 | 0x13 | `I2S_SLAVE_STATUS` | G | none | 16 | - |  | I2S slave clock lock state and measured rate |
 | 0x14 | `I2S_BCK_PIN_AVAIL` | G | role 0-1 | 24 | - |  | BCK pins one clock pair could take (LRCLK is BCK + 1): status, flags, generation, valid and free masks |
-| 0x20 | `MCK_ENABLE` | G, S | none | 1 | 1 | WIRED_ONLY | MCK output enable |
-| 0x21 | `MCK_PIN` | G, S | none | 1 | 1 | WIRED_ONLY | MCK GPIO, a clk_gpout pin; 0xFF restores the default |
-| 0x22 | `MCK_MULTIPLIER` | G, S | none | 1 | 1 | WIRED_ONLY | MCK multiplier, 0 for 128x or 1 for 256x |
+| 0x20 | `MCK_ENABLE` | G, S | none | 1 | 1 |  | MCK output enable |
+| 0x21 | `MCK_PIN` | G, S | none | 1 | 1 |  | MCK GPIO, a clk_gpout pin; 0xFF restores the default |
+| 0x22 | `MCK_MULTIPLIER` | G, S | none | 1 | 1 |  | MCK multiplier, 0 for 128x or 1 for 256x |
 | 0x23 | `MCK_PIN_AVAIL` | G | none | 24 | - |  | Pins MCK could take: status, flags, generation, valid and free masks |
 
 <!-- VC:END CLOCK -->
@@ -2000,11 +2000,11 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 | 0x14 | `PRESENCE` | G | none | 8 | - |  | u8 1 no radio fitted (plain Pico; the radio stays off and RADIO.STATUS error is NO_RADIO 17), 0 radio assumed present; u8 0; u16 GPIO 29 ADC mean with GPIO 25 low and the pull-down on, the same with the pull-up on, the plain-board threshold (counts, 3.3 V full scale 4095; no radio when the pull-down mean is above it) (build: `DSPI_RADIO` only) |
 | 0x20 | `WIFI_SSID` | G, S | none | 33 | 1-32 | SET_USB_ONLY | GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT (build: `DSPI_RADIO` only) |
 | 0x21 | `WIFI_PASSPHRASE` | S | index | - | 1-32 | USB_ONLY | SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK (build: `DSPI_RADIO` only) |
-| 0x22 | `WIFI_COUNTRY` | G, S | none | 6 | 2 | DEFERRED, FLASH, RESTART, WIRED_ONLY | GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio (build: `DSPI_RADIO` only) |
+| 0x22 | `WIFI_COUNTRY` | G, S | none | 6 | 2 | DEFERRED, FLASH, RESTART | GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio (build: `DSPI_RADIO` only) |
 | 0x23 | `WIFI_COMMIT` | S | none | - | 1 | SET_USB_ONLY, DEFERRED, FLASH | SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join (build: `DSPI_RADIO` only) |
 | 0x24 | `WIFI_FORGET` | S | none | - | 1 | SET_USB_ONLY, DEFERRED, FLASH | SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE (build: `DSPI_RADIO` only) |
 | 0x25 | `WIFI_STATUS` | G | none | 40 | - |  | u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason (build: `DSPI_RADIO` only) |
-| 0x26 | `WIFI_ENABLE` | G, S | none | 1 | 1 | DEFERRED, FLASH, WIRED_ONLY | u8 0 or 1: join the stored network (build: `DSPI_RADIO` only) |
+| 0x26 | `WIFI_ENABLE` | G, S | none | 1 | 1 | DEFERRED, FLASH | u8 0 or 1: join the stored network (build: `DSPI_RADIO` only) |
 | 0x27 | `WIFI_SCAN` | G, S | none | 16 | 1-33 |  | GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results (build: `DSPI_RADIO` only) |
 | 0x28 | `WIFI_SCAN_RESULTS` | G | index | var | - |  | wValue first entry: u8 total, first, count (up to 5), entry size 44; then entries: u8 SSID length, SSID[32], BSSID[6], channel; i8 RSSI; u8 security flags, cipher flags, times heard (build: `DSPI_RADIO` only) |
 | 0x30 | `NET_STATUS` | G | none | 68 | - |  | u8 DHCP state, flags (1 link up, 2 address in use), NAKs, declines; u8[4] IP, mask, router, DHCP server; u32 lease s left (0xFFFFFFFF infinite), s to renewal; u32 frames in, dropped, oversize, ARP replies, echo replies; u16 leases, renewals; u8[6] server MAC; u8 sends of the current DHCP message, 0; u32 Ethernet frames lost to a busy buffer, ms to the next DHCP step (build: `DSPI_RADIO` only) |
@@ -2107,7 +2107,7 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x71 | `RADIO_UPLOAD_VERIFY` | G, S0 | none | 20 | 0 | USB_ONLY, RESTART | SET restarts the radio with a chip RAM readback. GET u8 state, match, u16 0, u32 blob CRC, read CRC, first mismatch, bytes (build: `DSPI_RADIO_BENCH` only) |
 | 0x72 | `BT_SNOOP_READ` | G | byte offset | var | - |  | HCI capture since the last radio restart from byte offset wValue: u16 bytes logged, records dropped, then up to 192 log bytes (format: radio/bt_snoop.h) (build: `DSPI_RADIO_BENCH` only) |
 | 0x74 | `USB_HEALTH` | G | none | 52 | - |  | u32 SETUPs queued, EP0 stages done; u16 bus resets, unplugs, suspends, resumes, mounts, unmounts; u8[8] last SETUP; u32 ms since it (0xFFFFFFFF none); u8 flags (1 mounted, 2 suspended, 4 ready), previous reset (0 power-on, 1 watchdog timeout, 2 software); u16 control requests the stack processed (low 16 bits); u32[4] previous boot's copy (build: `DSPI_RADIO_BENCH` only) |
-| 0x75 | `RADIO_CTRL_ENABLE` | G, S | none | 1 | 1 | USB_ONLY, DEFERRED, FLASH | u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write (build: `DSPI_RADIO_BENCH` only) |
+| 0x75 | `RADIO_CTRL_ENABLE` | G, S | none | 1 | 1 | USB_ONLY, DEFERRED, FLASH | u8 stored wireless control enable bits (RADIO_CTRL_*), kept by factory reset; SET queues a write (build: `DSPI_RADIO_BENCH` only) |
 | 0x76 | `RADIO_POLL_PEAKS` | G, S0 | none | 60 | 0 |  | u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears, with the UDP control worst dispatch time (build: `DSPI_RADIO_BENCH` only) |
 | 0x77 | `RADIO_NET_RENEW` | S | none | - | 1 | USB_ONLY | SET u8 1 renew now (T1), 2 rebind now (T2), 3 expire the lease now; ignored without a lease (build: `DSPI_RADIO_BENCH` only) |
 | 0x78 | `RADIO_TCP_STATUS` | G | none | 44 | - |  | u8 state (TcpState), flags, retries, last end reason; u16 our port, peer port; u32 peer IPv4; u16 peer window, send buffer bytes, retransmit timeout ms, send MSS; u16 segments in, out, retransmits, bad, accepted, refused, to closed port, RSTs in, RSTs out, out-of-order dropped, timeouts, 0 (build: `DSPI_RADIO_BENCH` only) |

@@ -118,7 +118,7 @@ The arena lease and its synchronous end in `input_arena_claim()` (`airplay_arena
 
 - **Landed:** SBC decoder (stage 1), HCI host (2), L2CAP and SDP (3), AVDTP counting sink (4), `RADIO.BT_CONFIG` 0x55, `RADIO.BT_AUDIO_STATUS` 0x54, bench `DIAG.RADIO_SBC_BENCH` 0x7C.
 - **MTUs** 672 B on SDP and 1,000 B on media [S]. ACL credits capped at 3 [S].
-- **Factory reset** switches Bluetooth audio off (`bt_cfg` 0) and keeps bonds [S].
+- **Factory reset** keeps `bt_cfg` and bonds since 2026-12-10 (until then it set `bt_cfg` 0) [S].
 - **SBC accuracy:** within 97.4 dB of a float decoder over 736 configs, at most 1 LSB16; about 80 dB against ffmpeg's s16 decoder [M, host].
 - **On the board:** host READY with scan 3 written, 9 commands, none failed; steady poll peak 158 µs (93 µs before); 45 s USB loopback with zero residual [M].
 - **Open:** during `radio_status.py --restart 3 --bt` the board stopped answering vendor requests on EP0. Not yet explained; it must be found before stage 5. Pairing and streaming from a phone are not yet measured.

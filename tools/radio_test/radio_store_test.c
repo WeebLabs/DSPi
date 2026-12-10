@@ -138,7 +138,7 @@ static void test_transforms(void) {
     CHECK(radio_country_ok("GB") && !radio_country_ok("gb") && !radio_country_ok("G1"), "country letters");
 }
 
-static void test_factory_forget(void) {
+static void test_forget(void) {
     RadioStoreRec r;
     radio_store_defaults(&r);
     set_ssid(&r, "Home");
@@ -147,16 +147,6 @@ static void test_factory_forget(void) {
     r.ctrl_enable = RADIO_CTRL_UDP | RADIO_CTRL_BLE;
     memset(r.bonds, 0x77, sizeof r.bonds);
     memset(r.token, 0x33, sizeof r.token);
-    RadioStoreRec a = r;
-    CHECK(radio_store_factory(&a) && a.ctrl_enable == 0, "D2: control off");
-    CHECK(memcmp(&a.wifi, &r.wifi, sizeof r.wifi) == 0 && memcmp(a.bonds, r.bonds, sizeof r.bonds) == 0 &&
-          memcmp(a.country, "GB", 2) == 0 && memcmp(a.token, r.token, 8) == 0, "D2: network, bonds, country kept");
-    CHECK(!radio_store_factory(&a), "D2: a second reset changes nothing");
-    a.airplay = 1;
-    CHECK(radio_store_factory(&a) && a.airplay == 0, "D2: AirPlay off");
-    a.bt_cfg = 0x07;
-    CHECK(radio_store_factory(&a) && a.bt_cfg == 0 && memcmp(a.bonds, r.bonds, sizeof r.bonds) == 0,
-          "D2: Bluetooth audio off, bonds kept");
     RadioStoreRec b = r;
     radio_store_forget(&b, false);
     CHECK(b.wifi.ssid_len == 0 && b.wifi.key_len == 0 && b.wifi.key[0] == 0 && memcmp(b.country, "GB", 2) == 0 &&
@@ -245,7 +235,7 @@ int main(void) {
     test_corruption();
     test_version();
     test_transforms();
-    test_factory_forget();
+    test_forget();
     test_bonds();
     return test_summary("radio_store_test");
 }

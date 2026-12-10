@@ -55,10 +55,6 @@ bool radio_store_key_part(RadioStoreRec *r, uint8_t half, const uint8_t *p, uint
 // Turns staged settings into a storable network. key_new: a key was sent in this stage, so
 // 64 hex digits become a PMK. Returns WIFI_R_NONE or WIFI_R_BAD_CONFIG; r is changed only on success.
 uint8_t radio_store_finish(RadioStoreRec *r, uint8_t security, bool key_new);
-// Decision D2: factory reset keeps credentials and bonds and turns wireless control, AirPlay and
-// Bluetooth audio off.
-// Returns true when the record changed.
-bool radio_store_factory(RadioStoreRec *r);
 // all false: forget the Wi-Fi network only; true: every radio setting back to defaults.
 void radio_store_forget(RadioStoreRec *r, bool all);
 

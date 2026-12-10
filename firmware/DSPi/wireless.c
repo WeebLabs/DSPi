@@ -54,7 +54,7 @@
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
-       OP_FACTORY = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
+       OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -768,7 +768,7 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     }
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
-        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_FACTORY | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT);
+        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -781,16 +781,6 @@ uint8_t wireless_wifi_country_set(const char cc[2]) {
 uint8_t wireless_wifi_enable_set(bool on) {
     s_op_enable = on;
     return queue_op(OP_ENABLE);
-}
-
-// Decision D2: keep the network and bonds, switch wireless control off. Writes only on a change.
-void wireless_factory_reset(void) {
-    if (wireless_absent) return;   // nothing may queue a radio settings write without a radio
-    const RadioStoreRec *r = wireless_store();
-    if ((r && (r->ctrl_enable || r->airplay || r->bt_cfg)) || (s_ops & (OP_CTRL | OP_AIRPLAY | OP_BT))) {
-        s_ops &= (uint16_t)~(OP_CTRL | OP_AIRPLAY | OP_BT);
-        s_ops |= OP_FACTORY;
-    }
 }
 
 bool wireless_store_write_pending(void) { return s_ops != 0; }
@@ -825,7 +815,6 @@ void wireless_store_write(void) {
     // A bond queued before the write, even one paired after the forget, goes with the rest.
     if (ops & OP_FORGET_BT) radio_store_forget_bonds(n);
     else if (ops & OP_BOND) bt_audio_bond_apply(n);
-    if (ops & OP_FACTORY) radio_store_factory(n);
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
     bool join_changed = !o || memcmp(&o->wifi, &n->wifi, sizeof n->wifi) != 0 || o->wifi_enable != n->wifi_enable;
@@ -896,7 +885,6 @@ uint8_t wireless_ctrl_config_set(uint8_t bits, uint16_t port) {
     if (port && port < 1024u) return VC_ERR_VALUE;
     s_op_ctrl = bits;
     s_op_port = port;
-    s_ops &= (uint16_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_CTRL);
 }
 
@@ -916,7 +904,6 @@ uint16_t wireless_ctrl_pending(void) { return (uint16_t)((s_ops & OP_CTRL) ? 0x1
 #if defined(DSPI_RADIO_AIRPLAY)
 uint8_t wireless_airplay_set(bool on) {
     s_op_airplay = on;
-    s_ops &= (uint16_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_AIRPLAY);
 }
 
@@ -926,7 +913,6 @@ uint16_t wireless_airplay_pending(void) { return (uint16_t)((s_ops & OP_AIRPLAY)
 uint8_t wireless_bt_set(uint8_t cfg) {
     if (cfg & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
     s_op_bt = cfg;
-    s_ops &= (uint16_t)~OP_FACTORY;   // the later request wins
     return queue_op(OP_BT);
 }
 

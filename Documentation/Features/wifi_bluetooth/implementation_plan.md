@@ -442,7 +442,7 @@ Bench variants add `-DDSPI_RADIO_BENCH=ON`, and `-DDSPI_LOOPBACK=ON` or `-DDSPI_
 
 **Work items.**
 1. `CTRL_SOURCE_UDP` 4 and `CTRL_SOURCE_BLE` 5, with `VC_NUM_SOURCES`, the bulk owner and the reboot mask following (research_integration.md 1.2).
-2. `VC_F_WIRED_ONLY`, refused for UDP and BLE in `vc_check()` beside line 134. It expands to 0 on non-radio builds so plain command tables stay identical. Tag `SYS.ENTER_BOOTLOADER`, every pin SET, the clock page, `XPORT.*` SETs and factory reset per decision D8. Radio credentials, enables, token and pairing already carry `VC_F_USB_ONLY`.
+2. `VC_F_WIRED_ONLY`, refused for UDP and BLE in `vc_check()` beside line 134. It expands to 0 on non-radio builds so plain command tables stay identical. Tag `SYS.ENTER_BOOTLOADER`, every pin SET, the clock page, `XPORT.*` SETs and factory reset per decision D8. Radio credentials, enables, token and pairing already carry `VC_F_USB_ONLY`. *Superseded 2026-12-10 (owner decision):* only `SYS.ENTER_BOOTLOADER` keeps `VC_F_WIRED_ONLY`; the USB-only flags are unchanged (current_architecture.md "Wired-only commands").
 3. `ctrl_wire.c`. Header per research_wifi.md 8.2 with an 8-byte token (section 4 item 10). Reply per 8.3. New status codes `0x08 AUTH` and `0x09 DISABLED`. Dedupe on `(last_seq, last_status)` (8.6). DISCOVER answered only while enabled. HELLO registers the notification peer, which expires after 10 s (8.8). Unauthenticated replies are capped at the DISCOVER size. Bad tokens are rate-limited to 8 per 10 s per source address, constant-time compare.
 4. `RADIO.CTRL_CONFIG` 0x40 (UDP and BLE enables, port), `VC_F_SET_USB_ONLY`. `RADIO.CTRL_TOKEN` 0x41 SET only, `VC_F_USB_ONLY`. `RADIO.CTRL_STATUS` 0x42 GET (peer, counters, rejects by reason).
 5. Chunk sessions in `vc_bulk.c` keyed by owner, with the external 500 ms stale rule and one session at a time. `vc_bulk_ext_check()` admits the chunk command for the radio sources. `vendor_is_bulk_set()` stays table-free. This is a shared refactor. USB behaviour must not change.
@@ -791,13 +791,13 @@ The blob licence notice must ship in product documentation (research_bus.md 7.2)
 | # | Decision | Recommendation | Blocks |
 |---|---|---|---|
 | D1 | May the blob be stored compressed? The licence permits redistribution "without modification". Also, the NVRAM file carries a Broadcom notice with no stated terms | Ship uncompressed until a legal read says compressed storage that inflates to identical bytes is allowed. Flash is not short | Phase 14 compression. NVRAM affects any distributed build |
-| D2 | What factory reset does to the radio sector | Keep Wi-Fi credentials and bonds (losing bonds strands iPhones). Turn wireless control off. A separate "forget all radio settings" command clears everything | Phase 2 |
+| D2 | What factory reset does to the radio sector | Keep Wi-Fi credentials and bonds (losing bonds strands iPhones). Turn wireless control off. A separate "forget all radio settings" command clears everything. *Superseded 2026-12-10:* factory reset leaves every radio setting alone; `RADIO.WIFI_FORGET` scope 1 (USB only) clears them | Phase 2 |
 | D3 | Source names for Bluetooth and AirPlay | Grow the name table to 10 slots in one directory bump (V28 to V29) in Phase 6, covering both sources | Phase 6 |
 | D4 | UDP control port | Pick an unassigned port after an IANA registry check, publish it in the mDNS SRV record, and keep DISCOVER on the same port | Phase 4 |
 | D5 | Second phone while one is connected | Refuse the second ACL with reason 0x0D while a phone is connected | Phase 6 |
 | D6 | AirPlay if Phase E shows bursting | Drop AirPlay. A ring large enough for a 2 s burst would need about 200 KB | Phase 11 |
 | D7 | Device ID vendor id | Use USB-IF VID 0x2E8B with source 0x0002 only if the product owner holds it, otherwise the owner's Bluetooth SIG company id | Phase 6 release (bench work can proceed) |
-| D8 | Factory reset and preset delete over wireless | Mark factory reset wired-only, since it can sever the link. Allow preset save and load | Phase 4 |
+| D8 | Factory reset and preset delete over wireless | Mark factory reset wired-only, since it can sever the link. Allow preset save and load. *Superseded 2026-12-10:* factory reset is allowed over Wi-Fi and no longer touches the radio | Phase 4 |
 | D9 | Setup network security | WPA2 with a per-device passphrase shown in Console, with an open network only as an explicit opt-in. A DIY board has no label, so if no-computer setup must work out of the box, choose open with the 5-minute window | Phase 10 |
 | D10 | Test devices available | Confirm which of iPhone, Android phone, second Mac, Windows PC and Linux PC are on hand, so Phase 6 onward has a fixed test matrix | Phase 6 |
 | D11 | RP2040 codec CPU gate | Include a codec on RP2040 only if Core 0 keeps at least 15 % headroom with the heaviest DSP preset while decoding | Phase 9 |

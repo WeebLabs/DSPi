@@ -5767,8 +5767,5 @@ void flash_factory_reset(void) {
     // philosophy as leaving the master-volume ceiling intact).
     dir_ensure();
     apply_output_config_from_mode(NULL, false);
-#ifdef DSPI_RADIO
-    wireless_factory_reset();
-#endif
     notify_end_bulk();
 }

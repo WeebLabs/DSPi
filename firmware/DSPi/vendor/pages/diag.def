@@ -82,7 +82,7 @@ VC_CMD(0x74, USB_HEALTH, diag_usb_health_get, VC_NONE,
        NONE, 52, 0, 0, 0, 0, "u32 SETUPs queued, EP0 stages done; u16 bus resets, unplugs, suspends, resumes, mounts, unmounts; u8[8] last SETUP; u32 ms since it (0xFFFFFFFF none); u8 flags (1 mounted, 2 suspended, 4 ready), previous reset (0 power-on, 1 watchdog timeout, 2 software); u16 control requests the stack processed (low 16 bits); u32[4] previous boot's copy")
 // Radio settings bench hook: lets a bench check exercise decision D2 before Phase 4 ships controls.
 VC_CMD(0x75, RADIO_CTRL_ENABLE, diag_radio_ctrl_get, diag_radio_ctrl_set,
-       NONE, 1, 1, 1, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write")
+       NONE, 1, 1, 1, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "u8 stored wireless control enable bits (RADIO_CTRL_*), kept by factory reset; SET queues a write")
 // wireless_poll() peaks per phase (wireless.h WPHASE_*, WPF_*) since boot or the last clear.
 VC_CMD(0x76, RADIO_POLL_PEAKS, diag_radio_peaks_get, diag_radio_peaks_set,
        NONE, 60, 0, 0, 0, 0, "u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears, with the UDP control worst dispatch time")
