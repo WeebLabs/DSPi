@@ -1577,6 +1577,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.FW_VERSION` | 0x0D | 0x11 | none | 80 | `DSPI_RADIO` |  |
 | `RADIO.BUS_STATS` | 0x0D | 0x12 | none | 52 | `DSPI_RADIO` |  |
 | `RADIO.PRESENCE` | 0x0D | 0x14 | none | 8 | `DSPI_RADIO` |  |
+| `RADIO.LED_CONFIG` | 0x0D | 0x15 | none | 4 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_SSID` | 0x0D | 0x20 | none | 33 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_COUNTRY` | 0x0D | 0x22 | none | 6 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_STATUS` | 0x0D | 0x25 | none | 40 | `DSPI_RADIO` |  |

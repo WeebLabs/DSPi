@@ -55,7 +55,7 @@
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
-       OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
+       OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400, OP_LED = 0x800 };
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -91,6 +91,8 @@ static uint16_t  s_op_port;
 static uint8_t   s_op_airplay;
 #endif
 static uint8_t   s_op_bt;
+static uint8_t   s_op_led;
+static uint8_t   s_led_mode;          // RADIO_LED_*, cached from the stored record
 static uint8_t   s_name_gen;          // device_name_generation() the radio names last followed
 #ifdef DSPI_RADIO_BENCH
 static bool      s_led_gap_long;      // double blink: the next off period is the long one
@@ -429,6 +431,7 @@ void wireless_init(void) {
 #endif
     bt_audio_init(&s_radio);
     bt_audio_config(r ? r->bt_cfg : 0);
+    s_led_mode = r ? r->led_mode : RADIO_LED_BLINK;
     radio_boot_restart(&s_radio, false);
 }
 
@@ -445,7 +448,8 @@ void wireless_restart(bool verify) {
     wireless_wake();
 }
 
-// One gpioout per toggle (research_bus.md 1.2). Skipped while a bench pause run owns
+// One gpioout per change (research_bus.md 1.2); solid and off send none once settled, but the
+// deadline still advances because it also paces full passes. Skipped while a bench pause run owns
 // the ioctl engine, so its response is never taken here. busy: this pass already did other work.
 static void led_heartbeat(uint32_t now, bool busy) {
     RadioSvc *s = &s_radio.svc;
@@ -461,14 +465,17 @@ static void led_heartbeat(uint32_t now, bool busy) {
         return;
     // A blink waits for a pass with nothing else in it, unless that has not come for LED_DEFER_MAX_US.
     if (busy && now - s_led_next_us < LED_DEFER_MAX_US) return;
-    uint32_t v[2] = { 1u << 0, s_led_on ? 0u : 1u << 0 };
-    if (radio_iovar_set(s, "gpioout", v, sizeof v) >= 0) {
-        s_led_on = !s_led_on;
-        s_led_pending = true;
+    bool want = s_led_mode == RADIO_LED_SOLID ? true : s_led_mode == RADIO_LED_OFF ? false : !s_led_on;
+    if (want != s_led_on) {
+        uint32_t v[2] = { 1u << 0, want ? 1u << 0 : 0u };
+        if (radio_iovar_set(s, "gpioout", v, sizeof v) >= 0) {
+            s_led_on = want;
+            s_led_pending = true;
+        }
     }
     uint32_t hold = LED_HALF_PERIOD_US;
 #ifdef DSPI_RADIO_BENCH
-    if (usb_health_bus_bad()) {
+    if (s_led_mode == RADIO_LED_BLINK && usb_health_bus_bad()) {
         if (s_led_on) {
             hold = LED_FLASH_US;
         } else {
@@ -815,7 +822,7 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     }
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
-        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT);
+        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_LED);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -859,6 +866,7 @@ void wireless_store_write(void) {
     if (ops & OP_AIRPLAY) n->airplay = s_op_airplay;
 #endif
     if (ops & OP_BT) n->bt_cfg = s_op_bt;
+    if (ops & OP_LED) n->led_mode = s_op_led;
     // A bond queued before the write, even one paired after the forget, goes with the rest.
     if (ops & OP_FORGET_BT) radio_store_forget_bonds(n);
     else if (ops & OP_BOND) bt_audio_bond_apply(n);
@@ -884,6 +892,7 @@ void wireless_store_write(void) {
 #endif
     if (ops & OP_FORGET_BT) bt_audio_unpair();
     bt_audio_config(r ? r->bt_cfg : 0);
+    s_led_mode = r ? r->led_mode : RADIO_LED_BLINK;
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;
     if (memcmp(cc, s_radio.country, 2) != 0) {
@@ -966,6 +975,14 @@ uint8_t wireless_bt_set(uint8_t cfg) {
 uint16_t wireless_bt_pending(void) {
     return (uint16_t)(((s_ops & OP_BT) ? 0x100u | s_op_bt : 0u) | ((s_ops & OP_BOND) ? 0x200u : 0u));
 }
+
+uint8_t wireless_led_set(uint8_t mode) {
+    if (mode > RADIO_LED_OFF) return VC_ERR_VALUE;
+    s_op_led = mode;
+    return queue_op(OP_LED);
+}
+
+uint16_t wireless_led_pending(void) { return (uint16_t)((s_ops & OP_LED) ? 0x100u | s_op_led : 0u); }
 
 // A bond from pairing: bt_audio.c keeps it in its lease until the write takes it.
 uint8_t wireless_bt_bond_queue(void) { return queue_op(OP_BOND); }
