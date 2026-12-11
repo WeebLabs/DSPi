@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -367,13 +367,14 @@ carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
 ### 5.3 Text pages (caps v24)
-*Last updated: 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
+*Last updated: 2026-12-11 (Wi-Fi pages 94-96, caps v25). Previously 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
 
 A text noun (`CS_KIND_TEXT`) has no value, only text. The only ones are
 `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), one field of what the
 connected phone says it is playing on the value line, and the two-line pages
-`BT_NOW_PLAYING` (92) and `BT_TRACK` (93) ("Two-line pages" below). They exist
-in radio builds only. Their action
+`BT_NOW_PLAYING` (92) and `BT_TRACK` (93) ("Two-line pages" below), and, from
+caps v25, the radio page's `WIFI_STATUS` (94) and `WIFI_IP` (95) ("Wi-Fi
+pages" below). They exist in radio builds only. Their action
 mask is 0 and their `dflags` carry `CS_NDF_DISPLAY` (`0x02`), so a page may
 show them but no control, indicator, macro or CYCLE_ALL can use them. In a
 build without a radio `dflags` reads 0 and a page naming one is refused with
@@ -588,6 +589,22 @@ now playing text. Run with no argument it prints frames of these pages on
 the glass matches the driver's lines whenever the bus is idle, both lines of
 93 step together, a bar on 93 or 87 is refused while 92 takes one, and the
 pop's preference.
+
+**Wi-Fi pages (caps v25).** `WIFI_STATUS` (94) is a two-line text page: the
+stored network name on the label line, folded like the track text (an empty
+name keeps the label `Wi-Fi`), and the join state on the value line
+(`control_surfaces_spec.md` section 5 lists the words; joined it reads
+`-58 dBm ch 6`). `WIFI_IP` (95) keeps its label and shows the address on the
+value line. Both scroll on the page scroll clock. Their change count hashes
+the state, reason, address and stored name but not the signal, so a name that
+is scrolling is not sent back to its start every 2.5 s by a new reading.
+Neither takes a level bar. `WIFI_RSSI` (96) is an ordinary read-only meter
+and does: put it on its own page with `CS_DPAGE_BAR` for a signal bar. It
+renders `-61 dBm`, or `--` at the -100 floor it reads while not joined.
+`WIFI_CONNECTED` (97) renders `Connected` or `Offline`. The read-only radio
+nouns never pop the overlay. The enables (98-100) are ordinary writable bools
+that render `On`/`Off`, can be edited from the page, and pop their configured
+page when a host changes them, like any writable item.
 
 ## 6. Driver architecture
 

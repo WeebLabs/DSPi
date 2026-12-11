@@ -609,6 +609,10 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_ALBUM] = "BT Album",       [CS_NOUN_BT_PLAYING] = "BT Playing",
     [CS_NOUN_BT_PROGRESS] = "BT Progress", [CS_NOUN_BT_NOW_PLAYING] = "Now Playing",
     [CS_NOUN_BT_TRACK] = "BT Track",
+    [CS_NOUN_WIFI_STATUS] = "Wi-Fi",       [CS_NOUN_WIFI_IP] = "IP Address",
+    [CS_NOUN_WIFI_RSSI] = "Wi-Fi Signal",  [CS_NOUN_WIFI_CONNECTED] = "Wi-Fi Link",
+    [CS_NOUN_WIFI_ENABLE] = "Wi-Fi Enable", [CS_NOUN_BT_ENABLE] = "Bluetooth",
+    [CS_NOUN_AIRPLAY_ENABLE] = "AirPlay",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -772,6 +776,15 @@ static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
     if (p->noun == CS_NOUN_BT_PLAYING) {
         static const char *const k_np[] = {"--", "Stopped", "Paused", "Playing"};
         snprintf(out, n, "%s", k_np[bt_audio_np_state() & 3u]);
+        return;
+    }
+    if (p->noun == CS_NOUN_WIFI_CONNECTED) {
+        snprintf(out, n, "%s", (v >= 0.5f) ? "Connected" : "Offline");
+        return;
+    }
+    if (p->noun == CS_NOUN_WIFI_RSSI) {   // the floor is the not-joined reading, not a signal
+        if (v <= cs_noun_table[CS_NOUN_WIFI_RSSI].min_q / 256.0f) snprintf(out, n, "--");
+        else snprintf(out, n, "%d dBm", (int)lrintf(v));
         return;
     }
 #endif
@@ -1032,6 +1045,7 @@ static uint16_t s_np_hash;   // and its title
 
 // Full text of line r (0 label, 1 value) of a text page; 0 where that line shows no text.
 static uint8_t disp_np_line(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+    if (noun == CS_NOUN_WIFI_STATUS || noun == CS_NOUN_WIFI_IP) return cs_wifi_text(noun, r, out, cap);
     const char *title = bt_audio_np_text(0), *artist = bt_audio_np_text(1);
     if (noun == CS_NOUN_BT_NOW_PLAYING) return r ? 0u : cs_text_join(title, artist, NULL, out, cap);
     if (noun == CS_NOUN_BT_TRACK)
@@ -1064,7 +1078,8 @@ static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label,
         s_txt_w[r] = w[r];
         if (s_txt_len[r] > w[r] && s_txt_len[r] - w[r] > span) span = (uint8_t)(s_txt_len[r] - w[r]);
     }
-    uint32_t key = noun | (uint32_t)bt_audio_np_seq() << 8 | (uint32_t)lw << 16 | (uint32_t)vw << 24;
+    uint8_t seq = (noun == CS_NOUN_WIFI_STATUS || noun == CS_NOUN_WIFI_IP) ? cs_wifi_text_seq() : bt_audio_np_seq();
+    uint32_t key = noun | (uint32_t)seq << 8 | (uint32_t)lw << 16 | (uint32_t)vw << 24;
     if (key != s_txt_key) {
         s_txt_key = key;
         s_txt_t0 = s_ms;
@@ -1155,10 +1170,11 @@ static void disp_render(void) {
 #endif
         disp_format_label_ex(&it, label, sizeof(label), merged);
 #ifdef DSPI_RADIO
-        // A text noun has no value: its text replaces the one formatted above. 92 and 93 put the track on the
-        // label line too (merged only for 92, the one text page with a bar).
+        // A text noun has no value: its text replaces the one formatted above. 92, 93 and 94 use the label line
+        // too (the track, or the network name), merged only for 92, the one text page with a bar.
         if (cs_noun_table[it.noun].kind == CS_KIND_TEXT) {
-            bool two = it.noun == CS_NOUN_BT_NOW_PLAYING || it.noun == CS_NOUN_BT_TRACK;
+            bool two = it.noun == CS_NOUN_BT_NOW_PLAYING || it.noun == CS_NOUN_BT_TRACK ||
+                       it.noun == CS_NOUN_WIFI_STATUS;
             uint8_t lw = !two ? 0u : merged ? disp_merged_room(m->cols, (uint8_t)strlen(value), marker) : m->cols;
             disp_text_lines(it.noun, label, lw, value, it.noun == CS_NOUN_BT_NOW_PLAYING ? 0u : vroom);
         }

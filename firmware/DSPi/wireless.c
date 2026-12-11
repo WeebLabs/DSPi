@@ -877,6 +877,8 @@ uint8_t wireless_wifi_enable_set(bool on) {
     return queue_op(OP_ENABLE);
 }
 
+uint16_t wireless_wifi_enable_pending(void) { return (uint16_t)((s_ops & OP_ENABLE) ? 0x100u | s_op_enable : 0u); }
+
 bool wireless_store_write_pending(void) { return s_ops != 0; }
 uint8_t wireless_stage_flags(void) { return s_stage; }
 

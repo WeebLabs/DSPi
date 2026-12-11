@@ -39,9 +39,13 @@
 #endif
 #ifdef DSPI_RADIO
 #include "bt_audio.h"
+#include "wireless.h"
+#include "control_surfaces_text.h"
 #endif
 
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 // USB input sync state (usb_audio.c); true while the host stream is running.
 extern volatile bool sync_started;
@@ -127,6 +131,23 @@ extern volatile bool sync_started;
 #define CS_BT_TEXT  0
 #define CS_BT_METER 0
 #endif
+
+// The radio page (94-100). AirPlay additionally needs the image that carries its receiver. Each change is a
+// flash write with an output restart, so no MOMENTARY (two per press).
+#define CS_STORED_BOOL_RW  (CS_ACT_BIT(CS_ACT_TOGGLE) | CS_ACT_BIT(CS_ACT_SET) | \
+                            CS_ACT_BIT(CS_ACT_FOLLOW) | CS_ACT_BIT(CS_ACT_IND_EQUALS))
+#ifdef DSPI_RADIO
+#define CS_RADIO_RW   CS_STORED_BOOL_RW
+#else
+#define CS_RADIO_RW   0
+#endif
+#if defined(DSPI_RADIO_AIRPLAY)
+#define CS_AIRPLAY_RW CS_STORED_BOOL_RW
+#else
+#define CS_AIRPLAY_RW 0
+#endif
+#define CS_WIFI_RSSI_MIN  -100.0f   // reads here while not joined
+#define CS_WIFI_RSSI_MAX  -20.0f
 
 // Latency enum value v is option ID v + 1; the IDs are dense from 1.
 #define CS_LATENCY_COUNT  OUTPUT_LATENCY_8MS
@@ -306,6 +327,14 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
                                   CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_BT_NOW_PLAYING]  = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
     [CS_NOUN_BT_TRACK]        = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_WIFI_STATUS]     = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_WIFI_IP]         = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_WIFI_RSSI]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, Q8(CS_WIFI_RSSI_MIN), Q8(CS_WIFI_RSSI_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_WIFI_CONNECTED]  = { CS_KIND_BOOL, 0, CS_BT_RO, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_WIFI_ENABLE]     = { CS_KIND_BOOL, 0, CS_RADIO_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_ENABLE]       = { CS_KIND_BOOL, 0, CS_RADIO_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_AIRPLAY_ENABLE]  = { CS_KIND_BOOL, 0, CS_AIRPLAY_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -416,6 +445,80 @@ static VcResult cs_filter_rmw(uint8_t noun, uint8_t ch, uint8_t band, float valu
     return vc_set(CTRL_SOURCE_GPIO, VC_FILTER_BAND, (uint16_t)((ch << 8) | band),
                   pkt, sizeof(pkt));
 }
+
+// ---------------------------------------------------------------------------
+// Radio page helpers
+// ---------------------------------------------------------------------------
+
+#ifdef DSPI_RADIO
+// The Bluetooth config as it will stand once any queued write lands.
+static uint8_t cs_bt_cfg_effective(void) {
+    uint16_t q = wireless_bt_pending();
+    const RadioStoreRec *r = wireless_store();
+    return (q & 0x100u) ? (uint8_t)q : r ? r->bt_cfg : 0u;
+}
+
+// The Wi-Fi state in a panel's ~10 value columns.
+static const char *cs_wifi_state_text(const RadioStoreRec *r, const WifiJoin *w, bool ip) {
+    switch (w->state) {
+        case WIFI_ST_OFF:        return (r && r->wifi.ssid_len && !r->wifi_enable) ? "Off"
+                                      : (r && r->wifi.ssid_len) ? "Idle" : "No network";
+        case WIFI_ST_WAIT_RADIO: return wireless_radio()->state == RADIO_STATE_ERROR ? "Radio error" : "Starting";
+        case WIFI_ST_JOINING:    return "Joining";
+        case WIFI_ST_JOINED:     return ip ? NULL : "Getting IP";
+        case WIFI_ST_RETRY_WAIT: return w->reason == WIFI_R_NOT_FOUND ? "Not found"
+                                      : w->reason == WIFI_R_LINK_LOST ? "Link lost" : "Retrying";
+        case WIFI_ST_FAILED:     return w->reason == WIFI_R_AUTH_FAILED ? "Wrong key"
+                                      : w->reason == WIFI_R_BAD_CONFIG ? "Bad config" : "Failed";
+        default:                 return "--";
+    }
+}
+
+uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+    const RadioBoot *rb = wireless_radio();
+    const RadioStoreRec *st = wireless_store();
+    const WifiJoin *w = &rb->wifi;
+    uint32_t ip = (w->state == WIFI_ST_JOINED) ? rb->net.ip : 0u;
+    int n;
+    if (noun == CS_NOUN_WIFI_IP) {
+        if (!r) return 0u;
+        if (!wireless_present()) n = snprintf(out, cap, "No radio");
+        else if (!ip) n = snprintf(out, cap, "No address");
+        else n = snprintf(out, cap, "%u.%u.%u.%u", (unsigned)(ip >> 24), (unsigned)(ip >> 16 & 0xFFu),
+                          (unsigned)(ip >> 8 & 0xFFu), (unsigned)(ip & 0xFFu));
+    } else if (!r) {
+        // The stored SSID is not NUL terminated and may be UTF-8; an empty label keeps "Wi-Fi".
+        char ssid[WIFI_SSID_MAX + 1] = "";
+        if (wireless_present() && st && st->wifi.ssid_len <= WIFI_SSID_MAX) {
+            memcpy(ssid, st->wifi.ssid, st->wifi.ssid_len);
+            ssid[st->wifi.ssid_len] = '\0';
+        }
+        return cs_text_fold(ssid, out, cap);
+    } else if (!wireless_present()) {
+        n = snprintf(out, cap, "No radio");
+    } else {
+        const char *t = cs_wifi_state_text(st, w, ip != 0);
+        if (t) n = snprintf(out, cap, "%s", t);
+        else if (w->rssi < 0 && w->channel) n = snprintf(out, cap, "%d dBm ch %u", (int)w->rssi, (unsigned)w->channel);
+        else if (w->rssi < 0) n = snprintf(out, cap, "%d dBm", (int)w->rssi);
+        else n = snprintf(out, cap, "Connected");
+    }
+    return n < 0 ? 0u : n >= cap ? (uint8_t)(cap - 1u) : (uint8_t)n;
+}
+
+uint8_t cs_wifi_text_seq(void) {
+    // Changes with what the lines say, but not with the signal, so a scrolling name is not restarted.
+    const RadioBoot *rb = wireless_radio();
+    const RadioStoreRec *st = wireless_store();
+    uint32_t h = (uint32_t)rb->wifi.state * 31u + rb->wifi.reason;
+    h = h * 31u + (rb->wifi.state == WIFI_ST_JOINED ? rb->net.ip : 0u);
+    h = h * 31u + (st ? st->wifi.ssid_len : 0u);
+    h = h * 31u + (st ? st->wifi_enable : 0u);
+    h = h * 31u + rb->state;
+    for (uint8_t i = 0; st && i < st->wifi.ssid_len && i < WIFI_SSID_MAX; i++) h = h * 31u + st->wifi.ssid[i];
+    return (uint8_t)(h ^ h >> 8 ^ h >> 16 ^ h >> 24);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Live reads
@@ -584,6 +687,34 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             if (pos == BT_AUDIO_NP_UNKNOWN || len == BT_AUDIO_NP_UNKNOWN) return 0.0f;
             return (float)pos * 100.0f / (float)len;
         }
+        case CS_NOUN_WIFI_RSSI: {
+            const WifiJoin *w = &wireless_radio()->wifi;
+            // 0 or above is no reading yet: the first link query lands up to 2.5 s after the join.
+            if (!wireless_present() || w->state != WIFI_ST_JOINED || w->rssi >= 0) return CS_WIFI_RSSI_MIN;
+            float v = (float)w->rssi;
+            return v < CS_WIFI_RSSI_MIN ? CS_WIFI_RSSI_MIN : v > CS_WIFI_RSSI_MAX ? CS_WIFI_RSSI_MAX : v;
+        }
+        case CS_NOUN_WIFI_CONNECTED: {
+            const RadioBoot *rb = wireless_radio();
+            return wireless_present() && rb->wifi.state == WIFI_ST_JOINED && rb->net.ip ? 1.0f : 0.0f;
+        }
+        // The enables read the queued write while one waits, so a second toggle undoes the first.
+        case CS_NOUN_WIFI_ENABLE: {
+            const RadioStoreRec *r = wireless_store();
+            uint16_t q = wireless_wifi_enable_pending();
+            if (!wireless_present()) return 0.0f;
+            return (q ? (q & 1u) : r ? r->wifi_enable : 1u) ? 1.0f : 0.0f;
+        }
+        case CS_NOUN_BT_ENABLE:
+            return wireless_present() && (cs_bt_cfg_effective() & BT_CFG_ON) ? 1.0f : 0.0f;
+#if defined(DSPI_RADIO_AIRPLAY)
+        case CS_NOUN_AIRPLAY_ENABLE: {
+            const RadioStoreRec *r = wireless_store();
+            uint16_t q = wireless_airplay_pending();
+            if (!wireless_present()) return 0.0f;
+            return (q ? (q & 1u) : r ? r->airplay : 0u) ? 1.0f : 0.0f;
+        }
+#endif
 #endif
         default: return 0.0f;   // text nouns have no value
     }
@@ -685,6 +816,31 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             u = (uint8_t)(noun - CS_NOUN_OUTPUT_LATENCY);
             len = 1;
             break;
+        // Every write is a flash write with an output restart: a FOLLOW switch re-sends its position at
+        // each boot, so an unchanged value sends nothing.
+        case CS_NOUN_WIFI_ENABLE:
+#if defined(DSPI_RADIO_AIRPLAY)
+        case CS_NOUN_AIRPLAY_ENABLE:
+#endif
+            u = (value >= 0.5f) ? 1 : 0;
+            if ((cs_noun_get(noun, 0, 0) >= 0.5f) == (u != 0)) return true;
+            id = (noun == CS_NOUN_WIFI_ENABLE) ? VC_RADIO_WIFI_ENABLE : VC_RADIO_AIRPLAY_CONFIG;
+            len = 1;
+            break;
+        case CS_NOUN_BT_ENABLE: {
+            // Off clears the on bit alone. On with neither scan bit set adds both, as a host "on" does,
+            // or no phone could find or reconnect to the sink.
+            uint8_t cfg = cs_bt_cfg_effective();
+            if (value >= 0.5f)
+                u = (uint8_t)(cfg | BT_CFG_ON |
+                    ((cfg & (BT_CFG_DISCOVERABLE | BT_CFG_CONNECTABLE)) ? 0u : BT_CFG_DISCOVERABLE | BT_CFG_CONNECTABLE));
+            else
+                u = (uint8_t)(cfg & ~BT_CFG_ON);
+            if (u == cfg) return true;
+            id = VC_RADIO_BT_CONFIG;
+            len = 1;
+            break;
+        }
 #endif
         case CS_NOUN_CLIP:          id = VC_MEAS_CLIP_CLEAR;       len = 0; break;
         case CS_NOUN_DAC_MUTE_TEST: id = VC_OUTPUT_DAC_MUTE_TEST;  len = 0; break;

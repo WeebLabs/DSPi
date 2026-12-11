@@ -53,4 +53,11 @@ void     cs_display_set_edit(bool on);
 // PAGE_VALUE resolution.  False when nothing editable is shown.
 bool cs_display_resolve_current(CsDisplayPage *out);
 
+#ifdef DSPI_RADIO
+// Radio page text (control_surfaces_nouns.c): line r (0 label, 1 value) of a Wi-Fi text noun, its length;
+// 0 where that line shows no text. The seq changes whenever that text does, the signal reading aside.
+uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap);
+uint8_t cs_wifi_text_seq(void);
+#endif
+
 #endif // CONTROL_SURFACES_DISPLAY_H

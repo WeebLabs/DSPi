@@ -1,7 +1,7 @@
 /*
  * cs_display_harness.c: the real display driver (control_surfaces_display.c, included whole) against an
  * emulated panel. The I2C bytes it sends are decoded into what the glass would show: HD44780 DDRAM behind a
- * PCF8574, or SSD1306 pixels read back into glyphs. Fake Bluetooth now playing text and track times.
+ * PCF8574, or SSD1306 pixels read back into glyphs. Fake Bluetooth now playing text, track times and Wi-Fi state.
  *
  *   cs_display_harness           sample frames of the now playing pages (16x2, 20x4, 128x64)
  *   cs_display_harness --check   assertions only: panel equals the driver's lines, rows step in phase
@@ -27,14 +27,29 @@ void bt_audio_np_progress(uint32_t *pos, uint32_t *len) {
     *len = g_len;
 }
 
-// The firmware's Bluetooth rows of cs_noun_table and the other trigger nouns (CLIP, DAC_MUTE_TEST,
-// PRESET_RELOAD, PRESET_SAVE), cut from control_surfaces_nouns.c by run.sh.
+// Fake Wi-Fi lines: the network name over the state, and the address.
+static const char *g_wifi[3] = {"", "", ""};
+static uint8_t g_wifi_seq = 1;
+static float g_rssi = -100.0f;
+uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+    if (noun == CS_NOUN_WIFI_IP && !r) return 0u;
+    return cs_text_fold(noun == CS_NOUN_WIFI_IP ? g_wifi[2] : g_wifi[r], out, cap);
+}
+uint8_t cs_wifi_text_seq(void) { return g_wifi_seq; }
+
+// The firmware's Bluetooth and radio page rows of cs_noun_table and the other trigger nouns (CLIP,
+// DAC_MUTE_TEST, PRESET_RELOAD, PRESET_SAVE), cut from control_surfaces_nouns.c by run.sh.
 #define CS_BOOL_RO  CS_ACT_BIT(CS_ACT_IND_EQUALS)
 #define CS_CONT_RO  (CS_ACT_BIT(CS_ACT_IND_ABOVE) | CS_ACT_BIT(CS_ACT_IND_LEVEL))
 #define CS_BT_ACTS  CS_ACT_BIT(CS_ACT_TRIGGER)
 #define CS_BT_RO    CS_BOOL_RO
 #define CS_BT_TEXT  CS_NDF_DISPLAY
 #define CS_BT_METER CS_CONT_RO
+#define CS_RADIO_RW   (CS_ACT_BIT(CS_ACT_TOGGLE) | CS_ACT_BIT(CS_ACT_SET) | CS_ACT_BIT(CS_ACT_FOLLOW) | \
+                       CS_ACT_BIT(CS_ACT_IND_EQUALS))
+#define CS_AIRPLAY_RW CS_RADIO_RW
+#define CS_WIFI_RSSI_MIN  -100.0f
+#define CS_WIFI_RSSI_MAX  -20.0f
 #define Q8(x)  ((int16_t)((x) * 256 + ((x) >= 0 ? 0.5f : -0.5f)))
 const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 #include "cs_noun_rows.inc"
@@ -42,14 +57,15 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 
 float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
     (void)target, (void)index;
+    if (noun == CS_NOUN_WIFI_RSSI) return g_rssi;
     uint32_t pos, len;
     bt_audio_np_progress(&pos, &len);
     if (noun != CS_NOUN_BT_PROGRESS || pos == CS_TEXT_UNKNOWN || len == CS_TEXT_UNKNOWN) return 0.0f;
     return (float)pos * 100.0f / (float)len;
 }
-bool cs_noun_span(uint8_t noun, float *lo, float *hi) {   // percent nouns only, as the BT rows need
+bool cs_noun_span(uint8_t noun, float *lo, float *hi) {   // the percent and dB meters the radio rows need
     const CsNounDesc *nd = &cs_noun_table[noun];
-    if (nd->kind != CS_KIND_CONTINUOUS || nd->unit != CS_UNIT_PERCENT) return false;
+    if (nd->kind != CS_KIND_CONTINUOUS || (nd->unit != CS_UNIT_PERCENT && nd->unit != CS_UNIT_DB)) return false;
     *lo = nd->min_q / 256.0f, *hi = nd->max_q / 256.0f;
     return *hi > *lo;
 }
@@ -534,6 +550,51 @@ static void step_checks(void) {
     memset(&g_stored, 0, sizeof g_stored);
 }
 
+static bool row_is(uint8_t r, const char *want) {
+    char row[24], inv[24];
+    panel_row(r, row, inv);
+    size_t n = strlen(want);
+    for (size_t i = n; row[i]; i++) if (row[i] != ' ') return false;
+    return !strncmp(row, want, n);
+}
+
+static void wifi_checks(void) {
+    g_wifi[0] = "HomeNet", g_wifi[1] = "-58 dBm ch 6", g_wifi[2] = "192.168.1.20";
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_WIFI_STATUS, 0, 0);
+    run_to(300);
+    check(row_is(0, "HomeNet") && row_is(1, "-58 dBm ch 6"), "94: the network name over its state");
+    g_wifi[1] = "Joining", g_wifi_seq++;
+    run_to(600);
+    check(row_is(1, "Joining"), "94: a state change reaches the glass");
+    g_wifi[0] = "";
+    g_wifi_seq++;
+    run_to(900);
+    check(row_is(0, "Wi-Fi"), "94: no network stored keeps the noun label");
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_WIFI_IP, 0, 0);
+    run_to(300);
+    check(row_is(0, "IP Address") && row_is(1, "192.168.1.20"), "95: the label over the address");
+    g_rssi = -100.0f;
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_WIFI_RSSI, 0, 0);
+    run_to(300);
+    check(row_is(1, "--"), "96: the not-joined floor reads --");
+    g_rssi = -61.4f;
+    run_to(600);
+    check(row_is(1, "-61 dBm"), "96: a reading shows whole dBm");
+    CsDisplayPage p = {CS_NOUN_WIFI_RSSI, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    check(control_surfaces_apply_display_page(1, &p) == 0, "96 with a bar: taken");
+    p.noun = CS_NOUN_WIFI_STATUS;
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "94 with a bar: refused");
+    // A name too long for the row scrolls; signal-only changes leave the seq, and so the scroll, alone.
+    g_wifi[0] = "A very long network name for scroll", g_wifi[1] = "-58 dBm ch 6";
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_WIFI_STATUS, 0, 0);
+    run_to(CS_TEXT_HOLD_MS + 5u * CS_TEXT_STEP_MS);
+    uint8_t off = s_txt_off[0];
+    g_wifi[1] = "-60 dBm ch 6";
+    run_to(CS_TEXT_HOLD_MS + 5u * CS_TEXT_STEP_MS + 600u);
+    check(off > 0 && s_txt_off[0] > off, "94: the long name scrolls on through a signal change (%u then %u)", off,
+          s_txt_off[0]);
+}
+
 static void checks(void) {
     const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
     const char *al = "A Night at the Opera (2011 Remaster) longer";
@@ -572,6 +633,7 @@ static void checks(void) {
     }
     step_checks();
     trigger_checks();
+    wifi_checks();
 }
 
 int main(int argc, char **argv) {

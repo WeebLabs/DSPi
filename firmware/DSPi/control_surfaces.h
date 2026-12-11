@@ -127,6 +127,10 @@
  * the text scroll time per column (0 = the old 350 ms), stored on every build,
  * and a noun whose action mask is TRIGGER alone is refused as a display page.
  *
+ * Caps v25 appends the radio page (94-100): Wi-Fi status and IP text pages, a
+ * signal meter and connected flag, and Wi-Fi, Bluetooth and AirPlay enables.
+ * Radio builds only (AirPlay only where it is built).  No structure sizes change.
+ *
  * See Documentation/Features/control_surfaces_spec.md.
  */
 
@@ -280,8 +284,22 @@ typedef enum {
     CS_NOUN_BT_PROGRESS    = 91, // continuous percent 0..100: elapsed over track length (read-only)
     CS_NOUN_BT_NOW_PLAYING = 92, // text: "Title - Artist" over the track times; its bar is BT_PROGRESS
     CS_NOUN_BT_TRACK       = 93, // text: the title over "Artist - Album"
+    // --- caps v25 additions (radio builds) ---
+    CS_NOUN_WIFI_STATUS    = 94, // text: the network name over its state ("-58 dBm ch 6", "Joining", "Off")
+    CS_NOUN_WIFI_IP        = 95, // text: the DHCP address
+    CS_NOUN_WIFI_RSSI      = 96, // continuous dB(m) -100..-20, read-only; -100 while not joined
+    CS_NOUN_WIFI_CONNECTED = 97, // bool, read-only: joined with an address
+    CS_NOUN_WIFI_ENABLE    = 98, // bool: RADIO.WIFI_ENABLE (stored)
+    CS_NOUN_BT_ENABLE      = 99, // bool: the BT_CFG_ON bit of RADIO.BT_CONFIG (stored)
+    CS_NOUN_AIRPLAY_ENABLE = 100, // bool: RADIO.AIRPLAY_CONFIG (stored; AirPlay images only)
     CS_NOUN_COUNT
 } CsNoun;
+
+// Nouns whose command is a USB-only SET (RADIO.BT_CONFIG, RADIO.AIRPLAY_CONFIG). The front panel may
+// send it, so only USB may bind one or fire a macro holding one; see current_architecture.md, "Radio page nouns".
+static inline bool cs_noun_usb_only(uint8_t noun) {
+    return noun == CS_NOUN_BT_ENABLE || noun == CS_NOUN_AIRPLAY_ENABLE;
+}
 
 // Value kinds (CsNounDesc.kind)
 #define CS_KIND_CONTINUOUS  0
@@ -828,6 +846,8 @@ uint8_t control_surfaces_apply_macro_step(uint8_t idx, uint8_t step,
 // cancel the running one.  Main-loop only.  Returns PIN_CONFIG_SUCCESS or
 // CS_STATUS_INVALID_MACRO.  Firing an empty macro succeeds as a no-op.
 uint8_t control_surfaces_macro_fire(uint8_t idx);
+// True when the macro has a step on a noun that only a USB host may set up (cs_noun_usb_only()).
+bool control_surfaces_macro_has_usb_only(uint8_t idx);
 void    control_surfaces_macro_cancel(void);
 
 // Validate and apply the display config / one page (all-zero page clears the

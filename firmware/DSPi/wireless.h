@@ -86,6 +86,7 @@ uint8_t wireless_wifi_commit(uint8_t security);
 uint8_t wireless_wifi_forget(uint8_t scope);   // 0 the network, 1 every radio setting, 2 the Bluetooth bonds
 uint8_t wireless_wifi_country_set(const char cc[2]);
 uint8_t wireless_wifi_enable_set(bool on);
+uint16_t wireless_wifi_enable_pending(void);   // 0x100 | enable while that write is queued
 const RadioStoreRec *wireless_store(void);
 // RADIO.BT_CONFIG: queue a bt_cfg write (BT_CFG_* bits); pending: 0x100 | queued value, plus
 // 0x200 while a bond from pairing waits for its write.

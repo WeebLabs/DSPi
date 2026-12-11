@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -125,6 +125,20 @@ nouns with `CS_NDF_DISPLAY`, display pages that show the track on two lines
 `noun_count`. All seven work only in radio builds; elsewhere every field that
 could make them usable reads 0. No structure or stored-config changes;
 `noun_count` reads 94.
+Caps v25 appends nouns 94-100, the radio page (sections 4.3 and 5), radio
+builds only. `WIFI_STATUS` (94) and `WIFI_IP` (95) are text display pages: the
+network name over the join state, and the DHCP address. `WIFI_RSSI` (96) is a
+read-only CONT signal meter in dBm (-100..-20, `CS_UNIT_DB`) for the level bar
+and the meter indicators, and `WIFI_CONNECTED` (97) a read-only bool.
+`WIFI_ENABLE` (98), `BT_ENABLE` (99) and `AIRPLAY_ENABLE` (100) are bools over
+the stored radio settings. Their mask is TOGGLE, SET, FOLLOW and IND_EQUALS,
+without MOMENTARY, because every change is a flash write. `AIRPLAY_ENABLE` also
+needs an image built with AirPlay. `BT_ENABLE` and `AIRPLAY_ENABLE` send
+USB-only SETs, so only a USB host may set them up. Off USB, a `CS.BINDING`,
+`CS.IR_CMD` or `CS.MACRO_STEP` naming either is refused with `VC_ERR_BLOCKED`,
+and so is `CS.MACRO_FIRE` of a macro holding either. No structure or
+stored-config changes. `noun_count` reads 101.
+
 Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
 reserved) is `scroll_step`, the text page scroll time per column in 10 ms
 units, 0 the default 350 ms, else 10-250 (`control_surfaces_display_spec.md`
@@ -297,7 +311,7 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
 | 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24; read `noun_count`) |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -381,7 +395,7 @@ reads `max_bindings`. See `control_surfaces_aux_spec.md`.
 
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23 and 0-93 at caps v24).
+Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24 and 0-100 at caps v25).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
@@ -840,6 +854,13 @@ Action-mask groups used below:
 | `BT_PROGRESS` | 91 | CONT | PERCENT | 0..100 %, read-only; radio builds only (mask 0 elsewhere) | - | CONT-RO |
 | `BT_NOW_PLAYING` | 92 | TEXT | - | two lines: `Title - Artist` over the track times; takes a level bar (track progress); as `BT_TITLE` | - | none (0) |
 | `BT_TRACK` | 93 | TEXT | - | two lines: the title over `Artist - Album`; as `BT_TITLE` | - | none (0) |
+| `WIFI_STATUS` | 94 | TEXT | - | two lines: the network name over the join state; as `BT_TITLE` | - | none (0) |
+| `WIFI_IP` | 95 | TEXT | - | the DHCP address; as `BT_TITLE` | - | none (0) |
+| `WIFI_RSSI` | 96 | CONT | DB | -100..-20 dBm, read-only; -100 while not joined; radio builds only (mask 0 elsewhere) | - | CONT-RO |
+| `WIFI_CONNECTED` | 97 | BOOL | - | read-only; radio builds only (mask 0 elsewhere) | - | BOOL-RO |
+| `WIFI_ENABLE` | 98 | BOOL | - | radio builds only (mask 0 elsewhere) | - | `TOGGLE`, `SET`, `FOLLOW`, `IND_EQUALS` |
+| `BT_ENABLE` | 99 | BOOL | - | radio builds only (mask 0 elsewhere); set up from USB only | - | as `WIFI_ENABLE` |
+| `AIRPLAY_ENABLE` | 100 | BOOL | - | radio builds with AirPlay only (mask 0 elsewhere); set up from USB only | - | as `WIFI_ENABLE` |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -950,6 +971,13 @@ target and dispatches it.
 | `BT_PLAYING` | (read-only) | 1 while the phone reports playing (or seeking), 0 when stopped, paused or unknown. With no play status from the phone it falls back to the stream: 1 while it streams, unless the phone accepted our pause on that stream. Drives `IND_EQUALS` (a "playing" LED). A display shows `--`, `Stopped`, `Paused` or `Playing`. |
 | `BT_PROGRESS` | (read-only, `RADIO.BT_NOW_PLAYING` bytes 164-171) | Elapsed time as a percent of the track length, 0 to 100, from the phone's AVRCP GetPlayStatus and track attributes, interpolated between the phone's reports. 0 while the length or the position is unknown (no phone, no AVRCP channel, a phone that gives neither). A percent rather than seconds, because the bar and `IND_LEVEL` need a fixed span and tracks have none: the level bar draws elapsed over total, `IND_LEVEL` brightens through the track, and `IND_ABOVE` with a threshold (say 90 %) lights near its end. A display page shows the times instead (`control_surfaces_display_spec.md`, "Text pages"). Never pops the overlay: it is read-only, which the host-change poll skips. |
 | `BT_NOW_PLAYING`, `BT_TRACK` | (read-only, `RADIO.BT_NOW_PLAYING`) | Two-line display pages of the same track (`control_surfaces_display_spec.md`, "Text pages"). 92 shows `Title - Artist` on the label line and the track times of `BT_PROGRESS` on the value line, and its level bar, the one bar a text page may have, draws the track progress. 93 shows the title on the label line and `Artist - Album` on the value line, dropping an album that repeats the title (a single). Empty fields are skipped with their separator; an empty label line shows the noun label. No value: like `BT_TITLE`, nothing can bind them and `CYCLE_ALL` skips them. A new track pops 93 if configured, else 92, else `BT_TITLE`. |
+| `WIFI_STATUS` | (read-only, `RADIO.WIFI_STATUS`) | Two-line display page. The label line is the stored network name, folded like the track text. With no network stored it keeps the noun label `Wi-Fi`. The value line is the state. Joined with an address it reads `-58 dBm ch 6` (`-58 dBm` without a channel reading, `Connected` before the first signal reading). Otherwise it reads `Getting IP`, `Joining`, `Starting`, `Radio error`, `Off` (disabled), `Idle`, `No network`, `Not found`, `Link lost`, `Retrying`, `Wrong key`, `Bad config` or `Failed`, and `No radio` on a board without one. A signal change alone does not restart a scrolling name. No value: nothing can bind it and `CYCLE_ALL` skips it. |
+| `WIFI_IP` | (read-only, `RADIO.NET_STATUS`) | Display page: the noun label over the dotted address, `No address` while none is bound, `No radio` on a board without one. |
+| `WIFI_RSSI` | (read-only, `RADIO.WIFI_STATUS` byte 4) | The station link's signal in dBm, clamped to -100..-20, refreshed every 2.5 s while joined. Reads -100 (the floor) while not joined and until the first reading, which a display shows as `--`; otherwise `-58 dBm`. Drives the level bar, `IND_LEVEL` and `IND_ABOVE` (a weak-signal LED with a threshold). |
+| `WIFI_CONNECTED` | (read-only) | 1 while joined with a DHCP address, else 0. A display shows `Connected` or `Offline`. |
+| `WIFI_ENABLE` | `RADIO.WIFI_ENABLE` (SET, u8) | Switches joining the stored network on or off. Each change is a radio settings flash write, deferred to the main loop, which restarts every output together (audio drops briefly). A value equal to the current one sends nothing, so a `FOLLOW` switch costs no write at boot. Reads the queued value while a write waits, else the stored one, so a second press before the write undoes the first. Reads 0 on a board without a radio, where the SET is refused and dropped. A refused SET is not retried and the host is not told. |
+| `BT_ENABLE` | `RADIO.BT_CONFIG` (SET, u8) | Switches the Bluetooth audio sink on or off. Off clears `BT_CFG_ON` alone. On sets it, and when neither discoverable nor connectable is stored it sets both too, as a host "on" does, since otherwise no phone could find or reconnect to the sink. Auto switch is left as stored. Turning it off is refused (`VC_ERR_STATE`) while Bluetooth is the active or pending input, as a host SET is. Written, read and dropped like `WIFI_ENABLE`. A panel change raises no notification: a host polls `RADIO.BT_CONFIG`. |
+| `AIRPLAY_ENABLE` | `RADIO.AIRPLAY_CONFIG` (SET, u8) | Switches the AirPlay receiver on or off. Written, read and dropped like `WIFI_ENABLE`, with no notification (a host polls `RADIO.AIRPLAY_CONFIG`). Only images built with AirPlay offer it. |
 
 ### 5.1 Enum stepping detail
 

@@ -109,8 +109,15 @@ static VcResult cs_binding_pin_avail_get(VcCtx *c) {
     return VC_OK;
 }
 
+// A binding, IR command or macro step on a USB-only noun is set up from USB alone: the front panel then
+// sends its USB-only SET (cs_noun_usb_only()).
+static bool cs_usb_only_refused(const VcCtx *c, uint8_t noun) {
+    return c->src != CTRL_SOURCE_USB && cs_noun_usb_only(noun);
+}
+
 static VcResult cs_binding_set(VcCtx *c) {
     uint8_t slot = (uint8_t)c->addr;
+    if (cs_usb_only_refused(c, ((const CsBinding *)(const void *)c->in)->noun)) return VC_ERR_BLOCKED;
     if (cs_set_binding_pending) {
         cs_report(CS_STATUS_BUSY, slot);
         return VC_ERR_BUSY;
@@ -158,6 +165,7 @@ static VcResult cs_ir_cmd_get(VcCtx *c) {
 
 static VcResult cs_ir_cmd_set(VcCtx *c) {
     uint8_t sub = (uint8_t)c->addr;
+    if (cs_usb_only_refused(c, ((const IrCommand *)(const void *)c->in)->noun)) return VC_ERR_BLOCKED;
     if (cs_set_ir_cmd_pending) {
         cs_report(CS_STATUS_BUSY, (uint8_t)(CS_TAG_IR | sub));
         return VC_ERR_BUSY;
@@ -253,6 +261,7 @@ static VcResult cs_macro_step_get(VcCtx *c) {
 
 static VcResult cs_macro_step_set(VcCtx *c) {
     uint8_t idx = (uint8_t)c->addr;
+    if (cs_usb_only_refused(c, ((const CsMacroStep *)(const void *)c->in)->noun)) return VC_ERR_BLOCKED;
     if (cs_set_macro_step_pending) {
         cs_report(CS_STATUS_BUSY, (uint8_t)(CS_TAG_MACRO | idx));
         return VC_ERR_BUSY;
@@ -268,6 +277,7 @@ static VcResult cs_macro_step_set(VcCtx *c) {
 
 static VcResult cs_macro_fire_set(VcCtx *c) {
     uint8_t idx = (uint8_t)c->addr;
+    if (c->src != CTRL_SOURCE_USB && control_surfaces_macro_has_usb_only(idx)) return VC_ERR_BLOCKED;
     uint8_t rc = control_surfaces_macro_fire(idx);
     if (rc == CS_STATUS_BUSY) return VC_ERR_BUSY;   // revert running; status untouched
     if (rc != PIN_CONFIG_SUCCESS) {

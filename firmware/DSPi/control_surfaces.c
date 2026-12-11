@@ -141,7 +141,7 @@ CsMacroStep      cs_set_macro_step_val;
 // ---------------------------------------------------------------------------
 
 static const CsCapsHeader s_caps = {
-    .caps_version = 24,
+    .caps_version = 25,
     .max_bindings = CS_MAX_BINDINGS,
     .type_count   = CS_TYPE_COUNT,
     .noun_count   = CS_NOUN_COUNT,
@@ -2146,6 +2146,14 @@ static void cs_macro_recount_status(void) {
 }
 
 uint8_t cs_macro_running_index(void) { return s_macro_run; }
+
+bool control_surfaces_macro_has_usb_only(uint8_t idx) {
+    if (idx >= CS_MAX_MACROS) return false;
+    const CsMacro *m = &s_macros.macros[idx];
+    for (uint8_t k = 0; k < m->step_count && k < CS_MAX_MACRO_STEPS; k++)
+        if (cs_noun_usb_only(m->steps[k].noun)) return true;
+    return false;
+}
 
 uint8_t control_surfaces_macro_fire(uint8_t idx) {
     if (control_surfaces_busy()) return CS_STATUS_BUSY;

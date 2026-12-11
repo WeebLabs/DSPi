@@ -144,7 +144,8 @@ VcResult vc_check(CtrlSource src, bool is_get, uint8_t page, uint8_t cmd,
 #else
         if (e->flags & VC_F_USB_ONLY) return VC_ERR_BLOCKED;
 #endif
-        if (!is_get && (e->flags & VC_F_SET_USB_ONLY)) return VC_ERR_BLOCKED;
+        // The front panel passes: only USB may bind or fire what sends these (cs_noun_usb_only()).
+        if (!is_get && (e->flags & VC_F_SET_USB_ONLY) && src != CTRL_SOURCE_GPIO) return VC_ERR_BLOCKED;
     }
     VcResult r = vc_bulk_ext_check(src, (uint16_t)((page << 8) | cmd), e);
     if (r != VC_OK) return r;
