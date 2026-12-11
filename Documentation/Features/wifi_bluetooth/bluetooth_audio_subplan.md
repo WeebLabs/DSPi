@@ -230,7 +230,7 @@ The arena lease and its synchronous end in `input_arena_claim()` (`airplay_arena
 
 A fixed-stride ring without length headers and wrap waste gains about 2 frames; dropping the 224 B current-frame copy about 1.9 more; together about 116 ms at bitpool 53. 150 ms at bitpool 53 needs about 1.9 KB more arena (1.4 KB with both format changes), about 25 ms per extra KB. None of these is implemented.
 
-**Coexistence.** The CYW43439 reads back `btc_mode` 1 (from its NVRAM) and Wi-Fi power save PM0. `DIAG.RADIO_PATH_PROF` can now read and write `btc_mode` (`radio_status.py --btc-mode N`). The effect of a change on a phone stream is unmeasured, so nothing is changed.
+**Coexistence.** The CYW43439 reads back `btc_mode` 1 (from its NVRAM) and Wi-Fi power save PM0. `DIAG.RADIO_PATH_PROF` can now read and write `btc_mode` (`radio_status.py --btc-mode N`). The effect on a phone's AAC stream was measured on 2026-12-11 (`bluetooth_aac_plan.md`, coexistence table): mode 4 restores the full bitrate with Wi-Fi joined. Since 2026-12-11 the firmware sets mode 4 while an A2DP stream plays and 1 otherwise (current_architecture.md "Bluetooth coexistence switch"). A bench `--btc-mode` write holds until the radio restarts.
 
 **RAM-pinned callers.** The producer and deselect branches go through one flash helper, `bt_input_hook()`, so they share one veneer: `.data` -48 B on RP2040, -16 B on RP2350. `siggen_pump()` keeps its inline flag load because it runs every pass.
 

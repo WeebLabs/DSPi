@@ -53,6 +53,7 @@
 #define TCP_TICK_LATE_US    10000u    // past this a busy pass serves TCP timers too
 #define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
 #define LED_DEFER_MAX_US    100000u   // ...but never for longer than this
+#define COEX_RETRY_US       1000000u  // a failed btc_mode write is tried again this much later
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
@@ -76,6 +77,11 @@ static bool      s_inited;            // flash writes at boot precede wireless_i
 static bool      s_led_on;
 static bool      s_led_pending;       // our gpioout ioctl is in flight
 static uint32_t  s_led_next_us;
+// Coexistence switch (coex_poll): the btc_mode the radio holds, 1 or 4, and its COEX_* state.
+enum { COEX_PENDING = 0x01, COEX_OWED = 0x02, COEX_BACKOFF = 0x04, COEX_PIN = 0x08 };
+static uint8_t   s_coex_btc;
+static uint8_t   s_coex;
+static uint32_t  s_coex_retry_us;
 static uint64_t  s_up_since_us;       // 64-bit: radio_boot_uptime_ms() wraps at 71.6 min
 static uint32_t  s_poll_worst_us;
 static uint16_t  s_ops;               // OP_*
@@ -532,7 +538,10 @@ static void pm_query(void) {
     if (b->pm_state == 1 && !s_led_pending && radio_ioctl_idle(s)) {
         if (b->btc_set >= 0) {
             uint32_t v = (uint32_t)b->btc_set;
-            if (radio_iovar_set(s, "btc_mode", &v, 4) == RADIO_OK) b->pm_state = 6;
+            if (radio_iovar_set(s, "btc_mode", &v, 4) == RADIO_OK) {
+                b->pm_state = 6;
+                s_coex |= COEX_PIN;   // coex_poll() leaves a bench mode alone until the radio restarts
+            }
         } else if (radio_ioctl_start(s, WLC_GET_PM, false, NULL, 0, 4) == RADIO_OK) {
             b->pm_state = 4;
         }
@@ -585,7 +594,9 @@ static bool RADIO_HOT_RAM(pre_due)(uint32_t t0) {
 
 static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
     const RadioSvc *s = &s_radio.svc;
-    if (s_led_pending || (int32_t)(now - s_led_next_us) >= 0 || s->ioctl_state != RADIO_IOCTL_IDLE) return true;
+    if (s_led_pending || (int32_t)(now - s_led_next_us) >= 0 || s->ioctl_state != RADIO_IOCTL_IDLE ||
+        (s_coex & COEX_OWED))
+        return true;
 #ifdef DSPI_RADIO_BENCH
     uint8_t pm = net_big_prof.pm_state;
     if (pm == 1 || pm == 4 || pm == 5 || pm == 6) return true;
@@ -621,6 +632,8 @@ static RADIO_COLD void boot_pass(uint32_t t0) {
     if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
     s_up_since_us = time_us_64();
     s_led_on = true;              // the boot's last gpioout lit it
+    s_coex_btc = 1;               // a radio reset is back at the NVRAM btc_mode, any reply and bench pin gone
+    s_coex = 0;
     // Solid and off correct it on the next pass instead of after a half period.
     s_led_next_us = status_led_mode() == STATUS_LED_BLINK ? t0 + LED_HALF_PERIOD_US : t0;
 }
@@ -645,8 +658,35 @@ static void name_follow(void) {
 #endif
 }
 
+// btc_mode 4 while A2DP streams, else 1 ("Bluetooth coexistence switch" in current_architecture.md).
+// Only one ioctl is in flight: this starts on an idle engine and takes back only its own reply.
+static RADIO_COLD void coex_poll(uint32_t now) {
+    RadioSvc *s = &s_radio.svc;
+    if (s_coex & COEX_PENDING) {
+        int r = radio_ioctl_poll(s, NULL, NULL);
+        if (r == RADIO_PENDING) return;
+        if (r == RADIO_OK) {
+            s_coex_btc = s_coex_btc == 1u ? 4u : 1u;   // the write sent the other mode
+        } else {
+            s_coex |= COEX_BACKOFF;
+            s_coex_retry_us = now + COEX_RETRY_US;
+        }
+        s_coex &= (uint8_t)~COEX_PENDING;
+    }
+    if ((s_coex & COEX_BACKOFF) && (int32_t)(now - s_coex_retry_us) >= 0) s_coex &= (uint8_t)~COEX_BACKOFF;
+    uint8_t want = bt_audio_streaming() ? 4u : 1u;
+    // Owed keeps tail_due() true, so a write held off by another user's ioctl goes on the next pass.
+    s_coex &= (uint8_t)~COEX_OWED;
+    if (want == s_coex_btc || (s_coex & (COEX_BACKOFF | COEX_PIN))) return;
+    s_coex |= COEX_OWED;
+    if (!radio_ioctl_idle(s) || radio_svc_pause_running(s) || !radio_svc_spare_credit(s)) return;
+    uint32_t v = want;
+    if (radio_iovar_set(s, "btc_mode", &v, 4) == RADIO_OK) s_coex = (uint8_t)((s_coex & ~COEX_OWED) | COEX_PENDING);
+}
+
 static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *snap) {
     led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    coex_poll(t0);
     BTP(btp_mark(BTP_P_LED);)
 #ifdef DSPI_RADIO_BENCH
     big_sink_poll();

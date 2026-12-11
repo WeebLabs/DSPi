@@ -34,6 +34,7 @@ void bt_audio_poll(bool busy);       // each wireless pass while the radio is UP
 bool bt_audio_poll_due(uint32_t now); // false: bt_audio_poll() would change nothing at now
 void bt_audio_rename(void);          // the unit name changed: the controller's name and EIR follow
 bool bt_audio_leased(void);
+bool bt_audio_streaming(void);       // AVDTP streaming (the phone sent START), whether or not playout is ready
 // Settings write (wireless.c): moves a bond paired since the last write into the record.
 void bt_audio_bond_apply(RadioStoreRec *n);
 // Bonds forgotten (wireless.c, after the write): drops the link and the unwritten bond.

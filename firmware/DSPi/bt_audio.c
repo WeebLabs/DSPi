@@ -577,6 +577,7 @@ void bt_audio_config(uint8_t cfg) {
 }
 
 bool RADIO_HOT_RAM(bt_audio_leased)(void) { return s_bt != NULL; }
+bool bt_audio_streaming(void) { return s_bt && s_bt->host.av.state == BT_AV_STREAMING; }
 
 #ifdef DSPI_RADIO_BENCH
 static uint32_t inj_rand(BtInject *j) {

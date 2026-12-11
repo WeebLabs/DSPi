@@ -3040,6 +3040,19 @@ So a stream without marker bits counts each frame when the next one starts, and 
 
 **Cost.** Probe build on RP2040: free RAM 56,124 B (heap limit less end of `.bss`). Shipping builds: none.
 
+### Bluetooth coexistence switch
+*Last updated: 2026-12-11 (new). Confirmed on a Pico W: mode 4 within seconds of a stream starting, and 30 s of SBC at 333 kbit/s with Wi-Fi joined had no gaps and 16 of 1,293 packets over 20 ms late. Mode 1 returned within about two seconds of the phone suspending the stream. The RP2350 build is not yet confirmed on hardware.*
+
+**What it does.** While an A2DP stream plays, the radio's `btc_mode` iovar (Wi-Fi and Bluetooth coexistence) is 4. At every other time it is 1, the value the radio's NVRAM sets at boot. Both platforms, shipping builds included. "Playing" is the AVDTP state, `BT_AV_STREAMING`, read through `bt_audio_streaming()`. It is set when the phone's START is accepted, before the playout is ready, so it differs from `bt_audio_locked()`.
+
+**Why.** On a Pico W with Wi-Fi joined and mode 1, a phone halved its AAC bitrate and 12 % of media packets arrived over 20 ms late. Mode 4 kept the full bitrate with no Bluetooth loss and cut the late arrivals tenfold. Wi-Fi stayed usable up to 50 pings/s but starved under a flood, so mode 4 is held only while a stream plays. The measurements are the two coexistence tables in `Documentation/Features/wifi_bluetooth/bluetooth_aac_plan.md`.
+
+**How.** `coex_poll()` in `wireless.c` runs on every full pass (`tail_pass()`, right after the LED heartbeat) once the radio is UP. It is another user of the single ioctl engine, with the LED's rules. It starts a write only on an idle engine with spare credit and no bench pause run, keeps its own pending bit, and takes back only its own reply. Every other user starts only on an idle engine and polls only its own request, so none of them can take this reply. A wanted change that cannot start yet sets an owed bit, which makes `tail_due()` true until the write goes. A stream start already brings a full pass (`bt_audio_poll_due()` sees the new start), so the switch lands within a pass or two of the START. A stop is followed at the next full pass, at most about 0.6 s later. A failed write is retried after `COEX_RETRY_US` (1 s), not every pass.
+
+**Reset and the bench pin.** A radio reset returns the chip to mode 1. `boot_pass()` sets the tracked mode back to 1 and clears the pending, owed, back-off and pin bits each time the radio reaches UP, which covers the first bring-up and every `wireless_restart()`. In `DSPI_RADIO_BENCH` builds a `btc_mode` write through `DIAG.RADIO_PATH_PROF` (`radio_status.py --btc-mode N`) pins the mode: the switch leaves it alone until the radio restarts. The same command's read-back shows the live mode. There is no setting, vendor command, flash storage or notification for it.
+
+**Cost.** 6 B of `.bss` (`s_coex`, `s_coex_btc`, `s_coex_retry_us`). `coex_poll()` (about 240 B) and `bt_audio_streaming()` are in flash. `tail_due()` gains one bit test.
+
 ### Bluetooth ring interrupt gate
 *Last updated: 2026-12-06 (the 500 µs reply cadence is now honoured exactly: "Wireless poll deadline and service skip"). Previously 2026-12-05 (new). Built and host-tested only; hardware numbers are owed.*
 
