@@ -376,6 +376,34 @@ if (NOT PICO_PLATFORM STREQUAL "rp2040")
     endif()
 endif()
 
+# DSPI_AAC_BENCH (bench instrumentation, RP2350): the AAC-LC decoder (radio/aac_dec.c) timed per stage
+# on embedded Apple frames with its tables in codec_dec (bluetooth_aac_plan.md Phase 2), read through
+# DIAG.AAC_BENCH*. Needs no radio. Builds without it are byte-identical.
+option(DSPI_AAC_BENCH "Build the AAC decode bench (DIAG.AAC_BENCH*); RP2350" OFF)
+if (DSPI_AAC_BENCH)
+    if (PICO_PLATFORM STREQUAL "rp2040")
+        message(FATAL_ERROR "DSPI_AAC_BENCH is RP2350 only")
+    endif()
+    set(DSPI_AAC_OPT "-O2" CACHE STRING "Optimisation level for the AAC decoder sources")
+    set(AAC_SOURCES radio/aac_dec.c radio/aac_latm.c)
+    target_sources(DSPi PRIVATE ${AAC_SOURCES} aac_bench.c aac_bench.h)
+    set_source_files_properties(${AAC_SOURCES} aac_bench.c PROPERTIES COMPILE_FLAGS "${DSPI_AAC_OPT} -ffp-contract=off")
+    target_compile_definitions(DSPi PRIVATE DSPI_AAC_BENCH=1)
+    # The 256 kbit/s VBR vector is vector 0. Each .sum comes from aac_test --bench-sum.
+    set(AAC_BENCH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aac_test)
+    set(AAC_BENCH_VECTORS ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cvbr.aac ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cbr.aac)
+    set(AAC_BENCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/aac_bench_frames.h)
+    add_custom_command(
+        OUTPUT ${AAC_BENCH_HEADER}
+        COMMAND python3 -I ${AAC_BENCH_DIR}/gen_bench_frames.py ${AAC_BENCH_HEADER} ${AAC_BENCH_VECTORS}
+        DEPENDS ${AAC_BENCH_VECTORS} ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cvbr.aac.sum
+                ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cbr.aac.sum ${AAC_BENCH_DIR}/gen_bench_frames.py
+        COMMENT "Embedding AAC bench frames"
+        VERBATIM)
+    target_sources(DSPi PRIVATE ${AAC_BENCH_HEADER})
+    target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 # DTS core decoding (RP2350 only): the ported libdca decoder (dts/), same
 # flags as the AC-3 decoder so the device matches tools/dts_test bit for bit.
 # DSPI_DTS_RAM_HOT: 0 flash only, 1 kernels in RAM (bit reader, Huffman,

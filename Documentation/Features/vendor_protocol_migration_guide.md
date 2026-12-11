@@ -1612,6 +1612,9 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.DTS_PROF` | 0xF0 | 0x62 | index | 40 | `DSPI_AC3_BENCH` |  |
 | `DIAG.DTS_PROF_INFO` | 0xF0 | 0x63 | index | 64 | `DSPI_AC3_BENCH` |  |
 | `DIAG.DTS_PROF_IRQ` | 0xF0 | 0x65 | index | 8 | `DSPI_AC3_BENCH` |  |
+| `DIAG.AAC_BENCH` | 0xF0 | 0x66 | none | 152 | `DSPI_AAC_BENCH` |  |
+| `DIAG.AAC_BENCH_STAGE` | 0xF0 | 0x67 | index | 16 | `DSPI_AAC_BENCH` |  |
+| `DIAG.AAC_BENCH_FRAMES` | 0xF0 | 0x68 | index | 256 | `DSPI_AAC_BENCH` |  |
 | `DIAG.RADIO_BUS_PAUSE` | 0xF0 | 0x70 | none | 28 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_UPLOAD_VERIFY` | 0xF0 | 0x71 | none | 20 | `DSPI_RADIO_BENCH`, USB only |  |
 | `DIAG.BT_SNOOP_READ` | 0xF0 | 0x72 | byte offset | var | `DSPI_RADIO_BENCH` | 4 + min(192, bytes logged - offset). Radio bench builds only |

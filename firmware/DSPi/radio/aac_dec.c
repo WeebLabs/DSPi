@@ -6,6 +6,7 @@
 #define AAC_TABLES_IMPL
 #include "aac_tables.h"
 #include "aac_dec.h"
+#include "aac_prof.h"
 
 #include <math.h>
 #include <string.h>
@@ -441,7 +442,9 @@ static int spec_band(AacDec *d)
             for (unsigned i = 0; i < width; i++)
                 p[w * 128 + i] = p0[w * 128 + i] * c;
     } else {
+        AAC_PROF_LAP(AAC_PROF_SPEC);
         int r = read_band(d, cb, pow2q(s->sf[idx] - 100 - fold), p, width, nwin, lo);
+        AAC_PROF_LAP(AAC_PROF_HUFF);
         if (r < 0)
             return r;
     }
@@ -555,10 +558,13 @@ static void post_rot(float *x, unsigned m, const float *q, unsigned qs)
 static void short_imdct(float *x, const AacTables *t)
 {
     pre_rot(x, 128, t->sin_short);
+    AAC_PROF_LAP(AAC_PROF_PREROT);
     for (unsigned half = 32; half; half >>= 1)
         fft_stage(x, 64, half, t->quarter);
     bitrev(x, 64);
+    AAC_PROF_LAP(AAC_PROF_FFT);
     post_rot(x, 128, t->quarter, 8);
+    AAC_PROF_LAP(AAC_PROF_POSTROT);
 }
 
 /*
@@ -887,7 +893,9 @@ static int step_spec(AacDec *d)
         return 1;
     if (s->elem == EL_CPE + 1 && s->ch == 0) {
         s->ch = 1;
+        AAC_PROF_LAP(AAC_PROF_SPEC);
         int r = parse_ics(d, 1);
+        AAC_PROF_LAP(AAC_PROF_ELEM);
         return r < 0 ? r : 1;
     }
     s->phase = PH_ELEM;
@@ -924,13 +932,16 @@ static int step_imdct(AacDec *d)
         if (s->sub < 8)
             return 1;
     } else {
-        if (s->sub == 0)
+        if (s->sub == 0) {
             pre_rot(x, AAC_FRAME, t->sin_long);
-        else if (s->sub <= 9)
+            AAC_PROF_LAP(AAC_PROF_PREROT);
+        } else if (s->sub <= 9) {
             fft_stage(x, 512, 512u >> s->sub, t->quarter);
-        else {
+        } else {
             bitrev(x, 512);
+            AAC_PROF_LAP(AAC_PROF_FFT);
             post_rot(x, AAC_FRAME, t->quarter, 1);
+            AAC_PROF_LAP(AAC_PROF_POSTROT);
         }
         if (++s->sub <= 10)
             return 1;
@@ -946,18 +957,23 @@ static int step_imdct(AacDec *d)
 int aac_dec_step(AacDec *d)
 {
     int r;
+    AAC_PROF_MARK();
     switch (d->s.phase) {
     case PH_ELEM:
         r = step_elem(d);
+        AAC_PROF_LAP(AAC_PROF_ELEM);
         break;
     case PH_SPEC:
         r = step_spec(d);
+        AAC_PROF_LAP(AAC_PROF_SPEC);
         break;
     case PH_TNS:
         r = step_tns(d);
+        AAC_PROF_LAP(AAC_PROF_TNS);
         break;
     case PH_IMDCT:
         r = step_imdct(d);
+        AAC_PROF_LAP(AAC_PROF_FFT);
         break;
     case PH_OUT:
         return 0;
@@ -975,6 +991,7 @@ unsigned aac_dec_output(AacDec *d, int16_t *lr, unsigned n)
     unsigned a = s->out_pos, rem = AAC_FRAME - a;
     if (n > rem)
         n = rem;
+    AAC_PROF_MARK();
     if (lr) {
         for (unsigned ch = 0; ch < s->chans; ch++)
             render(d, ch, a, a + n, lr + ch);
@@ -983,8 +1000,11 @@ unsigned aac_dec_output(AacDec *d, int16_t *lr, unsigned n)
                 lr[2 * i + 1] = lr[2 * i];
     }
     s->out_pos = (uint16_t)(a + n);
-    if (s->out_pos == AAC_FRAME)
+    AAC_PROF_LAP(AAC_PROF_WINDOW);
+    if (s->out_pos == AAC_FRAME) {
         finish(d);
+        AAC_PROF_LAP(AAC_PROF_OVERLAP);
+    }
     return n;
 }
 

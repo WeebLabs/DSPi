@@ -313,6 +313,33 @@ Other Phase 1 findings.
 - Gate: cycles per stage measured with every table in `codec_dec`.
 - Gate: the static asserts of sections 4.3 and 4.4 hold, and an S/PDIF AC-3 and DTS regression pass shows the shared state is handed over cleanly in both directions.
 
+**Phase 2 result (2026-12-11, Pico 2, `build-rp2350-aacbench`, 307.2 MHz) [M].** Plain C at `-O2 -ffp-contract=off`, code in flash through the XIP cache, all 16,884 B of tables in `codec_dec`. 347 frames each of Apple 256 kbit/s constrained VBR and CBR, 44.1 kHz stereo, three passes. The PCM checksum matched the host on both vectors in every pass, so the device is bit-exact with the host build.
+
+| Vector | Mean cycles a frame | Core 0 | Worst frame |
+|---|---|---|---|
+| Apple VBR | 610,982 | 8.57 % | 898,404 (12.6 %) |
+| Apple CBR | 627,340 | 8.79 % | 853,305 (12.0 %) |
+
+| Stage | Mean cycles a frame | Core 0 |
+|---|---|---|
+| FFT and bit reversal | 170,495 | 2.39 % |
+| Window, overlap, PCM16 | 158,673 | 2.22 % |
+| Huffman and dequantise | 140,208 | 1.97 % |
+| Element side information | 30,698 | 0.43 % |
+| Stereo, PNS, zero bands | 29,969 | 0.42 % |
+| TNS | 26,836 | 0.38 % |
+| IMDCT post-rotation | 20,476 | 0.29 % |
+| IMDCT pre-rotation | 19,020 | 0.27 % |
+| LATM and frame begin | 8,970 | 0.13 % |
+| Overlap save | 6,711 | 0.09 % |
+
+- The section 5 estimate for plain C was 6 to 8 %. The measurement is 8.6 to 8.8 %.
+- Three stages hold 77 % of the cost: the FFT, the window and overlap, and the Huffman read. They are the Phase 3 kernels.
+- Steps are far over the 60 us target: the longest spectrum step is 324 us, TNS 287 us, an output run of 128 pairs 256 us, an element step 176 us. Phase 3 must make the steps smaller as well as faster.
+- XIP: about 82 cache misses a frame with the code in flash.
+- The table copy into `codec_dec` takes 725 us, once per stream.
+- Still owed: the S/PDIF AC-3 and DTS regression on a real stream, for the `codec_dec` hand-over.
+
 **Phase 3: kernels.** `aac_imdct_m33`, `aac_window_m33`, `aac_spectrum_m33`, each checked bit-identical against C under QEMU (`tools/aac_test/m33_check.sh`).
 - Gate: mean decode at or under 5.5% of core 0 at 307.2 MHz on the Apple 256 kbps VBR vectors. No step over 60 µs, no slice over 100 µs.
 - Gate: permanent RAM at or under 7,000 B, measured as the growth of `.data` plus `.bss` against the pre-AAC build, and `check_ram_placement.py` passes with the 6,936 B budget rise.

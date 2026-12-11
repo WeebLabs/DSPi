@@ -450,7 +450,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 1 | 29 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
-| 0xF0 | `DIAG` | 1 | 39 | Bench and diagnostic commands with no stability promise |
+| 0xF0 | `DIAG` | 1 | 42 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
 
@@ -2104,6 +2104,9 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 | 0x63 | `DTS_PROF_INFO` | G | index | 64 | - |  | wValue 0 live, 1 bench copy: u32 stages, clk_sys Hz, XIP acc/hit x3, meter us, u64 bench cycles, u32 frames, min sum, u64 handler cycles, u32 handler count (build: `DSPI_AC3_BENCH` only) |
 | 0x64 | `DTS_PROF_RESET` | S0 | none | - | 0 |  | Zero the live DTS stage totals (build: `DSPI_AC3_BENCH` only) |
 | 0x65 | `DTS_PROF_IRQ` | G | index | 8 | - |  | Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows (build: `DSPI_AC3_BENCH` only) |
+| 0x66 | `AAC_BENCH` | G, S | none | 152 | 1 |  | SET u8 passes over the embedded frames (0 means 1) claims codec_dec and starts the run; refused while S/PDIF holds codec_dec or the capture arena. GET AacBenchResult (152 B): u8 state (0 idle, 1 loading tables, 2 decoding, 3 done, 4 aborted), every checksum matched, passes, passes done; u8 vectors, stages; u16 pairs per output call; u32 clk_sys Hz, failed frames, decoder calls, job steps, wall us; u16 worst step us, most calls in a frame; u32 table bytes, table copy cycles, worst copy chunk cycles, XIP accesses / 1024, XIP misses, profiler laps, cycles per lap; u16 largest record, frame of the longest call; u32[6] longest call cycles by kind (LATM, element, spectrum, TNS, IMDCT, output); per vector x2: u32 frames, checksum, expected, u64 cycles, u32 most and fewest cycles of a frame, sum of each frame's fewest (build: `DSPI_AAC_BENCH` only) |
+| 0x67 | `AAC_BENCH_STAGE` | G | index | 16 | - |  | Stage wValue (radio/aac_prof.h order): u64 cycles over all passes, u32 most in one frame, u32 frames that used it (build: `DSPI_AAC_BENCH` only) |
+| 0x68 | `AAC_BENCH_FRAMES` | G | index | 256 | - |  | Fewest cycles of each frame across passes, 64 frames from frame 64 x wValue (vectors in order, 0xFFFFFFFF never decoded) (build: `DSPI_AAC_BENCH` only) |
 | 0x70 | `RADIO_BUS_PAUSE` | G, S | none | 28 | 3 |  | SET u8 fn (1 F1, 2 F2), u16 hold ms: one stalled read across passes. GET u8 state, fn, u16 ms, u32 runs, mismatches, pattern fails, errors, held us, quiesced (build: `DSPI_RADIO_BENCH` only) |
 | 0x71 | `RADIO_UPLOAD_VERIFY` | G, S0 | none | 20 | 0 | USB_ONLY, RESTART | SET restarts the radio with a chip RAM readback. GET u8 state, match, u16 0, u32 blob CRC, read CRC, first mismatch, bytes (build: `DSPI_RADIO_BENCH` only) |
 | 0x72 | `BT_SNOOP_READ` | G | byte offset | var | - |  | HCI capture since the last radio restart from byte offset wValue: u16 bytes logged, records dropped, then up to 192 log bytes (format: radio/bt_snoop.h) (build: `DSPI_RADIO_BENCH` only) |
@@ -2439,6 +2442,9 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 
 | Name | Command | ID | Availability |
 |---|---|---|---|
+| AAC_BENCH | [`DIAG.AAC_BENCH`](#18-diag-0xf0) | `0xF066` | `DSPI_AAC_BENCH` |
+| AAC_BENCH_FRAMES | [`DIAG.AAC_BENCH_FRAMES`](#18-diag-0xf0) | `0xF068` | `DSPI_AAC_BENCH` |
+| AAC_BENCH_STAGE | [`DIAG.AAC_BENCH_STAGE`](#18-diag-0xf0) | `0xF067` | `DSPI_AAC_BENCH` |
 | AC3_BENCH_RESULT | [`DIAG.AC3_BENCH_RESULT`](#18-diag-0xf0) | `0xF061` | `DSPI_AC3_BENCH` |
 | AC3_BENCH_RUN | [`DIAG.AC3_BENCH_RUN`](#18-diag-0xf0) | `0xF060` | `DSPI_AC3_BENCH` |
 | ADAT_RX_CLOCK_MODE | [`INPUT.ADAT_RX_CLOCK_MODE`](#8-input-0x03) | `0x0342` | RP2350 only |

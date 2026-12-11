@@ -4,6 +4,7 @@
  */
 #include "aac_dec.h"
 #include "aac_enc_tables.h"
+#include "codec_owner.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1172,12 +1173,15 @@ static void test_refusals(void)
     CHECK(aac_dec_step(&dec) == AAC_E_STATE, "step with no frame");
 }
 
+static void test_codec_owner(void);
+
 static void self_tests(void)
 {
     test_bits();
     test_huffman();
     test_latm();
     test_refusals();
+    test_codec_owner();
     printf("sizes: AacDec %zu B (spectrum %zu, overlap %zu, side information %zu of %u), AacLatm %zu B, AacBits %zu B\n",
            sizeof(AacDec) - sizeof(((AacDec *)0)->st), sizeof(((AacDec *)0)->spec), sizeof(((AacDec *)0)->ovl),
            sizeof(AacSide), AAC_SIDE_MAX, sizeof(AacLatm), sizeof(AacBits));
@@ -1186,6 +1190,85 @@ static void self_tests(void)
            "x^(4/3) %zu, spectral Huffman %zu + %zu base and widths\n",
            sizeof *t, sizeof t->sin_long, sizeof t->kbd_long, sizeof t->sin_short, sizeof t->kbd_short, sizeof t->quarter,
            sizeof t->pow43, sizeof t->huff, sizeof t->huff_base + sizeof t->huff_w0);
+}
+
+// ---------------------------------------------------------------- firmware bench vectors
+
+#define BENCH_OUT_RUN 128u   // aac_bench.c AAC_BENCH_OUT_RUN: output in runs, as the device does
+
+static uint32_t fnv1a(uint32_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// What DIAG.AAC_BENCH must report for this vector: every frame in the iPhone LATM form, decoded
+// stepwise from a RAM copy of the tables. Writes "0xPCM 0xRECORDS frames bytes" to sum_path.
+static int run_bench_sum(const char *aac, const char *sum_path)
+{
+    static Adts a;
+    static AacTables tabs;
+    static AacDec d;
+    if (adts_load(&a, aac) < 0 || a.sfi != 4 || a.chans != 2) {
+        printf("FAIL %s: bench vectors are 44.1 kHz stereo AAC-LC ADTS\n", aac);
+        return 1;
+    }
+    memcpy(&tabs, &aac_tables_rom, sizeof tabs);
+    aac_dec_init(&d, &tabs, (uint8_t)a.sfi, (uint8_t)a.chans);
+    AacLatm l;
+    aac_latm_init(&l, (uint8_t)a.sfi, (uint8_t)a.chans);
+    uint32_t pcm = 2166136261u, recs = 2166136261u, bytes = 0, bad = 0;
+    for (unsigned f = 0; f < a.n; f++) {
+        size_t n = latm_wrap(rec, sizeof rec, a.file.data + a.off[f], a.len[f], a.sfi, a.chans, FORM_IPHONE);
+        recs = fnv1a(recs, rec, n);
+        bytes += (uint32_t)n;
+        AacBits b;
+        aac_bits_init(&b, rec, (uint32_t)n, 0, (uint32_t)n);
+        int r = aac_latm_parse(&l, &b);
+        if (r >= 0)
+            r = aac_dec_begin(&d, &b);
+        while (r >= 0 && (r = aac_dec_step(&d)) > 0) {
+        }
+        if (r < 0) {
+            bad++;
+            continue;
+        }
+        for (unsigned k = 0; k < AAC_FRAME; k += BENCH_OUT_RUN)
+            aac_dec_output(&d, pcm_a + 2 * k, BENCH_OUT_RUN);
+        pcm = fnv1a(pcm, pcm_a, sizeof pcm_a);   // little-endian int16 pairs, as on the device
+    }
+    printf("bench %s: %u frames, %u record bytes, records 0x%08x, PCM 0x%08x\n", aac, a.n, bytes, recs, pcm);
+    CHECK(bad == 0, "%s: %u bench frames failed to decode", aac, bad);
+    FILE *o = fopen(sum_path, "w");
+    if (!o)
+        return 1;
+    fprintf(o, "0x%08x 0x%08x %u %u\n", pcm, recs, a.n, bytes);
+    fclose(o);
+    free(a.file.data);
+    return 0;
+}
+
+// The codec_dec owner rule (bluetooth_aac_plan.md 4.4): AAC and the S/PDIF codecs never share.
+static void test_codec_owner(void)
+{
+    static const uint8_t all[] = { CODEC_OWNER_NONE, CODEC_OWNER_AC3, CODEC_OWNER_DTS, CODEC_OWNER_AAC };
+    for (unsigned i = 0; i < 4; i++) {
+        for (unsigned j = 0; j < 4; j++) {
+            uint8_t cur = all[i], want = all[j];
+            bool spdif = cur == CODEC_OWNER_AC3 || cur == CODEC_OWNER_DTS;
+            bool expect = want != CODEC_OWNER_NONE &&
+                          (cur == CODEC_OWNER_NONE || cur == want || (spdif && want != CODEC_OWNER_AAC));
+            CHECK(codec_owner_may_claim(cur, want) == expect, "codec owner %u claim %u", cur, want);
+        }
+    }
+    CHECK(!codec_owner_may_claim(CODEC_OWNER_AC3, CODEC_OWNER_AAC) && !codec_owner_may_claim(CODEC_OWNER_DTS, CODEC_OWNER_AAC) &&
+          !codec_owner_may_claim(CODEC_OWNER_AAC, CODEC_OWNER_AC3) && !codec_owner_may_claim(CODEC_OWNER_AAC, CODEC_OWNER_DTS) &&
+          !codec_owner_may_claim(CODEC_OWNER_NONE, 4), "codec owner cross-claims");
+    printf("codec_dec owner rule: AAC and AC-3/DTS refuse each other, AC-3 and DTS hand over\n");
 }
 
 // ---------------------------------------------------------------- coverage
@@ -1242,6 +1325,8 @@ int main(int argc, char **argv)
     } else if (argc >= 8 && !strcmp(argv[1], "--synth")) {
         run_synth(argv[2], (uint64_t)atoll(argv[3]), (unsigned)atoi(argv[4]), (unsigned)atoi(argv[5]),
                   (unsigned)atoi(argv[6]), (unsigned)atoi(argv[7]));
+    } else if (argc >= 4 && !strcmp(argv[1], "--bench-sum")) {
+        failures += run_bench_sum(argv[2], argv[3]);
     } else if (argc >= 4 && !strcmp(argv[1], "--corr")) {
         failures += run_corr(argv[2], argv[3]);
 #ifdef AAC_DEC_STATS

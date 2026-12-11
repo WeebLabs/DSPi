@@ -2,8 +2,8 @@
 
 Host verification of the AAC-LC decoder and LATM parser in `firmware/DSPi/radio/`
 (`aac_dec.c`, `aac_dec.h`, `aac_latm.c`, `aac_tables.h`). This is Phase 1 of
-`Documentation/Features/wifi_bluetooth/bluetooth_aac_plan.md`. No firmware image builds these
-files yet.
+`Documentation/Features/wifi_bluetooth/bluetooth_aac_plan.md`. Only the RP2350 bench image built
+with `-DDSPI_AAC_BENCH=ON` compiles them (Phase 2, see "Firmware bench" below).
 
 ```
 tools/aac_test/run.sh [workdir]
@@ -44,6 +44,26 @@ decoder is also compiled for the Cortex-M33 and checked for double-precision cod
 - **Refusals.** CCE, LFE, PCE, SBR fill payloads, prediction, gain control, SCE in a stereo
   stream, HE-AAC and PS object types, explicit and backward-compatible SBR signalling, 960-sample
   frames, more than one subframe, program or layer: each returns an error, never audio.
+
+## Firmware bench
+
+`vectors/` holds the two Apple 256 kbit/s vectors (constrained VBR and CBR, 44.1 kHz stereo, 347
+frames each) that the `DSPI_AAC_BENCH` image embeds, each with a `.sum` sidecar. The firmware build
+runs `gen_bench_frames.py`, which rewraps every frame in the iPhone's LATM form and refuses to
+proceed unless its records hash to the value in the sidecar. `aac_test --bench-sum <vector> <out>`
+writes the sidecar: the record hash and the FNV-1a checksum of the PCM16 the device must produce,
+decoded stepwise from a RAM copy of the tables with output in runs of 128 pairs. `run.sh` checks the
+committed sidecars against a fresh host decode. Expected checksums: VBR `0xe6925cb3`, CBR
+`0xc99f9148`.
+
+To time the decoder on a Pico 2 (no radio needed), build and flash the bench image, then run
+`tools/aac_test/bench_poll.py --passes 3` with a Python that has pyusb.
+
+```
+cmake -S firmware -B build-rp2350-aacbench -G "Unix Makefiles" -DPICO_PLATFORM=rp2350-arm-s \
+  -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release -DDSPI_AAC_BENCH=ON
+cmake --build build-rp2350-aacbench
+```
 
 ## TNS constants
 

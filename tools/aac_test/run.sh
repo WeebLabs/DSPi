@@ -48,7 +48,7 @@ fi
 
 say "== build aac_test (ASan, UBSan, -ffp-contract=off as the firmware builds)"
 run cc -std=c11 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -DAAC_DEC_TEST_HOOK -DAAC_DEC_STATS -I"$RADIO" -I"$HERE" -o "$WORK/aac_test" \
+    -DAAC_DEC_TEST_HOOK -DAAC_DEC_STATS -I"$RADIO" -I"$RADIO/.." -I"$HERE" -o "$WORK/aac_test" \
     "$HERE/aac_test.c" "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
 T="$WORK/aac_test"
 [ -x "$T" ] || { say "FAIL: no test binary"; exit 1; }
@@ -115,6 +115,16 @@ run "$T" --trunc "$V/s48_mono.aac" 8
 run "$T" --fuzz "$V/a44_st_256cvbr.aac" 300000 11
 run "$T" --fuzz "$V/s44_st.aac" 200000 12
 run "$T" --fuzz "$V/s48_mono.aac" 100000 13
+
+say "== firmware bench vectors (DSPI_AAC_BENCH): host checksums equal the committed .sum files, header builds"
+BV=()
+for v in "$HERE"/vectors/*.aac; do
+    run "$T" --bench-sum "$v" "$WORK/$(basename "$v").sum"
+    cmp -s "$WORK/$(basename "$v").sum" "$v.sum" && say "$(basename "$v").sum: matches" \
+        || { say "FAIL: $(basename "$v").sum differs from the host decode"; status=1; }
+    BV+=("$v")
+done
+run python3 -I "$HERE/gen_bench_frames.py" "$WORK/aac_bench_frames.h" "${BV[@]}"
 
 echo
 fails="$(grep '^FAIL' "$LOG" | sort -u)"

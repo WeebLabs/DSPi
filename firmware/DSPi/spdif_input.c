@@ -125,6 +125,25 @@ volatile uint8_t spdif_decode_cpu_pct = 0;
 static bool decode_floor_want = false;   // decode_floor.h; the main loop applies it
 #endif
 
+#if PICO_RP2350 && defined(DSPI_AAC_BENCH)
+// codec_dec's user (codec_owner.h). S/PDIF holds it from its first decode until the receiver stops.
+static uint8_t codec_dec_tag = CODEC_OWNER_NONE;
+_Static_assert(CODEC_OWNER_AC3 == CODEC_AC3 && CODEC_OWNER_DTS == CODEC_DTS, "owner tags pass codec ids through");
+
+CodecDecoder *codec_dec_claim(uint8_t owner) {
+    if (!codec_owner_may_claim(codec_dec_tag, owner))
+        panic("codec_dec busy: owner %d, claim %d", (int)codec_dec_tag, (int)owner);
+    codec_dec_tag = owner;
+    return &codec_dec;
+}
+
+void codec_dec_release(uint8_t owner) {
+    if (codec_dec_tag == owner) codec_dec_tag = CODEC_OWNER_NONE;
+}
+
+uint8_t codec_dec_owner(void) { return codec_dec_tag; }
+#endif
+
 static void bs_reset(void) {
     iec61937_reset(&bs_det);
     bs_non_audio = false;
@@ -190,6 +209,9 @@ void spdif_input_bitstream_service(void) {
     if (decoding) {
         // Most passes find nothing due: those skip the call and add nothing to the meter.
         uint32_t end = now;
+#if defined(DSPI_AAC_BENCH)
+        codec_dec_claim(codec_stream.live);   // live is CODEC_AC3 or CODEC_DTS while decoding
+#endif
         if (!codec_stream_idle(&codec_stream)) {
             DTS_PROF_IRQ_HOOK(1);
             DTS_PROF_XIP_CLEAR();
@@ -387,6 +409,10 @@ static void spdif_input_halt(void) {
     // suspended, so clear any reported mute here.
     bs_reset();
     spdif_input_bitstream_service();
+#if PICO_RP2350 && defined(DSPI_AAC_BENCH)
+    codec_dec_release(CODEC_OWNER_AC3);
+    codec_dec_release(CODEC_OWNER_DTS);
+#endif
     input_arena_release(INPUT_ARENA_SPDIF);
     printf("SPDIF RX: stopped\n");
 }
@@ -764,7 +790,11 @@ void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {
 #if PICO_RP2350
     // The decoder union holds whichever codec ran last; none after a reset.
     out->decode_cpu_pct = spdif_decode_cpu_pct;
+#if defined(DSPI_AAC_BENCH)
+    switch (codec_dec_tag == CODEC_OWNER_AAC ? CODEC_NONE : codec_stream_codec(&codec_stream)) {
+#else
     switch (codec_stream_codec(&codec_stream)) {
+#endif
     case CODEC_AC3:
         out->dialnorm    = codec_dec.ac3.state.dialnorm;
         out->acmod_flags = (uint8_t)(codec_dec.ac3.flags & (A52_CHANNEL_MASK | A52_LFE));

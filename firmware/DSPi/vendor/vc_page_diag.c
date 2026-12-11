@@ -37,6 +37,9 @@
 #include "dts_prof.h"
 #include "hardware/clocks.h"
 #endif
+#ifdef DSPI_AAC_BENCH
+#include "aac_bench.h"
+#endif
 
 #if DSPI_CLOCK_DIAG
 // Served on every transport. The assert below keeps it inside the UART and I2C reply buffer.
@@ -180,6 +183,26 @@ static VcResult diag_ac3_bench_result_get(VcCtx *c) {
     ac3_bench_get(&r);
     memcpy(c->out, &r, sizeof(r));
     return VC_OK;
+}
+#endif
+
+#ifdef DSPI_AAC_BENCH
+static VcResult diag_aac_bench_get(VcCtx *c) {
+    memcpy(c->out, aac_bench_result(), sizeof(AacBenchResult));
+    return VC_OK;
+}
+
+static VcResult diag_aac_bench_set(VcCtx *c) {
+    int r = aac_bench_start(vc_in_u8(c, 0));
+    return r == AAC_BENCH_BUSY ? VC_ERR_BUSY : (r < 0 ? VC_ERR_STATE : VC_OK);
+}
+
+static VcResult diag_aac_bench_stage_get(VcCtx *c) {
+    return aac_bench_stage(c->addr, c->out) ? VC_OK : VC_ERR_ADDRESS;
+}
+
+static VcResult diag_aac_bench_frames_get(VcCtx *c) {
+    return aac_bench_frames(c->addr, c->out) ? VC_OK : VC_ERR_ADDRESS;
 }
 #endif
 

@@ -25,11 +25,28 @@
 
 enum { CODEC_NONE = 0, CODEC_AC3, CODEC_DTS, CODEC_COUNT };
 
+#ifdef DSPI_AAC_BENCH
+#include "codec_owner.h"
+#include "radio/aac_tables.h"
+#endif
+
 // AC-3 and DTS never decode at the same time, so their states overlay.
 typedef union {
     Ac3Decoder ac3;
     DtsDecoder dts;
+#ifdef DSPI_AAC_BENCH
+    AacTables  aac;   // the AAC decoder's RAM tables (bluetooth_aac_plan.md 4.4)
+#endif
 } CodecDecoder;
+
+#ifdef DSPI_AAC_BENCH
+_Static_assert(sizeof(AacTables) <= sizeof(Ac3Decoder) || sizeof(AacTables) <= sizeof(DtsDecoder),
+               "AAC tables must not grow codec_dec (bluetooth_aac_plan.md 4.4)");
+// spdif_input.c holds the owner tag. A claim codec_owner_may_claim() refuses panics.
+CodecDecoder *codec_dec_claim(uint8_t owner);
+void codec_dec_release(uint8_t owner);
+uint8_t codec_dec_owner(void);
+#endif
 
 typedef struct CodecStream CodecStream;
 

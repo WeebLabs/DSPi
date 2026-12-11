@@ -69,6 +69,16 @@ VC_CMD(0x65, DTS_PROF_IRQ, diag_dts_prof_irq_get, VC_NONE,
        INDEX, 8, 0, 0, 0, 0, "Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows")
 #endif
 
+// AAC-LC decode bench (aac_bench.h, bluetooth_aac_plan.md Phase 2): a background job, tables in codec_dec.
+#ifdef DSPI_AAC_BENCH
+VC_CMD(0x66, AAC_BENCH, diag_aac_bench_get, diag_aac_bench_set,
+       NONE, 152, 1, 1, 0, 0, "SET u8 passes over the embedded frames (0 means 1) claims codec_dec and starts the run; refused while S/PDIF holds codec_dec or the capture arena. GET AacBenchResult (152 B): u8 state (0 idle, 1 loading tables, 2 decoding, 3 done, 4 aborted), every checksum matched, passes, passes done; u8 vectors, stages; u16 pairs per output call; u32 clk_sys Hz, failed frames, decoder calls, job steps, wall us; u16 worst step us, most calls in a frame; u32 table bytes, table copy cycles, worst copy chunk cycles, XIP accesses / 1024, XIP misses, profiler laps, cycles per lap; u16 largest record, frame of the longest call; u32[6] longest call cycles by kind (LATM, element, spectrum, TNS, IMDCT, output); per vector x2: u32 frames, checksum, expected, u64 cycles, u32 most and fewest cycles of a frame, sum of each frame's fewest")
+VC_CMD(0x67, AAC_BENCH_STAGE, diag_aac_bench_stage_get, VC_NONE,
+       INDEX, 16, 0, 0, 0, 0, "Stage wValue (radio/aac_prof.h order): u64 cycles over all passes, u32 most in one frame, u32 frames that used it")
+VC_CMD(0x68, AAC_BENCH_FRAMES, diag_aac_bench_frames_get, VC_NONE,
+       INDEX, 256, 0, 0, 0, 0, "Fewest cycles of each frame across passes, 64 frames from frame 64 x wValue (vectors in order, 0xFFFFFFFF never decoded)")
+#endif
+
 // Radio bus bench (DSPI_RADIO_BENCH). Results accumulate since boot; the host differences two reads.
 #ifdef DSPI_RADIO_BENCH
 VC_CMD(0x70, RADIO_BUS_PAUSE, diag_radio_pause_get, diag_radio_pause_set,
