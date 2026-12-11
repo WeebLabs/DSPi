@@ -561,10 +561,17 @@ static void resume_tests(uint16_t sig, uint16_t med, const uint8_t *seid) {
     g_follow = false;
 }
 
+#ifdef DSPI_AAC_PROBE
+static void aac_probe_tests(uint16_t sig);
+#define DISCOVER_LEN 6u   // the AAC endpoint follows SEID 1
+#else
+#define DISCOVER_LEN 4u
+#endif
 static void avdtp_tests(void) {
     uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 672);
     CHECK(sig != 0 && g_h.av.sig, "AVDTP signalling channel open");
-    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu[2] == 0x04 && g_pdu[3] == 0x08, "discover: SEID 1, audio sink");
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == DISCOVER_LEN && g_pdu[2] == 0x04 && g_pdu[3] == 0x08,
+          "discover: SEID 1, audio sink");
     uint8_t seid[1] = { 1 << 2 };
     CHECK(av(sig, 0x02, seid, 1) == 2 && g_pdu_n == 12 && g_pdu[4] == 7 && g_pdu[8] == 0x3F && g_pdu[11] == 53,
           "capabilities: SBC at 44.1 and 48 kHz, bitpool up to 53");
@@ -664,6 +671,9 @@ static void avdtp_tests(void) {
     sigcmd(0x06, dr, 4);
     CHECK(host_pdu() && g_pdu[0] == 0x07 && !g_h.av.media, "media channel released");
     CHECK(av(sig, 0x0A, seid, 1) == 2, "abort accepted");
+#ifdef DSPI_AAC_PROBE
+    aac_probe_tests(sig);   // last: the SBC checks above count from a fresh stream
+#endif
 }
 
 static void second_phone(void) {
@@ -793,6 +803,410 @@ static uint16_t t_delay(void *ctx) {
     g_delay_calls++;
     return g_delay;
 }
+
+#ifdef DSPI_AAC_PROBE
+// ---- AAC probe (bench build): the second endpoint measures an AAC stream and never plays it ----
+
+// One RTP packet of AAC media at g_ts. RFC 3016: all packets of a frame share the timestamp.
+static void aac_pkt(uint16_t med, const uint8_t *pl, uint16_t n, bool marker) {
+    uint8_t p[1100];
+    p[0] = 0x80;
+    p[1] = (uint8_t)(96u | (marker ? 0x80u : 0u));
+    p[2] = (uint8_t)(g_seq >> 8); p[3] = (uint8_t)g_seq;
+    p[4] = (uint8_t)(g_ts >> 24); p[5] = (uint8_t)(g_ts >> 16); p[6] = (uint8_t)(g_ts >> 8); p[7] = (uint8_t)g_ts;
+    memset(p + 8, 0x5A, 4);
+    memcpy(p + 12, pl, n);
+    phone_pdu(med, p, (uint16_t)(12u + n), 679);
+    g_seq++;
+}
+
+// Frame k of a test stream: a 6-byte header (another one when alt), then bytes that tell frames apart.
+static uint8_t g_aac[1700];
+static const uint8_t k_aac_hdr[2][6] = { { 0x47, 0xFC, 0x00, 0x00, 0xB0, 0x90 }, { 0x56, 0xE0, 0x00, 0x00, 0xB0, 0x90 } };
+static void aac_fill(int k, uint16_t len, bool alt) {
+    for (uint16_t j = 0; j < len; j++) g_aac[j] = j < 6 ? k_aac_hdr[alt][j] : (uint8_t)(k * 7 + j);
+}
+enum { MK_NONE, MK_LAST, MK_ALL };   // which packets of a frame carry the marker bit
+// A frame of len bytes in parts packets (the last takes the remainder). Bit i of drop loses packet i: its
+// sequence number is spent, nothing is sent. The next frame is 1,024 samples on.
+static void aac_frame_x(uint16_t med, int k, uint16_t len, int parts, int mk, unsigned drop, bool alt) {
+    aac_fill(k, len, alt);
+    uint16_t step = (uint16_t)(len / parts), off = 0;
+    for (int i = 0; i < parts; i++) {
+        uint16_t pl = i == parts - 1 ? (uint16_t)(len - off) : step;
+        if (drop >> i & 1u) g_seq++;
+        else aac_pkt(med, g_aac + off, pl, mk == MK_ALL || (mk == MK_LAST && i == parts - 1));
+        off = (uint16_t)(off + pl);
+    }
+    g_ts += 1024u;
+}
+static void aac_frame(uint16_t med, int k, uint16_t len, int mk) { aac_frame_x(med, k, len, 1, mk, 0, false); }
+
+static void release_media(uint16_t med) {
+    uint8_t dr[4];
+    wr16(dr, med);
+    wr16(dr + 2, 0x0081);
+    sigcmd(0x06, dr, 4);
+    CHECK(host_pdu() && g_pdu[0] == 0x07 && !g_h.av.media, "AAC: media channel released");
+}
+
+// Suspend and start again: the phone restarts the sequence and RTP time somewhere else.
+static void aac_restart(uint16_t sig, const uint8_t *s2) {
+    CHECK(av(sig, 0x09, s2, 1) == 2 && g_h.av.state == BT_AV_OPEN && av(sig, 0x07, s2, 1) == 2 &&
+          g_h.av.state == BT_AV_STREAMING, "AAC: suspend and start");
+    g_seq = (uint16_t)(g_seq + 3000u);
+    g_ts += 777777u;
+}
+
+// Eight good frames (300 B in three packets), a 900 B frame losing the packets in drop, then four good frames.
+// Whatever is lost, no counted frame may be short, merged or off the 1,024 step.
+static void aac_loss_case(uint16_t sig, const uint8_t *s2, uint16_t med, int mk, unsigned drop, uint32_t want,
+                          const char *name) {
+    BtAacProbe *q = &bt_aac_probe;
+    aac_restart(sig, s2);
+    bt_aac_probe_clear();
+    memset(&g_h.ms, 0, sizeof g_h.ms);
+    for (int k = 0; k < 13; k++) {
+        g_now += 23220u;
+        if (k == 8) aac_frame_x(med, 100, 900, 3, mk, drop, false);
+        else aac_frame_x(med, k, 300, 3, mk, 0, false);
+    }
+    uint32_t nl = (drop & 1u) + (drop >> 1 & 1u) + (drop >> 2 & 1u);
+    CHECK(q->frames == want && q->frame_min == 300 && q->frame_max == 300 && q->frame_bytes == 300u * want &&
+          q->ts_odd == 0 && q->lost == nl && q->markers == (mk == MK_LAST ? 13u - (drop >> 2 & 1u) : 0u),
+          "AAC loss, %s: %u frames (want %u), %u..%u B, %u odd steps", name, q->frames, want, q->frame_min, q->frame_max,
+          q->ts_odd);
+    // Media time counts all 13 frames exactly when only a middle fragment is lost, and never falls behind.
+    CHECK(drop == 2u ? g_h.av.pos == 13u * 1024u && g_h.ms.worst_late_us < 1000u : g_h.av.pos >= 13u * 1024u,
+          "AAC loss, %s: media time %u samples for 13 frames, worst %u us", name, g_h.av.pos, g_h.ms.worst_late_us);
+}
+
+static void aac_probe_tests(uint16_t sig) {
+    BtAacProbe *q = &bt_aac_probe;
+    BtMediaStats *m = &g_h.ms;
+    const uint8_t s1[1] = { 1 << 2 }, s2[1] = { 2 << 2 };
+    static const uint8_t caps[12] = { 0x01, 0, 0x07, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00 };
+    CHECK(g_h.av.state == BT_AV_IDLE && !q->on, "AAC: starts idle on SBC");
+
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 6 && g_pdu[2] == (1 << 2) && g_pdu[3] == 0x08 && g_pdu[4] == (2 << 2) &&
+          g_pdu[5] == 0x08, "AAC: discover lists SEID 1 and SEID 2 as free audio sinks");
+    CHECK(av(sig, 0x02, s2, 1) == 2 && g_pdu_n == 14 && !memcmp(g_pdu + 2, caps, 12), "AAC: capabilities of SEID 2");
+    CHECK(av(sig, 0x0C, s2, 1) == 2 && g_pdu_n == 14 && !memcmp(g_pdu + 2, caps, 12),
+          "AAC: all capabilities without delay_get: no delay reporting");
+    g_h.ops.delay_get = t_delay;
+    CHECK(av(sig, 0x0C, s2, 1) == 2 && g_pdu_n == 16 && !memcmp(g_pdu + 2, caps, 12) && g_pdu[14] == 0x08 && g_pdu[15] == 0,
+          "AAC: all capabilities with delay_get end in delay reporting");
+    CHECK(av(sig, 0x02, s2, 1) == 2 && g_pdu_n == 14, "AAC: plain capabilities never carry delay reporting");
+    CHECK(av(sig, 0x0C, s1, 1) == 2 && g_pdu_n == 14 && g_pdu[8] == 0x3F && g_pdu[12] == 0x08, "AAC: SEID 1 still SBC");
+    g_h.ops.delay_get = NULL;
+
+    // iPhone-like: MPEG-2 AAC LC, 44.1 kHz, stereo, VBR, 256,000 bit/s.
+    uint8_t cfg[16] = { 2 << 2, 3 << 2, 0x01, 0, 0x07, 8, 0x00, 0x02, 0x80, 0x01, 0x04, 0x83, 0xE8, 0x00, 0x08, 0 };
+    uint8_t bad[16];
+    memcpy(bad, cfg, 16);
+    bad[5] = 6;
+    CHECK(av(sig, 0x03, bad, 12) == 3 && g_pdu[2] == 0x07 && g_pdu[3] == 0x29 && !q->on && g_h.av.state == BT_AV_IDLE,
+          "AAC: element of the wrong length rejected (codec, 0x29)");
+    memcpy(bad, cfg, 16);
+    bad[7] = 0x00;
+    CHECK(av(sig, 0x03, bad, 14) == 3 && g_pdu[2] == 0x07 && g_pdu[3] == 0x29 && !q->on, "AAC: SBC codec type on SEID 2 rejected");
+    bad[7] = 0x02;
+    bad[6] = 0x10;
+    CHECK(av(sig, 0x03, bad, 14) == 3 && g_pdu[2] == 0x07 && g_pdu[3] == 0x29 && !q->on, "AAC: video media type rejected");
+    CHECK(av(sig, 0x03, cfg, 16) == 3 && g_pdu[2] == 0x08 && g_pdu[3] == 0x29 && !q->on,
+          "AAC: delay reporting refused without delay_get");
+    CHECK(av(sig, 0x03, cfg, 14) == 2 && g_h.av.state == BT_AV_CONFIGURED && q->on && !memcmp(q->cfg, cfg + 8, 6) &&
+          g_h.av.int_seid == 3 && g_h.av.sbc[0] == 0x21 && !g_h.av.dr, "AAC: iPhone configuration accepted and stored");
+    CHECK(av(sig, 0x04, s2, 1) == 2 && g_pdu_n == 14 && !memcmp(g_pdu + 2, caps, 6) && !memcmp(g_pdu + 8, cfg + 8, 6),
+          "AAC: get configuration returns the AAC element");
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 6 && g_pdu[2] == (1 << 2 | 2) && g_pdu[4] == (2 << 2 | 2),
+          "AAC: configured, both endpoints in use");
+    uint8_t sbc[12] = { 1 << 2, 2 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+    CHECK(av(sig, 0x03, sbc, 12) == 3 && g_pdu[3] == 0x13 && q->on, "AAC: SBC configuration on SEID 1 in use");
+    CHECK(av(sig, 0x03, cfg, 14) == 3 && g_pdu[3] == 0x13, "AAC: second AAC configuration in use");
+    CHECK(av(sig, 0x04, s1, 1) == 3 && g_pdu[2] == 0x12, "AAC: get configuration of SEID 1: bad SEID");
+    CHECK(av(sig, 0x06, s1, 1) == 3 && g_pdu[2] == 0x12 && g_h.av.state == BT_AV_CONFIGURED, "AAC: open SEID 1: bad SEID");
+    CHECK(av(sig, 0x07, s1, 1) == 3 && g_pdu[3] == 0x12, "AAC: start SEID 1: bad SEID");
+    CHECK(av(sig, 0x08, s1, 1) == 3 && g_pdu[2] == 0x12, "AAC: close SEID 1: bad SEID");
+    CHECK(av(sig, 0x05, s1, 1) == 3 && g_pdu[3] == 0x12, "AAC: reconfigure SEID 1: bad SEID");
+    CHECK(av(sig, 0x06, s2, 1) == 2 && g_h.av.state == BT_AV_OPEN, "AAC: open SEID 2");
+    uint16_t med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(med != 0 && g_h.av.media, "AAC: media channel open");
+    uint16_t starts0 = m->starts;
+    CHECK(av(sig, 0x07, s2, 1) == 2 && g_h.av.state == BT_AV_STREAMING && m->starts == starts0 + 1u, "AAC: start SEID 2");
+
+    // Lateness as in the SBC run: a frame per packet each 23.22 ms, packet 30 arrives 70 ms late. Run three
+    // times: marker on every packet, no marker at all, and three packets a frame by timestamp only.
+    int media0 = g_media_pkts;
+    uint32_t worst[3];
+    uint16_t miss[3][4], ev[3], rq[3];
+    for (int r = 0; r < 3; r++) {
+        if (r) {
+            aac_restart(sig, s2);
+            bt_aac_probe_clear();
+        }
+        memset(m, 0, sizeof *m);
+        uint32_t prev = 0, t0 = g_now + 1000u;
+        for (int i = 0; i < 200; i++) {
+            g_now = t0 + (uint32_t)i * 23220u + (i == 30 ? 70000u : 0u);
+            if (g_now < prev + 500u) g_now = prev + 500u;
+            prev = g_now;
+            aac_frame_x(med, i, 300, r == 2 ? 3 : 1, r ? MK_NONE : MK_ALL, 0, false);
+            CHECK(!tx(), "AAC: media needs no reply");
+        }
+        worst[r] = m->worst_late_us;
+        memcpy(miss[r], m->hyp_miss, sizeof miss[r]);
+        ev[r] = m->hyp_ev[0];
+        rq[r] = m->rtp_q8;
+        CHECK(m->worst_late_us >= 68000u && m->worst_late_us <= 72000u, "AAC run %d: worst lateness %u us", r, m->worst_late_us);
+        CHECK(m->hyp_miss[0] == 3 && m->hyp_miss[1] == 2 && m->hyp_miss[2] == 1 && m->hyp_miss[3] == 0 && m->hyp_ev[0] == 1,
+              "AAC run %d: late at 20, 40 and 60 ms (%u %u %u %u)", r, m->hyp_miss[0], m->hyp_miss[1], m->hyp_miss[2],
+              m->hyp_miss[3]);
+        CHECK(m->rtp_q8 == 256u && q->ts_delta == 1024u && q->ts_odd == 0, "AAC run %d: RTP time in samples (Q8 %u, step %u)", r,
+              m->rtp_q8, q->ts_delta);
+        if (r == 0) {
+            CHECK(q->frames == 200 && q->packets == 200 && q->fragments == 0 && q->markers == 200 && m->frames == 200 &&
+                  m->packets == 200 && m->frame_errs == 0, "AAC: marker on every packet, every packet a frame (%u frames)",
+                  q->frames);
+            BtAacProbe want;
+            memset(&want, 0, sizeof want);
+            want.on = true;
+            memcpy(want.cfg, cfg + 8, 6);
+            bt_aac_probe_clear();
+            CHECK(!memcmp(q, &want, sizeof want), "AAC: clear zeroes the statistics, keeps on and cfg");
+        } else {
+            uint32_t pk = r == 2 ? 600u : 200u;
+            CHECK(q->frames == 199 && q->packets == pk && q->fragments == pk - 200u && q->markers == 0 && m->frames == 199 &&
+                      q->frame_min == 300 && q->frame_max == 300 && q->frame_bytes == 199u * 300u && q->cur == 300,
+                  "AAC run %d: no markers, all but the pending last frame counted (%u frames, %u fragments)", r, q->frames,
+                  q->fragments);
+            CHECK(q->last_us - q->first_us == 198u * 23220u, "AAC run %d: span from first to newest frame start %u us", r,
+                  q->last_us - q->first_us);
+        }
+    }
+    CHECK(worst[1] == worst[0] && worst[2] == worst[0] && !memcmp(miss[1], miss[0], sizeof miss[0]) &&
+              !memcmp(miss[2], miss[0], sizeof miss[0]) && ev[1] == ev[0] && ev[2] == ev[0] && rq[1] == rq[0] && rq[2] == rq[0],
+          "AAC: lateness identical with and without markers and fragments (%u %u %u us)", worst[0], worst[1], worst[2]);
+    CHECK(g_media_pkts == media0, "AAC: nothing reaches ops.media");
+
+    // Fragmented, delimited by timestamp only: each frame is counted when the next one starts.
+    aac_restart(sig, s2);
+    bt_aac_probe_clear();
+    for (int k = 0; k < 5; k++) {
+        g_now += 23220u;
+        aac_frame_x(med, k, (uint16_t)(600 + 10 * k), 3, MK_NONE, 0, false);
+    }
+    CHECK(q->frames == 4 && q->fragments == 10 && q->markers == 0 && q->frame_min == 600 && q->frame_max == 630 &&
+              q->frame_bytes == 600u + 610u + 620u + 630u && q->ts_odd == 0 && q->ts_delta == 1024u && q->hist[4] == 4,
+          "AAC: fragments by timestamp only (%u frames, %u fragments, %u..%u B)", q->frames, q->fragments, q->frame_min,
+          q->frame_max);
+    aac_fill(3, 630, false);
+    CHECK(!memcmp(q->big, g_aac, BT_AAC_HEAD), "AAC: largest frame's head is its first packet's");
+
+    // Fragmented, the marker on the last fragment: each frame is counted at its marker.
+    aac_restart(sig, s2);
+    bt_aac_probe_clear();
+    for (int k = 0; k < 5; k++) {
+        g_now += 23220u;
+        aac_frame_x(med, k, 800, 2, MK_LAST, 0, false);
+    }
+    CHECK(q->frames == 5 && q->fragments == 5 && q->markers == 5 && q->packets == 10 && q->frame_max == 800 &&
+              q->frame_min == 800 && q->pkt_max == 400 && q->cur == 0,
+          "AAC: fragments with the marker on the last (%u frames, %u fragments)", q->frames, q->fragments);
+
+    // A marker ends a frame even if the next packet repeats its timestamp: that packet starts a frame (step 0).
+    bt_aac_probe_clear();
+    aac_fill(0, 200, false);
+    aac_pkt(med, g_aac, 200, true);
+    aac_pkt(med, g_aac, 150, true);
+    aac_pkt(med, g_aac, 120, false);
+    aac_pkt(med, g_aac, 30, false);
+    g_ts += 1024u;
+    aac_pkt(med, g_aac, 100, true);
+    g_ts += 1024u;
+    CHECK(q->frames == 4 && q->frame_max == 200 && q->frame_min == 100 && q->frame_bytes == 600 && q->fragments == 1 &&
+              q->markers == 3 && q->ts_odd == 2 && q->ts_delta == 1024u && q->frame_first == 200 && q->hist[1] == 3 && q->hist[0] == 1,
+          "AAC: marker then the same timestamp (%u frames, %u odd steps, %u B)", q->frames, q->ts_odd, q->frame_bytes);
+
+    // A long mixed run: frames in one to three packets, some marked and some not, one RTP step of 2,048,
+    // wrapping the 64-entry ring. The last frame is marked, so every frame counts.
+    aac_restart(sig, s2);
+    bt_aac_probe_clear();
+    enum { NF = 150 };
+    static uint16_t lens[NF];
+    static uint8_t heads[NF][BT_AAC_HEAD];
+    uint32_t bytes = 0, pkts = 0, frags = 0, marks = 0, pmax = 0, forms = 0, tfirst = 0, tlast = 0;
+    uint16_t hist[BT_AAC_BINS] = { 0 }, fmin = 0xFFFF, fmax = 0;
+    int big = -1;
+    for (int k = 0; k < NF; k++) {
+        uint16_t len = k % 17 == 5 ? 1600u : (uint16_t)(1u + (uint32_t)(k * 211) % 1100u);
+        int parts = len > 850u ? 2 + k % 2 : 1 + k % 3;
+        if (parts > len) parts = len;
+        int mk = k == NF - 1 || k % 3 == 1 ? MK_LAST : MK_NONE;
+        bool alt = k % 10 == 7;
+        lens[k] = len;
+        aac_fill(k, len, alt);
+        memset(heads[k], 0, BT_AAC_HEAD);
+        memcpy(heads[k], g_aac, len < BT_AAC_HEAD ? len : BT_AAC_HEAD);
+        if (k && memcmp(heads[k], heads[0], 6)) forms++;
+        bytes += len;
+        pkts += (uint32_t)parts;
+        frags += (uint32_t)parts - 1u;
+        marks += mk == MK_LAST;
+        uint32_t pl = len - (uint32_t)(len / parts) * (uint32_t)(parts - 1);
+        if (pl > pmax) pmax = pl;
+        hist[len / 128u < BT_AAC_BINS - 1u ? len / 128u : BT_AAC_BINS - 1u]++;
+        if (len < fmin) fmin = len;
+        if (len > fmax) fmax = len, big = k;
+        if (k == 80) g_ts += 1024u;
+        g_now += 23220u;
+        if (!k) tfirst = g_now;
+        tlast = g_now;
+        aac_frame_x(med, k, len, parts, mk, 0, alt);
+    }
+    uint32_t wmax[3] = { 0 };
+    static const int wn[3] = { 12, 13, 43 };
+    for (int w = 0; w < 3; w++)
+        for (int k = 0; k + wn[w] <= NF; k++) {
+            uint32_t sm = 0;
+            for (int j = 0; j < wn[w]; j++) sm += lens[k + j];
+            if (sm > wmax[w]) wmax[w] = sm;
+        }
+    CHECK(q->frames == NF && q->packets == pkts && q->fragments == frags && q->markers == marks && q->bytes == bytes &&
+              q->frame_bytes == bytes && q->lost == 0,
+          "AAC run: %u frames, %u packets, %u fragments, %u markers, %u bytes", q->frames, q->packets, q->fragments, q->markers,
+          q->bytes);
+    CHECK(q->frame_min == fmin && q->frame_max == fmax && q->pkt_max == pmax, "AAC run: frames %u..%u, packets up to %u",
+          q->frame_min, q->frame_max, q->pkt_max);
+    CHECK(!memcmp(q->hist, hist, sizeof hist), "AAC run: size histogram");
+    CHECK(q->ts_odd == 1 && q->ts_delta == 1024u && q->forms == forms, "AAC run: %u odd steps, last %u, %u forms (want %u)",
+          q->ts_odd, q->ts_delta, q->forms, forms);
+    CHECK(!memcmp(q->first, heads[0], BT_AAC_HEAD) && big >= 0 && !memcmp(q->big, heads[big], BT_AAC_HEAD),
+          "AAC run: first and largest frame heads");
+    CHECK(q->win_max[0] == wmax[0] && q->win_max[1] == wmax[1] && q->win_max[2] == wmax[2],
+          "AAC run: windows %u %u %u, want %u %u %u", q->win_max[0], q->win_max[1], q->win_max[2], wmax[0], wmax[1], wmax[2]);
+    CHECK(q->first_us == tfirst && q->last_us == tlast && q->frame_first == lens[0],
+          "AAC run: span from frame 0's start to the last frame's, first frame %u B", q->frame_first);
+    CHECK(g_media_pkts == media0, "AAC run: nothing reaches ops.media");
+
+    // Cleared mid-frame: the tail is not a frame, with a marker or without; the next whole frame is the first.
+    for (int mk = MK_NONE; mk <= MK_LAST; mk++) {
+        bt_aac_probe_clear();
+        aac_fill(1, 400, false);
+        aac_pkt(med, g_aac, 400, false);
+        bt_aac_probe_clear();
+        aac_pkt(med, g_aac, 300, false);
+        aac_pkt(med, g_aac, 300, mk == MK_LAST);
+        g_ts += 1024u;
+        CHECK(q->frames == 0 && q->cur == 0 && q->packets == 2, "AAC: tail after a clear is not counted (mk %d)", mk);
+        g_now += 23220u;
+        aac_frame(med, 2, 200, mk);
+        aac_frame(med, 3, 250, MK_LAST);
+        CHECK(q->frames == 2 && q->frame_min == 200 && q->frame_max == 250 && q->fragments == 0 && !q->ts_odd,
+              "AAC: the next whole frame is the first (mk %d, %u frames, %u B)", mk, q->frames, q->frame_min);
+        aac_fill(2, 200, false);
+        CHECK(!memcmp(q->first, g_aac, BT_AAC_HEAD), "AAC: first frame's head after a clear (mk %d)", mk);
+    }
+
+    // Stream restart: the pending frame is dropped, not merged, and the first frame after the start counts.
+    bt_aac_probe_clear();
+    aac_frame(med, 0, 300, MK_NONE);
+    aac_frame(med, 1, 310, MK_NONE);
+    aac_restart(sig, s2);
+    aac_frame(med, 2, 320, MK_NONE);
+    aac_frame(med, 3, 330, MK_NONE);
+    aac_frame(med, 4, 340, MK_NONE);
+    CHECK(q->frames == 3 && q->frame_min == 300 && q->frame_max == 330 && q->frame_bytes == 950 && q->frame_first == 300 && q->ts_odd == 0 &&
+              q->lost == 0,
+          "AAC: restart drops the pending frame and keeps the next (%u frames, %u..%u B, %u odd)", q->frames, q->frame_min,
+          q->frame_max, q->ts_odd);
+
+    // Loss in every position, by timestamp only and with markers.
+    static const struct { unsigned drop; uint32_t want[2]; const char *name; } k_loss[] = {
+        { 1, { 10, 12 }, "first fragment" }, { 2, { 11, 12 }, "middle fragment" },
+        { 4, { 10, 11 }, "last fragment" },  { 7, { 9, 11 }, "whole frame" },
+    };
+    for (unsigned i = 0; i < sizeof k_loss / sizeof k_loss[0]; i++) {
+        char nm[48];
+        snprintf(nm, sizeof nm, "%s, no markers", k_loss[i].name);
+        aac_loss_case(sig, s2, med, MK_NONE, k_loss[i].drop, k_loss[i].want[0], nm);
+        snprintf(nm, sizeof nm, "%s, marker last", k_loss[i].name);
+        aac_loss_case(sig, s2, med, MK_LAST, k_loss[i].drop, k_loss[i].want[1], nm);
+    }
+
+    // After a loss the skipped frame ends at its marker; a packet repeating that timestamp then starts a frame.
+    bt_aac_probe_clear();
+    aac_fill(5, 300, false);
+    g_seq++;
+    aac_pkt(med, g_aac, 200, true);
+    aac_pkt(med, g_aac, 77, true);
+    g_ts += 1024u;
+    CHECK(q->frames == 1 && q->frame_min == 77 && q->frame_first == 77 && q->markers == 2 && q->ts_odd == 0,
+          "AAC: marker ends the skip, the same timestamp starts a frame (%u frames, %u B)", q->frames, q->frame_min);
+
+    // Unfragmented loss and lateness: a lost frame costs the pending one (by timestamp only) and the next,
+    // which may be a tail, and media time still advances by the frames missed.
+    for (int mk = MK_NONE; mk <= MK_ALL; mk += MK_ALL) {
+        aac_restart(sig, s2);
+        bt_aac_probe_clear();
+        memset(m, 0, sizeof *m);
+        for (int k = 0; k < 19; k++) {
+            g_now += 23220u;
+            if (k == 8) {
+                g_seq++;
+                g_ts += 1024u;
+            } else {
+                aac_frame(med, k, k == 9 ? 900 : 300, mk);
+            }
+        }
+        uint32_t want = mk == MK_ALL ? 8u + 9u : 7u + 8u;
+        CHECK(q->frames == want && q->lost == 1 && m->gaps == 1 && q->frame_max == 300 && q->ts_odd == 0,
+              "AAC: whole frame lost (mk %d, %u frames, want %u)", mk, q->frames, want);
+        CHECK(m->worst_late_us < 1000u && m->hyp_miss[0] == 0 && g_h.av.pos == 19u * 1024u,
+              "AAC: lost frames advance media time (mk %d, %u samples, worst %u us)", mk, g_h.av.pos, m->worst_late_us);
+        CHECK(!q->win_max[0] && !q->win_max[2], "AAC: no window spans a loss (mk %d: %u)", mk, q->win_max[0]);
+    }
+
+    // A confirmed sequence jump: the packet that confirms it is dropped with the rest of its frame.
+    for (int mk = MK_NONE; mk <= MK_ALL; mk += MK_ALL) {
+        aac_frame(med, 39, 300, mk);
+        uint32_t f0 = q->frames;
+        uint8_t rs0 = m->resyncs;
+        g_seq = (uint16_t)(g_seq + 1000u);
+        for (int k = 0; k < 4; k++) {
+            g_now += 23220u;
+            aac_frame(med, 40 + k, (uint16_t)(280 + k), mk);
+        }
+        uint32_t want = mk == MK_ALL ? 2u : 1u;   // the frame on probation and the one confirming are lost
+        CHECK(q->frames == f0 + want && m->resyncs == rs0 + 1u && q->frame_min == 282 && q->ts_odd == 0,
+              "AAC: jump resynchronises (mk %d, %u frames)", mk, q->frames - f0);
+    }
+    CHECK(g_media_pkts == media0, "AAC: still nothing reaches ops.media");
+
+    CHECK(av(sig, 0x09, s2, 1) == 2 && g_h.av.state == BT_AV_OPEN, "AAC: suspend");
+    CHECK(av(sig, 0x08, s2, 1) == 2 && g_h.av.state == BT_AV_IDLE && q->on, "AAC: close");
+    release_media(med);
+
+    // Back to SBC on SEID 1: configured, measured and played as before.
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 6 && g_pdu[2] == (1 << 2) && g_pdu[4] == (2 << 2), "AAC: closed, both free");
+    CHECK(av(sig, 0x03, sbc, 12) == 2 && g_h.av.state == BT_AV_CONFIGURED && !q->on, "AAC: SBC configuration after close");
+    CHECK(av(sig, 0x04, s1, 1) == 2 && g_pdu_n == 12 && g_pdu[8] == 0x21 && g_pdu[9] == 0x15, "AAC: SBC get configuration");
+    CHECK(av(sig, 0x04, s2, 1) == 3 && g_pdu[2] == 0x12, "AAC: SEID 2 not ours while SBC is configured");
+    CHECK(av(sig, 0x06, s1, 1) == 2, "AAC: SBC open");
+    med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(med != 0 && av(sig, 0x07, s1, 1) == 2 && g_h.av.state == BT_AV_STREAMING, "AAC: SBC start");
+    uint32_t qp = q->packets, mf = m->frames;
+    for (int i = 0; i < 3; i++) {
+        g_now += 20317u;
+        media_packet(med, 7, 679);
+    }
+    CHECK(g_media_pkts == media0 + 3 && m->frames == mf + 21u && q->packets == qp && g_frame_len == 119,
+          "AAC: SBC media reaches ops.media again (%d packets)", g_media_pkts - media0);
+    CHECK(av(sig, 0x09, s1, 1) == 2 && av(sig, 0x08, s1, 1) == 2 && g_h.av.state == BT_AV_IDLE, "AAC: SBC suspend and close");
+    release_media(med);
+    CHECK(av(sig, 0x0A, s1, 1) == 2 && !q->on, "AAC: abort, left idle on SBC");
+}
+#endif
 
 static uint32_t g_rng = 99;
 static uint32_t rnd(void) {

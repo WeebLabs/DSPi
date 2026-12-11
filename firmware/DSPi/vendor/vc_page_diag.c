@@ -29,6 +29,9 @@
 #include "radio/sbc_prof.h"
 #include "hardware/clocks.h"
 #endif
+#ifdef DSPI_AAC_PROBE
+#include "radio/bt_host.h"
+#endif
 #ifdef DSPI_AC3_BENCH
 #include "ac3_bench.h"
 #include "dts_prof.h"
@@ -520,6 +523,38 @@ static VcResult diag_bt_prof_set(VcCtx *c) {
     bt_prof_reset();
     return VC_OK;
 }
+#endif
+
+#ifdef DSPI_AAC_PROBE
+#define BT_AAC_PROBE_LEN 140u
+static VcResult diag_bt_aac_probe_get(VcCtx *c) {
+    const BtAacProbe *q = &bt_aac_probe;
+    vc_out_u8(c, 0, 2);
+    vc_out_u8(c, 1, q->on ? 1u : 0u);
+    memcpy(c->out + 2, q->cfg, 6);
+    const uint32_t a[10] = { q->packets, q->bytes, q->frames, q->fragments, q->lost, q->ts_odd,
+                             q->win_max[0], q->win_max[1], q->win_max[2],
+                             q->frames ? q->last_us - q->first_us : 0u };
+    for (unsigned i = 0; i < 10; i++) vc_out_u32(c, (uint16_t)(8u + 4u * i), a[i]);
+    const uint16_t b[6] = { q->pkt_max, q->frame_max, q->frame_min, q->ts_delta, q->forms,
+                            (uint16_t)(q->markers < 0xFFFFu ? q->markers : 0xFFFFu) };
+    for (unsigned i = 0; i < 6; i++) vc_out_u16(c, (uint16_t)(48u + 2u * i), b[i]);
+    for (unsigned i = 0; i < BT_AAC_BINS; i++) vc_out_u16(c, (uint16_t)(60u + 2u * i), q->hist[i]);
+    memcpy(c->out + 86, q->first, BT_AAC_HEAD);
+    memcpy(c->out + 110, q->big, BT_AAC_HEAD);
+    vc_out_u32(c, 134, q->frame_bytes);
+    vc_out_u16(c, 138, q->frame_first);
+    return VC_OK;
+}
+
+static VcResult diag_bt_aac_probe_set(VcCtx *c) {
+    (void)c;
+    bt_aac_probe_clear();
+    return VC_OK;
+}
+_Static_assert(BT_AAC_BINS == 13 && BT_AAC_HEAD == 24 && 110u + BT_AAC_HEAD + 6u == BT_AAC_PROBE_LEN,
+               "DIAG.BT_AAC_PROBE layout (pages/diag.def) no longer matches BtAacProbe");
+_Static_assert(BT_AAC_PROBE_LEN <= VC_REPLY_MAX, "DIAG.BT_AAC_PROBE exceeds the reply buffer");
 #endif
 
 #define VC_PAGE_DEF "pages/diag.def"

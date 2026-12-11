@@ -30,6 +30,9 @@ for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
+for d in "" -DDSPI_RADIO_BENCH; do   # the AAC probe bench build (bluetooth_aac_plan.md section 7)
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_AAC_PROBE -c "$RADIO/bt_avdtp.c" -o "$WORK/bt_avdtp.aac.o"
+done
 printf '#include "bt_auto.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
 echo "ok"
 
@@ -64,6 +67,9 @@ done
 echo "== bt_host_test (Bluetooth host over scripted HCI traces; fuzz: 20000 rounds)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_host_test" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
 "$WORK/bt_host_test" 20000 || status=1
+echo "== bt_host_test, AAC probe build (a second, AAC endpoint; the whole suite again plus the probe's cases)"
+cc "${CFLAGS[@]}" -DDSPI_AAC_PROBE -o "$WORK/bt_host_test_aac" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
+"$WORK/bt_host_test_aac" 20000 || status=1
 
 echo "== bt_notify_test (Bluetooth notify events through notify.c)"
 cc "${CFLAGS[@]}" -DDSPI_RADIO=1 -I"$HERE/stubs" -I"$ROOT/firmware/DSPi" -o "$WORK/bt_notify_test" "$HERE/bt_notify_test.c" "$ROOT/firmware/DSPi/notify.c"

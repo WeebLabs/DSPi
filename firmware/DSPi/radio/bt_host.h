@@ -165,6 +165,30 @@ typedef struct {
     uint8_t  dr_at;          // last report or look at the delay, in 2^20 us units (wraps; only spacing is read)
     uint16_t dr_sent;        // that report's delay, 0.1 ms
 } BtAvdtp;
+#ifdef DSPI_AAC_PROBE
+// Phase 0 capture of an AAC stream that is measured and never played (bluetooth_aac_plan.md section 7).
+// Reply layout: pages/diag.def BT_AAC_PROBE. Windows are 12, 13 and 43 consecutive frames.
+#define BT_AAC_HEAD   24u
+#define BT_AAC_BINS   13u    // frame bytes in steps of 128; the last bin is 1,536 and over
+typedef struct {
+    bool     on;             // the stream is configured on the AAC endpoint
+    uint8_t  skip;           // after a loss: dropping the rest of the frame at ts_skip (AAC_SKIP_*, bt_avdtp.c)
+    uint8_t  cfg[6];         // AAC information element as the phone set it
+    uint8_t  head[BT_AAC_HEAD], first[BT_AAC_HEAD], big[BT_AAC_HEAD];   // frame starts: current, first, largest
+    uint16_t cur;            // bytes of the pending frame (0: none); it ends at a new RTP timestamp or a marker
+    uint16_t tl;             // frames missed since the last timed one, for the lateness line
+    uint32_t run;            // counted frames since the last discontinuity: windows span only these
+    uint16_t pkt_max, frame_max, frame_min, frame_first, ts_delta, forms;
+    uint16_t ring[64], hist[BT_AAC_BINS];
+    uint32_t packets, bytes, frames, fragments, lost, ts_odd, markers, frame_bytes;   // fragments: continuations
+    uint32_t sum[3], win_max[3];
+    uint32_t first_us, last_us, ts_prev;   // first and newest counted frame's first packet; their RTP step
+    uint32_t ts_cur, t_cur, ts_skip;       // pending frame's RTP timestamp and first arrival; the skipped one's
+} BtAacProbe;
+extern BtAacProbe bt_aac_probe;
+void bt_aac_probe_clear(void);   // statistics only: the configuration stays
+#endif
+
 // Delay reporting (AVDTP 1.3 8.19; current_architecture.md "AVRCP transport commands and delay reporting").
 enum { BT_DR_ON = 1, BT_DR_SENT = 2, BT_DR_ACK = 4, BT_DR_NAK = 8 };
 #define BT_DR_LABEL         15u     // our Delay Report's transaction label; the reconnect's commands use 6 to 9
