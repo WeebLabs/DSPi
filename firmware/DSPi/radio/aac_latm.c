@@ -16,7 +16,7 @@ static uint32_t latm_value(AacBits *b)
 
 // AudioSpecificConfig. len is its length in bits with fill (audioMuxVersion 1), or -1 when
 // the version 0 syntax gives none.
-static int parse_asc(const AacLatm *l, AacBits *b, int64_t len)
+static __attribute__((noinline)) int parse_asc(const AacLatm *l, AacBits *b, int64_t len)
 {
     int32_t start = b->avail;
     unsigned aot = aac_bits_get(b, 5);
@@ -110,7 +110,7 @@ void aac_latm_init(AacLatm *l, uint8_t sfi, uint8_t chans)
     l->version = 0;
 }
 
-int aac_latm_parse(AacLatm *l, AacBits *b)
+AAC_RAM(latm_parse) int aac_latm_parse(AacLatm *l, AacBits *b)
 {
     if (b->avail < 0)
         return AAC_E_SHORT;

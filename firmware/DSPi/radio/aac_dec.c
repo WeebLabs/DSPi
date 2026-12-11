@@ -9,6 +9,7 @@
 #include "aac_prof.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
 
 _Static_assert(sizeof(AacSide) <= AAC_SIDE_MAX, "AAC side information over its plan 4.3 cap");
@@ -19,11 +20,40 @@ _Static_assert(AAC_HUFF_ENTRIES < 65536 && AAC_TNS_MAPS == 36, "table layout cha
 
 enum { SEQ_LONG = 0, SEQ_START = 1, SEQ_SHORT = 2, SEQ_STOP = 3 };
 enum { CB_ZERO = 0, CB_ESC = 11, CB_RESERVED = 12, CB_NOISE = 13, CB_IS2 = 14, CB_IS = 15 };
-enum { PH_IDLE = 0, PH_ELEM, PH_SPEC, PH_TNS, PH_IMDCT, PH_OUT };
+// aac_bench.c reads PH_ELEM to PH_IMDCT as call kinds and folds the rest into PH_ELEM: append only.
+enum { PH_IDLE = 0, PH_ELEM, PH_SPEC, PH_TNS, PH_IMDCT, PH_OUT, PH_ICS };
 enum { EL_SCE = 0, EL_CPE = 1, EL_CCE = 2, EL_LFE = 3, EL_DSE = 4, EL_PCE = 5, EL_FIL = 6, EL_END = 7 };
 
-// Coefficients decoded per step before it yields (at least one band); plan 6.3 sets the 60 us rule.
-#define STEP_COEFS 256u
+// Work per step: at most STEP_COEFS coefficients (or one band), TNS_STEP samples, SF_STEP scalefactors.
+// Plan 6.3 sets the 60 us rule.
+#define STEP_COEFS 128u
+#define TNS_STEP   128u
+#define SF_STEP    64u
+
+// Cortex-M33 builds run the Huffman read, TNS, transform and two-term windowing from aac_dec_m33.S.
+// Their output is identical to the C path's (tools/aac_test/m33_check.sh); host tests take the C path.
+#if defined(__ARM_ARCH_8M_MAIN__) && defined(__ARM_FP) && !defined(AAC_DEC_TEST_HOOK) && !defined(AAC_NO_ASM)
+#define AAC_ASM33 1
+void aac_fft_first_m33(float *x, unsigned m, const float *win, const float *q);
+void aac_fft_pass_m33(float *z, unsigned l, unsigned half, const float *q);
+void aac_fft_last_m33(float *x, unsigned m, const float *q, unsigned qs);
+void aac_win2_m33(void *out, unsigned n, const float *const *ptr, unsigned mode);
+void aac_tns_m33(float *p, unsigned count, const float *a, unsigned order_dir);
+typedef struct {
+    const uint16_t *tab;
+    const float *p43;
+    float gain;
+    uint16_t width;
+    uint8_t nwin, cb, w0;
+} AacBand;
+int aac_band_m33(AacBits *b, float *p, const AacBand *a);
+// aac_dec_m33.S hard-codes these offsets.
+_Static_assert(offsetof(AacBits, cache) == 16 && offsetof(AacBits, used) == 28, "AacBits layout");
+_Static_assert(offsetof(AacBand, gain) == 8 && offsetof(AacBand, width) == 12 && offsetof(AacBand, w0) == 16,
+               "AacBand layout");
+#else
+#define AAC_ASM33 0
+#endif
 
 #ifdef AAC_DEC_TEST_HOOK
 void (*aac_dec_test_hook)(const AacDec *d);
@@ -38,7 +68,7 @@ void (*aac_dec_test_hook)(const AacDec *d);
 static const float k_frac4[4] = { 1.0f, 1.18920712f, 1.41421356f, 1.68179283f };   // 2^(i/4)
 
 // 2^(e4 / 4). The callers keep e4 within +-480, so the exponent stays normal.
-static float pow2q(int e4)
+AAC_RAM(pow2q) static float pow2q(int e4)
 {
     int q = e4 >= 0 ? e4 / 4 : -((3 - e4) / 4);
     uint32_t u = (uint32_t)(q + 127) << 23;
@@ -89,7 +119,7 @@ static inline unsigned sf_diff(AacBits *b)
     return huff(b, aac_sf_huff, AAC_SF_W0) & 0x7FFu;
 }
 
-static unsigned band_lo(const AacIcs *ics, unsigned sfb)
+AAC_RAM(band_lo) static unsigned band_lo(const AacIcs *ics, unsigned sfb)
 {
     return ics->seq == SEQ_SHORT ? aac_swb_short[sfb] : aac_swb_long[sfb];
 }
@@ -158,13 +188,15 @@ static int parse_section(AacSide *s, AacIcs *ics, bool allow_is)
     return b->avail < 0 ? AAC_E_SHORT : 0;
 }
 
-static int parse_sf(AacSide *s, AacIcs *ics, int gg)
+// Up to SF_STEP bands per call, resuming at s->g with the running values in s->gg, sf_is and sf_nrg.
+// Returns 1 while bands remain, else 0.
+static int parse_sf(AacSide *s, AacIcs *ics)
 {
     AacBits *b = &s->br;
-    int sf = gg, is = 0, nrg = gg - 90;
-    bool first_noise = true;
-    unsigned n = (unsigned)ics->groups * ics->max_sfb;
-    for (unsigned i = 0; i < n; i++) {
+    int sf = s->gg, is = s->sf_is, nrg = s->sf_nrg;
+    bool first_noise = !s->sf_noise;
+    unsigned n = (unsigned)ics->groups * ics->max_sfb, i = s->g, e = n - i > SF_STEP ? i + SF_STEP : n;
+    for (; i < e; i++) {
         switch (ics->cb[i]) {
         case CB_ZERO:
             s->sf[i] = 0;
@@ -191,7 +223,14 @@ static int parse_sf(AacSide *s, AacIcs *ics, int gg)
             break;
         }
     }
-    return b->avail < 0 ? AAC_E_SHORT : 0;
+    s->gg = (int16_t)sf;
+    s->sf_is = (int16_t)is;
+    s->sf_nrg = (int16_t)nrg;
+    s->sf_noise = !first_noise;
+    s->g = (uint8_t)i;
+    if (b->avail < 0)
+        return AAC_E_SHORT;
+    return i < n;
 }
 
 static int parse_tns(AacSide *s, AacIcs *ics)
@@ -235,19 +274,35 @@ static int parse_tns(AacSide *s, AacIcs *ics)
     return b->avail < 0 ? AAC_E_SHORT : 0;
 }
 
-// individual_channel_stream() up to its spectral data, which PH_SPEC reads.
+// individual_channel_stream() up to its spectral data, which PH_SPEC reads, in three steps:
+// global gain, ics_info and sections; scalefactors, in chunks; pulse, TNS and gain control data.
 static int parse_ics(AacDec *d, unsigned ch)
 {
     AacSide *s = &d->s;
     AacBits *b = &s->br;
     AacIcs *ics = &s->ics[ch];
     int r;
-    int gg = (int)aac_bits_get(b, 8);
-    if (!s->common && (r = parse_ics_info(s, ics)) < 0)
-        return r;
-    ics->tns_n = 0;
-    if ((r = parse_section(s, ics, ch == 1 && s->common)) < 0 || (r = parse_sf(s, ics, gg)) < 0)
-        return r;
+    if (s->sub == 0) {
+        s->gg = (int16_t)aac_bits_get(b, 8);
+        if (!s->common && (r = parse_ics_info(s, ics)) < 0)
+            return r;
+        ics->tns_n = 0;
+        if ((r = parse_section(s, ics, ch == 1 && s->common)) < 0)
+            return r;
+        s->sf_is = 0;
+        s->sf_nrg = (int16_t)(s->gg - 90);
+        s->sf_noise = 0;
+        s->g = 0;
+        s->sub = 1;
+        return 1;
+    }
+    if (s->sub == 1) {
+        if ((r = parse_sf(s, ics)) < 0)
+            return r;
+        if (r == 0)
+            s->sub = 2;
+        return 1;
+    }
     s->pulse_n = 0;
     s->pulse_i = 0;
     if (aac_bits_get(b, 1)) {
@@ -274,7 +329,8 @@ static int parse_ics(AacDec *d, unsigned ch)
     s->g = 0;
     s->sfb = 0;
     s->win0 = 0;
-    return b->avail < 0 ? AAC_E_SHORT : 0;
+    s->phase = PH_SPEC;
+    return b->avail < 0 ? AAC_E_SHORT : 1;
 }
 
 static int parse_cpe_head(AacSide *s)
@@ -318,7 +374,7 @@ static unsigned escape(AacBits *b, bool *bad)
 
 // Huffman read and inverse quantisation of one band in every window of its group. k0 is the
 // coefficient index of the band's start, for pulses (long windows only).
-static int read_band(AacDec *d, unsigned cb, float gain, float *p, unsigned width, unsigned nwin, unsigned k0)
+static __attribute__((noinline)) int read_band(AacDec *d, unsigned cb, float gain, float *p, unsigned width, unsigned nwin, unsigned k0)
 {
     AacSide *s = &d->s;
     AacBits *b = &s->br;
@@ -380,6 +436,105 @@ static int read_band(AacDec *d, unsigned cb, float gain, float *p, unsigned widt
     return 0;
 }
 
+static inline float signed_mag(AacBits *b, const float *p43, unsigned v, float gain)
+{
+    if (!v)
+        return 0.0f;
+    float m = p43[v] * gain;
+    unsigned neg = b->cache >> 31;
+    aac_bits_skip(b, 1);
+    return neg ? -m : m;
+}
+
+// read_band() for a channel without pulse data, the common case: same values, the reader in locals.
+// Returns the step weight of its escapes (STEP_COEFS units), or an error.
+#if AAC_ASM33
+static int read_band_fast(AacSide *s, unsigned cb, float gain, float *p, unsigned width, unsigned nwin)
+{
+    const AacTables *t = s->t;
+    const AacBand a = { t->huff + t->huff_base[cb - 1], t->pow43, gain, (uint16_t)width, (uint8_t)nwin,
+                        (uint8_t)cb, t->huff_w0[cb - 1] };
+    return aac_band_m33(&s->br, p, &a);
+}
+#else
+static int read_band_fast(AacSide *s, unsigned cb, float gain, float *p, unsigned width, unsigned nwin)
+{
+    const AacTables *t = s->t;
+    const uint16_t *tab = t->huff + t->huff_base[cb - 1];
+    const float *p43 = t->pow43;
+    unsigned w0 = t->huff_w0[cb - 1];
+    AacBits b = s->br;
+    bool bad = false;
+    int wt = 0;
+    for (unsigned w = 0; w < nwin; w++, p += 128) {
+        float *q = p, *end = p + width;
+        if (cb <= 2) {
+            const float sq[3] = { -gain, 0.0f, gain };   // pow43(1) is exactly 1
+            for (; q < end; q += 4) {
+                unsigned e = huff(&b, tab, w0);
+                q[0] = sq[(e >> 6) & 3u];
+                q[1] = sq[(e >> 4) & 3u];
+                q[2] = sq[(e >> 2) & 3u];
+                q[3] = sq[e & 3u];
+            }
+        } else if (cb <= 4) {
+            for (; q < end; q += 4) {
+                unsigned e = huff(&b, tab, w0);
+                aac_bits_peek(&b, 4);   // the sign bits follow in the cache
+                q[0] = signed_mag(&b, p43, (e >> 6) & 3u, gain);
+                q[1] = signed_mag(&b, p43, (e >> 4) & 3u, gain);
+                q[2] = signed_mag(&b, p43, (e >> 2) & 3u, gain);
+                q[3] = signed_mag(&b, p43, e & 3u, gain);
+            }
+        } else if (cb <= 6) {
+            for (; q < end; q += 2) {
+                unsigned e = huff(&b, tab, w0);
+                int v0 = (int)((e >> 5) & 31u) - 4, v1 = (int)(e & 31u) - 4;
+                float m0 = v0 ? p43[v0 < 0 ? -v0 : v0] * gain : 0.0f, m1 = v1 ? p43[v1 < 0 ? -v1 : v1] * gain : 0.0f;
+                q[0] = v0 < 0 ? -m0 : m0;
+                q[1] = v1 < 0 ? -m1 : m1;
+            }
+        } else if (cb < CB_ESC) {
+            for (; q < end; q += 2) {
+                unsigned e = huff(&b, tab, w0);
+                aac_bits_peek(&b, 2);
+                q[0] = signed_mag(&b, p43, (e >> 5) & 31u, gain);
+                q[1] = signed_mag(&b, p43, e & 31u, gain);
+            }
+        } else {
+            for (; q < end; q += 2) {
+                unsigned e = huff(&b, tab, w0);
+                unsigned v[2] = { (e >> 5) & 31u, e & 31u }, neg[2] = { 0, 0 };
+                aac_bits_peek(&b, 2);
+                for (unsigned i = 0; i < 2; i++) {
+                    if (v[i]) {
+                        neg[i] = b.cache >> 31;
+                        aac_bits_skip(&b, 1);
+                    }
+                }
+                for (unsigned i = 0; i < 2; i++) {
+                    float m;
+                    if (v[i] == 16) {
+                        unsigned e2 = escape(&b, &bad);
+                        wt += e2 >= 128u ? 8 : 2;   // above the table pow43() divides
+                        m = pow43(t, e2) * gain;
+                    } else {
+                        m = v[i] ? p43[v[i]] * gain : 0.0f;
+                    }
+                    q[i] = neg[i] ? -m : m;
+                }
+            }
+        }
+        if (b.avail < 0 || bad) {
+            s->br = b;
+            return bad ? AAC_E_SYNTAX : AAC_E_SHORT;
+        }
+    }
+    s->br = b;
+    return wt;
+}
+#endif
+
 static float band_energy(const float *p, unsigned n)
 {
     float e = 0.0f;
@@ -388,7 +543,40 @@ static float band_energy(const float *p, unsigned n)
     return e;
 }
 
-// One band of the channel being read, in every window of its group, with stereo applied.
+// Perceptual noise substitution for one band; rare enough to stay out of RAM with read_band().
+static __attribute__((noinline)) void pns_band(AacDec *d, float *p, const float *p0, unsigned idx, unsigned width,
+                                               unsigned nwin, int fold)
+{
+    AacSide *s = &d->s;
+    unsigned ch = s->ch;
+    float gain = pow2q(clampi(s->sf[idx], -100, 155) - fold);
+    bool corr = ch == 1 && s->ics[0].cb[idx] == CB_NOISE && ms_used(s, idx);
+#ifdef AAC_DEC_TEST_HOOK
+    corr = corr && !s->pns_indep;
+#endif
+    STAT(d->st.pns_bands++);
+    for (unsigned w = 0; w < nwin; w++) {
+        float *q = p + w * 128;
+        if (corr) {
+            // Same random vector as the left channel (14496-3 4.6.13.3), rescaled to this energy.
+            float e = band_energy(p0 + w * 128, width), r = e > 0.0f ? gain / sqrtf(e) : 0.0f;
+            for (unsigned i = 0; i < width; i++)
+                q[i] = p0[w * 128 + i] * r;
+            STAT(d->st.pns_corr++);
+            continue;
+        }
+        for (unsigned i = 0; i < width; i++) {
+            s->rng = s->rng * 1664525u + 1013904223u;
+            q[i] = (float)(int32_t)s->rng;
+        }
+        float e = band_energy(q, width), r = e > 0.0f ? gain / sqrtf(e) : 0.0f;
+        for (unsigned i = 0; i < width; i++)
+            q[i] *= r;
+    }
+}
+
+// One band of the channel being read, in every window of its group, with stereo applied. Returns the
+// extra step weight of its escapes, or an error.
 static int spec_band(AacDec *d)
 {
     AacSide *s = &d->s;
@@ -400,7 +588,7 @@ static int spec_band(AacDec *d)
     unsigned off = s->win0 * 128u + lo;
     float *p = d->spec[ch] + off;
     const float *p0 = d->spec[0] + off;
-    int fold = sh ? 28 : 40;   // the transform's 2/N, in quarter steps of the gain exponent
+    int fold = sh ? 28 : 40, wt = 0;   // fold: the transform's 2/N, in quarter steps of the gain exponent
     STAT(d->st.cb[cb]++);
     if (!sh)
         while (s->pulse_i < s->pulse_n && s->pulse_pos[s->pulse_i] < lo)
@@ -409,30 +597,7 @@ static int spec_band(AacDec *d)
         for (unsigned w = 0; w < nwin; w++)
             memset(p + w * 128, 0, width * sizeof *p);
     } else if (cb == CB_NOISE) {
-        float gain = pow2q(clampi(s->sf[idx], -100, 155) - fold);
-        bool corr = ch == 1 && s->ics[0].cb[idx] == CB_NOISE && ms_used(s, idx);
-#ifdef AAC_DEC_TEST_HOOK
-        corr = corr && !s->pns_indep;
-#endif
-        STAT(d->st.pns_bands++);
-        for (unsigned w = 0; w < nwin; w++) {
-            float *q = p + w * 128;
-            if (corr) {
-                // Same random vector as the left channel (14496-3 4.6.13.3), rescaled to this energy.
-                float e = band_energy(p0 + w * 128, width), r = e > 0.0f ? gain / sqrtf(e) : 0.0f;
-                for (unsigned i = 0; i < width; i++)
-                    q[i] = p0[w * 128 + i] * r;
-                STAT(d->st.pns_corr++);
-                continue;
-            }
-            for (unsigned i = 0; i < width; i++) {
-                s->rng = s->rng * 1664525u + 1013904223u;
-                q[i] = (float)(int32_t)s->rng;
-            }
-            float e = band_energy(q, width), r = e > 0.0f ? gain / sqrtf(e) : 0.0f;
-            for (unsigned i = 0; i < width; i++)
-                q[i] *= r;
-        }
+        pns_band(d, p, p0, idx, width, nwin, fold);
     } else if (cb >= CB_IS2) {
         float c = pow2q(-clampi(s->sf[idx], -155, 100));
         if ((cb == CB_IS2) != (s->ms_present && ms_used(s, idx)))
@@ -443,10 +608,11 @@ static int spec_band(AacDec *d)
                 p[w * 128 + i] = p0[w * 128 + i] * c;
     } else {
         AAC_PROF_LAP(AAC_PROF_SPEC);
-        int r = read_band(d, cb, pow2q(s->sf[idx] - 100 - fold), p, width, nwin, lo);
+        float gain = pow2q(s->sf[idx] - 100 - fold);
+        wt = s->pulse_n ? read_band(d, cb, gain, p, width, nwin, lo) : read_band_fast(s, cb, gain, p, width, nwin);
         AAC_PROF_LAP(AAC_PROF_HUFF);
-        if (r < 0)
-            return r;
+        if (wt < 0)
+            return wt;
     }
     if (ch == 1 && ms_used(s, idx) && s->ics[0].cb[idx] < CB_NOISE && cb < CB_NOISE) {
         float *l = d->spec[0] + off;
@@ -459,13 +625,13 @@ static int spec_band(AacDec *d)
             }
         }
     }
-    return 0;
+    return wt;
 }
 
-// Parcor to direct form (14496-3 4.6.9.3), then the all-pole filter over the range.
-static void tns_apply(float *x, const AacTnsFilt *f, const uint8_t *raw)
+// Parcor to direct form (14496-3 4.6.9.3).
+static void tns_coefs(float *a, const AacTnsFilt *f, const uint8_t *raw)
 {
-    float a[13], tmp[13];
+    float tmp[13];
     unsigned order = f->order;
     for (unsigned m = 1; m <= order; m++) {
         float k = aac_tns_map[f->map + raw[f->coef + m - 1]];
@@ -475,16 +641,33 @@ static void tns_apply(float *x, const AacTnsFilt *f, const uint8_t *raw)
             a[i] = tmp[i];
         a[m] = k;
     }
+}
+
+// The all-pole filter over samples m0..m1-1 of the range; its history is the filtered output itself.
+// a is AacSide.tns_a + 11 (aac_dec.h).
+static void tns_run(float *x, const AacTnsFilt *f, const float *a, unsigned m0, unsigned m1)
+{
     int inc = f->dir ? -1 : 1;
-    unsigned size = (unsigned)f->end - f->start;
-    float *p = x + (f->dir ? f->end - 1u : f->start);
-    for (unsigned m = 0; m < size; m++, p += inc) {
-        unsigned lim = m < order ? m : order;
+    unsigned order = f->order, m = m0;
+    float *p = x + (f->dir ? f->end - 1u - m0 : f->start + m0);
+    for (; m < m1 && m < order; m++, p += inc) {
         float y = *p;
-        for (unsigned i = 1; i <= lim; i++)
+        for (unsigned i = 1; i <= m; i++)
             y -= a[i] * p[-(int)i * inc];
         *p = y;
     }
+#if AAC_ASM33
+    if (m < m1)
+        aac_tns_m33(p, m1 - m, a + order - 11, order | (f->dir ? 0x100u : 0u));
+#else
+    for (; m < m1; m++, p += inc) {
+        float y = *p;
+        const float *h = p - inc;
+        for (unsigned i = 1; i <= order; i++, h -= inc)
+            y -= a[i] * *h;
+        *p = y;
+    }
+#endif
 }
 
 /*
@@ -492,6 +675,7 @@ static void tns_apply(float *x, const AacTnsFilt *f, const uint8_t *raw)
  * between a pre-rotation by exp(-j pi (4k + 1) / 4M), which reads the sine window, and a
  * post-rotation by exp(-j pi n / M), which reads the quarter-wave table. In place throughout.
  */
+#if !AAC_ASM33
 static void pre_rot(float *x, unsigned m, const float *win)
 {
     for (unsigned k = 0; k < m / 4; k++) {
@@ -504,6 +688,7 @@ static void pre_rot(float *x, unsigned m, const float *win)
         x[m - 1 - 2 * k] = b * c2 - c * s2;
     }
 }
+#endif
 
 // One radix-2 decimation-in-frequency stage over l complex points, butterflies half apart.
 static void fft_stage(float *z, unsigned l, unsigned half, const float *q)
@@ -523,6 +708,7 @@ static void fft_stage(float *z, unsigned l, unsigned half, const float *q)
     }
 }
 
+#if !AAC_ASM33
 static void bitrev(float *z, unsigned l)
 {
     for (unsigned i = 0, j = 0; i < l; i++) {
@@ -554,16 +740,44 @@ static void post_rot(float *x, unsigned m, const float *q, unsigned qs)
         x[2 * n + 1] = r2 * s2 - i2 * c2;
     }
 }
+#endif
+
+// The step grouping of the transform: the pre-rotation with the first FFT stage, then stages two
+// at a time, then bit reversal with the post-rotation. The M33 kernels fuse each group into one
+// pass over memory with the same arithmetic per butterfly.
+#if AAC_ASM33
+#define fft_first aac_fft_first_m33
+#define fft_pass  aac_fft_pass_m33
+#define fft_last  aac_fft_last_m33
+#else
+static void fft_first(float *x, unsigned m, const float *win, const float *q)
+{
+    pre_rot(x, m, win);
+    fft_stage(x, m / 2, m / 4, q);
+}
+
+static void fft_pass(float *z, unsigned l, unsigned half, const float *q)
+{
+    fft_stage(z, l, half, q);
+    fft_stage(z, l, half / 2, q);
+}
+
+static void fft_last(float *x, unsigned m, const float *q, unsigned qs)
+{
+    bitrev(x, m / 2);
+    post_rot(x, m, q, qs);
+}
+#endif
 
 static void short_imdct(float *x, const AacTables *t)
 {
-    pre_rot(x, 128, t->sin_short);
+    fft_first(x, 128, t->sin_short, t->quarter);
     AAC_PROF_LAP(AAC_PROF_PREROT);
-    for (unsigned half = 32; half; half >>= 1)
-        fft_stage(x, 64, half, t->quarter);
-    bitrev(x, 64);
+    fft_pass(x, 64, 16, t->quarter);
+    fft_pass(x, 64, 4, t->quarter);
+    fft_stage(x, 64, 1, t->quarter);
     AAC_PROF_LAP(AAC_PROF_FFT);
-    post_rot(x, 128, t->quarter, 8);
+    fft_last(x, 128, t->quarter, 8);
     AAC_PROF_LAP(AAC_PROF_POSTROT);
 }
 
@@ -672,58 +886,128 @@ static unsigned out_terms(const AacDec *d, unsigned ch, unsigned n0, Term *o)
     return n;
 }
 
+// Round half away from zero and saturate; the M33 kernel's VCVTA and SSAT give the same, NaN as 0.
 static inline int16_t pcm16(float v)
 {
-    v += v >= 0.0f ? 0.5f : -0.5f;
-    if (!(v > -32768.0f))
-        return -32768;
-    if (!(v < 32768.0f))
+    if (v >= 32767.5f)
         return 32767;
-    return (int16_t)(int32_t)v;
+    if (v <= -32768.5f)
+        return -32768;
+    if (v != v)
+        return 0;
+    return (int16_t)(int32_t)roundf(v);
 }
 
-static float term_sum(const Term *o, unsigned n, unsigned i)
+// Samples i0..i0+cnt-1 of the terms' sum into acc. Only the sign of a zero may differ from
+// adding the terms to 0.0f, which no PCM16 or later product can see.
+static void terms_acc(float *acc, const Term *o, unsigned n, unsigned i0, unsigned cnt)
 {
-    float v = 0.0f;
-    for (unsigned k = 0; k < n; k++) {
-        float x = o[k].src[(int)i * o[k].ss] * o[k].sg;
-        v += o[k].win ? x * o[k].win[(int)i * o[k].ws] : x;
+    if (!n) {
+        memset(acc, 0, cnt * sizeof *acc);
+        return;
     }
-    return v;
+    for (unsigned k = 0; k < n; k++) {
+        const float *src = o[k].src + (int)i0 * o[k].ss, *w = o[k].win;
+        int ss = o[k].ss, ws = o[k].ws;
+        float sg = o[k].sg;
+        if (w) {
+            w += (int)i0 * ws;
+            for (unsigned i = 0; i < cnt; i++, src += ss, w += ws) {
+                float x = (*src * sg) * *w;
+                acc[i] = k ? acc[i] + x : x;
+            }
+        } else {
+            for (unsigned i = 0; i < cnt; i++, src += ss) {
+                float x = *src * sg;
+                acc[i] = k ? acc[i] + x : x;
+            }
+        }
+    }
 }
+
+#if AAC_ASM33
+// The two-windowed-term shapes aac_win2_m33() runs: mode 0 is -x wx + y wy with x and wx read
+// downwards, y and wy upwards; mode 1 is -x wx - y wy with x and wy upwards, wx and y downwards.
+// Every long-window block and every short overlap block is one of them; the rest stays in C.
+static bool win2_shape(const Term *o, unsigned n, unsigned i0, const float **ptr, unsigned *mode)
+{
+    if (n != 2 || !o[0].win || !o[1].win)
+        return false;
+    for (unsigned k = 0; k < 2; k++) {
+        const Term *x = &o[k], *y = &o[k ^ 1u];
+        unsigned m;
+        if (x->ss < 0 && x->ws < 0 && x->sg < 0.0f && y->ss > 0 && y->ws > 0 && y->sg > 0.0f)
+            m = 0;
+        else if (x->ss > 0 && x->ws < 0 && x->sg < 0.0f && y->ss < 0 && y->ws > 0 && y->sg < 0.0f)
+            m = 1;
+        else
+            continue;
+        ptr[0] = x->src + (int)i0 * x->ss;
+        ptr[1] = x->win + (int)i0 * x->ws;
+        ptr[2] = y->src + (int)i0 * y->ss;
+        ptr[3] = y->win + (int)i0 * y->ws;
+        *mode = m;
+        return true;
+    }
+    return false;
+}
+#endif
 
 static void render(const AacDec *d, unsigned ch, unsigned a, unsigned b, int16_t *out)
 {
     Term o[3];
+    float acc[64];
     while (a < b) {
-        unsigned n0 = a & ~63u, e = n0 + 64 < b ? n0 + 64 : b;
+        unsigned n0 = a & ~63u, e = n0 + 64 < b ? n0 + 64 : b, cnt = e - a;
         unsigned n = out_terms(d, ch, n0, o);
-        for (unsigned i = a - n0; i < e - n0; i++, out += 2)
-            *out = pcm16(term_sum(o, n, i));
+#if AAC_ASM33
+        const float *ptr[4];
+        unsigned mode;
+        if (win2_shape(o, n, a - n0, ptr, &mode)) {
+            aac_win2_m33(out, cnt, ptr, mode);
+            out += 2 * cnt;
+            a = e;
+            continue;
+        }
+#endif
+        terms_acc(acc, o, n, a - n0, cnt);
+        for (unsigned i = 0; i < cnt; i++, out += 2)
+            *out = pcm16(acc[i]);
         a = e;
     }
+}
+
+// Overlap block k (64 samples) of channel ch from this frame. Output block 8 + k is the last to read
+// the old block k, whatever the previous window sequence, so aac_dec_output() saves it after that.
+static void save_block(AacDec *d, unsigned ch, unsigned k)
+{
+    AacSide *s = &d->s;
+    const AacIcs *ics = &s->ics[ch];
+    const float *u = d->spec[ch];
+    float *ov = d->ovl[ch] + 64 * k;
+    if (ics->seq != SEQ_SHORT || k == 7) {
+        memcpy(ov, ics->seq != SEQ_SHORT ? u + 64 * k : u + 7 * 128, 64 * sizeof *ov);
+        return;
+    }
+    Term o[2];
+    unsigned n = short_terms(s->t, u, s->prev_shape[ch], ics->shape, 576 + 64 * k, o);
+#if AAC_ASM33
+    const float *ptr[4];
+    unsigned mode;
+    if (win2_shape(o, n, 0, ptr, &mode)) {
+        aac_win2_m33(ov, 64, ptr, mode | 2u);   // bit 1: float output
+        return;
+    }
+#endif
+    terms_acc(ov, o, n, 0, 64);
 }
 
 static void finish(AacDec *d)
 {
     AacSide *s = &d->s;
     for (unsigned ch = 0; ch < s->chans; ch++) {
-        const AacIcs *ics = &s->ics[ch];
-        const float *u = d->spec[ch];
-        float *ov = d->ovl[ch];
-        if (ics->seq == SEQ_SHORT) {
-            Term o[2];
-            for (unsigned i0 = 0; i0 < 448; i0 += 64) {
-                unsigned n = short_terms(s->t, u, s->prev_shape[ch], ics->shape, 576 + i0, o);
-                for (unsigned i = 0; i < 64; i++)
-                    ov[i0 + i] = term_sum(o, n, i);
-            }
-            memcpy(ov + 448, u + 7 * 128, 64 * sizeof *ov);
-        } else {
-            memcpy(ov, u, 512 * sizeof *ov);
-        }
-        s->prev_seq[ch] = ics->seq;
-        s->prev_shape[ch] = ics->shape;
+        s->prev_seq[ch] = s->ics[ch].seq;
+        s->prev_shape[ch] = s->ics[ch].shape;
     }
     s->phase = PH_IDLE;
 }
@@ -757,6 +1041,7 @@ int aac_dec_begin(AacDec *d, const AacBits *b)
     s->br = *b;
     s->br.used = 0;
     s->elem = 0;
+    s->tns_m = 0;
     s->phase = PH_ELEM;
     return 0;
 }
@@ -817,10 +1102,11 @@ static int step_elem(AacDec *d)
             s->common = 0;
             s->ms_present = 0;
             memset(s->ms, 0, sizeof s->ms);
-            if ((id == EL_CPE && (r = parse_cpe_head(s)) < 0) || (r = parse_ics(d, 0)) < 0)
+            if (id == EL_CPE && (r = parse_cpe_head(s)) < 0)
                 return r;
             s->ch = 0;
-            s->phase = PH_SPEC;
+            s->sub = 0;
+            s->phase = PH_ICS;
             return 1;
         case EL_DSE:
             aac_bits_get(b, 4);
@@ -867,18 +1153,21 @@ static int step_elem(AacDec *d)
     }
 }
 
-static int step_spec(AacDec *d)
+AAC_RAM(step_spec) static int step_spec(AacDec *d)
 {
     AacSide *s = &d->s;
     AacIcs *ics = &s->ics[s->ch];
     unsigned done = 0;
-    while (done < STEP_COEFS && s->g < ics->groups) {
+    while (s->g < ics->groups) {
         unsigned nwin = ics->glen[s->g];
         if (s->sfb < ics->max_sfb) {
+            unsigned size = (band_lo(ics, s->sfb + 1) - band_lo(ics, s->sfb)) * nwin;
+            if (done && done + size > STEP_COEFS)
+                break;
             int r = spec_band(d);
             if (r < 0)
                 return r;
-            done += (band_lo(ics, s->sfb + 1) - band_lo(ics, s->sfb)) * nwin;
+            done += size + (unsigned)r;
             s->sfb++;
         } else {
             unsigned lo = band_lo(ics, ics->max_sfb), len = ics->seq == SEQ_SHORT ? 128u : AAC_FRAME;
@@ -893,23 +1182,31 @@ static int step_spec(AacDec *d)
         return 1;
     if (s->elem == EL_CPE + 1 && s->ch == 0) {
         s->ch = 1;
-        AAC_PROF_LAP(AAC_PROF_SPEC);
-        int r = parse_ics(d, 1);
-        AAC_PROF_LAP(AAC_PROF_ELEM);
-        return r < 0 ? r : 1;
+        s->sub = 0;
+        s->phase = PH_ICS;
+        return 1;
     }
     s->phase = PH_ELEM;
     return 1;
 }
 
-static int step_tns(AacDec *d)
+AAC_RAM(step_tns) static int step_tns(AacDec *d)
 {
     AacSide *s = &d->s;
     while (s->ch < s->chans) {
         AacIcs *ics = &s->ics[s->ch];
         if (s->sub < ics->tns_n) {
-            tns_apply(d->spec[s->ch], &ics->tns[s->sub], ics->tns_raw);
-            s->sub++;
+            const AacTnsFilt *f = &ics->tns[s->sub];
+            unsigned size = (unsigned)f->end - f->start, m = s->tns_m;
+            unsigned e = size - m > TNS_STEP ? m + TNS_STEP : size;
+            if (m == 0)
+                tns_coefs(s->tns_a + 11, f, ics->tns_raw);
+            tns_run(d->spec[s->ch], f, s->tns_a + 11, m, e);
+            s->tns_m = (uint16_t)e;
+            if (e == size) {
+                s->sub++;
+                s->tns_m = 0;
+            }
             return 1;
         }
         s->ch++;
@@ -933,17 +1230,16 @@ static int step_imdct(AacDec *d)
             return 1;
     } else {
         if (s->sub == 0) {
-            pre_rot(x, AAC_FRAME, t->sin_long);
+            fft_first(x, AAC_FRAME, t->sin_long, t->quarter);
             AAC_PROF_LAP(AAC_PROF_PREROT);
-        } else if (s->sub <= 9) {
-            fft_stage(x, 512, 512u >> s->sub, t->quarter);
-        } else {
-            bitrev(x, 512);
+        } else if (s->sub < 5) {
+            fft_pass(x, 512, 512u >> (2 * s->sub), t->quarter);
             AAC_PROF_LAP(AAC_PROF_FFT);
-            post_rot(x, AAC_FRAME, t->quarter, 1);
+        } else {
+            fft_last(x, AAC_FRAME, t->quarter, 1);
             AAC_PROF_LAP(AAC_PROF_POSTROT);
         }
-        if (++s->sub <= 10)
+        if (++s->sub < 6)
             return 1;
     }
     s->sub = 0;
@@ -961,6 +1257,10 @@ int aac_dec_step(AacDec *d)
     switch (d->s.phase) {
     case PH_ELEM:
         r = step_elem(d);
+        AAC_PROF_LAP(AAC_PROF_ELEM);
+        break;
+    case PH_ICS:
+        r = parse_ics(d, d->s.ch);
         AAC_PROF_LAP(AAC_PROF_ELEM);
         break;
     case PH_SPEC:
@@ -1001,10 +1301,13 @@ unsigned aac_dec_output(AacDec *d, int16_t *lr, unsigned n)
     }
     s->out_pos = (uint16_t)(a + n);
     AAC_PROF_LAP(AAC_PROF_WINDOW);
-    if (s->out_pos == AAC_FRAME) {
+    for (unsigned e = a / 64 + 1; e <= (a + n) / 64; e++)
+        if (e > 8)
+            for (unsigned ch = 0; ch < s->chans; ch++)
+                save_block(d, ch, e - 9);
+    if (s->out_pos == AAC_FRAME)
         finish(d);
-        AAC_PROF_LAP(AAC_PROF_OVERLAP);
-    }
+    AAC_PROF_LAP(AAC_PROF_OVERLAP);
     return n;
 }
 

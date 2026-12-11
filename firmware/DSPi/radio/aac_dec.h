@@ -19,6 +19,14 @@
 // Failures. A failed frame is abandoned and the overlap cleared. Values may reach hosts: append only.
 enum { AAC_E_SHORT = -1, AAC_E_SYNTAX = -2, AAC_E_UNSUPPORTED = -3, AAC_E_CONFIG = -4, AAC_E_STATE = -5 };
 
+// Device builds run the decoder steps whose worst call would pass 60 us on cold XIP code from RAM.
+// Budgeted with the M33 kernels in scripts/check_ram_placement.py RADIO_DATA_EXTRA.
+#if defined(__ARM_ARCH_8M_MAIN__) && defined(__ARM_FP) && !defined(AAC_DEC_TEST_HOOK) && !defined(AAC_NO_ASM)
+#define AAC_RAM(name) __attribute__((noinline, section(".time_critical.aac_" #name)))
+#else
+#define AAC_RAM(name)
+#endif
+
 // Bit reader over a ring of bytes. Bytes past the record read as zeros; avail turns negative
 // once more bits are used than the current unit holds, which every parse loop checks.
 typedef struct {
@@ -88,6 +96,19 @@ static inline uint32_t aac_bits_get(AacBits *b, unsigned k)
 // Uses any number of bits, stopping early once the unit is overrun.
 static inline void aac_bits_skip_long(AacBits *b, uint32_t k)
 {
+    if (b->avail >= 0 && k >= (uint32_t)b->n + 64u && k <= (uint32_t)b->avail) {
+        // Whole bytes inside the unit: drop the cache and step the ring index (fill elements).
+        uint32_t bytes = (k - (uint32_t)b->n) >> 3, bits = (uint32_t)b->n + bytes * 8u;
+        b->pos += bytes;
+        if (b->pos >= b->size)
+            b->pos -= b->size;
+        b->left -= bytes;
+        b->cache = 0;
+        b->n = 0;
+        b->avail -= (int32_t)bits;
+        b->used += (int32_t)bits;
+        k -= bits;
+    }
     while (k && b->avail >= 0) {
         unsigned s = k > 24u ? 24u : (unsigned)k;
         aac_bits_peek(b, s);
@@ -138,10 +159,16 @@ typedef struct {
     AacBits  br;
     const AacTables *t;
     uint32_t rng;                     // PNS noise
+    float    tns_a[24];               // TNS filter being run: a[i] at tns_a[11 + i], so aac_tns_m33()
+                                      // loads twelve from tns_a[order]
     uint8_t  sfi, chans;
     uint8_t  prev_seq[AAC_MAX_CH], prev_shape[AAC_MAX_CH];
     uint8_t  phase, ch, g, sfb, win0, sub, elem, common;
     uint16_t out_pos;
+    uint16_t tns_m;                   // samples of that filter done
+    int16_t  gg;                      // global gain of the channel being parsed, then its running scalefactor
+    int16_t  sf_is, sf_nrg;           // running IS position and noise energy
+    uint8_t  sf_noise;                // the first noise band has been read
 #ifdef AAC_DEC_TEST_HOOK
     uint8_t  pns_indep;               // test only: uncorrelated noise under ms_used, as FFmpeg does
 #endif

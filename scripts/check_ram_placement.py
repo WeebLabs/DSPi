@@ -9,7 +9,7 @@ Runs four checks against one or more linked ELFs and exits non-zero on any FAIL:
 
 Usage: python3 scripts/check_ram_placement.py <elf> [<elf> ...]
 Platform (rp2040 / rp2350) and the loopback and radio variants are auto-detected
-from the ELF path; both skip the baseline comparison but keep the .data budget. Requires arm-none-eabi-nm / -objdump / -size on PATH (stdlib only).
+from the ELF path (radio also from its symbols); both skip the baseline comparison but keep the .data budget. Requires arm-none-eabi-nm / -objdump / -size on PATH (stdlib only).
 """
 
 import bisect
@@ -32,8 +32,9 @@ RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
 # "Memory Layout" (history of every raise is there).
 DATA_BUDGET = {"rp2040": 82128, "rp2350": 118448}
 # Radio builds only: the SBC decoder's RAM set plus the radio hot path ("Radio hot path in RAM"),
-# exactly their measured .data cost in the largest radio variant. RP2350 adds 3,256 B for the M33 kernels.
-RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632 + 3256}
+# exactly their measured .data cost in the largest radio variant. RP2350 adds 3,256 B for the SBC M33
+# kernels and 5,508 B for the AAC decoder's RAM set (current_architecture.md "AAC M33 kernels (RP2350)").
+RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632 + 3256 + 5508}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {
@@ -338,8 +339,9 @@ def detect_platform(path):
 def is_loopback(path):
     return "loopback" in path.lower()
 
-def is_radio(path):
-    return "-radio" in path.lower()
+# Radio images link wireless_poll; the shipping build-rp2040 and build-rp2350 are radio builds by default.
+def is_radio(path, syms):
+    return "-radio" in path.lower() or any(s["name"] == "wireless_poll" for s in syms)
 
 def hot_list(platform, loopback, radio):
     entries = list(COMMON)
@@ -468,7 +470,8 @@ def load_sections(elf):
 def check_elf(elf, baseline):
     platform = detect_platform(elf)
     loopback = is_loopback(elf)
-    radio = is_radio(elf)
+    syms = load_symbols(elf)
+    radio = is_radio(elf, syms)
     lines = []
     fails = warns = 0
 
@@ -478,7 +481,6 @@ def check_elf(elf, baseline):
     lines.append("platform=%s  variant=%s" % (platform, variant))
     lines.append("=" * 78)
 
-    syms = load_symbols(elf)
     funcs, starts = parse_disasm(elf)
     entries = hot_list(platform, loopback, radio)
     if any(s["name"].startswith(PWM_MARKER) for s in syms):

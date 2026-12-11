@@ -12,14 +12,14 @@
 enum {
     AAC_PROF_LATM,      // LATM header and aac_dec_begin (timed by aac_bench.c)
     AAC_PROF_ELEM,      // element headers, section data, scalefactors, pulse and TNS side info
-    AAC_PROF_HUFF,      // spectral Huffman decode and inverse quantisation (read_band)
+    AAC_PROF_HUFF,      // spectral Huffman decode and inverse quantisation (read_band, aac_band_m33)
     AAC_PROF_SPEC,      // rest of the band loop: zero bands, PNS, intensity, M/S
     AAC_PROF_TNS,       // TNS filters
-    AAC_PROF_PREROT,    // IMDCT pre-rotation, long and short
-    AAC_PROF_FFT,       // FFT stages and bit reversal, plus the IMDCT step bookkeeping
-    AAC_PROF_POSTROT,   // IMDCT post-rotation
+    AAC_PROF_PREROT,    // long windows: IMDCT pre-rotation with the first FFT stage
+    AAC_PROF_FFT,       // long windows: the middle FFT stages; short windows: the whole IMDCT
+    AAC_PROF_POSTROT,   // long windows: bit reversal with the IMDCT post-rotation
     AAC_PROF_WINDOW,    // windowing, overlap-add and PCM16 conversion (aac_dec_output)
-    AAC_PROF_OVERLAP,   // saving the overlap once a frame's output is complete
+    AAC_PROF_OVERLAP,   // saving the overlap, a block behind the output from sample 576 on
     AAC_PROF_STAGES
 };
 

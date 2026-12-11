@@ -42,7 +42,7 @@ static uint64_t s_stage_cyc[AAC_PROF_STAGES];
 static uint32_t s_stage_max[AAC_PROF_STAGES], s_stage_frames[AAC_PROF_STAGES];
 static uint32_t s_t_start, s_load_off, s_rec_off, s_sum, s_fcyc, s_fxa, s_fxm;
 static uint16_t s_frame, s_vec_first, s_out, s_fcalls, s_est;
-static uint8_t s_vec, s_sub;   // s_sub: 0 frame start, 1 stepping, 2 output
+static uint8_t s_vec, s_sub;   // s_sub: 0 record copy, 3 frame start, 1 stepping, 2 output
 
 static void put16(uint16_t *w, uint32_t v) {
     if (v > *w) *w = v > 0xFFFFu ? 0xFFFFu : (uint16_t)v;
@@ -70,11 +70,13 @@ static inline void call_in(void) {
     s_c0 = aac_prof_now();
 }
 
+// Hits are read before accesses here, so a fetch between the two reads cannot make misses negative.
 static void call_out(unsigned kind) {
     uint32_t c = aac_prof_now() - s_c0;
+    uint32_t hit = xip_ctrl_hw->ctr_hit - s_xh0;
     uint32_t acc = xip_ctrl_hw->ctr_acc - s_xa0;
     s_fxa += acc;
-    s_fxm += acc - (xip_ctrl_hw->ctr_hit - s_xh0);
+    s_fxm += acc - hit;
     s_fcyc += c;
     s_fcalls++;
     s_res.calls++;
@@ -131,7 +133,6 @@ static void frame_end(bool good) {
         if (s_fcyc > v->frame_max) v->frame_max = s_fcyc;
         if (s_fcyc < v->frame_min) v->frame_min = s_fcyc;
         if (s_fcyc < s_frame_min[g]) s_frame_min[g] = s_fcyc;
-        s_sum = fnv1a(s_sum, s_pcm, sizeof s_pcm);
         s_res.xip_acc_k += s_fxa >> 10;
         s_res.xip_miss += s_fxm;
         put16(&s_res.frame_calls_max, s_fcalls);
@@ -173,8 +174,10 @@ static bool unit(void) {
             vec_start();
         }
     } else if (s_sub == 0) {
-        unsigned g = s_vec_first + s_frame, len = aac_bench_len[g];
-        memcpy(s_rec, aac_bench_records + s_rec_off, len);   // not timed: the product decodes from its ring
+        memcpy(s_rec, aac_bench_records + s_rec_off, aac_bench_len[s_vec_first + s_frame]);   // the product's ring
+        s_sub = 3;
+    } else if (s_sub == 3) {
+        unsigned len = aac_bench_len[s_vec_first + s_frame];
         frame_start();
         AacBits b;
         call_in();
@@ -197,10 +200,13 @@ static bool unit(void) {
         call_in();
         unsigned n = aac_dec_output(&s_dec, s_pcm + 2u * s_out, AAC_BENCH_OUT_RUN);
         call_out(AAC_BENCH_CALL_OUT);
+        s_sum = fnv1a(s_sum, s_pcm + 2u * s_out, n * 4u);   // per run, so no unit hashes a whole frame
         s_out = (uint16_t)(s_out + n);
         if (n == 0 || s_out >= AAC_FRAME) frame_end(n != 0);
     }
-    uint32_t el = time_us_32() - t0;
+    // The next unit may be longer than this one: the estimate decays from the longest seen.
+    uint32_t el = time_us_32() - t0, dec = s_est == BG_UNIT_UNMEASURED ? 0 : s_est - s_est / 64u;
+    if (el < dec) el = dec;
     s_est = el > 0xFFFFu ? 0xFFFFu : (uint16_t)el;
     return s_res.passes_done >= s_res.passes;
 }

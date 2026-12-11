@@ -344,6 +344,20 @@ Other Phase 1 findings.
 - Gate: mean decode at or under 5.5% of core 0 at 307.2 MHz on the Apple 256 kbps VBR vectors. No step over 60 µs, no slice over 100 µs.
 - Gate: permanent RAM at or under 7,000 B, measured as the growth of `.data` plus `.bss` against the pre-AAC build, and `check_ram_placement.py` passes with the 6,936 B budget rise.
 
+**Phase 3 result (2026-12-11, Pico 2, `build-rp2350-aacbench`, 307.2 MHz) [M].** Six kernels in `radio/aac_dec_m33.S` (Huffman read, TNS, three transform passes, two-term windowing) plus five RAM-pinned C steps, the rest of the C at `-Os` from flash. Both checksums matched the host in every pass. Design, sizes and the full stage table: `current_architecture.md` "AAC M33 kernels (RP2350)".
+
+| Gate | Result |
+|---|---|
+| Mean decode, VBR, at or under 5.5 % | 4.10 % (292,273 cycles); CBR 4.17 % |
+| No call over 60 µs | longest 51.0 µs (IMDCT pass); spectrum 50.5, output run of 64 pairs 50.5, element 43.7, LATM 42.7, TNS 35.7 |
+| No slice over 100 µs | 95 µs |
+| Permanent RAM at or under 7,000 B | 5,508 B of `.data` (kernels 3,684, C steps 1,782, veneers 40, alignment 2), `.bss` +0 in the product; `check_ram_placement.py` passes with a 5,508 B rise |
+| Kernels bit-identical to C under QEMU | `tools/aac_test/m33_check.sh`, 12,321,536 B identical |
+
+- The longest calls come from cold XIP code more than from work, so the steps that passed 60 µs run from RAM. Element parsing and output stay in flash.
+- `AacSide` grew from 824 to 920 B (still under its 1,024 B cap). `AacTables` is unchanged at 16,884 B.
+- The step and output-run sizes are now 128 coefficients, 128 TNS samples, 64 scalefactors and 64 pairs, and the overlap is saved a block at a time during output.
+
 **Phase 4: stream layer.** Second endpoint, LATM media path, variable ring records, 512-sample stage, sample-based trim.
 - Gate: all `tools/radio_test` suites pass, with new cases for fragmented frames, a drop during decode, codec change between streams, and SBC behaviour unchanged byte for byte.
 

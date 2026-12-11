@@ -1194,7 +1194,7 @@ static void self_tests(void)
 
 // ---------------------------------------------------------------- firmware bench vectors
 
-#define BENCH_OUT_RUN 128u   // aac_bench.c AAC_BENCH_OUT_RUN: output in runs, as the device does
+#define BENCH_OUT_RUN 64u    // aac_bench.c AAC_BENCH_OUT_RUN: output in runs, as the device does
 
 static uint32_t fnv1a(uint32_t h, const void *p, size_t n)
 {

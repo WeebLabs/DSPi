@@ -9,7 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define AAC_BENCH_OUT_RUN 128u   // pairs per aac_dec_output() call; aac_test --bench-sum uses the same
+#define AAC_BENCH_OUT_RUN 64u    // pairs per aac_dec_output() call; aac_test --bench-sum uses the same
 #define AAC_BENCH_MAX_VEC 2u
 
 // Kinds of timed call. 1 to 4 are aac_dec.c's PH_* phase values, read before each step.

@@ -28,8 +28,11 @@ done
 if command -v arm-none-eabi-gcc >/dev/null; then
     say "== compile check: Cortex-M33 (single-precision FPU; a double in the signal path fails -Wdouble-promotion)"
     for f in aac_dec.c aac_latm.c; do
-        run arm-none-eabi-gcc -std=c11 -Wall -Wextra -Werror -pedantic-errors -Wdouble-promotion -O2 -mcpu=cortex-m33 \
-            -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -ffp-contract=off -fno-math-errno -c "$RADIO/$f" -o "$WORK/${f%.c}.m33.o"
+        for d in "-DAAC_NO_ASM" ""; do   # the C path, then the asm one the device builds
+            run arm-none-eabi-gcc -std=c11 -Wall -Wextra -Werror -pedantic-errors -Wdouble-promotion -O2 -mcpu=cortex-m33 \
+                -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -ffp-contract=off -fno-math-errno $d -c "$RADIO/$f" \
+                -o "$WORK/${f%.c}.m33.o"
+        done
     done
     if arm-none-eabi-objdump -d "$WORK/aac_dec.m33.o" | grep -q -E '\.f64|__aeabi_d'; then
         say "FAIL: double-precision code in aac_dec.m33.o"; status=1
@@ -125,6 +128,13 @@ for v in "$HERE"/vectors/*.aac; do
     BV+=("$v")
 done
 run python3 -I "$HERE/gen_bench_frames.py" "$WORK/aac_bench_frames.h" "${BV[@]}"
+
+say "== Cortex-M33 kernels (aac_dec_m33.S) against the C path under QEMU"
+if command -v arm-none-eabi-gcc >/dev/null && command -v qemu-system-arm >/dev/null; then
+    run "$HERE/m33_check.sh" "$V" "$WORK/m33"
+else
+    say "m33_check skipped: arm-none-eabi-gcc or qemu-system-arm not installed"
+fi
 
 echo
 fails="$(grep '^FAIL' "$LOG" | sort -u)"

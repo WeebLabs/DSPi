@@ -13,7 +13,7 @@ from pathlib import Path
 DIAG_AAC_BENCH, DIAG_AAC_STAGE, DIAG_AAC_FRAMES = 0xF066, 0xF067, 0xF068
 RESULT_LEN = 152
 STAGES = ("LATM + frame begin", "element side info", "Huffman + dequant", "stereo, PNS, zero bands", "TNS",
-          "IMDCT pre-rotation", "FFT + bit reversal", "IMDCT post-rotation", "window, overlap, PCM16",
+          "pre-rot + 1st FFT stage", "FFT, short-window IMDCT", "bit reversal + post-rot", "window, overlap, PCM16",
           "overlap save")
 CALLS = ("LATM + begin", "element step", "spectrum step", "TNS step", "IMDCT step", "output run")
 VECTORS = ("Apple 256 kbit/s VBR", "Apple 256 kbit/s CBR")   # CMakeLists.txt order

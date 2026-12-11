@@ -52,9 +52,18 @@ frames each) that the `DSPI_AAC_BENCH` image embeds, each with a `.sum` sidecar.
 runs `gen_bench_frames.py`, which rewraps every frame in the iPhone's LATM form and refuses to
 proceed unless its records hash to the value in the sidecar. `aac_test --bench-sum <vector> <out>`
 writes the sidecar: the record hash and the FNV-1a checksum of the PCM16 the device must produce,
-decoded stepwise from a RAM copy of the tables with output in runs of 128 pairs. `run.sh` checks the
+decoded stepwise from a RAM copy of the tables with output in runs of 64 pairs. `run.sh` checks the
 committed sidecars against a fresh host decode. Expected checksums: VBR `0xe6925cb3`, CBR
 `0xc99f9148`.
+
+## Cortex-M33 kernels
+
+The device build replaces the spectral Huffman read, the TNS filter, the transform and the two-term
+windowing with `firmware/DSPi/radio/aac_dec_m33.S`. `m33_check.sh` (run by `run.sh` when
+`arm-none-eabi-gcc` and `qemu-system-arm` are installed) builds the decoder with those kernels, runs
+it under `qemu-system-arm -M mps2-an505`, and compares every frame's result and PCM byte for byte
+with the host C path: nine vectors plus 300 corrupted frames, records placed in a 4 KB ring so the
+bit reader wraps, and output runs of random length. `-DAAC_NO_ASM` forces the C path on the device.
 
 To time the decoder on a Pico 2 (no radio needed), build and flash the bench image, then run
 `tools/aac_test/bench_poll.py --passes 3` with a Python that has pyusb.

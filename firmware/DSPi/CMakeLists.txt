@@ -384,9 +384,11 @@ if (DSPI_AAC_BENCH)
     if (PICO_PLATFORM STREQUAL "rp2040")
         message(FATAL_ERROR "DSPI_AAC_BENCH is RP2350 only")
     endif()
-    set(DSPI_AAC_OPT "-O2" CACHE STRING "Optimisation level for the AAC decoder sources")
+    # -Os: the decoder C runs mostly from XIP, where smaller code misses less; the hot loops are asm.
+    set(DSPI_AAC_OPT "-Os" CACHE STRING "Optimisation level for the AAC decoder sources")
     set(AAC_SOURCES radio/aac_dec.c radio/aac_latm.c)
-    target_sources(DSPi PRIVATE ${AAC_SOURCES} aac_bench.c aac_bench.h)
+    # aac_dec_m33.S: the M33 Huffman, TNS, transform and windowing kernels (tools/aac_test/m33_check.sh).
+    target_sources(DSPi PRIVATE ${AAC_SOURCES} radio/aac_dec_m33.S aac_bench.c aac_bench.h)
     set_source_files_properties(${AAC_SOURCES} aac_bench.c PROPERTIES COMPILE_FLAGS "${DSPI_AAC_OPT} -ffp-contract=off")
     target_compile_definitions(DSPi PRIVATE DSPI_AAC_BENCH=1)
     # The 256 kbit/s VBR vector is vector 0. Each .sum comes from aac_test --bench-sum.
