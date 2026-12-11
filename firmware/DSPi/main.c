@@ -21,6 +21,7 @@
 #include "audio_pipeline.h"
 #include "output_latency.h"
 #include "input_source_names.h"
+#include "status_led.h"
 #include "loop_prof.h"   // DSPI_LOOP_PROF section marks (empty otherwise)
 #include "bg_job.h"
 #include "spdif_input.h"
@@ -2112,6 +2113,7 @@ void core0_init() {
     // Nothing else can own the region before the transports start below.
     bool boot_flash = transient_region_flash_acquire();
     preset_boot_load();
+    status_led_boot(preset_get_status_led_mode());
     if (boot_flash) transient_region_flash_release();
     output_latency_request(preset_get_output_latency());
     output_latency_apply(48000u, active_input_source);
@@ -2623,13 +2625,8 @@ int main(void) {
         if (wireless_present()) {
             wireless_tick();
         } else {
-            // No radio: the plain build's LED heartbeat (at the end of this loop there); a W board
-            // blinks through radio GPIO 0 instead. One flag test per pass serves both.
-            static uint32_t loop_counter = 0;
-            if (++loop_counter >= 1000) {
-                loop_counter = 0;
-                gpio_xor_mask(1u << 25);
-            }
+            // No radio: the LED is GPIO 25 as on a plain build; a W board drives radio GPIO 0.
+            status_led_gpio_poll(time_us_32());
 #ifdef DSPI_RADIO_BENCH
             bt_audio_bench_poll();   // the injector's playout, which no wireless poll ticks here
 #endif
@@ -2768,6 +2765,13 @@ int main(void) {
                     printf("preset_set_startup failed: mode=%u slot=%u err=%u\n",
                            (unsigned)mode, (unsigned)slot, (unsigned)status);
                 }
+            }
+
+            if (status_led_write_pending() && transient_region_flash_acquire()) {
+                prepare_flash_write_operation();
+                status_led_store_pending();
+                transient_region_flash_release();
+                complete_flash_write_operation_full();
             }
 
             if (input_source_names_pending() && transient_region_flash_acquire()) {
@@ -4291,12 +4295,7 @@ int main(void) {
 #endif
 
 #if !DSPI_RADIO
-        // LED heartbeat - toggle every ~1000 iterations
-        static uint32_t loop_counter = 0;
-        if (++loop_counter >= 1000) {
-            loop_counter = 0;
-            gpio_xor_mask(1u << 25);
-        }
+        status_led_gpio_poll(time_us_32());
 #endif
     }
 }

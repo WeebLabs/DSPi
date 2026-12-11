@@ -437,7 +437,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 
 | Page | Mnemonic | Revision | Commands | Description |
 |---|---|---|---|---|
-| 0x01 | `SYS` | 2 | 19 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
+| 0x01 | `SYS` | 2 | 20 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
 | 0x02 | `STORE` | 1 | 12 | Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters |
 | 0x03 | `INPUT` | 2 | 24 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
 | 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
@@ -449,7 +449,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0x0D | `RADIO` | 1 | 30 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0x0D | `RADIO` | 1 | 29 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
 | 0xF0 | `DIAG` | 1 | 38 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
@@ -476,6 +476,7 @@ Discovery, identity, the device name, the last result, the bootloader jump, and 
 | 0x22 | `BUILD_INFO` | G | none | 64 | - |  | Git describe and build date |
 | 0x23 | `CORE1_MODE` | G | none | 1 | - |  | Current core 1 mode: 0 idle, 2 EQ worker (1 is retired) |
 | 0x24 | `DEVICE_NAME` | G, S | none | 32 | 1-32 | DEFERRED, FLASH, RESTART | Board name, NUL padded; a SET keeps at most 31 bytes |
+| 0x25 | `LED` | G, S | none | 4 | 1 | DEFERRED, FLASH | GET u8 LED mode, flags (1 write queued), 0, 0. SET u8 mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); takes effect at once on every board type and is stored device-wide (not per preset, kept by factory reset) |
 | 0x30 | `ENTER_BOOTLOADER` | S0 | none | - | 0 | RESTART, WIRED_ONLY | Reboot into the USB bootloader after the reply has gone out |
 | 0x40 | `SYSTEM_STATUS` | G | none | 16 | - |  | clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads |
 | 0x41 | `USB_AUDIO_STATUS` | G | none | 16 | - |  | USB audio packets, ring overruns, worst packet gap us, alt, mounted |
@@ -1998,7 +1999,6 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 | 0x12 | `BUS_STATS` | G | none | 52 | - |  | u32 x13: transfers, F2 in, F2 out, status errors, credit stalls, worst poll us, worst boot step us, discards, ioctl timeouts, worst and best boot ms, events, frame errors (build: `DSPI_RADIO` only) |
 | 0x13 | `RESTART` | S0 | none | - | 0 | USB_ONLY, RESTART | Power-cycle the radio and boot it again (build: `DSPI_RADIO` only) |
 | 0x14 | `PRESENCE` | G | none | 8 | - |  | u8 1 no radio fitted (plain Pico; the radio stays off and RADIO.STATUS error is NO_RADIO 17), 0 radio assumed present; u8 ID check flags (1 ran: the ADC saw the plain-board divider, 2 the radio answered its test register, which overrules the ADC); u16 GPIO 29 ADC mean with GPIO 25 low and the pull-down on, the same with the pull-up on, the plain-board threshold (counts, 3.3 V full scale 4095; no radio when the pull-down mean is above it) (build: `DSPI_RADIO` only) |
-| 0x15 | `LED_CONFIG` | G, S | none | 4 | 1 | DEFERRED, FLASH | GET u8 stored LED mode, flags (1 write queued), queued mode, 0. SET u8 mode: 0 1 Hz blink, 1 solid, 2 off (else VC_ERR_VALUE); the radio-board LED follows once it is written (build: `DSPI_RADIO` only) |
 | 0x20 | `WIFI_SSID` | G, S | none | 33 | 1-32 | SET_USB_ONLY | GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT (build: `DSPI_RADIO` only) |
 | 0x21 | `WIFI_PASSPHRASE` | S | index | - | 1-32 | USB_ONLY | SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK (build: `DSPI_RADIO` only) |
 | 0x22 | `WIFI_COUNTRY` | G, S | none | 6 | 2 | DEFERRED, FLASH, RESTART | GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio (build: `DSPI_RADIO` only) |
@@ -2533,7 +2533,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | LATENCY | [`OUTPUT.LATENCY`](#9-output-0x04) | `0x0420` |  |
 | LATENCY_OPTIONS | [`OUTPUT.LATENCY_OPTIONS`](#9-output-0x04) | `0x0422` |  |
 | LATENCY_STATUS | [`OUTPUT.LATENCY_STATUS`](#9-output-0x04) | `0x0421` |  |
-| LED_CONFIG | [`RADIO.LED_CONFIG`](#17a-radio-0x0d) | `0x0D15` | `DSPI_RADIO` |
+| LED | [`SYS.LED`](#6-sys-0x01) | `0x0125` |  |
 | LEVELLER_AMOUNT | [`DYN.LEVELLER_AMOUNT`](#12-dyn-0x07) | `0x0721` |  |
 | LEVELLER_ENABLE | [`DYN.LEVELLER_ENABLE`](#12-dyn-0x07) | `0x0720` |  |
 | LEVELLER_GATE | [`DYN.LEVELLER_GATE`](#12-dyn-0x07) | `0x0725` |  |

@@ -1365,6 +1365,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `SYS.BUILD_INFO` | 0x01 | 0x22 | none | 64 |  |  |
 | `SYS.CORE1_MODE` | 0x01 | 0x23 | none | 1 |  |  |
 | `SYS.DEVICE_NAME` | 0x01 | 0x24 | none | 32 |  |  |
+| `SYS.LED` | 0x01 | 0x25 | none | 4 |  |  |
 | `SYS.SYSTEM_STATUS` | 0x01 | 0x40 | none | 16 |  |  |
 | `SYS.USB_AUDIO_STATUS` | 0x01 | 0x41 | none | 16 |  |  |
 | `SYS.BUFFER_STATS` | 0x01 | 0x42 | none | 44 |  |  |
@@ -1577,7 +1578,6 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.FW_VERSION` | 0x0D | 0x11 | none | 80 | `DSPI_RADIO` |  |
 | `RADIO.BUS_STATS` | 0x0D | 0x12 | none | 52 | `DSPI_RADIO` |  |
 | `RADIO.PRESENCE` | 0x0D | 0x14 | none | 8 | `DSPI_RADIO` |  |
-| `RADIO.LED_CONFIG` | 0x0D | 0x15 | none | 4 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_SSID` | 0x0D | 0x20 | none | 33 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_COUNTRY` | 0x0D | 0x22 | none | 6 | `DSPI_RADIO` |  |
 | `RADIO.WIFI_STATUS` | 0x0D | 0x25 | none | 40 | `DSPI_RADIO` |  |

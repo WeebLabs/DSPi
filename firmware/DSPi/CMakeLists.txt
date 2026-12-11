@@ -77,6 +77,7 @@ add_executable(DSPi
     input_servo.c
     input_servo.h
     input_source_names.c
+    status_led.c
     input_source_names.h
     leveller.c
     leveller.h

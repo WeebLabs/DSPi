@@ -127,6 +127,11 @@ uint8_t preset_dir_flush_service(void);
 void preset_set_output_latency(uint8_t id);
 uint8_t preset_get_output_latency(void);
 
+// Board LED mode (STATUS_LED_*; device-global, directory-stored, V29+). The setter writes
+// flash: main loop only, inside a flash write bracket.
+void preset_set_status_led_mode(uint8_t mode);
+uint8_t preset_get_status_led_mode(void);
+
 // PWM level a slot runs or is queued to run (OUTPUT.PWM_LEVEL GET, saves, bulk GET).
 uint8_t output_pwm_level_eventual(uint8_t slot);
 // Restore paths: install per-slot levels. A slot PWM before and after the restore

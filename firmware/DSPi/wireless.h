@@ -86,15 +86,12 @@ uint8_t wireless_wifi_commit(uint8_t security);
 uint8_t wireless_wifi_forget(uint8_t scope);   // 0 the network, 1 every radio setting, 2 the Bluetooth bonds
 uint8_t wireless_wifi_country_set(const char cc[2]);
 uint8_t wireless_wifi_enable_set(bool on);
-const RadioStoreRec *wireless_store(void);   // the stored record in flash, NULL when none
+const RadioStoreRec *wireless_store(void);
 // RADIO.BT_CONFIG: queue a bt_cfg write (BT_CFG_* bits); pending: 0x100 | queued value, plus
 // 0x200 while a bond from pairing waits for its write.
 uint8_t wireless_bt_set(uint8_t cfg);
 uint16_t wireless_bt_pending(void);
-uint8_t wireless_bt_bond_queue(void);
-// RADIO.LED_CONFIG: queue a led_mode write (RADIO_LED_*); pending: 0x100 | queued value.
-uint8_t wireless_led_set(uint8_t mode);
-uint16_t wireless_led_pending(void);
+uint8_t wireless_bt_bond_queue(void);   // the stored record in flash, NULL when none
 uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
 uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);
 // Wireless control (Phase 4). Both queue a settings write and return a VcResult. The token is

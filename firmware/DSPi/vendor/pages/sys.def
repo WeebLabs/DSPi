@@ -22,6 +22,8 @@ VC_CMD(0x23, CORE1_MODE, sys_core1_mode_get, VC_NONE,
        NONE, 1, 0, 0, 0, 0, "Current core 1 mode: 0 idle, 2 EQ worker (1 is retired)")
 VC_CMD(0x24, DEVICE_NAME, sys_device_name_get, sys_device_name_set,
        NONE, 32, 1, 32, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Board name, NUL padded; a SET keeps at most 31 bytes")
+VC_CMD(0x25, LED, sys_led_get, sys_led_set,
+       NONE, 4, 1, 1, VC_F_DEFERRED | VC_F_FLASH, 0, "GET u8 LED mode, flags (1 write queued), 0, 0. SET u8 mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); takes effect at once on every board type and is stored device-wide (not per preset, kept by factory reset)")
 
 VC_CMD(0x30, ENTER_BOOTLOADER, VC_NONE, sys_enter_bootloader_set,
        NONE, 0, 0, 0, VC_F_RESTART | VC_F_WIRED_ONLY, 0, "Reboot into the USB bootloader after the reply has gone out")

@@ -14,6 +14,7 @@
 #include "audio_pipeline.h"
 #include "bg_job.h"
 #include "input_source_names.h"
+#include "status_led.h"
 #include "notify.h"
 #include "vc_pins.h"
 #include "pico/audio_spdif.h"
@@ -229,6 +230,19 @@ static VcResult sys_device_name_get(VcCtx *c) {
 // Staged here, written to flash by the main loop with the source names.
 static VcResult sys_device_name_set(VcCtx *c) {
     device_name_stage(c->in, c->in_len, vc_param_src(c->src));
+    return VC_OK;
+}
+
+static VcResult sys_led_get(VcCtx *c) {
+    vc_out_u8(c, 0, status_led_mode());
+    vc_out_u8(c, 1, status_led_write_pending() ? 1u : 0u);
+    return VC_OK;
+}
+
+static VcResult sys_led_set(VcCtx *c) {
+    uint8_t m = vc_in_u8(c, 0);
+    if (m > STATUS_LED_OFF) return VC_ERR_VALUE;
+    status_led_set(m);
     return VC_OK;
 }
 

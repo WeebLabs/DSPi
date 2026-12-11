@@ -358,20 +358,6 @@ static VcResult radio_telemetry_set(VcCtx *c) {
     return ctrl_radio_telem_set(c->in, c->in_len);
 }
 
-static VcResult radio_led_config_get(VcCtx *c) {
-    const RadioStoreRec *r = wireless_store();
-    uint16_t q = wireless_led_pending();
-    vc_out_u8(c, 0, r ? r->led_mode : 0);
-    vc_out_u8(c, 1, q ? 1u : 0u);
-    vc_out_u8(c, 2, (uint8_t)q);
-    return VC_OK;
-}
-
-static VcResult radio_led_config_set(VcCtx *c) {
-    RADIO_SET_NEEDS_RADIO();
-    return (VcResult)wireless_led_set(c->in[0]);
-}
-
 static VcResult radio_telemetry_get(VcCtx *c) {
     _Static_assert(CTRL_WIRE_TELEM_GET_LEN == 24u, "RADIO.TELEMETRY GET length is in pages/radio.def");
     ctrl_radio_telem_get(c->out);

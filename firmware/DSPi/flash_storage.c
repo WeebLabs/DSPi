@@ -56,6 +56,7 @@
 #include "dac_hw_mute.h"     // hold query for flash_mute_hold_samples floor
 #include "audio_pipeline.h"  // output-ring stall bracket around the flash window
 #include "output_latency.h"  // option IDs for the V23 latency block sanitize
+#include "status_led.h"      // mode range for the V29 status LED block sanitize
 #include "input_source_names.h"
 #include "transient_region.h"  // flash_stage is the head of the shared region
 #include "pico/audio_pwm_multi.h"  // PWM FIFO hold across the flash window
@@ -799,6 +800,10 @@ typedef struct __attribute__((packed)) {
     // V28 addition: PWM right pins and levels for INDEPENDENT mode.  version 0 =
     // never saved; dir_sanitize_pwm_output() seeds it.
     FlashPwmOutputConfig pwm_output;         // 12 bytes
+
+    // V29 addition: board LED mode (status_led.h).  0 = blink, so older layouts need no seeding.
+    uint8_t status_led_mode;
+    uint8_t status_led_reserved[3];
 } PresetDirectory;
 
 // Historical directory layout at V4, where output_config was the 20-byte
@@ -1328,8 +1333,13 @@ _Static_assert(offsetof(PresetDirectory, pwm_output) == PRESET_DIRECTORY_V27_SIZ
                "V28 PWM output block must directly follow the V27 layout");
 _Static_assert(sizeof(FlashPwmOutputConfig) == 12 && NUM_PIN_OUTPUTS <= 4,
                "V28 PWM output block geometry is frozen");
-_Static_assert(sizeof(PresetDirectory) == PRESET_DIRECTORY_V27_SIZE + 12,
-               "V28 directory ends with the PWM output block");
+
+// V29 only appends, so a V28 directory migrates by copying its whole data block.
+#define PRESET_DIRECTORY_V28_SIZE (PRESET_DIRECTORY_V27_SIZE + 12)
+_Static_assert(offsetof(PresetDirectory, status_led_mode) == PRESET_DIRECTORY_V28_SIZE,
+               "V29 status LED block must directly follow the V28 layout");
+_Static_assert(sizeof(PresetDirectory) == PRESET_DIRECTORY_V28_SIZE + 4,
+               "V29 directory ends with the status LED block");
 
 // V20 only differs by the trailing aux table, so the V20->V21 migration is a
 // prefix copy that stops at cs_aux; everything ahead of it must match V21.
@@ -1339,7 +1349,7 @@ _Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirec
 _Static_assert(sizeof(PresetDirectory_v20) == 3327,
                "V20 directory geometry is frozen; snapshot any struct that grew");
 
-#define DIR_VERSION_CURRENT  28
+#define DIR_VERSION_CURRENT  29
 
 // The directory occupies exactly one flash sector; growth past it would
 // silently overrun into preset slot 0.
@@ -1864,6 +1874,7 @@ static void dir_sanitize_limiter(void);                               // defined
 static void dir_sanitize_output_latency(void);                        // defined below
 static void dir_sanitize_ac3(void);                                   // defined below
 static void dir_sanitize_input_source_names(void);                    // defined below
+static void dir_sanitize_status_led(void);                            // defined below
 static void dir_sanitize_pwm_output(void);                            // defined below
 static void cs_config_from_v1(CsFlashConfig *dst, const CsFlashConfig_v1 *src);  // defined below
 static void cs_ir_from_v1(CsIrConfig *dst, const CsIrConfig_v1 *src);            // defined below
@@ -2211,7 +2222,35 @@ static bool dir_load_cache(void) {
         dir_sanitize_ac3();
         dir_sanitize_input_source_names();
         dir_sanitize_pwm_output();
+        dir_sanitize_status_led();
         dir_cache_valid = true;
+        return true;
+    }
+
+    if (flash_dir->version == 28) {
+        // V28 -> V29 migration: the status LED block is appended and reads 0 (blink).
+        const uint8_t *v28_data_start = (const uint8_t *)&flash_dir->startup_mode;
+        size_t v28_data_len = PRESET_DIRECTORY_V28_SIZE - offsetof(PresetDirectory, startup_mode);
+        if (crc32(v28_data_start, v28_data_len) != flash_dir->crc32) {
+            dir_cache_valid = false;
+            return false;
+        }
+        memset(&dir_cache, 0, sizeof(dir_cache));
+        // Header excluded: dir_flush() restamps magic/version/crc.
+        memcpy(&dir_cache.startup_mode, v28_data_start, v28_data_len);
+        dir_sanitize_ctrl_iface();
+        dir_sanitize_cs_config();
+        dir_sanitize_cs_ir();
+        dir_sanitize_cs_groups();
+        dir_sanitize_cs_macros();
+        dir_sanitize_cs_display();
+        dir_sanitize_limiter();
+        dir_sanitize_output_latency();
+        dir_sanitize_ac3();
+        dir_sanitize_input_source_names();
+        dir_sanitize_pwm_output();
+        dir_cache_valid = true;
+        (void)dir_flush_migrated();
         return true;
     }
 
@@ -5346,6 +5385,23 @@ void preset_set_output_latency(uint8_t id) {
 uint8_t preset_get_output_latency(void) {
     dir_ensure();
     return dir_cache.output_latency.option_id;
+}
+
+static void dir_sanitize_status_led(void) {
+    if (dir_cache.status_led_mode > STATUS_LED_OFF) dir_cache.status_led_mode = STATUS_LED_BLINK;
+    memset(dir_cache.status_led_reserved, 0, sizeof dir_cache.status_led_reserved);
+}
+
+void preset_set_status_led_mode(uint8_t mode) {
+    dir_ensure();
+    dir_cache.status_led_mode = mode;
+    dir_sanitize_status_led();
+    if (!dir_flash_matches_cache()) (void)dir_flush();
+}
+
+uint8_t preset_get_status_led_mode(void) {
+    dir_ensure();
+    return dir_cache.status_led_mode;
 }
 
 const char *preset_stored_input_source_name(uint8_t src) {
