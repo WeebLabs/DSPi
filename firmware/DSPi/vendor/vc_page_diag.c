@@ -521,6 +521,20 @@ static VcResult diag_bt_inject_set(VcCtx *c) {
     return bt_audio_inject_set(c->in[0], ppm, c->in[1], stall) == 0 ? VC_OK : VC_ERR_STATE;
 }
 
+#ifdef DSPI_BT_AAC
+static VcResult diag_bt_aac_inject_get(VcCtx *c) {
+    if (c->addr >= BT_AAC_INJ_PAGES) return VC_ERR_ADDRESS;
+    bt_audio_aac_inject_get(c->out, c->addr);
+    return VC_OK;
+}
+
+static VcResult diag_bt_aac_inject_set(VcCtx *c) {
+    if (c->addr || c->in[0] > 1 || c->in[1] > 1) return VC_ERR_VALUE;
+    return bt_audio_aac_inject_set(c->in, c->in_len) == 0 ? VC_OK : VC_ERR_STATE;
+}
+_Static_assert(BT_AAC_INJ_LEN <= VC_REPLY_MAX, "DIAG.BT_AAC_INJECT exceeds the reply buffer");
+#endif
+
 static VcResult diag_bt_headroom_get(VcCtx *c) {
     if (c->addr >= BT_HEADROOM_PAGES) return VC_ERR_ADDRESS;
     bt_audio_headroom_get(c->out, c->addr);

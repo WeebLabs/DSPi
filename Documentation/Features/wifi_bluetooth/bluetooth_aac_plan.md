@@ -373,13 +373,107 @@ Other Phase 1 findings.
 | Permanent RAM at or under 7,000 B | +5,616 B against `build-rp2350`: `.data` +5,512 (decoder 5,200, stream 312), `.bss` +104 (`BtHost`); `check_ram_placement.py` passes all three images with no budget change |
 | Vectors | both Apple 256 kbit/s vectors rewrapped in the iPhone's LATM form hash to their `.sum` (records and PCM) before the playout runs |
 
-Shipping images: `build-rp2040` `d35cc8d7...efbb8` and `build-rp2350` `a7352a75...2fa6f`, unchanged by the work.
+Shipping images: `build-rp2040` `d35cc8d7...efbb8` and `build-rp2350` `a7352a75...2fa6f`, unchanged by the work. (The later SBC loss fix of 2026-12-11 changes both shipping images by design. With no loss, `bt_play_test` still prints the same 50 lines.)
 
 - **Ring.** The layout leaves 12,312 B of ring. Apple's CBR vector peaks at 9,511 B over 12 frames and plays without a drop. The white-noise VBR vector peaks at 16,261 B over 12 frames and can overflow it; the excess goes as whole frames through the cut. The phones' long captures decide whether that matters.
 - **Element boundaries.** The marker is never used; sizes come from the LATM header. After a lost first packet the rest of that element can look like a `useSameStreamMux` element, so while every element carried a StreamMuxConfig such a start is refused after a loss. This rule was found by the random-loss test.
 - **A failed frame** plays as 1,024 samples of silence instead of going through the cut, so media time holds. The frame after it starts from a reset decoder.
 - **Inline decode.** A pull that finds the stage empty still decodes inline, as with SBC. For AAC that can be a whole frame's steps in one pull. Phase 5's no-inline-decode gate covers it.
-- **Not done here.** No hardware run: the bench injector only feeds SBC, and an AAC mode would need the frames embedded and a new injector path. CPU, slice length, underruns and ring fill on the device are Phase 5 numbers.
+- **Not done here.** No hardware run: the bench injector only feeds SBC, and an AAC mode would need the frames embedded and a new injector path. CPU, slice length, underruns and ring fill on the device are Phase 5 numbers. (Since done on a Pico 2: "Phase 4 device result" below.)
+
+**Phase 4 device result (2026-12-11, Pico 2 with no radio, 307.2 MHz) [M].** Image `build-rp2350-btaac-bench` (`-DDSPI_BT_AAC=ON -DDSPI_RADIO_BENCH=ON`). `DIAG.BT_AAC_INJECT` sends both Apple vectors, looped, as RTP media packets into `bt_av_rx()` in the iPhone's framing, one element per 1,024 samples at 44.1 kHz from a timer; everything after AVDTP is the product path. Design: `current_architecture.md` "Bluetooth AAC injector (bench)". Driver: `tools/radio/bt_aac_inject.py`. Decode % is decode-ahead time plus inline-decode time over wall time, after the first 10 s, from runs without the PCM hash (which adds about 0.6 %).
+
+The first runs failed two gates, and two stream-layer changes followed (see `current_architecture.md` "Bluetooth AAC stream").
+- `aac_decode_step()` ran from flash, so each slice opened on cold XIP lines. Decode was 5.5 to 5.75 % of core 0, the first frame's begin took 73 to 80 µs, and output runs reached 60 to 72 µs, 16 of 18 of them the first step of their slice. In RAM: decode 4.5 %, mean output run 18.8 to 9.2 µs, frame begin 59 µs worst. `.data` +816 B.
+- Slices reached 101 to 111 µs with no step over 60: the next step was predicted from the last, and a 9 µs output run can precede a 59 µs frame begin. No AAC step now starts after 40 µs. `.data` +32 B.
+- Also measured and not kept: output runs started only with room for a whole run (−0.35 % with the step dispatcher in flash, −0.05 % in RAM); 32-pair runs (+0.45 %, no shorter worst step).
+
+Final image (both changes):
+
+| Run | s | Decode % | Worst step µs (kind) | Worst slice µs | Inline pulls | Underruns | Ring bytes min/mean/max | Queued samples min/mean/max | Lost pkts / cuts / gaps | Trim ppm |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VBR clean | 301 | 4.47 | 61 (decoder) | 99 | 0 | 0 | 126 / 4,962 / 11,503 | 7,706 / 8,215 / 9,167 | 0 / 0 / 1 | +0.02 |
+| CBR clean | 300 | 4.55 | 73 (decoder) | 108 | 0 | 0 | 4,871 / 5,467 / 7,473 | 7,664 / 8,175 / 9,167 | 0 / 0 / 1 | +0.07 |
+| Heavy DSP (4-way, `cpu0_load` 28 %) | 300 | 4.48 | 60 (begin) | 88 | 0 | 0 | 126 / 4,980 / 11,503 | 7,754 / 8,256 / 9,167 | 0 / 0 / 1 | 0.00 |
+| Sender +40 ppm | 300 | 4.48 | 61 (decoder) | 93 | 0 | 0 | 126 / 4,999 / 11,503 | 7,704 / 8,278 / 9,167 | 0 / 0 / 1 | +46.7 (peak +48.5) |
+| Sender −40 ppm | 180 | 4.51 | 61 (begin) | 93 | 0 | 0 | 108 / 4,928 / 11,503 | 7,615 / 8,165 / 9,167 | 0 / 0 / 1 | −47.2 |
+| Jitter 20 ms, 150 ms stall every 10 s | 180 | 4.50 | 60 (output) | 92 | 0 | 0 | 0 / 4,948 / 11,834 | 747 / 8,172 / 9,209 | 0 / 0 / 1 | −1.6 (peak 6.1) |
+| iPhone arrival pattern | 180 | 4.46 | 66 (output) | 100 | 0 | 0 | 0 / 3,721 / 11,503 | 1,328 / 6,414 / 10,191 | 0 / 1 / 1 | +2.8 (peak 17.0) |
+| Every element in two packets | 180 | 4.49 | 58 (decoder) | 93 | 0 | 0 | 126 / 4,957 / 11,503 | 7,705 / 8,215 / 9,167 | 0 / 0 / 1 | +0.02 |
+| CBR, steps timed with IRQs masked | 300 | 4.49 | 71 (decoder) | 96 | 0 | 0 | 4,871 / 5,528 / 7,473 | 7,748 / 8,260 / 9,167 | 0 / 0 / 1 | +0.04 |
+| One packet in 1,000 lost | 180 | 4.46 | 78 (output) | 114 | 0 | 760 (9.2 s) | 0 / 2,242 / 11,503 | 64 / 4,245 / 9,167 | 10 / 0 / 11 | −300 (pinned) |
+| CBR with PCM check | 121 | 5.12 | 67 (decoder) | 99 | 0 | 0 | 4,871 / 5,525 / 7,473 | 7,750 / 8,261 / 9,167 | 0 / 0 / 1 | 0.00 |
+
+Runs on the image with only the dispatcher change (slices not yet capped) add: VBR and CBR PCM checks, one packet in 50 lost (2.55 %, 654 underruns totalling 84 s, 356 inline pulls up to 1,182 µs, trim pinned at −300 ppm), and jitter 20 ms with a 250 ms stall (18 underruns, one per stall: the stall is longer than the 200 ms depth). The single gap every run shows is the stream's first element, which always carries the flag.
+
+| Gate (device) | Result |
+|---|---|
+| No underrun | Pass on every run without losses, the iPhone pattern and 150 ms stalls included. Fails with any packet loss (below) |
+| No inline decode | Pass on every run without losses: 0 pulls decoded and 0 deliveries forced. The suspected inline path runs only once the queue has collapsed (one packet in 50 lost) |
+| No call over 60 µs | Fail. VBR 61 µs (2 steps in 5 min), CBR 73 µs (26 steps in 5 min), heavy DSP 60 µs. Below |
+| No slice over 100 µs | Pass on VBR (99), heavy DSP (88), ±40 ppm (93), jitter (92), iPhone pattern (100), fragmented (93). Fail on CBR (108, 4 slices), from the long CBR step plus interrupts |
+| Trim inside ±300 ppm | Pass without losses: ±48.5 ppm at most |
+| Mean decode at or under 5.5 % | Pass: 4.46 to 4.55 % on every run, unchanged by heavy DSP |
+| PCM bit-exact with the host | Pass: first loop equals the `.sum` on VBR (`0xe6925cb3`) and CBR (`0xc99f9148`); every later loop (12 of 12 each) equals the second |
+
+- **The long CBR step is decoder work, not the stream layer.** (Fixed since: "Phase 4 loss and step fixes" below.) It is one `aac_dec_step()` of frame 136 of the CBR vector (0-based), 71 to 75 µs on every loop, with interrupts masked too. Phase 3 timed the longest call at 51 µs; this step needs splitting in the decoder. The rare 61 µs VBR steps do not open their slice and vanish with interrupts masked, so they are interrupt time inside the step.
+- **Losses are not concealed.** (Fixed since: "Phase 4 loss and step fixes" below.) A lost element removes 1,024 samples from the queue and nothing puts them back but the trim: at 300 ppm one frame takes 77 s to recover. One packet in 1,000 (6 elements in 180 s) drained the queue to 30 ms; with a frame's decode spread over about 11 ms of slices it then underran 760 times. One in 50 collapsed it. The fix is a playout design change (silence for each lost element, counted from the sequence gap or the RTP step, or a refill to depth after an underrun), not a small one. Real A2DP links lose packets rarely, but Phase 5 must look at it.
+- **Clock.** A +40 ppm sender drives the trim through +40 ppm at about 100 s, to a +48.5 ppm peak at 200 s, and +46.4 ppm at 300 s, still falling. −40 ppm is symmetric. The trim reads about 7 ppm past the sender after 3 to 5 minutes; whether that is the servo still settling or the PLL's ppm scale was not settled here.
+- **Ring.** VBR used at most 11,503 of 12,312 B, CBR 7,473 B. The iPhone pattern's bursts filled it once (one overflow drop through one cut in 180 s).
+- **Not verified.** No radio and no phone: Phase 5's on-air gates remain. Delays from the radio poll are not in these numbers.
+
+**Phase 4 loss and step fixes (2026-12-11, same bench) [M].** Two changes, described in `current_architecture.md` "Bluetooth loss concealment" and "Bluetooth AAC stream" (Scalefactor steps and the table copy).
+- Loss. Each lost element is now played as 1,024 samples of silence with the overlap cleared, counted at the next element from the RTP delta over a step learned from the stream (never read as samples) and kept within what the lost packets could have held. More than 16 lost elements, or a count that cannot be trusted, re-takes the clock reference or refills instead. SBC had the same defect (a sequence gap only fed the lateness statistics). It was fixed the same day through the same loss-record path, in the shipping image on both platforms (`current_architecture.md` "Bluetooth loss concealment").
+- Long step. The 71 to 75 µs step was the scalefactor parse of 64 bands of an EIGHT_SHORT frame, flash code at about 1 µs a band when the stream path has evicted it. `SF_STEP` is now 32. The table copy reads through the uncached alias so it no longer flushes the cache before the first frame.
+- Injector additions for these runs: RTP time in the iPhone's milliseconds (default) or in samples, burst loss, and a second GET page with the loss count, concealed elements and underrun recovery.
+
+Image `build-rp2350-btaac-bench` with both changes. Rows marked rerun or IRQs masked were run after the matrix on the same image.
+
+| Run | s | Decode % | Worst step µs (kind) | Worst slice µs | Inline pulls | Underruns | Queued samples min / mean / max | Reference ms | Packets lost / elements concealed | Trim ppm final (peak) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VBR clean | 300 | 5.08 | 55 (output) | 85 | 0 | 0 | 7,748 / 8,257 / 9,167 | 199.8 | 0 / 0 | +0.00 (0.2) |
+| CBR clean | 300 | 5.14 | 54 (output) | 88 | 0 | 0 | 7,750 / 8,260 / 9,167 | 199.9 | 0 / 0 | +0.00 (0.0) |
+| Heavy DSP (4-way) | 301 | 5.08 | 57 (output) | 86 | 0 | 0 | 7,756 / 8,256 / 9,167 | 199.8 | 0 / 0 | −0.01 (0.1) |
+| Sender +40 ppm | 300 | 5.08 | 55 (output) | 87 | 0 | 0 | 7,750 / 8,325 / 9,167 | 200.0 | 0 / 0 | +46.58 (48.5) |
+| Sender −40 ppm | 180 | 5.11 | 52 (decoder) | 86 | 0 | 0 | 6,371 / 6,929 / 9,167 | 170.4 | 0 / 0 | −47.17 (47.8) |
+| Jitter 20 ms, 150 ms stall every 10 s | 180 | 5.06 | 53 (decoder) | 84 | 0 | 0 | 694 / 8,134 / 9,172 | 207.1 | 0 / 0 | −1.22 (7.4) |
+| iPhone arrival pattern | 180 | 5.02 | 72 (output) | 85 | 0 | 0 | 1,499 / 6,541 / 10,191 | 195.2 | 0 / 0 | +3.73 (14.1) |
+| Every element in two packets | 181 | 5.12 | 52 (decoder) | 84 | 0 | 0 | 6,459 / 7,003 / 9,167 | 170.6 | 0 / 0 | +0.02 (0.1) |
+| CBR, steps timed with IRQs masked | 300 | 5.09 | 53 (decoder) | 89 | 0 | 0 | 7,663 / 8,173 / 9,167 | 197.9 | 0 / 0 | +0.04 (0.4) |
+| One packet in 1,000 lost | 181 | 5.11 | 52 (decoder) | 85 | 0 | 0 | 5,437 / 6,999 / 9,167 | 170.5 | 10 / 10 | +0.00 (0.1) |
+| One packet in 50 lost | 180 | 4.96 | 64 (output) | 87 | 0 | 0 | 6,685 / 8,189 / 9,167 | 198.9 | 213 / 213 | −0.01 (0.1) |
+| CBR, one packet in 50 lost | 180 | 5.06 | 65 (output) | 86 | 0 | 0 | 6,729 / 8,241 / 9,167 | 199.9 | 158 / 158 | +0.00 (0.1) |
+| Five packets in a row lost every 10 s | 180 | 5.05 | 55 (decoder) | 85 | 0 | 0 | 1,346 / 6,973 / 9,167 | 170.5 | 90 / 73 | +0.00 (0.1) |
+| 250 ms stall every 10 s | 180 | 5.06 | 66 (output) | 106 | 1 | 17 | 64 / 7,706 / 10,876 | 187.6 | 0 / 0 | +0.01 (0.1) |
+| One in 50 lost, RTP time in samples | 120 | 4.95 | 62 (output) | 86 | 0 | 0 | 6,679 / 8,184 / 9,167 | 198.8 | 142 / 142 | +0.00 (0.1) |
+| One in 50 lost, every element in two packets | 120 | 4.90 | 77 (output) | 82 | 0 | 0 | 6,724 / 8,218 / 9,167 | 199.8 | 207 / 207 | +0.05 (0.2) |
+| CBR with PCM check | 120 | 5.72 | 61 (output) | 86 | 0 | 0 | 7,754 / 8,265 / 9,167 | 200.0 | 0 / 0 | +0.06 (0.3) |
+| VBR with PCM check | 120 | 5.68 | 59 (output) | 83 | 0 | 0 | 6,458 / 7,002 / 9,167 | 170.6 | 0 / 0 | +0.00 (0.0) |
+| VBR with PCM check (rerun) | 120 | 5.65 | 60 (output) | 85 | 0 | 0 | 7,662 / 8,173 / 9,167 | 197.9 | 0 / 0 | +0.02 (0.1) |
+| One packet in 1,000 lost (rerun) | 181 | 5.07 | 59 (output) | 84 | 0 | 0 | 6,726 / 8,256 / 9,167 | 199.8 | 10 / 10 | +0.07 (0.2) |
+| iPhone pattern, IRQs masked | 180 | 4.93 | 64 (output) | 84 | 0 | 0 | 1,232 / 6,333 / 10,191 | 189.3 | 0 / 0 | +3.19 (14.3) |
+| One in 50 lost, two packets, IRQs masked | 120 | 4.83 | 59 (begin) | 85 | 0 | 0 | 6,636 / 8,130 / 9,167 | 197.8 | 207 / 207 | −0.01 (0.1) |
+| 250 ms stall, IRQs masked | 120 | 5.00 | 67 (output) | 105 | 1 | 12 | 74 / 7,727 / 10,827 | 187.8 | 0 / 0 | +0.00 (0.1) |
+
+Every concealed count equals the elements a host replay of the injector's packetization says were hit (`r_elems` elements, MTU split at 988 B, drop and burst rules), except the burst run: its last burst (the final 3 elements of the run) had no later element to report it before the stop, so 73 of 76. No count was flagged unsure.
+
+| Gate (device) | Result |
+|---|---|
+| Loss 1 in 1,000 and 1 in 50, 180 s: no underrun, no inline decode | Pass (both vectors at 1 in 50; also RTP time in samples and two packets an element) |
+| Loss: trim inside ±50 ppm | Pass: 0.25 ppm at most |
+| Loss: queue mean within a few ms of a clean run | Pass against the run's own reference (the mean sits 11.8 to 13.5 ms under the reference on every loss run, 12.6 on the clean runs). Pass outright on the rerun of 1 in 1,000 (8,256 against 8,257) and on 1 in 50 (8,189 VBR, 8,241 CBR). Three loss-free runs and two loss runs took a reference of 170.5 ms instead of 199.8, below |
+| Burst (5 every 10 s) | Pass: no underrun, trim 0.1 ppm, 73 elements concealed |
+| 250 ms stall: recover within about 1 s and stay | Pass: 17 underruns (one a stall), longest recovery 89 ms, lowest queue 1 to 6 s after a recovery 7,210 samples (163.5 ms, the reference 187.6). One inline pull of 927 µs and one overflow cut per run as the backlog lands |
+| No call over 60 µs, both clean vectors | Pass: VBR 55, CBR 54, CBR with IRQs masked 53 (was 61, 73 and 71) |
+| No slice over 100 µs, both clean vectors | Pass: 85, 88, 89 (was 99, 108, 96) |
+| Steps over 60 µs elsewhere | Output runs only. With IRQs masked: 64 µs in the iPhone pattern (5 in 180 s, each first in its slice) and 67 µs in the 250 ms stall (2 in 120 s), both right after a burst of arrivals. The loss runs' 62 to 77 µs vanish with IRQs masked (59 µs), so they are interrupt time |
+| Mean decode at or under 5.5 % | Pass on every run without the PCM hash (4.83 to 5.14 %) |
+| Mean decode not raised noticeably | Not met as measured: clean VBR 5.08 % and CBR 5.14 % against 4.47 and 4.55. Below |
+| PCM bit-exact | Pass: CBR first loop `0xc99f9148` and 12 of 12 later; VBR first loop `0xe6925cb3` and 12 of 12 later on the rerun. The matrix's VBR run was not judged (it took the 170.5 ms reference, whose settle discards samples, which stops judging) |
+
+- **Decode CPU moves with the link layout.** On the image before the loss work, with `SF_STEP` 32, decode was 4.51 % (VBR) and 4.58 % (CBR). The loss code, the injector page and the table alias add no per-frame work on a clean stream, yet this image measures 5.1 %: the mean output run is 13.5 to 14.1 µs against 9.2 before, and the mean frame begin 13 to 15 µs against 20 to 28. Padding only the space between `render()` and `aac_dec_step()` on one tree by 1, 2 and 4 KB gave 4.90, 4.83 and 4.60 %. `aac_dec_output()`, `render()` and element parsing run from flash, so their XIP cache conflicts change whenever code linked before them changes. The 4.47 % baseline was one such layout. Pinning the output path in RAM would remove most of the spread but needs about 1,150 B against 560 B left in the AAC RAM budget.
+- **The 170.5 ms reference.** Five of 23 runs settled about 29 ms lower, losses or not. It was seen once on the pre-loss image too and never in the earlier matrix. Every matrix run started seconds after the previous one stopped; the five reruns, each started 15 s after the last, all took the usual reference. The cause was not investigated. It does not affect the gates read against each run's own reference.
+- **Not verified.** No radio and no phone. Several elements in one packet with a loss is not tested: no sender here does it. By design the packet bound then undercounts, so the count should be flagged unsure and the reference re-taken.
 
 **Phase 5: phones.** iPhone, Mac, Android.
 - Gate: one hour per phone with no underrun, no inline decode, and clock trim inside ±300 ppm. Pause, resume, track skip, a flash write during play, input switching and reconnect all behave as they do with SBC. Video lip sync checked against the delay report.

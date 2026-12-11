@@ -116,6 +116,20 @@ echo "== bt_play_aac_test (AAC playout with the decoder on Apple's vectors, chec
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_play_aac_test" "$HERE/bt_play_aac_test.c" "$RADIO/sbc_dec.c" \
     "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
 "$WORK/bt_play_aac_test" "$ROOT/tools/aac_test/vectors" || status=1
+echo "== bt_aac_loss_test (lost AAC packets through AVDTP into the playout: media time held, stall recovery)"
+cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_aac_loss_test" "$HERE/bt_aac_loss_test.c" "${SRCS[@]}" \
+    "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$HERE/fake_radio.c" -lm
+"$WORK/bt_aac_loss_test" "$ROOT/tools/aac_test/vectors" || status=1
+
+echo "== bt_sbc_loss_test (lost SBC packets through AVDTP into the playout, 180 s runs: media time held, stall recovery)"
+cc "${CFLAGS[@]}" -O2 -I"$ROOT/tools/sbc_test" -o "$WORK/bt_sbc_loss_test" "$HERE/bt_sbc_loss_test.c" "${SRCS[@]}" \
+    "$ROOT/tools/sbc_test/sbc_ref.c" "$HERE/fake_radio.c" -lm
+"$WORK/bt_sbc_loss_test" 180 || status=1
+echo "== bt_sbc_loss_test, AAC sink build (the same SBC loss path with the AAC playout compiled in), 60 s runs"
+cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -I"$ROOT/tools/sbc_test" -o "$WORK/bt_sbc_loss_test_btaac" \
+    "$HERE/bt_sbc_loss_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$ROOT/tools/sbc_test/sbc_ref.c" \
+    "$HERE/fake_radio.c" -lm
+"$WORK/bt_sbc_loss_test_btaac" 60 || status=1
 
 echo "== ap_crypto_test (vectors from $(command -v openssl), key $(basename "$KEY"))"
 python3 -I "$ROOT/tools/airplay_key/gen_key_header.py" "$KEY" "$WORK/airplay_key.h"

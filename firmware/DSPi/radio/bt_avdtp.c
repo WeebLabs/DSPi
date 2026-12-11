@@ -587,6 +587,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
 }
 
 static const uint32_t k_rates[4] = { 16000u, 32000u, 44100u, 48000u };
+enum { CUT_NONE, CUT_START, CUT_JUMP };   // what came before a packet: its stream, nothing (a start), or a sequence jump
 
 // Media time is counted in SBC samples, not RTP time: phones differ in RTP units and send a burst at
 // start. lost: packets missing just before this one, assumed to be as long as it.
@@ -653,14 +654,49 @@ static void timing(BtHost *h, uint32_t ts, uint16_t smp, uint16_t lost, uint32_t
 }
 
 #if defined(DSPI_AAC_PROBE) || defined(DSPI_BT_AAC)
-enum { AAC_CUT_NONE, AAC_CUT_START, AAC_CUT_JUMP };   // a start lands on a frame boundary, a jump may not
-
 static uint16_t sat16(uint32_t v) { return (uint16_t)(v < 0xFFFFu ? v : 0xFFFFu); }
 #endif
 
 #ifdef DSPI_BT_AAC
 static void aac_piece(BtHost *h, const uint8_t *d, uint16_t n, uint8_t flags) {
     if (h->av.state == BT_AV_STREAMING && h->ops.media_aac) h->ops.media_aac(h->ops.ctx, d, n, h->av.need, flags);
+}
+
+// A loss is reported at the next element start: the elements between it and the last one begun, from
+// RTP time over the learned step, kept within what the lost packets and refused headers could have held.
+static void aac_lost(BtHost *h) {
+    BtAvdtp *a = &h->av;
+    uint32_t hi = (uint32_t)a->tl + a->refused, b;
+    if (a->aborted && hi > a->refused) hi--;   // one lost packet was the aborted element's own
+    bool unsure = !a->beg_ok || (!a->step && a->frag), unknown = unsure;
+    b = hi;
+    if (!unsure && a->step) {
+        uint32_t d = a->ts_el - a->ts_beg;
+        uint32_t e = d < 0x80000000u ? (uint32_t)((((uint64_t)d << 9) / a->step + 1u) >> 1) : 0u;
+        b = e ? e - 1u : 0u;
+        unsure = b < a->refused || b > hi;
+        b = b < a->refused ? a->refused : b > hi ? hi : b;
+    }   // else, with no step yet and nothing fragmented: one element a packet
+    uint32_t n = unknown ? 0u : b + a->aborted;
+    if (n > BT_AAC_LOST_MAX) {
+        n = 0;
+        unsure = true;
+    }
+    if (!n && !unsure) return;   // a sequence gap that carried no media time
+    h->ms.lost += n;
+    h->ms.lost_unsure += unsure;
+    if (h->av.state == BT_AV_STREAMING && h->ops.media_aac)
+        h->ops.media_aac(h->ops.ctx, NULL, 0, (uint16_t)(n | (unsure ? BT_AAC_UNSURE : 0u)), BT_AAC_LOST);
+}
+
+// Steps between consecutive elements; 0 is kept (a second element in a packet), a jump past two steps is not.
+static void aac_step_learn(BtAvdtp *a) {
+    uint32_t d = a->ts_el - a->ts_beg;
+    if (!a->step) {
+        if (d && d < 0x10000u) a->step = d << 8;
+    } else if (d <= 2u * (a->step >> 8) + 1u) {
+        a->step = (uint32_t)((int32_t)a->step + (((int32_t)(d << 8) - (int32_t)a->step) >> 4));
+    }
 }
 
 // Payload bytes per second, as the last whole second averaged them.
@@ -689,13 +725,23 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
     if (cut || lost) {   // what was open is gone; this packet may be the rest of an element whose start was lost
         bool inside = (a->need || a->hn) && ts == a->ts_cur;
         if (a->need) aac_piece(h, NULL, 0, BT_AAC_ABORT);
+        a->aborted = a->aborted || a->need;
         a->need = a->have = 0;
         a->hn = 0;
         a->gap = true;
-        a->tl = cut == AAC_CUT_START ? 0u : sat16((uint32_t)a->tl + lost);
-        a->resync = cut != AAC_CUT_START;
+        a->tl = cut == CUT_START ? 0u : sat16((uint32_t)a->tl + lost);
+        a->resync = cut != CUT_START;
         a->skip = a->resync && inside;
         a->ts_skip = ts;
+        a->lpend = cut != CUT_START;
+        if (cut) {   // a new stream, or a sequence jump: RTP time before it says nothing
+            a->beg_ok = a->aborted = false;
+            a->refused = 0;
+        }
+        if (cut == CUT_START) {
+            a->step = 0;
+            a->frag = false;
+        }
     }
     if (a->skip) {
         if (ts == a->ts_skip) {
@@ -712,7 +758,10 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
             AacBits b;
             aac_bits_init(&b, a->hdr, BT_AAC_HDR, 0, (uint32_t)(a->hn + k));
             int sz = aac_latm_size(&a->latm, &b);
-            if (!a->hn) a->ts_cur = ts;
+            if (!a->hn) {
+                a->ts_cur = ts;
+                a->ts_el = ts + (uint32_t)(((uint64_t)started * a->step) >> 8);
+            }
             if (sz == AAC_E_SHORT && a->hn + k < BT_AAC_HDR) {
                 a->hn = (uint8_t)(a->hn + k);
                 break;
@@ -723,6 +772,8 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
                 else {
                     m->aac_hdr_errs++;
                     m->frame_errs++;
+                    a->lpend = true;
+                    if (a->refused < 0xFFu) a->refused++;
                 }
                 a->hn = 0;
                 a->gap = a->skip = true;
@@ -731,6 +782,12 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
                 break;
             }
             if (same) a->smc_all = false;
+            if (a->lpend) aac_lost(h);
+            else if (a->beg_ok) aac_step_learn(a);
+            a->ts_beg = a->ts_el;
+            a->beg_ok = true;
+            a->lpend = a->aborted = false;
+            a->refused = 0;
             fl = (uint8_t)(BT_AAC_BEGIN | (a->gap ? BT_AAC_GAP : 0u));
             a->gap = a->resync = false;
             a->need = (uint16_t)sz;
@@ -749,6 +806,7 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
         o = (uint16_t)(o + k);
         if (a->have == a->need) a->need = a->have = 0;
     }
+    if (a->need || a->hn) a->frag = true;
     if ((p[1] & 0x80u) && (a->need || a->hn)) m->aac_mark_mis++;
     if (!started) return;
     m->frames += started;
@@ -814,7 +872,7 @@ static void aac_probe_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n
     if (cut || lost) {
         q->run = 0;
         memset(q->sum, 0, sizeof q->sum);
-        if (cut == AAC_CUT_START) {
+        if (cut == CUT_START) {
             q->cur = 0;
             q->skip = AAC_SKIP_NONE;
             q->tl = 0;
@@ -852,6 +910,53 @@ static void aac_probe_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n
 }
 #endif
 
+// RTP time per SBC frame (Q12: a frame can be under a tick), from consecutive packets: the first delta over
+// the frames before it, then a rounded 1/16 average that ignores deltas more than 25 % off (a jump).
+static void sbc_step_learn(BtAvdtp *a, uint32_t ts, uint16_t spf) {
+    uint32_t c = a->smp_prev / spf, d = ts - a->ts_prev;
+    if (!c || !d || d >= 0x10000u * c) return;
+    uint32_t s = (d << 12) / c;
+    if (!a->step) a->step = s;
+    else if (4u * s <= 5u * a->step && 4u * s >= 3u * a->step)
+        a->step = (uint32_t)((int32_t)a->step + (((int32_t)s - (int32_t)a->step + 8) >> 4));
+}
+
+// SBC frames lost before this packet, reported ahead of it: RTP time over the learned step, kept within what
+// the lost and refused packets could carry. Rules: current_architecture.md "Bluetooth loss concealment".
+static void sbc_lost(BtHost *h, uint32_t ts, uint16_t lost, uint16_t spf, bool jump) {
+    BtAvdtp *a = &h->av;
+    uint32_t pk = (uint32_t)lost + a->refused, c = a->smp_prev / spf, n = 0;
+    uint32_t lo = pk, hi = (pk + a->rfrag) * (a->fpp >> 4);
+    bool unsure = jump || !a->fpp || !c;   // nothing of this stream to count from: unknown
+    bool same = (a->fpp & 0x0Fu) == (a->fpp >> 4) && !a->rfrag;   // every packet so far the same size
+    if (unsure) {
+    } else if (a->step) {
+        uint32_t d = ts - a->ts_prev;
+        uint32_t e = d < 0x80000000u ? (uint32_t)((((uint64_t)d << 13) / a->step + 1u) >> 1) : 0u;
+        n = e > c ? e - c : 0u;
+        if (a->step <= 8192u && same) {   // a tick is half a frame or more: RTP time only checks the packets
+            uint32_t tol = (4096u + a->step - 1u) / a->step;
+            unsure = n + tol < pk * c || n > pk * c + tol;
+            n = pk * c;
+        } else {
+            unsure = n < lo || n > hi;
+            n = n < lo ? lo : n > hi ? hi : n;
+        }
+    } else {   // no step yet: the packets lost at the size this stream sends
+        n = pk * c;
+        unsure = !same;
+    }
+    if (n * spf > BT_LOST_MAX_SMP) {
+        n = 0;
+        unsure = true;
+    }
+    a->refused = a->rfrag = 0;
+    if (!n && !unsure) return;
+    h->ms.lost += n;
+    h->ms.lost_unsure += unsure;
+    if (h->ops.media) h->ops.media(h->ops.ctx, NULL, (uint16_t)(n | (unsure ? BT_LOST_UNSURE : 0u)), 0);
+}
+
 static void media(BtHost *h, const uint8_t *p, uint16_t n) {
     BtAvdtp *a = &h->av;
     BtMediaStats *m = &h->ms;
@@ -873,9 +978,7 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
         }
     }
     uint16_t seq = be16(p + 2), lost = 0;
-#if defined(DSPI_AAC_PROBE) || defined(DSPI_BT_AAC)
-    uint8_t cut = a->seq_ok ? AAC_CUT_NONE : AAC_CUT_START;
-#endif
+    uint8_t cut = a->seq_ok ? CUT_NONE : CUT_START;
     if (a->seq_ok) {
         int16_t d = (int16_t)(seq - (uint16_t)(a->seq + 1u));
         bool silent = a->last_us && h->now_us - a->last_us >= SEQ_GAP_US;
@@ -885,9 +988,7 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
         } else if ((d >= 0 && d <= SEQ_DROPOUT) || silent) {   // a jump confirmed, or after a silence
             a->timed = false;
             if (m->resyncs < 0xFFu) m->resyncs++;
-#if defined(DSPI_AAC_PROBE) || defined(DSPI_BT_AAC)
-            cut = AAC_CUT_JUMP;
-#endif
+            cut = CUT_JUMP;
         } else {   // old, or a jump on probation: kept only if the next packet follows it
             if (d < 0) m->reorder++;
             m->seq_drops++;
@@ -918,15 +1019,28 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
     uint16_t fn = (uint16_t)(n - hl - 1u), cnt = p[hl] & 0x0Fu;
     SbcHdr sh;
     int len = sbc_parse_header(f, fn, &sh);
-    if (len <= 0 || (uint32_t)len * cnt != fn) {
+    bool streaming = a->state == BT_AV_STREAMING;
+    if (cut || !streaming) {   // RTP time before a cut says nothing; a start learns the step afresh
+        a->fpp = a->refused = a->rfrag = 0;
+        if (cut != CUT_JUMP) a->step = 0;
+    }
+    if (len <= 0 || (uint32_t)len * cnt != fn) {   // fragmented frames too: their time is counted at the next packet
         m->frame_errs++;
+        if (p[hl] & 0x80u) a->rfrag = (uint8_t)(a->rfrag + (a->rfrag < 0xFFu));
+        else a->refused = (uint8_t)(a->refused + (a->refused < 0xFFu));
         return;
     }
     m->frames += cnt;
     memcpy(m->last_hdr, f + 1, 3);
-    if (a->state == BT_AV_STREAMING)
-        timing(h, be32(p + 4), (uint16_t)(cnt * sh.blocks * sh.subbands), lost, k_rates[sh.freq & 3u]);
-    if (a->state == BT_AV_STREAMING && h->ops.media) h->ops.media(h->ops.ctx, f, (uint16_t)len, (uint8_t)cnt);
+    if (!streaming) return;
+    uint32_t ts = be32(p + 4);
+    uint16_t spf = (uint16_t)(sh.blocks * sh.subbands);
+    if (lost || a->refused || a->rfrag || cut == CUT_JUMP) sbc_lost(h, ts, lost, spf, cut == CUT_JUMP);
+    else if (a->fpp) sbc_step_learn(a, ts, spf);
+    uint8_t lo = a->fpp & 0x0Fu, hi = a->fpp >> 4;
+    a->fpp = (uint8_t)((!a->fpp || cnt < lo ? cnt : lo) | (cnt > hi ? cnt : hi) << 4);
+    timing(h, ts, (uint16_t)(cnt * spf), lost, k_rates[sh.freq & 3u]);
+    if (h->ops.media) h->ops.media(h->ops.ctx, f, (uint16_t)len, (uint8_t)cnt);
 }
 
 void bt_av_open(BtHost *h, uint8_t idx) {

@@ -88,8 +88,18 @@ static void play_until(uint32_t t) {
 }
 
 static int g_media_pkts;
+static uint32_t g_sbc_lost, g_sbc_unsure;   // SBC loss reports: frames, and reports unsure or unknown
 static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
     (void)ctx;
+    if (!f) {
+        g_sbc_lost += flen & (uint16_t)~BT_LOST_UNSURE;
+        g_sbc_unsure += (flen & BT_LOST_UNSURE) != 0;
+        if (g_follow) {
+            follow_stream();
+            bt_play_lost(&g_play, flen);
+        }
+        return;
+    }
     memcpy(g_frame, f, flen);
     g_frame_len = flen;
     g_frames_seen += cnt;
@@ -614,8 +624,10 @@ static void avdtp_tests(void) {
         g_now = due + (i == 30 ? 70000u : 0u) + (uint32_t)(i % 3) * 1000u;
         if (g_now < prev + 500u) g_now = prev + 500u;   // a late packet holds back the ones behind it
         prev = g_now;
-        if (i == 40) g_seq++;
-        if (i == 41) g_ts += 896;
+        if (i == 40) {   // packet 40 lost: its sequence number and its 896 samples of RTP time
+            g_seq++;
+            g_ts += 896;
+        }
         media_packet(med, 7, 679);
         CHECK(!tx(), "media needs no reply");
     }
@@ -623,6 +635,8 @@ static void avdtp_tests(void) {
     CHECK(m->packets == 200 && m->frames == 1400 && m->frame_errs == 0, "media counted: %u packets %u frames %u errors",
           m->packets, m->frames, m->frame_errs);
     CHECK(m->gaps == 1 && m->reorder == 0, "one sequence gap (%u)", m->gaps);
+    CHECK(g_sbc_lost == 7 && !g_sbc_unsure && m->lost == 7 && !m->lost_unsure, "the lost packet's 7 frames reported, sure "
+          "(%u, %u unsure)", g_sbc_lost, g_sbc_unsure);
     CHECK(m->smallest == 4u + 13u + 833u - 4u && m->largest == m->smallest, "packet sizes %u..%u", m->smallest, m->largest);
     CHECK(m->worst_late_us >= 68000u && m->worst_late_us <= 72000u, "worst lateness %u us", m->worst_late_us);
     CHECK(m->hyp_miss[0] == 3 && m->hyp_miss[1] == 2 && m->hyp_miss[2] == 1 && m->hyp_miss[3] == 0,
@@ -645,7 +659,7 @@ static void avdtp_tests(void) {
     junk[2] = (uint8_t)(g_seq >> 8);
     junk[3] = (uint8_t)g_seq++;
     phone_pdu(med, junk, sizeof junk, 1021);
-    CHECK(m->frame_errs == 1, "bad payload counted");
+    CHECK(m->frame_errs == 1 && g_sbc_lost == 7, "bad payload counted, nothing reported yet");
     // A rename mid-stream: name and EIR go out between media packets; link, channels and stream untouched.
     uint32_t pk0 = m->packets;
     uint16_t disc0 = g_h.n[BT_N_DISCONNECTS], l2c0 = g_h.n[BT_N_L2_CONNS];
@@ -654,6 +668,9 @@ static void avdtp_tests(void) {
     bt_host_rename(&g_h);
     g_now += 20317u;
     media_packet(med, 7, 679);
+    // The duplicate above took a packet's RTP time with it: the refused packet held 7 frames, within its bounds.
+    CHECK(g_sbc_lost == 14 && !g_sbc_unsure, "the refused packet: its 7 frames from RTP time, sure (%u, %u unsure)", g_sbc_lost,
+          g_sbc_unsure);
     EXPECT_CMD(0x0C13);
     CHECK(!memcmp(g_out + 3, "Streaming Rename", 17), "mid-stream rename: local name");
     g_now += 20317u;
@@ -822,11 +839,18 @@ static uint16_t t_delay(void *ctx) {
 static uint8_t g_el[1700];
 static uint16_t g_el_need, g_el_have;
 static uint32_t g_el_done, g_el_gaps, g_el_aborts, g_el_bad, g_el_hash = 2166136261u;
+static uint32_t g_el_lost, g_el_unsure;   // BT_AAC_LOST: elements counted lost, reports flagged unsure
 static void t_media_aac(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags) {
     (void)ctx;
     if (flags & BT_AAC_ABORT) {
         g_el_aborts++;
         g_el_need = 0;
+        return;
+    }
+    if (flags & BT_AAC_LOST) {   // only between elements, the open one aborted first
+        if (g_el_need || n) g_el_bad++;
+        g_el_lost += need & ~BT_AAC_UNSURE;
+        g_el_unsure += (need & BT_AAC_UNSURE) != 0;
         return;
     }
     if (flags & BT_AAC_BEGIN) {
@@ -1008,7 +1032,7 @@ static void bt_aac_tests(uint16_t sig) {
     CHECK(g_el_done == done0 + 4 && g_el_hash == g_want_hash, "AAC: 1,500 B element across three packets");
 
     // A drop inside an element: the open one aborted, its remaining packets skipped, the next flagged.
-    uint32_t ab0 = g_el_aborts, gaps0 = g_el_gaps;
+    uint32_t ab0 = g_el_aborts, gaps0 = g_el_gaps, lost0 = g_el_lost, uns0 = g_el_unsure;
     uint16_t sk0 = m->aac_skipped, he0 = m->aac_hdr_errs;
     done0 = g_el_done;
     n = aac_elem(e, 900, 50, false);
@@ -1020,6 +1044,8 @@ static void bt_aac_tests(uint16_t sig) {
           m->aac_skipped == sk0 + 1 && m->aac_hdr_errs == he0 && !g_el_bad,
           "AAC: middle packet lost: aborted, tail skipped, next intact (aborts %u skipped %u)", g_el_aborts - ab0,
           m->aac_skipped - sk0);
+    CHECK(g_el_lost == lost0 + 1 && g_el_unsure == uns0, "AAC: middle packet lost: one element reported lost (%u)",
+          g_el_lost - lost0);
     // The first packet lost: the rest of that element cannot start one; skipped, never counted an error.
     done0 = g_el_done;
     sk0 = m->aac_skipped;
@@ -1030,6 +1056,7 @@ static void bt_aac_tests(uint16_t sig) {
     aac_send(med, e, n, NULL, AMK_NONE, 0);
     CHECK(g_el_done == done0 + 1 && g_el_hash == g_want_hash && m->aac_hdr_errs == he0 && m->aac_skipped >= sk0 + 1 && !g_el_bad,
           "AAC: first packet lost: the tail skipped (%u), next intact", m->aac_skipped - sk0);
+    CHECK(g_el_lost == lost0 + 2 && g_el_unsure == uns0, "AAC: first packet lost: one element reported lost");
     // A whole element lost between two: nothing to abort, the next flagged.
     gaps0 = g_el_gaps;
     n = aac_elem(e, 500, 54, false);
@@ -1038,6 +1065,7 @@ static void bt_aac_tests(uint16_t sig) {
     want(e, n);
     aac_send(med, e, n, NULL, AMK_LAST, 0);
     CHECK(g_el_hash == g_want_hash && g_el_gaps == gaps0 + 1, "AAC: a lost element: next intact and flagged");
+    CHECK(g_el_lost == lost0 + 3 && g_el_unsure == uns0 && m->lost == g_el_lost, "AAC: a lost element: reported lost");
 
     // Malformed LATM and a StreamMuxConfig of another rate: refused at the header, counted, no element.
     done0 = g_el_done;
@@ -1060,6 +1088,7 @@ static void bt_aac_tests(uint16_t sig) {
     want(e, n);
     aac_send(med, e, n, NULL, AMK_LAST, 0);
     CHECK(g_el_done == done0 + 1 && g_el_hash == g_want_hash && g_el_gaps == gaps0 + 1, "AAC: next good element flagged and intact");
+    CHECK(g_el_lost == lost0 + 7, "AAC: the four refused elements count as lost, so their time is kept (%u)", g_el_lost - lost0 - 3);
     CHECK(m->aac_win_bytes > 0 || m->aac_bps > 0, "AAC: bitrate window counting");
 
     // Random cuts, markers and losses: whatever arrives whole is exact, nothing is handed on twice or torn.

@@ -40,6 +40,9 @@
 #include "pico/time.h"
 #include "radio/sbc_tone_frames.h"
 #endif
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
+#include "aac_bench_frames.h"
+#endif
 
 typedef struct {
     BtLink   link;
@@ -68,7 +71,44 @@ static BtInject s_inj;
 static struct {
     uint32_t slices, steps, long_slices;   // long: past 100 us
     uint16_t worst_step;
+    uint16_t worst_kind[4];                // AAC: table chunk, frame begin, decoder step, output run
+    uint16_t over_kind[4];                 // of those, steps past 60 us
+    uint32_t n_kind[4], us_kind[4];
+    uint32_t worst_at[4];                  // frames begun when each worst came
+    uint16_t over_first, over_all;         // steps past 60 us that opened their slice, and all of them
+    uint32_t us;                           // all decode-ahead slices
+    uint32_t worst_tag;                    // decoder state before the worst decoder step (DIAG.BT_AAC_INJECT page 1)
 } s_dec;
+#endif
+
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
+#define BT_INJ_AAC 5u        // s_inj.mode while the AAC injector runs (DIAG.BT_AAC_INJECT)
+#define AINJ_RTP   12u
+#define AINJ_MTU   1000u     // our L2CAP media MTU: a longer element takes two packets, as a phone must send it
+enum { AINJ_FRAG = 1, AINJ_PHONE = 2, AINJ_PCM = 4, AINJ_NOIRQ = 8, AINJ_RUN = 16, AINJ_TSMP = 32, AINJ_SBC = 64 };   // 8, 16: A/B options
+#define AINJ_REC_US  1000000u   // an underrun's recovery is judged against this; the lowest fill is then
+#define AINJ_POST_US 5000000u   // watched for this long, from AINJ_REC_US after the recovery
+typedef struct {
+    uint8_t  vec, flags;
+    uint16_t drop;                    // every drop-th packet is lost, 0 none
+    uint8_t  burst, burst_left;       // every 10 s, burst consecutive packets lost; still to lose
+    uint32_t burst_per;               // the 10 s period of the last burst
+    uint32_t rec_seen, rec_at;        // underruns seen; when the one being recovered from began, 0 none
+    uint32_t rec_n, post_from, post_min;   // recoveries, the next post-recovery watch start and its lowest fill
+    uint16_t rec_max_ms, rec_late;    // longest recovery; recoveries past AINJ_REC_US
+    uint16_t seq, first, frames;      // RTP sequence; the vector's first record and its frame count
+    uint32_t ts, off, beg;            // RTP time; next record's byte offset, and the vector's first
+    uint32_t pkts, lost, elems, frags, bytes;
+    uint32_t t0_us;
+    uint32_t smp_n;                   // fill samples taken while running, one per delivery point
+    uint64_t used_sum, fill_sum;
+    uint32_t fill_min, fill_max;
+    uint16_t used_min, used_max;
+    uint32_t inl_n, inl_us, inl_steps;   // pulls that ran decode steps, their time and steps
+    uint16_t inl_max_us, pad;
+    uint8_t  pkt[AINJ_MTU];
+} BtAacInj;
+static BtAacInj s_ainj;
 #endif
 
 // The playout's arena span while Bluetooth is the input (INPUT_ARENA_WIRELESS).
@@ -92,6 +132,7 @@ typedef struct {
 _Static_assert(BT_SEL_RING_OFF == ((sizeof(BtPlay) + 32u + 7u) & ~7u), "BtSel grew past its padding");
 _Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_SEL_END && !(BT_SEL_END & 7u),
                "Bluetooth playout fits the arena");
+_Static_assert(BT_PLAY_LOST_UNSURE == BT_LOST_UNSURE, "loss reports pass straight through");
 
 #ifdef DSPI_BT_AAC
 // An AAC stream's span (bluetooth_aac_plan.md 4.3): decoder, stage and state over the playout's SBC
@@ -104,12 +145,20 @@ _Static_assert(sizeof(AacDec) == 13200u, "AAC decoder state over its plan 4.3 sh
 _Static_assert(BT_AAC_RING <= 15808u && BT_SEL_END - BT_AAC_RING >= 12000u, "AAC fixed part and ring (plan 4.3)");
 _Static_assert(BT_SEL_END - BT_AAC_RING >= 6u * (BT_PLAY_AAC_MAX + 2u) && BT_SEL_END - BT_AAC_RING <= 0xFFF0u,
                "AAC ring holds several of the largest elements");
-_Static_assert(BT_PLAY_AAC_BEGIN == BT_AAC_BEGIN && BT_PLAY_AAC_GAP == BT_AAC_GAP && BT_PLAY_AAC_ABORT == BT_AAC_ABORT,
-               "media_aac flags pass straight through");
+_Static_assert(BT_PLAY_AAC_BEGIN == BT_AAC_BEGIN && BT_PLAY_AAC_GAP == BT_AAC_GAP && BT_PLAY_AAC_ABORT == BT_AAC_ABORT &&
+               BT_PLAY_AAC_LOST == BT_AAC_LOST && BT_PLAY_AAC_UNSURE == BT_AAC_UNSURE, "media_aac flags pass straight through");
 #endif
 
 #define DECODE_SLICE_US 60u        // no further step past this, judged by the last: keeps slices under 100 us
 #define DECODE_START    32u        // stage room (samples) that starts a slice: fewer, longer slices
+#ifdef DSPI_BT_AAC
+// AAC steps differ by kind: a 9 us output run can precede a 60 us frame begin, so the last step is no
+// guide. No AAC step starts past this, which holds a slice to it plus the longest step.
+#define DECODE_OPEN_US  40u
+#define SLICE_SHUT(p, el) ((p)->aac && (el) > DECODE_OPEN_US)
+#else
+#define SLICE_SHUT(p, el) false
+#endif
 #define BT_PREFILL_MAX_US 500000u   // a handshake prefill still open past this ends anyway
 #define BT_SETTLE_US      400000u   // a flash restart fills past the phone's catch-up (~200 ms) and a long gap
 
@@ -297,8 +346,10 @@ static void codec_setup(BtSel *s, const BtHost *h) {
         CodecDecoder *cd = codec_dec_claim(CODEC_OWNER_AAC);
         BtAac *a = (BtAac *)(void *)(m + BT_AAC_STATE);
         uint32_t br = (uint32_t)(c[3] & 0x7Fu) << 16 | (uint32_t)c[4] << 8 | c[5];
-        bt_aac_setup(a, (AacDec *)(void *)(m + BT_AAC_DEC), (int16_t(*)[2])(void *)(m + BT_AAC_STG), &cd->aac,
-                     &aac_tables_rom, (c[2] & 0x80u) ? 3u : 4u, (c[2] & 0x04u) ? 2u : 1u, br);
+        // Read through the uncached alias: 16.9 KB through the 16 KB XIP cache would leave the first frame cold.
+        const AacTables *rom = (const AacTables *)((uintptr_t)&aac_tables_rom - XIP_BASE + XIP_NOCACHE_NOALLOC_BASE);
+        bt_aac_setup(a, (AacDec *)(void *)(m + BT_AAC_DEC), (int16_t(*)[2])(void *)(m + BT_AAC_STG), &cd->aac, rom,
+                     (c[2] & 0x80u) ? 3u : 4u, (c[2] & 0x04u) ? 2u : 1u, br);
         bt_play_codec(&s->play, a, m + BT_AAC_RING, BT_SEL_END - BT_AAC_RING);
     } else {
         codec_dec_release(CODEC_OWNER_AAC);
@@ -413,8 +464,17 @@ static RADIO_COLD void pull_gap(BtSel *s, uint32_t now, bool at_push) {
 static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
     (void)ctx;
     BtSel *s = s_sel;
+#ifdef DSPI_RADIO_BENCH
+    if (!s || (injecting(s) && ctx != (void *)&s_inj)) return;   // the AAC injector's SBC option passes
+#else
     if (!s || injecting(s)) return;
+#endif
     sync_stream(s);
+    if (!f) {   // frames lost before the next packet (flen is the report)
+        bt_play_lost(&s->play, flen);
+        refresh_live();
+        return;
+    }
     BTP(uint32_t btp_t = time_us_32();)
     uint32_t now = time_us_32();
     if (now - s->pull_us >= s->gap_us) pull_gap(s, now, true);   // the backlog of a pause can land before its first pull
@@ -427,7 +487,11 @@ static void media(void *ctx, const uint8_t *f, uint16_t flen, uint8_t cnt) {
 static void media_aac(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags) {
     (void)ctx;
     BtSel *s = s_sel;
+#ifdef DSPI_RADIO_BENCH
+    if (!s || (injecting(s) && ctx != (void *)&s_inj)) return;   // the AAC injector's own host passes
+#else
     if (!s || injecting(s)) return;
+#endif
     sync_stream(s);
     uint32_t now = time_us_32();
     if ((flags & BT_AAC_BEGIN) && now - s->pull_us >= s->gap_us) pull_gap(s, now, true);
@@ -690,10 +754,150 @@ static uint32_t inj_open_gap_us(BtInject *j) {
     return r % 10u ? 10000u + (r >> 8) % 70001u : 115000u + (r >> 8) % 25001u;
 }
 
+#ifdef DSPI_BT_AAC
+// One RTP media packet, its payload already at pkt + AINJ_RTP, into AVDTP where L2CAP hands media over;
+// every drop-th packet is lost instead.
+static void ainj_send(BtHost *h, uint16_t n, uint32_t now) {
+    BtAacInj *a = &s_ainj;
+    uint16_t seq = a->seq++;
+    a->pkts++;
+    uint32_t per = (uint32_t)(s_inj.ideal_ns / 10000000000ull);
+    if (a->burst && per != a->burst_per) {   // the first packet of each 10 s period starts a burst
+        a->burst_per = per;
+        a->burst_left = a->burst;
+    }
+    if ((a->drop && a->pkts % a->drop == 0) || a->burst_left) {
+        a->burst_left -= a->burst_left != 0;
+        a->lost++;
+        return;
+    }
+    uint8_t *q = a->pkt;
+    q[0] = 0x80;   // RTP version 2; payload type 96 and the marker never set, as the iPhone sends
+    q[1] = 0x60;
+    q[2] = (uint8_t)(seq >> 8);
+    q[3] = (uint8_t)seq;
+    for (unsigned i = 0; i < 4; i++) q[4 + i] = (uint8_t)(a->ts >> (24 - 8 * i));
+    memcpy(q + 8, "DSPi", 4);   // SSRC
+    h->now_us = now;
+    bt_av_rx(h, 0, q, (uint16_t)(AINJ_RTP + n));
+}
+
+static void ainj_packet(BtHost *h, const uint8_t *d, uint16_t n, uint32_t now) {
+    memcpy(s_ainj.pkt + AINJ_RTP, d, n);
+    ainj_send(h, n, now);
+}
+
+// SBC option: 8 tone frames a packet (1,024 samples, an element's time), as an iPhone sends SBC.
+static void ainj_sbc(uint32_t now) {
+    BtAacInj *a = &s_ainj;
+    uint8_t *q = a->pkt + AINJ_RTP;
+    q[0] = 8;
+    for (unsigned i = 0; i < 8u; i++, s_inj.ix = (uint16_t)((s_inj.ix + 1u) % SBC_TONE_FRAMES))
+        memcpy(q + 1 + i * SBC_TONE_FRAME_LEN, k_sbc_tone[s_inj.ix], SBC_TONE_FRAME_LEN);
+    ainj_send(&s_lease.host, 1u + 8u * SBC_TONE_FRAME_LEN, now);
+    a->elems++;
+    a->bytes += 8u * SBC_TONE_FRAME_LEN;
+    a->ts = (a->flags & AINJ_TSMP) ? a->ts + AAC_FRAME : (uint32_t)((uint64_t)a->elems * AAC_FRAME * 1000u / 44100u);
+}
+_Static_assert(AINJ_RTP + 1u + 8u * SBC_TONE_FRAME_LEN <= AINJ_MTU, "an SBC packet fits the injector's buffer");
+
+// The next element of the vector, looping: one packet, or two halves when fragmenting or past the MTU.
+static void ainj_element(uint32_t now) {
+    BtAacInj *a = &s_ainj;
+    uint16_t ix = s_inj.ix, n = aac_bench_len[a->first + ix];
+    const uint8_t *d = aac_bench_records + a->off;
+    bool two = (a->flags & AINJ_FRAG) || n > AINJ_MTU - AINJ_RTP;
+    uint16_t k = two ? (uint16_t)(n / 2u) : n;
+    ainj_packet(&s_lease.host, d, k, now);
+    if (two) {
+        ainj_packet(&s_lease.host, d + k, (uint16_t)(n - k), now);
+        a->frags++;
+    }
+    a->elems++;
+    a->bytes += n;
+    // The iPhone's RTP time is milliseconds, 23 or 24 a frame (plan 7, Phase 0); flag 32 sends samples.
+    a->ts = (a->flags & AINJ_TSMP) ? a->ts + AAC_FRAME : (uint32_t)((uint64_t)a->elems * AAC_FRAME * 1000u / 44100u);
+    a->off += n;
+    if (++ix == a->frames) {
+        ix = 0;
+        a->off = a->beg;
+    }
+    s_inj.ix = ix;
+}
+
+// One element per 1,024 samples at the sender's clock, with jitter and stalls, or in the phone pattern.
+static void ainj_step(void) {
+    BtInject *j = &s_inj;
+    bool phone = (s_ainj.flags & AINJ_PHONE) != 0;
+    uint64_t now = time_us_64();
+    for (int n = 0; n < 4 && now >= j->release_us; n++) {
+        if (phone && j->t0_us + j->ideal_ns / 1000u > j->release_us) {   // nothing made yet: next opening
+            j->release_us += inj_open_gap_us(j);
+            continue;
+        }
+        if (s_ainj.flags & AINJ_SBC) ainj_sbc((uint32_t)now);
+        else ainj_element((uint32_t)now);
+        j->sent++;
+        j->ideal_ns += j->dur_ns;
+        if (phone) continue;
+        uint64_t rel = j->t0_us + j->ideal_ns / 1000u;
+        if (j->jitter_ms) rel += inj_rand(j) % (j->jitter_ms * 1000u);
+        uint32_t in10 = (uint32_t)((j->ideal_ns / 1000000u) % 10000u);
+        if (j->stall_ms && in10 < j->stall_ms) rel += (uint64_t)(j->stall_ms - in10) * 1000u;
+        if (rel > j->release_us) j->release_us = rel;
+    }
+}
+
+// Ring fill at each delivery point while running, in bytes held and in samples queued. After each
+// underrun: the time until the queue is back within a frame of depth, then its lowest point for a while.
+static void ainj_sample(const BtPlay *p) {
+    BtAacInj *a = &s_ainj;
+    uint32_t now = time_us_32(), f = bt_play_fill_samples(p);
+    if (p->st.under_events != a->rec_seen) {
+        a->rec_seen = p->st.under_events;
+        if (!a->rec_at) a->rec_at = now ? now : 1u;
+        a->post_from = 0;
+    }
+    if (a->rec_at && p->state == BT_PLAY_RUN && f + p->spf >= p->depth) {
+        uint32_t ms = (now - a->rec_at) / 1000u;
+        if (ms > a->rec_max_ms) a->rec_max_ms = (uint16_t)(ms > 0xFFFFu ? 0xFFFFu : ms);
+        a->rec_late += ms * 1000u > AINJ_REC_US;
+        a->rec_n++;
+        a->rec_at = 0;
+        a->post_from = (now + AINJ_REC_US) | 1u;
+    }
+    if (a->post_from && (int32_t)(now - a->post_from) >= 0) {
+        if ((int32_t)(now - a->post_from) >= (int32_t)AINJ_POST_US) a->post_from = 0;
+        else if (p->state == BT_PLAY_RUN && f < a->post_min) a->post_min = f;
+    }
+    if (p->state != BT_PLAY_RUN) return;
+    a->smp_n++;
+    a->used_sum += p->used;
+    a->fill_sum += f;
+    if (p->used < a->used_min) a->used_min = p->used;
+    if (p->used > a->used_max) a->used_max = p->used;
+    if (f < a->fill_min) a->fill_min = f;
+    if (f > a->fill_max) a->fill_max = f;
+}
+
+static uint8_t step_kind(const BtPlay *p) {
+    const BtAac *a = p->aac;
+    if (!a) return !p->cur_busy ? 1u : 3u;   // SBC: a frame begin, or a block (counted as an output run)
+    return a->tdone < a->tlen ? 0u : !p->cur_busy ? 1u : a->phase == BT_AAC_PH_STEP ? 2u : 3u;
+}
+#endif
+
 // Packets of tone frames at the phone's pace: 7 frames with jitter and periodic stalls as asked,
 // or 8 frames in the phone pattern.
 static void inject_step(BtSel *s) {
     BtInject *j = &s_inj;
+#ifdef DSPI_BT_AAC
+    if (j->mode == BT_INJ_AAC) {
+        ainj_step();
+        ainj_sample(&s->play);
+        return;
+    }
+#endif
     bool phone = j->mode >= 3;
     uint64_t now = time_us_64();
     for (int n = 0; n < 4 && now >= j->release_us; n++) {
@@ -934,6 +1138,48 @@ uint32_t bt_audio_rate(void) { return s_sel && s_sel->play.state != BT_PLAY_IDLE
 // costs about twice a later one, so the next step is judged by the last, not the worst.
 static void RADIO_HOT_RAM(decode_ahead)(BtSel *s) {
     BtPlay *p = &s->play;
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
+    // The product loop below with step figures by kind, and two A/B options: steps timed with IRQs
+    // masked (slices then count step time only), and output runs started only with room for a whole run.
+    uint32_t start = p->aac && (s_ainj.flags & AINJ_RUN) ? BT_PLAY_AAC_RUN : DECODE_START;
+    if (!bt_play_wants_decode(p) || (p->state == BT_PLAY_RUN && bt_play_room(p) < start)) return;
+    bool noirq = (s_ainj.flags & AINJ_NOIRQ) && s_inj.mode == BT_INJ_AAC;
+    uint32_t t0 = time_us_32(), t = t0, unit = 0, busy = 0;
+    uint8_t kind = step_kind(p);
+    for (;;) {
+        uint32_t irq = noirq ? save_and_disable_interrupts() : 0u;
+        uint32_t ts = noirq ? time_us_32() : t;
+        const AacSide *dg = kind == 2 ? &p->aac->dec->s : NULL;
+        uint32_t tag = dg ? (uint32_t)dg->phase | (uint32_t)dg->ch << 4 | (uint32_t)dg->sub << 8 | (uint32_t)dg->g << 16 |
+                                (uint32_t)dg->sfb << 24
+                          : 0u;
+        bool did = bt_play_decode_step(p);
+        uint32_t t1 = time_us_32();
+        if (noirq) restore_interrupts(irq);
+        if (!did) break;
+        unit = t1 - ts;
+        busy += unit;
+        s_dec.steps++;
+        if (unit > s_dec.worst_step) s_dec.worst_step = (uint16_t)(unit > 0xFFFFu ? 0xFFFFu : unit);
+        if (unit > s_dec.worst_kind[kind]) {
+            s_dec.worst_kind[kind] = (uint16_t)(unit > 0xFFFFu ? 0xFFFFu : unit);
+            s_dec.worst_at[kind] = p->st.played;
+            if (kind == 2) s_dec.worst_tag = tag;
+        }
+        s_dec.n_kind[kind]++;
+        s_dec.us_kind[kind] += unit;
+        s_dec.over_kind[kind] += unit > 60u;
+        if (unit > 60u) {
+            s_dec.over_all++;
+            s_dec.over_first += busy == unit;
+        }
+        kind = step_kind(p);
+        t = t1;
+        uint32_t el = noirq ? busy : t - t0;
+        if (el + unit > DECODE_SLICE_US || SLICE_SHUT(p, el) || !bt_play_wants_decode(p)) break;
+    }
+    if (noirq) t = t0 + busy;
+#else
     if (!bt_play_wants_decode(p) || (p->state == BT_PLAY_RUN && bt_play_room(p) < DECODE_START)) return;
     uint32_t t0 = time_us_32(), t = t0, unit = 0;
     while (bt_play_decode_step(p)) {
@@ -944,11 +1190,13 @@ static void RADIO_HOT_RAM(decode_ahead)(BtSel *s) {
         if (t1 - t > s_dec.worst_step) s_dec.worst_step = (uint16_t)(t1 - t > 0xFFFFu ? 0xFFFFu : t1 - t);
 #endif
         t = t1;
-        if (t - t0 + unit > DECODE_SLICE_US || !bt_play_wants_decode(p)) break;
+        if (t - t0 + unit > DECODE_SLICE_US || SLICE_SHUT(p, t - t0) || !bt_play_wants_decode(p)) break;
     }
+#endif
 #ifdef DSPI_RADIO_BENCH
     s_dec.slices++;
     s_dec.long_slices += t - t0 > 100u;
+    s_dec.us += t - t0;
 #endif
     BTP(btp_add(BTP_AHEAD, t - t0);)
     s->cpu_us += t - t0;
@@ -965,6 +1213,9 @@ static RADIO_COLD int16_t pull_slow(BtSel *s, uint32_t n, uint32_t t0, int16_t p
     }
     if (t0 - s->pull_us > s->gap_us) pull_gap(s, t0, false);
     BTP(bt_prof.dec_inline = true;)
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
+    uint32_t inl_t = time_us_32(), inl_steps = bt_headroom.pull_steps;
+#endif
     for (uint32_t done = 0; done < n;) {
         uint32_t k = n - done < 48u ? n - done : 48u;
         bt_play_pull(&s->play, l, r, k, t0);
@@ -982,6 +1233,15 @@ static RADIO_COLD int16_t pull_slow(BtSel *s, uint32_t n, uint32_t t0, int16_t p
         }
         done += k;
     }
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
+    if (bt_headroom.pull_steps != inl_steps) {   // the stage ran dry inside the pull: decoded inline
+        uint32_t dt = time_us_32() - inl_t;
+        s_ainj.inl_n++;
+        s_ainj.inl_us += dt;
+        s_ainj.inl_steps += bt_headroom.pull_steps - inl_steps;
+        if (dt > s_ainj.inl_max_us) s_ainj.inl_max_us = (uint16_t)(dt > 0xFFFFu ? 0xFFFFu : dt);
+    }
+#endif
     BTP(bt_prof.dec_inline = false;)
     return pk;
 }
@@ -1097,6 +1357,12 @@ int bt_audio_inject_set(uint8_t mode, int16_t ppm, uint8_t jitter_ms, uint16_t s
     memset(&s_dec, 0, sizeof s_dec);   // a run's worst figures are its own
     s->worst_dec_us = s->worst_deliver_us = 0;
     s->waits = s->inline_dec = 0;
+#ifdef DSPI_BT_AAC
+    if (s->play.aac) {   // an AAC injector ran before: SBC gets its own ring back
+        codec_dec_release(CODEC_OWNER_AAC);
+        bt_play_codec(&s->play, NULL, (uint8_t *)s + BT_SEL_RING_OFF, BT_SEL_END - BT_SEL_RING_OFF);
+    }
+#endif
     j->mode = mode;
     j->ppm = ppm;
     j->jitter_ms = jitter_ms;
@@ -1121,6 +1387,183 @@ void bt_audio_inject_get(uint8_t out[16]) {
     memcpy(out + 8, &j->sent, 4);
     memcpy(out + 12, &j->dur_ns, 4);
 }
+
+#ifdef DSPI_BT_AAC
+// The host the AAC injector feeds: s_lease.host, free with no radio fitted, in the state Set
+// Configuration and Start leave on SEID 2 with the iPhone's configuration.
+static BtHost *ainj_host(void) {
+    static const uint8_t k_cfg[6] = { 0x80, 0x01, 0x04, 0x83, 0xE8, 0x00 };   // plan 7, Phase 0
+    BtHost *h = &s_lease.host;
+    memset(h, 0, sizeof *h);
+    h->ops.media_aac = media_aac;
+    h->ops.ctx = &s_inj;
+    h->av.state = BT_AV_STREAMING;
+    h->av.media = 1;   // channel 0 carries the media
+    h->av.codec = BT_CODEC_AAC;
+    memcpy(h->av.aac, k_cfg, sizeof k_cfg);
+    aac_latm_init(&h->av.latm, 4, 2);
+    h->av.smc_all = true;
+    if (s_ainj.flags & AINJ_SBC) {   // SEID 1 instead: the tone's 44.1 kHz joint stereo, 16 blocks, 8 subbands
+        static const uint8_t k_sbc[4] = { 0x21, 0x15, 2, BT_SBC_MAX_BITPOOL };
+        h->ops.media = media;
+        h->av.codec = BT_CODEC_SBC;
+        memcpy(h->av.sbc, k_sbc, sizeof k_sbc);
+    }
+    return h;
+}
+
+// Layout in pages/diag.def (BT_AAC_INJECT).
+int bt_audio_aac_inject_set(const uint8_t *in, uint16_t len) {
+    BtSel *s = s_sel;
+    BtInject *j = &s_inj;
+    if (!s || in[0] > 1 || in[1] >= AAC_BENCH_VECTORS) return -1;
+    if (!in[0]) {
+        if (j->mode == BT_INJ_AAC) {
+            bt_play_end(&s->play);
+            j->mode = 0;
+        }
+        return 0;
+    }
+    if (!wireless_absent || s_bt) return -1;   // the host is borrowed from the lease no radio uses
+    BtAacInj *a = &s_ainj;
+    int16_t ppm = (int16_t)(in[2] | in[3] << 8);
+    memset(j, 0, sizeof *j);
+    memset(a, 0, offsetof(BtAacInj, pkt));
+    memset(&s_dec, 0, sizeof s_dec);
+    s->worst_dec_us = s->worst_deliver_us = 0;
+    s->waits = s->inline_dec = 0;
+    a->vec = in[1];
+    j->jitter_ms = in[4];
+    a->flags = in[5];
+    a->drop = (uint16_t)(in[6] | in[7] << 8);
+    j->stall_ms = (uint16_t)(in[8] | in[9] << 8);
+    if (j->stall_ms > 5000u) j->stall_ms = 5000u;
+    a->burst = len > 10u ? in[10] : 0u;
+    a->post_min = UINT32_MAX;
+    for (unsigned v = 0; v < a->vec; v++) a->first = (uint16_t)(a->first + aac_bench_vec_frames[v]);
+    for (unsigned f = 0; f < a->first; f++) a->beg += aac_bench_len[f];
+    a->frames = aac_bench_vec_frames[a->vec];
+    a->off = a->beg;
+    a->used_min = 0xFFFFu;
+    a->fill_min = UINT32_MAX;
+    j->mode = BT_INJ_AAC;
+    j->ppm = ppm;
+    j->dur_ns = (uint32_t)((double)AAC_FRAME * 1e9 / (44100.0 * (1.0 + ppm * 1e-6)));
+    j->rng = 0x9E3779B9u;
+    j->t0_us = j->release_us = time_us_64();
+    a->t0_us = (uint32_t)j->t0_us;
+    BtHost *h = ainj_host();
+    memset(&bt_aac_pcm, 0, sizeof bt_aac_pcm);
+    bt_aac_pcm.on = (a->flags & (AINJ_PCM | AINJ_SBC)) == AINJ_PCM;
+    bt_aac_pcm.per_loop = a->frames;
+    bt_aac_pcm.h = 2166136261u;
+    bt_headroom_clear();
+    BtPlay *p = &s->play;
+    memset(&p->st, 0, sizeof p->st);
+    bt_play_forget_trim(p);   // each run settles from zero
+    codec_setup(s, h);
+    bt_play_start(p, 44100u, (a->flags & AINJ_SBC) ? 128u : AAC_FRAME, a->t0_us);
+    return 0;
+}
+
+static void put16(uint8_t *p, uint16_t v);
+static void put32(uint8_t *p, uint32_t v);
+
+// Page 1: loss concealment and underrun recovery, and the decoder state before the worst decoder step.
+static void aac_inject_page1(uint8_t *out, const BtSel *s) {
+    const BtAacInj *a = &s_ainj;
+    const BtPlay *p = &s->play;
+    const BtMediaStats *m = &s_lease.host.ms;
+    uint32_t now = time_us_32();
+    bool late = a->rec_at && now - a->rec_at > AINJ_REC_US;   // an underrun not yet recovered from
+    put32(out, m->lost);
+    put32(out + 4, m->lost_unsure);
+    put16(out + 8, p->aac ? p->aac->lost : (uint16_t)(bt_headroom.concealed < 0xFFFFu ? bt_headroom.concealed : 0xFFFFu));
+    put16(out + 10, p->aac ? p->aac->restarts : 0u);
+    put32(out + 12, bt_play_fill_samples(p));
+    put16(out + 16, late && (now - a->rec_at) / 1000u > a->rec_max_ms ? (uint16_t)((now - a->rec_at) / 1000u) : a->rec_max_ms);
+    put16(out + 18, (uint16_t)(a->rec_late + late));
+    put32(out + 20, a->post_min);
+    put32(out + 24, a->rec_n);
+    put32(out + 28, s_dec.worst_tag);
+    out[32] = a->burst;
+}
+
+void bt_audio_aac_inject_get(uint8_t out[BT_AAC_INJ_LEN], uint16_t page) {
+    memset(out, 0, BT_AAC_INJ_LEN);
+    const BtSel *s = s_sel;
+    if (!s) return;
+    if (page) {
+        aac_inject_page1(out, s);
+        return;
+    }
+    const BtInject *j = &s_inj;
+    const BtAacInj *a = &s_ainj;
+    const BtPlay *p = &s->play;
+    const BtPlayStats *st = &p->st;
+    const BtHost *h = &s_lease.host;
+    const BtAacPcm *c = &bt_aac_pcm;
+    bool run = j->mode == BT_INJ_AAC;
+    out[0] = run;
+    out[1] = a->vec;
+    out[2] = a->flags;
+    out[3] = j->jitter_ms;
+    put16(out + 4, (uint16_t)j->ppm);
+    put16(out + 6, a->drop);
+    put16(out + 8, j->stall_ms);
+    out[10] = p->state;
+    out[11] = (uint8_t)((c->on ? 1u : 0u) | (c->lost ? 2u : 0u) | (p->aac ? 4u : 0u) | (bt_audio_live ? 8u : 0u));
+    put32(out + 12, (time_us_32() - a->t0_us) / 1000u);
+    const uint32_t inj[5] = { a->pkts, a->lost, a->elems, a->frags, a->bytes };
+    for (unsigned i = 0; i < 5; i++) put32(out + 16 + 4 * i, inj[i]);
+    const uint32_t dec[4] = { s_dec.slices, s_dec.steps, s_dec.us, s_dec.long_slices };
+    for (unsigned i = 0; i < 4; i++) put32(out + 36 + 4 * i, dec[i]);
+    put16(out + 52, s->worst_dec_us);
+    put16(out + 54, s_dec.worst_step);
+    for (unsigned i = 0; i < 4; i++) put16(out + 56 + 2 * i, s_dec.worst_kind[i]);
+    put16(out + 64, s->waits);
+    put16(out + 66, s->inline_dec);
+    put32(out + 68, a->inl_n);
+    put32(out + 72, a->inl_us);
+    put32(out + 76, a->inl_steps);
+    put16(out + 80, a->inl_max_us);
+    put16(out + 82, s->worst_deliver_us);
+    const BtAac *aa = p->aac;
+    const uint32_t pl[10] = { st->under_events, (uint32_t)((uint64_t)st->under_samples * 1000u / 44100u), st->late,
+                              st->overflow, st->trimmed, bt_headroom.cuts_all, st->bad, aa ? aa->gaps : 0u,
+                              aa ? aa->open_drops : 0u, st->pushed };
+    for (unsigned i = 0; i < 10; i++) put32(out + 84 + 4 * i, pl[i]);
+    put32(out + 124, st->played);
+    put16(out + 128, a->smp_n ? a->used_min : 0u);
+    put16(out + 130, a->used_max);
+    put16(out + 132, a->smp_n ? (uint16_t)(a->used_sum / a->smp_n) : 0u);
+    put16(out + 134, p->cap);
+    put32(out + 136, a->smp_n ? a->fill_min : 0u);
+    put32(out + 140, a->fill_max);
+    put32(out + 144, a->smp_n ? (uint32_t)(a->fill_sum / a->smp_n) : 0u);
+    put32(out + 148, (uint32_t)(int32_t)(p->ppm * 100.0f));
+    put16(out + 152, s->cpu_permille);
+    put16(out + 154, (uint16_t)(p->depth));
+    const BtMediaStats *m = &h->ms;
+    const uint32_t hs[5] = { m->aac_elems, m->aac_hdr_errs, m->aac_skipped, m->frame_errs, m->gaps };
+    for (unsigned i = 0; i < 5; i++) put32(out + 156 + 4 * i, hs[i]);
+    const uint32_t pc[6] = { c->loops, c->first, (uint32_t)s_dec.over_first | (uint32_t)s_dec.over_all << 16, c->ref, c->match,
+                             c->mismatch };
+    for (unsigned i = 0; i < 6; i++) put32(out + 176 + 4 * i, pc[i]);
+    put16(out + 200, (uint16_t)st->windows);
+    put16(out + 202, (uint16_t)st->windows_used);
+    put16(out + 204, (uint16_t)(int16_t)(p->ref_ms * 10.0f));
+    put16(out + 206, (uint16_t)(int16_t)(p->fill_ms * 10.0f));
+    put32(out + 208, bt_headroom.pauses);
+    for (unsigned i = 0; i < 4; i++) {
+        put32(out + 212 + 4 * i, s_dec.n_kind[i]);
+        put32(out + 228 + 4 * i, s_dec.us_kind[i]);
+        out[244 + i] = (uint8_t)(s_dec.over_kind[i] > 255u ? 255u : s_dec.over_kind[i]);
+        put16(out + 248 + 2 * i, (uint16_t)s_dec.worst_at[i]);
+    }
+}
+_Static_assert(256u == BT_AAC_INJ_LEN, "DIAG.BT_AAC_INJECT layout");
+#endif
 
 // Little-endian; layout in pages/diag.def (BT_HEADROOM). Levels are read live, the rest since the clear.
 void bt_audio_headroom_get(uint8_t out[BT_HEADROOM_LEN], uint16_t page) {

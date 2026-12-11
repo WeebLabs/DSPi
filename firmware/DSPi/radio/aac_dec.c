@@ -28,7 +28,7 @@ enum { EL_SCE = 0, EL_CPE = 1, EL_CCE = 2, EL_LFE = 3, EL_DSE = 4, EL_PCE = 5, E
 // Plan 6.3 sets the 60 us rule.
 #define STEP_COEFS 128u
 #define TNS_STEP   128u
-#define SF_STEP    64u
+#define SF_STEP    32u
 
 // Cortex-M33 builds run the Huffman read, TNS, transform and two-term windowing from aac_dec_m33.S.
 // Their output is identical to the C path's (tools/aac_test/m33_check.sh); host tests take the C path.

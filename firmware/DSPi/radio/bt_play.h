@@ -20,6 +20,7 @@
 #define BT_PLAY_DEPTH_MS  200u   // playout depth ceiling (lateness absorbed); smaller rings use what they hold
 #define BT_PLAY_TOP_ROOM  2u     // frames of ring kept free above the level a trim leaves
 #define BT_PLAY_TRIM_MAX  300    // ppm either way
+#define BT_PLAY_LOST_UNSURE 0x8000u   // bt_play_lost(): the count may be wrong (alone: unknown)
 
 #ifdef DSPI_BT_AAC
 // AAC streams (current_architecture.md "Bluetooth AAC stream"): a 512-sample stage, records of whole
@@ -27,12 +28,14 @@
 #define BT_PLAY_AAC_STG   512u
 #define BT_PLAY_AAC_MAX   1600u   // largest element taken; Apple VBR peaks measured at 1,386 B
 #define BT_PLAY_AAC_RUN   64u     // stereo samples per output step, as Phase 3 timed them
-enum { BT_PLAY_AAC_BEGIN = 1, BT_PLAY_AAC_GAP = 2, BT_PLAY_AAC_ABORT = 4 };   // bt_play_push_aac() flags
+enum { BT_PLAY_AAC_BEGIN = 1, BT_PLAY_AAC_GAP = 2, BT_PLAY_AAC_ABORT = 4, BT_PLAY_AAC_LOST = 8 };   // bt_play_push_aac() flags
+#define BT_PLAY_AAC_UNSURE BT_PLAY_LOST_UNSURE   // LOST: need is a bt_play_lost() count
 enum { BT_AAC_PH_IDLE = 0, BT_AAC_PH_STEP, BT_AAC_PH_OUT };
 typedef struct {
     AacDec  *dec;
     int16_t (*stg)[2];               // BT_PLAY_AAC_STG stereo samples
     AacLatm  latm;
+    uint16_t lost;                   // elements played as silence for loss (saturates); in padding
     const uint8_t *tsrc;             // tables still to copy: tlen bytes from tsrc to tdst, tdone so far
     uint8_t *tdst;
     uint32_t tlen, tdone;
@@ -44,6 +47,7 @@ typedef struct {
     uint8_t  phase;                  // BT_AAC_PH_*
     bool     open, disc;             // disc: a gap goes in front of the next record
     uint16_t nom;                    // nominal element bytes at the negotiated bitrate
+    uint16_t restarts;               // unknown losses that refilled from an underrun (saturates)
     uint32_t gaps, open_drops;       // discontinuities decoded across; elements dropped for want of ring
 } BtAac;
 #endif
@@ -137,9 +141,23 @@ typedef struct {
     uint16_t hist_hi[BT_HR_BINS], hist_lo[BT_HR_BINS];
     uint16_t cuts_r[BT_HR_BINS];   // cuts the room-r playout would have made, and the samples they took
     uint32_t cut_smp_r[BT_HR_BINS];
+    uint32_t cuts_all, pull_steps; // every cut, settled or not; decode steps run inside a pull
+    uint32_t concealed;            // lost frames queued as silence (bt_play_lost())
 } BtHeadroom;
 extern BtHeadroom bt_headroom;
 void bt_headroom_clear(void);   // statistics only: the fill accounting carries on
+#ifdef DSPI_BT_AAC
+// Bench: FNV-1a of the decoded PCM over each loop of the AAC injector's vector, judged only while no
+// frame has been lost, skipped or failed since the stream start (frames then match loop positions).
+typedef struct {
+    bool     on, lost;
+    uint16_t per_loop, n;          // frames in a loop, and into this one
+    uint32_t h;                    // this loop so far
+    uint32_t loops, first, ref;    // loops judged; the first (a fresh decoder) and the second, as decoded
+    uint32_t match, mismatch;      // later loops against the second
+} BtAacPcm;
+extern BtAacPcm bt_aac_pcm;
+#endif
 #endif
 
 // The frame ring is len bytes at ring. False when that is too small to be useful.
@@ -152,6 +170,9 @@ void bt_play_stop(BtPlay *p);     // now, nothing more plays
 void bt_play_forget_trim(BtPlay *p);
 // cnt frames of flen bytes each, as one media packet carried them.
 void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint32_t now_us);
+// Frames lost before the next packet, each played as a frame of silence so media time holds: v is the count,
+// or'd with BT_PLAY_LOST_UNSURE when it may be wrong (alone: unknown). current_architecture.md "Bluetooth loss concealment".
+void bt_play_lost(BtPlay *p, uint16_t v);
 #ifdef DSPI_BT_AAC
 // An AAC stream's state over the caller's memory: decoder, stage, and tables copied in steps from src to
 // dst before the first frame. bitrate 0 means unknown (taken as 256 kbit/s for the levels).
@@ -161,6 +182,7 @@ void bt_aac_setup(BtAac *a, AacDec *d, int16_t (*stg)[2], AacTables *dst, const 
 void bt_play_codec(BtPlay *p, BtAac *a, uint8_t *ring, uint32_t len);
 // A piece of an LATM AudioMuxElement, as the host reassembles them: BEGIN opens a record of need bytes
 // (GAP: a discontinuity before it), later pieces fill it, and it queues once whole. ABORT drops an open one.
+// LOST (no data): need is a bt_play_lost() count of elements.
 void bt_play_push_aac(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags, uint32_t now_us);
 #endif
 // One decode step: a frame's header and allocation, or one block into the stage. False when there

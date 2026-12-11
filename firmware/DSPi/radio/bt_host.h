@@ -27,6 +27,10 @@
 #define BT_GAP_BINS         6u       // arrival gaps: under 10, 20, 50, 100, 200 ms, and longer
 #define BT_HYP              7u       // hypothetical depths: 20, 40, 60, 100, 150, 200, 300 ms
 #define BT_SBC_MAX_BITPOOL  53u
+// Loss reports (current_architecture.md "Bluetooth loss concealment"): a count of lost frames or elements,
+// or'd with BT_LOST_UNSURE when the level may have moved (0 | UNSURE: unknown, too long, or a jump).
+#define BT_LOST_UNSURE      0x8000u
+#define BT_LOST_MAX_SMP     16384u   // more lost audio than this (372 ms at 44.1 kHz) is a restart, not a gap to fill
 
 #define BT_PSM_SDP          0x0001u
 #define BT_PSM_AVDTP        0x0019u
@@ -41,7 +45,10 @@ enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
 #ifdef DSPI_BT_AAC
 // AAC endpoint, SEID 2 (current_architecture.md "Bluetooth AAC stream"). Codec values reach hosts: append only.
 enum { BT_CODEC_SBC = 0, BT_CODEC_AAC = 1 };
-enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4 };   // BtHostOps.media_aac flags
+enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   // BtHostOps.media_aac flags
+// BT_AAC_LOST, sent before the next element begins: need is a loss report (BT_LOST_UNSURE above).
+#define BT_AAC_UNSURE       BT_LOST_UNSURE
+#define BT_AAC_LOST_MAX     16u      // more lost elements than this is a restart, not a gap to fill
 #define BT_AAC_HDR          24u      // element header bytes gathered before its size is known
 #define BT_AAC_ELEM_MAX     1600u    // larger elements are refused (Apple VBR peaks at 1,386 B)
 #define BT_AAC_MAX_BITRATE  256000u
@@ -55,7 +62,8 @@ typedef struct {
     bool (*bond_find)(void *ctx, const uint8_t addr[6], uint8_t key[16]);
     void (*bond_new)(void *ctx, const uint8_t addr[6], const uint8_t key[16], uint8_t type);
     void (*name)(char out[32]);
-    // Each in-order media packet while streaming: cnt SBC frames of flen bytes, header checked.
+    // Each in-order media packet while streaming: cnt SBC frames of flen bytes, header checked. frames
+    // NULL (cnt 0), before the packet that revealed it: flen is a loss report (BT_LOST_UNSURE).
     void (*media)(void *ctx, const uint8_t *frames, uint16_t flen, uint8_t cnt);
     void *ctx;
     uint16_t did_product, did_version;   // Device ID record
@@ -104,6 +112,7 @@ typedef struct {
     uint8_t  resyncs;                            // sequence restarts taken inside a stream (saturates)
     uint16_t rtp_q8;                             // RTP ticks per audio sample, Q8, last in-order pair
     uint16_t seq_drops;                          // packets the sequence check discarded (old, or a jump on probation)
+    uint32_t lost, lost_unsure;                  // SBC frames or AAC elements reported lost; reports unsure or unknown
 #ifdef DSPI_BT_AAC
     uint32_t aac_elems, aac_hdr_errs;            // elements started; headers refused (malformed, other config, too long)
     uint32_t aac_skipped, aac_mark_mis;          // packets dropped as a lost element's rest; markers on an unfinished one
@@ -185,6 +194,11 @@ typedef struct {
     uint8_t  dr;             // BT_DR_*: delay reporting on this stream configuration
     uint8_t  dr_at;          // last report or look at the delay, in 2^20 us units (wraps; only spacing is read)
     uint16_t dr_sent;        // that report's delay, 0.1 ms
+    // Lost frame or element count: RTP time against a step learned per stream, never read as samples.
+    uint32_t step;           // RTP time per AAC element (Q8) or SBC frame (Q12); 0 until learned
+    uint8_t  refused;        // SBC packets, or AAC elements at their header, refused since the last one taken
+    uint8_t  rfrag;          // SBC: fragmented packets refused since the last one taken (at most a frame each)
+    uint8_t  fpp;            // SBC: frames a packet this stream, fewest (low nibble) and most; 0 before the first
 #ifdef DSPI_BT_AAC
     uint8_t  codec;          // BT_CODEC_* once configured
     uint8_t  aac[6];         // configured AAC information element
@@ -201,6 +215,13 @@ typedef struct {
     uint16_t need, have;     // the element being passed on: its bytes, and those passed
     uint16_t tl;             // packets lost since the last element start, for the lateness line
     uint32_t ts_cur, ts_skip;   // RTP time of the open element (a frame's packets share it), of the skipped one
+    // Lost element count (current_architecture.md "Bluetooth loss concealment"): RTP time is compared
+    // against a learned per-element step, never read as samples, and bounded by the packets lost.
+    uint32_t ts_el, ts_beg;  // estimated RTP time of the element starting, and of the last one begun
+    bool     lpend;          // a loss since the last element began: the next begin reports the count
+    bool     beg_ok;         // ts_beg holds an element of this stream
+    bool     aborted;        // the last element begun was aborted
+    bool     frag;           // an element of this stream spanned packets
     AacLatm  latm;           // the stream's in-band StreamMuxConfig, as last parsed
 #endif
 } BtAvdtp;

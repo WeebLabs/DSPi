@@ -98,6 +98,16 @@ void bt_audio_headroom_clear(void);
 void bt_audio_bench_poll(void);
 #endif
 
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
+// DIAG.BT_AAC_INJECT: Apple frames sent as RTP media packets into AVDTP with no radio fitted; the
+// layouts (SET of 10 or 11 B, GET pages 0 and 1) in pages/diag.def. Returns 0, or -1 when refused.
+#define BT_AAC_INJ_SET_LEN 11u
+#define BT_AAC_INJ_LEN     256u
+#define BT_AAC_INJ_PAGES   2u
+int bt_audio_aac_inject_set(const uint8_t *in, uint16_t len);
+void bt_audio_aac_inject_get(uint8_t out[BT_AAC_INJ_LEN], uint16_t page);
+#endif
+
 #ifdef DSPI_BT_PROF
 // DIAG.BT_PROF: core 0 time per bucket since the last reset (radio/bt_prof.h), BTP_PAGE
 // buckets per read from bucket `first` (wValue).

@@ -391,19 +391,6 @@ if (DSPI_AAC_BENCH)
     target_sources(DSPi PRIVATE ${AAC_SOURCES} radio/aac_dec_m33.S aac_bench.c aac_bench.h)
     set_source_files_properties(${AAC_SOURCES} aac_bench.c PROPERTIES COMPILE_FLAGS "${DSPI_AAC_OPT} -ffp-contract=off")
     target_compile_definitions(DSPi PRIVATE DSPI_AAC_BENCH=1)
-    # The 256 kbit/s VBR vector is vector 0. Each .sum comes from aac_test --bench-sum.
-    set(AAC_BENCH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aac_test)
-    set(AAC_BENCH_VECTORS ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cvbr.aac ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cbr.aac)
-    set(AAC_BENCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/aac_bench_frames.h)
-    add_custom_command(
-        OUTPUT ${AAC_BENCH_HEADER}
-        COMMAND python3 -I ${AAC_BENCH_DIR}/gen_bench_frames.py ${AAC_BENCH_HEADER} ${AAC_BENCH_VECTORS}
-        DEPENDS ${AAC_BENCH_VECTORS} ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cvbr.aac.sum
-                ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cbr.aac.sum ${AAC_BENCH_DIR}/gen_bench_frames.py
-        COMMENT "Embedding AAC bench frames"
-        VERBATIM)
-    target_sources(DSPi PRIVATE ${AAC_BENCH_HEADER})
-    target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 # DSPI_BT_AAC (RP2350 radio builds): AAC-LC as a second Bluetooth codec, the stream layer of
@@ -426,6 +413,22 @@ endif()
 # codec_dec's owner tag (codec_owner.h): any build where AAC may borrow the AC-3 and DTS state.
 if (DSPI_AAC_BENCH OR DSPI_BT_AAC)
     target_compile_definitions(DSPi PRIVATE DSPI_CODEC_OWNER=1)
+endif()
+# Embedded Apple frames in the iPhone's LATM form: the decode bench, and the AAC mode of the Bluetooth
+# injector (DIAG.BT_AAC_INJECT). The 256 kbit/s VBR vector is vector 0; each .sum is aac_test --bench-sum.
+if (DSPI_AAC_BENCH OR (DSPI_BT_AAC AND DSPI_RADIO_BENCH))
+    set(AAC_BENCH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aac_test)
+    set(AAC_BENCH_VECTORS ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cvbr.aac ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cbr.aac)
+    set(AAC_BENCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/aac_bench_frames.h)
+    add_custom_command(
+        OUTPUT ${AAC_BENCH_HEADER}
+        COMMAND python3 -I ${AAC_BENCH_DIR}/gen_bench_frames.py ${AAC_BENCH_HEADER} ${AAC_BENCH_VECTORS}
+        DEPENDS ${AAC_BENCH_VECTORS} ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cvbr.aac.sum
+                ${AAC_BENCH_DIR}/vectors/bench_a44_st_256cbr.aac.sum ${AAC_BENCH_DIR}/gen_bench_frames.py
+        COMMENT "Embedding AAC bench frames"
+        VERBATIM)
+    target_sources(DSPi PRIVATE ${AAC_BENCH_HEADER})
+    target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 # DTS core decoding (RP2350 only): the ported libdca decoder (dts/), same

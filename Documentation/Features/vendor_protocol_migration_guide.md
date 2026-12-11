@@ -1634,6 +1634,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.BT_HEADROOM` | 0xF0 | 0x80 | index | 256 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_SBC_PROF` | 0xF0 | 0x81 | index | 92 | `DSPI_SBC_PROF` |  |
 | `DIAG.BT_AAC_PROBE` | 0xF0 | 0x82 | none | 140 | `DSPI_AAC_PROBE` |  |
+| `DIAG.BT_AAC_INJECT` | 0xF0 | 0x83 | index | 256 | `defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)` |  |
 
 <!-- VC:END GET_LENGTHS -->
 
