@@ -22,6 +22,11 @@ static const uint8_t k_phone[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
 static const uint8_t k_other[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
 #define HANDLE 0x000Bu
 #define T_BT 5u   // the Bluetooth input as the return tests number it
+#ifdef DSPI_BT_AAC
+#define AAC_OPS , NULL, false   // media_aac and aac_off: the AAC cases set their own
+#else
+#define AAC_OPS
+#endif
 
 // ---- test bond store and callbacks ----
 static uint8_t g_bond_addr[6], g_bond_key[16], g_bond_type;
@@ -563,6 +568,10 @@ static void resume_tests(uint16_t sig, uint16_t med, const uint8_t *seid) {
 
 #ifdef DSPI_AAC_PROBE
 static void aac_probe_tests(uint16_t sig);
+#elif defined(DSPI_BT_AAC)
+static void bt_aac_tests(uint16_t sig);
+#endif
+#if defined(DSPI_AAC_PROBE) || defined(DSPI_BT_AAC)
 #define DISCOVER_LEN 6u   // the AAC endpoint follows SEID 1
 #else
 #define DISCOVER_LEN 4u
@@ -673,6 +682,8 @@ static void avdtp_tests(void) {
     CHECK(av(sig, 0x0A, seid, 1) == 2, "abort accepted");
 #ifdef DSPI_AAC_PROBE
     aac_probe_tests(sig);   // last: the SBC checks above count from a fresh stream
+#elif defined(DSPI_BT_AAC)
+    bt_aac_tests(sig);
 #endif
 }
 
@@ -803,6 +814,330 @@ static uint16_t t_delay(void *ctx) {
     g_delay_calls++;
     return g_delay;
 }
+
+#ifdef DSPI_BT_AAC
+// ---- AAC sink (DSPI_BT_AAC): negotiation and LATM element assembly from RTP packets ----
+
+// What media_aac hands on, rebuilt: each element must arrive whole, in order, exactly as sent.
+static uint8_t g_el[1700];
+static uint16_t g_el_need, g_el_have;
+static uint32_t g_el_done, g_el_gaps, g_el_aborts, g_el_bad, g_el_hash = 2166136261u;
+static void t_media_aac(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags) {
+    (void)ctx;
+    if (flags & BT_AAC_ABORT) {
+        g_el_aborts++;
+        g_el_need = 0;
+        return;
+    }
+    if (flags & BT_AAC_BEGIN) {
+        if (g_el_need) g_el_bad++;   // a start while one is open: the host must abort first
+        g_el_need = need;
+        g_el_have = 0;
+        g_el_gaps += (flags & BT_AAC_GAP) != 0;
+    }
+    if (!g_el_need || g_el_have + n > g_el_need || need != g_el_need) {
+        g_el_bad++;
+        return;
+    }
+    memcpy(g_el + g_el_have, d, n);
+    g_el_have = (uint16_t)(g_el_have + n);
+    if (g_el_have < g_el_need) return;
+    for (uint16_t i = 0; i < g_el_need; i++) g_el_hash = (g_el_hash ^ g_el[i]) * 16777619u;
+    g_el_done++;
+    g_el_need = 0;
+}
+
+// An element in the iPhone's LATM form around len payload bytes (configuration sfi 4 or 3), into out.
+static const uint8_t k_smc44[9] = { 0x47, 0xFC, 0x00, 0x00, 0xB0, 0x90, 0x80, 0x03, 0x00 };
+static uint16_t aac_elem(uint8_t *out, uint16_t len, int k, bool r48) {
+    uint16_t o = 9;
+    memcpy(out, k_smc44, 9);
+    if (r48) out[4] = 0xB0, out[5] = 0x88;   // the ASC's sampling index 3: 48 kHz
+    for (uint16_t i = 0; i < len / 255u; i++) out[o++] = 0xFF;
+    out[o++] = (uint8_t)(len % 255u);
+    for (uint16_t i = 0; i < len; i++) out[o++] = (uint8_t)(k * 13 + i * 7);
+    return o;
+}
+static uint32_t g_want_hash = 2166136261u;
+static void want(const uint8_t *e, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) g_want_hash = (g_want_hash ^ e[i]) * 16777619u;
+}
+
+static void aac_rtp(uint16_t med, const uint8_t *pl, uint16_t n, bool marker) {
+    uint8_t p[1700];
+    p[0] = 0x80;
+    p[1] = (uint8_t)(96u | (marker ? 0x80u : 0u));
+    p[2] = (uint8_t)(g_seq >> 8); p[3] = (uint8_t)g_seq;
+    p[4] = (uint8_t)(g_ts >> 24); p[5] = (uint8_t)(g_ts >> 16); p[6] = (uint8_t)(g_ts >> 8); p[7] = (uint8_t)g_ts;
+    memset(p + 8, 0x5A, 4);
+    memcpy(p + 12, pl, n);
+    phone_pdu(med, p, (uint16_t)(12u + n), 679);
+    g_seq++;
+}
+
+// One element in parts packets cut at the given offsets (0 terminated); markers per mk; bit i of drop loses packet i.
+enum { AMK_NONE, AMK_LAST, AMK_ALL };
+static void aac_send(uint16_t med, const uint8_t *e, uint16_t n, const uint16_t *cuts, int mk, unsigned drop) {
+    uint16_t a = 0;
+    for (int i = 0;; i++) {
+        uint16_t b = cuts && cuts[i] ? cuts[i] : n;
+        if (drop >> i & 1u) g_seq++;
+        else aac_rtp(med, e + a, (uint16_t)(b - a), mk == AMK_ALL || (mk == AMK_LAST && b == n));
+        a = b;
+        if (b == n) break;
+    }
+    g_ts += 1024u;
+    g_now += 23220u;
+}
+
+static uint8_t av_cfg_aac(uint16_t sig, uint8_t obj, uint8_t f1, uint8_t f2, uint32_t br) {
+    uint8_t c[14] = { 2 << 2, 1 << 2, 0x01, 0, 0x07, 8, 0x00, 0x02, obj, f1, f2, (uint8_t)(0x80u | br >> 16), (uint8_t)(br >> 8),
+                      (uint8_t)br };
+    return av(sig, 0x03, c, 14);
+}
+
+static void release_med(uint16_t med) {
+    uint8_t dr[4];
+    wr16(dr, med);
+    wr16(dr + 2, 0x0081);
+    sigcmd(0x06, dr, 4);
+    CHECK(host_pdu() && g_pdu[0] == 0x07 && !g_h.av.media, "AAC: media channel released");
+}
+
+static void bt_aac_tests(uint16_t sig) {
+    const uint8_t s1[1] = { 1 << 2 }, s2[1] = { 2 << 2 };
+    static const uint8_t caps[12] = { 0x01, 0, 0x07, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00 };
+    BtMediaStats *m = &g_h.ms;
+    g_h.ops.media_aac = t_media_aac;
+    CHECK(g_h.av.state == BT_AV_IDLE, "AAC: idle after the SBC stream");
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 6 && g_pdu[2] == (1 << 2) && g_pdu[3] == 0x08 && g_pdu[4] == (2 << 2) &&
+          g_pdu[5] == 0x08, "AAC: discover lists SEID 1 and SEID 2 as free sinks");
+    CHECK(av(sig, 0x02, s2, 1) == 2 && g_pdu_n == 14 && !memcmp(g_pdu + 2, caps, 12),
+          "AAC: SEID 2 offers MPEG-2/4 LC, 44.1/48 kHz, mono/stereo, VBR, 256 kbit/s");
+
+    // The AAC-off setting hides the endpoint: discover, capabilities and configuration all refuse it.
+    g_h.ops.aac_off = true;
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 4 && g_pdu[2] == (1 << 2), "AAC off: discover lists SEID 1 only");
+    CHECK(av(sig, 0x02, s2, 1) == 3 && g_pdu[2] == 0x12, "AAC off: SEID 2 capabilities refused (bad SEID)");
+    CHECK(av_cfg_aac(sig, 0x80, 0x01, 0x04, 256000) == 3 && g_pdu[3] == 0x12 && g_h.av.state == BT_AV_IDLE,
+          "AAC off: configuration of SEID 2 refused (bad SEID)");
+    g_h.ops.aac_off = false;
+
+    // Set Configuration takes one of each and a bitrate up to ours.
+    static const struct { uint8_t obj, f1, f2; uint32_t br; const char *what; } bad[] = {
+        { 0xC0, 0x01, 0x04, 256000, "two object types" }, { 0x20, 0x01, 0x04, 256000, "MPEG-4 LTP" },
+        { 0x00, 0x01, 0x04, 256000, "no object type" },   { 0x80, 0x01, 0x84, 256000, "two rates" },
+        { 0x80, 0x02, 0x04, 256000, "32 kHz" },           { 0x80, 0x00, 0x04, 256000, "no rate" },
+        { 0x80, 0x00, 0x44, 256000, "64 kHz" },           { 0x80, 0x01, 0x0C, 256000, "mono and stereo" },
+        { 0x80, 0x01, 0x00, 256000, "no channels" },      { 0x80, 0x01, 0x04, 256001, "bitrate past 256,000" },
+        { 0x80, 0x01, 0x04, 320000, "320 kbit/s" },
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(av_cfg_aac(sig, bad[i].obj, bad[i].f1, bad[i].f2, bad[i].br) == 3 && g_pdu[2] == 0x07 && g_pdu[3] == 0x29 &&
+              g_h.av.state == BT_AV_IDLE, "AAC: %s rejected (unsupported configuration)", bad[i].what);
+    uint8_t short_cfg[12] = { 2 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x02, 0x80, 0x01, 0x04, 0x83 };
+    CHECK(av(sig, 0x03, short_cfg, 12) == 3 && g_h.av.state == BT_AV_IDLE, "AAC: a 4-byte AAC element rejected");
+    uint8_t sbc_on_aac[12] = { 2 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53 };
+    CHECK(av(sig, 0x03, sbc_on_aac, 12) == 3 && g_h.av.state == BT_AV_IDLE, "AAC: SBC on SEID 2 rejected");
+    CHECK(av_cfg_aac(sig, 0x40, 0x00, 0x88, 0) == 2 && g_h.av.codec == BT_CODEC_AAC && g_h.av.aac[0] == 0x40,
+          "AAC: MPEG-4 LC, 48 kHz mono, bitrate 0 (unknown) accepted");
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 6 && g_pdu[2] == (1 << 2 | 2) && g_pdu[4] == (2 << 2 | 2),
+          "AAC: one configured endpoint puts both in use");
+    uint8_t sbc_cfg[12] = { 1 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+    CHECK(av(sig, 0x03, sbc_cfg, 12) == 3 && g_pdu[3] == 0x13, "AAC: SEID 1 then refused, in use");
+    CHECK(av_cfg_aac(sig, 0x80, 0x01, 0x04, 256000) == 3 && g_pdu[3] == 0x13, "AAC: SEID 2 again refused, in use");
+    CHECK(av(sig, 0x02, s2, 1) == 2 && g_pdu_n == 14, "AAC: capabilities answered while configured");
+    CHECK(av(sig, 0x0A, s2, 1) == 2 && g_h.av.state == BT_AV_IDLE, "AAC: abort");
+    CHECK(av_cfg_aac(sig, 0x80, 0x01, 0x04, 256000) == 2 && g_h.av.codec == BT_CODEC_AAC && g_h.av.sbc[0] == 0 &&
+          g_h.av.latm.sfi == 4 && g_h.av.latm.chans == 2, "AAC: the iPhone's configuration accepted, the parser set to it");
+    static const uint8_t got[6] = { 0x80, 0x01, 0x04, 0x83, 0xE8, 0x00 };
+    CHECK(!memcmp(g_h.av.aac, got, 6), "AAC: configuration stored");
+    CHECK(av(sig, 0x04, s2, 1) == 2 && g_pdu_n == 14 && g_pdu[4] == 0x07 && g_pdu[5] == 8 && g_pdu[7] == 0x02 &&
+          !memcmp(g_pdu + 8, got, 6), "AAC: get configuration answers the AAC element");
+    CHECK(av(sig, 0x06, s2, 1) == 2 && g_h.av.state == BT_AV_OPEN, "AAC: open");
+    uint16_t med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, s2, 1) == 2 && g_h.av.state == BT_AV_STREAMING, "AAC: streaming");
+    memset(m, 0, sizeof *m);
+    int sbc0 = g_media_pkts;
+    uint8_t e[1800], e2[400];
+    uint16_t n;
+    uint32_t done0;
+
+    // Whole elements, one a packet, markers set: each arrives as sent, and time counts 1,024 a frame.
+    for (int k = 0; k < 10; k++) {
+        n = aac_elem(e, (uint16_t)(600 + k * 17), k, false);
+        want(e, n);
+        aac_send(med, e, n, NULL, AMK_LAST, 0);
+    }
+    CHECK(g_el_done == 10 && g_el_hash == g_want_hash && !g_el_bad && m->aac_elems == 10 && m->frames == 10,
+          "AAC: ten whole elements handed on intact (%u, bad %u)", g_el_done, g_el_bad);
+    CHECK(g_el_gaps == 1, "AAC: the first element after the start flags the discontinuity (%u)", g_el_gaps);
+    CHECK(g_media_pkts == sbc0, "AAC: nothing reaches the SBC path");
+
+    // Fragmented: three packets, marker on the last, none, and on every packet (the extra ones counted).
+    static const uint16_t cut3[] = { 300, 650, 0 };
+    for (int mk = AMK_NONE; mk <= AMK_ALL; mk++) {
+        uint16_t mis0 = m->aac_mark_mis;
+        done0 = g_el_done;
+        for (int k = 0; k < 4; k++) {
+            n = aac_elem(e, 900, 20 + k, false);
+            want(e, n);
+            aac_send(med, e, n, cut3, mk, 0);
+        }
+        CHECK(g_el_done == done0 + 4 && g_el_hash == g_want_hash && !g_el_bad, "AAC: fragmented, marker mode %d: 4 intact", mk);
+        CHECK(m->aac_mark_mis == mis0 + (mk == AMK_ALL ? 8u : 0u), "AAC: marker mode %d: %u markers on unfinished elements",
+              mk, m->aac_mark_mis - mis0);
+    }
+    // The header itself split: 5 bytes, then the rest; and two elements in one packet.
+    static const uint16_t cut_hdr[] = { 5, 7, 0 };
+    done0 = g_el_done;
+    n = aac_elem(e, 700, 40, false);
+    want(e, n);
+    aac_send(med, e, n, cut_hdr, AMK_NONE, 0);
+    uint16_t n2 = aac_elem(e, 200, 41, false);
+    uint16_t n3 = aac_elem(e2, 150, 42, false);
+    want(e, n2);
+    want(e2, n3);
+    memcpy(e + n2, e2, n3);
+    aac_send(med, e, (uint16_t)(n2 + n3), NULL, AMK_LAST, 0);
+    CHECK(g_el_done == done0 + 3 && g_el_hash == g_want_hash && !g_el_bad, "AAC: split header and two to a packet: intact");
+    // A long element: 1,500 payload bytes, the length in escapes.
+    n = aac_elem(e, 1500, 43, false);
+    want(e, n);
+    aac_send(med, e, n, (const uint16_t[]){ 600, 1200, 0 }, AMK_LAST, 0);
+    CHECK(g_el_done == done0 + 4 && g_el_hash == g_want_hash, "AAC: 1,500 B element across three packets");
+
+    // A drop inside an element: the open one aborted, its remaining packets skipped, the next flagged.
+    uint32_t ab0 = g_el_aborts, gaps0 = g_el_gaps;
+    uint16_t sk0 = m->aac_skipped, he0 = m->aac_hdr_errs;
+    done0 = g_el_done;
+    n = aac_elem(e, 900, 50, false);
+    aac_send(med, e, n, cut3, AMK_LAST, 2u);   // the middle packet lost
+    n = aac_elem(e, 800, 51, false);
+    want(e, n);
+    aac_send(med, e, n, cut3, AMK_LAST, 0);
+    CHECK(g_el_done == done0 + 1 && g_el_hash == g_want_hash && g_el_aborts == ab0 + 1 && g_el_gaps == gaps0 + 1 &&
+          m->aac_skipped == sk0 + 1 && m->aac_hdr_errs == he0 && !g_el_bad,
+          "AAC: middle packet lost: aborted, tail skipped, next intact (aborts %u skipped %u)", g_el_aborts - ab0,
+          m->aac_skipped - sk0);
+    // The first packet lost: the rest of that element cannot start one; skipped, never counted an error.
+    done0 = g_el_done;
+    sk0 = m->aac_skipped;
+    n = aac_elem(e, 900, 52, false);
+    aac_send(med, e, n, cut3, AMK_NONE, 1u);
+    n = aac_elem(e, 500, 53, false);
+    want(e, n);
+    aac_send(med, e, n, NULL, AMK_NONE, 0);
+    CHECK(g_el_done == done0 + 1 && g_el_hash == g_want_hash && m->aac_hdr_errs == he0 && m->aac_skipped >= sk0 + 1 && !g_el_bad,
+          "AAC: first packet lost: the tail skipped (%u), next intact", m->aac_skipped - sk0);
+    // A whole element lost between two: nothing to abort, the next flagged.
+    gaps0 = g_el_gaps;
+    n = aac_elem(e, 500, 54, false);
+    aac_send(med, e, n, NULL, AMK_LAST, 1u);
+    n = aac_elem(e, 500, 55, false);
+    want(e, n);
+    aac_send(med, e, n, NULL, AMK_LAST, 0);
+    CHECK(g_el_hash == g_want_hash && g_el_gaps == gaps0 + 1, "AAC: a lost element: next intact and flagged");
+
+    // Malformed LATM and a StreamMuxConfig of another rate: refused at the header, counted, no element.
+    done0 = g_el_done;
+    he0 = m->aac_hdr_errs;
+    n = aac_elem(e, 500, 60, false);
+    e[1] = 0xFF;   // numSubFrames and programs non-zero: unsupported
+    aac_send(med, e, n, NULL, AMK_LAST, 0);
+    n = aac_elem(e, 500, 61, true);   // 48 kHz StreamMuxConfig on a 44.1 kHz stream
+    aac_send(med, e, n, NULL, AMK_LAST, 0);
+    n = aac_elem(e, 500, 62, false);
+    e[9] = 0;   // payload length 0
+    aac_send(med, e, n, NULL, AMK_LAST, 0);
+    CHECK(g_el_done == done0 && m->aac_hdr_errs == he0 + 3 && !g_el_bad, "AAC: malformed, other configuration, zero length: "
+          "%u header errors, nothing handed on", m->aac_hdr_errs - he0);
+    n = aac_elem(e, 1700, 63, false);   // past BT_AAC_ELEM_MAX
+    aac_send(med, e, 1600, (const uint16_t[]){ 800, 0 }, AMK_NONE, 0);
+    CHECK(g_el_done == done0 && m->aac_hdr_errs == he0 + 4, "AAC: an element over 1,600 B refused");
+    gaps0 = g_el_gaps;
+    n = aac_elem(e, 500, 64, false);
+    want(e, n);
+    aac_send(med, e, n, NULL, AMK_LAST, 0);
+    CHECK(g_el_done == done0 + 1 && g_el_hash == g_want_hash && g_el_gaps == gaps0 + 1, "AAC: next good element flagged and intact");
+    CHECK(m->aac_win_bytes > 0 || m->aac_bps > 0, "AAC: bitrate window counting");
+
+    // Random cuts, markers and losses: whatever arrives whole is exact, nothing is handed on twice or torn.
+    uint32_t rs = 99u, lost = 0;
+    for (int k = 0; k < 2000; k++) {
+        rs = rs * 1103515245u + 12345u;
+        uint16_t len = (uint16_t)(100u + (rs >> 8) % 1450u);
+        n = aac_elem(e, len, 100 + k, false);
+        uint16_t c[1600] = { 0 };   // pieces of 1 to 900 bytes: packets stay inside the media MTU
+        int parts = 0;
+        for (uint32_t at = 0, r = rs;; parts++) {
+            r = r * 1664525u + 1013904223u;
+            at += 1u + (r >> 8) % (n - at > 900u || (r >> 30) ? 900u : n - at);
+            if (at >= n) break;
+            c[parts] = (uint16_t)at;
+        }
+        unsigned drop = (rs >> 28) == 0 ? 1u << ((rs >> 12) % (unsigned)(parts + 1)) : 0u;
+        if (!drop) want(e, n);
+        else lost++;
+        aac_send(med, e, n, c, (int)((rs >> 16) % 3u), drop);
+    }
+    CHECK(g_el_hash == g_want_hash && !g_el_bad, "AAC fuzz: 2000 elements, %u with a lost packet, every whole one exact", lost);
+
+    // useSameStreamMux elements after one with the configuration: taken, bit-aligned as LATM has them.
+    done0 = g_el_done;
+    for (int k = 0; k < 3; k++) {
+        uint8_t raw[700];
+        uint16_t rn = aac_elem(raw, 640, 300 + k, false), o = 0;
+        e[0] = 0;
+        uint32_t acc = 1, nb = 1;   // useSameStreamMux = 1, then the length and payload bytes of raw
+        for (uint16_t i = 9; i < rn; i++) {
+            acc = acc << 8 | raw[i];
+            nb += 8;
+            while (nb >= 8) e[o++] = (uint8_t)(acc >> (nb - 8)), nb -= 8;
+        }
+        if (nb) e[o++] = (uint8_t)(acc << (8 - nb));
+        if (k == 0) {
+            want(raw, rn);
+            aac_send(med, raw, rn, NULL, AMK_LAST, 0);
+        }
+        want(e, o);
+        aac_send(med, e, o, NULL, AMK_LAST, 0);
+    }
+    CHECK(g_el_done == done0 + 4 && g_el_hash == g_want_hash && !g_h.av.smc_all, "AAC: same-mux elements handed on intact");
+
+    // SBC to AAC and back: each stream takes its own path.
+    CHECK(av(sig, 0x09, s2, 1) == 2 && av(sig, 0x08, s2, 1) == 2 && g_h.av.state == BT_AV_IDLE, "AAC: suspend and close");
+    release_med(med);
+    CHECK(av(sig, 0x03, sbc_cfg, 12) == 2 && g_h.av.codec == BT_CODEC_SBC, "AAC to SBC: SEID 1 configured");
+    CHECK(av(sig, 0x06, s1, 1) == 2, "AAC to SBC: open");
+    med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, s1, 1) == 2, "AAC to SBC: start");
+    done0 = g_el_done;
+    sbc0 = g_media_pkts;
+    for (int i = 0; i < 5; i++) {
+        g_now += 20317u;
+        media_packet(med, 7, 679);
+    }
+    CHECK(g_media_pkts == sbc0 + 5 && g_el_done == done0, "AAC to SBC: SBC packets to the SBC path only");
+    CHECK(av(sig, 0x09, s1, 1) == 2 && av(sig, 0x08, s1, 1) == 2, "SBC: suspend and close");
+    release_med(med);
+    CHECK(av_cfg_aac(sig, 0x80, 0x01, 0x04, 0) == 2 && g_h.av.codec == BT_CODEC_AAC && av(sig, 0x06, s2, 1) == 2,
+          "SBC to AAC: SEID 2 configured and open");
+    med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, s2, 1) == 2, "SBC to AAC: start");
+    for (int k = 0; k < 5; k++) {
+        n = aac_elem(e, 640, 200 + k, false);
+        want(e, n);
+        aac_send(med, e, n, cut3, AMK_LAST, 0);
+    }
+    CHECK(g_el_done == done0 + 5 && g_el_hash == g_want_hash && g_media_pkts == sbc0 + 5, "SBC to AAC: AAC elements only");
+    CHECK(av(sig, 0x09, s2, 1) == 2 && av(sig, 0x08, s2, 1) == 2, "AAC: suspend and close");
+    release_med(med);
+    CHECK(av(sig, 0x0A, s2, 1) == 2, "AAC: abort accepted");
+    g_h.ops.media_aac = NULL;
+}
+
+#endif
 
 #ifdef DSPI_AAC_PROBE
 // ---- AAC probe (bench build): the second endpoint measures an AAC stream and never plays it ----
@@ -1674,8 +2009,75 @@ static uint16_t rc_to_discover(unsigned bond) {
     return sig;
 }
 
+#ifdef DSPI_BT_AAC
+// Initiator: AAC preferred, SBC as the fallback; the setting off leaves the SBC search alone.
+static const uint8_t k_aac_caps[12] = { 0x01, 0, 0x07, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00 };
+static void rc_aac_tests(const BtHostOps *ops0) {
+    BtHostOps ops = *ops0;
+    static const uint8_t seps[4] = { 3 << 2, 0x00, 5 << 2, 0x00 };   // 3 an SBC source, 5 an AAC one
+    static const uint8_t want_aac[14] = { 5 << 2, 2 << 2, 0x01, 0, 0x07, 8, 0x00, 0x02, 0x80, 0x01, 0x04, 0x83, 0xE8, 0x00 };
+    static const uint8_t want_sbc[12] = { 3 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53 };
+    for (int c = 0; c < 3; c++) {   // 0 AAC taken, 1 AAC refused (SBC found on the way), 2 the setting off
+        ops.aac_off = c == 2;
+        rc_ready(&ops);
+        uint16_t sig = rc_to_discover(0);
+        phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, seps, 4);
+        EXPECT_AV(BT_INI_CAPS, 0x02);
+        CHECK(g_pdu[2] == 3 << 2, "AAC initiator %d: SEID 3 asked first", c);
+        phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_phone_sbc, 10);
+        if (c < 2) {
+            EXPECT_AV(BT_INI_CAPS, 0x02);
+            CHECK(g_pdu[2] == 5 << 2, "AAC initiator %d: SBC kept in hand, SEID 5 asked without a new Discover", c);
+            phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_aac_caps, 12);
+            EXPECT_AV(BT_INI_SETCONF, 0x03);
+            CHECK(g_pdu_n == 16 && !memcmp(g_pdu + 2, want_aac, 14) && g_h.av.codec == BT_CODEC_AAC,
+                  "AAC initiator %d: Set Configuration MPEG-2 LC 44.1 kHz stereo VBR 256 kbit/s", c);
+            if (c == 0) {
+                phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+                EXPECT_AV(BT_INI_OPEN, 0x06);
+                CHECK(g_pdu[2] == 5 << 2 && g_h.av.codec == BT_CODEC_AAC && g_h.av.latm.sfi == 4, "AAC initiator: open SEID 5");
+                disconnect();
+                continue;
+            }
+            uint8_t er[2] = { 0x07, 0x29 };
+            phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 3, er, 2);
+        }
+        EXPECT_AV(BT_INI_SETCONF, 0x03);
+        CHECK(g_pdu_n == 14 && !memcmp(g_pdu + 2, want_sbc, 12) && g_h.av.codec == BT_CODEC_SBC,
+              "AAC initiator %d: SBC Set Configuration of SEID 3", c);
+        phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+        EXPECT_AV(BT_INI_OPEN, 0x06);
+        CHECK(g_pdu[2] == 3 << 2 && g_h.av.sbc[0] == 0x21, "AAC initiator %d: open SEID 3 on SBC", c);
+        disconnect();
+    }
+    // AAC first and refused before any SBC source was seen: the SBC search starts over from a Discover.
+    ops.aac_off = false;
+    static const uint8_t seps2[4] = { 2 << 2, 0x00, 6 << 2, 0x00 };
+    rc_ready(&ops);
+    uint16_t sig = rc_to_discover(0);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, seps2, 4);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_aac_caps, 12);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    uint8_t er[2] = { 0x07, 0x29 };
+    phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 3, er, 2);
+    EXPECT_AV(BT_INI_DISCOVER, 0x01);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, seps2, 4);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_aac_caps, 12);
+    EXPECT_AV(BT_INI_DISCOVER, 0x01);
+    phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, seps2, 4);
+    EXPECT_AV(BT_INI_CAPS, 0x02);
+    CHECK(g_pdu[2] == 6 << 2, "AAC refused first: SBC search reaches SEID 6");
+    phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_phone_sbc, 10);
+    EXPECT_AV(BT_INI_SETCONF, 0x03);
+    CHECK(g_pdu[2] == 6 << 2 && g_pdu[3] == 1 << 2 && g_h.av.codec == BT_CODEC_SBC, "AAC refused first: SBC on SEID 6");
+    disconnect();
+}
+#endif
+
 static void reconnect_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL AAC_OPS };
     uint16_t conns0, sig;
 
     // 1. The newest bond answers: through Open and the media channel; the phone then starts.
@@ -1687,9 +2089,13 @@ static void reconnect_tests(void) {
     EXPECT_AV(BT_INI_CAPS, 0x02);
     CHECK(g_pdu[2] == 2 << 2, "capabilities of the first free source, SEID 2");
     phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, k_aac, 10);
+#ifdef DSPI_BT_AAC
+    EXPECT_AV(BT_INI_CAPS, 0x02);   // a malformed AAC element: the next listed source, no second Discover
+#else
     EXPECT_AV(BT_INI_DISCOVER, 0x01);   // not SBC: discover again for the next
     phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, k_seps, 8);
     EXPECT_AV(BT_INI_CAPS, 0x02);
+#endif
     CHECK(g_pdu[2] == 6 << 2, "then SEID 6 (the sink at 4 skipped)");
     phone_av_rsp(sig, 3, 0x02, 2, k_phone_sbc, 10);   // a stale label: ignored
     CHECK(!tx(), "an answer with another label is not ours");
@@ -1898,6 +2304,9 @@ static void reconnect_tests(void) {
     CHECK(!tx(), "and does not loop");
     disconnect();
 
+#ifdef DSPI_BT_AAC
+    rc_aac_tests(&ops);
+#endif
     // 10. Back-pressure: a full command queue holds the next page until it drains.
     rc_ready(&ops);
     int filled = 0;
@@ -1940,7 +2349,7 @@ static void retry_page(unsigned bond, uint32_t wait, int line) {
 #define RETRY_PAGE_T(b) retry_page(b, BT_RETRY_TIMEOUT_US, __LINE__)
 
 static void retry_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL AAC_OPS };
 
     // 1. The newest bond refuses with 0x0B: the others still get their single page first, then it is
     // retried every 3 s until the 40 s window is spent (13 pages) and the window ends.
@@ -2162,7 +2571,7 @@ static void retry_tests(void) {
 static uint8_t t_vol_get(void *ctx, uint8_t known);
 static uint8_t t_vol_set(void *ctx, uint8_t v);
 static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fallback takes part
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, t_delay };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, t_delay AAC_OPS };
     uint8_t b[300];
     unsigned phases[16] = { 0 }, gones = 0, returns = 0;
     uint8_t ret = BT_AUTO_NONE, target = 0;
@@ -2491,7 +2900,7 @@ static void pass_through_tests(void) {
 }
 
 static void avrcp_tests(void) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL AAC_OPS };
     avrcp_mapping();
 
     // Not encrypted: pending, and refused (security block) when authentication fails.
@@ -2707,7 +3116,7 @@ static void np_title(const char *s, uint16_t n, uint16_t declared) {   // the ti
 }
 
 static void now_playing_tests(void) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     config_script();
     connect(k_phone);
@@ -2993,7 +3402,7 @@ static void np_play_change(uint8_t ps, int line) {
 #define NP_U BT_NP_UNKNOWN
 
 static void progress_tests(void) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     config_script();
     connect(k_phone);
@@ -3242,7 +3651,7 @@ static void progress_tests(void) {
 // ---- The playback position event (0x05): registered with the others, it replaces the periodic asks ----
 
 static void pos_event_tests(void) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     config_script();
     connect(k_phone);
@@ -3363,7 +3772,7 @@ static void return_tests(void) {
     CHECK(bt_auto_flags(NULL, ret) == BT_NOTE_F_ARMED && bt_auto_flags(NULL, BT_AUTO_NONE) == 0, "the armed flag");
 
     // When the link is gone: the real host through its states.
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(!t_gone(), "host configuring (a controller restart): held");
     config_script();
@@ -3383,7 +3792,7 @@ static void return_tests(void) {
     CHECK(t_gone() && bt_auto_play(&g_h) == 0 && bt_auto_flags(&g_h, 0) == 0, "the phone disconnects: gone");
 
     // A reconnect round, a stale-link retry waiting to page, and the retry window ending.
-    BtHostOps rops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL };
+    BtHostOps rops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL AAC_OPS };
     rc_ready(&rops);
     CHECK(!t_gone(), "paging the newest bond: held");
     conn_complete(k_bonds[0], 0x0B, 0);   // the controller still holds a stale link to it
@@ -3435,7 +3844,7 @@ static uint16_t np_expect(const char *v, uint16_t n, uint8_t cap) {
 
 // Random answers on the fixed labels; every well-formed attribute answer checked against an oracle.
 static void np_fuzz(int rounds) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, t_vol_get, t_vol_set, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     config_script();
     connect(k_phone);
@@ -3571,7 +3980,7 @@ static uint16_t our_avctp_req(uint8_t *ident) {
 }
 
 static void avrcp_reconnect_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, NULL };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, t_vol_get, t_vol_set, NULL AAC_OPS };
     uint8_t ident;
 
     // 1. The phone opens AVCTP itself (Android does, as A2DP acceptor too): the DSPi never opens one.
@@ -3673,7 +4082,7 @@ static void expect_dr(uint8_t seid, uint16_t v, int line) {
 #define EXPECT_DR(seid, v) expect_dr(seid, v, __LINE__)
 
 static void dr_acceptor_tests(void) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, t_delay };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, t_delay AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     config_script();
     connect(k_phone);
@@ -3760,7 +4169,7 @@ static void dr_acceptor_tests(void) {
 }
 
 static void dr_initiator_tests(void) {
-    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, t_delay };
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, t_delay AAC_OPS };
     uint8_t caps[12];
     memcpy(caps, k_phone_sbc, 10);
     caps[10] = 0x08;
@@ -3838,7 +4247,7 @@ static void dr_initiator_tests(void) {
 // An unset device name reads back empty; the controller must still get a non-empty name and EIR.
 static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
-    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL };
+    BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
     for (unsigned i = 0; i < sizeof ops_seq / sizeof ops_seq[0]; i++) {
@@ -3852,7 +4261,7 @@ static void empty_name(void) {
 }
 
 int main(int argc, char **argv) {
-    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL };
+    BtHostOps ops = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(g_h.acl_credits == 3, "ACL credits capped at three");
     config_script();

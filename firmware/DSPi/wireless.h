@@ -92,6 +92,10 @@ const RadioStoreRec *wireless_store(void);
 // 0x200 while a bond from pairing waits for its write.
 uint8_t wireless_bt_set(uint8_t cfg);
 uint16_t wireless_bt_pending(void);
+#ifdef DSPI_BT_AAC
+uint8_t wireless_bt_aac_set(bool on);       // queues the stored AAC endpoint enable (VcResult)
+uint16_t wireless_bt_aac_pending(void);     // 0x100 | enable while that write is queued
+#endif
 uint8_t wireless_bt_bond_queue(void);   // the stored record in flash, NULL when none
 uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
 uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);

@@ -33,6 +33,11 @@ done
 for d in "" -DDSPI_RADIO_BENCH; do   # the AAC probe bench build (bluetooth_aac_plan.md section 7)
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_AAC_PROBE -c "$RADIO/bt_avdtp.c" -o "$WORK/bt_avdtp.aac.o"
 done
+for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350)
+    for f in bt_avdtp.c bt_host.c bt_l2cap.c bt_play.c; do
+        cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_BT_AAC -c "$RADIO/$f" -o "$WORK/${f%.c}.btaac.o"
+    done
+done
 printf '#include "bt_auto.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
 echo "ok"
 
@@ -71,9 +76,17 @@ echo "== bt_host_test, AAC probe build (a second, AAC endpoint; the whole suite 
 cc "${CFLAGS[@]}" -DDSPI_AAC_PROBE -o "$WORK/bt_host_test_aac" "$HERE/bt_host_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
 "$WORK/bt_host_test_aac" 20000 || status=1
 
+echo "== bt_host_test, AAC sink build (DSPI_BT_AAC: the whole suite, then negotiation and LATM element assembly)"
+cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_host_test_btaac" "$HERE/bt_host_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" \
+    "$RADIO/aac_dec.c" "$HERE/fake_radio.c"
+"$WORK/bt_host_test_btaac" 20000 || status=1
+
 echo "== bt_notify_test (Bluetooth notify events through notify.c)"
 cc "${CFLAGS[@]}" -DDSPI_RADIO=1 -I"$HERE/stubs" -I"$ROOT/firmware/DSPi" -o "$WORK/bt_notify_test" "$HERE/bt_notify_test.c" "$ROOT/firmware/DSPi/notify.c"
 "$WORK/bt_notify_test" || status=1
+echo "== bt_notify_test, AAC sink build (the AAC setting event as well)"
+cc "${CFLAGS[@]}" -DDSPI_RADIO=1 -DDSPI_BT_AAC -I"$HERE/stubs" -I"$ROOT/firmware/DSPi" -o "$WORK/bt_notify_test_btaac" "$HERE/bt_notify_test.c" "$ROOT/firmware/DSPi/notify.c"
+"$WORK/bt_notify_test_btaac" || status=1
 
 echo "== cs_text_test (display text fold, track lines and scroll; fold and join fuzz: 200000 each)"
 cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$ROOT/firmware/DSPi/control_surfaces_text.c" -o "$WORK/control_surfaces_text.o"
@@ -89,7 +102,20 @@ cc "${CFLAGS[@]}" -Wno-unused-function -DDSPI_RADIO=1 -I"$HERE/disp_stubs" -I"$W
 
 echo "== bt_play_test (playout against simulated phones; ring fuzz: 200000 operations)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_play_test" "$HERE/bt_play_test.c" "$RADIO/sbc_dec.c" -lm
-"$WORK/bt_play_test" 200000 || status=1
+"$WORK/bt_play_test" 200000 | tee "$WORK/bt_play_test.log" || status=1
+[ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+echo "== bt_play_test, AAC sink build: SBC playout must print exactly the same, line for line"
+size=$(sed -n 's/^BtPlay \([0-9]*\) bytes.*/\1/p' "$WORK/bt_play_test.log")
+cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DBTP_SIZE="$size" -o "$WORK/bt_play_test_btaac" "$HERE/bt_play_test.c" \
+    "$RADIO/sbc_dec.c" "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
+"$WORK/bt_play_test_btaac" 200000 > "$WORK/bt_play_test_btaac.log" || status=1
+if cmp -s "$WORK/bt_play_test.log" "$WORK/bt_play_test_btaac.log"; then echo "identical ($(wc -l < "$WORK/bt_play_test.log") lines)"
+else echo "FAIL: SBC playout differs in the AAC build"; diff "$WORK/bt_play_test.log" "$WORK/bt_play_test_btaac.log" | head; status=1; fi
+
+echo "== bt_play_aac_test (AAC playout with the decoder on Apple's vectors, checked against their .sum)"
+cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_play_aac_test" "$HERE/bt_play_aac_test.c" "$RADIO/sbc_dec.c" \
+    "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
+"$WORK/bt_play_aac_test" "$ROOT/tools/aac_test/vectors" || status=1
 
 echo "== ap_crypto_test (vectors from $(command -v openssl), key $(basename "$KEY"))"
 python3 -I "$ROOT/tools/airplay_key/gen_key_header.py" "$KEY" "$WORK/airplay_key.h"

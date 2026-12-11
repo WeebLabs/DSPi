@@ -35,7 +35,8 @@ typedef struct {
     uint16_t  ctrl_port;     // UDP control port, 0 = CTRL_WIRE_PORT_DEFAULT (Phase 4)
     uint8_t   airplay;       // 1: the AirPlay receiver is on (stage 4); older records read 0
     uint8_t   bt_cfg;        // Bluetooth audio: bt_audio.h BT_CFG_* bits; older records read 0 (off)
-    uint8_t   reserved[40];
+    uint8_t   bt_aac_off;    // 1: the Bluetooth AAC endpoint is hidden (RADIO.BT_AAC_CONFIG); older records read 0 (on)
+    uint8_t   reserved[39];
 } RadioStoreRec;
 
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");

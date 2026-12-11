@@ -10,6 +10,9 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#ifdef DSPI_BT_AAC
+#include "aac_dec.h"
+#endif
 
 #define BT_ACL_HDR          4u
 #define BT_L2_HDR           4u
@@ -35,6 +38,14 @@ enum { BT_HE_NONE = 0, BT_HE_CMD, BT_HE_KEY_SIZE, BT_HE_SECURITY, BT_HE_PAIRING,
        BT_HE_AVDTP, BT_HE_PAGE, BT_HE_AVRCP };
 // AVDTP stream states (RADIO.BT_AUDIO_STATUS). Append only.
 enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
+#ifdef DSPI_BT_AAC
+// AAC endpoint, SEID 2 (current_architecture.md "Bluetooth AAC stream"). Codec values reach hosts: append only.
+enum { BT_CODEC_SBC = 0, BT_CODEC_AAC = 1 };
+enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4 };   // BtHostOps.media_aac flags
+#define BT_AAC_HDR          24u      // element header bytes gathered before its size is known
+#define BT_AAC_ELEM_MAX     1600u    // larger elements are refused (Apple VBR peaks at 1,386 B)
+#define BT_AAC_MAX_BITRATE  256000u
+#endif
 // Scan enable bits, as Write_Scan_Enable takes them.
 #define BT_SCAN_INQUIRY     0x01u    // discoverable
 #define BT_SCAN_PAGE        0x02u    // connectable
@@ -57,6 +68,11 @@ typedef struct {
     uint8_t (*vol_set)(void *ctx, uint8_t v);
     // Sink delay, arrival to output, in 0.1 ms (AVDTP delay reporting). NULL: delay reporting is not offered.
     uint16_t (*delay_get)(void *ctx);
+#ifdef DSPI_BT_AAC
+    // Each piece of an AAC stream's LATM elements, in order: BT_AAC_BEGIN starts one of need bytes.
+    void (*media_aac)(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags);
+    bool aac_off;                     // the AAC endpoint is hidden (RADIO.BT_AAC_CONFIG)
+#endif
 } BtHostOps;
 
 typedef struct {
@@ -88,6 +104,11 @@ typedef struct {
     uint8_t  resyncs;                            // sequence restarts taken inside a stream (saturates)
     uint16_t rtp_q8;                             // RTP ticks per audio sample, Q8, last in-order pair
     uint16_t seq_drops;                          // packets the sequence check discarded (old, or a jump on probation)
+#ifdef DSPI_BT_AAC
+    uint32_t aac_elems, aac_hdr_errs;            // elements started; headers refused (malformed, other config, too long)
+    uint32_t aac_skipped, aac_mark_mis;          // packets dropped as a lost element's rest; markers on an unfinished one
+    uint32_t aac_win_bytes, aac_win_t, aac_bps;  // payload bytes this second, its start, the last second's mean bit/s
+#endif
 } BtMediaStats;
 
 // AVRCP Target (current_architecture.md "AVRCP absolute volume"). One AVCTP channel.
@@ -164,6 +185,24 @@ typedef struct {
     uint8_t  dr;             // BT_DR_*: delay reporting on this stream configuration
     uint8_t  dr_at;          // last report or look at the delay, in 2^20 us units (wraps; only spacing is read)
     uint16_t dr_sent;        // that report's delay, 0.1 ms
+#ifdef DSPI_BT_AAC
+    uint8_t  codec;          // BT_CODEC_* once configured
+    uint8_t  aac[6];         // configured AAC information element
+    uint8_t  pass;           // initiator: 0 looks for an AAC source, 1 for SBC
+    uint8_t  srcs[8];        // initiator pass 0: the sources the Discover listed, bit n = SEID n
+    uint8_t  sbc_at;         // initiator pass 0: first source whose SBC suits us (| 0x80: it offered delay reporting), 0 none
+    // AAC element reassembly: the size comes from the LATM header, never from markers or RTP time.
+    uint8_t  hdr[BT_AAC_HDR];   // an element's start while its header spans packets
+    uint8_t  hn;             // header bytes held
+    bool     gap;            // flag the next element as following a discontinuity
+    bool     skip;           // packets with RTP time ts_skip belong to an element already dropped
+    bool     resync;         // after a loss: the next start may be a lost element's rest, so a refusal is a skip
+    bool     smc_all;        // every element so far carried its StreamMuxConfig: after a loss, only such a start is believed
+    uint16_t need, have;     // the element being passed on: its bytes, and those passed
+    uint16_t tl;             // packets lost since the last element start, for the lateness line
+    uint32_t ts_cur, ts_skip;   // RTP time of the open element (a frame's packets share it), of the skipped one
+    AacLatm  latm;           // the stream's in-band StreamMuxConfig, as last parsed
+#endif
 } BtAvdtp;
 #ifdef DSPI_AAC_PROBE
 // Phase 0 capture of an AAC stream that is measured and never played (bluetooth_aac_plan.md section 7).

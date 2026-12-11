@@ -76,6 +76,14 @@ void bt_audio_prefill_end(void);     // prefilled, outputs not yet started: the 
 void bt_audio_flash_restart(void);   // a flash write is next: the playout starts again after it
 void bt_audio_servo(void);           // each pass while playing; ticks on INPUT_SERVO_TICK_US
 
+#ifdef DSPI_BT_AAC
+// RADIO.BT_AAC_CONFIG as stored (radio record bt_aac_off), at init and after each settings write.
+void bt_audio_aac_config(bool on);
+bool bt_audio_aac_on(void);
+#define BT_AAC_STATUS_LEN 48u
+void bt_audio_aac_status(uint8_t out[BT_AAC_STATUS_LEN]);   // RADIO.BT_AAC_STATUS, layout in pages/radio.def
+#endif
+
 #ifdef DSPI_RADIO_BENCH
 // DIAG.BT_INJECT: stored tone frames played as a phone would send them.
 int bt_audio_inject_set(uint8_t mode, int16_t ppm, uint8_t jitter_ms, uint16_t stall_ms);

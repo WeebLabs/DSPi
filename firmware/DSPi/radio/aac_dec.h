@@ -123,12 +123,16 @@ typedef struct {
     uint8_t chans;        // 1 or 2
     uint8_t have;         // a StreamMuxConfig was accepted (useSameStreamMux needs one)
     uint8_t version;      // its audioMuxVersion
+    uint16_t other;       // its otherDataLenBits, saturated at 0xFFFF
 } AacLatm;
 
 void aac_latm_init(AacLatm *l, uint8_t sfi, uint8_t chans);
 // Parses one AudioMuxElement(1) from b, which spans the record. On success b sits at the AAC
 // payload, bounded to it, and the payload length in bytes is returned. Else an AAC_E_* value.
 int aac_latm_parse(AacLatm *l, AacBits *b);
+// Bytes of the whole element whose start b holds (header, payload, otherData, byte alignment),
+// read from the header alone. AAC_E_SHORT while b ends inside the header; else as aac_latm_parse().
+int aac_latm_size(AacLatm *l, AacBits *b);
 
 typedef struct {
     uint16_t start, end;  // coefficient range, window offset included

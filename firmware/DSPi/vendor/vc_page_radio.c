@@ -448,6 +448,29 @@ static VcResult radio_bt_now_playing_get(VcCtx *c) {
     return VC_OK;
 }
 
+#ifdef DSPI_BT_AAC
+static VcResult radio_bt_aac_status_get(VcCtx *c) {
+    if (!wireless_present()) return VC_OK;
+    bt_audio_aac_status(c->out);
+    return VC_OK;
+}
+
+static VcResult radio_bt_aac_config_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    uint16_t q = wireless_bt_aac_pending();
+    vc_out_u8(c, 0, r && r->bt_aac_off ? 0u : 1u);
+    vc_out_u8(c, 1, q ? 1u : 0u);
+    vc_out_u8(c, 2, (uint8_t)q);
+    return VC_OK;
+}
+
+static VcResult radio_bt_aac_config_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    if (c->in[0] > 1) return VC_ERR_VALUE;
+    return (VcResult)wireless_bt_aac_set(c->in[0] != 0);
+}
+#endif
+
 static VcResult radio_bt_remote_set(VcCtx *c) {
     RADIO_SET_NEEDS_RADIO();
     if (c->in[0] == 0 || c->in[0] > 6) return VC_ERR_VALUE;

@@ -120,6 +120,11 @@
 // v2 Bluetooth now playing text changed: GET RADIO.BT_NOW_PLAYING (radio builds). Coalesced.
 // Packet (8 bytes): [ver=2, evt=0x14, flags=0, seq, text change count, 0, 0, 0]
 #define NOTIFY_EVT_BT_NOW_PLAYING    0x14
+#ifdef DSPI_BT_AAC
+// v2 Bluetooth AAC setting or the configured codec changed (DSPI_BT_AAC builds). Coalesced.  Packet (8 bytes):
+// [ver=2, evt=0x15, flags=0, seq, AAC endpoint on, codec (0 SBC, 1 AAC, 0xFF none configured), 0, 0]
+#define NOTIFY_EVT_BT_AAC            0x15
+#endif
 #endif
 
 // v2 protocol version byte (first byte of every v2 packet)
@@ -233,6 +238,9 @@ void notify_push_radio(uint8_t subsystem, uint8_t state, uint8_t reason);
 // Bluetooth state and now playing (NOTIFY_EVT_BT_*), each refreshing a queued unsent entry. Main loop only.
 void notify_push_bt_state(uint8_t link, uint8_t play, uint8_t moved, uint8_t ret);
 void notify_push_bt_now_playing(uint8_t text_seq);
+#ifdef DSPI_BT_AAC
+void notify_push_bt_aac(bool on, uint8_t codec);   // NOTIFY_EVT_BT_AAC; main loop only
+#endif
 #endif
 
 // ---------------------------------------------------------------------------

@@ -83,15 +83,16 @@ static int parse_smc(AacLatm *l, AacBits *b)
     if (aac_bits_get(b, 3))              // frameLengthType: only 0, a variable payload length
         return AAC_E_UNSUPPORTED;
     aac_bits_get(b, 8);                  // latmBufferFullness
+    uint32_t other = 0;
     if (aac_bits_get(b, 1)) {            // otherDataPresent: the bits follow the payload
         if (version) {
-            latm_value(b);
+            other = latm_value(b);
         } else {
             unsigned esc;
             do {
                 esc = aac_bits_get(b, 1);
-                aac_bits_get(b, 8);
-            } while (esc && b->avail >= 0);
+                other = (other << 8) + aac_bits_get(b, 8);
+            } while (esc && b->avail >= 0 && other < 0x10000u);
         }
     }
     if (aac_bits_get(b, 1))              // crcCheckPresent
@@ -99,6 +100,7 @@ static int parse_smc(AacLatm *l, AacBits *b)
     if (b->avail < 0)
         return AAC_E_SHORT;
     l->version = (uint8_t)version;
+    l->other = (uint16_t)(other < 0xFFFFu ? other : 0xFFFFu);
     return 0;
 }
 
@@ -108,6 +110,7 @@ void aac_latm_init(AacLatm *l, uint8_t sfi, uint8_t chans)
     l->chans = chans;
     l->have = 0;
     l->version = 0;
+    l->other = 0;
 }
 
 AAC_RAM(latm_parse) int aac_latm_parse(AacLatm *l, AacBits *b)
@@ -133,4 +136,33 @@ AAC_RAM(latm_parse) int aac_latm_parse(AacLatm *l, AacBits *b)
         return AAC_E_SHORT;
     b->avail = (int32_t)(len * 8u);
     return (int)len;
+}
+
+// Flash: once per element, on the Bluetooth host's receive path. Same reads as aac_latm_parse().
+int aac_latm_size(AacLatm *l, AacBits *b)
+{
+    int r = 0;
+    if (b->avail < 0)
+        return AAC_E_SHORT;
+    if (!aac_bits_get(b, 1)) {
+        r = parse_smc(l, b);
+        l->have = r == 0;
+    } else if (!l->have) {
+        r = AAC_E_CONFIG;
+    }
+    uint32_t len = 0, tmp;
+    while (r == 0) {
+        tmp = aac_bits_get(b, 8);
+        len += tmp;
+        if (tmp != 255 || b->avail < 0)
+            break;
+    }
+    if (b->avail < 0)                    // zeros past the end decide nothing: more bytes are needed
+        return AAC_E_SHORT;
+    if (r < 0)
+        return r;
+    if (len == 0)
+        return AAC_E_SYNTAX;
+    uint32_t bits = (uint32_t)b->used + len * 8u + l->other;
+    return (int)((bits + 7u) / 8u);
 }

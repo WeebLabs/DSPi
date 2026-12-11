@@ -406,6 +406,28 @@ if (DSPI_AAC_BENCH)
     target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+# DSPI_BT_AAC (RP2350 radio builds): AAC-LC as a second Bluetooth codec, the stream layer of
+# bluetooth_aac_plan.md Phase 4 (current_architecture.md "Bluetooth AAC stream"). Off: images unchanged.
+option(DSPI_BT_AAC "Build the Bluetooth AAC sink endpoint and playout; RP2350 radio builds" OFF)
+if (DSPI_BT_AAC)
+    if (PICO_PLATFORM STREQUAL "rp2040" OR NOT DSPI_RADIO)
+        message(FATAL_ERROR "DSPI_BT_AAC needs DSPI_RADIO on RP2350")
+    endif()
+    if (DSPI_AAC_PROBE)
+        message(FATAL_ERROR "DSPI_BT_AAC and DSPI_AAC_PROBE both own AVDTP SEID 2")
+    endif()
+    if (NOT DSPI_AAC_BENCH)
+        set(DSPI_AAC_OPT "-Os" CACHE STRING "Optimisation level for the AAC decoder sources")
+        target_sources(DSPi PRIVATE radio/aac_dec.c radio/aac_latm.c radio/aac_dec_m33.S)
+        set_source_files_properties(radio/aac_dec.c radio/aac_latm.c PROPERTIES COMPILE_FLAGS "${DSPI_AAC_OPT} -ffp-contract=off")
+    endif()
+    target_compile_definitions(DSPi PRIVATE DSPI_BT_AAC=1)
+endif()
+# codec_dec's owner tag (codec_owner.h): any build where AAC may borrow the AC-3 and DTS state.
+if (DSPI_AAC_BENCH OR DSPI_BT_AAC)
+    target_compile_definitions(DSPi PRIVATE DSPI_CODEC_OWNER=1)
+endif()
+
 # DTS core decoding (RP2350 only): the ported libdca decoder (dts/), same
 # flags as the AC-3 decoder so the device matches tools/dts_test bit for bit.
 # DSPI_DTS_RAM_HOT: 0 flash only, 1 kernels in RAM (bit reader, Huffman,

@@ -10,6 +10,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "sbc_dec.h"
+#ifdef DSPI_BT_AAC
+#include "aac_dec.h"
+#endif
 
 #define BT_PLAY_FRAME_MAX 224u   // dual channel, 8 subbands, 16 blocks, bitpool 53 (our caps)
 #define BT_PLAY_STG       128u   // PCM stage, stereo frames; a power of two
@@ -17,6 +20,33 @@
 #define BT_PLAY_DEPTH_MS  200u   // playout depth ceiling (lateness absorbed); smaller rings use what they hold
 #define BT_PLAY_TOP_ROOM  2u     // frames of ring kept free above the level a trim leaves
 #define BT_PLAY_TRIM_MAX  300    // ppm either way
+
+#ifdef DSPI_BT_AAC
+// AAC streams (current_architecture.md "Bluetooth AAC stream"): a 512-sample stage, records of whole
+// LATM AudioMuxElements decoded in place, and the decoder overlaid on the SBC state (bt_audio.c layout).
+#define BT_PLAY_AAC_STG   512u
+#define BT_PLAY_AAC_MAX   1600u   // largest element taken; Apple VBR peaks measured at 1,386 B
+#define BT_PLAY_AAC_RUN   64u     // stereo samples per output step, as Phase 3 timed them
+enum { BT_PLAY_AAC_BEGIN = 1, BT_PLAY_AAC_GAP = 2, BT_PLAY_AAC_ABORT = 4 };   // bt_play_push_aac() flags
+enum { BT_AAC_PH_IDLE = 0, BT_AAC_PH_STEP, BT_AAC_PH_OUT };
+typedef struct {
+    AacDec  *dec;
+    int16_t (*stg)[2];               // BT_PLAY_AAC_STG stereo samples
+    AacLatm  latm;
+    const uint8_t *tsrc;             // tables still to copy: tlen bytes from tsrc to tdst, tdone so far
+    uint8_t *tdst;
+    uint32_t tlen, tdone;
+    uint16_t left;                   // samples of the current frame not yet staged, silence for a failed frame included
+    uint16_t sil;                    // of those, silence standing in for a frame that failed
+    uint16_t rec_n;                  // length of the record at head while its steps run
+    uint16_t open_at, open_n, open_have;   // the record being received: header offset, length, bytes in
+    uint16_t open_tail, open_used;   // tail before it, and what it added to used (wrap waste included)
+    uint8_t  phase;                  // BT_AAC_PH_*
+    bool     open, disc;             // disc: a gap goes in front of the next record
+    uint16_t nom;                    // nominal element bytes at the negotiated bitrate
+    uint32_t gaps, open_drops;       // discontinuities decoded across; elements dropped for want of ring
+} BtAac;
+#endif
 
 // Playout states. Values reach hosts (RADIO.BT_AUDIO_STATUS): append only.
 enum { BT_PLAY_IDLE = 0, BT_PLAY_FILL, BT_PLAY_RUN, BT_PLAY_UNDER, BT_PLAY_REFILL };
@@ -47,11 +77,15 @@ typedef struct {
     // Frame ring: records of a 2-byte length then the frame; length 0 or under 2 bytes left wraps.
     uint8_t *ring;
     uint16_t cap, head, tail, used, frames;
+#ifndef DSPI_BT_AAC
     // Decode: the frame being decoded is copied out so the ring can drop anything at any time.
     uint8_t  cur[BT_PLAY_FRAME_MAX];
     bool     cur_busy;
     SbcDec   dec;
     int16_t  stg[BT_PLAY_STG][2];
+#else
+    bool     cur_busy;
+#endif
     uint16_t srd, swr;                // stage read and write counts (wrapping)
     int32_t  debt;                    // silence played that queued frames still owe; below 0, audio cut at an underrun
     uint32_t skip;                    // decoded samples to discard (the part of the debt under a frame)
@@ -62,7 +96,26 @@ typedef struct {
     bool     win_any;
     float    fill_ms, ref_ms, integ, ppm;
     BtPlayStats st;
+#ifdef DSPI_BT_AAC
+    int16_t  (*sp)[2];                // the stage: stg, or the AAC stream's
+    uint16_t smask;                   // its length less one
+    BtAac    *aac;                    // NULL: SBC
+    // SBC state last, so an AAC stream overlays it (bt_audio.c arena layout).
+    uint8_t  cur[BT_PLAY_FRAME_MAX];
+    SbcDec   dec;
+    int16_t  stg[BT_PLAY_STG][2];
+#endif
 } BtPlay;
+
+#ifdef DSPI_BT_AAC
+#define BT_STG_N(p)      ((uint32_t)(p)->smask + 1u)
+#define BT_STG_ROW(p, j) ((p)->sp[j])
+#define BT_STG(p, i)     ((p)->sp[(uint16_t)(i) & (p)->smask])
+#else
+#define BT_STG_N(p)      BT_PLAY_STG
+#define BT_STG_ROW(p, j) ((p)->stg[j])
+#define BT_STG(p, i)     ((p)->stg[(uint16_t)(i) & (BT_PLAY_STG - 1u)])
+#endif
 
 #ifdef DSPI_RADIO_BENCH
 // Bench headroom meter: the fill with every overflow drop and cut added back, against top, so it is
@@ -99,6 +152,17 @@ void bt_play_stop(BtPlay *p);     // now, nothing more plays
 void bt_play_forget_trim(BtPlay *p);
 // cnt frames of flen bytes each, as one media packet carried them.
 void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint32_t now_us);
+#ifdef DSPI_BT_AAC
+// An AAC stream's state over the caller's memory: decoder, stage, and tables copied in steps from src to
+// dst before the first frame. bitrate 0 means unknown (taken as 256 kbit/s for the levels).
+void bt_aac_setup(BtAac *a, AacDec *d, int16_t (*stg)[2], AacTables *dst, const AacTables *src, uint8_t sfi,
+                  uint8_t chans, uint32_t bitrate);
+// The codec of the next bt_play_start(): a for AAC, NULL for SBC, each on its own ring of len bytes.
+void bt_play_codec(BtPlay *p, BtAac *a, uint8_t *ring, uint32_t len);
+// A piece of an LATM AudioMuxElement, as the host reassembles them: BEGIN opens a record of need bytes
+// (GAP: a discontinuity before it), later pieces fill it, and it queues once whole. ABORT drops an open one.
+void bt_play_push_aac(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags, uint32_t now_us);
+#endif
 // One decode step: a frame's header and allocation, or one block into the stage. False when there
 // is nothing to decode or no room; a step that resumes after an underrun does that first.
 bool bt_play_decode_step(BtPlay *p);
@@ -140,8 +204,24 @@ static inline bool bt_play_ready(const BtPlay *p) {
     return p->state != BT_PLAY_IDLE && (p->state != BT_PLAY_FILL || (p->depth && bt_play_fill_samples(p) >= p->depth));
 }
 static inline uint16_t bt_play_stage_count(const BtPlay *p) { return (uint16_t)(p->swr - p->srd); }
+// Stage room a decode slice is judged by; an AAC frame still in its steps needs none.
+static inline uint32_t bt_play_room(const BtPlay *p) {
+#ifdef DSPI_BT_AAC
+    if (p->aac && p->aac->phase != BT_AAC_PH_OUT) return BT_STG_N(p);
+#endif
+    return BT_STG_N(p) - bt_play_stage_count(p);
+}
 // A decode step has work: a playing (or about to play) stream, a frame to decode, a block of room.
+// AAC: table copy first, then frames as soon as they queue (a frame's steps need no room, its output does).
 static inline bool bt_play_wants_decode(const BtPlay *p) {
+#ifdef DSPI_BT_AAC
+    if (p->aac) {
+        const BtAac *a = p->aac;
+        if (p->state == BT_PLAY_IDLE) return false;
+        if (a->tdone < a->tlen) return true;
+        return p->cur_busy ? a->phase != BT_AAC_PH_OUT || bt_play_stage_count(p) <= p->smask : p->frames != 0;
+    }
+#endif
     return p->state != BT_PLAY_IDLE && (p->cur_busy || p->frames) && BT_PLAY_STG - bt_play_stage_count(p) >= SBC_MAX_SB &&
            (p->state != BT_PLAY_FILL || bt_play_ready(p));
 }
@@ -157,9 +237,9 @@ static inline int32_t bt_play_q28(int32_t s, int32_t g) {
 // in at most two runs (the stage is a ring). Returns the peak magnitude, folded as the delivery's meter does.
 #define BT_PLAY_COPY(name, T, G, CONV)                                                                     \
     static inline int32_t name(const BtPlay *p, int32_t rd, uint32_t n, T *dl, T *dr, G gl, G gr, int32_t pk) { \
-        for (uint32_t i = 0, j = (uint32_t)rd & (BT_PLAY_STG - 1u); i < n; j = 0) {                       \
-            uint32_t e = n - i < BT_PLAY_STG - j ? n : i + BT_PLAY_STG - j;                               \
-            for (const int16_t *x = p->stg[j]; i < e; i++, x += 2) {                                      \
+        for (uint32_t i = 0, j = (uint32_t)rd & (BT_STG_N(p) - 1u); i < n; j = 0) {                       \
+            uint32_t e = n - i < BT_STG_N(p) - j ? n : i + BT_STG_N(p) - j;                               \
+            for (const int16_t *x = BT_STG_ROW(p, j); i < e; i++, x += 2) {                               \
                 int32_t a = x[0], b = x[1], pa = a < 0 ? -(a + 1) : a, pb = b < 0 ? -(b + 1) : b;         \
                 if (pa > pk) pk = pa;                                                                     \
                 if (pb > pk) pk = pb;                                                                     \

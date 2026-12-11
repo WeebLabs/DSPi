@@ -125,7 +125,7 @@ volatile uint8_t spdif_decode_cpu_pct = 0;
 static bool decode_floor_want = false;   // decode_floor.h; the main loop applies it
 #endif
 
-#if PICO_RP2350 && defined(DSPI_AAC_BENCH)
+#if PICO_RP2350 && defined(DSPI_CODEC_OWNER)
 // codec_dec's user (codec_owner.h). S/PDIF holds it from its first decode until the receiver stops.
 static uint8_t codec_dec_tag = CODEC_OWNER_NONE;
 _Static_assert(CODEC_OWNER_AC3 == CODEC_AC3 && CODEC_OWNER_DTS == CODEC_DTS, "owner tags pass codec ids through");
@@ -209,7 +209,7 @@ void spdif_input_bitstream_service(void) {
     if (decoding) {
         // Most passes find nothing due: those skip the call and add nothing to the meter.
         uint32_t end = now;
-#if defined(DSPI_AAC_BENCH)
+#if defined(DSPI_CODEC_OWNER)
         codec_dec_claim(codec_stream.live);   // live is CODEC_AC3 or CODEC_DTS while decoding
 #endif
         if (!codec_stream_idle(&codec_stream)) {
@@ -409,7 +409,7 @@ static void spdif_input_halt(void) {
     // suspended, so clear any reported mute here.
     bs_reset();
     spdif_input_bitstream_service();
-#if PICO_RP2350 && defined(DSPI_AAC_BENCH)
+#if PICO_RP2350 && defined(DSPI_CODEC_OWNER)
     codec_dec_release(CODEC_OWNER_AC3);
     codec_dec_release(CODEC_OWNER_DTS);
 #endif
@@ -790,7 +790,7 @@ void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {
 #if PICO_RP2350
     // The decoder union holds whichever codec ran last; none after a reset.
     out->decode_cpu_pct = spdif_decode_cpu_pct;
-#if defined(DSPI_AAC_BENCH)
+#if defined(DSPI_CODEC_OWNER)
     switch (codec_dec_tag == CODEC_OWNER_AAC ? CODEC_NONE : codec_stream_codec(&codec_stream)) {
 #else
     switch (codec_stream_codec(&codec_stream)) {

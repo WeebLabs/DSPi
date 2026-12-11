@@ -74,9 +74,37 @@ bool bt_play_init(BtPlay *p, uint8_t *ring, uint32_t len) {
     memset(p, 0, sizeof *p);
     p->ring = ring;
     p->cap = (uint16_t)(len > 0xFFF0u ? 0xFFF0u : len);
+#ifdef DSPI_BT_AAC
+    p->sp = p->stg;
+    p->smask = BT_PLAY_STG - 1u;
+#endif
     return true;
 }
 
+#ifdef DSPI_BT_AAC
+static void aac_ring_gone(BtPlay *p);
+static void aac_frame_drop(BtPlay *p);
+
+static void ring_clear(BtPlay *p) {
+    p->head = p->tail = p->used = p->frames = 0;
+    if (p->aac) aac_ring_gone(p);
+}
+
+// An AAC record still being received, or decoded in place, keeps the ring from resetting.
+static inline bool ring_held(const BtPlay *p) { return p->aac && (p->aac->open || p->aac->phase == BT_AAC_PH_STEP); }
+
+static void stage_clear(BtPlay *p) {
+    p->srd = p->swr = 0;
+    p->fade_in = BT_PLAY_FADE;
+    p->fade_pos = 0;
+    if (p->aac) {
+        aac_frame_drop(p);
+    } else {
+        p->cur_busy = false;
+        sbc_dec_reset(&p->dec);
+    }
+}
+#else
 static void ring_clear(BtPlay *p) { p->head = p->tail = p->used = p->frames = 0; }
 
 // The synthesis history goes too: frames after a gap would otherwise splice onto stale filter state.
@@ -87,6 +115,7 @@ static void stage_clear(BtPlay *p) {
     p->fade_pos = 0;
     sbc_dec_reset(&p->dec);
 }
+#endif
 
 uint16_t bt_play_capacity_frames(const BtPlay *p, uint16_t flen) {
     uint32_t c = p->cap / (flen + 2u);
@@ -95,7 +124,11 @@ uint16_t bt_play_capacity_frames(const BtPlay *p, uint16_t flen) {
 
 // Inlined so the RAM-resident take and pullable read it without a call into flash.
 static inline __attribute__((always_inline)) uint32_t fill_smp(const BtPlay *p) {
+#ifdef DSPI_BT_AAC
+    uint32_t cur = !p->cur_busy ? 0u : p->aac ? p->aac->left : (uint32_t)(p->dec.h.blocks - p->dec.block) * p->sub;
+#else
     uint32_t cur = p->cur_busy ? (uint32_t)(p->dec.h.blocks - p->dec.block) * p->sub : 0u;
+#endif
     return (uint32_t)p->frames * p->spf + bt_play_stage_count(p) + cur;
 }
 
@@ -138,6 +171,12 @@ void bt_play_forget_trim(BtPlay *p) { p->integ = p->ppm = 0.0f; }
 
 // ---- frame ring ----
 
+#ifdef DSPI_BT_AAC
+#define RING_INLINE inline __attribute__((always_inline))   // AAC's callers would otherwise pull them out of the RAM decode step
+#else
+#define RING_INLINE
+#endif
+
 static bool ring_put(BtPlay *p, const uint8_t *f, uint16_t n) {
     uint16_t need = (uint16_t)(n + 2u);
     if (!p->used) p->head = p->tail = 0;
@@ -163,11 +202,14 @@ static bool ring_put(BtPlay *p, const uint8_t *f, uint16_t n) {
 }
 
 // The oldest record, or NULL. ring_pop() releases it.
-static const uint8_t *ring_peek(BtPlay *p, uint16_t *n) {
+static RING_INLINE const uint8_t *ring_peek(BtPlay *p, uint16_t *n) {
     if (!p->frames) return NULL;
     for (int i = 0; i < 2; i++) {
         uint16_t left = (uint16_t)(p->cap - p->head);
         uint16_t len = left >= 2u ? (uint16_t)(p->ring[p->head] | p->ring[p->head + 1u] << 8) : 0u;
+#ifdef DSPI_BT_AAC
+        len &= 0x7FFFu;   // AAC: the top bit flags a gap before the record
+#endif
         if (len) {
             *n = len;
             return p->ring + p->head + 2u;
@@ -178,15 +220,26 @@ static const uint8_t *ring_peek(BtPlay *p, uint16_t *n) {
     return NULL;   // unreachable while the ring is consistent
 }
 
-static void ring_pop(BtPlay *p, uint16_t n) {
+static RING_INLINE void ring_pop(BtPlay *p, uint16_t n) {
     p->head = (uint16_t)(p->head + n + 2u);
     if (p->head == p->cap) p->head = 0;
     p->used = (uint16_t)(p->used - n - 2u);
     p->frames--;
+#ifdef DSPI_BT_AAC
+    if (!p->frames && !ring_held(p)) ring_clear(p);
+#else
     if (!p->frames) ring_clear(p);
+#endif
 }
 
+// AAC: a frame still in its steps is the oldest audio, and its record cannot leave from under the decoder.
 static void drop_oldest(BtPlay *p) {
+#ifdef DSPI_BT_AAC
+    if (p->aac && p->aac->phase == BT_AAC_PH_STEP) {
+        aac_frame_drop(p);
+        return;
+    }
+#endif
     uint16_t n;
     if (ring_peek(p, &n)) ring_pop(p, n);
 }
@@ -227,6 +280,17 @@ void bt_play_settled(BtPlay *p, uint32_t depth, int32_t keep) {
     if (p->state != BT_PLAY_FILL || keep <= (int32_t)p->spf) return;
     stage_clear(p);
     uint32_t fill = fill_smp(p);
+#ifdef DSPI_BT_AAC
+    if (p->aac) {   // whole frames, then the rest decoded and discarded: exact to the sample
+        while (p->frames > 1u && fill >= (uint32_t)keep + p->spf) {
+            drop_oldest(p);
+            fill -= p->spf;
+        }
+        p->skip = fill > (uint32_t)keep ? fill - (uint32_t)keep : 0u;
+        p->state = BT_PLAY_RUN;
+        return;
+    }
+#endif
     while (p->frames > 1u && fill >= (uint32_t)keep + p->spf / 2u) {
         drop_oldest(p);
         fill -= p->spf;
@@ -256,7 +320,7 @@ static RADIO_COLD void do_cut(BtPlay *p) {
     uint16_t m = bt_play_stage_count(p);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
     for (uint16_t i = 0; i < m; i++) {
-        int16_t *s = p->stg[(uint16_t)(p->srd + i) & (BT_PLAY_STG - 1u)];
+        int16_t *s = BT_STG(p, p->srd + i);
         int32_t g = (int32_t)(m - i - 1u);
         s[0] = (int16_t)(s[0] * g / (int32_t)m);
         s[1] = (int16_t)(s[1] * g / (int32_t)m);
@@ -265,9 +329,24 @@ static RADIO_COLD void do_cut(BtPlay *p) {
     // Pulls leave srd anywhere. Silence after the faded tail puts swr back on a block boundary, or
     // every later block takes the slow flash path (decode_block_fast() needs whole blocks).
     while (p->sub && (p->swr & (p->sub - 1u))) {
-        int16_t *s = p->stg[p->swr++ & (BT_PLAY_STG - 1u)];
+        int16_t *s = BT_STG(p, p->swr++);
         s[0] = s[1] = 0;
     }
+#ifdef DSPI_BT_AAC
+    p->skip = 0;
+    if (p->aac) aac_frame_drop(p);
+    else {
+        p->cur_busy = false;
+        sbc_dec_reset(&p->dec);
+    }
+    // AAC drops whole frames down to within one of top, then decodes and discards the rest.
+    uint32_t keep = p->aac ? p->top + p->spf - 1u : p->top;
+    while (p->frames && bt_play_fill_samples(p) > keep) {
+        drop_oldest(p);
+        p->st.trimmed++;
+    }
+    if (p->aac && bt_play_fill_samples(p) > p->top) p->skip = bt_play_fill_samples(p) - p->top;
+#else
     p->cur_busy = false;
     p->skip = 0;
     sbc_dec_reset(&p->dec);
@@ -275,6 +354,7 @@ static RADIO_COLD void do_cut(BtPlay *p) {
         drop_oldest(p);
         p->st.trimmed++;
     }
+#endif
     p->fade_in = BT_PLAY_FADE;
     p->fade_pos = 0;
     p->cut = false;
@@ -322,6 +402,10 @@ static void hr_hi(const BtPlay *p) {
 }
 #endif
 
+#ifdef DSPI_BT_AAC
+static void pushed(BtPlay *p);
+#endif
+
 void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint32_t now_us) {
     (void)now_us;
     if (p->state == BT_PLAY_IDLE || p->ending || !flen || flen > BT_PLAY_FRAME_MAX || !cnt) return;
@@ -343,6 +427,14 @@ void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint3
             if (p->state == BT_PLAY_RUN) p->cut = true;   // done at the next decode step or pull
         }
     }
+#ifdef DSPI_BT_AAC
+    pushed(p);
+}
+
+// After frames queued (bt_play_push_aac() shares it): late ones go, a running playout past its room is
+// cut, a fill keeps the newest top. Without AAC it stays the tail of bt_play_push(), as it compiled before.
+static void pushed(BtPlay *p) {
+#endif
     pay_debt(p);
     uint32_t fill = bt_play_fill_samples(p);
     if (p->state == BT_PLAY_RUN && fill > p->top + BT_PLAY_TOP_ROOM * p->spf) p->cut = true;
@@ -370,7 +462,7 @@ static void stage_fade_in(BtPlay *p, uint16_t k) {
     uint16_t m = (uint16_t)(bt_play_stage_count(p) - k);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
     for (uint16_t i = 0; i < m; i++) {
-        int16_t *s = p->stg[(uint16_t)(p->srd + k + i) & (BT_PLAY_STG - 1u)];
+        int16_t *s = BT_STG(p, p->srd + k + i);
         s[0] = (int16_t)(s[0] * (int32_t)(i + 1u) / (int32_t)BT_PLAY_FADE);
         s[1] = (int16_t)(s[1] * (int32_t)(i + 1u) / (int32_t)BT_PLAY_FADE);
     }
@@ -391,10 +483,10 @@ void bt_play_pause(BtPlay *p, int32_t d) {
     if (p->state == BT_PLAY_UNDER) {   // already owing: the pause is more of the same time
         p->debt += d;
         pay_debt(p);
-    } else if (d < 0 && (uint32_t)-d <= BT_PLAY_STG - st) {   // silence ahead of the stage
+    } else if (d < 0 && (uint32_t)-d <= BT_STG_N(p) - st) {   // silence ahead of the stage
         p->srd = (uint16_t)(p->srd + (uint16_t)d);
         for (uint16_t i = 0; i < (uint16_t)-d; i++) {
-            int16_t *s = p->stg[(uint16_t)(p->srd + i) & (BT_PLAY_STG - 1u)];
+            int16_t *s = BT_STG(p, p->srd + i);
             s[0] = s[1] = 0;
         }
         stage_fade_in(p, (uint16_t)-d);
@@ -522,12 +614,280 @@ static RADIO_COLD bool decode_block_cold(BtPlay *p) {
     return block_needs_slow(p) ? decode_block_slow(p) : decode_block_fast(p);
 }
 
+#ifdef DSPI_BT_AAC
+// ---- AAC: records decoded in place, steps under the slice rule (current_architecture.md "Bluetooth AAC stream") ----
+
+#define AAC_TABLE_CHUNK 1024u     // table bytes copied per step
+#define REC_GAP         0x8000u   // record length flag: a discontinuity goes before this element
+
+void bt_aac_setup(BtAac *a, AacDec *d, int16_t (*stg)[2], AacTables *dst, const AacTables *src, uint8_t sfi,
+                  uint8_t chans, uint32_t bitrate) {
+    memset(a, 0, sizeof *a);
+    a->dec = d;
+    a->stg = stg;
+    a->tsrc = (const uint8_t *)src;
+    a->tdst = (uint8_t *)dst;
+    a->tlen = sizeof *src;
+    aac_dec_init(d, dst, sfi, chans);   // keeps the table pointer; nothing reads the tables before a frame
+    aac_latm_init(&a->latm, sfi, chans);
+    uint32_t br = bitrate ? bitrate : 256000u, rate = sfi == 3u ? 48000u : 44100u;
+    a->nom = (uint16_t)((br / 8u * AAC_FRAME + rate - 1u) / rate);
+}
+
+void bt_play_codec(BtPlay *p, BtAac *a, uint8_t *ring, uint32_t len) {
+    p->aac = a;
+    p->ring = ring;
+    p->cap = (uint16_t)(len > 0xFFF0u ? 0xFFF0u : len);
+    p->head = p->tail = p->used = p->frames = 0;
+    p->sp = a ? a->stg : p->stg;
+    p->smask = (uint16_t)((a ? BT_PLAY_AAC_STG : BT_PLAY_STG) - 1u);
+    p->srd = p->swr = 0;
+    p->sub = 0;
+    p->cur_busy = false;
+    if (!a) sbc_dec_reset(&p->dec);   // an AAC stream's decoder lay over it
+}
+
+// The record at head, decoded in place, is done with. The caller has moved the phase on.
+static void rec_release(BtPlay *p) {
+    uint16_t n = p->aac->rec_n;
+    p->head = (uint16_t)(p->head + n + 2u);
+    if (p->head == p->cap) p->head = 0;
+    p->used = (uint16_t)(p->used - n - 2u);
+    if (!p->frames && !ring_held(p)) ring_clear(p);
+}
+
+// The ring was emptied under the decoder: nothing of its records is left to release.
+static void aac_ring_gone(BtPlay *p) {
+    BtAac *a = p->aac;
+    a->open = false;
+    if (a->phase != BT_AAC_PH_STEP) return;
+    a->phase = BT_AAC_PH_IDLE;
+    p->cur_busy = false;
+    a->left = a->sil = 0;
+    aac_dec_reset(a->dec);
+}
+
+// The current frame goes, decoded or not, and the overlap with it.
+static void aac_frame_drop(BtPlay *p) {
+    BtAac *a = p->aac;
+    bool held = a->phase == BT_AAC_PH_STEP;
+    a->phase = BT_AAC_PH_IDLE;
+    if (held) rec_release(p);
+    p->cur_busy = false;
+    a->left = a->sil = 0;
+    aac_dec_reset(a->dec);
+}
+
+// The newest staged samples fade to zero: what follows starts from silence (a gap or a failed frame).
+static void aac_fade_tail(BtPlay *p) {
+    uint16_t m = bt_play_stage_count(p);
+    if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
+    for (uint16_t i = 0; i < m; i++) {
+        int16_t *s = BT_STG(p, p->swr - m + i);
+        int32_t g = (int32_t)(m - i - 1u);
+        s[0] = (int16_t)(s[0] * g / (int32_t)m);
+        s[1] = (int16_t)(s[1] * g / (int32_t)m);
+    }
+}
+
+// A frame that failed plays as a faded gap of its own length, so media time holds.
+static void aac_bad(BtPlay *p) {
+    BtAac *a = p->aac;
+    bool held = a->phase == BT_AAC_PH_STEP;
+    a->phase = BT_AAC_PH_OUT;
+    if (held) rec_release(p);
+    a->sil = a->left;
+    aac_fade_tail(p);
+    aac_dec_reset(a->dec);
+    p->st.bad++;
+}
+
+static bool aac_begin(BtPlay *p) {
+    BtAac *a = p->aac;
+    uint16_t n;
+    const uint8_t *f = ring_peek(p, &n);
+    if (!f) return false;
+    if (p->ring[p->head + 1u] & (REC_GAP >> 8)) {   // ring_peek left head on the record
+        aac_fade_tail(p);
+        aac_dec_reset(a->dec);
+        a->gaps++;
+    }
+    AacBits b;
+    aac_bits_init(&b, p->ring, p->cap, (uint32_t)(f - p->ring), n);
+    int r = aac_latm_parse(&a->latm, &b);
+    if (r >= 0) r = aac_dec_begin(a->dec, &b);
+    p->frames--;
+    p->cur_busy = true;
+    p->st.played++;
+    a->left = AAC_FRAME;
+    a->sil = 0;
+    a->rec_n = n;
+    a->phase = BT_AAC_PH_STEP;
+    if (r < 0) aac_bad(p);
+    return true;
+}
+
+// One run of the frame into the stage (or discarded while a skip is owed), at most BT_PLAY_AAC_RUN.
+static bool aac_out(BtPlay *p) {
+    BtAac *a = p->aac;
+    uint32_t k = a->left < BT_PLAY_AAC_RUN ? a->left : BT_PLAY_AAC_RUN;
+    if (p->skip) {
+        if (k > p->skip) k = p->skip;
+        if (a->sil) a->sil = (uint16_t)(a->sil - k);
+        else aac_dec_output(a->dec, NULL, (unsigned)k);
+        p->skip -= k;
+    } else {
+        uint32_t w = p->swr & p->smask, room = BT_STG_N(p) - bt_play_stage_count(p);
+        if (k > room) k = room;
+        if (k > BT_STG_N(p) - w) k = BT_STG_N(p) - w;   // one contiguous run
+        if (!k) return false;
+        int16_t *o = p->sp[w];
+        if (a->sil) {
+            memset(o, 0, k * 2u * sizeof *o);
+            a->sil = (uint16_t)(a->sil - k);
+        } else {
+            aac_dec_output(a->dec, o, (unsigned)k);
+        }
+        for (uint32_t i = 0; i < k && p->fade_in; i++, o += 2) {
+            int32_t g = (int32_t)p->fade_pos + 1;
+            o[0] = (int16_t)(o[0] * g / (int32_t)BT_PLAY_FADE);
+            o[1] = (int16_t)(o[1] * g / (int32_t)BT_PLAY_FADE);
+            p->fade_pos++;
+            p->fade_in--;
+        }
+        p->swr = (uint16_t)(p->swr + k);
+    }
+    a->left = (uint16_t)(a->left - k);
+    if (!a->left) {
+        p->cur_busy = false;
+        a->phase = BT_AAC_PH_IDLE;
+    }
+    return true;
+}
+
+// One unit: a table chunk, a frame's LATM parse and begin, one decoder step, or one output run.
+static RADIO_COLD bool aac_decode_step(BtPlay *p) {
+    BtAac *a = p->aac;
+    if (a->tdone < a->tlen) {
+        uint32_t n = a->tlen - a->tdone < AAC_TABLE_CHUNK ? a->tlen - a->tdone : AAC_TABLE_CHUNK;
+        memcpy(a->tdst + a->tdone, a->tsrc + a->tdone, n);
+        a->tdone += n;
+        return true;
+    }
+    if (!p->cur_busy) return aac_begin(p);
+    if (a->phase == BT_AAC_PH_STEP) {
+        int r = aac_dec_step(a->dec);
+        if (r < 0) {
+            aac_bad(p);
+        } else if (r == 0) {
+            a->phase = BT_AAC_PH_OUT;
+            rec_release(p);
+        }
+        return true;
+    }
+    return aac_out(p);
+}
+
+// Room for a record of n bytes at the tail, opened and not yet counted: as ring_put(), without the data.
+static bool aac_reserve(BtPlay *p, uint16_t n) {
+    BtAac *a = p->aac;
+    uint16_t need = (uint16_t)(n + 2u);
+    if (!p->used) p->head = p->tail = 0;
+    uint16_t used0 = p->used, tail0 = p->tail;
+    if (!p->used || p->tail > p->head) {
+        if ((uint32_t)p->cap - p->tail < need) {
+            uint16_t waste = (uint16_t)(p->cap - p->tail);
+            if (p->head < need) return false;
+            if (waste >= 2u) p->ring[p->tail] = p->ring[p->tail + 1u] = 0;
+            p->used = (uint16_t)(p->used + waste);
+            p->tail = 0;
+        }
+    } else if ((uint32_t)p->head - p->tail < need) {
+        return false;
+    }
+    uint16_t len = (uint16_t)(n | (a->disc ? REC_GAP : 0u));
+    a->disc = false;
+    p->ring[p->tail] = (uint8_t)len;
+    p->ring[p->tail + 1u] = (uint8_t)(len >> 8);
+    a->open_at = p->tail;
+    p->tail = (uint16_t)(p->tail + need);
+    if (p->tail == p->cap) p->tail = 0;
+    p->used = (uint16_t)(p->used + need);
+    a->open_tail = tail0;
+    a->open_used = (uint16_t)(p->used - used0);
+    a->open_n = n;
+    a->open_have = 0;
+    a->open = true;
+    return true;
+}
+
+// The open record goes as if never reserved; only the head has moved since, so tail and used roll back.
+static void aac_abort(BtPlay *p) {
+    BtAac *a = p->aac;
+    a->open = false;
+    a->disc = true;
+    p->tail = a->open_tail;
+    p->used = (uint16_t)(p->used - a->open_used);
+}
+
+void bt_play_push_aac(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags, uint32_t now_us) {
+    (void)now_us;
+    BtAac *a = p->aac;
+    if (!a) return;
+    if (a->open && (flags & (BT_PLAY_AAC_BEGIN | BT_PLAY_AAC_ABORT))) aac_abort(p);
+    if (flags & (BT_PLAY_AAC_GAP | BT_PLAY_AAC_ABORT)) a->disc = true;
+    if (flags & BT_PLAY_AAC_ABORT) return;
+    if (p->state == BT_PLAY_IDLE || p->ending) {
+        if (a->open) aac_abort(p);
+        return;
+    }
+    if (flags & BT_PLAY_AAC_BEGIN) {
+        if (!need || need > BT_PLAY_AAC_MAX) {
+            a->disc = true;
+            return;
+        }
+        if (!p->flen) set_levels(p, (uint16_t)(a->nom + 16u), 1);
+        HR(bool hr_run_now = p->state == BT_PLAY_RUN;
+           if (hr_run_now && bt_headroom.settled) hr_lo(p);)
+        p->st.pushed++;
+        while (!aac_reserve(p, need)) {   // whole frames go, oldest first, as SBC frames do
+            if (!p->frames && a->phase != BT_AAC_PH_STEP) {   // nothing to drop: unreachable while need < cap
+                a->open_drops++;
+                a->disc = true;
+                return;
+            }
+            if (p->state != BT_PLAY_RUN) stage_clear(p);
+            drop_oldest(p);
+            p->st.overflow++;
+            HR(if (hr_run_now) {
+                hr_removed(p->spf);
+                bt_headroom.drops += bt_headroom.settled;
+            })
+            p->win_bad = true;
+            if (p->state == BT_PLAY_RUN) p->cut = true;
+        }
+    }
+    if (!a->open) return;   // the rest of an element already dropped
+    uint16_t k = (uint16_t)(a->open_n - a->open_have);
+    if (n < k) k = n;
+    memcpy(p->ring + a->open_at + 2u + a->open_have, d, k);
+    a->open_have = (uint16_t)(a->open_have + k);
+    if (a->open_have < a->open_n) return;
+    a->open = false;
+    p->frames++;
+    pushed(p);
+}
+#endif
+
 // The frame begin and the plain block run from RAM: each decode slice would start cold in flash.
 bool RADIO_HOT_RAM(bt_play_decode_step)(BtPlay *p) {
     if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) try_resume(p);
     if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return false;   // stale audio would play ahead of the debt
     if (p->cut && (bt_play_stage_count(p) >= BT_PLAY_FADE || (!p->cur_busy && !p->frames))) do_cut(p);
     if (!bt_play_wants_decode(p)) return false;
+#ifdef DSPI_BT_AAC
+    if (p->aac) return aac_decode_step(p);
+#endif
     if (!p->cur_busy) {   // the header, CRC and allocation are a step of their own
         uint16_t n;
         const uint8_t *f = ring_peek(p, &n);
@@ -560,7 +920,7 @@ static uint32_t play(BtPlay *p, int16_t *l, int16_t *r, uint32_t take, uint32_t 
             if (!bt_play_decode_step(p)) break;
             continue;
         }
-        int16_t *s = p->stg[p->srd++ & (BT_PLAY_STG - 1u)];
+        int16_t *s = BT_STG(p, p->srd++);
         int32_t a = s[0], b = s[1];
         if (out >= fade_from) {
             int32_t g = (int32_t)(take - out - 1u), d = (int32_t)(take - fade_from);

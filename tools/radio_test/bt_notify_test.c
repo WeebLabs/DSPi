@@ -1,5 +1,5 @@
 /*
- * bt_notify_test.c: the Bluetooth notify events (0x13 state, 0x14 now playing) through the real notify.c ring,
+ * bt_notify_test.c: the Bluetooth notify events (0x13 state, 0x14 now playing, 0x15 AAC) through the real notify.c ring,
  * and when bt_audio.c's bt_note() finds them due (radio/bt_auto.h).
  */
 #include <string.h>
@@ -109,5 +109,23 @@ int main(void) {
     notify_push_bt_now_playing(9);
     n = next(NOTIFY_CONSUMER_UDP, b);
     CHECK(pkt_is(b, n, NOTIFY_EVT_BT_NOW_PLAYING, (const uint8_t[]){ 9, 0, 0, 0 }), "UDP after registering: the event");
+#ifdef DSPI_BT_AAC
+    // The AAC setting (0x15): on/off and the configured codec, coalesced to the latest.
+    while (next(NOTIFY_CONSUMER_USB, b)) {}
+    while (next(NOTIFY_CONSUMER_UART, b)) {}
+    while (next(NOTIFY_CONSUMER_UDP, b)) {}
+    notify_push_bt_aac(true, 0xFF);
+    notify_push_bt_aac(true, 1);
+    n = next(NOTIFY_CONSUMER_USB, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_BT_AAC, (const uint8_t[]){ 1, 1, 0, 0 }) && !next(NOTIFY_CONSUMER_USB, b),
+          "AAC: [2, 0x15, 0, seq, 1, 1, 0, 0], one for the burst");
+    n = next(NOTIFY_CONSUMER_UART, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_BT_AAC, (const uint8_t[]){ 1, 1, 0, 0 }), "AAC: the UART gets it too");
+    n = next(NOTIFY_CONSUMER_UDP, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_BT_AAC, (const uint8_t[]){ 1, 1, 0, 0 }), "AAC: the UDP holder gets it too");
+    notify_push_bt_aac(false, 0);
+    n = next(NOTIFY_CONSUMER_UDP, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_BT_AAC, (const uint8_t[]){ 0, 0, 0, 0 }), "AAC off, SBC configured");
+#endif
     return test_summary("bt_notify_test");
 }

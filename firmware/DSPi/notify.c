@@ -537,6 +537,19 @@ void notify_push_bt_now_playing(uint8_t text_seq) {
     if (idx == 0xFF) ring_push_locked(&e);
     restore_interrupts(flags);
 }
+
+#ifdef DSPI_BT_AAC
+void notify_push_bt_aac(bool on, uint8_t codec) {
+    uint32_t flags = save_and_disable_interrupts();
+    uint8_t idx = ring_find_event_locked(NOTIFY_EVT_BT_AAC);
+    NotifyRingEntry e = { .event_id = NOTIFY_EVT_BT_AAC };
+    NotifyRingEntry *t = idx != 0xFF ? &notify_ring[idx] : &e;
+    t->value[0] = on ? 1u : 0u;
+    t->value[1] = codec;
+    if (idx == 0xFF) ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+#endif
 #endif
 
 void notify_push_bulk_invalidated(ParamSource src) {
@@ -840,6 +853,9 @@ uint16_t notify_peek_next_for(NotifyConsumer c, uint8_t *out_buf, uint16_t max_l
             return 8;
         case NOTIFY_EVT_BT_STATE:
         case NOTIFY_EVT_BT_NOW_PLAYING:
+#ifdef DSPI_BT_AAC
+        case NOTIFY_EVT_BT_AAC:   // bytes 6 and 7 stay zero from its initialiser
+#endif
             // 8 bytes; the now playing entry's bytes 5..7 stay zero from its initialiser.
             if (max_len < 8) return 0;
             out_buf[0] = NOTIFY_V2_VERSION;

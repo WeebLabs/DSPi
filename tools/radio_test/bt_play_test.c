@@ -55,11 +55,39 @@ typedef struct {
 
 static uint8_t g_mem[40000];
 static BtPlay g_play;
-#define PLAY_INIT(p, len) bt_play_init(p, g_mem, (len) - (uint32_t)sizeof(BtPlay))
+// BTP_SIZE: the SBC-only BtPlay size, so a DSPI_BT_AAC build runs the same rings and prints the same lines.
+#ifndef BTP_SIZE
+#define BTP_SIZE sizeof(BtPlay)
+#endif
+#define PLAY_INIT(p, len) bt_play_init(p, g_mem, (len) - (uint32_t)BTP_SIZE)
 static int16_t g_hist[PERIOD];
 
 static BtPlay g_twin;
 static uint64_t g_takes, g_pulls;
+
+// The twin is a copy; with DSPI_BT_AAC its stage pointer must point at its own stage, and compares ignore it.
+static void twin_of(const BtPlay *p) {
+    memcpy(&g_twin, p, sizeof *p);
+#ifdef DSPI_BT_AAC
+    g_twin.sp = g_twin.stg;
+#endif
+}
+static void from_twin(BtPlay *p) {
+    memcpy(p, &g_twin, sizeof *p);
+#ifdef DSPI_BT_AAC
+    p->sp = p->stg;
+#endif
+}
+static bool twin_same(const BtPlay *p) {
+#ifdef DSPI_BT_AAC
+    g_twin.sp = p->sp;
+    bool same = memcmp(&g_twin, p, sizeof *p) == 0;
+    g_twin.sp = g_twin.stg;
+    return same;
+#else
+    return memcmp(&g_twin, p, sizeof *p) == 0;
+#endif
+}
 
 static int32_t ref_mul_q28(int32_t a, int32_t b);
 
@@ -67,11 +95,11 @@ static int32_t ref_mul_q28(int32_t a, int32_t b);
 // covers the pull, else bt_play_pull(). Each take is checked against bt_play_pull() on a copy of the
 // playout, followed by the delivery's old per-sample scale and peak: same input samples, same state.
 static void deliver(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now, Res *res) {
-    memcpy(&g_twin, p, sizeof *p);
+    twin_of(p);
     g_pulls++;
     int32_t rd = bt_play_take(p, n);
     if (rd < 0) {
-        if (memcmp(&g_twin, p, sizeof *p) != 0) res->take_diff++;
+        if (!twin_same(p)) res->take_diff++;
         bt_play_pull(p, l, r, n, now);
         return;
     }
@@ -84,7 +112,7 @@ static void deliver(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now,
     int32_t pq = bt_play_copy_q28(p, rd, n, ql, qr, gq, gq - 77, pk0);
     int32_t pf = bt_play_copy_f32(p, rd, n, fl, fr, gf, gf * 0.75f, pk0);
     int16_t pk = (int16_t)pk0;
-    bool same = memcmp(&g_twin, p, sizeof *p) == 0;
+    bool same = twin_same(p);
     for (uint32_t i = 0; i < n; i++) {
         l[i] = p->stg[((uint32_t)rd + i) & (BT_PLAY_STG - 1u)][0];
         r[i] = p->stg[((uint32_t)rd + i) & (BT_PLAY_STG - 1u)][1];
@@ -304,7 +332,7 @@ static void ring_fuzz(int rounds) {
 }
 
 // BtPlay plus the target's ring: RP2040 radio arena 16,384 B, ring 9,808 B (bt_audio.c BT_LEASE_OFF).
-#define MEM_RP2040 (9808u + (uint32_t)sizeof(BtPlay))
+#define MEM_RP2040 (9808u + (uint32_t)BTP_SIZE)
 
 static uint32_t hr_bin_ref(int64_t v) {
     int64_t b = v > 0 ? (v + 127) / 128 : 0;
@@ -777,10 +805,10 @@ static void pause_checks(void) {
         CHECK(bt_play_missed(cover + BT_PLAY_PAUSE_MARGIN_US + 1u, cover, 44100) > 0, "past it, something");
         CHECK(bt_play_missed(0xFFFFFFF0u, cover, 44100) > 0 && bt_play_missed(0, cover, 44100) == 0, "unsigned gaps");
         CHECK(p->state == BT_PLAY_RUN, "running");
-        memcpy(&g_twin, p, sizeof *p);
+        twin_of(p);
         uint32_t pz = bt_headroom.pauses;
         bt_play_pause(p, 0);
-        CHECK(memcmp(&g_twin, p, sizeof *p) == 0 && bt_headroom.pauses == pz, "a pause of nothing changes nothing");
+        CHECK(twin_same(p) && bt_headroom.pauses == pz, "a pause of nothing changes nothing");
         {   // a handshake's hold: the window it falls in and the next good one do not reach the servo
             uint32_t used = p->st.windows_used, t0 = p->win_t;
             float ppm = p->ppm;
@@ -790,28 +818,28 @@ static void pause_checks(void) {
                 bt_play_tick(p, t0 + (uint32_t)w * 1000000u);
             }
             CHECK(p->st.windows_used == used && p->ppm == ppm, "a hold keeps two windows from the servo (%u used)", p->st.windows_used - used);
-            memcpy(p, &g_twin, sizeof *p);
+            from_twin(p);
         }
         p->state = BT_PLAY_FILL;
         bt_play_pause(p, 5000);
         p->state = BT_PLAY_RUN;
-        CHECK(memcmp(&g_twin, p, sizeof *p) == 0, "a filling playout does not pause");
+        CHECK(twin_same(p), "a filling playout does not pause");
         uint32_t q = queued_smp(p);   // every size of pause is exact: inside the stage, the frame, the ring
         uint32_t sizes[4] = { 1u, bt_play_stage_count(p) + 1u, 300u, 3000u };
         for (int i = 0; i < 4; i++) {
-            memcpy(&g_twin, p, sizeof *p);
+            twin_of(p);
             bt_play_pause(p, sizes[i]);
             CHECK(p->state == BT_PLAY_RUN && queued_smp(p) == q - sizes[i], "pause of %u leaves %u (has %u)", sizes[i],
                   q - sizes[i], queued_smp(p));
-            memcpy(p, &g_twin, sizeof *p);
+            from_twin(p);
         }
     }
 }
 
 int main(int argc, char **argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 200000;
-    printf("BtPlay %zu bytes; RP2040 ring %u frames, RP2350 ring %u frames of 119 B\n", sizeof(BtPlay),
-           (unsigned)((MEM_RP2040 - sizeof(BtPlay)) / 121u), (unsigned)((27000u - sizeof(BtPlay)) / 121u));
+    printf("BtPlay %zu bytes; RP2040 ring %u frames, RP2350 ring %u frames of 119 B\n", (size_t)BTP_SIZE,
+           (unsigned)((MEM_RP2040 - BTP_SIZE) / 121u), (unsigned)((27000u - BTP_SIZE) / 121u));
     ring_fuzz(rounds);
     for (uint32_t seed = 1; seed <= 3; seed++) headroom_check(seed);
     pause_checks();
@@ -863,7 +891,7 @@ int main(int argc, char **argv) {
             Sim s = { .phone_ppm = 10, .jitter_ms = 5, .dur_s = 60, .rate = 48000, .stop_at_s = 20, .mem = mems[m] };
             Res r = run(&s);
             report("48 kHz, stop and restart", &s, &r);
-            uint32_t capf = (uint32_t)((mems[m] - sizeof(BtPlay)) / 121u) - 1u;   // 7-frame packets, 2 frames of room
+            uint32_t capf = (uint32_t)((mems[m] - BTP_SIZE) / 121u) - 1u;   // 7-frame packets, 2 frames of room
             CHECK(r.depth == (mems[m] > 20000 ? 9600u : (capf - BT_PLAY_TOP_ROOM - 7u) * 128u), "depth in 48 kHz samples (%u)", r.depth);
             CHECK(r.st.under_events == 0, "no underrun across a stop");
             CHECK(r.max_step <= MAX_STEP, "no discontinuity");

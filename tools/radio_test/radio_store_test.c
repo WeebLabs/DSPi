@@ -36,7 +36,7 @@ static void test_layout(void) {
     CHECK(offsetof(RadioStoreRec, wifi) == 12 && offsetof(RadioStoreRec, country) == 112 &&
           offsetof(RadioStoreRec, bonds) == 132 && offsetof(RadioStoreRec, ctrl_port) == 340 &&
           offsetof(RadioStoreRec, airplay) == 342 && offsetof(RadioStoreRec, bt_cfg) == 343 &&
-          offsetof(RadioStoreRec, reserved) == 344,
+          offsetof(RadioStoreRec, bt_aac_off) == 344 && offsetof(RadioStoreRec, reserved) == 345,
           "v1 field offsets");
     RadioStoreRec r;
     radio_store_defaults(&r);

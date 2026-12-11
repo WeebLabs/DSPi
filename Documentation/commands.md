@@ -449,7 +449,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0x0D | `RADIO` | 1 | 29 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0x0D | `RADIO` | 1 | 31 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
 | 0xF0 | `DIAG` | 1 | 42 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
@@ -2023,6 +2023,8 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 | 0x55 | `BT_CONFIG` | G, S | none | 4 | 1 | SET_USB_ONLY, DEFERRED, FLASH | GET u8 stored config (1 audio sink on, 2 discoverable, 4 connectable, 8 auto switch: reachable whatever the input, and a phone starting a stream switches the input to Bluetooth; clear, discoverable and connectable apply only while Bluetooth is the input), flags (1 write queued, 2 bond write queued), queued config, 0. SET u8 config: stored, then applied once written (build: `DSPI_RADIO` only) |
 | 0x56 | `BT_REMOTE` | G, S | none | 8 | 1 |  | SET u8 action, a press and release sent to the phone (1 play, 2 pause, 3 stop, 4 next track, 5 previous track, 6 play/pause toggle: pause while streaming unless the phone accepted a pause or stop on this stream; else VC_ERR_VALUE). VC_ERR_STATE without an AVRCP channel, VC_ERR_BUSY while the send queue lacks room for both packets. GET u8 flags (1 AVRCP channel open, 2 a toggle would send pause, 4 the phone configured delay reporting, 8 a report sent, 16 the phone accepted the last report, 32 it rejected it), last action sent, the phone's answer to the last press (0 none yet, 8 not implemented, 9 accepted, 10 rejected, 15 interim), presses sent (wraps); u16 delay last reported (0.1 ms), delay now (0.1 ms; what a report would carry) (build: `DSPI_RADIO` only) |
 | 0x57 | `BT_NOW_PLAYING` | G | none | 172 | - |  | u8 flags (1 AVRCP channel open, 2 the phone is registered for track changes, 4 for play status changes, 8 it refused track changes, 16 it refused play status, 32 play status known, 64 playing: a toggle would send pause, 128 a track text request waits for its answer), play status as the phone reported it (0 stopped, 1 playing, 2 paused, 3 seeking forward, 4 seeking back, 255 error or none reported), text change count (+1 each time any of the text changes, wraps), progress flags (1 the position advances: add the time since this reply to interpolate, 2 the length came from the track attributes rather than the play status, 4 a play status request waits for its answer, 8 the phone gives no position: no periodic requests, 16 the phone is registered for position changes, 32 it refused them: play status requests every 10.5 s while playing instead); char[64] title, char[48] artist, char[48] album: UTF-8, NUL padded, each cut at a character boundary to fit with its NUL; all empty without a phone or before it answers; u32 track length ms, u32 position ms at this reply (clamped to the length), each 0xFFFFFFFF unknown (build: `DSPI_RADIO` only) |
+| 0x58 | `BT_AAC_STATUS` | G | none | 48 | - |  | u8 flags (1 AAC endpoint offered, 2 setting write queued, 4 decoder tables loaded, 8 AAC holds the codec decoder memory), configured codec (0 SBC, 1 AAC, 255 none); u8[6] AAC configuration (A2DP codec element, zero unless the stream is AAC); u32 payload bit/s, mean of the last second (0 after 2 s without AAC media); u32 elements started, element headers refused (malformed, another configuration, over 1,600 B), packets dropped as the rest of a lost element, marker bits on an unfinished element. From 28, zero unless Bluetooth is the input and the stream is AAC: u32 discontinuities decoded across, elements dropped for want of ring; u16 ring bytes, ring bytes in use, stage samples, samples of the current frame still to stage, table bytes loaded, table bytes (build: `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` only) |
+| 0x59 | `BT_AAC_CONFIG` | G, S | none | 4 | 1 | SET_USB_ONLY, DEFERRED, FLASH | GET u8 stored enable (1 the AAC endpoint is offered, the default; 0 hidden, SBC only), flags (1 write queued), queued enable, 0. SET u8 0 or 1: stored, then applied once written; a stream already configured keeps its codec until the next configuration (build: `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` only) |
 
 <!-- VC:END RADIO -->
 
@@ -2468,7 +2470,9 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | BAND_BYPASS | [`FILTER.BAND_BYPASS`](#11-filter-0x06) | `0x0611` |  |
 | BINDING | [`CS.BINDING`](#15-cs-0x0a) | `0x0A20` |  |
 | BINDING_PIN_AVAIL | [`CS.BINDING_PIN_AVAIL`](#15-cs-0x0a) | `0x0A22` |  |
+| BT_AAC_CONFIG | [`RADIO.BT_AAC_CONFIG`](#17a-radio-0x0d) | `0x0D59` | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |
 | BT_AAC_PROBE | [`DIAG.BT_AAC_PROBE`](#18-diag-0xf0) | `0xF082` | `DSPI_AAC_PROBE` |
+| BT_AAC_STATUS | [`RADIO.BT_AAC_STATUS`](#17a-radio-0x0d) | `0x0D58` | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |
 | BT_AUDIO_STATUS | [`RADIO.BT_AUDIO_STATUS`](#17a-radio-0x0d) | `0x0D54` | `DSPI_RADIO` |
 | BT_CONFIG | [`RADIO.BT_CONFIG`](#17a-radio-0x0d) | `0x0D55` | `DSPI_RADIO` |
 | BT_HEADROOM | [`DIAG.BT_HEADROOM`](#18-diag-0xf0) | `0xF080` | `DSPI_RADIO_BENCH` |

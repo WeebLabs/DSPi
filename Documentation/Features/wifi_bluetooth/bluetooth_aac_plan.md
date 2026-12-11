@@ -361,6 +361,26 @@ Other Phase 1 findings.
 **Phase 4: stream layer.** Second endpoint, LATM media path, variable ring records, 512-sample stage, sample-based trim.
 - Gate: all `tools/radio_test` suites pass, with new cases for fragmented frames, a drop during decode, codec change between streams, and SBC behaviour unchanged byte for byte.
 
+**Phase 4 result (2026-12-11, built and host-tested; not run on hardware).** Build option `DSPI_BT_AAC` (RP2350 radio only, default OFF), image in `build-rp2350-btaac`. Design and layout: `current_architecture.md` "Bluetooth AAC stream".
+
+| Gate | Result |
+|---|---|
+| All `tools/radio_test` suites pass | ALL PASS, with three new builds: `bt_host_test` and `bt_notify_test` with `-DDSPI_BT_AAC`, and `bt_play_aac_test` |
+| Fragmented frames | host: marker on the last packet, on none, on every packet, a split header, two elements in a packet, 2,000 random elements; playout: pieces of 97 and 300 B, sample-exact against the reference decode |
+| A drop during decode | stops at 20 points of a frame's steps, a frame in its steps dropped for room, aborts of an open record: ring consistent at every step, exact after |
+| Codec change between streams | SBC to AAC to SBC and back, at the host and on one playout |
+| SBC unchanged byte for byte | shipping images byte-identical (sha256 below); `bt_play_test` prints the same 50 lines with and without `DSPI_BT_AAC`; the whole `bt_host_test` suite passes in the AAC build |
+| Permanent RAM at or under 7,000 B | +5,616 B against `build-rp2350`: `.data` +5,512 (decoder 5,200, stream 312), `.bss` +104 (`BtHost`); `check_ram_placement.py` passes all three images with no budget change |
+| Vectors | both Apple 256 kbit/s vectors rewrapped in the iPhone's LATM form hash to their `.sum` (records and PCM) before the playout runs |
+
+Shipping images: `build-rp2040` `d35cc8d7...efbb8` and `build-rp2350` `a7352a75...2fa6f`, unchanged by the work.
+
+- **Ring.** The layout leaves 12,312 B of ring. Apple's CBR vector peaks at 9,511 B over 12 frames and plays without a drop. The white-noise VBR vector peaks at 16,261 B over 12 frames and can overflow it; the excess goes as whole frames through the cut. The phones' long captures decide whether that matters.
+- **Element boundaries.** The marker is never used; sizes come from the LATM header. After a lost first packet the rest of that element can look like a `useSameStreamMux` element, so while every element carried a StreamMuxConfig such a start is refused after a loss. This rule was found by the random-loss test.
+- **A failed frame** plays as 1,024 samples of silence instead of going through the cut, so media time holds. The frame after it starts from a reset decoder.
+- **Inline decode.** A pull that finds the stage empty still decodes inline, as with SBC. For AAC that can be a whole frame's steps in one pull. Phase 5's no-inline-decode gate covers it.
+- **Not done here.** No hardware run: the bench injector only feeds SBC, and an AAC mode would need the frames embedded and a new injector path. CPU, slice length, underruns and ring fill on the device are Phase 5 numbers.
+
 **Phase 5: phones.** iPhone, Mac, Android.
 - Gate: one hour per phone with no underrun, no inline decode, and clock trim inside ±300 ppm. Pause, resume, track skip, a flash write during play, input switching and reconnect all behave as they do with SBC. Video lip sync checked against the delay report.
 - Gate: an SBC regression pass on the same phones with AAC switched off.

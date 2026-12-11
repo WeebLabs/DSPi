@@ -25,7 +25,7 @@
 
 enum { CODEC_NONE = 0, CODEC_AC3, CODEC_DTS, CODEC_COUNT };
 
-#ifdef DSPI_AAC_BENCH
+#ifdef DSPI_CODEC_OWNER
 #include "codec_owner.h"
 #include "radio/aac_tables.h"
 #endif
@@ -34,12 +34,12 @@ enum { CODEC_NONE = 0, CODEC_AC3, CODEC_DTS, CODEC_COUNT };
 typedef union {
     Ac3Decoder ac3;
     DtsDecoder dts;
-#ifdef DSPI_AAC_BENCH
+#ifdef DSPI_CODEC_OWNER
     AacTables  aac;   // the AAC decoder's RAM tables (bluetooth_aac_plan.md 4.4)
 #endif
 } CodecDecoder;
 
-#ifdef DSPI_AAC_BENCH
+#ifdef DSPI_CODEC_OWNER
 _Static_assert(sizeof(AacTables) <= sizeof(Ac3Decoder) || sizeof(AacTables) <= sizeof(DtsDecoder),
                "AAC tables must not grow codec_dec (bluetooth_aac_plan.md 4.4)");
 // spdif_input.c holds the owner tag. A claim codec_owner_may_claim() refuses panics.
