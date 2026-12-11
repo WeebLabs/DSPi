@@ -259,9 +259,55 @@ Reading.
 - The Wi-Fi link dropped and rejoined twice during the flood runs, once in a mode 1 run and once in the mode 0 run.
 - Untested: AirPlay (a sustained Wi-Fi stream) with the Bluetooth sink connected, weak Wi-Fi signal, a second phone, SBC.
 
+**Phase 0 long capture, iPhone (2026-12-11, Pico W, Wi-Fi joined, coexistence switch active) [M].** 1,863 s of music, 80,251 frames.
+
+| Gate or item | Measured | Limit |
+|---|---|---|
+| Largest frame | 720 B | 1,536 B |
+| Largest 12 consecutive frames | 8,547 B | 9,566 B |
+| First and largest frame length against the LATM header | Equal | Equal |
+| Packets lost | 0 | |
+| Fragments | 0 | |
+| Mean bitrate, and per-minute range | 230 kbit/s, 216 to 237 | |
+| Peak one-second bitrate | 243 kbit/s | 256 |
+
+Every gate passes for this phone. The iPhone's ceiling under a 256 kbit/s cap is about 237 kbit/s. The probe's histogram counters are 16-bit and one wrapped in this run, so the histogram is not quoted. A Mac and an Android phone are still owed.
+
 **Phase 1: host decoder.** `aac_dec.c` and `aac_latm.c` in C, with `tools/aac_test`. Test vectors are encoded on macOS with `afconvert` (the encoder iPhones use) at 256 kbps CBR and VBR, 44.1 and 48 kHz, mono and stereo, plus encodes chosen to exercise short blocks, TNS, intensity stereo and PNS.
 - Gate: PCM16 output within one LSB of a reference decode on every vector, and every tool exercised by at least one vector.
 - Gate: Huffman table size measured. Side information under its 1,024 B cap.
+
+**Phase 1 result (2026-12-11, host only).** `radio/aac_dec.c`, `aac_dec.h`, `aac_latm.c` and the generated `aac_tables.h` exist and pass `tools/aac_test/run.sh`. No firmware image builds them yet. The step driver is in `aac_dec.c` as section 6.3 asks. A step is element parsing, a run of 256 spectral coefficients, one TNS filter, one FFT stage or one short window, and output then goes out in runs of any length.
+
+| Gate | Result |
+|---|---|
+| PCM16 within 1 LSB of a reference decode on every vector | Pass. 19 vectors against FFmpeg 7.1.1's decoder, worst 1 LSB on each, mean 0.0005 to 0.0012 LSB on the encoder vectors [M] |
+| Every tool exercised | Pass. The decoder's own counters show all four sequences, both shapes, books 1 to 11, escapes, M/S, intensity in and out of phase, PNS, correlated PNS, TNS long and short, pulse data, grouping, split-window CPE, DSE, FIL [M] |
+| Huffman table size | 5,068 B of spectral tables plus 33 B of bases and widths, against 6,144 B [M]. The scalefactor book is 600 B in flash |
+| Side information under 1,024 B | Pass. `AacSide` is 804 B on the M33 (824 B on the 64-bit host), static-asserted. Largest occupied in one frame 628 B [M] |
+
+The vectors come from Apple's encoder (`afconvert`) at 256 and 128 kbit/s, CBR and VBR, 44.1 and 48 kHz, mono and stereo. Others come from FFmpeg's encoder set to use TNS, intensity, PNS and M/S. A synthetic writer adds pulse data, which neither encoder emits. Every frame is also decoded through LATM in three header forms, the captured iPhone header among them, and must match the raw decode bit for bit. PNS needed no exclusion: the test seeds the noise generator as FFmpeg does, so noise bands match too. Correlated PNS is not in FFmpeg, so it is checked against the left channel's vector.
+
+Sizes against section 4 [M, Cortex-M33].
+
+| Item | Planned | Built |
+|---|---|---|
+| Spectrum | 8,192 | 8,192 |
+| Overlap | 4,096 | 4,096 |
+| Side information cap | 1,024 | 804 used of 1,024 |
+| Sine long, KBD long, sine short, KBD short | 4,096, 4,096, 512, 512 | the same |
+| FFT twiddles | 1,024 | 2,052, a quarter-wave table that also serves both post-rotations |
+| x^(4/3) | 512 | 512 |
+| Spectral Huffman | 6,144 | 5,101 with bases and widths |
+| **Tables total** | **16,896** | **16,884** |
+
+**One deviation from section 4.2.** The sine window can be the pre-rotation table but not the post-rotation table as well. The two rotations' phases must add up to pi / (4M). The sine window holds only odd multiples of pi / (4M), and two odd multiples cannot add up to one. So one rotation needs even multiples, which the window does not hold. The pre-rotation, exp(-j pi (4k + 1) / 4M), reads the window as planned. The post-rotation, exp(-j pi n / M), reads a quarter-wave table of sin(pi i / 1024) for i = 0 to 512. That table also gives the 512-point and 64-point FFT twiddles at strides 4 and 32. It costs 2,052 B, 1,028 B more than the planned twiddle line. The smaller Huffman tables pay for it, so the total stays under the target. The alternative, a constant extra rotation per output, would have cost about 4,000 multiplies per stereo frame for no RAM saved within `codec_dec`. The formula in section 4.2, pi (8k + 1) / 4096, is the twiddle of a 1,024-point transform, not a 2,048-point one.
+
+Other Phase 1 findings.
+- **Apple's constrained VBR can exceed the ring budget on harsh material.** At 256 kbit/s, one second of white-noise bursts gave single frames up to 1,386 B (44.1 kHz) and 1,402 B (48 kHz). Twelve consecutive frames reached 16,057 B, against the 9,566 B of section 4.3 [M]. Material that harsh is unlike music, and CBR stayed at 9,336 B. The Phase 0 long capture settles what phones send.
+- **TNS constants.** FFmpeg prints its TNS coefficient tables to 8 decimals. Ours are computed from the standard's formula. Random order-12 filters with parcors of ±0.78 put the two up to 4 LSB apart at 28,000 amplitude. The same stream built with FFmpeg's constants matched within 1 LSB [M]. Real encoder vectors never showed it.
+- **Invalid window transitions.** A stream that goes straight from eight-short to long, which no valid encoder sends, decodes without fault but not as FFmpeg decodes it. Each decoder windows such a frame its own way.
+- **C code size.** `aac_dec.c` is 12,536 B of code and `aac_latm.c` 3,324 B at `-O2` for the M33 [M]. Speed is a Phase 2 measurement.
 
 **Phase 2: firmware C path on the bench.** Decoder in the RP2350 bench image, fed by the injector, with the stage profiler.
 - Gate: cycles per stage measured with every table in `codec_dec`.
