@@ -1,8 +1,11 @@
 /*
- * ctrl_radio.c: UDP control glue (CTRL_SOURCE_UDP). The request is dispatched inside the
- * radio service pass that delivered it, and the reply is built in the same packet buffer.
+ * ctrl_radio.c: UDP and BLE control glue (CTRL_SOURCE_UDP, CTRL_SOURCE_BLE). A UDP request is dispatched
+ * inside the radio service pass that delivered it, its reply built in the same packet buffer; a BLE
+ * request waits in the host's msg for the next poll, and its reply is built there.
  */
 #include "ctrl_radio.h"
+#include "bt_le.h"
+#include "bt_audio.h"
 #include "config.h"
 #include "input_source_names.h"
 #include "notify.h"
@@ -22,6 +25,7 @@ typedef struct {
 } Ctx;
 
 static CtrlWire s_cw;
+static bool s_ble_req;   // a whole BLE request waits in the host's msg
 
 static uint8_t RADIO_UDP_RAM(op_get)(uint8_t bReq, uint16_t wValue, uint16_t wIndex, uint16_t wLength,
                       const uint8_t **resp, uint16_t *len) {
@@ -58,7 +62,10 @@ static uint16_t op_notify_peek(uint8_t *out, uint16_t max) {
     return notify_peek_next_for(NOTIFY_CONSUMER_UDP, out, max);
 }
 static void op_notify_commit(void) { notify_commit_pop_for(NOTIFY_CONSUMER_UDP); }
-static void op_session_reset(void) { ctrl_chunk_abort(CTRL_SOURCE_UDP); }
+static void op_session_reset(void) {
+    ctrl_chunk_abort(CTRL_SOURCE_UDP);
+    ctrl_chunk_abort(CTRL_SOURCE_BLE);
+}
 
 static uint8_t *RADIO_UDP_RAM(op_tx_buf)(void *ctx, uint16_t *cap) {
     uint8_t *e = radio_eth_tx_buf(((Ctx *)ctx)->s);
@@ -75,15 +82,18 @@ static uint32_t op_now(void *ctx) { (void)ctx; return time_us_32(); }
 
 // vc_dispatch() without vc_record(): the same checks, handler and reply buffer as the holder's GET,
 // leaving SYS.LAST_RESULT to the holder's own requests.
-static uint8_t op_peek(uint16_t id, uint16_t wValue, const uint8_t **resp, uint16_t *len) {
+static uint8_t peek(CtrlSource src, uint16_t id, uint16_t wValue, const uint8_t **resp, uint16_t *len) {
     *resp = NULL;
     *len = 0;
     if (vendor_usb_busy()) return CTRL_STATUS_BUSY;
     const VcCmd *e = NULL;
-    VcResult r = vc_check(CTRL_SOURCE_UDP, true, (uint8_t)(id >> 8), (uint8_t)id, wValue, 0, &e);
+    VcResult r = vc_check(src, true, (uint8_t)(id >> 8), (uint8_t)id, wValue, 0, &e);
     if (r == VC_OK)
-        r = vc_run(CTRL_SOURCE_UDP, true, e, id, wValue, NULL, 0, vc_reply_buf(), VC_REPLY_MAX, resp, len);
+        r = vc_run(src, true, e, id, wValue, NULL, 0, vc_reply_buf(), VC_REPLY_MAX, resp, len);
     return (uint8_t)r;
+}
+static uint8_t op_peek(uint16_t id, uint16_t wValue, const uint8_t **resp, uint16_t *len) {
+    return peek(CTRL_SOURCE_UDP, id, wValue, resp, len);
 }
 
 // RTA_BANDS reads are keepalives that re-arm an idle analyser, so a push reads them only while it runs.
@@ -105,12 +115,86 @@ _Static_assert(CW_TS_CMD_UPMIX == VC_FX_UPMIX_STATUS, "telemetry section 6 carri
 
 static const CtrlWireOps k_ops = {
     op_get, op_set, op_get_done, op_discover, op_peer_active, op_notify_peek, op_notify_commit,
-    op_session_reset, op_tx_buf, op_tx_send, op_now, op_peek, op_telem_live,
+    op_session_reset, op_tx_buf, op_tx_send, op_now, op_peek, op_telem_live, NULL,   // UDP: sent is delivered
 };
+
+// ---- BLE: the same framing; the reply goes back as notifications (bt_le.c) ----
+
+// A reply is one message: a longer wLength (a STORE.ALL_PARAMS_CHUNK read) is cut to what fits.
+static uint8_t op_ble_get(uint8_t bReq, uint16_t wValue, uint16_t wIndex, uint16_t wLength,
+                          const uint8_t **resp, uint16_t *len) {
+    if (wLength > CTRL_WIRE_BLE_MSG - CTRL_WIRE_REPLY_HDR) wLength = CTRL_WIRE_BLE_MSG - CTRL_WIRE_REPLY_HDR;
+    return ctrl_dispatch_get(CTRL_SOURCE_BLE, bReq, wValue, wIndex, wLength, resp, len);
+}
+static uint8_t op_ble_set(uint8_t bReq, uint16_t wValue, uint16_t wIndex, const uint8_t *p, uint16_t n) {
+    return ctrl_dispatch_set(CTRL_SOURCE_BLE, bReq, wValue, wIndex, p, n);
+}
+static void op_ble_get_done(void) { ctrl_chunk_reply_done(CTRL_SOURCE_BLE); }
+static uint8_t op_ble_peek(uint16_t id, uint16_t wValue, const uint8_t **resp, uint16_t *len) {
+    return peek(CTRL_SOURCE_BLE, id, wValue, resp, len);
+}
+
+// The host is looked up on every call: a request's own handler may end the lease.
+static uint8_t *op_ble_tx_buf(void *ctx, uint16_t *cap) {
+    (void)ctx;
+    BtHost *h = bt_audio_le_host();
+    return h ? bt_le_msg_buf(h, cap) : NULL;
+}
+static bool op_ble_tx_send(void *ctx, const CtrlAddr *to, uint16_t len) {
+    (void)ctx;
+    (void)to;   // one central: the address is always its own
+    BtHost *h = bt_audio_le_host();
+    return h && bt_le_msg_send(h, len);
+}
+static uint8_t op_ble_tx_track(void *ctx, bool mark) {
+    (void)ctx;
+    BtHost *h = bt_audio_le_host();
+    return h ? bt_le_msg_track(h, mark) : CW_TX_LOST;
+}
+_Static_assert(BT_LE_T_BUSY == CW_TX_BUSY && BT_LE_T_SENT == CW_TX_SENT && BT_LE_T_NONE == CW_TX_LOST,
+               "bt_le_msg_track() answers in ctrl_wire's terms");
+
+_Static_assert(CTRL_WIRE_BLE_MSG == BT_LE_MSG_MAX, "ctrl_wire sizes BLE GET replies to the host's msg");
+
+static const CtrlWireOps k_ble_ops = {
+    op_ble_get, op_ble_set, op_ble_get_done, op_discover, op_peer_active, op_notify_peek, op_notify_commit,
+    op_session_reset, op_ble_tx_buf, op_ble_tx_send, op_now, op_ble_peek, op_telem_live, op_ble_tx_track,
+};
+
+void ctrl_radio_ble_req(void) {
+    s_ble_req = true;
+    wireless_wake();
+}
+
+// A BLE holder goes with its link; the 10 s lapse covers a central that stays silent.
+void ctrl_radio_ble_link(bool up) {
+    if (!up) ctrl_wire_drop_xport(&s_cw, &k_ble_ops, true, CW_TE_LINK);
+}
+
+static RADIO_COLD void ble_dispatch(void) {
+    s_ble_req = false;
+    BtHost *h = bt_audio_le_host();
+    uint16_t n;
+    const uint8_t *m = h ? bt_le_req(h, &n) : NULL;
+    if (!m) return;
+    CtrlAddr from = { 0, 0, { 0 } };
+    memcpy(from.mac, h->le.peer + 1, 6);
+    ctrl_wire_rx(&s_cw, &k_ble_ops, NULL, &from, false, m, n);
+    h = bt_audio_le_host();
+    if (h) bt_le_req_done(h);
+}
+
+// The dispatch is a poll of its own, so it never adds to a radio service or link step ("BLE control transport").
+bool RADIO_HOT_RAM(ctrl_radio_ble_step)(void) {
+    if (!s_ble_req) return false;
+    ble_dispatch();
+    return true;
+}
 
 static bool RADIO_UDP_RAM(on_udp)(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     (void)ctx;
-    if (u->dport != s_cw.port) return false;
+    // Source address 0, port 0 is how ctrl_wire tells the BLE central apart.
+    if (u->dport != s_cw.port || !u->sport) return false;
     Ctx c = { n, s };
     CtrlAddr from = { u->src, u->sport, { 0 } };
     memcpy(from.mac, u->smac, 6);
@@ -129,6 +213,7 @@ void ctrl_radio_config(const RadioStoreRec *r) {
     const uint8_t *tok = r && memcmp(r->token, zero, sizeof zero) != 0 ? r->token : NULL;
     ctrl_wire_config(&s_cw, &k_ops, r && (r->ctrl_enable & RADIO_CTRL_UDP), r && (r->ctrl_enable & RADIO_CTRL_OPEN),
                      r ? r->ctrl_port : 0, tok);
+    ctrl_wire_config_ble(&s_cw, &k_ble_ops, r && (r->ctrl_enable & RADIO_CTRL_BLE));
 }
 
 // A new token (the record keeps its flash address, so ctrl_wire_config() cannot see one) or a radio restart.
@@ -152,18 +237,22 @@ VcResult ctrl_radio_telem_set(const uint8_t *p, uint16_t n) {
 
 void ctrl_radio_telem_get(uint8_t out[CTRL_WIRE_TELEM_GET_LEN]) { ctrl_wire_telem_get(&s_cw, out); }
 
-void ctrl_radio_poll(RadioBoot *rb) {
-    if (!rb->net.ip) {
-        if (s_cw.has_peer || s_cw.taken_owed) ctrl_wire_drop_peer(&s_cw, &k_ops, CW_TE_LINK);
-        return;
-    }
+// The request first: until it is dispatched it occupies the buffer a BLE notification would use.
+bool ctrl_radio_poll(RadioBoot *rb) {
+    if (s_ble_req) return true;
+    if (!rb->net.ip) ctrl_wire_drop_xport(&s_cw, &k_ops, false, CW_TE_LINK);
     Ctx c = { &rb->net, &rb->svc };
-    ctrl_wire_poll(&s_cw, &k_ops, &c);
+    ctrl_wire_poll2(&s_cw, rb->net.ip ? &k_ops : NULL, &c, bt_audio_le_host() ? &k_ble_ops : NULL, NULL);
+    return false;
 }
 
+// A UDP holder or notice without an address is dropped at once; a BLE holder has its own link.
 bool RADIO_HOT_RAM(ctrl_radio_due)(const RadioBoot *rb, uint32_t now) {
+    if (s_ble_req) return true;
+    if (!rb->net.ip && ((s_cw.has_peer && s_cw.peer.ip) || (s_cw.taken_owed && s_cw.taken_to.ip))) return true;
+    if (s_cw.out_wait) return (int32_t)(now - s_cw.wake_at) >= 0;   // BLE output blocked or in flight
     if (!s_cw.has_peer) return s_cw.taken_owed;
-    return s_cw.taken_owed || !rb->net.ip || (int32_t)(now - s_cw.wake_at) >= 0 || notify_has_pending_for(NOTIFY_CONSUMER_UDP);
+    return s_cw.taken_owed || (int32_t)(now - s_cw.wake_at) >= 0 || notify_has_pending_for(NOTIFY_CONSUMER_UDP);
 }
 
 const CtrlWire *ctrl_radio_state(void) { return &s_cw; }

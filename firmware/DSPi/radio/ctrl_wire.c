@@ -1,6 +1,6 @@
 /*
- * ctrl_wire.c: UDP control framing (SDK-free). Wire format and security model:
- * current_architecture.md "UDP control transport (Phase 4)".
+ * ctrl_wire.c: UDP and BLE control framing (SDK-free). Wire format and security model:
+ * current_architecture.md "UDP control transport (Phase 4)" and "BLE control transport (Phase 8)".
  */
 #include "ctrl_wire.h"
 #include "radio_ram.h"
@@ -48,18 +48,25 @@ void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops, uint8_t why) {
     if (w->has_peer && ops) ops->peer_active(false);
     w->has_peer = false;
     w->taken_owed = false;
+    w->out_wait = CW_OW_NONE;
     w->ded_valid = false;
     telem_end(w, why);
 }
 
 void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, bool open, uint16_t port,
                       const uint8_t *token) {
-    bool same = w->enabled == enabled && w->open == open && w->token == token;
+    bool same = w->open == open && w->token == token;
     w->enabled = enabled;
     w->open = open;
     w->port = port ? port : (uint16_t)CTRL_WIRE_PORT_DEFAULT;
     w->token = token;
-    if (!same || !enabled) ctrl_wire_drop_peer(w, ops, CW_TE_CONFIG);
+    if (!same) ctrl_wire_drop_peer(w, ops, CW_TE_CONFIG);
+    else if (!enabled) ctrl_wire_drop_xport(w, ops, false, CW_TE_CONFIG);
+}
+
+void ctrl_wire_config_ble(CtrlWire *w, const CtrlWireOps *ops, bool on) {
+    w->ble_on = on;
+    if (!on) ctrl_wire_drop_xport(w, ops, true, CW_TE_CONFIG);
 }
 
 // ---- bad-token limiter: fixed 10 s windows, CTRL_WIRE_LIMIT_SLOTS addresses plus a shared bucket ----
@@ -187,6 +194,7 @@ static bool RADIO_UDP_RAM(expired)(const CtrlWire *w, uint32_t now) {
 
 // The holder changed or left: the next one starts with no chunked transfer and no saved SET.
 static RADIO_COLD void holder_clean(CtrlWire *w, const CtrlWireOps *ops, uint8_t why) {
+    w->out_wait = CW_OW_NONE;   // never commit a send on behalf of a holder or notice that has changed
     w->ded_valid = false;
     telem_end(w, why);
     ops->session_reset();
@@ -197,6 +205,12 @@ static RADIO_COLD void holder_drop(CtrlWire *w, const CtrlWireOps *ops, uint8_t 
     if (w->has_peer) ops->peer_active(false);
     w->has_peer = false;
     holder_clean(w, ops, why);
+}
+
+void ctrl_wire_drop_xport(CtrlWire *w, const CtrlWireOps *ops, bool ble, uint8_t why) {
+    if (w->taken_owed && ctrl_wire_addr_ble(&w->taken_to) == ble) w->taken_owed = false;
+    if (ble) w->out_wait = CW_OW_NONE;
+    if (w->has_peer && ctrl_wire_addr_ble(&w->peer) == ble) holder_drop(w, ops, why);
 }
 
 static RADIO_COLD void holder_lapse(CtrlWire *w, const CtrlWireOps *ops) {
@@ -327,7 +341,7 @@ static RADIO_COLD void do_discover(CtrlWire *w, const CtrlWireOps *ops, void *ct
     uint8_t *h = p + CTRL_WIRE_DISC_HOLDER;
     bool held = w->has_peer && !expired(w, ops->now_us(ctx));
     memset(h, 0, CTRL_WIRE_DISCOVER_LEN - CTRL_WIRE_DISC_HOLDER);
-    h[0] = (uint8_t)((w->open ? 1u : 0u) | (held ? 2u : 0u));
+    h[0] = (uint8_t)((w->open ? 1u : 0u) | (held ? 2u : 0u) | (held && ctrl_wire_addr_ble(&w->peer) ? 4u : 0u));
     if (held) {
         memcpy(h + 1, w->holder_id, CTRL_WIRE_ID_LEN);
         memcpy(h + 1 + CTRL_WIRE_ID_LEN, w->holder_name, CTRL_WIRE_NAME_LEN);
@@ -353,16 +367,17 @@ void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
         w->st.malformed++;
         return;
     }
+    bool en = (from->ip | from->port) ? w->enabled : w->ble_on;   // ctrl_wire_addr_ble(), 12 B less RAM
     if (q.type == CW_DISCOVER) {
         // Off means invisible: no answer of any kind.
-        if (!w->enabled) w->st.disabled++;
+        if (!en) w->st.disabled++;
         else do_discover(w, ops, ctx, from, &q);
         return;
     }
     uint32_t now = ops->now_us(ctx);
     // Token first, every time: the limiter only mutes AUTH replies, so a flood of bad tokens
     // (spoofed source or not) can never lock the real token holder out. Open mode skips both.
-    if (!(w->open && w->enabled) && (!w->token || !ctrl_wire_token_eq(tok, w->token, CTRL_WIRE_TOKEN_LEN))) {
+    if (!(w->open && en) && (!w->token || !ctrl_wire_token_eq(tok, w->token, CTRL_WIRE_TOKEN_LEN))) {
         lim_window(w, now);
         if (lim_blocked(w, from->ip)) {
             w->st.limited++;
@@ -370,11 +385,11 @@ void RADIO_UDP_RAM(ctrl_wire_rx)(CtrlWire *w, const CtrlWireOps *ops, void *ctx,
         }
         lim_bad(w, from->ip);
         w->st.auth++;
-        if (w->enabled) reply_status(w, ops, ctx, from, &q, ST_AUTH);
+        if (en) reply_status(w, ops, ctx, from, &q, ST_AUTH);
         else w->st.disabled++;
         return;
     }
-    if (!w->enabled) {
+    if (!en) {
         // Only a holder of the token learns that control was switched off.
         w->st.disabled++;
         reply_status(w, ops, ctx, from, &q, ST_DISABLED);
@@ -421,6 +436,11 @@ static RADIO_COLD void send_taken(CtrlWire *w, const CtrlWireOps *ops, void *ctx
     put16(buf + 4, CTRL_WIRE_NAME_LEN);
     memcpy(buf + CTRL_WIRE_NOTIFY_HDR, w->holder_name, CTRL_WIRE_NAME_LEN);
     if (!ops->tx_send(ctx, &w->taken_to, (uint16_t)(CTRL_WIRE_NOTIFY_HDR + CTRL_WIRE_NAME_LEN))) return;
+    if (ops->tx_track) {
+        ops->tx_track(ctx, true);
+        w->out_wait = CW_OW_TAKEN;
+        return;
+    }
     w->taken_owed = false;
     w->hst.taken_sent++;
 }
@@ -538,6 +558,7 @@ uint8_t ctrl_wire_telem_set(CtrlWire *w, uint32_t now, const uint8_t *p, uint16_
     if (!w->has_peer) return 0x18u;   // VC_ERR_STATE: telemetry goes to the holder only
     if (ms < CTRL_WIRE_TELEM_MIN_MS) ms = CTRL_WIRE_TELEM_MIN_MS;
     if (ms > CTRL_WIRE_TELEM_MAX_MS) ms = CTRL_WIRE_TELEM_MAX_MS;
+    if (ctrl_wire_addr_ble(&w->peer) && ms < CTRL_WIRE_TELEM_BLE_MS) ms = CTRL_WIRE_TELEM_BLE_MS;
     bool was = t->interval_ms != 0;
     if (!was) {
         uint8_t end = t->end, epoch = t->epoch;
@@ -581,23 +602,47 @@ void ctrl_wire_telem_get(const CtrlWire *w, uint8_t out[CTRL_WIRE_TELEM_GET_LEN]
 // The poll gate's deadline: the holder's lapse, or sooner the telemetry it owes.
 static RADIO_COLD void wake_update(CtrlWire *w, uint32_t now) {
     w->wake_at = w->peer_until;
+    uint32_t r = now + CTRL_WIRE_OUT_RETRY_US;
+    if (w->out_wait && (!w->has_peer || (int32_t)(r - w->wake_at) < 0)) w->wake_at = r;
     if (!w->has_peer || !w->tm.interval_ms) return;
     uint32_t t = w->tm.next_item ? now : w->tm.due;
     if ((int32_t)(t - w->wake_at) < 0) w->wake_at = t;
 }
 
-static RADIO_COLD void poll_one(CtrlWire *w, const CtrlWireOps *ops, void *ctx, uint32_t now) {
-    if (w->has_peer && expired(w, now)) holder_lapse(w, ops);
+// The holder's callbacks are the same in every ops table; only the packet path differs.
+static RADIO_COLD void poll_one(CtrlWire *w, const CtrlWireOps *u, void *uc, const CtrlWireOps *b, void *bc,
+                                uint32_t now) {
+    if (w->has_peer && expired(w, now)) holder_lapse(w, u ? u : b);
+    if (w->out_wait) {   // BLE: commit on the last fragment, resend whole if it was preempted or lost
+        uint8_t ow = w->out_wait, st = b && ow != CW_OW_BLOCKED ? b->tx_track(bc, false) : CW_TX_LOST;
+        if (st == CW_TX_BUSY) return;
+        w->out_wait = CW_OW_NONE;
+        if (st == CW_TX_SENT && ow == CW_OW_NOTIFY) {
+            b->notify_commit();
+            w->st.notifies++;
+        } else if (st == CW_TX_SENT) {
+            w->taken_owed = false;
+            w->hst.taken_sent++;
+        }
+    }
     if (w->taken_owed) {
-        send_taken(w, ops, ctx);
+        bool ble = ctrl_wire_addr_ble(&w->taken_to);
+        if (ble ? b : u) send_taken(w, ble ? b : u, ble ? bc : uc);
+        else w->taken_owed = false;   // its transport is down
+        if (w->taken_owed && ble && !w->out_wait) w->out_wait = CW_OW_BLOCKED;
         return;
     }
-    if (!w->has_peer) return;
+    bool ble = ctrl_wire_addr_ble(&w->peer);
+    const CtrlWireOps *ops = ble ? b : u;
+    void *ctx = ble ? bc : uc;
+    if (!w->has_peer || !ops) return;
     uint16_t cap;
     uint8_t *buf = ops->tx_buf(ctx, &cap);
     uint16_t len = buf && cap > CTRL_WIRE_NOTIFY_HDR
                        ? ops->notify_peek(buf + CTRL_WIRE_NOTIFY_HDR, (uint16_t)(cap - CTRL_WIRE_NOTIFY_HDR)) : 0;
     if (!len) {
+        // A BLE holder with no buffer may have a notification waiting: retry on the timer, not every pass.
+        if (!buf && ops->tx_track) w->out_wait = CW_OW_BLOCKED;
         if (w->tm.interval_ms) telem_poll(w, ops, ctx, now);   // also with no buffer: it skips a late refresh
         return;
     }
@@ -605,14 +650,23 @@ static RADIO_COLD void poll_one(CtrlWire *w, const CtrlWireOps *ops, void *ctx, 
     buf[1] = CW_NOTIFY;
     buf[2] = buf[3] = 0;
     put16(buf + 4, len);
-    if (!ops->tx_send(ctx, &w->peer, (uint16_t)(CTRL_WIRE_NOTIFY_HDR + len))) return;
+    if (!ops->tx_send(ctx, &w->peer, (uint16_t)(CTRL_WIRE_NOTIFY_HDR + len))) {
+        if (ops->tx_track) w->out_wait = CW_OW_BLOCKED;
+        return;
+    }
+    if (ops->tx_track) {   // popped only once the last fragment is out (above, on a later pass)
+        ops->tx_track(ctx, true);
+        w->out_wait = CW_OW_NOTIFY;
+        return;
+    }
     ops->notify_commit();
     w->st.notifies++;
 }
 
-void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) {
-    if (!w->has_peer && !w->taken_owed) return;
-    uint32_t now = ops->now_us(ctx);
-    poll_one(w, ops, ctx, now);
+void ctrl_wire_poll2(CtrlWire *w, const CtrlWireOps *udp, void *uctx, const CtrlWireOps *ble, void *bctx) {
+    if (!ble || (!w->has_peer && !w->taken_owed)) w->out_wait = CW_OW_NONE;   // nothing in flight to wait on
+    if ((!w->has_peer && !w->taken_owed) || (!udp && !ble)) return;
+    uint32_t now = udp ? udp->now_us(uctx) : ble->now_us(bctx);
+    poll_one(w, udp, uctx, ble, bctx, now);
     wake_update(w, now);
 }

@@ -446,6 +446,7 @@ void wireless_init(void) {
 #ifdef DSPI_BT_AAC
     bt_audio_aac_config(!(r && r->bt_aac_off));
 #endif
+    bt_audio_le_config(r && (r->ctrl_enable & RADIO_CTRL_BLE));
     bt_audio_config(r ? r->bt_cfg : 0);
     radio_boot_restart(&s_radio, false);
 }
@@ -705,7 +706,7 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
 #endif
     BTP(btp_mark(BTP_P_BENCH);)
     name_follow();
-    ctrl_radio_poll(&s_radio);
+    bool again = ctrl_radio_poll(&s_radio);
     BTP(btp_mark(BTP_P_CTRL);)
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_poll();
@@ -718,6 +719,7 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
     BTP(btp_mark(BTP_P_MDNS);)
     tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     next_due(t0);
+    if (again) wireless_due_us = t0;   // a BLE request waits for its own pass
     BTP(btp_mark(BTP_P_TAIL);)
     pass_end(t0, time_us_32() - t0, snap);
 }
@@ -789,6 +791,11 @@ static void RADIO_HOT_RAM(poll_body)(void) {
     BTP(btp_mark(BTP_P_PRE);)
     if (!up) {
         boot_pass(t0);
+        return;
+    }
+    if (ctrl_radio_ble_step()) {   // alone in its pass; wireless_due_us is still t0, so the rest runs next
+        BTP(btp_mark(BTP_P_CTRL);)
+        pass_end(t0, time_us_32() - t0, PASS_SNAP);
         return;
     }
     bool rx = radio_boot_up_pass(&s_radio, hk);
@@ -904,6 +911,19 @@ bool wireless_store_take(void) {
     return true;
 }
 
+// A random static address (Core Vol 6 Part B 1.3.2.1): top two bits set, the rest neither all 0 nor all 1.
+static RADIO_COLD void ble_addr_make(uint8_t a[6]) {
+    uint64_t t = time_us_64();
+    uint32_t x = radio_crc32(0, usb_descriptor_str_serial, 16);
+    x = radio_crc32(x, &t, sizeof t);
+    uint32_t y = radio_crc32(~x, s_radio.mac, 6);
+    memcpy(a, &x, 4);
+    memcpy(a + 4, &y, 2);
+    a[5] |= 0xC0u;
+    if ((a[0] & a[1] & a[2] & a[3] & a[4] & (a[5] | 0xC0u)) == 0xFFu || !(a[0] | a[1] | a[2] | a[3] | a[4] | (a[5] & 0x3Fu)))
+        a[0] ^= 0x5Au;
+}
+
 void wireless_store_write(void) {
     RadioStoreRec *n = STAGE_REC;
     uint16_t ops = s_ops;
@@ -925,6 +945,8 @@ void wireless_store_write(void) {
     // A bond queued before the write, even one paired after the forget, goes with the rest.
     if (ops & OP_FORGET_BT) radio_store_forget_bonds(n);
     else if (ops & OP_BOND) bt_audio_bond_apply(n);
+    static const uint8_t zero6[6];
+    if ((n->ctrl_enable & RADIO_CTRL_BLE) && !memcmp(n->ble_addr, zero6, 6)) ble_addr_make(n->ble_addr);   // kept from then on
     radio_store_seal(n);
     const RadioStoreRec *o = wireless_store();
     bool join_changed = !o || memcmp(&o->wifi, &n->wifi, sizeof n->wifi) != 0 || o->wifi_enable != n->wifi_enable;
@@ -949,6 +971,7 @@ void wireless_store_write(void) {
 #ifdef DSPI_BT_AAC
     bt_audio_aac_config(!(r && r->bt_aac_off));
 #endif
+    bt_audio_le_config(r && (r->ctrl_enable & RADIO_CTRL_BLE));
     bt_audio_config(r ? r->bt_cfg : 0);
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;

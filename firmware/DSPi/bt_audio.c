@@ -21,6 +21,8 @@
 #include "usb_descriptors.h"
 #include "wireless.h"
 #include "radio/bt_auto.h"
+#include "radio/bt_le.h"
+#include "radio/ctrl_radio.h"
 #include "radio/bt_play.h"
 #include "radio/bt_prof.h"
 #include "radio/radio_boot.h"
@@ -168,6 +170,7 @@ static BtLease   *s_bt;       // &s_lease while the host is held, NULL when none
 static BtSel     *s_sel;      // the playout, NULL unless Bluetooth is the input
 static RadioBoot *s_rb;
 static uint8_t    s_cfg;
+static bool       s_le_on;    // BLE control (RADIO.CTRL_CONFIG): holds the lease without the sink
 static uint16_t   s_starts;   // stream starts already followed
 static uint16_t   s_auto_seen;   // stream starts auto_switch() already saw
 static uint32_t   s_skip_seen;   // slot 0's skipped frames as skip_trueup() last saw them
@@ -232,10 +235,14 @@ static inline bool airplay_holds(void) {
 }
 
 // Reachable: AUTO_SWITCH set, or Bluetooth the input or a pending switch's target. Inlined for the RAM poll gate.
+// A lease held for BLE control alone (sink off, or AirPlay holding it) is never reachable for audio.
 static inline __attribute__((always_inline)) bool reachable(void) {
-    return (s_cfg & BT_CFG_AUTO_SWITCH) || active_input_source == INPUT_SOURCE_BLUETOOTH ||
-           (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH);
+    return (s_cfg & BT_CFG_ON) && !airplay_holds() &&
+           ((s_cfg & BT_CFG_AUTO_SWITCH) || active_input_source == INPUT_SOURCE_BLUETOOTH ||
+            (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH));
 }
+
+static inline __attribute__((always_inline)) bool lease_wanted(void) { return (s_cfg & BT_CFG_ON) || s_le_on; }
 
 _Static_assert(BT_CFG_DISCOVERABLE == BT_SCAN_INQUIRY << 1 && BT_CFG_CONNECTABLE == BT_SCAN_PAGE << 1,
                "bt_cfg scan bits sit one above Write_Scan_Enable's");
@@ -299,6 +306,25 @@ static bool bond_at(void *ctx, uint8_t i, uint8_t addr[6]) {
 }
 
 static void name_fn(char out[32]) { device_name_get(out); }
+
+static bool le_addr(void *ctx, uint8_t addr[6]) {
+    (void)ctx;
+    const RadioStoreRec *r = wireless_store();
+    static const uint8_t zero[6];
+    if (!r || !memcmp(r->ble_addr, zero, 6)) return false;
+    memcpy(addr, r->ble_addr, 6);
+    return true;
+}
+static void le_link(void *ctx, bool up) {
+    (void)ctx;
+    ctrl_radio_ble_link(up);
+}
+static void le_msg(void *ctx, uint8_t *msg, uint16_t n) {
+    (void)ctx;
+    (void)msg;
+    (void)n;
+    ctrl_radio_ble_req();
+}
 
 // AVRCP absolute volume drives the user volume only (never mute or the master ceiling): level 0 silent
 // to CENTER_VOLUME_INDEX at 0 dB, 1 dB a level. Called inside bt_host_rx() and bt_host_tick(), main loop.
@@ -651,6 +677,10 @@ static void lease_take(void) {
     o->media_aac = media_aac;
     o->aac_off = !s_aac_on;
 #endif
+    o->le_addr = le_addr;
+    o->le_link = le_link;
+    o->le_msg = le_msg;
+    o->le_on = s_le_on;
     l->bond_pending = false;
     // A fresh host counts streams from 0: a playout still selected must not miss its first.
     s_starts = s_auto_seen = 0;
@@ -661,6 +691,7 @@ static void lease_take(void) {
 
 // Nothing of the lease is touched after this returns. An unwritten bond is lost (re-pair).
 static void lease_end(void) {
+    if (s_bt && s_bt->host.le_conn) ctrl_radio_ble_link(false);
     bt_ctl_detach(&s_rb->bt, &s_rb->bus);
     if (s_bt) memset(s_bt->bond, 0, sizeof s_bt->bond);
     s_bt = NULL;
@@ -731,12 +762,25 @@ void bt_audio_config(uint8_t cfg) {
     s_cfg = cfg & BT_CFG_MASK;
     // The return belongs to the auto switch, and turning Bluetooth off is a hand choice like any other.
     if ((s_cfg & (BT_CFG_ON | BT_CFG_AUTO_SWITCH)) != (BT_CFG_ON | BT_CFG_AUTO_SWITCH)) s_ret = BT_AUTO_NONE;
-    if (!(s_cfg & BT_CFG_ON) && s_bt) lease_end();
+    if (!lease_wanted() && s_bt) lease_end();
     if (s_bt) reach_sync(s_bt);
     wireless_wake();   // a lease to take or end, or a scan command to send
 }
 
-bool RADIO_HOT_RAM(bt_audio_leased)(void) { return s_bt != NULL; }
+// BLE control alone keeps the lease with scan 0: no phone reaches the sink.
+void bt_audio_le_config(bool on) {
+    s_le_on = on;
+    if (s_bt) {
+        bt_le_enable(&s_bt->host, on);
+        if (!lease_wanted()) lease_end();
+    }
+    wireless_wake();
+}
+
+BtHost *bt_audio_le_host(void) { return s_bt && s_bt->host.le_conn ? &s_bt->host : NULL; }
+
+// AirPlay yields to the sink only: a lease held for BLE control alone does not block it.
+bool RADIO_HOT_RAM(bt_audio_sink_held)(void) { return s_bt != NULL && (s_cfg & BT_CFG_ON); }
 bool bt_audio_streaming(void) { return s_bt && s_bt->host.av.state == BT_AV_STREAMING; }
 
 #ifdef DSPI_RADIO_BENCH
@@ -964,23 +1008,23 @@ static inline __attribute__((always_inline)) bool play_due(const BtSel *s, uint3
 // LED heartbeat's 0.5 s full pass: window clock, pause threshold, bt_host_tick() (retry, AVRCP and delay
 // report follows), the auto switch's return and the Bluetooth notify events.
 bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
-    if (!(s_cfg & BT_CFG_ON)) return false;
+    if (!lease_wanted()) return false;
     const BtSel *s = s_sel;
     if (s && play_due(s, now)) return true;
     const BtLease *l = s_bt;
     if (l) return l->host.ms.starts != s_auto_seen || reach_due(l);
-    return !airplay_holds();
+    return s_le_on || !airplay_holds();
 }
 
 void bt_audio_poll(bool busy) {
     (void)busy;
-    if (!(s_cfg & BT_CFG_ON)) {
+    if (!lease_wanted()) {
         bt_note();   // the lease ended with the sink: one event says the phone is gone
         return;
     }
     if (s_sel) play_poll(s_sel);
     if (!s_bt) {
-        if (airplay_holds()) return;
+        if (airplay_holds() && !s_le_on) return;
         lease_take();
     }
     reach_sync(s_bt);
@@ -1718,11 +1762,42 @@ _Static_assert(sizeof(AacTables) <= 0xFFFFu, "BT_AAC_STATUS table counts are u16
 _Static_assert(124u + 2u * BT_N_COUNT <= 164u, "BT_AUDIO_STATUS: counters reach the sequence fields at 164");
 _Static_assert(BT_L2_CHANS < 16u, "BT_AUDIO_STATUS byte 17: the channel count stays in its low nibble");
 
+// Little-endian fields; layout in pages/radio.def (BLE_STATUS).
+void bt_audio_ble_status(uint8_t out[BT_BLE_STATUS_LEN]) {
+    memset(out, 0, BT_BLE_STATUS_LEN);
+    uint8_t a[6];
+    uint8_t f = le_addr(NULL, a) ? 32u : 0u;
+    if (f)
+        for (unsigned i = 0; i < 6; i++) out[4 + i] = a[5 - i];
+    put16(out + 24, BT_LE_N_COUNT);
+    if (s_bt) {
+        const BtHost *h = &s_bt->host;
+        const BtLe *l = &h->le;
+        f |= 2u;
+        if (l->adv & BT_LE_A_ON) f |= 4u;
+        if (h->le_conn) f |= 8u;
+        if (h->le_conn && (l->att.cccd & BT_GATT_CCCD_NOTIFY)) f |= 16u;
+        if (l->adv & BT_LE_A_FAIL) f |= 128u;
+        out[1] = (uint8_t)(l->adv & 0x3Fu);
+        out[2] = l->mst;
+        out[3] = h->le_credits;
+        for (unsigned i = 0; i < 6; i++) out[10 + i] = l->peer[6 - i];
+        out[16] = l->peer[0];
+        out[17] = l->credits_max;
+        put16(out + 18, l->att.mtu);
+        put16(out + 20, l->dl_tx);
+        put16(out + 22, l->tx_max);
+        _Static_assert(26 + 2 * BT_LE_N_COUNT == BT_BLE_STATUS_LEN, "BLE_STATUS ends with the counters");
+        memcpy(out + 26, l->n, sizeof l->n);
+    }
+    out[0] = f;
+}
+
 // Little-endian fields; layout in pages/radio.def (BT_AUDIO_STATUS).
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     memset(out, 0, BT_AUDIO_STATUS_LEN);
     uint8_t f = s_cfg & BT_CFG_ON ? BT_AF_ON : 0u;
-    if ((s_cfg & BT_CFG_ON) && !s_bt && airplay_holds()) f |= BT_AF_NO_ARENA;
+    if ((s_cfg & BT_CFG_ON) && airplay_holds()) f |= BT_AF_NO_ARENA;
 #ifdef DSPI_RADIO_BENCH
     if (s_rb && s_rb->bt.state == BT_STATE_READY) f |= BT_AF_READY;   // no radio: bt_audio_init() never ran
 #else

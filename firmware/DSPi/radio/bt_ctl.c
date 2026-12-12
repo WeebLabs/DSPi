@@ -3,6 +3,7 @@
  * Sequence: research_bus.md 6.2 to 6.4; init script: bt_hci.c.
  */
 #include "bt_ctl.h"
+#include "bt_le.h"
 #include "bt_prof.h"
 #include "radio_ram.h"
 
@@ -246,12 +247,13 @@ static int RADIO_HOT_RAM(ack_irq)(BtCtl *c, RadioSvc *svc) {
 // interrupt gate"): short while the controller owes a reply, else the missed-interrupt bound.
 static inline uint32_t rx_gap(const BtHost *h) {
     if (h->waiting || !h->cmd_credits || (h->aclq_len && !h->acl_credits)) return RX_POLL_US;
-    return h->connected ? RX_SAFETY_US : RX_BACKSTOP_US;
+    return h->connected || h->le_conn ? RX_SAFETY_US : RX_BACKSTOP_US;
 }
 
 // The host restarts after each controller READY.
 static RADIO_COLD void link_restart(BtCtl *c, BtLink *l) {
     bt_host_init(l->host, &l->host->ops, l->scan, c->hci.info.acl_len, c->hci.info.acl_num);
+    bt_le_init(l->host, c->hci.info.le_len, c->hci.info.le_num);
     l->readies = c->readies;
     l->rx_len = l->tx_total = 0;
     l->rx_stage = l->tx_stage = 0;

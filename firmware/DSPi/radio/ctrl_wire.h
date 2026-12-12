@@ -1,12 +1,14 @@
 /*
- * ctrl_wire.h: UDP control framing (SDK-free). Token, rate limiter, SET dedupe, DISCOVER,
- * HELLO, open mode and the one network controller (the holder). Wire format and security model:
- * current_architecture.md "UDP control transport (Phase 4)" and "One network controller".
+ * ctrl_wire.h: UDP and BLE control framing (SDK-free). Token, rate limiter, SET dedupe, DISCOVER,
+ * HELLO, open mode and the one network controller (the holder) shared by both transports. Wire format
+ * and security model: current_architecture.md "UDP control transport (Phase 4)", "One network
+ * controller" and "BLE control transport (Phase 8)".
  */
 #ifndef CTRL_WIRE_H
 #define CTRL_WIRE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // Default UDP control port (plan decision D4). RADIO.CTRL_CONFIG can store another; clients probe this one.
@@ -20,6 +22,7 @@
 #define CTRL_WIRE_TOKEN_LEN     8u
 #define CTRL_WIRE_CHUNK_MAX     512u      // largest STORE.ALL_PARAMS_CHUNK payload either way
 #define CTRL_WIRE_SMALL_SET     64u       // VC_SET_MAX: copied off the packet buffer before dispatch
+#define CTRL_WIRE_BLE_MSG       276u      // largest BLE message either way (BT_LE_MSG_MAX); GETs are sized to it
 // DISCOVER reply payload. Fields are only appended, with CTRL_WIRE_VERSION unchanged: a host reads
 // the fields it knows by offset and ignores the rest. The caller fills [0, 64); ctrl_wire the holder tail.
 #define CTRL_WIRE_DISCOVER_LEN  97u
@@ -34,6 +37,10 @@
 
 enum { CW_SET = 0x01, CW_GET = 0x02, CW_DISCOVER = 0x10, CW_HELLO = 0x20, CW_BYE = 0x21,
        CW_NOTIFY = 0x40, CW_TAKEN = 0x41, CW_TELEM = 0x42, CW_REPLY = 0x80 };
+// CtrlWire.out_wait: a BLE send that could not start (retry at wake_at), or what is in flight.
+enum { CW_OW_NONE = 0, CW_OW_BLOCKED = 1, CW_OW_NOTIFY = 2, CW_OW_TAKEN = 3 };
+enum { CW_TX_LOST = 0, CW_TX_BUSY = 1, CW_TX_SENT = 2 };
+#define CTRL_WIRE_OUT_RETRY_US 10000u   // poll period while BLE output is blocked or in flight
 #define CTRL_WIRE_ST_IN_USE     0x0Au     // another client holds control; the request did not run
 
 // Telemetry push to the holder. Wire format: current_architecture.md "Telemetry push".
@@ -41,6 +48,7 @@ enum { CW_SET = 0x01, CW_GET = 0x02, CW_DISCOVER = 0x10, CW_HELLO = 0x20, CW_BYE
 #define CTRL_WIRE_TELEM_SEC_HDR 3u        // section id, payload length u16
 #define CTRL_WIRE_TELEM_MIN_MS  33u
 #define CTRL_WIRE_TELEM_MAX_MS  5000u
+#define CTRL_WIRE_TELEM_BLE_MS  250u      // floor for a BLE holder: a refresh of up to 276 B is ~1.1 KB/s
 #define CTRL_WIRE_TELEM_SUB_LEN 10u       // RADIO.TELEMETRY SET payload
 #define CTRL_WIRE_TELEM_GET_LEN 24u       // RADIO.TELEMETRY GET reply
 // Section ids. Each payload is byte for byte the reply of the GET (page << 8 | command) beside it.
@@ -59,11 +67,14 @@ enum { CW_TS_LEVELS = 1, CW_TS_RTA_BANDS = 2, CW_TS_RTA_STATUS = 3, CW_TS_LIMITE
 enum { CW_TE_NONE, CW_TE_UNSUB, CW_TE_BYE, CW_TE_HOLDER, CW_TE_LAPSE, CW_TE_CONFIG, CW_TE_TOKEN,
        CW_TE_RESTART, CW_TE_LINK };
 
+// A BLE central is ip 0, port 0 and its address in mac (ctrl_wire_addr_ble()); UDP never carries those.
 typedef struct {
     uint32_t ip;          // host order
     uint16_t port;
     uint8_t  mac[6];
 } CtrlAddr;
+
+static inline bool ctrl_wire_addr_ble(const CtrlAddr *a) { return !a->ip && !a->port; }
 
 // Counters for RADIO.CTRL_STATUS, wrapping u16.
 typedef struct {
@@ -114,6 +125,8 @@ typedef struct {
     bool     open;        // open mode: the token is not checked
     bool     has_peer;    // control is held; the holder is also the notification peer
     bool     taken_owed;  // a control-taken notice is owed to taken_to
+    bool     ble_on;      // BLE control on (enabled is UDP's); token and open mode are shared
+    uint8_t  out_wait;    // CW_OW_*: BLE output the poll waits on before peeking again
     CtrlAddr peer;        // the holder's address, matched on IP and port
     uint32_t peer_until;
     uint8_t  holder_id[CTRL_WIRE_ID_LEN];
@@ -154,20 +167,29 @@ typedef struct {
     // False when a section must be left out without reading it (section 2 while the analyser is not
     // running: its GET would re-arm an idle analyser). Asked before peek.
     bool (*telem_live)(uint8_t section);
+    // BLE only (NULL for UDP: sent means delivered). mark: the message just sent is a notification or
+    // notice to commit once its last fragment is out. Returns CW_TX_LOST, CW_TX_BUSY or CW_TX_SENT.
+    uint8_t (*tx_track)(void *ctx, bool mark);
 } CtrlWireOps;
 
 void ctrl_wire_init(CtrlWire *w);
-// Takes effect at once; a change of token or open mode, or a switch-off, drops the holder and the saved SET.
+// UDP. Takes effect at once; a change of token or open mode drops the holder and the saved SET, and
+// switching UDP off drops a UDP holder.
 void ctrl_wire_config(CtrlWire *w, const CtrlWireOps *ops, bool enabled, bool open, uint16_t port,
                       const uint8_t *token);
+void ctrl_wire_config_ble(CtrlWire *w, const CtrlWireOps *ops, bool on);   // off drops a BLE holder
 // One datagram for the control port. d may lie in the buffer tx_buf() returns: the header and a
 // small SET payload are copied out before anything is dispatched. bcast: sent to a broadcast address.
 void ctrl_wire_rx(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from, bool bcast,
                   const uint8_t *d, uint16_t n);
 // Holder lapse, and at most one datagram per call: the control-taken notice, a notification, telemetry.
-void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx);
+// Each goes by its address's transport; a NULL ops (that transport down) sends nothing.
+void ctrl_wire_poll2(CtrlWire *w, const CtrlWireOps *udp, void *uctx, const CtrlWireOps *ble, void *bctx);
+static inline void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx) { ctrl_wire_poll2(w, ops, ctx, NULL, NULL); }
 // Link or address lost, or a config change: the holder, any owed notice and telemetry are gone. why: CW_TE_*.
 void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops, uint8_t why);
+// The same for one transport only: its holder and its owed control-taken notice.
+void ctrl_wire_drop_xport(CtrlWire *w, const CtrlWireOps *ops, bool ble, uint8_t why);
 // RADIO.TELEMETRY SET from the holder (p: CTRL_WIRE_TELEM_SUB_LEN bytes) and GET. Return VC result codes.
 uint8_t ctrl_wire_telem_set(CtrlWire *w, uint32_t now, const uint8_t *p, uint16_t n);
 uint16_t ctrl_wire_telem_cmd(uint8_t section);   // its GET id, 0 for an unknown section

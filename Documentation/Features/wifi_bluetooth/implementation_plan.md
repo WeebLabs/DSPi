@@ -593,6 +593,30 @@ Bench variants add `-DDSPI_RADIO_BENCH=ON`, and `-DDSPI_LOOPBACK=ON` or `-DDSPI_
 
 **Exit criteria.** Three tests pass. The Console BLE transport is handed off.
 
+**Status (2026-12-12).** Built and host-tested, not run on hardware. Both platforms build clean. `bt_gatt_test`, `bt_le_test` and the cross-transport holder cases in `ctrl_wire_test` are in `tools/radio_test/run.sh`, and the suite passes. `tools/radio/ble_ctrl.py` and `python3 -m tools.dspi_test.run --transport ble` are written but never run (bleak is not installed). The three hardware tests above are still owed. Design and costs: `current_architecture.md` "BLE control transport (Phase 8)".
+
+Changes from the plan above:
+
+- One holder of control is shared by UDP and BLE (owner decision 2026-12-12). Both transports run at once, and takeover, reclaim and the control-taken notice work across them.
+- There is no `NOTIFY_CONSUMER_BLE`. The one network notify consumer serves whichever transport holds control. `notify.h` and `bt_l2cap.c` are untouched, and `bt_hci.c` needed nothing: the LE script steps live in `bt_host.c`.
+- A request is dispatched from the radio poll, not from the receive path.
+- Messages are capped at 276 B. A GET reply over BLE carries at most 268 B, so `STORE.ALL_PARAMS_CHUNK` goes in 256 B chunks.
+- Telemetry to a BLE holder has a 250 ms floor and one 276 B message per part.
+- New status command `RADIO.BLE_STATUS` (0x0D48).
+
+**Console contract (BLE transport).** It is a carrier for the existing UDP control protocol, with nothing new to parse.
+
+1. Scan for the 128-bit service UUID `dcdd934e-90a2-4b1b-acfe-65cb2a3eb724` in the advertising data. The scan response carries the unit name. On Android, connect with `TRANSPORT_LE`.
+2. Exchange MTU (the server offers 247), discover the service, and write 0x0001 to the CCCD of the reply characteristic `dcdd9350-90a2-4b1b-acfe-65cb2a3eb724` (notify).
+3. Send every request to the command characteristic `dcdd934f-90a2-4b1b-acfe-65cb2a3eb724`, preferably with write without response. A request is exactly the UDP datagram: the 20 B header with the token, then the payload. Split it into fragments of at most MTU - 4 bytes. Put one header byte before each fragment: 0x80 marks the first fragment, 0x40 the last, and bits 0 to 5 hold the index mod 64. A request that fits in one write uses 0xC0.
+4. Reassemble notifications the same way. Each finished message is exactly a UDP datagram from the device: a reply (8 B header), a notification (`A5 40`), a control-taken notice (`A5 41`) or a telemetry push (`A5 42`). Drop a message with a gap in the index.
+5. Keep at most one request outstanding. Resend on timeout with the same sequence number (about 1 s, since the link layer already retransmits). SET dedupe makes a resend safe. A new request cancels any message the device is still sending: the client sees fragments without a LAST and must discard them, never parse a partial message. A cancelled notification (`A5 40`) or control-taken notice (`A5 41`) is not lost. The device sends it again whole after the reply to the request, so the client simply drops the partial copy. A cancelled telemetry push (`A5 42`) is not resent; the next refresh replaces it.
+6. A message is at most 276 B either way. GET `wLength` up to 268 is answered whole. Move `STORE.ALL_PARAMS` in chunks of 256.
+7. HELLO with the client ID and name first, as over UDP. Control is shared with Wi-Fi clients: `IN_USE` names the holder, the take flag takes control, and the same client ID on the other transport reclaims silently. Send a request (HELLO works) at least every 10 s to keep control. A disconnect releases it.
+8. DISCOVER (type 0x10, zero token) works over BLE and returns the same 97 B as over UDP. Holder flags bit 2 (byte 64, value 4) means the holder is on BLE.
+9. BLE control is off by default. It is switched on over USB with `RADIO.CTRL_CONFIG` bit 1 (0x02). GET flags value 16 means BLE is live. Open mode and the token are shared with UDP. The link is unencrypted, so the token is visible to a sniffer in range.
+10. For telemetry, a BLE holder may subscribe with an interval of at least 250 ms. A smaller interval is raised to 250.
+
 ### Phase 9: aptX and aptX HD
 
 **Goal.** Android phones and Linux sources stream aptX and aptX HD. RP2040 inclusion is decided by measured CPU.

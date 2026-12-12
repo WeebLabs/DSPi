@@ -234,6 +234,7 @@ RADIO_EXTRA = [
     ("net_mdns_due", False),
     ("bt_audio_poll_due", False),
     ("ctrl_radio_due", False),
+    ("ctrl_radio_ble_step", False),
     ("bt_ctl_poll", False),
     ("link_unit", True),
     ("bt_ring_rx_peek", False),

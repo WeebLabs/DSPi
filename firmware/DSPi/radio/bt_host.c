@@ -6,6 +6,7 @@
  */
 #include "bt_host.h"
 #include "bt_hci.h"
+#include "bt_le.h"
 #include "radio_name.h"
 #include "radio_ram.h"
 
@@ -35,6 +36,9 @@
 #define OP_EIR              0x0C52u
 #define OP_SSP_MODE         0x0C56u
 #define OP_KEY_SIZE         0x1408u
+#define OP_LE_HOST_SUPPORT  0x0C6Du
+#define OP_LE_EVENT_MASK    0x2001u
+#define OP_LE_DEFAULT_DLEN  0x2024u
 
 #define EVT_CONN_COMPLETE   0x03u
 #define EVT_CONN_REQUEST    0x04u
@@ -48,6 +52,7 @@
 #define EVT_IO_CAP_REQUEST  0x31u
 #define EVT_USER_CONFIRM    0x33u
 #define EVT_SSP_COMPLETE    0x36u
+#define EVT_LE_META         0x3Eu
 
 #define REASON_AUTH_FAIL    0x05u
 #define REASON_RESOURCES    0x0Du
@@ -64,7 +69,8 @@
 #define AUTH_GENERAL_BOND   0x04u       // general bonding, no MITM (Just Works)
 
 static const uint8_t k_event_mask[8] = { 0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D };
-enum { S_MASK = 0, S_SSP, S_POLICY, S_COD, S_NAME, S_EIR, S_PAGE_TYPE, S_INQ_TYPE, S_PAGE_TO, S_COUNT };
+enum { S_MASK = 0, S_SSP, S_POLICY, S_COD, S_NAME, S_EIR, S_PAGE_TYPE, S_INQ_TYPE, S_PAGE_TO, S_LE_HOST, S_LE_MASK,
+       S_LE_DLEN, S_COUNT };
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static void wr16(uint8_t *p, uint16_t v) {
@@ -204,6 +210,10 @@ static uint16_t script_cmd(BtHost *h, uint8_t *o) {
     case S_PAGE_TYPE: op = OP_PAGE_SCAN_TYPE; p[0] = 1; n = 1; break;   // interlaced
     case S_INQ_TYPE: op = OP_INQ_SCAN_TYPE; p[0] = 1; n = 1; break;
     case S_PAGE_TO: op = OP_PAGE_TIMEOUT; wr16(p, PAGE_TIMEOUT_SLOTS); n = 2; break;
+    case S_LE_HOST: op = OP_LE_HOST_SUPPORT; p[0] = 1; p[1] = 0; n = 2; break;
+    // Connection complete, connection update, LTK request, parameter request, data length change.
+    case S_LE_MASK: op = OP_LE_EVENT_MASK; memset(p, 0, 8); p[0] = 0x75; n = 8; break;
+    case S_LE_DLEN: op = OP_LE_DEFAULT_DLEN; wr16(p, 251); wr16(p + 2, 2120); n = 4; break;
     default: return 0;
     }
     wr16(o, op);
@@ -231,17 +241,20 @@ void bt_host_rename(BtHost *h) {
         rename_queue(h, OP_LOCAL_NAME);
     if (ready || (cfg && (h->step > S_EIR || (h->step == S_EIR && h->waiting && h->wait_op == OP_EIR))))
         rename_queue(h, OP_EIR);
+    bt_le_rename(h);
 }
 
 bool RADIO_HOT_RAM(bt_host_tx_due)(const BtHost *h) {
-    if (h->aclq_len && h->acl_credits) return true;
+    if ((h->aclq_len && h->acl_credits) || ((h->le_owed & BT_LE_OWED_ACL) && h->le_credits)) return true;
     if (h->waiting || !h->cmd_credits) return false;
-    return h->cmdq_len || h->state == BT_HOST_CONFIG || (h->state == BT_HOST_READY && h->scan != h->scan_set);
+    return h->cmdq_len || h->state == BT_HOST_CONFIG || (h->state == BT_HOST_READY && h->scan != h->scan_set) ||
+           (h->le_owed & BT_LE_OWED_CMD);
 }
 
-uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
+static uint16_t host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
     if (!h->waiting && h->cmd_credits) {
         uint16_t n = 0;
+        bool le = false;
         if (h->cmdq_len && is_rename(h->cmdq)) {
             if (cap >= 3u + 248u) {
                 uint16_t op = rd16(h->cmdq + 2);
@@ -258,9 +271,13 @@ uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
             out[3] = h->scan;
             h->scan_set = h->scan;
             n = 4;
+        } else if (h->le_owed & BT_LE_OWED_CMD) {
+            n = bt_le_cmd(h, out, cap);
+            le = true;
         }
         if (n >= 3) {
             h->waiting = true;
+            h->wait_le = le;
             h->wait_op = rd16(out);
             h->cmd_credits--;
             h->n[BT_N_CMDS]++;
@@ -276,7 +293,15 @@ uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
         *type = BT_PKT_ACL;
         return n;
     }
-    return 0;
+    uint16_t n = bt_le_acl_tx(h, out, cap);
+    if (n) *type = BT_PKT_ACL;
+    return n;
+}
+
+uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
+    uint16_t n = host_tx(h, out, cap, type);
+    bt_le_sync(h);
+    return n;
 }
 
 // ---- connection and security ----
@@ -456,11 +481,21 @@ bool bt_host_secure(BtHost *h) {
 static uint16_t script_op(uint8_t step) {
     static const uint16_t ops[S_COUNT] = { OP_EVENT_MASK, OP_SSP_MODE, OP_DEF_LINK_POLICY, OP_COD,
                                            OP_LOCAL_NAME, OP_EIR, OP_PAGE_SCAN_TYPE, OP_INQ_SCAN_TYPE,
-                                           OP_PAGE_TIMEOUT };
+                                           OP_PAGE_TIMEOUT, OP_LE_HOST_SUPPORT, OP_LE_EVENT_MASK,
+                                           OP_LE_DEFAULT_DLEN };
     return step < S_COUNT ? ops[step] : 0u;
 }
 
 static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, uint8_t rn) {
+    if (h->wait_le) {
+        h->wait_le = false;
+        if (status) {
+            h->n[BT_N_CMD_FAILS]++;
+            note(h, BT_HE_CMD, op, status);
+        }
+        bt_le_cmd_done(h, op, status);
+        return;
+    }
     if (status) {
         h->n[BT_N_CMD_FAILS]++;
         note(h, BT_HE_CMD, op, status);
@@ -562,14 +597,21 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         }
         break;
     }
+    case EVT_LE_META:
+        bt_le_meta(h, q, len);
+        break;
     case EVT_DISCONNECTED:
+        if (len >= 4 && !q[0] && h->le_conn && (rd16(q + 1) & 0x0FFFu) == h->le.handle) {   // the LE link first:
+            bt_le_down(h);   // a BR/EDR handle no longer connected may hold the same value
+            break;
+        }
         if (len < 4 || q[0] || !h->connected || (rd16(q + 1) & 0x0FFFu) != h->handle) break;
         h->disc_reason = q[3];
         h->n[BT_N_DISCONNECTS]++;
         link_gone(h);
         break;
     case EVT_AUTH_COMPLETE:
-        if (len < 3 || !h->connected) break;
+        if (len < 3 || !h->connected || (rd16(q + 1) & 0x0FFFu) != h->handle) break;
         if (q[0]) {
             note(h, BT_HE_PAIRING, OP_AUTH_REQ, q[0]);
             security_done(h, false);
@@ -578,7 +620,7 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         }
         break;
     case EVT_ENC_CHANGE:
-        if (len < 4 || !h->connected) break;
+        if (len < 4 || !h->connected || (rd16(q + 1) & 0x0FFFu) != h->handle) break;
         if (q[0] || !q[3]) {
             h->encrypted = false;
             if (q[0]) security_done(h, false);
@@ -588,7 +630,13 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         break;
     case EVT_NOCP:
         for (uint8_t i = 0; len >= 1u + 4u * (i + 1u) && i < q[0]; i++) {
-            if ((rd16(q + 1 + 4 * i) & 0x0FFFu) != h->handle) continue;
+            uint16_t hd = rd16(q + 1 + 4 * i) & 0x0FFFu;
+            if (h->le_conn && hd == h->le.handle) {
+                uint16_t c = (uint16_t)(h->le_credits + rd16(q + 3 + 4 * i));
+                h->le_credits = (uint8_t)(c > h->le.credits_max ? h->le.credits_max : c);
+                continue;
+            }
+            if (hd != h->handle) continue;
             uint16_t c = (uint16_t)(h->acl_credits + rd16(q + 3 + 4 * i));
             h->acl_credits = (uint8_t)(c > h->acl_credits_max ? h->acl_credits_max : c);
         }
@@ -642,6 +690,7 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num) {
     uint16_t starts = h->ms.starts;   // bt_audio.c follows this count; a controller restart must not rewind it
     BtHostOps o = *ops;               // ops may be h's own (bt_ctl.c restarts the host with them)
+    if (h->le_conn && o.le_link) o.le_link(o.ctx, false);   // a controller restart drops the central
     memset(h, 0, sizeof *h);
     h->ms.starts = starts;
     h->ops = o;
@@ -668,6 +717,8 @@ void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t 
     h->now_us = now_us;
     if (type == BT_PKT_EVT) {
         event(h, p, n);
+    } else if (type == BT_PKT_ACL && n >= BT_ACL_HDR && h->le_conn && (rd16(p) & 0x0FFFu) == h->le.handle) {
+        bt_le_acl(h, p, n);
     } else if (type == BT_PKT_ACL && n >= BT_ACL_HDR && h->connected) {
         uint16_t hd = rd16(p), len = rd16(p + 2);
         if ((hd & 0x0FFFu) != h->handle || len + BT_ACL_HDR > n) return;
@@ -677,4 +728,5 @@ void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t 
     ini_kick(h);
     bt_rc_kick(h, now_us);
     if ((h->av.dr & (BT_DR_ON | BT_DR_SENT)) == BT_DR_ON) bt_av_kick(h, now_us);   // the initial report, owed
+    bt_le_sync(h);
 }

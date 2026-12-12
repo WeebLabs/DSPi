@@ -16,7 +16,8 @@ mkdir -p "$WORK"
 SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
       "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
       "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/bt_avrcp.c" "$RADIO/sbc_dec.c" "$RADIO/bt_play.c"
-      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c" "$RADIO/radio_id.c")
+      "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c" "$RADIO/radio_id.c"
+      "$RADIO/bt_le.c" "$RADIO/bt_gatt.c")
 # The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
         -DDSPI_RADIO_BENCH -I"$RADIO" -I"$HERE")
@@ -34,7 +35,7 @@ for d in "" -DDSPI_RADIO_BENCH; do   # the AAC probe bench build (bluetooth_aac_
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_AAC_PROBE -c "$RADIO/bt_avdtp.c" -o "$WORK/bt_avdtp.aac.o"
 done
 for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350)
-    for f in bt_avdtp.c bt_host.c bt_l2cap.c bt_play.c; do
+    for f in bt_avdtp.c bt_host.c bt_l2cap.c bt_play.c bt_le.c; do
         cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_BT_AAC -c "$RADIO/$f" -o "$WORK/${f%.c}.btaac.o"
     done
 done
@@ -80,6 +81,13 @@ echo "== bt_host_test, AAC sink build (DSPI_BT_AAC: the whole suite, then negoti
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_host_test_btaac" "$HERE/bt_host_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" \
     "$RADIO/aac_dec.c" "$HERE/fake_radio.c"
 "$WORK/bt_host_test_btaac" 20000 || status=1
+
+echo "== bt_gatt_test (fixed GATT database and ATT server: iOS and Android discovery, errors; fuzz: 200000 PDUs)"
+cc "${CFLAGS[@]}" -o "$WORK/bt_gatt_test" "$HERE/bt_gatt_test.c" "$RADIO/bt_gatt.c"
+"$WORK/bt_gatt_test" 200000 || status=1
+echo "== bt_le_test (BLE control link through the host: advertising, ATT, message fragments, credits; fuzz: 100000 rounds)"
+cc "${CFLAGS[@]}" -o "$WORK/bt_le_test" "$HERE/bt_le_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
+"$WORK/bt_le_test" 100000 || status=1
 
 echo "== bt_notify_test (Bluetooth notify events through notify.c)"
 cc "${CFLAGS[@]}" -DDSPI_RADIO=1 -I"$HERE/stubs" -I"$ROOT/firmware/DSPi" -o "$WORK/bt_notify_test" "$HERE/bt_notify_test.c" "$ROOT/firmware/DSPi/notify.c"

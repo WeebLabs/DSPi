@@ -654,6 +654,7 @@ class UdpDspiDevice(DspiDevice):
     byte directly. STORE.ALL_PARAMS, which no datagram holds, is moved with STORE.ALL_PARAMS_CHUNK."""
 
     _BUSY_RETRY_S = 3.0
+    CHUNK = UDP_CHUNK   # STORE.ALL_PARAMS_CHUNK size; BLE uses 256 (its messages are 276 B)
 
     def __init__(self, host: str, token: bytes, port: int = UDP_PORT_DEFAULT, timeout_ms: int = 1500,
                  registry=None, link: UdpLink | None = None):
@@ -676,7 +677,7 @@ class UdpDspiDevice(DspiDevice):
         if cid == STORE_ALL_PARAMS:
             return self._bulk(is_get, data_or_len)
         size = data_or_len if is_get else len(data_or_len)
-        if cid == STORE_ALL_PARAMS_CHUNK and size > UDP_CHUNK:
+        if cid == STORE_ALL_PARAMS_CHUNK and size > self.CHUNK:
             return self._split_chunk(is_get, wvalue, windex, data_or_len)
         kind = UDP_GET if is_get else UDP_SET
         payload = b"" if is_get else bytes(data_or_len)
@@ -698,14 +699,14 @@ class UdpDspiDevice(DspiDevice):
             out = b""
             while len(out) < n_or_data:
                 part = self._xfer("GET", STORE_ALL_PARAMS_CHUNK & 0xFF, off + len(out), windex,
-                                  min(UDP_CHUNK, n_or_data - len(out)))
+                                  min(self.CHUNK, n_or_data - len(out)))
                 out += part
-                if len(part) < UDP_CHUNK:
+                if len(part) < self.CHUNK:
                     break
             return out
         data = bytes(n_or_data)
-        for o in range(0, len(data), UDP_CHUNK):
-            self._xfer("SET", STORE_ALL_PARAMS_CHUNK & 0xFF, off + o, windex, data[o:o + UDP_CHUNK])
+        for o in range(0, len(data), self.CHUNK):
+            self._xfer("SET", STORE_ALL_PARAMS_CHUNK & 0xFF, off + o, windex, data[o:o + self.CHUNK])
         return len(data)
 
     def _chunk(self, is_get, off, n_or_data):
@@ -725,14 +726,14 @@ class UdpDspiDevice(DspiDevice):
             if is_get:
                 out = b""
                 while len(out) < data_or_len:
-                    part = self._chunk(True, len(out), min(UDP_CHUNK, data_or_len - len(out)))
+                    part = self._chunk(True, len(out), min(self.CHUNK, data_or_len - len(out)))
                     if not part:
                         break
                     out += part
                 return out
             data = bytes(data_or_len)
-            for off in range(0, len(data), UDP_CHUNK):
-                self._chunk(False, off, data[off:off + UDP_CHUNK])
+            for off in range(0, len(data), self.CHUNK):
+                self._chunk(False, off, data[off:off + self.CHUNK])
             return len(data)
         except UdpStall as e:
             raise UdpStall(STORE_ALL_PARAMS & 0xFF, "GET" if is_get else "SET", e.status) from e

@@ -186,7 +186,7 @@ void airplay_config(bool enabled) {
 void airplay_poll(void) {
     if (!s_enabled) return;
     if (!s_ap) {
-        if (!fits(input_arena_get_owner()) || bt_audio_leased()) return;
+        if (!fits(input_arena_get_owner()) || bt_audio_sink_held()) return;
         lease_take();
     }
     // The bench sink's buffer, if lent, gives way to the lease's.
@@ -199,7 +199,7 @@ bool RADIO_HOT_RAM(airplay_leased)(void) { return s_ap != NULL; }
 
 // A held lease counts as always due (an AirPlay session keeps every pass); otherwise only lease_take.
 bool RADIO_HOT_RAM(airplay_due)(void) {
-    return s_enabled && (s_ap || (fits(input_arena_get_owner()) && !bt_audio_leased()));
+    return s_enabled && (s_ap || (fits(input_arena_get_owner()) && !bt_audio_sink_held()));
 }
 
 void airplay_rename(void) {
@@ -221,7 +221,7 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     memset(out, 0, AIRPLAY_STATUS_LEN);
     const ApRecv *a = s_ap;
     uint8_t f = s_enabled ? AIRPLAY_F_ENABLED : 0u;
-    if (s_enabled && !a && (!fits(input_arena_get_owner()) || bt_audio_leased())) f |= AIRPLAY_F_NO_ARENA;
+    if (s_enabled && !a && (!fits(input_arena_get_owner()) || bt_audio_sink_held())) f |= AIRPLAY_F_NO_ARENA;
     if (s_mdns->want_raop && s_mdns->state == MDNS_ON) f |= AIRPLAY_F_ADVERTISED;
     put16(out + 82, s_tcp->st.refused);
     if (a) {

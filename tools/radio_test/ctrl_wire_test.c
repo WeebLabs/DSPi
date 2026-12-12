@@ -2,7 +2,8 @@
  * ctrl_wire_test.c: UDP control framing against a stub dispatcher that records its calls.
  * Header parse, token reject, SET dedupe, BUSY retry, DISCOVER silence while disabled, the
  * reply cap for unauthenticated senders, the bad-token limiter, the peer and notifications,
- * open mode, the one network controller (claim, reclaim, IN_USE, takeover, BYE, lapse) and telemetry push.
+ * open mode, the one network controller (claim, reclaim, IN_USE, takeover, BYE, lapse), telemetry push,
+ * and the holder shared between UDP and BLE (each reply, notice and push on its own transport).
  */
 #include <stdlib.h>
 #include <string.h>
@@ -128,7 +129,7 @@ static bool s_tx_send(void *ctx, const CtrlAddr *to, uint16_t len) {
 static uint32_t s_now(void *ctx) { (void)ctx; return t_now; }
 
 static const CtrlWireOps ops = { s_get, s_set, s_get_done, s_discover, s_peer, s_peek, s_commit, s_reset,
-                                 s_tx_buf, s_tx_send, s_now, s_tpeek, s_live };
+                                 s_tx_buf, s_tx_send, s_now, s_tpeek, s_live, NULL };
 
 static const uint8_t TOKEN[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
 static const CtrlAddr A = { 0xC0A80105u, 50000, { 2, 0, 0, 0, 0, 1 } };
@@ -376,10 +377,12 @@ static void test_peer(void) {
     ctrl_wire_poll(&w, &ops, NULL);
     CHECK(tx_count == before + 1 && tx[0] == 0xA5 && tx[1] == 0x40 && tx[4] == 8 && tx[5] == 0 && tx_len == 14 &&
           tx[6] == 0x02 && tx_to.ip == A.ip && commits == 1, "one notification per poll, 6-byte header");
+    uint32_t wake0 = w.wake_at;
     tx_full = true;
     ctrl_wire_poll(&w, &ops, NULL);
     tx_full = false;
     CHECK(commits == 1, "no buffer: kept for the next poll");
+    CHECK(w.out_wait == CW_OW_NONE && w.wake_at == wake0, "UDP: no BLE output wait, the wake time unchanged");
     ctrl_wire_poll(&w, &ops, NULL);
     CHECK(commits == 2, "sent once the buffer is free");
     // A legacy HELLO from another address is refused while A holds; once A says BYE, B is the peer.
@@ -1137,6 +1140,147 @@ static void test_telem_epoch(void) {
 }
 
 // Random datagrams: never crash, never run anything without the token.
+// ---- BLE: a second ops table whose packet path records separately; the holder is shared ----
+
+static uint8_t  btx[CTRL_WIRE_BLE_MSG];
+static uint16_t btx_len;
+static int      btx_count;
+static bool     btx_full;
+static uint8_t *b_tx_buf(void *ctx, uint16_t *cap) {
+    (void)ctx;
+    *cap = CTRL_WIRE_BLE_MSG;
+    return btx_full ? NULL : btx;
+}
+static bool b_tx_send(void *ctx, const CtrlAddr *to, uint16_t len) {
+    (void)ctx;
+    CHECK(ctrl_wire_addr_ble(to), "a BLE send goes to the central");
+    btx_len = len;
+    btx_count++;
+    return true;
+}
+static const CtrlWireOps bops = { s_get, s_set, s_get_done, s_discover, s_peer, s_peek, s_commit, s_reset,
+                                  b_tx_buf, b_tx_send, s_now, s_tpeek, s_live, NULL };
+static const CtrlAddr L = { 0, 0, { 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6 } };
+
+// A request from the central, in place in the BLE message buffer as bt_le.c leaves it.
+static int bsend(CtrlWire *w, uint8_t type, uint16_t seq, const uint8_t *tok, uint8_t bReq, uint16_t wi, uint16_t wl,
+                 const uint8_t *pl, uint16_t plen) {
+    int before = btx_count;
+    uint16_t n = req(btx, type, seq, tok, bReq, 0x0007, wi, wl, pl, plen);
+    ctrl_wire_rx(w, &bops, NULL, &L, false, btx, n);
+    return btx_count - before;
+}
+static int bhello(CtrlWire *w, uint16_t seq, uint8_t id, const char *name, bool take) {
+    uint8_t pl[CTRL_WIRE_HELLO_LEN];
+    uint16_t n = hello_pl(pl, id, name, take);
+    return bsend(w, CW_HELLO, seq, TOKEN, 0x14, 0x0102, n, pl, n);
+}
+static uint8_t bstatus(void) { return btx[4]; }
+static void poll2(CtrlWire *w, bool udp_up, bool ble_up) {
+    ctrl_wire_poll2(w, udp_up ? &ops : NULL, NULL, ble_up ? &bops : NULL, NULL);
+}
+
+static void test_ble_holder(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    ctrl_wire_config_ble(&w, &bops, true);
+    btx_full = false;
+    t_now = 7000000;
+    hello(&w, &A, 1, TOKEN, 0x11, "Alpha", false);
+    CHECK(bhello(&w, 2, 0x22, "Phone", false) == 1 && bstatus() == CTRL_WIRE_ST_IN_USE &&
+          name_is(btx + CTRL_WIRE_REPLY_HDR, "Alpha") && w.peer.ip == A.ip, "BLE HELLO without take: IN_USE with the UDP holder's name");
+    CHECK(bsend(&w, CW_GET, 3, TOKEN, 0x14, 0x0102, 8, NULL, 0) == 1 && bstatus() == CTRL_WIRE_ST_IN_USE && n_gets == 0,
+          "BLE GET while UDP holds: IN_USE");
+    int u0 = tx_count;
+    CHECK(bhello(&w, 4, 0x22, "Phone", true) == 1 && bstatus() == 0 && ctrl_wire_addr_ble(&w.peer) && w.taken_owed &&
+          tx_count == u0 && w.hst.takeovers == 1, "BLE takes over: answered over BLE only");
+    int b0 = btx_count;
+    poll2(&w, true, true);
+    CHECK(tx_count == u0 + 1 && tx_to.ip == A.ip && tx[1] == CW_TAKEN && name_is(tx + 6, "Phone") && btx_count == b0,
+          "the control-taken notice goes to A over UDP");
+    notes_pending = 2;
+    poll2(&w, true, true);
+    CHECK(btx_count == b0 + 1 && btx[1] == CW_NOTIFY && commits == 1 && tx_count == u0 + 1, "notifications to the BLE holder");
+    btx_full = true;
+    poll2(&w, true, true);
+    btx_full = false;
+    CHECK(commits == 1, "BLE output busy: the notification waits");
+    poll2(&w, true, false);
+    CHECK(commits == 1 && w.has_peer, "BLE ops down: nothing sent, the holder stays until its link event");
+    CHECK(hello(&w, &A, 5, TOKEN, 0x11, "Alpha", false) == 1 && rstatus() == CTRL_WIRE_ST_IN_USE &&
+          name_is(tx + CTRL_WIRE_REPLY_HDR, "Phone"), "UDP HELLO without take: IN_USE with the BLE holder's name");
+    xsend(&w, &C, true, CW_DISCOVER, 6, NULL, 0, NULL, 0);
+    const uint8_t *h = tx + CTRL_WIRE_REPLY_HDR + CTRL_WIRE_DISC_HOLDER;
+    CHECK(h[0] == 6 && h[1] == 0x22 && name_is(h + 1 + CTRL_WIRE_ID_LEN, "Phone"), "DISCOVER over UDP: held, on BLE, ID and name");
+    CHECK(bsend(&w, CW_DISCOVER, 7, NULL, 0, 0, 0, NULL, 0) == 1 && btx[1] == 0x90 && btx_len == CTRL_WIRE_REPLY_HDR + 97u &&
+          btx[CTRL_WIRE_REPLY_HDR + CTRL_WIRE_DISC_HOLDER] == 6, "DISCOVER over BLE: the same 97 bytes");
+    // The BLE holder's telemetry: at most every 250 ms, and pushed over BLE.
+    uint8_t pl[CTRL_WIRE_TELEM_SUB_LEN];
+    uint16_t n = sub_pl(pl, 50, B(CW_TS_LEVELS), 0, 0, 0);
+    CHECK(bsend(&w, CW_SET, 8, TOKEN, TELEM_REQ, TELEM_PAGE, n, pl, n) == 1 && bstatus() == 0 &&
+          w.tm.interval_ms == CTRL_WIRE_TELEM_BLE_MS, "BLE subscription clamped to 250 ms");
+    notes_pending = 0;
+    b0 = btx_count;
+    poll2(&w, true, true);
+    CHECK(btx_count == b0 + 1 && btx[1] == CW_TELEM, "telemetry over BLE");
+    // SET dedupe works for the central as for a UDP sender.
+    uint8_t v[2] = { 9, 9 };
+    int s0 = n_sets;
+    bsend(&w, CW_SET, 9, TOKEN, 0x14, 0x0102, 2, v, 2);
+    bsend(&w, CW_SET, 9, TOKEN, 0x14, 0x0102, 2, v, 2);
+    CHECK(n_sets == s0 + 1 && w.st.dedupe == 1, "a repeated BLE SET is not run again");
+    // The same nonzero ID from UDP reclaims silently, and back again.
+    int r0 = resets;
+    CHECK(hello(&w, &B, 10, TOKEN, 0x22, "Phone", false) == 1 && rstatus() == 0 && w.peer.ip == B.ip && !w.taken_owed &&
+          w.hst.reclaims == 1 && resets == r0 + 1 && w.tm.interval_ms == 0, "same ID over UDP: silent reclaim, telemetry ends");
+    CHECK(bhello(&w, 11, 0x22, "Phone", false) == 1 && bstatus() == 0 && ctrl_wire_addr_ble(&w.peer) && !w.taken_owed &&
+          w.hst.reclaims == 2, "and back over BLE");
+    // A BLE link drop frees a BLE holder; a UDP address loss does not touch it.
+    ctrl_wire_drop_xport(&w, &ops, false, CW_TE_LINK);
+    CHECK(w.has_peer && ctrl_wire_addr_ble(&w.peer), "UDP address lost: the BLE holder stays");
+    ctrl_wire_drop_xport(&w, &bops, true, CW_TE_LINK);
+    CHECK(!w.has_peer && peer_on == 0 && !w.ded_valid, "BLE link gone: holder and saved SET dropped");
+    CHECK(hello(&w, &A, 12, TOKEN, 0x11, "Alpha", false) == 1 && rstatus() == 0 && w.peer.ip == A.ip, "UDP claims again");
+    ctrl_wire_drop_xport(&w, &bops, true, CW_TE_LINK);
+    CHECK(w.has_peer && w.peer.ip == A.ip, "a BLE link drop leaves a UDP holder");
+}
+
+static void test_ble_config(void) {
+    CtrlWire w;
+    fresh(&w, true, TOKEN);
+    CHECK(bsend(&w, CW_DISCOVER, 1, NULL, 0, 0, 0, NULL, 0) == 0, "BLE off: DISCOVER silent");
+    CHECK(bsend(&w, CW_GET, 2, TOKEN, 0x14, 0x0102, 8, NULL, 0) == 1 && bstatus() == 0x09 && n_gets == 0,
+          "BLE off: the token holder learns DISABLED");
+    CHECK(bsend(&w, CW_GET, 3, NULL, 0x14, 0x0102, 8, NULL, 0) == 0, "BLE off: a bad token is silent");
+    ctrl_wire_config_ble(&w, &bops, true);
+    CHECK(bsend(&w, CW_GET, 4, NULL, 0x14, 0x0102, 8, NULL, 0) == 1 && bstatus() == 0x08, "BLE on: bad token gets AUTH");
+    CHECK(bsend(&w, CW_GET, 5, TOKEN, 0x14, 0x0102, 8, NULL, 0) == 1 && bstatus() == 0 && ctrl_wire_addr_ble(&w.peer),
+          "BLE GET claims while free");
+    // UDP off keeps the BLE holder; UDP requests are then refused while BLE carries on.
+    ctrl_wire_config(&w, &ops, false, false, 0, TOKEN);
+    CHECK(w.has_peer && ctrl_wire_addr_ble(&w.peer), "UDP switched off: BLE holder kept");
+    CHECK(xsend(&w, &A, false, CW_GET, 6, TOKEN, 8, NULL, 0) == 1 && rstatus() == 0x09, "UDP off: DISABLED");
+    CHECK(bsend(&w, CW_GET, 7, TOKEN, 0x14, 0x0102, 8, NULL, 0) == 1 && bstatus() == 0, "BLE still answered");
+    // Open mode is shared: on, any token works over BLE too; a change drops the holder whatever its transport.
+    ctrl_wire_config(&w, &ops, false, true, 0, TOKEN);
+    CHECK(!w.has_peer, "open mode change drops the BLE holder");
+    CHECK(bsend(&w, CW_GET, 8, NULL, 0x14, 0x0102, 8, NULL, 0) == 1 && bstatus() == 0, "open mode: BLE needs no token");
+    // A UDP takeover leaves a notice owed to the central; BLE switched off drops the notice with the transport.
+    ctrl_wire_config(&w, &ops, true, true, 0, TOKEN);
+    hello(&w, &A, 9, TOKEN, 0x11, "Alpha", true);
+    CHECK(w.taken_owed && ctrl_wire_addr_ble(&w.taken_to) && w.peer.ip == A.ip, "UDP takes over from the central");
+    ctrl_wire_config_ble(&w, &bops, false);
+    CHECK(!w.taken_owed && w.has_peer && w.peer.ip == A.ip, "BLE off: its notice dropped, the UDP holder kept");
+    hello(&w, &A, 10, TOKEN, 0x11, "Alpha", false);
+    ctrl_wire_config_ble(&w, &bops, true);
+    bhello(&w, 11, 0x22, "Phone", true);
+    int u0 = tx_count;
+    poll2(&w, false, true);
+    CHECK(!w.taken_owed && tx_count == u0, "no UDP address: the notice to the UDP holder is dropped, not sent");
+    ctrl_wire_config(&w, &ops, true, true, 0, NULL);
+    CHECK(!w.has_peer, "token change drops the BLE holder");
+}
+
 static void test_fuzz(long n, bool open) {
     CtrlWire w;
     fresh(&w, true, TOKEN);
@@ -1201,6 +1345,8 @@ int main(int argc, char **argv) {
     test_telem_busy();
     test_telem_rta_idle();
     test_telem_epoch();
+    test_ble_holder();
+    test_ble_config();
     long n = argc > 1 ? atol(argv[1]) : 200000;
     test_fuzz(n, false);
     test_fuzz(n / 4, true);

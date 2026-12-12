@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "radio/bt_host.h"
 #include "radio/radio_store.h"
 
 struct RadioBoot;
@@ -33,13 +34,18 @@ void bt_audio_config(uint8_t cfg);   // the stored bt_cfg, at init and after eac
 void bt_audio_poll(bool busy);       // each wireless pass while the radio is UP; busy: it already did work
 bool bt_audio_poll_due(uint32_t now); // false: bt_audio_poll() would change nothing at now
 void bt_audio_rename(void);          // the unit name changed: the controller's name and EIR follow
-bool bt_audio_leased(void);
+bool bt_audio_sink_held(void);       // the sink holds the host lease (AirPlay waits); BLE control alone does not
+// RADIO.CTRL_CONFIG BLE bit, at init and after each settings write: the lease is held for it too.
+void bt_audio_le_config(bool on);
+BtHost *bt_audio_le_host(void);       // the host while an LE central is connected, else NULL
 bool bt_audio_streaming(void);       // AVDTP streaming (the phone sent START), whether or not playout is ready
 // Settings write (wireless.c): moves a bond paired since the last write into the record.
 void bt_audio_bond_apply(RadioStoreRec *n);
 // Bonds forgotten (wireless.c, after the write): drops the link and the unwritten bond.
 void bt_audio_unpair(void);
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]);
+#define BT_BLE_STATUS_LEN 52u
+void bt_audio_ble_status(uint8_t out[BT_BLE_STATUS_LEN]);   // RADIO.BLE_STATUS, bits 1 and 64 of byte 0 the caller's
 // RADIO.BT_REMOTE: an AVRCP pass-through press (BT_PT_*); 1 sent, 0 queue full, -1 no AVRCP channel.
 int bt_audio_remote(uint8_t action);
 #define BT_REMOTE_STATUS_LEN 8u

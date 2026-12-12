@@ -21,11 +21,14 @@ static uint32_t g_now = 1000;
 static const uint8_t k_phone[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
 static const uint8_t k_other[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
 #define HANDLE 0x000Bu
+// The configuration script before the scan write: BR/EDR, then the three LE steps (bt_le.c).
+#define SCRIPT_OPS 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18, 0x0C6D, 0x2001, 0x2024
 #define T_BT 5u   // the Bluetooth input as the return tests number it
+// media_aac and aac_off (the AAC cases set their own), then the BLE control callbacks, off here.
 #ifdef DSPI_BT_AAC
-#define AAC_OPS , NULL, false   // media_aac and aac_off: the AAC cases set their own
+#define AAC_OPS , NULL, false, NULL, NULL, NULL, false
 #else
-#define AAC_OPS
+#define AAC_OPS , NULL, NULL, NULL, false
 #endif
 
 // ---- test bond store and callbacks ----
@@ -251,7 +254,7 @@ static uint16_t open_chan(uint16_t psm, uint16_t rcid, uint16_t mtu) {
 }
 
 static void config_script(void) {
-    static const uint16_t ops[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
+    static const uint16_t ops[] = { SCRIPT_OPS };
     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
         EXPECT_CMD(ops[i]);
         if (ops[i] == 0x0C13) CHECK(g_out[2] == 248 && !memcmp(g_out + 3, "DSPi Test", 10), "local name");
@@ -285,14 +288,15 @@ static void connect(const uint8_t addr[6]) {
     CHECK(g_h.connected && g_h.handle == HANDLE, "connected");
 }
 
+// On the link's own handle: security events for another handle are ignored (the fuzz reconnects on others).
 static void encrypt(uint8_t key_size) {
     uint8_t e[4] = { 0 };
-    wr16(e + 1, HANDLE);
+    wr16(e + 1, g_h.handle);
     e[3] = 1;
     evt(0x08, e, 4);
     EXPECT_CMD(0x1408);
     uint8_t r[3];
-    wr16(r, HANDLE);
+    wr16(r, g_h.handle);
     r[2] = key_size;
     cc(0x1408, 0, r, 3);
 }
@@ -1698,7 +1702,7 @@ static void run_out(const char *want, int *names, int *eirs, int *total, int lin
 
 // The script up to and including the command at index stop, left unanswered.
 static void script_until(const BtHostOps *ops, unsigned stop) {
-    static const uint16_t seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
+    static const uint16_t seq[] = { SCRIPT_OPS };
     bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     for (unsigned i = 0; i <= stop; i++) {
         EXPECT_CMD(seq[i]);
@@ -1788,7 +1792,7 @@ static void rename_tests(const BtHostOps *ops) {
     CHECK(g_h.cmdq_len == 0, "early rename: nothing queued");
     cc(0x0C56, 0, NULL, 0);
     run_out("Early", &nm, &ei, &tot, __LINE__);
-    CHECK(nm == 1 && ei == 1 && tot == 8 && g_h.state == BT_HOST_READY, "early rename: no duplicate (%d %d %d)", nm, ei, tot);
+    CHECK(nm == 1 && ei == 1 && tot == 11 && g_h.state == BT_HOST_READY, "early rename: no duplicate (%d %d %d)", nm, ei, tot);
 
     // The name write out: it is redone after it, the script's EIR reads the new name, the steps carry on.
     set_name("Old");
@@ -1806,10 +1810,11 @@ static void rename_tests(const BtHostOps *ops) {
     cc(0x0C47, 0, NULL, 0);
     EXPECT_CMD(0x0C43);
     cc(0x0C43, 0, NULL, 0);
-    EXPECT_CMD(0x0C18);
-    cc(0x0C18, 0, NULL, 0);
-    EXPECT_CMD(0x0C1A);
-    cc(0x0C1A, 0, NULL, 0);
+    static const uint16_t rest[] = { 0x0C18, 0x0C6D, 0x2001, 0x2024, 0x0C1A };
+    for (unsigned i = 0; i < 5; i++) {
+        EXPECT_CMD(rest[i]);
+        cc(rest[i], 0, NULL, 0);
+    }
     CHECK(g_h.state == BT_HOST_READY && !tx(), "mid-script: ready, nothing more");
 
     // The EIR write out: both go again before the rest of the script.
@@ -1818,11 +1823,11 @@ static void rename_tests(const BtHostOps *ops) {
     set_name("Late");
     bt_host_rename(&g_h);
     cc(0x0C52, 0, NULL, 0);
-    static const uint16_t after[] = { 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18, 0x0C1A };
-    for (unsigned i = 0; i < 6; i++) {
+    static const uint16_t after[] = { 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18, 0x0C6D, 0x2001, 0x2024, 0x0C1A };
+    for (unsigned i = 0; i < 9; i++) {
         EXPECT_CMD(after[i]);
         if (i < 2) CHECK(name_is("Late"), "late in the script: 0x%04X has the new name", after[i]);
-        CHECK(g_h.state == BT_HOST_CONFIG || i == 5, "late in the script: still configuring until the scan write");
+        CHECK(g_h.state == BT_HOST_CONFIG || i == 8, "late in the script: still configuring until the scan write");
         cc(after[i], 0, NULL, 0);
     }
     CHECK(g_h.state == BT_HOST_READY && !tx(), "late in the script: ready, nothing more");
@@ -1914,7 +1919,7 @@ static void expect_page(const uint8_t a[6], int line) {
 
 // The script with bonds: the round's first page goes ahead of the scan write.
 static void rc_ready(const BtHostOps *ops) {
-    static const uint16_t seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
+    static const uint16_t seq[] = { SCRIPT_OPS };
     bt_host_init(&g_h, ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++) {
         EXPECT_CMD(seq[i]);
@@ -2632,7 +2637,7 @@ static void rc_fuzz(int rounds) {   // with volume offered, so the AVCTP open fa
             drain();
         } else if (g_h.connected && ph == BT_INI_AUTH && (rnd() & 1)) {
             uint8_t ac[3] = { rnd() % 3 ? 0 : 0x06 };
-            wr16(ac + 1, HANDLE);
+            wr16(ac + 1, g_h.handle);
             evt(0x06, ac, 3);
             drain();
         }
@@ -4278,7 +4283,7 @@ static void empty_name_fn(char out[32]) { memset(out, 0, 32); }
 static void empty_name(void) {
     BtHostOps ops = { NULL, NULL, empty_name_fn, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL AAC_OPS };
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
-    static const uint16_t ops_seq[] = { 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18 };
+    static const uint16_t ops_seq[] = { SCRIPT_OPS };
     for (unsigned i = 0; i < sizeof ops_seq / sizeof ops_seq[0]; i++) {
         EXPECT_CMD(ops_seq[i]);
         if (ops_seq[i] == 0x0C13) CHECK(!memcmp(g_out + 3, "DSPi", 5), "empty name: local name falls back");

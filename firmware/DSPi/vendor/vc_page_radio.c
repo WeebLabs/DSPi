@@ -295,7 +295,7 @@ static VcResult radio_ctrl_config_get(VcCtx *c) {
     uint16_t q = wireless_ctrl_pending();
     vc_out_u8(c, 0, r ? r->ctrl_enable : 0);
     vc_out_u8(c, 1, (uint8_t)((w->token ? 1u : 0u) | (q ? 2u : 0u) | (w->enabled ? 4u : 0u) |
-                              (w->enabled && w->open ? 8u : 0u)));
+                              ((w->enabled || w->ble_on) && w->open ? 8u : 0u) | (w->ble_on ? 16u : 0u)));
     vc_out_u16(c, 2, r ? r->ctrl_port : 0);
     vc_out_u16(c, 4, w->port);
     vc_out_u8(c, 6, (uint8_t)q);
@@ -336,8 +336,9 @@ static VcResult radio_ctrl_holder_get(VcCtx *c) {
     const CtrlWire *w = ctrl_radio_state();
     uint8_t any = 0;
     for (unsigned i = 0; i < CTRL_WIRE_ID_LEN; i++) any |= w->holder_id[i];
-    vc_out_u8(c, 0, (uint8_t)((w->has_peer ? 1u : 0u) | (w->enabled && w->open ? 2u : 0u) |
-                              (w->has_peer && !any ? 4u : 0u) | (w->taken_owed ? 8u : 0u)));
+    vc_out_u8(c, 0, (uint8_t)((w->has_peer ? 1u : 0u) | ((w->enabled || w->ble_on) && w->open ? 2u : 0u) |
+                              (w->has_peer && !any ? 4u : 0u) | (w->taken_owed ? 8u : 0u) |
+                              (w->has_peer && ctrl_wire_addr_ble(&w->peer) ? 16u : 0u)));
     if (w->has_peer) {
         int32_t left = (int32_t)(w->peer_until - time_us_32());
         vc_out_u16(c, 2, (uint16_t)(left > 0 ? ((uint32_t)left / 1000u > 0xFFFFu ? 0xFFFFu : (uint32_t)left / 1000u) : 0u));
@@ -351,16 +352,27 @@ static VcResult radio_ctrl_holder_get(VcCtx *c) {
     return VC_OK;
 }
 
-// Pushes go to the holder's socket, so only the holder may subscribe; reads are open to any transport.
+// Pushes go to the holder's socket or link, so only the holder may subscribe; reads are open to any transport.
 static VcResult radio_telemetry_set(VcCtx *c) {
     RADIO_SET_NEEDS_RADIO();
-    if (c->src != CTRL_SOURCE_UDP) return VC_ERR_BLOCKED;
+    if (!ctrl_source_wireless(c->src)) return VC_ERR_BLOCKED;
     return ctrl_radio_telem_set(c->in, c->in_len);
 }
 
 static VcResult radio_telemetry_get(VcCtx *c) {
     _Static_assert(CTRL_WIRE_TELEM_GET_LEN == 24u, "RADIO.TELEMETRY GET length is in pages/radio.def");
     ctrl_radio_telem_get(c->out);
+    return VC_OK;
+}
+
+// BLE control link. Layout: pages/radio.def; meaning: current_architecture.md "BLE control transport (Phase 8)".
+static VcResult radio_ble_status_get(VcCtx *c) {
+    _Static_assert(BT_BLE_STATUS_LEN == 52u, "RADIO.BLE_STATUS length is in pages/radio.def");
+    if (!wireless_present()) return VC_OK;   // bt_audio_init() never ran
+    bt_audio_ble_status(c->out);
+    const CtrlWire *w = ctrl_radio_state();
+    if (w->ble_on) c->out[0] |= 1u;
+    if (w->has_peer && ctrl_wire_addr_ble(&w->peer)) c->out[0] |= 64u;
     return VC_OK;
 }
 

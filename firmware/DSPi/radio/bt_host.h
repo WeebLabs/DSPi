@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "bt_gatt.h"
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
 #endif
@@ -81,6 +82,12 @@ typedef struct {
     void (*media_aac)(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags);
     bool aac_off;                     // the AAC endpoint is hidden (RADIO.BT_AAC_CONFIG)
 #endif
+    // BLE control (bt_le.h). le_addr: the stored random static address, false while there is none.
+    // le_msg: a whole control request sits in msg; a reply goes back through bt_le_msg_buf/_send.
+    bool (*le_addr)(void *ctx, uint8_t addr[6]);
+    void (*le_link)(void *ctx, bool up);
+    void (*le_msg)(void *ctx, uint8_t *msg, uint16_t n);
+    bool le_on;                       // advertise and accept one LE central (bt_le_enable())
 } BtHostOps;
 
 typedef struct {
@@ -249,6 +256,46 @@ extern BtAacProbe bt_aac_probe;
 void bt_aac_probe_clear(void);   // statistics only: the configuration stays
 #endif
 
+// BLE control link (bt_le.c; current_architecture.md "BLE control transport (Phase 8)"). One central.
+#define BT_LE_MSG_MAX       276u     // a request (20 + 256) or a reply, notification or telemetry datagram
+#define BT_LE_RSP           64u      // one ACL packet: an ATT response, LE signalling or SMP reply
+enum { BT_LE_M_IDLE = 0, BT_LE_M_RX, BT_LE_M_REQ, BT_LE_M_TX };   // msg: gathering, to dispatch, sending
+// bt_le_msg_track(): NONE untracked or lost (preempted, notifications off, link down), SENT all handed over.
+enum { BT_LE_T_NONE = 0, BT_LE_T_BUSY, BT_LE_T_SENT };
+// Advertising as last written: each bit set once its command completed.
+enum { BT_LE_A_ADDR = 1, BT_LE_A_PARAMS = 2, BT_LE_A_DATA = 4, BT_LE_A_RSP = 8, BT_LE_A_ON = 16,
+       BT_LE_A_SLOW = 32, BT_LE_A_FAIL = 64 };
+enum { BT_LE_OWED_CMD = 1, BT_LE_OWED_ACL = 2 };
+// Counters (RADIO.BLE_STATUS, by index). Append only.
+enum { BT_LE_N_CONNS = 0, BT_LE_N_DISCONNECTS, BT_LE_N_REJECTS, BT_LE_N_ATT_IN, BT_LE_N_ATT_ERR, BT_LE_N_MSG_IN,
+       BT_LE_N_MSG_OUT, BT_LE_N_FRAG_DROP, BT_LE_N_PREEMPT, BT_LE_N_RSP_DROP, BT_LE_N_TX_LOST, BT_LE_N_ADV_ERR,
+       BT_LE_N_SMP, BT_LE_N_COUNT };
+typedef struct {
+    uint16_t handle;
+    uint16_t tx_max;         // LE ACL payload the controller takes (LE_Read_Buffer_Size)
+    uint8_t  credits_max;    // 0: no LE buffers reported, so no LE traffic
+    uint8_t  adv;            // BT_LE_A_*
+    uint8_t  mst;            // BT_LE_M_*
+    uint8_t  frag;           // next fragment index: expected in, or next out
+    bool     disc_sent;      // our Disconnect for the link is out
+    bool     kill_out;       // the Disconnect out is kill's
+    uint16_t kill;           // 0x8000 | a refused central's handle, owed a Disconnect; 0 none
+    bool     wr_ok;          // the command write being gathered continues the message
+    bool     wr_req;         // ... and is a Write Request, owed a Write Response
+    bool     l2_stream;      // continuation fragments of the current PDU go to msg
+    uint8_t  track;          // BT_LE_T_*: the message out is one ctrl_wire commits when it is all sent
+    uint16_t l2_left;        // continuation bytes of the current L2CAP PDU still to come
+    uint16_t mlen, moff;     // message bytes; RX: none read past mlen, TX: bytes sent
+    uint16_t rsp_len;        // ACL packet waiting in rsp, 0 none
+    uint8_t  wfh;            // fragment header of the write being gathered
+    uint8_t  peer[7];        // address type, then the address
+    uint16_t dl_tx;          // LE Data Length Change: max TX octets (0 before one)
+    BtGattConn att;
+    uint16_t n[BT_LE_N_COUNT];
+    uint8_t  rsp[BT_LE_RSP];
+    uint8_t  msg[BT_LE_MSG_MAX];
+} BtLe;
+
 // Delay reporting (AVDTP 1.3 8.19; current_architecture.md "AVRCP transport commands and delay reporting").
 enum { BT_DR_ON = 1, BT_DR_SENT = 2, BT_DR_ACK = 4, BT_DR_NAK = 8 };
 #define BT_DR_LABEL         15u     // our Delay Report's transaction label; the reconnect's commands use 6 to 9
@@ -261,6 +308,10 @@ typedef struct {
     uint8_t  scan, scan_set; // wanted and last written Write_Scan_Enable (0xFF never)
     bool     waiting;        // a command is out
     uint8_t  cmd_credits, acl_credits, acl_credits_max;
+    uint8_t  le_owed;        // BT_LE_OWED_*: LE work bt_host_tx() would send (bt_le.h)
+    uint8_t  le_credits;     // LE ACL packets the controller still takes
+    bool     le_conn;        // an LE central is connected (le.handle)
+    bool     wait_le;        // the command out is bt_le_cmd()'s
     uint16_t wait_op, acl_mtu;   // acl_mtu: largest ACL payload the controller takes
     uint8_t  err;            // BT_HE_* of the last problem
     uint8_t  err_status;     // HCI status or protocol detail behind it
@@ -291,6 +342,7 @@ typedef struct {
     uint8_t  reasm[BT_L2_REASM];
     uint8_t  sdp[BT_SDP_SCRATCH];
     BtNowPlaying np;
+    BtLe     le;
 } BtHost;
 
 // Reconnect round and the initiator path after it (current_architecture.md "Bluetooth reconnect").

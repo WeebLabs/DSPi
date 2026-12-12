@@ -71,8 +71,10 @@ def main(argv=None):
     ap.add_argument("--json", default=None)
     ap.add_argument("--no-restore", action="store_true")
     ap.add_argument("--quiet", action="store_true")
-    ap.add_argument("--transport", choices=("usb", "udp"), default="usb",
-                    help="udp: the Wi-Fi control transport of a radio build (needs --host and --token-file)")
+    ap.add_argument("--transport", choices=("usb", "udp", "ble"), default="usb",
+                    help="udp: the Wi-Fi control transport of a radio build (needs --host and --token-file); "
+                         "ble: the BLE control service (needs bleak; --token-file optional in open mode)")
+    ap.add_argument("--ble-address", default=None, help="BLE address for --transport ble (default: first found)")
     ap.add_argument("--host", default=None, help="device address for --transport udp")
     ap.add_argument("--port", type=int, default=None, help="UDP control port (default: the firmware default)")
     ap.add_argument("--token-file", default=None, help="file holding the 8-byte token as 16 hex digits")
@@ -131,7 +133,10 @@ def main(argv=None):
         return 0
 
     try:
-        if args.transport == "udp":
+        if args.transport == "ble":
+            from tools.radio.ble_ctrl import BleDspiDevice, read_token
+            dev = BleDspiDevice(read_token(args.token_file), args.ble_address)
+        elif args.transport == "udp":
             from .device import UdpDspiDevice, UDP_PORT_DEFAULT
             if not args.host or not args.token_file:
                 print("ERROR: --transport udp needs --host and --token-file", file=sys.stderr)
