@@ -31,6 +31,9 @@ decoder is also compiled for the Cortex-M33 and checked for double-precision cod
   (`47 FC 00 00 B0 90 80 03 00`, which the writer reproduces byte for byte), `useSameStreamMux`
   (1-bit header, so the payload is not byte aligned), and audioMuxVersion 0 with other data and a
   CRC byte.
+  Every LATM parse is repeated with the StreamMuxConfig compare off (`smc_n` 0), and the result,
+  bit position and parser state must match; truncation runs each cut again with a parser that has
+  already accepted that frame's config.
 - **PNS.** The test build seeds the decoder's noise generator as FFmpeg seeds its own and keeps both
   channels' noise independent, as FFmpeg does. PNS frames then match within 1 LSB too, so no band is
   excluded. Correlated noise under `ms_used` (14496-3 4.6.13.3) is not in FFmpeg. It is checked

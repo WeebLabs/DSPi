@@ -231,9 +231,15 @@ static int decode_raw(AacDec *d, const uint8_t *p, unsigned len, int16_t *pcm)
 // Through LATM, from a ring of ring_size bytes holding the record at start (wrapping).
 static int decode_latm_ring(AacDec *d, AacLatm *l, const uint8_t *ring, uint32_t ring_size, uint32_t start, uint32_t len, int16_t *pcm)
 {
-    AacBits b;
+    AacBits b, rb;
     aac_bits_init(&b, ring, ring_size, start, len);
+    AacLatm ref = *l;   // the same parse with the StreamMuxConfig compare off (aac_latm.c smc_same())
+    ref.smc_n = 0;
+    rb = b;
+    int want = aac_latm_parse(&ref, &rb);
     int r = aac_latm_parse(l, &b);
+    CHECK(r == want && b.used == rb.used && b.avail == rb.avail && l->have == ref.have && l->version == ref.version &&
+          l->other == ref.other, "LATM: the compare path differs from a full parse (%d against %d)", r, want);
     if (r < 0)
         return r;
     return aac_dec_frame(d, &b, pcm);
@@ -456,12 +462,21 @@ static int run_trunc(const char *aac, unsigned frames)
     for (unsigned f = 0; f < frames; f++) {
         const uint8_t *p = a.file.data + a.off[f];
         size_t n = latm_wrap(rec, sizeof rec, p, a.len[f], a.sfi, a.chans, FORM_IPHONE);
+        AacLatm warm;   // has accepted this StreamMuxConfig, so cut records meet the compare path too
+        AacBits wb;
+        aac_latm_init(&warm, (uint8_t)a.sfi, (uint8_t)a.chans);
+        aac_bits_init(&wb, rec, (uint32_t)n, 0, (uint32_t)n);
+        CHECK(aac_latm_parse(&warm, &wb) > 0, "frame %u: whole record refused", f);
         for (unsigned cut = 0; cut < n; cut++) {   // exact-size copies, so ASan sees any overread
             uint8_t *buf = malloc(cut ? cut : 1);
             memcpy(buf, rec, cut);
             dec_setup(&dec, a.sfi, a.chans);
             aac_latm_init(&l, (uint8_t)a.sfi, (uint8_t)a.chans);
             int r = decode_latm(&dec, &l, buf, cut, pcm_a);
+            (*(r == (int)AAC_FRAME ? &ok : &rej))++;
+            l = warm;
+            dec_setup(&dec, a.sfi, a.chans);
+            r = decode_latm(&dec, &l, buf, cut, pcm_a);
             (*(r == (int)AAC_FRAME ? &ok : &rej))++;
             free(buf);
             if (cut < a.len[f]) {

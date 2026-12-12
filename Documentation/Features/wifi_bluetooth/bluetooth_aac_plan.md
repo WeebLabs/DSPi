@@ -8,13 +8,13 @@ Tags: **[M]** measured from `build-rp2350/DSPi/DSPi.elf` (built 2026-12-10) or a
 
 AAC-LC joins SBC as a second Bluetooth codec on RP2350. iPhones and Macs pick it automatically, and so do most Android phones. The RP2040 keeps SBC only.
 
-New permanent RAM is capped at 7,000 B, and that is a hard limit. It is spent only on the decoder's hot code. Every audio buffer lives in the input capture arena that the Bluetooth playout already owns. Every lookup table lives in the AC-3 and DTS decoder's state, which is idle whenever Bluetooth is the input. The decoder is our own, written from the standard, with Cortex-M33 assembly kernels for the three hot stages. The expected cost is 4.2 to 5.3% of core 0 at 307.2 MHz, against 3.4% measured for SBC.
+New permanent RAM is capped at 7,600 B, and that is a hard limit (7,000 B until 2026-12-11, section 4.5). It is spent only on the decoder's hot code. Every audio buffer lives in the input capture arena that the Bluetooth playout already owns. Every lookup table lives in the AC-3 and DTS decoder's state, which is idle whenever Bluetooth is the input. The decoder is our own, written from the standard, with Cortex-M33 assembly kernels for the three hot stages. The expected cost is 4.2 to 5.3% of core 0 at 307.2 MHz, against 3.4% measured for SBC.
 
 Three decisions shape the plan.
 
 - **256 kbps maximum.** The capability tells the phone not to exceed it. iPhones already sit near that figure.
 - **No code swapping.** SBC and AAC kernels are both resident. Nothing is overlaid at one address.
-- **7,000 B of new RAM at most, with no speed given up for it.** Tables are read from RAM, but from RAM that already exists (section 4.2). The 16-bit overlap and quantised-spectrum storage proposed in `research_codecs_airplay.md` are rejected because they cost precision and cycles.
+- **7,600 B of new RAM at most, with no speed given up for it.** Tables are read from RAM, but from RAM that already exists (section 4.2). The 16-bit overlap and quantised-spectrum storage proposed in `research_codecs_airplay.md` are rejected because they cost precision and cycles.
 
 ## 2. Scope
 
@@ -121,15 +121,17 @@ The Huffman figure is the only estimate, and the union's size bounds it. A stati
 
 **Load.** About 17 KB is copied from flash at stream start, in steps under the 60 µs slice rule, while the playout is still filling. The fill takes 200 ms, so the copy adds no start-up delay.
 
-### 4.5 Permanent RAM, hard limit 7,000 B
+### 4.5 Permanent RAM, hard limit 7,600 B
 
 | Item | Bytes |
 |---|---|
 | Kernel code resident in RAM | 4,000 to 6,000 [E] |
 | Stream configuration and the `codec_dec` tag (`.bss`) | 64 or less [E] |
-| **Limit, enforced by the build** | **7,000** |
+| **Limit, enforced by the build** | **7,600** |
 
 For scale, SBC's two kernels are 3,236 B [M] and AAC has three. `RADIO_DATA_EXTRA` for RP2350 in `scripts/check_ram_placement.py` rises by exactly 6,936 B, so a build that exceeds the limit fails. If the kernels come out larger, only their inner loops stay in RAM and the per-frame setup around them moves to flash. The scalefactor Huffman table, the LATM parser and all side-information code are in flash from the start because they run about a hundred times per frame, not thousands.
+
+**Raised to 7,600 B (2026-12-11).** The user's decision, to steady decode CPU. With the output path, `render()` and element parsing in flash, decode measured 4.62 to 5.25 % of core 0 depending only on where unrelated code landed, and 7,000 B left no room to pin them. The extra 600 B pays for the output path and step dispatcher in RAM ("Layout-steady decode" in section 7). `RADIO_DATA_EXTRA` rises by the `.data` actually used (1,120 B), not to the limit; measured permanent RAM is now 7,552 B.
 
 ## 5. CPU
 
@@ -342,7 +344,7 @@ Other Phase 1 findings.
 
 **Phase 3: kernels.** `aac_imdct_m33`, `aac_window_m33`, `aac_spectrum_m33`, each checked bit-identical against C under QEMU (`tools/aac_test/m33_check.sh`).
 - Gate: mean decode at or under 5.5% of core 0 at 307.2 MHz on the Apple 256 kbps VBR vectors. No step over 60 µs, no slice over 100 µs.
-- Gate: permanent RAM at or under 7,000 B, measured as the growth of `.data` plus `.bss` against the pre-AAC build, and `check_ram_placement.py` passes with the 6,936 B budget rise.
+- Gate: permanent RAM at or under 7,000 B (7,600 B since 2026-12-11, section 4.5), measured as the growth of `.data` plus `.bss` against the pre-AAC build, and `check_ram_placement.py` passes with the 6,936 B budget rise.
 
 **Phase 3 result (2026-12-11, Pico 2, `build-rp2350-aacbench`, 307.2 MHz) [M].** Six kernels in `radio/aac_dec_m33.S` (Huffman read, TNS, three transform passes, two-term windowing) plus five RAM-pinned C steps, the rest of the C at `-Os` from flash. Both checksums matched the host in every pass. Design, sizes and the full stage table: `current_architecture.md` "AAC M33 kernels (RP2350)".
 
@@ -471,9 +473,57 @@ Every concealed count equals the elements a host replay of the injector's packet
 | Mean decode not raised noticeably | Not met as measured: clean VBR 5.08 % and CBR 5.14 % against 4.47 and 4.55. Below |
 | PCM bit-exact | Pass: CBR first loop `0xc99f9148` and 12 of 12 later; VBR first loop `0xe6925cb3` and 12 of 12 later on the rerun. The matrix's VBR run was not judged (it took the 170.5 ms reference, whose settle discards samples, which stops judging) |
 
-- **Decode CPU moves with the link layout.** On the image before the loss work, with `SF_STEP` 32, decode was 4.51 % (VBR) and 4.58 % (CBR). The loss code, the injector page and the table alias add no per-frame work on a clean stream, yet this image measures 5.1 %: the mean output run is 13.5 to 14.1 µs against 9.2 before, and the mean frame begin 13 to 15 µs against 20 to 28. Padding only the space between `render()` and `aac_dec_step()` on one tree by 1, 2 and 4 KB gave 4.90, 4.83 and 4.60 %. `aac_dec_output()`, `render()` and element parsing run from flash, so their XIP cache conflicts change whenever code linked before them changes. The 4.47 % baseline was one such layout. Pinning the output path in RAM would remove most of the spread but needs about 1,150 B against 560 B left in the AAC RAM budget.
+- **Decode CPU moves with the link layout.** (Fixed since: "Layout-steady decode" below.) On the image before the loss work, with `SF_STEP` 32, decode was 4.51 % (VBR) and 4.58 % (CBR). The loss code, the injector page and the table alias add no per-frame work on a clean stream, yet this image measures 5.1 %: the mean output run is 13.5 to 14.1 µs against 9.2 before, and the mean frame begin 13 to 15 µs against 20 to 28. Padding only the space between `render()` and `aac_dec_step()` on one tree by 1, 2 and 4 KB gave 4.90, 4.83 and 4.60 %. `aac_dec_output()`, `render()` and element parsing run from flash, so their XIP cache conflicts change whenever code linked before them changes. The 4.47 % baseline was one such layout. Pinning the output path in RAM would remove most of the spread but needs about 1,150 B against 560 B left in the AAC RAM budget.
 - **The 170.5 ms reference.** Five of 23 runs settled about 29 ms lower, losses or not. It was seen once on the pre-loss image too and never in the earlier matrix. Every matrix run started seconds after the previous one stopped; the five reruns, each started 15 s after the last, all took the usual reference. The cause was not investigated. It does not affect the gates read against each run's own reference.
 - **Not verified.** No radio and no phone. Several elements in one packet with a loss is not tested: no sender here does it. By design the packet bound then undercounts, so the count should be flagged unsure and the reference re-taken.
+
+**Layout-steady decode (2026-12-11, same bench) [M].** The AAC RAM limit was raised to 7,600 B for this (section 4.5). Design and byte counts: `current_architecture.md` "AAC output path in RAM". Every figure is a clean 120 s run of `bt_aac_inject.py` without the PCM hash, steady decode % after 10 s, with mean step times by kind. A layout is the tree with 0, 1, 2 or 4 KB of retained padding placed in front of `aac_dec.c`'s code (a temporary change, removed), which moves every flash function of the decoder and everything linked after it.
+
+Before, at a4cc5b1:
+
+| Layout | VBR decode % | output run µs | frame begin µs | decoder step µs | CBR decode % | output run µs | frame begin µs | decoder step µs |
+|---|---|---|---|---|---|---|---|---|
+| +0 | 4.783 | 11.07 | 13.19 | 17.91 | 4.842 | 11.00 | 12.63 | 19.20 |
+| +1 KB | 4.619 | 9.81 | 24.66 | 17.48 | 4.680 | 9.82 | 24.23 | 18.72 |
+| +2 KB | 5.248 | 16.40 | 11.36 | 17.55 | 5.308 | 16.38 | 10.60 | 18.81 |
+| +4 KB | 4.710 | 10.12 | 21.90 | 17.75 | 4.736 | 10.12 | 17.27 | 19.02 |
+| Spread | 0.629 | | | | 0.628 | | | |
+
+After, the final image:
+
+| Layout | VBR decode % | output run µs | frame begin µs | decoder step µs | CBR decode % | output run µs | frame begin µs | decoder step µs |
+|---|---|---|---|---|---|---|---|---|
+| +0 | 4.449 | 8.22 | 8.17 | 17.73 | 4.505 | 8.28 | 7.92 | 18.99 |
+| +1 KB | 4.391 | 8.34 | 6.32 | 17.49 | 4.453 | 8.35 | 6.21 | 18.72 |
+| +2 KB | 4.412 | 8.47 | 5.73 | 17.54 | 4.463 | 8.42 | 5.65 | 18.76 |
+| +4 KB | 4.393 | 8.22 | 9.36 | 17.50 | 4.480 | 8.17 | 10.13 | 18.79 |
+| Spread | 0.058 | | | | 0.052 | | | |
+
+What each step bought, measured the same way (bench image bytes; the product image figures are in the architecture section):
+
+| Step | Layouts | VBR % range | CBR % range | Notes |
+|---|---|---|---|---|
+| Output path in RAM: `aac_dec_output()`, `render()`, `win2_shape()`; short and transition blocks split out to flash | 4 | 4.408 to 4.568 | 4.474 to 4.632 | output run 8.2 to 8.6 µs on every layout; frame begin still 11 to 27 µs |
+| Plus the step dispatcher `aac_dec_step()` in RAM, element, ICS and transform glue behind it in flash | 4 | 4.433 to 4.556 | 4.460 to 4.587 | |
+| Plus `tns_coefs()` to flash, 136 B back | 4 | 4.390 to 4.488 | 4.436 to 4.559 | spread 0.098 / 0.123; frame begin 12 to 27 µs tracks decode % |
+| Experiment, over the limit: the StreamMuxConfig parse in RAM (+696 B) | 2 | 4.413, 4.444 | 4.465, 4.495 | frame begin 14.3 and 10.7 µs: the begin swing is the per-frame LATM parse |
+| Instead, compare a repeated StreamMuxConfig with the last accepted one (+104 B code, +12 B `.bss`) | 3 | 4.382 to 4.421 | 4.434 to 4.488 | frame begin 6.5 to 10.9 µs |
+| Final: plus the gap, skip and fade-in branches of the stream step to flash and one veneer for the flash steps | 4 | 4.391 to 4.449 | 4.453 to 4.505 | tables above |
+
+| Gate (device, final image) | Result |
+|---|---|
+| Decode at or under 4.7 %, VBR and CBR | Pass: 4.391 to 4.449 % VBR, 4.453 to 4.505 % CBR over four layouts |
+| Spread across layouts 0.1 points or less | Pass: 0.058 VBR, 0.052 CBR (was 0.629 and 0.628) |
+| No call over 60 µs, no slice over 100 µs, clean runs | Pass: worst call 55 µs, worst slice 89 µs over all eight clean runs |
+| No underrun, no inline decode, clean runs | Pass: 0 and 0 on all eight |
+| PCM bit-exact with `--pcm` | Pass: VBR 0xe6925cb3, CBR 0xc99f9148, 12 later loops matching on each, 0 underruns. Decode reads 5.0 to 5.1 % in these runs because the hash runs on core 0 |
+| Loss at `--drop 50` | Pass: 142 (VBR) and 105 (CBR) elements lost, all played as silence, 0 underruns, worst call 54 µs, worst slice 89 µs, trim 0.1 ppm |
+| Permanent RAM at or under 7,600 B | 7,552 B against `build-rp2350`: `.data` +7,424, `.bss` +128 |
+| Host | `tools/aac_test/run.sh` ALL PASS with `m33_check` identical (12,321,536 B), `tools/radio_test/run.sh` ALL PASS |
+
+- **What is left is per-frame flash code.** The decoder step mean still moves by about 0.25 µs across layouts (0.05 points): element and ICS parsing (about 1.9 KB) and the transform glue are flash and run a few times a frame. Pinning them would cost about 2 KB.
+- **The ring is 16 B shorter.** The StreamMuxConfig compare keeps 13 B of state in `AacLatm`, so `BtAac` grows from 64 to 80 B and the AAC record ring from 12,312 to 12,296 B.
+- **Not verified.** No phone. A sender whose StreamMuxConfig changes every element, or is longer than 96 bits, takes the full parse each time, as before this change.
 
 **Phase 5: phones.** iPhone, Mac, Android.
 - Gate: one hour per phone with no underrun, no inline decode, and clock trim inside ±300 ppm. Pause, resume, track skip, a flash write during play, input switching and reconnect all behave as they do with SBC. Video lip sync checked against the delay report.

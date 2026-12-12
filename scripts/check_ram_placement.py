@@ -33,8 +33,9 @@ RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
 DATA_BUDGET = {"rp2040": 82128, "rp2350": 118448}
 # Radio builds only: the SBC decoder's RAM set plus the radio hot path ("Radio hot path in RAM"),
 # exactly their measured .data cost in the largest radio variant. RP2350 adds 3,256 B for the SBC M33
-# kernels and 5,508 B for the AAC decoder's RAM set (current_architecture.md "AAC M33 kernels (RP2350)").
-RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632 + 3256 + 5508}
+# kernels, 5,508 B for the AAC decoder's RAM set (current_architecture.md "AAC M33 kernels (RP2350)") and
+# 1,120 B for its output path and steps (current_architecture.md "AAC output path in RAM").
+RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632 + 3256 + 5508 + 1120}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {

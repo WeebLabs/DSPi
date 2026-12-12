@@ -117,6 +117,7 @@ static inline void aac_bits_skip_long(AacBits *b, uint32_t k)
     }
 }
 
+#define AAC_SMC_BITS 96u   // longest StreamMuxConfig aac_latm_parse() compares instead of parsing
 // LATM state (plan 6.2). The negotiated configuration is fixed at aac_latm_init().
 typedef struct {
     uint8_t sfi;          // sampling frequency index: 3 (48 kHz) or 4 (44.1 kHz)
@@ -124,6 +125,8 @@ typedef struct {
     uint8_t have;         // a StreamMuxConfig was accepted (useSameStreamMux needs one)
     uint8_t version;      // its audioMuxVersion
     uint16_t other;       // its otherDataLenBits, saturated at 0xFFFF
+    uint8_t  smc_n;       // bits of that StreamMuxConfig if at most AAC_SMC_BITS, else 0
+    uint16_t smc[AAC_SMC_BITS / 16];   // those bits, 16 to a word, the last word right-aligned
 } AacLatm;
 
 void aac_latm_init(AacLatm *l, uint8_t sfi, uint8_t chans);

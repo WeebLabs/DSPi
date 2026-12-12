@@ -784,18 +784,21 @@ static RADIO_COLD bool aac_conceal(BtPlay *p, uint16_t n) {
     return true;
 }
 
+// A record flagged as following a gap: the staged tail fades and the decoder starts clean. Rare, so flash.
+static RADIO_COLD void aac_gap(BtPlay *p) {
+    fade_tail(p);
+    aac_dec_reset(p->aac->dec);
+    p->aac->gaps++;
+    if (p->st.played) PCM_LOST(p);   // a stream's first element is always flagged, onto a fresh decoder
+}
+
 static bool aac_begin(BtPlay *p) {
     BtAac *a = p->aac;
     uint16_t n;
     const uint8_t *f = ring_peek(p, &n);
     if (!f) return false;
     if (p->ring[p->head + 1u] & (REC_LOST >> 8)) return aac_conceal(p, n);
-    if (p->ring[p->head + 1u] & (REC_GAP >> 8)) {   // ring_peek left head on the record
-        fade_tail(p);
-        aac_dec_reset(a->dec);
-        a->gaps++;
-        if (p->st.played) PCM_LOST(p);   // a stream's first element is always flagged, onto a fresh decoder
-    }
+    if (p->ring[p->head + 1u] & (REC_GAP >> 8)) aac_gap(p);   // ring_peek left head on the record
     AacBits b;
     aac_bits_init(&b, p->ring, p->cap, (uint32_t)(f - p->ring), n);
     int r = aac_latm_parse(&a->latm, &b);
@@ -811,16 +814,34 @@ static bool aac_begin(BtPlay *p) {
     return true;
 }
 
+// The first samples after a gap or a start fade in: rare, so flash.
+static RADIO_COLD void aac_fade_in(BtPlay *p, int16_t *o, uint32_t k) {
+    for (uint32_t i = 0; i < k && p->fade_in; i++, o += 2) {
+        int32_t g = (int32_t)p->fade_pos + 1;
+        o[0] = (int16_t)(o[0] * g / (int32_t)BT_PLAY_FADE);
+        o[1] = (int16_t)(o[1] * g / (int32_t)BT_PLAY_FADE);
+        p->fade_pos++;
+        p->fade_in--;
+    }
+}
+
+// Up to k samples of the frame decoded and dropped while a skip is owed (settles and cuts): flash.
+static RADIO_COLD uint32_t aac_skip(BtPlay *p, uint32_t k) {
+    BtAac *a = p->aac;
+    if (k > p->skip) k = p->skip;
+    if (a->sil) a->sil = (uint16_t)(a->sil - k);
+    else aac_dec_output(a->dec, NULL, (unsigned)k);
+    p->skip -= k;
+    PCM_LOST(p);
+    return k;
+}
+
 // One run of the frame into the stage (or discarded while a skip is owed), at most BT_PLAY_AAC_RUN.
 static bool aac_out(BtPlay *p) {
     BtAac *a = p->aac;
     uint32_t k = a->left < BT_PLAY_AAC_RUN ? a->left : BT_PLAY_AAC_RUN;
     if (p->skip) {
-        if (k > p->skip) k = p->skip;
-        if (a->sil) a->sil = (uint16_t)(a->sil - k);
-        else aac_dec_output(a->dec, NULL, (unsigned)k);
-        p->skip -= k;
-        PCM_LOST(p);
+        k = aac_skip(p, k);
     } else {
         uint32_t w = p->swr & p->smask, room = BT_STG_N(p) - bt_play_stage_count(p);
         if (k > room) k = room;
@@ -836,13 +857,7 @@ static bool aac_out(BtPlay *p) {
             if (bt_aac_pcm.on) pcm_hash(o, k);   // before any fade: the decoder's own output
 #endif
         }
-        for (uint32_t i = 0; i < k && p->fade_in; i++, o += 2) {
-            int32_t g = (int32_t)p->fade_pos + 1;
-            o[0] = (int16_t)(o[0] * g / (int32_t)BT_PLAY_FADE);
-            o[1] = (int16_t)(o[1] * g / (int32_t)BT_PLAY_FADE);
-            p->fade_pos++;
-            p->fade_in--;
-        }
+        if (p->fade_in) aac_fade_in(p, o, k);
         p->swr = (uint16_t)(p->swr + k);
     }
     a->left = (uint16_t)(a->left - k);

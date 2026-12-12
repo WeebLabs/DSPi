@@ -628,8 +628,8 @@ static int spec_band(AacDec *d)
     return wt;
 }
 
-// Parcor to direct form (14496-3 4.6.9.3).
-static void tns_coefs(float *a, const AacTnsFilt *f, const uint8_t *raw)
+// Parcor to direct form (14496-3 4.6.9.3). Once per filter, so flash beside the RAM step_tns().
+static __attribute__((noinline)) void tns_coefs(float *a, const AacTnsFilt *f, const uint8_t *raw)
 {
     float tmp[13];
     unsigned order = f->order;
@@ -929,34 +929,45 @@ static void terms_acc(float *acc, const Term *o, unsigned n, unsigned i0, unsign
 // The two-windowed-term shapes aac_win2_m33() runs: mode 0 is -x wx + y wy with x and wx read
 // downwards, y and wy upwards; mode 1 is -x wx - y wy with x and wy upwards, wx and y downwards.
 // Every long-window block and every short overlap block is one of them; the rest stays in C.
-static bool win2_shape(const Term *o, unsigned n, unsigned i0, const float **ptr, unsigned *mode)
+// Bits 0 to 2: ss, ws and sg negative. Exact for windowed terms, whose ss and ws are always +-1.
+static unsigned term_signs(const Term *t)
+{
+    return (unsigned)(t->ss < 0) | (unsigned)(t->ws < 0) << 1 | (unsigned)(t->sg < 0.0f) << 2;
+}
+
+AAC_RAM(win2_shape) static bool win2_shape(const Term *o, unsigned n, unsigned i0, const float **ptr, unsigned *mode)
 {
     if (n != 2 || !o[0].win || !o[1].win)
         return false;
+    unsigned s0 = term_signs(&o[0]), s1 = term_signs(&o[1]);
     for (unsigned k = 0; k < 2; k++) {
         const Term *x = &o[k], *y = &o[k ^ 1u];
-        unsigned m;
-        if (x->ss < 0 && x->ws < 0 && x->sg < 0.0f && y->ss > 0 && y->ws > 0 && y->sg > 0.0f)
-            m = 0;
-        else if (x->ss > 0 && x->ws < 0 && x->sg < 0.0f && y->ss < 0 && y->ws > 0 && y->sg < 0.0f)
-            m = 1;
-        else
+        unsigned key = k ? s1 << 3 | s0 : s0 << 3 | s1;   // x's signs, then y's
+        if (key != 070 && key != 065)
             continue;
         ptr[0] = x->src + (int)i0 * x->ss;
         ptr[1] = x->win + (int)i0 * x->ws;
         ptr[2] = y->src + (int)i0 * y->ss;
         ptr[3] = y->win + (int)i0 * y->ws;
-        *mode = m;
+        *mode = key == 065;
         return true;
     }
     return false;
 }
 #endif
 
-static void render(const AacDec *d, unsigned ch, unsigned a, unsigned b, int16_t *out)
+// Blocks win2_shape() does not take: short and transition frames only, so it stays in flash.
+static __attribute__((noinline)) void render_terms(int16_t *out, const Term *o, unsigned n, unsigned i0, unsigned cnt)
+{
+    float acc[64];
+    terms_acc(acc, o, n, i0, cnt);
+    for (unsigned i = 0; i < cnt; i++, out += 2)
+        *out = pcm16(acc[i]);
+}
+
+AAC_RAM(render) static void render(const AacDec *d, unsigned ch, unsigned a, unsigned b, int16_t *out)
 {
     Term o[3];
-    float acc[64];
     while (a < b) {
         unsigned n0 = a & ~63u, e = n0 + 64 < b ? n0 + 64 : b, cnt = e - a;
         unsigned n = out_terms(d, ch, n0, o);
@@ -970,25 +981,19 @@ static void render(const AacDec *d, unsigned ch, unsigned a, unsigned b, int16_t
             continue;
         }
 #endif
-        terms_acc(acc, o, n, a - n0, cnt);
-        for (unsigned i = 0; i < cnt; i++, out += 2)
-            *out = pcm16(acc[i]);
+        render_terms(out, o, n, a - n0, cnt);
+        out += 2 * cnt;
         a = e;
     }
 }
 
-// Overlap block k (64 samples) of channel ch from this frame. Output block 8 + k is the last to read
-// the old block k, whatever the previous window sequence, so aac_dec_output() saves it after that.
-static void save_block(AacDec *d, unsigned ch, unsigned k)
+// Short-window overlap blocks 0 to 6, in flash beside render_terms().
+static __attribute__((noinline)) void save_short(AacDec *d, unsigned ch, unsigned k)
 {
     AacSide *s = &d->s;
     const AacIcs *ics = &s->ics[ch];
     const float *u = d->spec[ch];
     float *ov = d->ovl[ch] + 64 * k;
-    if (ics->seq != SEQ_SHORT || k == 7) {
-        memcpy(ov, ics->seq != SEQ_SHORT ? u + 64 * k : u + 7 * 128, 64 * sizeof *ov);
-        return;
-    }
     Term o[2];
     unsigned n = short_terms(s->t, u, s->prev_shape[ch], ics->shape, 576 + 64 * k, o);
 #if AAC_ASM33
@@ -1000,6 +1005,19 @@ static void save_block(AacDec *d, unsigned ch, unsigned k)
     }
 #endif
     terms_acc(ov, o, n, 0, 64);
+}
+
+// Overlap block k (64 samples) of channel ch from this frame. Output block 8 + k is the last to read
+// the old block k, whatever the previous window sequence, so aac_dec_output() saves it after that.
+static void save_block(AacDec *d, unsigned ch, unsigned k)
+{
+    const AacIcs *ics = &d->s.ics[ch];
+    const float *u = d->spec[ch];
+    if (ics->seq == SEQ_SHORT && k != 7) {
+        save_short(d, ch, k);
+        return;
+    }
+    memcpy(d->ovl[ch] + 64 * k, ics->seq != SEQ_SHORT ? u + 64 * k : u + 7 * 128, 64 * sizeof(float));
 }
 
 static void finish(AacDec *d)
@@ -1250,17 +1268,27 @@ static int step_imdct(AacDec *d)
     return 0;
 }
 
-int aac_dec_step(AacDec *d)
+// Element, ICS and transform-glue steps: flash, behind one veneer from the RAM dispatcher below.
+static __attribute__((noinline)) int step_flash(AacDec *d)
+{
+    switch (d->s.phase) {
+    case PH_ELEM:
+        return step_elem(d);
+    case PH_ICS:
+        return parse_ics(d, d->s.ch);
+    default:
+        return step_imdct(d);
+    }
+}
+
+AAC_RAM(step) int aac_dec_step(AacDec *d)
 {
     int r;
     AAC_PROF_MARK();
     switch (d->s.phase) {
     case PH_ELEM:
-        r = step_elem(d);
-        AAC_PROF_LAP(AAC_PROF_ELEM);
-        break;
     case PH_ICS:
-        r = parse_ics(d, d->s.ch);
+        r = step_flash(d);
         AAC_PROF_LAP(AAC_PROF_ELEM);
         break;
     case PH_SPEC:
@@ -1272,7 +1300,7 @@ int aac_dec_step(AacDec *d)
         AAC_PROF_LAP(AAC_PROF_TNS);
         break;
     case PH_IMDCT:
-        r = step_imdct(d);
+        r = step_flash(d);
         AAC_PROF_LAP(AAC_PROF_FFT);
         break;
     case PH_OUT:
@@ -1283,7 +1311,7 @@ int aac_dec_step(AacDec *d)
     return r < 0 ? fail(d, r) : r;
 }
 
-unsigned aac_dec_output(AacDec *d, int16_t *lr, unsigned n)
+AAC_RAM(output) unsigned aac_dec_output(AacDec *d, int16_t *lr, unsigned n)
 {
     AacSide *s = &d->s;
     if (s->phase != PH_OUT)

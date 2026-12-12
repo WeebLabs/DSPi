@@ -104,8 +104,47 @@ static int parse_smc(AacLatm *l, AacBits *b)
     return 0;
 }
 
+// parse_smc() for the decoder, keeping the bits of a config it accepts for smc_same().
+static __attribute__((noinline)) int smc_parse(AacLatm *l, AacBits *b)
+{
+    AacBits s = *b;
+    int r = parse_smc(l, b);
+    unsigned n = (unsigned)(b->used - s.used), i = 0;
+    l->smc_n = 0;
+    if (r < 0 || n > AAC_SMC_BITS)
+        return r;
+    for (unsigned k = n; k; i++) {
+        unsigned w = k < 16u ? k : 16u;
+        l->smc[i] = (uint16_t)aac_bits_get(&s, w);
+        k -= w;
+    }
+    l->smc_n = (uint8_t)n;
+    return r;
+}
+
+// Bits equal to the config last accepted would parse the same way, so the decoder only compares them.
+// aac_latm_size() keeps the full parse. current_architecture.md "AAC output path in RAM".
+static bool smc_same(const AacLatm *l, AacBits *b)
+{
+    AacBits t = *b;
+    unsigned k = l->have ? l->smc_n : 0u, i = 0;
+    if (!k)
+        return false;
+    for (; k; i++) {
+        unsigned w = k < 16u ? k : 16u;
+        if (aac_bits_get(&t, w) != l->smc[i])
+            return false;
+        k -= w;
+    }
+    if (t.avail < 0)
+        return false;
+    *b = t;
+    return true;
+}
+
 void aac_latm_init(AacLatm *l, uint8_t sfi, uint8_t chans)
 {
+    l->smc_n = 0;
     l->sfi = sfi;
     l->chans = chans;
     l->have = 0;
@@ -118,7 +157,7 @@ AAC_RAM(latm_parse) int aac_latm_parse(AacLatm *l, AacBits *b)
     if (b->avail < 0)
         return AAC_E_SHORT;
     if (!aac_bits_get(b, 1)) {           // useSameStreamMux clear: a new StreamMuxConfig
-        int r = parse_smc(l, b);
+        int r = smc_same(l, b) ? 0 : smc_parse(l, b);
         l->have = r == 0;
         if (r < 0)
             return r;
