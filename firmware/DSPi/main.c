@@ -2112,6 +2112,10 @@ void core0_init() {
     // the target slot is empty).  Migrates legacy data on first boot.
     // Nothing else can own the region before the transports start below.
     bool boot_flash = transient_region_flash_acquire();
+#if DSPI_RADIO
+    // A boot preset saved on Bluetooth is dropped unless the sink enable is known first.
+    if (wireless_present()) wireless_boot_config();
+#endif
     preset_boot_load();
     status_led_boot(preset_get_status_led_mode());
     if (boot_flash) transient_region_flash_release();

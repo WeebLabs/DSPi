@@ -29,6 +29,7 @@ extern uint8_t wireless_probe_id;
 
 void wireless_claim_pio(void);       // first in core0_init(): before any PIO1 program loads
 void wireless_claim_dma(void);       // right after usb_sound_card_init()
+void wireless_boot_config(void);     // before preset_boot_load(): which wireless inputs are selectable
 void wireless_init(void);            // end of core0_init(): starts the stepped boot
 void wireless_poll(void);            // through wireless_tick() only
 

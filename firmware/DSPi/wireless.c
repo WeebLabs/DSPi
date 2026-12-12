@@ -416,6 +416,13 @@ void wireless_big_sink_config(bool on, uint32_t peer) {
 }
 #endif
 
+// The boot preset's queued input is judged by input_source_selectable(), so the sink enable it
+// reads must be set first. Nothing here touches the radio.
+void wireless_boot_config(void) {
+    const RadioStoreRec *r = wireless_store();
+    bt_audio_config(r ? r->bt_cfg : 0);
+}
+
 void wireless_init(void) {
     radio_boot_init(&s_radio, &radio_pio_ops, NULL, radio_port_blobs());
 #ifdef DSPI_RADIO_BENCH
@@ -447,8 +454,7 @@ void wireless_init(void) {
     bt_audio_aac_config(!(r && r->bt_aac_off));
 #endif
     bt_audio_le_config(r && (r->ctrl_enable & RADIO_CTRL_BLE));
-    bt_audio_config(r ? r->bt_cfg : 0);
-    radio_boot_restart(&s_radio, false);
+    radio_boot_restart(&s_radio, false);   // the sink enable is already set by wireless_boot_config()
 }
 
 void wireless_restart(bool verify) {
