@@ -293,6 +293,7 @@ enum { INPUT_REQ_HAND = 0, INPUT_REQ_BT_AUTO = 1, INPUT_REQ_RESTATE = 2 };
 // The deferred switch (main.c applies it) that every requester shares. False: src is not selectable.
 bool input_source_request(uint8_t src, uint8_t by);
 // The same with no selectable check (main.c consumes an unselectable target as a no-op).
+// The active source cancels a pending switch rather than queueing.
 void input_source_queue(uint8_t src, uint8_t by);
 
 // Input block switches as one mask, the wire and flash encoding.

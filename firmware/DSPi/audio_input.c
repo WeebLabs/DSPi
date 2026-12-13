@@ -114,10 +114,11 @@ void input_source_queue(uint8_t src, uint8_t by) {
 #else
     (void)by;
 #endif
-    // The active source is still queued: it replaces a switch already pending, and main.c drops a no-op.
+    // The active source cancels a pending switch, never queues a no-op: a pending flag tells every
+    // suspend/restart bracket the switch handler owns RX, so a no-op would leave a receiver stopped.
     pending_input_source = src;
     __dmb();
-    input_source_change_pending = true;
+    input_source_change_pending = (src != active_input_source);
 }
 
 bool input_source_request(uint8_t src, uint8_t by) {

@@ -36,7 +36,7 @@ static VcResult input_source_set(VcCtx *c) {
 #if !PICO_RP2350
     if (src == INPUT_SOURCE_ADAT) return VC_ERR_UNSUPPORTED;
 #endif
-    // The active source is queued too: it is a choice by hand, and it replaces a switch still pending.
+    // The active source is requested too: it is a choice by hand, and it cancels a switch still pending.
     // An enabled block already holds its pins, so a switch needs no pin check.
     if (input_source_request(src, INPUT_REQ_HAND) || src == active_input_source) return VC_OK;
     return VC_ERR_STATE;
