@@ -32,7 +32,7 @@
 // Session states. Values reach hosts (RADIO.AIRPLAY_STATUS): append only.
 enum { AP_ST_IDLE = 0, AP_ST_CONNECTED, AP_ST_ANNOUNCED, AP_ST_SETUP, AP_ST_RECORD };
 // Last error (RADIO.AIRPLAY_STATUS). Append only.
-enum { AP_E_NONE = 0, AP_E_REQUEST, AP_E_METHOD, AP_E_STATE, AP_E_CHALLENGE, AP_E_KEY, AP_E_UNWRAP, AP_E_TX };
+enum { AP_E_NONE = 0, AP_E_REQUEST, AP_E_METHOD, AP_E_STATE, AP_E_CHALLENGE, AP_E_KEY, AP_E_UNWRAP, AP_E_TX, AP_E_BUSY };
 // Background unit kinds, for the worst step of each (RADIO.AIRPLAY_STREAM). Append only.
 enum { AP_U_RSA = 0, AP_U_BEGIN, AP_U_REPLY, AP_U_PLAY, AP_U_AES, AP_U_COUNT };
 
@@ -138,6 +138,8 @@ typedef struct {
     // RTP (stage 4 statistics)
     uint16_t last_seq;
     bool     seq_valid, anchored;
+    bool     refuse;                        // this request gets 453: another source streams
+    uint8_t  refused;                       // requests refused so (saturates)
     uint32_t last_us, ts0, t_anchor, t_rsa0;
     int64_t  d_min;                         // earliest arrival minus RTP time since the anchor, us
     ApRtpStats rtp;
@@ -173,8 +175,20 @@ bool ap_recv_udp(ApRecv *a, const NetUdpRx *u);
 // Background work: RSA slices, replies, the consumer, resend requests, decryption. True when none is left.
 bool ap_recv_step(ApRecv *a, uint32_t deadline_us);
 bool ap_recv_busy(const ApRecv *a);
+// A stream is arriving (from its first packet until FLUSH, TEARDOWN or 5 s without audio).
+bool ap_recv_playing(const ApRecv *a);
+// Supplied by the owner: true while another source streams. ANNOUNCE, SETUP and RECORD then get 453
+// Not Enough Bandwidth, asked once per request before any key work.
+bool ap_recv_source_busy(void);
 // True when timed work (a packet due, a resend) is waiting at now: the owner then kicks the job.
 bool ap_recv_due(const ApRecv *a, uint32_t now);
+// False only when ap_recv_due() is false at every time: no session timers. For RAM poll gates.
+static inline __attribute__((always_inline)) bool ap_recv_timed(const ApRecv *a) {
+    if (a->st.raw || a->st.playing) return true;
+    for (unsigned i = 0; i < AP_RESENDS; i++)
+        if (a->st.rs[i].count) return true;
+    return false;
+}
 // Zeroes every counter, the cumulative ones included.
 void ap_recv_clear(ApRecv *a);
 // The latency a stream gets with lat_ms 0, from the ring size.

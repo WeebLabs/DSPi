@@ -28,6 +28,7 @@
 #include "radio/radio_boot.h"
 #include "radio/radio_ram.h"
 #include "radio/sbc_dec.h"
+#include "radio/wl_share.h"
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 #endif
@@ -225,24 +226,25 @@ volatile uint16_t bt_audio_cpu_q8;
 
 static BtSel *sel_mem(void) { return (BtSel *)(void *)&input_capture_arena; }
 
-// The one case that still withholds the host (BT_AF_NO_ARENA): AirPlay and Bluetooth never run together.
-static inline bool airplay_holds(void) {
+// An AirPlay stream refuses AVDTP Start (BT_AF_AIRPLAY_PLAYING); idle, the two run side by side.
+static inline bool airplay_plays(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
-    return airplay_leased();
+    return airplay_playing();
 #else
     return false;
 #endif
 }
 
-// Reachable: AUTO_SWITCH set, or Bluetooth the input or a pending switch's target. Inlined for the RAM poll gate.
-// A lease held for BLE control alone (sink off, or AirPlay holding it) is never reachable for audio.
+// Inlined for the RAM poll gate. A lease held for BLE control alone (sink off) is never reachable for audio.
 static inline __attribute__((always_inline)) bool reachable(void) {
-    return (s_cfg & BT_CFG_ON) && !airplay_holds() &&
-           ((s_cfg & BT_CFG_AUTO_SWITCH) || active_input_source == INPUT_SOURCE_BLUETOOTH ||
-            (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH));
+    return wl_share_bt_reachable((s_cfg & BT_CFG_ON) != 0, (s_cfg & BT_CFG_AUTO_SWITCH) != 0,
+                                 active_input_source == INPUT_SOURCE_BLUETOOTH ||
+                                     (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH));
 }
 
-static inline __attribute__((always_inline)) bool lease_wanted(void) { return (s_cfg & BT_CFG_ON) || s_le_on; }
+static inline __attribute__((always_inline)) bool lease_wanted(void) {
+    return wl_share_bt_lease((s_cfg & BT_CFG_ON) != 0, s_le_on);
+}
 
 _Static_assert(BT_CFG_DISCOVERABLE == BT_SCAN_INQUIRY << 1 && BT_CFG_CONNECTABLE == BT_SCAN_PAGE << 1,
                "bt_cfg scan bits sit one above Write_Scan_Enable's");
@@ -306,6 +308,12 @@ static bool bond_at(void *ctx, uint8_t i, uint8_t addr[6]) {
 }
 
 static void name_fn(char out[32]) { device_name_get(out); }
+
+// Asked by bt_avdtp.c at each AVDTP Start, never per pass.
+static bool start_ok(void *ctx) {
+    (void)ctx;
+    return wl_share_bt_start_ok(airplay_plays());
+}
 
 static bool le_addr(void *ctx, uint8_t addr[6]) {
     (void)ctx;
@@ -681,6 +689,7 @@ static void lease_take(void) {
     o->le_link = le_link;
     o->le_msg = le_msg;
     o->le_on = s_le_on;
+    o->start_ok = start_ok;
     l->bond_pending = false;
     // A fresh host counts streams from 0: a playout still selected must not miss its first.
     s_starts = s_auto_seen = 0;
@@ -779,8 +788,6 @@ void bt_audio_le_config(bool on) {
 
 BtHost *bt_audio_le_host(void) { return s_bt && s_bt->host.le_conn ? &s_bt->host : NULL; }
 
-// AirPlay yields to the sink only: a lease held for BLE control alone does not block it.
-bool RADIO_HOT_RAM(bt_audio_sink_held)(void) { return s_bt != NULL && (s_cfg & BT_CFG_ON); }
 bool bt_audio_streaming(void) { return s_bt && s_bt->host.av.state == BT_AV_STREAMING; }
 
 #ifdef DSPI_RADIO_BENCH
@@ -1013,7 +1020,7 @@ bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (s && play_due(s, now)) return true;
     const BtLease *l = s_bt;
     if (l) return l->host.ms.starts != s_auto_seen || reach_due(l);
-    return s_le_on || !airplay_holds();
+    return true;   // the lease to take
 }
 
 void bt_audio_poll(bool busy) {
@@ -1023,10 +1030,7 @@ void bt_audio_poll(bool busy) {
         return;
     }
     if (s_sel) play_poll(s_sel);
-    if (!s_bt) {
-        if (airplay_holds() && !s_le_on) return;
-        lease_take();
-    }
+    if (!s_bt) lease_take();
     reach_sync(s_bt);
     bt_host_tick(&s_bt->host, time_us_32());
     auto_switch(&s_bt->host);
@@ -1797,7 +1801,7 @@ void bt_audio_ble_status(uint8_t out[BT_BLE_STATUS_LEN]) {
 void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     memset(out, 0, BT_AUDIO_STATUS_LEN);
     uint8_t f = s_cfg & BT_CFG_ON ? BT_AF_ON : 0u;
-    if ((s_cfg & BT_CFG_ON) && airplay_holds()) f |= BT_AF_NO_ARENA;
+    if ((s_cfg & BT_CFG_ON) && !start_ok(NULL)) f |= BT_AF_AIRPLAY_PLAYING;
 #ifdef DSPI_RADIO_BENCH
     if (s_rb && s_rb->bt.state == BT_STATE_READY) f |= BT_AF_READY;   // no radio: bt_audio_init() never ran
 #else

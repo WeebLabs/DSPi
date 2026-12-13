@@ -32,6 +32,9 @@ static uint16_t pport = 49152;
 
 static uint32_t now_us = 1000;
 static int kicks;
+// ap_recv_source_busy() as airplay.c answers it: true while A2DP streams.
+static bool bt_streaming;
+bool ap_recv_source_busy(void) { return bt_streaming; }
 // The shared region: RSA scratch, then the ring. RP2040 gets 4,064 B, RP2350 20,448 B.
 #define U_RP2040 8176u   // ring bytes on target (radio arena 16,384 B, ApLease 4,112 B)
 #define U_RP2350 20464u
@@ -211,6 +214,7 @@ static void take(void) {
 static void pump(void) {
     for (int i = 0; i < 20000; i++) {
         bool any = false;
+        CHECK(!ap_recv_due(&A, now_us) || ap_recv_timed(&A), "pump: due implies timed");
         if (ap_recv_busy(&A)) {
             ap_recv_step(&A, now_us + 100);
             steps++;
@@ -519,6 +523,70 @@ static void test_second_client_and_link(void) {
     open_conn();
     ap_recv_stop(&A);
     CHECK(poll() && (o.fl & F_RST) && T.lst[0].ops == NULL, "stop: RST, no listener");
+}
+
+// A2DP streaming (wl_share.h): a new stream gets 453 at ANNOUNCE, SETUP or RECORD with no key work, a probe
+// is still answered, a session already set up keeps its other requests, and the refusal ends with the phone's stream.
+static void test_busy(void) {
+    setup();
+    cs = 0;
+    bt_streaming = true;
+    open_conn();
+    char ex[96];
+    snprintf(ex, sizeof ex, "Apple-Challenge: %s\r\n", apv_chal);
+    CHECK(req(simple("OPTIONS", cs++, ex)) && has("200 OK") && has("Apple-Response: "), "busy: a probe is answered");
+    CHECK(!ap_recv_playing(&A) && A.refused == 0 && !ap_recv_timed(&A), "busy: a probe is not a stream, no timers");
+    make_announce(cs++, apv_key, apv_iv);
+    uint32_t unwrap0 = A.info.unwrap_us;
+    CHECK(req(announce) && has("RTSP/1.0 453 Not Enough Bandwidth") && has("CSeq: 1"), "busy: ANNOUNCE refused with 453");
+    CHECK(!A.key_ready && A.info.unwrap_us == unwrap0 && A.info.err == AP_E_BUSY && A.refused == 1 &&
+              A.info.state == AP_ST_CONNECTED && T.state == TCP_ESTABLISHED,
+          "busy: no unwrap, state kept, connection kept (err %u, refused %u)", A.info.err, A.refused);
+    CHECK(req(simple("SETUP", cs++, "Transport: RTP/AVP/UDP;unicast;mode=record\r\n")) && has("453") && A.refused == 2,
+          "busy: SETUP refused with 453");
+    bt_streaming = false;   // the phone suspended: no setting changes
+    make_announce(cs++, apv_key, apv_iv);
+    CHECK(req(announce) && has("200 OK") && A.key_ready && A.info.state == AP_ST_ANNOUNCED, "phone stopped: ANNOUNCE accepted");
+    CHECK(req(simple("SETUP", cs++, "Transport: RTP/AVP/UDP;unicast;mode=record;control_port=51132\r\n")) && has("200 OK"),
+          "SETUP accepted");
+    bt_streaming = true;
+    CHECK(req(simple("RECORD", cs++, "Range: npt=0-\r\nRTP-Info: seq=1;rtptime=0\r\n")) && has("453") &&
+              A.info.state == AP_ST_SETUP && A.refused == 3, "busy again: RECORD refused, still set up");
+    bt_streaming = false;
+    CHECK(req(simple("RECORD", cs++, "Range: npt=0-\r\nRTP-Info: seq=1;rtptime=0\r\n")) && has("200 OK") &&
+              A.info.state == AP_ST_RECORD, "RECORD accepted");
+    CHECK(!ap_recv_playing(&A), "recording but no audio yet: not playing");
+    uint32_t t = now_us;
+    for (int i = 0; i < 40; i++) {
+        set_now(t + (uint32_t)i * 7982u);   // 352 frames at 44.1 kHz
+        rtp(AP_PORT_AUDIO, PEER_IP, (uint16_t)(1 + i), (uint32_t)i * 352u, apv_good, 200);
+        pump();
+    }
+    CHECK(ap_recv_playing(&A) && ap_recv_timed(&A), "audio arriving: playing, timed");
+    bt_streaming = true;   // not a new stream: the session's own requests go on
+    CHECK(req(simple("OPTIONS", cs++, "")) && has("200 OK") && ap_recv_playing(&A), "playing: keepalive OPTIONS answered");
+    snprintf(announce, sizeof announce, "%s", simple("SET_PARAMETER", cs++, "Content-Length: 20\r\nContent-Type: text/parameters\r\n"));
+    strcat(announce, "volume: -12.000000\r\n");
+    CHECK(req(announce) && has("200 OK") && A.info.volume_cdb == -1200, "playing: volume answered");
+    bt_streaming = false;
+    CHECK(req(simple("FLUSH", cs++, "RTP-Info: seq=41;rtptime=14080\r\n")) && has("200 OK") && !ap_recv_playing(&A),
+          "FLUSH: not playing (a pause)");
+    t = now_us;
+    for (int i = 0; i < 10; i++) {
+        set_now(t + (uint32_t)i * 7982u);   // 352 frames at 44.1 kHz
+        rtp(AP_PORT_AUDIO, PEER_IP, (uint16_t)(41 + i), (uint32_t)(40 + i) * 352u, apv_good, 200);
+        pump();
+    }
+    CHECK(ap_recv_playing(&A), "resumed: playing");
+    set_now(now_us + 6000000);   // the sender went quiet without a FLUSH
+    pump();
+    CHECK(!ap_recv_playing(&A), "5 s without audio: not playing");
+    CHECK(req(simple("TEARDOWN", cs++, "")) && has("Connection: close"), "TEARDOWN");
+    pump();
+    CHECK(A.info.state == AP_ST_IDLE && !ap_recv_playing(&A) && !ap_recv_timed(&A), "after TEARDOWN: idle, no timers");
+    CHECK(A.refused == 3, "refusals kept across the session (%u)", A.refused);
+    ap_recv_clear(&A);
+    CHECK(A.refused == 0, "clear zeroes the refusals");
 }
 
 static uint32_t rs = 4242;
@@ -996,6 +1064,7 @@ static void fuzz(long n) {
         size_t mk = k;
         int mode = (int)(rnd32() % 4);
         int edits = 1 + (int)(rnd32() % 8);
+        bt_streaming = rnd32() % 4 == 0;   // a quarter of the conversations meet A2DP streaming
         for (int e = 0; e < edits; e++) {
             size_t at = rnd32() % mk;
             if (mode == 0) m[at] = (char)rnd32();
@@ -1012,6 +1081,8 @@ static void fuzz(long n) {
         pump();
         replies += A.info.requests;
         CHECK(!ap_recv_busy(&A) || T.state != TCP_CLOSED, "fuzz %ld: nothing owed once closed", i);
+        CHECK(!bt_streaming || (A.info.unwrap_us == 0 && !A.key_ready), "fuzz %ld: no key work while A2DP streams", i);
+        bt_streaming = false;
     }
     printf("fuzz: %ld conversations, %ld requests answered\n", n, replies);
 }
@@ -1054,6 +1125,7 @@ int main(int argc, char **argv) {
     test_session();
     test_malformed();
     test_second_client_and_link();
+    test_busy();
     test_stream_steady();
     test_stream_loss();
     test_stream_reorder_dup();

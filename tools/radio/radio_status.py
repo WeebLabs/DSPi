@@ -40,9 +40,9 @@ RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 
 RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
-AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX".split()
+AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX BT_STREAMING".split()
 AP_FLAGS = ((0x01, "on"), (0x02, "leased"), (0x04, "lent"), (0x08, "key"), (0x10, "advertised"),
-            (0x20, "no-arena"))
+            (0x20, "no-arena"), (0x40, "bt-streaming"))
 AP_FIELDS = ("packets bytes gaps reorder largest max_gap_us hist worst_late_us sign_us unwrap_us connect_us "
              "proofs_ok proofs_bad requests bad sessions flushes control timing foreign volume_cdb discarded "
              "job_worst_us refused lease_bytes lease_off since_ms").split()
@@ -888,7 +888,7 @@ def get_airplay(dev):
     v += list(struct.unpack_from("<4I", r, 40)) + list(struct.unpack_from("<9Hh", r, 56))
     v += [struct.unpack_from("<I", r, 76)[0]] + list(struct.unpack_from("<4H", r, 80)) + [struct.unpack_from("<I", r, 88)[0]]
     d = dict(zip(AP_FIELDS, v))
-    d.update(flags=r[0], state=r[1], err=r[2], peer=".".join(str(b) for b in r[4:8]))
+    d.update(flags=r[0], state=r[1], err=r[2], busy_refused=r[3], peer=".".join(str(b) for b in r[4:8]))
     return d
 
 
@@ -903,7 +903,8 @@ def fmt_airplay(d, c):
              f"live: {on}; session {name_of(AP_STATES, d['state'])}, last error {name_of(AP_ERRORS, d['err'])}, "
              f"peer {d['peer']}",
              f"rtsp       {d['requests']} requests, {d['bad']} bad, {d['sessions']} sessions, {d['flushes']} flushes, "
-             f"{d['refused']} second clients refused, volume {d['volume_cdb'] / 100:.2f} dB, "
+             f"{d['refused']} second clients refused, {d['busy_refused']} refused while Bluetooth streamed, "
+             f"volume {d['volume_cdb'] / 100:.2f} dB, "
              f"{d['discarded']} body bytes dropped",
              f"crypto     sign {d['sign_us'] / 1000:.1f} ms, unwrap {d['unwrap_us'] / 1000:.1f} ms, connect "
              f"{d['connect_us'] / 1000:.1f} ms, key proofs {d['proofs_ok']} good {d['proofs_bad']} bad, "
@@ -995,7 +996,7 @@ def fmt_stream(d):
 
 # RADIO.BT_AUDIO_STATUS (layout: firmware/DSPi/vendor/pages/radio.def; names: radio/bt_host.h).
 BT_AF = [(1, "on"), (2, "leased"), (4, "ready"), (8, "connected"), (16, "encrypted"), (32, "streaming"),
-         (64, "airplay-holds"), (128, "bond-queued")]
+         (64, "airplay-playing"), (128, "bond-queued")]
 BT_HOST_STATES = ["IDLE", "CONFIG", "READY"]
 BT_HE = ["NONE", "CMD", "KEY_SIZE", "SECURITY", "PAIRING", "QUEUE", "L2CAP", "AVDTP", "PAGE", "AVRCP"]
 BT_AV = ["IDLE", "CONFIGURED", "OPEN", "STREAMING"]

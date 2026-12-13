@@ -17,7 +17,7 @@ struct NetMdns;
 
 // RADIO.AIRPLAY_STATUS flags.
 enum { AIRPLAY_F_ENABLED = 0x01, AIRPLAY_F_LEASED = 0x02, AIRPLAY_F_LENT = 0x04, AIRPLAY_F_KEY = 0x08,
-       AIRPLAY_F_ADVERTISED = 0x10, AIRPLAY_F_NO_ARENA = 0x20 };
+       AIRPLAY_F_ADVERTISED = 0x10, AIRPLAY_F_NO_ARENA = 0x20, AIRPLAY_F_BT_STREAMING = 0x40 };
 #define AIRPLAY_STATUS_LEN 92u
 #define AIRPLAY_STREAM_LEN 240u
 
@@ -28,7 +28,7 @@ bool airplay_due(void);              // false: airplay_poll() would change nothi
 void airplay_rename(void);           // the unit name changed: the advertised instance follows
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);
-bool airplay_leased(void);   // the arena tail is AirPlay's (while it is, the Bluetooth host is withheld)
+bool airplay_playing(void);  // a stream is arriving: Bluetooth refuses AVDTP Start meanwhile
 void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
 // Jitter ring and stream statistics (RADIO.AIRPLAY_STREAM): which 0 this session, 1 every session.
 void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which);

@@ -101,7 +101,7 @@ The arena lease and its synchronous end in `input_arena_claim()` (`airplay_arena
 
 | # | Decision | Recommendation |
 |---|---|---|
-| B1 | Bluetooth and AirPlay share one lease: only one holds it; the one switched on first wins, the other reports "no arena" | Yes, until Bluetooth becomes a selectable input (stage 5) |
+| B1 | Bluetooth and AirPlay share one lease: only one holds it; the one switched on first wins, the other reports "no arena" | Yes, until Bluetooth becomes a selectable input (stage 5). **Superseded 2026-12-13:** the host left the arena on 2026-12-08, so nothing overlaps while both are idle. Both now run side by side; only a stream excludes the other (AirPlay answers RTSP 453 while A2DP streams, AVDTP Start is refused with BAD_STATE while AirPlay plays). See "AirPlay and Bluetooth side by side" in `current_architecture.md` |
 | B2 | When the bond's "last used" stamp is written | Only when a key changes (pairing). A stamp per connection would cost a flash write and a fade per connection |
 | B3 | Legacy PIN pairing for pre-2009 devices | No. Negative reply |
 | B4 | Secure Connections host support (P-256, AES-CCM) | Off at first; switch on after an iPhone and an Android pair with it |

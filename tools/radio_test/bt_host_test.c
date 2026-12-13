@@ -24,11 +24,11 @@ static const uint8_t k_other[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
 // The configuration script before the scan write: BR/EDR, then the three LE steps (bt_le.c).
 #define SCRIPT_OPS 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18, 0x0C6D, 0x2001, 0x2024
 #define T_BT 5u   // the Bluetooth input as the return tests number it
-// media_aac and aac_off (the AAC cases set their own), then the BLE control callbacks, off here.
+// media_aac and aac_off (the AAC cases set their own), then the BLE control callbacks, off here, and start_ok.
 #ifdef DSPI_BT_AAC
-#define AAC_OPS , NULL, false, NULL, NULL, NULL, false
+#define AAC_OPS , NULL, false, NULL, NULL, NULL, false, NULL
 #else
-#define AAC_OPS , NULL, NULL, NULL, false
+#define AAC_OPS , NULL, NULL, NULL, false, NULL
 #endif
 
 // ---- test bond store and callbacks ----
@@ -398,6 +398,15 @@ static void sdp_tests(uint16_t lcid) {
     CHECK(host_pdu() && g_pdu[0] == 0x01 && be16(g_pdu + 5) == 0x0004, "PDU size error");
 }
 
+// start_ok as bt_audio.c answers it: false while an AirPlay stream plays.
+static bool g_ap_playing;
+static int g_start_asks;
+static bool t_start_ok(void *ctx) {
+    (void)ctx;
+    g_start_asks++;
+    return !g_ap_playing;
+}
+
 // AVDTP command from the phone on the signalling channel; returns the reply's message type.
 static uint8_t g_label;
 static uint8_t av(uint16_t lcid, uint8_t sig, const uint8_t *d, uint16_t n) {
@@ -590,6 +599,31 @@ static void bt_aac_tests(uint16_t sig);
 #else
 #define DISCOVER_LEN 4u
 #endif
+// AirPlay playing: Start refused with BAD_STATE, nothing counted as a stream start, link and channels kept,
+// while every other signal is still answered. Once AirPlay stops the next Start is accepted. Ends OPEN.
+static void start_hold_tests(uint16_t sig, const uint8_t *seid) {
+    CHECK(g_h.av.state == BT_AV_OPEN && g_h.av.media, "hold: from an open stream");
+    uint16_t starts = g_h.ms.starts, rej = g_h.n[BT_N_AV_REJECTS];
+    g_h.ops.start_ok = t_start_ok;
+    g_ap_playing = true;
+    g_start_asks = 0;
+    for (int i = 0; i < 3; i++)
+        CHECK(av(sig, 0x07, seid, 1) == 3 && g_pdu_n == 4 && g_pdu[2] == seid[0] && g_pdu[3] == 0x31 &&
+                  g_h.av.state == BT_AV_OPEN, "AirPlay playing: Start %d refused with BAD_STATE", i);
+    CHECK(g_h.ms.starts == starts && g_h.n[BT_N_AV_REJECTS] == rej + 3 && g_start_asks == 3 && g_h.err == BT_HE_AVDTP &&
+              g_h.err_status == 0x07, "refused starts: none counted, each a reject (asked %d)", g_start_asks);
+    CHECK(av(sig, 0x04, seid, 1) == 2 && av(sig, 0x01, NULL, 0) == 2, "refused starts: other signals still answered");
+    CHECK(g_h.connected && g_h.encrypted && g_h.av.sig && g_h.av.media && g_h.av.state == BT_AV_OPEN,
+          "refused starts: link and both channels kept, stream open");
+    g_ap_playing = false;   // the AirPlay stream ended: no setting changes
+    CHECK(av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING && g_h.ms.starts == starts + 1u,
+          "AirPlay stopped: the next Start is accepted");
+    g_h.ops.start_ok = NULL;
+    CHECK(av(sig, 0x09, seid, 1) == 2 && av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING,
+          "no start_ok: Start always accepted");
+    CHECK(av(sig, 0x09, seid, 1) == 2, "suspended again");
+}
+
 static void avdtp_tests(void) {
     uint16_t sig = open_chan(BT_PSM_AVDTP, 0x0080, 672);
     CHECK(sig != 0 && g_h.av.sig, "AVDTP signalling channel open");
@@ -619,6 +653,7 @@ static void avdtp_tests(void) {
     uint16_t med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
     CHECK(med != 0 && g_h.av.media, "media channel open");
     CHECK(av(sig, 0x0D, seid, 1) == 1, "delay report: general reject");
+    start_hold_tests(sig, seid);
     CHECK(av(sig, 0x07, seid, 1) == 2 && g_h.av.state == BT_AV_STREAMING, "streaming");
     // 7 frames per packet every 20.3 ms in two ACL fragments; packet 30 arrives 70 ms late,
     // sequence number 40 is skipped, the rest are on time. 200 packets is about 4 s.
@@ -694,6 +729,7 @@ static void avdtp_tests(void) {
     burst_then_steady(sig, med, seid);
     resume_tests(sig, med, seid);
     CHECK(av(sig, 0x09, seid, 1) == 2 && g_h.av.state == BT_AV_OPEN, "suspend");
+    start_hold_tests(sig, seid);   // after a suspend, as after a pause on the phone
     CHECK(av(sig, 0x08, seid, 1) == 2 && g_h.av.state == BT_AV_IDLE, "close");
     uint8_t dr[4];
     wr16(dr, med);

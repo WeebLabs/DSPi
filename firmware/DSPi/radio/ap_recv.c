@@ -604,6 +604,7 @@ static void request_reset(ApRecv *a) {
     a->body_left = 0;
     a->cseq = AP_CSEQ_NONE;
     a->chal_len = 0;
+    a->refuse = false;
 }
 
 static void session_reset(ApRecv *a) {
@@ -835,6 +836,11 @@ static void begin(ApRecv *a) {
         a->rflags |= RF_BEGUN;
         return;
     }
+    if ((a->method == M_ANNOUNCE || a->method == M_SETUP || a->method == M_RECORD) && !a->rpart && ap_recv_source_busy()) {
+        a->refuse = true;   // no unwrap: the reply is 453 whatever the key
+        a->rflags |= RF_BEGUN;
+        return;
+    }
     if (a->method == M_OPTIONS && (a->rflags & RF_CHAL)) {
         a->rflags |= RF_BEGUN;
         // Apple-Response: challenge, our IPv4 address, our MAC, zero padded to 32 bytes.
@@ -907,6 +913,11 @@ static uint16_t status_of(ApRecv *a) {
     if (m == M_NONE || m == M_GET) {
         a->info.err = AP_E_METHOD;
         return 501;
+    }
+    if (a->refuse) {
+        a->info.err = AP_E_BUSY;
+        if (a->refused < 0xFFu) a->refused++;
+        return 453;
     }
     if ((m == M_SETUP && st < AP_ST_ANNOUNCED) || (m == M_RECORD && st < AP_ST_SETUP) ||
         ((m == M_FLUSH || m == M_PAUSE) && st < AP_ST_SETUP)) {
@@ -1035,7 +1046,8 @@ static bool reply(ApRecv *a) {
         if (code == 200) apply(a);
         a->line_len = 0;
         outs(a, code == 200 ? "RTSP/1.0 200 OK\r\n" : code == 400 ? "RTSP/1.0 400 Bad Request\r\n"
-                : code == 455 ? "RTSP/1.0 455 Method Not Valid in This State\r\n" : "RTSP/1.0 501 Not Implemented\r\n");
+                : code == 455 ? "RTSP/1.0 455 Method Not Valid in This State\r\n"
+                : code == 453 ? "RTSP/1.0 453 Not Enough Bandwidth\r\n" : "RTSP/1.0 501 Not Implemented\r\n");
         if (a->cseq != AP_CSEQ_NONE) {
             outs(a, "CSeq: ");
             outu(a, a->cseq);
@@ -1242,6 +1254,8 @@ bool ap_recv_due(const ApRecv *a, uint32_t now) {
     return false;
 }
 
+bool ap_recv_playing(const ApRecv *a) { return a->st.playing; }
+
 bool ap_recv_busy(const ApRecv *a) {
     return a->rsa_op != RSA_NONE || a->rq == RQ_REPLY || dec_owed(a) || ap_recv_due(a, a->now_us());
 }
@@ -1333,6 +1347,7 @@ void ap_recv_clear(ApRecv *a) {
     i->requests = i->bad = i->sessions = i->flushes = i->job_worst_us = 0;
     memset(a->unit_worst, 0, sizeof a->unit_worst);
     a->job_us = a->steps = a->steps_over = 0;
+    a->refused = 0;
     stats_fresh(&a->sess);
     stats_fresh(&a->cum);
 }

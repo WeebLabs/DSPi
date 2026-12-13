@@ -1,7 +1,8 @@
 /*
  * airplay.c: see airplay.h. The receiver's working memory is a lease on the tail of the input
  * capture arena, held only while AirPlay is on and the input that owns the arena leaves that
- * tail unused ("AirPlay receiver (stage 4)" in current_architecture.md).
+ * tail unused ("AirPlay receiver (stage 4)" in current_architecture.md). Bluetooth plays no part
+ * in the lease; only a stream refuses the other's ("AirPlay and Bluetooth side by side").
  */
 #include "airplay.h"
 
@@ -12,6 +13,7 @@
 #include "radio/net_mdns.h"
 #include "radio/radio_boot.h"
 #include "radio/radio_ram.h"
+#include "radio/wl_share.h"
 #include "airplay_key.h"
 #include "bt_audio.h"
 
@@ -186,7 +188,7 @@ void airplay_config(bool enabled) {
 void airplay_poll(void) {
     if (!s_enabled) return;
     if (!s_ap) {
-        if (!fits(input_arena_get_owner()) || bt_audio_sink_held()) return;
+        if (!wl_share_ap_lease(s_enabled, fits(input_arena_get_owner()))) return;
         lease_take();
     }
     // The bench sink's buffer, if lent, gives way to the lease's.
@@ -195,11 +197,16 @@ void airplay_poll(void) {
     if (ap_recv_due(s_ap, time_us_32())) bg_job_start(&s_job);
 }
 
-bool RADIO_HOT_RAM(airplay_leased)(void) { return s_ap != NULL; }
+bool airplay_playing(void) { return s_ap && ap_recv_playing(s_ap); }
 
-// A held lease counts as always due (an AirPlay session keeps every pass); otherwise only lease_take.
+// Asked by ap_recv.c at a stream's ANNOUNCE, SETUP and RECORD, never per pass.
+bool ap_recv_source_busy(void) { return !wl_share_ap_start_ok(bt_audio_streaming()); }
+
+// An idle lease is due only for its buffer or stream timers: RTSP and audio arrive as frames or TCP,
+// which force a full pass on their own ("Wireless poll gate").
 bool RADIO_HOT_RAM(airplay_due)(void) {
-    return s_enabled && (s_ap || (fits(input_arena_get_owner()) && !bt_audio_sink_held()));
+    if (!s_ap) return wl_share_ap_lease(s_enabled, fits(input_arena_get_owner()));
+    return (s_rb->net.link && s_rb->svc.big_buf != s_ap->big) || ap_recv_timed(s_ap);
 }
 
 void airplay_rename(void) {
@@ -221,7 +228,8 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     memset(out, 0, AIRPLAY_STATUS_LEN);
     const ApRecv *a = s_ap;
     uint8_t f = s_enabled ? AIRPLAY_F_ENABLED : 0u;
-    if (s_enabled && !a && (!fits(input_arena_get_owner()) || bt_audio_sink_held())) f |= AIRPLAY_F_NO_ARENA;
+    if (s_enabled && !a && !fits(input_arena_get_owner())) f |= AIRPLAY_F_NO_ARENA;
+    if (s_enabled && ap_recv_source_busy()) f |= AIRPLAY_F_BT_STREAMING;
     if (s_mdns->want_raop && s_mdns->state == MDNS_ON) f |= AIRPLAY_F_ADVERTISED;
     put16(out + 82, s_tcp->st.refused);
     if (a) {
@@ -232,6 +240,7 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
         const ApRtpStats *r = &a->rtp;
         out[1] = i->state;
         out[2] = i->err;
+        out[3] = a->refused;
         net_put32(out + 4, i->peer);
         put32(out + 8, r->packets);
         put32(out + 12, r->bytes);

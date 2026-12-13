@@ -88,6 +88,8 @@ typedef struct {
     void (*le_link)(void *ctx, bool up);
     void (*le_msg)(void *ctx, uint8_t *msg, uint16_t n);
     bool le_on;                       // advertise and accept one LE central (bt_le_enable())
+    // Asked at each AVDTP Start: false refuses it with BAD_STATE and the stream stays open. NULL: always.
+    bool (*start_ok)(void *ctx);
 } BtHostOps;
 
 typedef struct {

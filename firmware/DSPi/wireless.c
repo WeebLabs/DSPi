@@ -660,7 +660,7 @@ static RADIO_COLD void boot_pass(uint32_t t0) {
 static inline void next_due(uint32_t t0) {
     bool tick = s_tcp.state != TCP_CLOSED;
 #if defined(DSPI_RADIO_AIRPLAY)
-    tick = tick || airplay_leased();
+    tick = tick || airplay_due();   // stream timers want the 1 ms tick; an idle lease does not
 #endif
     wireless_due_us = net_tcp_owed(&s_tcp) ? t0 : radio_boot_poll_due(&s_radio, time_us_32(), tick ? TCP_TICK_US : IDLE_HK_US);
 }

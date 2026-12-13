@@ -40,6 +40,7 @@ for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350)
     done
 done
 printf '#include "bt_auto.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
+printf '#include "wl_share.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
 echo "ok"
 
 status=0
@@ -81,6 +82,10 @@ echo "== bt_host_test, AAC sink build (DSPI_BT_AAC: the whole suite, then negoti
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_host_test_btaac" "$HERE/bt_host_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" \
     "$RADIO/aac_dec.c" "$HERE/fake_radio.c"
 "$WORK/bt_host_test_btaac" 20000 || status=1
+
+echo "== wl_share_test (AirPlay and Bluetooth side by side: both polls in either order; fuzz: 200000 passes)"
+cc "${CFLAGS[@]}" -o "$WORK/wl_share_test" "$HERE/wl_share_test.c"
+"$WORK/wl_share_test" 200000 || status=1
 
 echo "== bt_gatt_test (fixed GATT database and ATT server: iOS and Android discovery, errors; fuzz: 200000 PDUs)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_gatt_test" "$HERE/bt_gatt_test.c" "$RADIO/bt_gatt.c"

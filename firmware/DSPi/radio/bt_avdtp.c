@@ -547,7 +547,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         }
         break;
     case SIG_START:
-        if (seid_ok && st == BT_AV_OPEN && h->av.media) {
+        if (seid_ok && st == BT_AV_OPEN && h->av.media && (!h->ops.start_ok || h->ops.start_ok(h->ops.ctx))) {
             h->av.state = BT_AV_STREAMING;
             h->av.timed = false;
             h->av.seq_ok = false;   // phones restart or jump the RTP sequence at a start (iPhone)
