@@ -458,6 +458,19 @@ static void test_startup(void) {
     CHECK(M.state == MDNS_ON && M.st.probes == 3 && M.st.responses == 2, "ON after the second announcement");
 }
 
+// Every pass busy (a long tail, a bus transfer): the list write is held, but 100 ms at most.
+static void test_busy_join(void) {
+    setup();
+    poll_at(T, true);
+    uint32_t t0 = T;
+    while (RB.svc.ioctl_state == RADIO_IOCTL_IDLE && T - t0 < 1000000u) poll_at(T + 1000, true);
+    CHECK(M.state == MDNS_JOIN && RB.svc.ioctl_state != RADIO_IOCTL_IDLE && T - t0 > 50000u && T - t0 <= 101000u,
+          "busy passes hold the list write about 100 ms, not for good (%u us)", (unsigned)(T - t0));
+    complete_ioctl(0, 2);
+    poll_at(T + 1000, true);
+    CHECK(RB.net.mc_on && M.state == MDNS_PROBE, "joined through busy passes");
+}
+
 // Switched on or off long after the last timer: the list ioctl goes out at once. The us clock
 // wraps in 71.6 min, so a timer left behind reads as future for half of every wrap.
 static void test_late_switch(void) {
@@ -1320,6 +1333,7 @@ int main(int argc, char **argv) {
     long n = argc > 1 ? atol(argv[1]) : 200000;
     test_label();
     test_startup();
+    test_busy_join();
     test_late_switch();
     test_browse();
     test_known_answer();

@@ -288,6 +288,7 @@ static void rx_complete(RadioSvc *s) {
         memmove(radio_pkt, radio_pkt + s->rx_off, s->rx_copy);
         s->ioctl_len = s->rx_copy;
         s->ioctl_state = RADIO_IOCTL_DONE;
+        s->handed++;
         return;
     }
     uint16_t avail = s->rx_frame_len < RADIO_PKT_BYTES ? s->rx_frame_len : (uint16_t)RADIO_PKT_BYTES;
@@ -300,6 +301,7 @@ static void rx_complete(RadioSvc *s) {
         return;
     }
     s->stats.events++;
+    s->handed++;
     if (s->on_event) s->on_event(s->ev_ctx, &ev);
 }
 
@@ -320,6 +322,7 @@ static void eth_deliver(RadioSvc *s) {
     uint16_t have = (uint16_t)(kept - s->rx_off), len = (uint16_t)(s->rx_copy - s->rx_off);
     if (have > RADIO_ETH_MAX) have = RADIO_ETH_MAX;
     if (s->rx_off != RADIO_ETH_OFF) memmove(radio_pkt + RADIO_ETH_OFF, radio_pkt + s->rx_off, have);
+    s->handed++;
     s->on_eth(s->ev_ctx, s, radio_pkt + RADIO_ETH_OFF, have, len);
 }
 
@@ -327,6 +330,7 @@ static void xfer_abort(RadioSvc *s);
 
 static void big_deliver(RadioSvc *s) {
     s->big_held = false;
+    s->handed++;
     if (s->on_big && s->big_buf)
         s->on_big(s->ev_ctx, s, s->big_buf + (s->rx_off & 3u), (uint16_t)(s->rx_copy - s->rx_off));
 }

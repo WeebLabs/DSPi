@@ -1254,6 +1254,21 @@ bool ap_recv_due(const ApRecv *a, uint32_t now) {
     return false;
 }
 
+// Mirrors ap_recv_due() term by term; with no timer it looks again in AP_RESEND_US.
+uint32_t ap_recv_next_us(const ApRecv *a, uint32_t now) {
+    const ApStream *s = &a->st;
+    if (s->raw) return now;
+    uint32_t at = now + AP_RESEND_US;
+    if (s->playing) at = due_of(s, s->play_ts);
+    for (unsigned i = 0; i < AP_RESENDS; i++) {
+        const ApResend *r = &s->rs[i];
+        if (!r->count) continue;
+        uint32_t t = r->tries == 0 ? now : r->sent_us + AP_RESEND_US;
+        if ((int32_t)(t - at) < 0) at = t;
+    }
+    return reached(now, at) ? now : at;
+}
+
 bool ap_recv_playing(const ApRecv *a) { return a->st.playing; }
 
 bool ap_recv_busy(const ApRecv *a) {

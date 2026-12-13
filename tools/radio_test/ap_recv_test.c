@@ -210,11 +210,22 @@ static void take(void) {
     }
 }
 
+// The poll deadline: ap_recv_due() is true from ap_recv_next_us() on, and not before it.
+static void next_check(const char *where) {
+    if (!ap_recv_timed(&A)) return;
+    uint32_t nx = ap_recv_next_us(&A, now_us);
+    CHECK(ap_recv_due(&A, now_us) == (nx == now_us), "%s: next is now exactly when due", where);
+    CHECK(nx == now_us || ((int32_t)(nx - now_us) > 0 && !ap_recv_due(&A, nx - 1u) &&
+                           (ap_recv_due(&A, nx) || !A.st.playing)),
+          "%s: not due before next, due at it (or no timer)", where);
+}
+
 // Runs the background job and TCP until both are quiet.
 static void pump(void) {
     for (int i = 0; i < 20000; i++) {
         bool any = false;
         CHECK(!ap_recv_due(&A, now_us) || ap_recv_timed(&A), "pump: due implies timed");
+        next_check("pump");
         if (ap_recv_busy(&A)) {
             ap_recv_step(&A, now_us + 100);
             steps++;
@@ -766,6 +777,7 @@ static void stream_run(void) {
         }
         while (poll()) take();
         for (int g = 0; g < 64 && ap_recv_busy(&A); g++) ap_recv_step(&A, now_us + 100);
+        next_check("stream");
         while (poll()) take();
         for (; seen < rsq_n; seen++)
             for (uint16_t q = 0; sc.answer_us && q < rsq[seen].n && pend_n < (int)(sizeof pend / sizeof pend[0]); q++) {

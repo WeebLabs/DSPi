@@ -193,6 +193,22 @@ static bool owed(const NetTcp *t) {
 
 bool net_tcp_owed(const NetTcp *t) { return owed(t); }
 
+// Mirrors net_tcp_poll() branch by branch (link aside): a term missing here is a timer that never fires.
+uint32_t net_tcp_next_us(const NetTcp *t, uint32_t now) {
+    if (t->state == TCP_CLOSED) return now + NET_TCP_IDLE_US;
+    if (owed(t)) return now;
+    uint32_t at = t->due;
+    if (t->state != TCP_TIME_WAIT) {
+        if (t->state != TCP_SYN_RCVD &&
+            ((t->swnd == 0 && t->txl > 0 && t->nxt == t->una && !(t->flags & TF_TIMER)) ||   // persist to arm
+             (t->adv < NET_TCP_MSS && rx_window(t) >= NET_TCP_MSS)))                         // window update
+            return now;
+        uint32_t idle = t->last_rx + NET_TCP_IDLE_US;
+        if (!(t->flags & TF_TIMER) || (int32_t)(idle - at) < 0) at = idle;
+    }
+    return after(now, at) ? now : at;
+}
+
 // One segment of whatever is owed. Returns true when something is still owed afterwards.
 static bool output(NetTcp *t, NetIf *n, RadioSvc *s, uint32_t now) {
     uint16_t wnd = rx_window(t);

@@ -49,7 +49,6 @@
 #define STAGE_TIMEOUT_US    10000000u // an uncommitted settings stage is wiped after this
 #define SCAN_HOLD_US        10000000u // finished scan results are dropped this long after the scan ends
 #define IDLE_HK_US          5000u     // idle radio: housekeeping timers are served this late at most
-#define TCP_TICK_US         1000u
 #define TCP_TICK_LATE_US    10000u    // past this a busy pass serves TCP timers too
 #define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
 #define LED_DEFER_MAX_US    100000u   // ...but never for longer than this
@@ -71,6 +70,7 @@ const RadioBus *const wireless_bus = &s_radio.bus;   // wireless_tick() reads th
 static NetMdns   s_mdns;
 static NetTcp    s_tcp;
 static uint32_t  s_tcp_tick;
+static bool      s_rx_follow;         // a frame was handed up last pass: this pass runs the full path
 uint32_t         wireless_due_us;
 #ifdef DSPI_RADIO_BENCH
 uint32_t         wireless_passes;
@@ -536,12 +536,22 @@ static void store_notify(void) {
     notify_push_radio(0, w->state, w->reason);
 }
 
-// TCP timers and window updates, each millisecond in a pass with little else in it.
+// When net_tcp_poll() next has work; link or address loss drops the connection at once. Flash, so
+// the RAM gate asks tcp_due() only while a connection exists.
+static RADIO_COLD uint32_t tcp_next(uint32_t now) {
+    if (!s_radio.net.ip || !s_radio.net.link) return now;
+    return net_tcp_next_us(&s_tcp, now);
+}
+static RADIO_COLD bool tcp_due(uint32_t now) { return tcp_next(now) == now; }
+
+// TCP timers, window updates and link loss, once due, in a pass with little else in it (or any pass
+// once TCP_TICK_LATE_US late). s_tcp_tick is the last pass that found nothing due.
 static void tcp_timers(uint32_t t0, bool busy) {
-    int32_t late = (int32_t)(t0 - s_tcp_tick);
-    if (s_tcp.state == TCP_CLOSED) s_tcp_tick = t0;   // fresh, so the next connection's first tick is not wrapped
-    if (s_tcp.state == TCP_CLOSED || late < 0 || (busy && late < (int32_t)TCP_TICK_LATE_US)) return;
-    s_tcp_tick = t0 + TCP_TICK_US;
+    if (s_tcp.state == TCP_CLOSED || !tcp_due(t0)) {
+        s_tcp_tick = t0;
+        return;
+    }
+    if (busy && (int32_t)(t0 - s_tcp_tick) < (int32_t)TCP_TICK_LATE_US) return;
     net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, time_us_32());
 }
 
@@ -620,9 +630,6 @@ static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
     if (pm == 1 || pm == 4 || pm == 5 || pm == 6) return true;
     if ((s_big.on && s_radio.net.link && !s->big_buf) || (!s_big.on && s->big_buf == s_big_buf)) return true;
 #endif
-#if defined(DSPI_RADIO_AIRPLAY)
-    if (airplay_due()) return true;
-#endif
     return ctrl_radio_due(&s_radio, now) || bt_audio_poll_due(now) || net_mdns_due(&s_mdns, &s_radio.net, now);
 }
 
@@ -656,13 +663,25 @@ static RADIO_COLD void boot_pass(uint32_t t0) {
     s_led_next_us = status_led_mode() == STATUS_LED_BLINK ? t0 + LED_HALF_PERIOD_US : t0;
 }
 
-// An idle radio is polled again at its first timer ("Wireless poll gate"); TCP keeps the 1 ms tick.
-static inline void next_due(uint32_t t0) {
-    bool tick = s_tcp.state != TCP_CLOSED;
+// When airplay_poll() next has work; never, without AirPlay.
+static inline uint32_t ap_next(uint32_t now) {
 #if defined(DSPI_RADIO_AIRPLAY)
-    tick = tick || airplay_due();   // stream timers want the 1 ms tick; an idle lease does not
+    return airplay_next_us(now);
+#else
+    return now + IDLE_HK_US;
 #endif
-    wireless_due_us = net_tcp_owed(&s_tcp) ? t0 : radio_boot_poll_due(&s_radio, time_us_32(), tick ? TCP_TICK_US : IDLE_HK_US);
+}
+
+// After a full pass: the radio's first timer, or TCP's or AirPlay's when sooner ("Wireless poll deadline").
+static inline void next_due(void) {
+    uint32_t now = time_us_32(), d = radio_boot_poll_due(&s_radio, now, IDLE_HK_US);
+    if (s_tcp.state != TCP_CLOSED) {
+        uint32_t t = tcp_next(now);
+        if ((int32_t)(t - d) < 0) d = t;
+    }
+    // An AirPlay timer already due is the job's, which pulls the poll in when it finishes.
+    uint32_t a = ap_next(now);
+    wireless_due_us = (int32_t)(a - now) > 0 && (int32_t)(a - d) < 0 ? a : d;
 }
 
 // Served from full passes, which the LED heartbeat brings at least every LED_HALF_PERIOD_US.
@@ -724,7 +743,7 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
                   s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     BTP(btp_mark(BTP_P_MDNS);)
     tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    next_due(t0);
+    next_due();
     if (again) wireless_due_us = t0;   // a BLE request waits for its own pass
     BTP(btp_mark(BTP_P_TAIL);)
     pass_end(t0, time_us_32() - t0, snap);
@@ -787,8 +806,8 @@ static void RADIO_HOT_RAM(poll_body)(void) {
 #endif
     BTP(btp_mark(BTP_P_BENCH);)
     bool up = s_radio.state == RADIO_STATE_UP;
-    // An open TCP connection keeps every pass on the full path (its timers and window updates).
-    bool hk = !up || s_tcp.state != TCP_CLOSED || pre_due(t0);
+    // TCP due: owed output goes out in pre_pass(), timers and link loss in the tail.
+    bool hk = !up || pre_due(t0) || (s_tcp.state != TCP_CLOSED && tcp_due(t0));
     if (hk && pre_pass(t0)) {
         BTP(btp_mark(BTP_P_PRE);)
         pass_end(t0, time_us_32() - t0, PASS_SNAP);
@@ -804,14 +823,20 @@ static void RADIO_HOT_RAM(poll_body)(void) {
         pass_end(t0, time_us_32() - t0, PASS_SNAP);
         return;
     }
-    bool rx = radio_boot_up_pass(&s_radio, hk);
-    if (hk || rx || s_tcp.state != TCP_CLOSED || tail_due(time_us_32())) {
+    // A frame handed up gets the full path in the next pass, never stacked on its own delivery.
+    bool follow = s_rx_follow;
+    s_rx_follow = radio_boot_up_pass(&s_radio, hk || follow);
+    uint32_t now = time_us_32(), ap = ap_next(now);
+    if (hk || follow || (int32_t)(ap - now) <= 0 || tail_due(now)) {
         tail_pass(t0, xfers, PASS_SNAP);
+        if (s_rx_follow) wireless_due_us = t0;
         return;
     }
-    // Light pass: tcp_timers() with no connection, and the next deadline (TCP owes nothing while closed).
+    // Light pass: tcp_timers() with nothing due, and the next deadline. TCP's timers are 250 ms and
+    // up, so a light pass leaves them to the IDLE_HK_US backstop.
     s_tcp_tick = t0;
-    wireless_due_us = radio_boot_poll_due(&s_radio, time_us_32(), IDLE_HK_US);
+    uint32_t d = radio_boot_poll_due(&s_radio, now, IDLE_HK_US);
+    wireless_due_us = s_rx_follow ? t0 : (int32_t)(ap - d) < 0 ? ap : d;
     BTP(bt_prof.light = true; btp_mark(BTP_P_TAIL);)
     pass_end(t0, time_us_32() - t0, PASS_SNAP);
 }

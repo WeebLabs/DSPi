@@ -24,7 +24,10 @@ enum { AIRPLAY_F_ENABLED = 0x01, AIRPLAY_F_LEASED = 0x02, AIRPLAY_F_LENT = 0x04,
 void airplay_init(struct RadioBoot *rb, struct NetTcp *t, struct NetMdns *m);
 void airplay_config(bool enabled);   // the stored enable, at init and after each settings write
 void airplay_poll(void);             // each wireless pass while the radio is UP
-bool airplay_due(void);              // false: airplay_poll() would change nothing
+// When airplay_poll() next has work: now (lease to take, buffer to lend, a stream timer due), the
+// stream's next timer, or AIRPLAY_IDLE_US out when nothing waits.
+uint32_t airplay_next_us(uint32_t now);
+#define AIRPLAY_IDLE_US 1000000u
 void airplay_rename(void);           // the unit name changed: the advertised instance follows
 // input_arena_claim() calls this first: a new owner whose buffers reach the lease ends it.
 void airplay_arena_claim(InputArenaOwner owner);

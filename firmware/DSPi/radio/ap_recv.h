@@ -189,6 +189,9 @@ static inline __attribute__((always_inline)) bool ap_recv_timed(const ApRecv *a)
         if (a->st.rs[i].count) return true;
     return false;
 }
+// With ap_recv_timed(): now when ap_recv_due() is true at now, else the first time it turns true
+// (a short look-again time when only spent resends wait, which no timer ends).
+uint32_t ap_recv_next_us(const ApRecv *a, uint32_t now);
 // Zeroes every counter, the cumulative ones included.
 void ap_recv_clear(ApRecv *a);
 // The latency a stream gets with lat_ms 0, from the ring size.

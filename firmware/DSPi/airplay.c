@@ -16,6 +16,7 @@
 #include "radio/wl_share.h"
 #include "airplay_key.h"
 #include "bt_audio.h"
+#include "wireless.h"
 
 
 // The lease starts past every member of the inputs it coexists with.
@@ -80,20 +81,30 @@ static void name_fn(char out[32], bool commit) {
     memcpy(out, lease()->name, 32);
 }
 
+// The job runs outside the radio poll: TCP output it leaves (reply bytes, a FIN, the window that reopens
+// as a request finishes) is polled for at once, and a finished job's next stream timer pulls the poll in.
+static void step_after(const ApRecv *a, uint16_t txl, uint8_t flags, uint8_t rq, bool done) {
+    if (s_tcp->txl != txl || s_tcp->flags != flags || a->rq != rq) wireless_wake();
+    else if (done && ap_recv_timed(a)) wireless_due_by(ap_recv_next_us(a, time_us_32()));
+}
+
 static bool job_step(void *ctx, uint32_t deadline_us) {
     uint32_t dl = time_us_32() + AP_STEP_CAP_US;
     if ((int32_t)(deadline_us - dl) < 0) dl = deadline_us;
-#ifdef DSPI_RADIO_BENCH
     const ApRecv *a = ctx;
+    uint16_t txl = s_tcp->txl;
+    uint8_t flags = s_tcp->flags, rq = a->rq;
+#ifdef DSPI_RADIO_BENCH
     uint32_t t0 = time_us_32();
     bool done = ap_recv_step(ctx, dl);
     uint32_t el = time_us_32() - t0;
     uint16_t *w = a->st.playing ? &net_big_prof.ap_play_worst : &net_big_prof.ap_tx_worst;
     if (el > *w) *w = (uint16_t)(el > 0xFFFFu ? 0xFFFFu : el);
-    return done;
 #else
-    return ap_recv_step(ctx, dl);
+    bool done = ap_recv_step(ctx, dl);
 #endif
+    step_after(a, txl, flags, rq, done);
+    return done;
 }
 
 static bool send_ctl(const uint8_t *p, uint16_t len, uint32_t ip, uint16_t port, const uint8_t mac[6]) {
@@ -172,6 +183,7 @@ static void lease_end(void) {
     n->big_ctx = l->prev_big_ctx;
     s_ap = NULL;
     net_mdns_raop(s_mdns, false, AP_PORT_RTSP, k_raop_txt, name_fn, time_us_32());
+    wireless_wake();   // the stopped listener owes its connection an RST
 }
 
 void airplay_init(RadioBoot *rb, NetTcp *t, NetMdns *m) {
@@ -202,11 +214,12 @@ bool airplay_playing(void) { return s_ap && ap_recv_playing(s_ap); }
 // Asked by ap_recv.c at a stream's ANNOUNCE, SETUP and RECORD, never per pass.
 bool ap_recv_source_busy(void) { return !wl_share_ap_start_ok(bt_audio_streaming()); }
 
-// An idle lease is due only for its buffer or stream timers: RTSP and audio arrive as frames or TCP,
-// which force a full pass on their own ("Wireless poll gate").
-bool RADIO_HOT_RAM(airplay_due)(void) {
-    if (!s_ap) return wl_share_ap_lease(s_enabled, fits(input_arena_get_owner()));
-    return (s_rb->net.link && s_rb->svc.big_buf != s_ap->big) || ap_recv_timed(s_ap);
+// An idle lease waits on nothing: RTSP and audio arrive as frames, which bring a full pass on their
+// own ("Wireless poll gate"). Stream timers are flash, asked only while a stream has them.
+uint32_t RADIO_HOT_RAM(airplay_next_us)(uint32_t now) {
+    if (!s_ap) return wl_share_ap_lease(s_enabled, fits(input_arena_get_owner())) ? now : now + AIRPLAY_IDLE_US;
+    if (s_rb->net.link && s_rb->svc.big_buf != s_ap->big) return now;
+    return ap_recv_timed(s_ap) ? ap_recv_next_us(s_ap, now) : now + AIRPLAY_IDLE_US;
 }
 
 void airplay_rename(void) {

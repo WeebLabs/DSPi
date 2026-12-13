@@ -124,6 +124,7 @@ typedef struct RadioSvc {
     bool      tx_eth;         // the F2 write in flight is the queued Ethernet frame
     bool      ioctl_rx_seen;  // a frame was read while the request waited QUEUED
     bool      big_held;       // a large frame read into big_buf, handed up on the next pass
+    uint8_t   handed;         // counts frames handed up (hook, event or response); wraps
     uint16_t  tx_eth_len;     // queued data frame bytes from radio_pkt[0], 0 when none
     uint32_t  tx_eth_deadline;
 } RadioSvc;

@@ -800,7 +800,8 @@ static RADIO_COLD void wifi_pass(RadioBoot *rb, uint32_t now) {
 
 bool RADIO_HOT_RAM(radio_boot_up_pass)(RadioBoot *rb, bool hk) {
     uint32_t t0 = now_us(rb);
-    uint32_t xfers = rb->bus.transfers, f2 = rb->svc.stats.f2_rx;
+    uint32_t xfers = rb->bus.transfers;
+    uint8_t handed = rb->svc.handed;
     BTP(uint32_t btp_t = t0;)   // now_us() is time_us_32() on hardware
     if (rb->bus.lease) {   // the service finds the bus leased otherwise
         bt_ctl_collect(&rb->bt, &rb->bus);
@@ -815,8 +816,8 @@ bool RADIO_HOT_RAM(radio_boot_up_pass)(RadioBoot *rb, bool hk) {
     }
     BTP(bt_prof.bus_ctx = BTP_CTX_OTHER;)
     uint32_t now = now_us(rb);
-    bool rx = rb->svc.stats.f2_rx != f2;
-    if (hk || rx || radio_boot_wifi_due(rb, now)) wifi_pass(rb, now);
+    bool rx = rb->svc.handed != handed;
+    if (hk || radio_boot_wifi_due(rb, now)) wifi_pass(rb, now);
 #ifdef DSPI_RADIO_BENCH
     uint32_t t_wifi = now_us(rb);
 #endif

@@ -656,6 +656,35 @@ static void test_wrap(void) {
     CHECK(T.txl == 0 && T.una == p_ack, "ACK across the wrap");
 }
 
+// net_tcp_next_us() against net_tcp_poll(), on copies that are put back: a poll before it changes
+// nothing and sends nothing, and a poll at it has work (when a frame could go out).
+static unsigned long gate_checks, gate_early, gate_idle_at_next;
+static void gate_poll(uint32_t at, bool *changed, bool *sent) {
+    static NetTcp keep;
+    int e[4] = { ev_open, ev_fin, ev_end, ev_end_why };
+    memcpy(&keep, &T, sizeof T);
+    S.tx_eth_len = 0;
+    net_tcp_poll(&T, &N, &S, at);
+    *changed = memcmp(&keep, &T, sizeof T) != 0;
+    *sent = S.tx_eth_len != 0;
+    memcpy(&T, &keep, sizeof T);
+    S.tx_eth_len = 0;
+    ev_open = e[0], ev_fin = e[1], ev_end = e[2], ev_end_why = e[3];
+}
+static void gate_check(void) {
+    uint32_t nx = net_tcp_next_us(&T, now_us);
+    bool changed, sent;
+    gate_checks++;
+    if (nx != now_us) {
+        CHECK((int32_t)(nx - now_us) > 0, "next is ahead of now");
+        gate_poll(now_us + (uint32_t)((uint64_t)rand() * (nx - now_us) / ((uint64_t)RAND_MAX + 1u)), &changed, &sent);
+        if (changed || sent) gate_early++;
+    }
+    if (T.state == TCP_CLOSED || !radio_eth_tx_buf(&S)) return;
+    gate_poll(nx, &changed, &sent);
+    if (!changed && !sent) gate_idle_at_next++;
+}
+
 static void fuzz(unsigned long count) {
     unsigned long sent = 0, bad = 0;
     srand(4242);
@@ -691,12 +720,15 @@ static void fuzz(unsigned long count) {
         if (fr_len < RADIO_ETH_MAX) memset(radio_pkt + RADIO_ETH_OFF + fr_len, 0xEE, RADIO_ETH_MAX - fr_len);
         if (deliver(fr, fr_len)) sent++;
         if (rand() % 4 == 0) set_now(now_us + (uint32_t)(rand() % 400000));
+        gate_check();
         if (rand() % 2 && poll()) sent++;
         if (rand() % 50 == 0) app_space = (uint16_t)(rand() % 3000);
         if (app_rxl > 4096) app_rxl = 0;
         if (T.txl > sizeof app_tx || T.state > TCP_TIME_WAIT) bad++;
     }
     CHECK(bad == 0, "fuzz: %lu inconsistencies", bad);
+    CHECK(gate_checks > 0 && gate_early == 0 && gate_idle_at_next == 0, "next_us: %lu polls acted early, %lu had no work at next (of %lu)",
+          gate_early, gate_idle_at_next, gate_checks);
     printf("fuzz: %lu segments, %lu sent, bad %u, ooo %u, rst out %u\n", count, sent, T.st.bad, T.st.ooo,
            T.st.rst_out);
 }

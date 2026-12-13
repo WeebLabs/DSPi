@@ -83,11 +83,14 @@ void net_tcp_init(NetTcp *t, NetIf *n);
 // that listener's connection.
 void net_tcp_listen(NetTcp *t, uint8_t li, uint16_t port, const NetTcpOps *ops, void *ctx,
                     uint8_t *tx, uint16_t tx_cap);
-// While UP: when output is owed, and each millisecond for timers. Queues at most one segment,
-// sent by the radio service. Returns true while output is owed.
+// While UP: once net_tcp_next_us() is reached, or at once on link or address loss. Queues at most
+// one segment, sent by the radio service. Returns true while output is owed.
 bool net_tcp_poll(NetTcp *t, NetIf *n, struct RadioSvc *s, uint32_t now);
-// Output owed now (timers aside, which a 1 ms idle poll serves).
+// Output owed now (timers aside: net_tcp_next_us() has those).
 bool net_tcp_owed(const NetTcp *t);
+// now when net_tcp_poll() at now would act (link aside), else its first timer. An app write, close,
+// abort or change of space() made outside a radio pass can move it to now: wake the poll then.
+uint32_t net_tcp_next_us(const NetTcp *t, uint32_t now);
 // Radio restart or link loss: the connection ends with TCP_END_LINK, nothing is sent.
 void net_tcp_drop(NetTcp *t);
 

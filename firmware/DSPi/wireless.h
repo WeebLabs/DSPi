@@ -39,6 +39,10 @@ extern const RadioBus *const wireless_bus;
 // Polls at the next pass, for a change made outside wireless_poll() that an idle radio would
 // otherwise see only at its next timer (up to 5 ms out).
 static inline void wireless_wake(void) { wireless_due_us = time_us_32(); }
+// Polls no later than t, for a timer moved earlier outside wireless_poll().
+static inline void wireless_due_by(uint32_t t) {
+    if ((int32_t)(t - wireless_due_us) < 0) wireless_due_us = t;
+}
 // A leased Bluetooth read of 64 B at the 19.2 Mbit/s read clock: command, pad, data and status.
 #define WIRELESS_LEASE_US 38u
 #ifdef DSPI_RADIO_BENCH
