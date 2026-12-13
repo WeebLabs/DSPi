@@ -20,7 +20,7 @@ SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/r
       "$RADIO/bt_le.c" "$RADIO/bt_gatt.c")
 # The tests reach bench-only fields (pause, verify, Bluetooth timing): build them as a bench build.
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
-        -DDSPI_RADIO_BENCH -I"$RADIO" -I"$HERE")
+        -DDSPI_RADIO_BENCH -DDSPI_MDNS_RAOP -I"$RADIO" -I"$HERE")
 
 # AirPlay crypto (stage 3): vectors from the openssl command line, the key header as the build makes it.
 CRYPTO=("$RADIO/ap_rsa.c" "$RADIO/ap_sha1.c" "$RADIO/ap_aes.c")
@@ -28,8 +28,11 @@ KEY="${DSPI_AIRPLAY_KEY:-$RADIO/airplay_key.pem}"
 
 echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
 for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c"; do
-    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$f" -o "$WORK/$(basename "$f" .c).o"
-    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -c "$f" -o "$WORK/$(basename "$f" .c).o"
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
+done
+for d in "" -DDSPI_RADIO_BENCH; do   # the DSPI_AIRPLAY=OFF build: no _raop._tcp record
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -c "$RADIO/net_mdns.c" -o "$WORK/net_mdns.noraop.o"
 done
 for d in "" -DDSPI_RADIO_BENCH; do   # the AAC probe bench build (bluetooth_aac_plan.md section 7)
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_AAC_PROBE -c "$RADIO/bt_avdtp.c" -o "$WORK/bt_avdtp.aac.o"

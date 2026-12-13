@@ -105,6 +105,7 @@ uint8_t net_mdns_label(const NetMdns *m, const uint8_t mac[6], char out[MDNS_LAB
     return k;
 }
 
+#if defined(DSPI_MDNS_RAOP)
 uint8_t net_mdns_raop_label(const NetMdns *m, const uint8_t mac[6], char out[MDNS_RLABEL_MAX]) {
     static const char hex[] = "0123456789ABCDEF";
     uint8_t k = 0;
@@ -129,6 +130,7 @@ uint8_t net_mdns_raop_label(const NetMdns *m, const uint8_t mac[6], char out[MDN
     out[k] = 0;
     return k;
 }
+#endif
 
 // TXT items (t then tail, one stream) separated by '\n' as length-prefixed strings. An empty set is
 // one zero byte (RFC 6763 6.1).
@@ -169,6 +171,12 @@ static uint16_t txt_len(const char *t, const char *tail) {
 
 // ---- receive: names and records ----
 
+#if defined(DSPI_MDNS_RAOP)
+#define RME_LEN(r) ((r)->rme_len)
+#else
+#define RME_LEN(r) 0   // no _raop._tcp: its labels are never ours, and the compares compile out
+#endif
+
 typedef struct {
     const uint8_t *d;
     uint16_t len;
@@ -200,7 +208,7 @@ static uint8_t lab_class(const Rd *r, const uint8_t *p, uint8_t n) {
     if (lab_eq(p, n, "local", 5)) return L_LOCAL;
     if (lab_eq(p, n, "_services", 9)) return L_SVCS;
     if (lab_eq(p, n, "_dns-sd", 7)) return L_DNSSD;
-    if (r->rme_len) {
+    if (RME_LEN(r)) {
         if (lab_eq(p, n, r->rme, r->rme_len)) return L_RME;
         if (lab_eq(p, n, "_raop", 5)) return L_RAOP;
         if (lab_eq(p, n, "_tcp", 4)) return L_TCP;
@@ -529,13 +537,13 @@ static bool igmp_rx(NetMdns *m, NetIf *n, const NetUdpRx *u, uint32_t now) {
 static bool mentions_us(const Rd *r, bool query) {
     for (uint16_t i = DNS_HDR; i + 1u < r->len; i++) {
         uint8_t c = r->d[i];
-        if ((c != r->me_len && c != 5u && c != 9u && (!r->rme_len || c != r->rme_len)) || i + 1u + c > r->len)
+        if ((c != r->me_len && c != 5u && c != 9u && (!RME_LEN(r) || c != r->rme_len)) || i + 1u + c > r->len)
             continue;
         const uint8_t *p = r->d + i + 1;
-        if (lab_eq(p, c, r->me, r->me_len) || (r->rme_len && lab_eq(p, c, r->rme, r->rme_len)))
+        if (lab_eq(p, c, r->me, r->me_len) || (RME_LEN(r) && lab_eq(p, c, r->rme, r->rme_len)))
             return true;
         if (query && (lab_eq(p, c, "_dspi", 5) || lab_eq(p, c, "_services", 9) ||
-                      (r->rme_len && lab_eq(p, c, "_raop", 5))))
+                      (RME_LEN(r) && lab_eq(p, c, "_raop", 5))))
             return true;
     }
     return false;
@@ -544,10 +552,12 @@ static bool mentions_us(const Rd *r, bool query) {
 static void rd_labels(Rd *r, const NetMdns *m, const NetIf *n) {
     r->me_len = net_mdns_label(m, n->mac, r->me);
     r->rme_len = 0;
+#if defined(DSPI_MDNS_RAOP)
     if (!m->want_raop) return;
     r->rme_len = net_mdns_raop_label(m, n->mac, r->rme);
     for (uint8_t i = 0; i < r->rme_len; i++)
         if (r->rme[i] >= 'A' && r->rme[i] <= 'Z') r->rme[i] = (char)(r->rme[i] + 32);
+#endif
 }
 
 // p, ulen and ps: the UDP header, its length and pseudo-header sum, checked only once a packet concerns us.
@@ -653,10 +663,14 @@ static void put_name(Wr *w, uint8_t id) {
             w->d[w->pos++] = 0;
             return;
         case NM_UDP:  put_label(w, "_udp", 4); id = NM_LOCAL; break;
+#if defined(DSPI_MDNS_RAOP)   // "_tcp" only ever follows "_raop"
         case NM_TCP:  put_label(w, "_tcp", 4); id = NM_LOCAL; break;
+#endif
         case NM_SVC:  put_label(w, "_dspi", 5); id = NM_UDP; break;
+#if defined(DSPI_MDNS_RAOP)
         case NM_RSVC: put_label(w, "_raop", 5); id = NM_TCP; break;
         case NM_RINST: put_label(w, w->rme, w->rme_len); id = NM_RSVC; break;
+#endif
         case NM_META:
             put_label(w, "_services", 9);
             put_label(w, "_dns-sd", 7);
@@ -695,6 +709,7 @@ static void put_rr(Wr *w, const NetMdns *m, const NetIf *n, unsigned i, uint32_t
     w->pos = (uint16_t)(w->pos + 10u);
     uint16_t rd = w->pos;
     switch (1u << i) {
+#if defined(DSPI_MDNS_RAOP)   // without it no MR_R* bit is ever set
     case MR_RPTR:
         put_name(w, NM_RINST);
         break;
@@ -714,6 +729,7 @@ static void put_rr(Wr *w, const NetMdns *m, const NetIf *n, unsigned i, uint32_t
     case MR_RMETA:
         put_name(w, NM_RSVC);
         break;
+#endif
     case MR_A:
         net_put32(w->d + w->pos, n->ip);
         w->pos = (uint16_t)(w->pos + 4u);
@@ -749,7 +765,9 @@ static void wr_start(Wr *w, const NetMdns *m, const NetIf *n, uint8_t *d, uint16
     memset(w, 0, sizeof *w);
     w->d = d;
     w->me_len = net_mdns_label(m, n->mac, w->me);
+#if defined(DSPI_MDNS_RAOP)
     w->rme_len = net_mdns_raop_label(m, n->mac, w->rme);   // goodbyes need it after AirPlay is off
+#endif
     memset(d, 0, DNS_HDR);
     net_put16(d, id);
     net_put16(d + 2, flags);
@@ -939,6 +957,7 @@ static void rename_done(NetMdns *m, uint32_t now) {
     if (m->want_raop && m->state >= MDNS_PROBE && m->state <= MDNS_ON) reprobe(m, now);
 }
 
+#if defined(DSPI_MDNS_RAOP)
 void net_mdns_raop_rename(NetMdns *m, uint32_t now) {
     if (m->want_raop && (m->state == MDNS_ANNOUNCE || m->state == MDNS_ON)) {
         m->bye |= RAOP_NAMED;
@@ -949,6 +968,7 @@ void net_mdns_raop_rename(NetMdns *m, uint32_t now) {
     rename_commit(m);
     if (m->want_raop && m->state == MDNS_PROBE) reprobe(m, now);   // probes carry the instance name
 }
+#endif
 
 void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now) {
     uint16_t was = active(m);
@@ -960,6 +980,7 @@ void net_mdns_config(NetMdns *m, bool want, uint16_t port, uint32_t now) {
     if (m->state >= MDNS_PROBE && m->state <= MDNS_ON) reprobe(m, now);
 }
 
+#if defined(DSPI_MDNS_RAOP)
 void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNameFn name, uint32_t now) {
     uint16_t was = active(m);
     m->rtxt = txt && txt_len(txt, NULL) <= MDNS_TXT_MAX &&
@@ -975,6 +996,7 @@ void net_mdns_raop(NetMdns *m, bool want, uint16_t port, const char *txt, MdnsNa
     m->rport = port;
     if (m->want_raop && m->state >= MDNS_PROBE && m->state <= MDNS_ON) reprobe(m, now);
 }
+#endif
 
 void net_mdns_radio_reset(NetMdns *m) {
     m->mc = 0;

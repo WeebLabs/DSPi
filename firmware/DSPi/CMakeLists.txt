@@ -199,6 +199,9 @@ endif()
 # pinned hashes; nothing blob-derived is in the repo. Design: current_architecture.md.
 option(DSPI_RADIO "Build the radio image (RADIO page); runs on boards without a radio too" ON)
 option(DSPI_RADIO_BENCH "Add the radio bench commands (DIAG.RADIO_*); needs DSPI_RADIO" OFF)
+# DSPI_AIRPLAY: the AirPlay receiver in a radio image (needs DSPI_AIRPLAY_KEY). Ignored without
+# DSPI_RADIO, since it defaults ON and non-radio images never hold AirPlay.
+option(DSPI_AIRPLAY "Build the AirPlay receiver (RADIO.AIRPLAY_*); radio builds only" ON)
 set(DSPI_RADIO_FW_DIR "$ENV{HOME}/.pico-sdk/sdk/2.2.0/lib/cyw43-driver/firmware" CACHE PATH
     "cyw43-driver firmware directory the radio blobs are extracted from")
 if (DSPI_RADIO_BENCH AND NOT DSPI_RADIO)
@@ -242,6 +245,12 @@ if (DSPI_RADIO)
         math(EXPR SBC_AT "${SBC_AT} + 1")
         list(INSERT RADIO_SOURCES ${SBC_AT} radio/sbc_dec_m33.S)
     endif()
+    # TCP serves only AirPlay's RTSP and the bench port 7 echo. Removed in place: the list order is the link order.
+    if (DSPI_AIRPLAY OR DSPI_RADIO_BENCH)
+        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_TCP=1)
+    else()
+        list(REMOVE_ITEM RADIO_SOURCES radio/net_tcp.c)
+    endif()
     target_sources(DSPi PRIVATE ${RADIO_SOURCES} radio/radio_blob.S ${RADIO_BLOBS})
     if (PICO_PLATFORM STREQUAL "rp2040")
         target_sources(DSPi PRIVATE radio/sbc_dec_m0.S)
@@ -250,11 +259,15 @@ if (DSPI_RADIO)
         COMPILE_OPTIONS "-Wa,-I${RADIO_BLOB_DIR}" OBJECT_DEPENDS "${RADIO_BLOBS}")
     pico_generate_pio_header(DSPi ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_gspi.pio)
     target_compile_definitions(DSPi PRIVATE DSPI_RADIO=1)
-    # AirPlay key: converted into a header in the build dir. Without the file the crypto compiles out.
+    # AirPlay key: converted into a header in the build dir. A missing key is a configure error.
     set(DSPI_AIRPLAY_KEY "${CMAKE_CURRENT_SOURCE_DIR}/radio/airplay_key.pem" CACHE FILEPATH
         "RSA-2048 PEM the AirPlay receiver signs with (airplay_plan.md)")
     set(AIRPLAY_KEY_H "")
-    if (EXISTS "${DSPI_AIRPLAY_KEY}")
+    if (DSPI_AIRPLAY AND NOT EXISTS "${DSPI_AIRPLAY_KEY}")
+        message(FATAL_ERROR "DSPI_AIRPLAY is ON but the AirPlay key ${DSPI_AIRPLAY_KEY} (DSPI_AIRPLAY_KEY) "
+                            "does not exist; supply it or configure with -DDSPI_AIRPLAY=OFF")
+    endif()
+    if (DSPI_AIRPLAY)
         set(AIRPLAY_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/radio_gen)
         set(AIRPLAY_KEY_H ${AIRPLAY_GEN_DIR}/airplay_key.h)
         set(AIRPLAY_KEY_TOOL ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/airplay_key/gen_key_header.py)
@@ -267,20 +280,22 @@ if (DSPI_RADIO)
             VERBATIM)
         target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c airplay.c ${AIRPLAY_KEY_H})
         target_include_directories(DSPi PRIVATE ${AIRPLAY_GEN_DIR})
-        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1)
+        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1 DSPI_MDNS_RAOP=1)
     else()
-        message(STATUS "DSPI_AIRPLAY_KEY ${DSPI_AIRPLAY_KEY} not found: AirPlay crypto left out")
+        message(STATUS "DSPI_AIRPLAY is OFF: no AirPlay code, key or bench in this image")
     endif()
     if (DSPI_RADIO_BENCH)
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_BENCH=1)
         target_sources(DSPi PRIVATE radio/bt_snoop.c usb_health.c sbc_bench.c)
-        if (AIRPLAY_KEY_H)
+        if (DSPI_AIRPLAY)
             target_sources(DSPi PRIVATE airplay_bench.c)
         endif()
         target_link_options(DSPi PRIVATE "LINKER:--wrap=usbd_control_xfer_cb"
                                             "LINKER:--wrap=usbd_control_set_complete_callback"
                                             "LINKER:--wrap=dcd_event_handler" "LINKER:--wrap=dcd_edpt_stall")
     endif()
+else()
+    message(STATUS "DSPI_RADIO is OFF: no AirPlay in this image, whatever DSPI_AIRPLAY says")
 endif()
 
 # DSPI_BT_PROF (bench instrumentation): core 0 time split of Bluetooth playback (radio/bt_prof.h),

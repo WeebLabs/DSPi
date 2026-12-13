@@ -824,7 +824,11 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
 #endif
             u = (value >= 0.5f) ? 1 : 0;
             if ((cs_noun_get(noun, 0, 0) >= 0.5f) == (u != 0)) return true;
+#if defined(DSPI_RADIO_AIRPLAY)
             id = (noun == CS_NOUN_WIFI_ENABLE) ? VC_RADIO_WIFI_ENABLE : VC_RADIO_AIRPLAY_CONFIG;
+#else
+            id = VC_RADIO_WIFI_ENABLE;
+#endif
             len = 1;
             break;
         case CS_NOUN_BT_ENABLE: {

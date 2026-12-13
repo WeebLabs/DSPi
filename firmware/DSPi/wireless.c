@@ -68,8 +68,15 @@ enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 static RadioBoot s_radio;
 const RadioBus *const wireless_bus = &s_radio.bus;   // wireless_tick() reads the lease
 static NetMdns   s_mdns;
+#if defined(DSPI_RADIO_TCP)
 static NetTcp    s_tcp;
 static uint32_t  s_tcp_tick;
+#define TCP_OPEN()   (s_tcp.state != TCP_CLOSED)
+#define TCP_TICK(t)  (s_tcp_tick = (t))
+#else
+#define TCP_OPEN()   false   // no TCP user built: never open, due or owed
+#define TCP_TICK(t)  ((void)0)
+#endif
 static bool      s_rx_follow;         // a frame was handed up last pass: this pass runs the full path
 uint32_t         wireless_due_us;
 #ifdef DSPI_RADIO_BENCH
@@ -440,7 +447,9 @@ void wireless_init(void) {
     ctrl_radio_config(r);
     net_mdns_init(&s_mdns, &s_radio.net, k_mdns_txt, usb_descriptor_str_serial);
     mdns_config();
+#if defined(DSPI_RADIO_TCP)
     net_tcp_init(&s_tcp, &s_radio.net);
+#endif
 #ifdef DSPI_RADIO_BENCH
     tcp_echo_listen();
     s_radio.net.on_big_udp = big_sink_udp;
@@ -464,7 +473,9 @@ void wireless_restart(bool verify) {
     bt_snoop_clear(&s_snoop);
 #endif
     net_mdns_radio_reset(&s_mdns);
+#if defined(DSPI_RADIO_TCP)
     net_tcp_drop(&s_tcp);
+#endif
     ctrl_radio_drop_holder(CW_TE_RESTART);
     radio_boot_restart(&s_radio, verify);
     wireless_wake();
@@ -536,6 +547,7 @@ static void store_notify(void) {
     notify_push_radio(0, w->state, w->reason);
 }
 
+#if defined(DSPI_RADIO_TCP)
 // When net_tcp_poll() next has work; link or address loss drops the connection at once. Flash, so
 // the RAM gate asks tcp_due() only while a connection exists.
 static RADIO_COLD uint32_t tcp_next(uint32_t now) {
@@ -554,6 +566,11 @@ static void tcp_timers(uint32_t t0, bool busy) {
     if (busy && (int32_t)(t0 - s_tcp_tick) < (int32_t)TCP_TICK_LATE_US) return;
     net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, time_us_32());
 }
+#else
+static inline uint32_t tcp_next(uint32_t now) { return now; }   // only behind TCP_OPEN()
+static inline bool tcp_due(uint32_t now) { (void)now; return false; }
+#define tcp_timers(t0, busy) ((void)0)
+#endif
 
 #ifdef DSPI_RADIO_BENCH
 #define WLC_GET_PM 85u
@@ -643,6 +660,7 @@ static RADIO_COLD bool pre_pass(uint32_t t0) {
     }
     s_radio.wifi.hold = s_ops != 0 || wifi_scan_busy(&s_radio.scan);
     store_notify();
+#if defined(DSPI_RADIO_TCP)
     if (s_radio.state == RADIO_STATE_UP && s_tcp.state != TCP_CLOSED && net_tcp_owed(&s_tcp)) {
         // A segment built here goes out next pass: building and sending in one pass would add
         // their worst cases (current_architecture.md "TCP (AirPlay stage 1)").
@@ -650,6 +668,7 @@ static RADIO_COLD bool pre_pass(uint32_t t0) {
         net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, t0);
         return s_tcp.st.segs_out != segs;
     }
+#endif
     return false;
 }
 
@@ -675,7 +694,7 @@ static inline uint32_t ap_next(uint32_t now) {
 // After a full pass: the radio's first timer, or TCP's or AirPlay's when sooner ("Wireless poll deadline").
 static inline void next_due(void) {
     uint32_t now = time_us_32(), d = radio_boot_poll_due(&s_radio, now, IDLE_HK_US);
-    if (s_tcp.state != TCP_CLOSED) {
+    if (TCP_OPEN()) {
         uint32_t t = tcp_next(now);
         if ((int32_t)(t - d) < 0) d = t;
     }
@@ -807,7 +826,7 @@ static void RADIO_HOT_RAM(poll_body)(void) {
     BTP(btp_mark(BTP_P_BENCH);)
     bool up = s_radio.state == RADIO_STATE_UP;
     // TCP due: owed output goes out in pre_pass(), timers and link loss in the tail.
-    bool hk = !up || pre_due(t0) || (s_tcp.state != TCP_CLOSED && tcp_due(t0));
+    bool hk = !up || pre_due(t0) || (TCP_OPEN() && tcp_due(t0));
     if (hk && pre_pass(t0)) {
         BTP(btp_mark(BTP_P_PRE);)
         pass_end(t0, time_us_32() - t0, PASS_SNAP);
@@ -834,7 +853,7 @@ static void RADIO_HOT_RAM(poll_body)(void) {
     }
     // Light pass: tcp_timers() with nothing due, and the next deadline. TCP's timers are 250 ms and
     // up, so a light pass leaves them to the IDLE_HK_US backstop.
-    s_tcp_tick = t0;
+    TCP_TICK(t0);
     uint32_t d = radio_boot_poll_due(&s_radio, now, IDLE_HK_US);
     wireless_due_us = s_rx_follow ? t0 : (int32_t)(ap - d) < 0 ? ap : d;
     BTP(bt_prof.light = true; btp_mark(BTP_P_TAIL);)
