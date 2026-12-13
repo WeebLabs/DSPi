@@ -33,7 +33,7 @@ BLE_RETRY_S = (1.0, 2.0, 3.0)       # the link layer retransmits; a resend cover
 CTRL_CONFIG, BLE_STATUS = 0x0D40, 0x0D48
 CTRL_UDP, CTRL_BLE, CTRL_OPEN = 0x01, 0x02, 0x04
 BLE_FLAGS = ("on", "host", "advertising", "connected", "notify", "address", "holder", "adv_halted")
-BLE_COUNTERS = ("conns disconnects rejects att_in att_err msg_in msg_out frag_drop preempt rsp_drop tx_lost "
+BLE_COUNTERS = ("conns disconnects rejects att_in att_err msg_in msg_out frag_drop preempt rsp_drop notify_off "
                 "adv_err smp").split()
 
 
@@ -56,6 +56,7 @@ class _BleSock:
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
         self.buf, self.next_idx, self.seg, self.idx = None, 0, 19, 0
+        self.lost = False
         self.client = self._run(self._connect(address, name, scan_s), scan_s + 20)
 
     def _run(self, coro, timeout=10.0):
@@ -71,13 +72,22 @@ class _BleSock:
                 (not name or (ad.local_name or d.name or "") == name), timeout=scan_s)
         if dev is None:
             raise Timeout("no DSPi advertising the control service" + (f" at {address}" if address else ""))
-        c = BleakClient(dev, disconnected_callback=lambda _c: self.rx.put(None))
+        c = BleakClient(dev, disconnected_callback=self._on_lost)
         await c.connect()
         await c.start_notify(RPL_UUID, self._on_note)
         ch = c.services.get_characteristic(CMD_UUID)
         room = getattr(ch, "max_write_without_response_size", 0) or (getattr(c, "mtu_size", 23) - 3)
         self.seg = max(19, min(room, 244)) - 1
         return c
+
+    def _on_lost(self, _c):
+        self.lost = True
+        self.rx.put(None)
+
+    def _check(self):
+        # The device itself drops a central that hands it no request for 30 s (ble_control_spec.md 4.4).
+        if self.lost:
+            raise OSError("BLE link lost")
 
     def _on_note(self, _sender, data: bytearray):
         if not data:
@@ -104,18 +114,19 @@ class _BleSock:
     def sendto(self, d, _addr=None):
         if len(d) > MSG_MAX:
             raise ValueError(f"a BLE message is at most {MSG_MAX} bytes ({len(d)})")
+        self._check()
         self._run(self._write(bytes(d)))
 
     def settimeout(self, t):
         self.timeout = t
 
     def recvfrom(self, _n=0):
+        self._check()
         try:
             d = self.rx.get(timeout=self.timeout)
         except queue.Empty:
             raise socket.timeout() from None
-        if d is None:
-            raise OSError("BLE link lost")
+        self._check()
         return d, ("ble", 0)
 
     def close(self):
@@ -373,7 +384,10 @@ def main():
     p = sub.add_parser("listen", help="hold control and print notifications and telemetry")
     p.add_argument("--secs", type=float, default=0.0)
     a = ap.parse_args()
-    return globals()["cmd_" + a.cmd](a)
+    try:
+        return globals()["cmd_" + a.cmd](a)
+    except OSError as e:
+        sys.exit(f"{a.cmd}: {e}")
 
 
 if __name__ == "__main__":

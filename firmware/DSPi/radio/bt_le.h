@@ -11,14 +11,20 @@
 #define BT_LE_CREDITS_MAX   4u        // LE ACL packets in flight, of the controller's eight
 #define BT_LE_ADV_FAST      244u      // 152.5 ms, in 0.625 ms units
 #define BT_LE_ADV_SLOW      1636u     // 1022.5 ms while A2DP streams
+#define BT_LE_RX_TIMEOUT_US 2000000u  // a half-gathered request with no fragment for this long is dropped
+// A central that hands no request to dispatch for this long is disconnected (3x the 10 s holder lapse).
+#define BT_LE_IDLE_US       30000000u
 
 // After bt_host_init(): the LE buffers LE_Read_Buffer_Size reported (num 0: none, so no LE traffic).
 void bt_le_init(BtHost *h, uint16_t len, uint8_t num);
+// Both timeouts, from bt_host_tick() while a central is connected; its 0.5 s cadence is their jitter.
+void bt_le_tick(BtHost *h, uint32_t now_us);
 // ops.le_on changed: advertising follows; switching off drops the central.
 void bt_le_enable(BtHost *h, bool on);
 void bt_le_rename(BtHost *h);   // the scan response carries the name: written again
 
-// The control message layer, for the ctrl_wire glue. A whole request, or NULL when none waits.
+// The control message layer, for the ctrl_wire glue. A whole request, or NULL when none waits. One
+// that waits while reply notifications are off is dropped here, unrun, so no request runs unanswered.
 const uint8_t *bt_le_req(BtHost *h, uint16_t *n);
 void bt_le_req_done(BtHost *h);                      // dispatched; frees msg if no reply took it
 uint8_t *bt_le_msg_buf(BtHost *h, uint16_t *cap);    // NULL while a message is gathered or sent

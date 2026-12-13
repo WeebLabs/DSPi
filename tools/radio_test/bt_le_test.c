@@ -1,6 +1,7 @@
 /*
  * bt_le_test.c: the LE half of the Bluetooth host (bt_le.c through bt_host.c) over scripted HCI traces:
- * advertising, one central, ATT, request and reply fragments under LE credits, refusals and a fuzz.
+ * advertising, one central, ATT, request and reply fragments under LE credits, refusals, the notification
+ * gate on requests, the reassembly and idle timeouts, and a fuzz.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@ static uint32_t g_now = 1000;
 static const uint8_t ADDR[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0xC6 };
 static bool g_addr_ok = true;
 static int g_up, g_down, g_msgs;
+static void (*g_down_glue)(void);   // what ctrl_radio_ble_link(false) does, for the tests that need it
 static uint16_t g_msg_len;
 static char g_name[32] = "DSPi Kitchen";
 
@@ -39,6 +41,7 @@ static void le_link(void *ctx, bool up) {
     (void)ctx;
     if (up) g_up++;
     else g_down++;
+    if (!up && g_down_glue) g_down_glue();
 }
 static void le_msg(void *ctx, uint8_t *m, uint16_t n) {
     (void)ctx;
@@ -425,8 +428,8 @@ static void test_messages(void) {
     att(off, 5);
     CHECK(le_pkt(4) && g_out[8] == 0x13, "CCCD off answered first");
     bool sent = tx();
-    CHECK(!sent && g_h.le.mst == BT_LE_M_IDLE && g_h.le.n[BT_LE_N_TX_LOST] == 1, "reply dropped once notifications are off (%d %u %u)",
-          sent, g_h.le.mst, g_h.le.n[BT_LE_N_TX_LOST]);
+    CHECK(!sent && g_h.le.mst == BT_LE_M_IDLE && g_h.le.n[BT_LE_N_NOTIFY_OFF] == 1, "reply dropped once notifications are off (%d %u %u)",
+          sent, g_h.le.mst, g_h.le.n[BT_LE_N_NOTIFY_OFF]);
     CHECK(!bt_le_msg_send(&g_h, 10), "no reply without notifications");
     CHECK(!bt_host_tx_due(&g_h), "idle: nothing due");
 }
@@ -495,8 +498,10 @@ static uint8_t w_get(uint8_t r, uint16_t v, uint16_t i, uint16_t l, const uint8_
     *len = 0;
     return 0;
 }
+static int g_sets;
 static uint8_t w_set(uint8_t r, uint16_t v, uint16_t i, const uint8_t *p, uint16_t n) {
     (void)r; (void)v; (void)i; (void)p; (void)n;
+    g_sets++;
     return 0;
 }
 static void w_void(void) {}
@@ -542,19 +547,24 @@ static uint16_t hello_payload(uint8_t *pl, uint8_t id, bool take) {
     return CTRL_WIRE_HELLO_LEN;
 }
 
+// ctrl_radio.c ble_dispatch(): false when bt_le_req() had no request to hand over.
+static bool ble_dispatch(void) {
+    uint16_t len;
+    const uint8_t *got = bt_le_req(&g_h, &len);
+    if (!got) return false;
+    CtrlAddr from = { 0, 0, { 0 } };
+    memcpy(from.mac, g_h.le.peer + 1, 6);
+    ctrl_wire_rx(&g_w, &k_b, NULL, &from, false, (uint8_t *)got, len);
+    bt_le_req_done(&g_h);
+    return true;
+}
+
 // A request from the central as ctrl_radio.c handles it: dispatched, then the reply sent whole.
 static void central_req(uint8_t type, uint16_t seq, const uint8_t *pl, uint16_t n) {
     uint8_t m[80];
     uint16_t k = wreq(m, type, seq, pl, n);
     send_request(m, k, 19, false);
-    uint16_t len;
-    const uint8_t *got = bt_le_req(&g_h, &len);
-    CHECK(got != NULL, "request gathered");
-    if (!got) return;
-    CtrlAddr from = { 0, 0, { 0 } };
-    memcpy(from.mac, g_h.le.peer + 1, 6);
-    ctrl_wire_rx(&g_w, &k_b, NULL, &from, false, (uint8_t *)got, len);
-    bt_le_req_done(&g_h);
+    CHECK(ble_dispatch(), "request gathered");
 }
 
 // Every notification packet the host has for the central, reassembled into g_rx; true when one ended.
@@ -707,6 +717,210 @@ static void test_notify_commit(void) {
     CHECK(!g_w.taken_owed && g_w.hst.taken_sent == sent0 + 1, "and counted once");
 }
 
+// ---- requests need reply notifications; the reassembly timeout; the idle central ----
+
+// One Write Command to the command value: fragment header fh, then k bytes of m from off.
+static void frag_write(const uint8_t *m, uint16_t off, uint16_t k, uint8_t fh) {
+    uint8_t w[260];
+    w[0] = 0x52;
+    wr16(w + 1, BT_GATT_H_CMD);
+    w[3] = fh;
+    memcpy(w + 4, m + off, k);
+    att(w, (uint16_t)(4u + k));
+}
+
+static void tick_to(uint32_t t) {
+    g_now = t;
+    bt_host_tick(&g_h, g_now);
+}
+
+static const uint8_t CCCD_ON[5] = { 0x12, 0x0F, 0x00, 0x01, 0x00 }, CCCD_OFF[5] = { 0x12, 0x0F, 0x00, 0x00, 0x00 };
+
+static void test_notify_gate(void) {
+    uint8_t t, m[80];
+    static const uint8_t val[2] = { 0x12, 0x34 };
+    connect_central();
+    ctrl_wire_init(&g_w);
+    ctrl_wire_config(&g_w, &k_u, true, true, 0, NULL);
+    ctrl_wire_config_ble(&g_w, &k_b, true);
+    uint8_t mtu[3] = { 0x02 };
+    wr16(mtu + 1, 247);
+    att(mtu, 3);
+    le_pkt(4);
+    g_sets = 0;
+    uint16_t lost0 = g_h.le.n[BT_LE_N_NOTIFY_OFF], in0 = g_h.le.n[BT_LE_N_MSG_IN];
+    uint16_t k = wreq(m, CW_SET, 1, val, 2);
+    send_request(m, k, 243, false);
+    CHECK(g_h.le.mst == BT_LE_M_REQ && g_h.le.n[BT_LE_N_MSG_IN] == in0 + 1, "a SET before subscribing: complete");
+    CHECK(!ble_dispatch() && g_sets == 0 && !g_w.has_peer && g_h.le.mst == BT_LE_M_IDLE &&
+          g_h.le.n[BT_LE_N_NOTIFY_OFF] == lost0 + 1, "notifications off: dropped unrun, counted, claims nothing");
+    CHECK(!tx() && !bt_host_tx_due(&g_h), "no reply and nothing due");
+
+    att(CCCD_ON, 5);
+    CHECK(le_pkt(4) && g_out[8] == 0x13, "subscribed");
+    send_request(m, k, 243, false);   // the client's resend, same seq
+    CHECK(ble_dispatch() && g_sets == 1 && g_w.has_peer, "subscribed: the same SET runs");
+    CHECK(drain_msg(10, &t) && t == (CW_SET | CW_REPLY) && g_rx[4] == 0, "and is answered OK");
+
+    // Notifications turned off after the request completed but before its dispatch: still not run.
+    k = wreq(m, CW_SET, 2, val, 2);
+    send_request(m, k, 243, false);
+    att(CCCD_OFF, 5);
+    le_pkt(4);
+    CHECK(!ble_dispatch() && g_sets == 1 && g_h.le.n[BT_LE_N_NOTIFY_OFF] == lost0 + 2 && !tx(),
+          "notifications off before dispatch: dropped unrun");
+}
+
+static void test_rx_timeout(void) {
+    uint8_t t, m[80], pl[CTRL_WIRE_HELLO_LEN];
+    ble_holder_up();   // MTU 23: 19 data bytes a fragment
+    uint16_t k = wreq(m, CW_HELLO, 7, pl, hello_payload(pl, 0x22, false));   // 53 B: three fragments
+    uint32_t t0 = g_now;
+    frag_write(m, 0, 19, BT_FRAG_FIRST | 0);
+    tick_to(t0 + 1900000u);
+    frag_write(m, 19, 19, 1);
+    tick_to(t0 + 1900000u + BT_LE_RX_TIMEOUT_US - 1u);
+    CHECK(g_h.le.mst == BT_LE_M_RX && g_h.le.mlen == 38, "a fragment at 1.9 s keeps the request past 2 s from its first");
+    frag_write(m, 38, (uint16_t)(k - 38u), BT_FRAG_LAST | 2);
+    CHECK(ble_dispatch() && drain_msg(10, &t) && t == (CW_HELLO | CW_REPLY), "completed, dispatched and answered");
+
+    // Abandoned after one fragment: discarded 2 s later, then the notification held back goes out.
+    uint16_t drop0 = g_h.le.n[BT_LE_N_FRAG_DROP];
+    t0 = g_now;
+    frag_write(m, 0, 19, BT_FRAG_FIRST | 0);
+    g_pending = 1;
+    ctrl_wire_poll2(&g_w, &k_u, NULL, &k_b, NULL);
+    CHECK(g_w.out_wait == CW_OW_BLOCKED && !tx(), "a half-gathered request holds output back");
+    tick_to(t0 + BT_LE_RX_TIMEOUT_US - 1u);
+    CHECK(g_h.le.mst == BT_LE_M_RX && g_h.le.n[BT_LE_N_FRAG_DROP] == drop0, "kept until 2 s");
+    tick_to(t0 + BT_LE_RX_TIMEOUT_US);
+    CHECK(g_h.le.mst == BT_LE_M_IDLE && !g_h.le.wr_ok && g_h.le.n[BT_LE_N_FRAG_DROP] == drop0 + 1 && g_h.le_conn,
+          "2 s without a fragment: discarded and counted, link kept");
+    ctrl_wire_poll2(&g_w, &k_u, NULL, &k_b, NULL);
+    CHECK(drain_msg(10, &t) && t == CW_NOTIFY && g_got == 6 + sizeof NOTE, "the waiting notification goes out whole");
+    ctrl_wire_poll2(&g_w, &k_u, NULL, &k_b, NULL);
+    CHECK(g_commits == 1 && g_pending == 0, "and is popped once");
+    frag_write(m, 19, 19, 1);
+    CHECK(g_h.le.n[BT_LE_N_FRAG_DROP] == drop0 + 2 && g_h.le.mst == BT_LE_M_IDLE && !tx(), "its late fragment: dropped");
+
+    // Timed out inside one long write (ACL continuations): the rest of it must not land in a reply built since.
+    connect_central();
+    subscribe(247);
+    uint8_t w[247], acl[40];
+    w[0] = 0x12;
+    wr16(w + 1, BT_GATT_H_CMD);
+    w[3] = BT_FRAG_FIRST | 0;
+    memset(w + 4, 0xEE, 243);
+    wr16(acl, LEH | 0x2000u);
+    wr16(acl + 2, 27);
+    wr16(acl + 4, 247);
+    wr16(acl + 6, 4);
+    memcpy(acl + 8, w, 23);
+    bt_host_rx(&g_h, BT_PKT_ACL, acl, 31, g_now);
+    tick_to(g_now + BT_LE_RX_TIMEOUT_US);
+    uint16_t cap;
+    uint8_t *b = bt_le_msg_buf(&g_h, &cap);
+    CHECK(b && g_h.le.mst == BT_LE_M_IDLE && g_h.le.l2_left == 224, "discarded mid-write: msg free for output");
+    if (!b) return;
+    memset(b, 0x5A, 100);
+    bt_le_msg_send(&g_h, 100);
+    for (uint16_t off = 23; off < 247; off = (uint16_t)(off + 27)) {
+        uint16_t len = (uint16_t)(247 - off < 27 ? 247 - off : 27);
+        wr16(acl, LEH | 0x1000u);
+        wr16(acl + 2, len);
+        memcpy(acl + 4, w + off, len);
+        bt_host_rx(&g_h, BT_PKT_ACL, acl, (uint16_t)(4u + len), g_now);
+    }
+    CHECK(le_pkt(4) && g_out[8] == 0x13, "its Write Response still owed and sent");
+    bool same = drain_msg(10, NULL) && g_got == 100;
+    for (unsigned i = 0; i < 100 && same; i++) same = g_rx[i] == 0x5A;
+    CHECK(same && g_h.le.mst == BT_LE_M_IDLE, "the reply goes out untouched by the late continuation");
+}
+
+static void drop_holder_glue(void) { ctrl_wire_drop_xport(&g_w, &k_b, true, CW_TE_LINK); }
+
+// Commands the host sends now, answered OK: true when they were exactly our Disconnect of the central.
+static bool our_disconnect(void) {
+    drain(0);
+    return g_logn == 1 && rd16(g_log[0]) == 0x0406 && rd16(&g_log[0][3]) == LEH && g_log[0][5] == 0x13;
+}
+
+static void test_idle_disconnect(void) {
+    uint8_t t, m[80], pl[CTRL_WIRE_HELLO_LEN];
+    g_down_glue = drop_holder_glue;
+
+    // A holder gone silent: kept at 29.9 s, dropped at 30 s; the link's end frees control and advertising resumes.
+    ble_holder_up();
+    uint32_t t0 = g_now;   // its HELLO
+    tick_to(t0 + BT_LE_IDLE_US - 100000u);
+    drain(0);
+    CHECK(g_logn == 0 && g_h.le_conn && !g_h.le.idle_drop, "29.9 s after the last request: kept");
+    tick_to(t0 + BT_LE_IDLE_US);
+    CHECK(our_disconnect() && g_h.le.disc_sent, "30 s: our Disconnect, reason 0x13");
+    tick_to(g_now + 500000u);
+    drain(0);
+    CHECK(g_logn == 0 && g_w.has_peer, "one Disconnect while it is out; control held until the link goes");
+    disc_complete(LEH);
+    CHECK(!g_h.le_conn && g_down == 1 && !g_w.has_peer && g_h.le.n[BT_LE_N_DISCONNECTS] == 1 && !g_h.le.idle_drop,
+          "link down: the holder released through le_link(false)");
+    drain(0);
+    CHECK(logged(0x200A) >= 0 && (g_h.le.adv & BT_LE_A_ON), "advertising again");
+
+    // HELLO every 3 s for 2 minutes, polled every 0.5 s: never dropped.
+    ble_holder_up();
+    t0 = g_now;
+    bool kept = true;
+    for (int i = 1; i <= 240 && kept; i++) {
+        tick_to(t0 + (uint32_t)i * 500000u);
+        if (i % 6 == 0) {
+            central_req(CW_HELLO, (uint16_t)(100 + i), pl, hello_payload(pl, 0x22, false));
+            kept = drain_msg(10, &t) && t == (CW_HELLO | CW_REPLY);
+        }
+        drain(0);
+        kept = kept && g_logn == 0 && g_h.le_conn;
+    }
+    CHECK(kept && g_w.has_peer, "a HELLO every 3 s keeps the central for 120 s");
+
+    // Subscribed, discovering, never a request: ATT traffic is not activity. A failed Disconnect is retried.
+    connect_central();
+    subscribe(23);
+    t0 = g_now;   // the connection
+    static const uint8_t rd[3] = { 0x0A, 0x03, 0x00 };
+    for (uint32_t s = 5; s < 30; s += 5) {
+        tick_to(t0 + s * 1000000u);
+        att(rd, 3);
+        le_pkt(4);
+    }
+    tick_to(t0 + BT_LE_IDLE_US - 1u);
+    drain(0);
+    CHECK(g_logn == 0 && g_h.le_conn, "reads every 5 s: kept until 30 s from the connection");
+    tick_to(t0 + BT_LE_IDLE_US);
+    CHECK(tx() && g_type == BT_PKT_CMD && rd16(g_out) == 0x0406 && rd16(g_out + 3) == LEH, "30 s from the connection: dropped");
+    cc(0x0406, 0x0C);
+    CHECK(!g_h.le.disc_sent && our_disconnect(), "a refused Disconnect goes again");
+    disc_complete(LEH);
+    CHECK(!g_h.le_conn && g_down == 1, "down");
+
+    // Unsubscribed, sending a HELLO every 3 s: each dropped unrun, none counts, dropped at 30 s.
+    connect_central();
+    ctrl_wire_init(&g_w);
+    ctrl_wire_config(&g_w, &k_u, true, true, 0, NULL);
+    ctrl_wire_config_ble(&g_w, &k_b, true);
+    t0 = g_now;
+    uint16_t lost0 = g_h.le.n[BT_LE_N_NOTIFY_OFF];
+    for (uint32_t s = 3; s < 30; s += 3) {
+        tick_to(t0 + s * 1000000u);
+        uint16_t k = wreq(m, CW_HELLO, (uint16_t)s, pl, hello_payload(pl, 0x22, false));
+        send_request(m, k, 19, false);
+        ble_dispatch();
+    }
+    CHECK(g_h.le.n[BT_LE_N_NOTIFY_OFF] == lost0 + 9 && !g_w.has_peer, "nine HELLOs without notifications: none ran");
+    tick_to(t0 + BT_LE_IDLE_US);
+    CHECK(our_disconnect(), "dropped 30 s after the connection");
+    disc_complete(LEH);
+    g_down_glue = NULL;
+}
+
 static void test_fuzz(long rounds) {
     srand(11);
     connect_central();
@@ -734,18 +948,26 @@ static void test_fuzz(long rounds) {
             for (int k = 0; k < 4 && tx(); k++)
                 if (g_type == BT_PKT_CMD) cc(rd16(g_out), 0);
             nocp(LEH, 1);
-            if (g_h.le.mst == BT_LE_M_REQ) {
-                uint16_t cap;
+            uint16_t cap, len;
+            if (g_h.le.mst == BT_LE_M_REQ && bt_le_req(&g_h, &len)) {
                 bt_le_req_done(&g_h);
                 if (bt_le_msg_buf(&g_h, &cap)) bt_le_msg_send(&g_h, (uint16_t)(1 + rand() % BT_LE_MSG_MAX));
             }
+            tick_to(g_now + (uint32_t)(rand() % 3000000));
+            const BtLe *l = &g_h.le;
+            if (g_h.le_conn && ((l->mst == BT_LE_M_RX && (int32_t)(g_now - l->frag_at) >= (int32_t)BT_LE_RX_TIMEOUT_US) ||
+                                (!l->idle_drop && (int32_t)(g_now - l->req_at) >= (int32_t)BT_LE_IDLE_US))) {
+                CHECK(0, "fuzz: a timeout missed at round %ld", i);
+                break;
+            }
+            if (l->disc_sent) disc_complete(LEH);
         }
         if (g_h.le.rsp_len > BT_LE_RSP || g_h.le.mlen > BT_LE_MSG_MAX || g_h.le_credits > g_h.le.credits_max) {
             CHECK(0, "fuzz: state out of bounds at round %ld", i);
             break;
         }
     }
-    CHECK(g_h.le.n[BT_LE_N_ATT_IN] > 0, "fuzz reached ATT");
+    CHECK(g_h.le.n[BT_LE_N_ATT_IN] > 0 && g_h.le.n[BT_LE_N_DISCONNECTS] > 0, "fuzz reached ATT and the idle drop");
 }
 
 int main(int argc, char **argv) {
@@ -755,6 +977,9 @@ int main(int argc, char **argv) {
     test_messages();
     test_continuations();
     test_notify_commit();
+    test_notify_gate();
+    test_rx_timeout();
+    test_idle_disconnect();
     test_fuzz(argc > 1 ? atol(argv[1]) : 100000);
     return test_summary("bt_le_test");
 }

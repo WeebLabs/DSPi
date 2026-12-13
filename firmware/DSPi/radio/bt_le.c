@@ -44,7 +44,7 @@ static uint16_t adv_next(const BtHost *h) {
     const BtLe *l = &h->le;
     uint8_t a = l->adv;
     if (h->state != BT_HOST_READY) return 0;
-    if (l->kill || (h->le_conn && !h->ops.le_on && !l->disc_sent)) return OP_DISCONNECT;
+    if (l->kill || (h->le_conn && (l->idle_drop || !h->ops.le_on) && !l->disc_sent)) return OP_DISCONNECT;
     if (a & BT_LE_A_FAIL) return 0;
     if (!h->ops.le_on || !l->credits_max || h->le_conn) return a & BT_LE_A_ON ? OP_LE_ADV_ENABLE : 0u;
     if (!(a & BT_LE_A_ADDR)) {
@@ -93,7 +93,7 @@ uint16_t bt_le_cmd(BtHost *h, uint8_t *out, uint16_t cap) {
     uint8_t *p = out + 3, n;
     if (!op || cap < 3u + 32u) return 0;
     switch (op) {
-    case OP_DISCONNECT:   // a second central, else our own link once BLE control is off
+    case OP_DISCONNECT:   // a second central, else our own link once BLE control is off or it went idle
         l->kill_out = l->kill != 0;
         wr16(p, l->kill_out ? (uint16_t)(l->kill & 0x0FFFu) : l->handle);
         p[2] = REASON_USER_ENDED;
@@ -177,7 +177,7 @@ static void link_reset(BtLe *l) {
     l->mst = BT_LE_M_IDLE;
     l->track = BT_LE_T_NONE;
     l->rsp_len = l->l2_left = l->mlen = l->moff = l->dl_tx = 0;
-    l->l2_stream = l->wr_ok = l->disc_sent = false;
+    l->l2_stream = l->wr_ok = l->disc_sent = l->idle_drop = false;
     l->att.mtu = BT_ATT_MTU_MIN;
     l->att.cccd = 0;
 }
@@ -207,6 +207,7 @@ void bt_le_meta(BtHost *h, const uint8_t *q, uint8_t len) {
         h->le_conn = true;
         h->le_credits = l->credits_max;
         l->handle = handle;
+        l->req_at = h->now_us;
         memcpy(l->peer, q + 5, 7);
         l->n[BT_LE_N_CONNS]++;
         if (h->ops.le_link) h->ops.le_link(h->ops.ctx, true);
@@ -231,6 +232,19 @@ void bt_le_meta(BtHost *h, const uint8_t *q, uint8_t len) {
         break;
     default: break;
     }
+}
+
+// wr_ok goes too: a late continuation of the dropped write must not land in a reply built in msg.
+void bt_le_tick(BtHost *h, uint32_t now_us) {
+    BtLe *l = &h->le;
+    if (l->mst == BT_LE_M_RX && (int32_t)(now_us - l->frag_at) >= (int32_t)BT_LE_RX_TIMEOUT_US) {
+        l->mst = BT_LE_M_IDLE;
+        l->wr_ok = false;
+        l->n[BT_LE_N_FRAG_DROP]++;
+    }
+    if (l->idle_drop || (int32_t)(now_us - l->req_at) < (int32_t)BT_LE_IDLE_US) return;
+    l->idle_drop = true;
+    bt_le_sync(h);
 }
 
 void bt_le_down(BtHost *h) {
@@ -280,7 +294,7 @@ static void wr_data(BtLe *l, const uint8_t *d, uint16_t k) {
 }
 
 // v: the written value as far as this fragment holds it (fragment header first).
-static void wr_begin(BtLe *l, const uint8_t *v, uint16_t k, bool req) {
+static void wr_begin(BtLe *l, const uint8_t *v, uint16_t k, bool req, uint32_t now) {
     l->wr_req = req;
     l->wr_ok = false;
     if (!k) {
@@ -299,6 +313,7 @@ static void wr_begin(BtLe *l, const uint8_t *v, uint16_t k, bool req) {
     if (l->mst == BT_LE_M_RX && (fh & BT_FRAG_INDEX) == (l->frag & BT_FRAG_INDEX)) {
         l->wr_ok = true;
         l->wfh = fh;
+        l->frag_at = now;
         l->frag++;
         wr_data(l, v + 1, (uint16_t)(k - 1u));
         return;
@@ -345,7 +360,7 @@ static void att(BtHost *h, const uint8_t *q, uint16_t n) {
         rsp_commit(h, CID_ATT, rn);
     }
     if (!wr.hit) return;
-    wr_begin(l, q + wr.off, (uint16_t)(n - wr.off), wr.req);
+    wr_begin(l, q + wr.off, (uint16_t)(n - wr.off), wr.req, h->now_us);
     l->l2_stream = l->l2_left != 0;
     if (!l->l2_stream) wr_end(h);
 }
@@ -420,7 +435,7 @@ uint16_t bt_le_acl_tx(BtHost *h, uint8_t *out, uint16_t cap) {
     BtLe *l = &h->le;
     if (l->mst == BT_LE_M_TX && !(l->att.cccd & BT_GATT_CCCD_NOTIFY)) {   // the client stopped listening
         l->mst = BT_LE_M_IDLE;
-        l->n[BT_LE_N_TX_LOST]++;
+        l->n[BT_LE_N_NOTIFY_OFF]++;
     }
     if (!h->le_conn || !h->le_credits) return 0;
     uint16_t n;
@@ -460,10 +475,18 @@ uint16_t bt_le_acl_tx(BtHost *h, uint8_t *out, uint16_t cap) {
 
 // ---- message layer ----
 
+// now_us here is the arrival of the last packet bt_host_rx() took: the request's, or just after it.
 const uint8_t *bt_le_req(BtHost *h, uint16_t *n) {
-    if (!h->le_conn || h->le.mst != BT_LE_M_REQ) return NULL;
-    *n = h->le.mlen;
-    return h->le.msg;
+    BtLe *l = &h->le;
+    if (!h->le_conn || l->mst != BT_LE_M_REQ) return NULL;
+    if (!(l->att.cccd & BT_GATT_CCCD_NOTIFY)) {   // its reply could not go out: not activity either
+        l->mst = BT_LE_M_IDLE;
+        l->n[BT_LE_N_NOTIFY_OFF]++;
+        return NULL;
+    }
+    l->req_at = h->now_us;
+    *n = l->mlen;
+    return l->msg;
 }
 
 void bt_le_req_done(BtHost *h) {

@@ -395,6 +395,7 @@ static void round_start(BtHost *h) {
 void bt_host_tick(BtHost *h, uint32_t now_us) {
     bt_rc_kick(h, now_us);
     bt_av_kick(h, now_us);
+    if (h->le_conn) bt_le_tick(h, now_us);
     if (BT_INI_PH(h->ini) != BT_INI_WAIT || (int32_t)(now_us - h->retry_at) < 0) return;
     h->retry |= BT_RETRY_OUT;
     bt_host_ini(h, BT_INI(BT_INI_PAGE, h->retry & BT_INI_ARG));

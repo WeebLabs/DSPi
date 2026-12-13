@@ -268,8 +268,8 @@ enum { BT_LE_A_ADDR = 1, BT_LE_A_PARAMS = 2, BT_LE_A_DATA = 4, BT_LE_A_RSP = 8, 
 enum { BT_LE_OWED_CMD = 1, BT_LE_OWED_ACL = 2 };
 // Counters (RADIO.BLE_STATUS, by index). Append only.
 enum { BT_LE_N_CONNS = 0, BT_LE_N_DISCONNECTS, BT_LE_N_REJECTS, BT_LE_N_ATT_IN, BT_LE_N_ATT_ERR, BT_LE_N_MSG_IN,
-       BT_LE_N_MSG_OUT, BT_LE_N_FRAG_DROP, BT_LE_N_PREEMPT, BT_LE_N_RSP_DROP, BT_LE_N_TX_LOST, BT_LE_N_ADV_ERR,
-       BT_LE_N_SMP, BT_LE_N_COUNT };
+       BT_LE_N_MSG_OUT, BT_LE_N_FRAG_DROP, BT_LE_N_PREEMPT, BT_LE_N_RSP_DROP, BT_LE_N_NOTIFY_OFF, BT_LE_N_ADV_ERR,
+       BT_LE_N_SMP, BT_LE_N_COUNT };   // NOTIFY_OFF: replies cut off and requests dropped unrun
 typedef struct {
     uint16_t handle;
     uint16_t tx_max;         // LE ACL payload the controller takes (LE_Read_Buffer_Size)
@@ -279,6 +279,7 @@ typedef struct {
     uint8_t  frag;           // next fragment index: expected in, or next out
     bool     disc_sent;      // our Disconnect for the link is out
     bool     kill_out;       // the Disconnect out is kill's
+    bool     idle_drop;      // the central went idle (BT_LE_IDLE_US): our Disconnect is owed
     uint16_t kill;           // 0x8000 | a refused central's handle, owed a Disconnect; 0 none
     bool     wr_ok;          // the command write being gathered continues the message
     bool     wr_req;         // ... and is a Write Request, owed a Write Response
@@ -290,6 +291,8 @@ typedef struct {
     uint8_t  wfh;            // fragment header of the write being gathered
     uint8_t  peer[7];        // address type, then the address
     uint16_t dl_tx;          // LE Data Length Change: max TX octets (0 before one)
+    uint32_t frag_at;        // arrival of the last fragment taken into a request being gathered
+    uint32_t req_at;         // the connection, or the last request handed to dispatch (now_us clock)
     BtGattConn att;
     uint16_t n[BT_LE_N_COUNT];
     uint8_t  rsp[BT_LE_RSP];
@@ -373,7 +376,7 @@ void bt_host_disconnect(BtHost *h);   // drops the link, if any, with one Discon
 // controller already has them. Safe in any state; repeated calls before the sends coalesce.
 void bt_host_rename(BtHost *h);
 // The reconnect's clock: pages a bond in retry once its wait has passed; also how a local volume change
-// and a moved sink delay reach the phone. Call often (a 0.5 s jitter is fine).
+// and a moved sink delay reach the phone; also the BLE link's two timeouts. Call often (a 0.5 s jitter is fine).
 void bt_host_tick(BtHost *h, uint32_t now_us);
 // One HCI packet from the controller (event or ACL), received at now_us.
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us);

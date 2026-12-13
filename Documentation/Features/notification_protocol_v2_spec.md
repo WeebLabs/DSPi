@@ -1,7 +1,7 @@
 # Notification Protocol v2 Specification
 
 *Status: implemented*
-*Last updated: 2026-11-30 (event 0x0E SPDIF_FORMAT from the ac3-dts-decode merge, AC-3 and DTS decode in bs_flags bit 2, paged status command). Previously 2026-11-18 (event 0x11 PIN_MAP_CHANGED). Previously 2026-11-16 (vendor command names on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-12 (source values 10 `PARAM_SRC_UDP` and 11 `PARAM_SRC_BLE` for the wireless control transports). Previously 2026-11-30 (event 0x0E SPDIF_FORMAT from the ac3-dts-decode merge, AC-3 and DTS decode in bs_flags bit 2, paged status command). Previously 2026-11-18 (event 0x11 PIN_MAP_CHANGED). Previously 2026-11-16 (vendor command names on the paged protocol of firmware 1.1.7)*
 
 ## 1. Motivation
 
@@ -159,12 +159,14 @@ typedef enum : uint8_t {
     PARAM_SRC_UAC1       = 7,  // UAC1 Feature Unit SET_CUR (OS volume slider, mute key)
     PARAM_SRC_UART       = 8,  // External UART control interface (added 2026-07-04)
     PARAM_SRC_I2C        = 9,  // External I2C target control interface (added 2026-07-04)
+    PARAM_SRC_UDP        = 10, // Wi-Fi (UDP) control transport, radio builds (added 2026-12-03)
+    PARAM_SRC_BLE        = 11, // Bluetooth LE control transport, radio builds (added 2026-12-03)
 } ParamSource;
 ```
 
 The source is set by a scoped bracket in the caller (analogous to today's `notify_master_vol_host_initiated`). See §4.4.
 
-Hosts must treat unknown source values as "changed by someone else" rather than erroring: the range grows when new control transports are added (values 8 and 9 arrived with the UART/I2C control interfaces; see `control_interfaces_spec.md`). Do not index a fixed-size array by this byte without a bounds check.
+Hosts must treat unknown source values as "changed by someone else" rather than erroring: the range grows when new control transports are added (values 8 and 9 arrived with the UART/I2C control interfaces, see `control_interfaces_spec.md`; 10 and 11 with the UDP and BLE control transports, see `current_architecture.md` and `ble_control_spec.md`). Do not index a fixed-size array by this byte without a bounds check.
 
 ### 3.8 SIGGEN_STATE Layout (event 0x07)
 
@@ -386,7 +388,7 @@ A scoped bracket sets `current_param_source` for the duration of an operation. P
 
 ```c
 // In vc_run() (vendor/vc_core.c) around every handler call.
-// vc_param_src() maps USB to PARAM_SRC_HOST_SET, UART, I2C and GPIO to their own tags.
+// vc_param_src() maps USB to PARAM_SRC_HOST_SET; UART, I2C, GPIO, UDP and BLE to their own tags.
 notify_set_source(vc_param_src(src));
 VcResult r = (is_get ? e->get : e->set)(&c);
 notify_set_source(PARAM_SRC_UNKNOWN);
