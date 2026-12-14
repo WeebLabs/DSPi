@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -298,7 +298,7 @@ images built with AirPlay). Rendering is in s5.3, "Stream pages".
 |---|---|---|---|
 | `CS_NOUN_BT_STREAM` | 101 | text, display only | `Bluetooth` over `Off`, `Idle`, `Connected` or `SBC 328k 44.1k` |
 | `CS_NOUN_BT_BITRATE` | 102 | continuous kbit/s 0-1000 (`CS_UNIT_KBPS`), read-only | SBC from the newest frame header, AAC measured; 0 (`--`) while not streaming |
-| `CS_NOUN_BT_SIGNAL` | 103 | continuous dB -60..+20, read-only | HCI Read_RSSI of the phone's link: dB from the golden receive range, not dBm; -60 (`--`) with no reading |
+| `CS_NOUN_BT_SIGNAL` | 103 | continuous dBm -100..-20, read-only | the phone's link signal (vendor Read Raw RSSI 0xFC48); -100 (`--`) with no reading |
 | `CS_NOUN_BT_BUFFER` | 104 | continuous ms 1-500 (`CS_UNIT_MS_LOG`), read-only | the playout fill while Bluetooth plays; 0 (`--`) otherwise |
 | `CS_NOUN_AIRPLAY_STREAM` | 105 | text, display only | `AirPlay` over `Off`, `Idle`, `Connected` or `ALAC 912k 44.1k` |
 | `CS_NOUN_AIRPLAY_BITRATE` | 106 | continuous kbit/s 0-2000 (`CS_UNIT_KBPS`), read-only | audio payload over the last second; 0 (`--`) while not streaming |
@@ -312,8 +312,8 @@ producing 10x16 glyphs at a 10 px pitch, so 12 large columns fit across
 128 px and the value occupies two page rows (`value_row` and `value_row + 1`).
 Rendering is column-on-the-fly from the font into the transmit ring; there is
 no pixel framebuffer and no staging bitmap. Character modules ignore fonts
-entirely (glyphs in module ROM); no CGRAM glyphs are uploaded in this
-revision.
+entirely (glyphs in module ROM), apart from the CGRAM cells uploaded for level
+bars (s5.2) and the signal meter (s5.4).
 
 ### 5.1 Line layout and edit markers (caps v11)
 
@@ -349,7 +349,7 @@ otherwise. Validation rejects the flag on any noun with no usable span,
 which is every bool and enum.
 
 **Character panels** draw the bar from five CGRAM cells uploaded at the tail
-of the init script: codes 1-5 fill 1-5 of a glyph's 5 columns, giving
+of the init script (followed by the signal meter's outlined block, s5.4): codes 1-5 fill 1-5 of a glyph's 5 columns, giving
 `5 * cols` steps (80 on a 16-column panel). Code 0 is deliberately unused so
 bar strings stay ordinary NUL-terminated C strings, and building the solid
 cell in CGRAM rather than using the ROM block at 0xFF removes any dependency
@@ -379,7 +379,7 @@ carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
 ### 5.3 Text pages (caps v24)
-*Last updated: 2026-12-14 (stream pages 101-106, caps v26). Previously 2026-12-11 (Wi-Fi pages 94-96, caps v25). Previously 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
+*Last updated: 2026-12-14 (96 and 103 draw the signal meter, s5.4). Previously 2026-12-14 (stream pages 101-106, caps v26). Previously 2026-12-11 (Wi-Fi pages 94-96, caps v25). Previously 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
 
 A text noun (`CS_KIND_TEXT`) has no value, only text. The only ones are
 `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), one field of what the
@@ -613,7 +613,8 @@ the state, reason, address and stored name but not the signal, so a name that
 is scrolling is not sent back to its start every 2.5 s by a new reading.
 Neither takes a level bar. `WIFI_RSSI` (96) is an ordinary read-only meter
 and does: put it on its own page with `CS_DPAGE_BAR` for a signal bar. It
-renders `-61 dBm`, or `--` at the -100 floor it reads while not joined.
+renders `-61 dBm`, or `--` at the -100 floor it reads while not joined, beside
+five signal blocks (s5.4) unless the page has the bar.
 `WIFI_CONNECTED` (97) renders `Connected` or `Offline`. The read-only radio
 nouns never pop the overlay. The enables (98-100) are ordinary writable bools
 that render `On`/`Off`, can be edited from the page, and pop their configured
@@ -639,11 +640,87 @@ while nothing streams. The SBC figure is calculated from the newest frame
 header (subbands, blocks, channel mode, bitpool and rate, A2DP 12.9), so it
 follows a phone that lowers its bitpool under the negotiated maximum. The AAC
 and AirPlay figures are the payload of the last whole second. `BT_SIGNAL`
-(103) renders `+3 dB`, `0 dB` or `-7 dB`: the controller's Read_RSSI for the
-phone's link, an offset from its golden receive range (0 inside it), never
-dBm. It reads its -60 floor, shown `--`, with no phone or before the first
-reading. `BT_BUFFER` (104) is the playout fill while Bluetooth plays, `180 ms`,
+(103) renders like `WIFI_RSSI`, `-58 dBm` with the same blocks: the phone's link signal from the
+controller's vendor Read Raw RSSI. It reads its -100 floor, shown `--`, with
+no phone or before the first reading, and a real reading is held at -99 or
+above. `BT_BUFFER` (104) is the playout fill while Bluetooth plays, `180 ms`,
 and `--` otherwise.
+
+### 5.4 Signal meter (pages 96 and 103)
+*Last updated: 2026-12-14 (blocks and number grouped and placed by the value alignment). Previously 2026-12-14 (new)*
+
+`WIFI_RSSI` (96) and `BT_SIGNAL` (103) show the value as one group: five
+blocks, one space, then the number, `####o -54 dBm` (`#` a filled block, `o`
+an outlined one). No caps, wire or slot change: it is rendering only, for
+every display model.
+
+| Blocks | Reading |
+|---|---|
+| 5 | -50 dBm or better |
+| 4 | -51 to -58 |
+| 3 | -59 to -66 |
+| 2 | -67 to -75 |
+| 1 | -76 or worse (any real reading) |
+| 0 | no reading (the -100 floor): five outlined blocks and `--` |
+
+The thresholds are one table, `k_sig_edge` in `control_surfaces_display.c`,
+shared by both nouns. `disp_format_value()` counts the blocks from the same
+whole dBm it prints, so the two cannot disagree at a rounding edge (-50.6
+shows `-51 dBm` and 4 blocks).
+
+**Glyphs.** Both blocks are full 5x7 cells, the same size. Character panels
+use the bar's solid CGRAM cell (code 5) for a filled block and a sixth CGRAM
+glyph, code 6, for the outlined one (a 1-dot frame). It is uploaded after the
+five bar cells at the tail of the init script on both the HD44780 and the
+US2066 paths, one glyph per step as before: 36 ring words (the step waits for
+40 free of the 63) on the HD44780 path and 18 (waits for 20) on the US2066
+path, the same per glyph as the bar cells, so the 64-word ring does not grow.
+Code 0 stays unused, code 7 is the one CGRAM slot left. Graphic panels map the
+same two codes to font glyphs (all columns lit, and a frame), so the line
+reads the same; codes 1-4 never reach a graphic panel's text because the bar
+there is an inverted run.
+
+**Fixed width.** The number sits in a field as wide as a real reading,
+`-NN dBm` (7 columns), so the group is 13 columns. With no reading the blocks
+stay in the same columns and `--` follows the space, padded to the field
+(`ooooo --     `), so nothing moves when a reading arrives or goes.
+
+**Placement.** The group is laid out like any other value: the configured
+value alignment places it and the edit markers follow s5.1.
+
+| Panel | Left | Centre | Right |
+|---|---|---|---|
+| 16 columns | `####o -54 dBm   ` | ` ####o -54 dBm  ` | `   ####o -54 dBm` |
+| 20 columns | `####o -54 dBm       ` | `   ####o -54 dBm    ` | `       ####o -54 dBm` |
+| Graphic, small font (21) | `####o -54 dBm        ` | `    ####o -54 dBm    ` | `        ####o -54 dBm` |
+| Graphic, LARGE (12) | `####o -54dBm` | same | same |
+
+**Fitting.** If the group (plus the marker columns while edit is armed: 2, or
+4 when centred) does not fit, the field drops the space before the unit,
+`-NNdBm` (6 columns, group 12). LARGE always takes this step and fills its 12
+columns exactly. If that still does not fit, the blocks are dropped and the
+number is laid out alone, as any other page; the number is never truncated.
+The choice depends only on the field width, never on whether there is a
+reading, so a page does not flip layouts as the phone comes and goes. Cases:
+
+- Edit armed on 16 columns: left `####o -54 dBm ! `, right ` ! ####o -54 dBm`,
+  centred `! ####o -54dBm !` (tightened, so the group sits one column right of
+  where it is unarmed).
+- Edit armed on LARGE: no room, `-54 dBm !` (and `-- !` with no reading).
+- A 3-digit reading is wider than the field and stands alone; the whole-dBm
+  readings (-99 to -20) never give one.
+
+**With `CS_DPAGE_BAR`.** The bar is the meter, so the value line is the number
+alone, exactly as before: folded into the label row on 2-row panels
+(`BT Signal -58dBm` over the bar), on its own row over the bar on 4-row
+panels, and inside the inverted run on graphic panels (inverted blocks would
+read as their opposites).
+
+**Cost.** No RAM: the glyph tables are const, and the group is built in a
+22-byte stack buffer at the render decimation only while a signal page is
+shown. The value line is diffed as before, so the row is sent again only when
+the number or the block count changes. Init on a character panel sends one
+more glyph (about 3.5 ms on the 100 kHz PCF8574 bus).
 
 ## 6. Driver architecture
 

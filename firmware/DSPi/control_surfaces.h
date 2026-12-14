@@ -299,7 +299,7 @@ typedef enum {
     // --- caps v26 additions (radio builds) ---
     CS_NOUN_BT_STREAM      = 101, // text: "Off", "Idle", "Connected" or "SBC 328k 44.1k"
     CS_NOUN_BT_BITRATE     = 102, // continuous kbps 0..1000, read-only; 0 while not streaming
-    CS_NOUN_BT_SIGNAL      = 103, // continuous dB -60..+20 from the golden receive range (not dBm), read-only
+    CS_NOUN_BT_SIGNAL      = 103, // continuous dB(m) -100..-20, read-only; -100 with no reading
     CS_NOUN_BT_BUFFER      = 104, // continuous ms 1..500 (log), read-only: the playout fill; 0 while not playing
     CS_NOUN_AIRPLAY_STREAM = 105, // text: "Off", "Idle", "Connected" or "ALAC 912k 44.1k" (AirPlay images only)
     CS_NOUN_AIRPLAY_BITRATE = 106, // continuous kbps 0..2000, read-only (AirPlay images only)

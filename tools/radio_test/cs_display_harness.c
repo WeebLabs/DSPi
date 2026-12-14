@@ -55,14 +55,12 @@ uint8_t cs_radio_text_seq(uint8_t noun) {
 #define CS_RADIO_RW   (CS_ACT_BIT(CS_ACT_TOGGLE) | CS_ACT_BIT(CS_ACT_SET) | CS_ACT_BIT(CS_ACT_FOLLOW) | \
                        CS_ACT_BIT(CS_ACT_IND_EQUALS))
 #define CS_AIRPLAY_RW CS_RADIO_RW
-#define CS_WIFI_RSSI_MIN  -100.0f
-#define CS_WIFI_RSSI_MAX  -20.0f
+#define CS_RSSI_MIN  -100.0f
+#define CS_RSSI_MAX  -20.0f
 #define CS_AIRPLAY_TEXT   CS_NDF_DISPLAY
 #define CS_AIRPLAY_METER  CS_CONT_RO
 #define CS_BT_KBPS_MAX       1000
 #define CS_AP_KBPS_MAX       2000
-#define CS_BT_SIGNAL_MIN     -60.0f
-#define CS_BT_SIGNAL_MAX     20.0f
 #define CS_BT_BUFFER_MAX_MS  500
 #define Q8(x)  ((int16_t)((x) * 256 + ((x) >= 0 ? 0.5f : -0.5f)))
 const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
@@ -110,20 +108,23 @@ i2c_hw_t *i2c_get_hw(i2c_inst_t *i) { (void)i; return &g_hw; }
 unsigned i2c_init(i2c_inst_t *i, unsigned b) { (void)i; return b; }
 void i2c_deinit(i2c_inst_t *i) { (void)i; }
 
-static uint8_t g_ddram[128], g_ac;   // HD44780
+static uint8_t g_ddram[128], g_ac;   // HD44780 and US2066
+static uint8_t g_cg[64], g_cg_ac;    // CGRAM: 8 glyphs of 8 rows
 static bool g_mode8 = true, g_half, g_cgram;
 static uint8_t g_hi, g_prev = 0;
 static uint8_t g_fb[8][132], g_page, g_col;   // SSD1306 / SH1106
 static int g_ox_state;                        // 0 control byte next, 1 command, 2 command argument, 3 data
 
+// US2066 extended-set bytes land here as stray addresses before the clear; the CGRAM upload readdresses each glyph.
 static void hd_byte(uint8_t b, bool rs) {
     if (!rs) {
         if (b & 0x80) g_ac = b & 0x7F, g_cgram = false;
-        else if (b & 0x40) g_cgram = true;
+        else if (b & 0x40) g_cg_ac = b & 0x3F, g_cgram = true;
         else if (b == 0x01) memset(g_ddram, ' ', sizeof g_ddram), g_ac = 0;
         return;
     }
     if (!g_cgram) g_ddram[g_ac++ & 0x7F] = b;
+    else g_cg[g_cg_ac++ & 0x3F] = b;
 }
 
 static void panel_word(uint32_t w) {
@@ -145,6 +146,12 @@ static void panel_word(uint32_t w) {
         g_prev = b;
         return;
     }
+    if (!m->graphic) {   // US2066: control byte 0x00 (command) or 0x40 (data), one byte, STOP
+        if (g_ox_state == 0) g_ox_state = b == 0x40 ? 3 : 1;
+        else hd_byte(b, g_ox_state == 3);
+        if (w & TXW_STOP) g_ox_state = 0;
+        return;
+    }
     // Graphic: a transaction is a control byte, then command bytes or data bytes; STOP ends it.
     static uint8_t cmd;
     if (g_ox_state == 0) g_ox_state = b == 0x40 ? 3 : 1;
@@ -160,8 +167,9 @@ static void panel_word(uint32_t w) {
     if (w & TXW_STOP) g_ox_state = 0;
 }
 
+static uint32_t g_words;   // bus words the panel has taken
 static void capture(void) {
-    if (g_hw.data_cmd != NO_WORD) panel_word(g_hw.data_cmd);
+    if (g_hw.data_cmd != NO_WORD) panel_word(g_hw.data_cmd), g_words++;
     g_hw.data_cmd = NO_WORD;
 }
 size_t i2c_get_write_available(i2c_inst_t *i) {
@@ -176,21 +184,25 @@ static void tick(void) {
     g_t++;
 }
 
-// Glyph of 5 font columns, or '\0' when none matches.
+// Glyph of 5 font columns, or '\0' when none matches; the meter's filled and outlined blocks read '#' and 'o'.
 static char glyph(const uint8_t c[5]) {
+    if (!memcmp(s_block_font[0], c, 5)) return '#';
+    if (!memcmp(s_block_font[1], c, 5)) return 'o';
     for (int k = 0; k < 95; k++)
         if (!memcmp(s_font[k], c, 5)) return (char)(32 + k);
     return 0;
 }
 
-// Text row r of the panel as the glass shows it; bar cells print as '#' (full) or 1-4 (partial fifths).
+// Text row r of the panel as the glass shows it; CGRAM cells print as '#' (full), 1-4 (partial fifths) or 'o'
+// (outlined block).
 static void panel_row(uint8_t r, char *out, char *inv) {
     const DispModelDesc *m = &s_models[s_model];
     memset(inv, ' ', 22);
     if (!m->graphic) {
         for (uint8_t c = 0; c < m->cols; c++) {
-            uint8_t ch = g_ddram[(s_hd_rows[r] + c) & 0x7F];
-            out[c] = ch == DISP_BAR_SUBCOL ? '#' : ch >= 1 && ch < DISP_BAR_SUBCOL ? (char)('0' + ch) : (char)ch;
+            uint8_t ch = g_ddram[((m->pcf ? s_hd_rows[r] : s_us_rows[r]) + c) & 0x7F];
+            out[c] = ch == DISP_BAR_SUBCOL ? '#' : ch == DISP_GLYPH_BOX ? 'o'
+                   : ch >= 1 && ch < DISP_BAR_SUBCOL ? (char)('0' + ch) : (char)ch;
         }
         out[m->cols] = 0;
         return;
@@ -250,6 +262,7 @@ static void setup(uint8_t model, uint8_t noun, uint8_t pflags, uint8_t cflags) {
     cs_display_reset();
     memset(g_ddram, ' ', sizeof g_ddram);
     memset(g_fb, 0, sizeof g_fb);
+    memset(g_cg, 0, sizeof g_cg);
     g_mode8 = true, g_half = false, g_prev = 0, g_ox_state = 0;
     CsDisplayPage p = {noun, 0, 0, (uint8_t)(CS_DPAGE_ACTIVE | pflags)};
     uint8_t st = control_surfaces_apply_display_page(0, &p);
@@ -300,6 +313,8 @@ static const char *k_model_name[] = {"", "16x2 LCD (HD44780 + PCF8574)", "20x4 L
                                      "128x64 OLED (SSD1306)"};
 
 #define QUEEN "Bohemian Rhapsody (Remastered 2011)", "Queen", "A Night at the Opera (2011 Remaster)"
+
+static void signal_samples(void);
 
 static void samples(void) {
     static const uint32_t t92[] = {0, 1990, 2050, 2400, 4100, 9000};
@@ -360,6 +375,7 @@ static void samples(void) {
     control_surfaces_apply_display_page(1, &q);
     track("Don't Stop Me Now", "Queen", "Jazz", 0, 209000);
     frames("== a new track pops the 93 page over the BT Playing page (2 s hold)", (const uint32_t[]){50, 300, 2500}, 3);
+    signal_samples();
 }
 
 // ---- Checks -------------------------------------------------------------------------------------------------
@@ -592,10 +608,10 @@ static void wifi_checks(void) {
     g_rssi = -100.0f;
     setup(CS_DISP_MODEL_LCD1602, CS_NOUN_WIFI_RSSI, 0, 0);
     run_to(300);
-    check(row_is(1, "--"), "96: the not-joined floor reads --");
+    check(row_is(1, "ooooo --"), "96: the not-joined floor reads --, five outlined blocks");
     g_rssi = -61.4f;
     run_to(600);
-    check(row_is(1, "-61 dBm"), "96: a reading shows whole dBm");
+    check(row_is(1, "###oo -61 dBm"), "96: a reading shows whole dBm beside its blocks");
     CsDisplayPage p = {CS_NOUN_WIFI_RSSI, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
     check(control_surfaces_apply_display_page(1, &p) == 0, "96 with a bar: taken");
     p.noun = CS_NOUN_WIFI_STATUS;
@@ -628,16 +644,16 @@ static void stream_checks(void) {
     check(row_is(1, "ALAC 905k 44.1k"), "105: a new bitrate reaches the glass without a seq change");
     CsDisplayPage p = {CS_NOUN_BT_STREAM, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
     check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "101 with a bar: refused");
-    g_bt_signal = -60.0f;
+    g_bt_signal = -100.0f;
     setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_SIGNAL, 0, 0);
     run_to(300);
-    check(row_is(0, "BT Signal") && row_is(1, "--"), "103: no reading reads --");
-    g_bt_signal = 3.0f;
+    check(row_is(0, "BT Signal") && row_is(1, "ooooo --"), "103: no reading reads --");
+    g_bt_signal = -58.0f;
     run_to(600);
-    check(row_is(1, "+3 dB"), "103: an offset from the golden range, signed, never dBm");
-    g_bt_signal = -7.0f;
+    check(row_is(1, "####o -58 dBm"), "103: a reading in dBm");
+    g_bt_signal = -99.0f;
     run_to(900);
-    check(row_is(1, "-7 dB"), "103: below the golden range");
+    check(row_is(1, "#oooo -99 dBm"), "103: a reading held just above the floor is still a reading");
     p = (CsDisplayPage){CS_NOUN_BT_SIGNAL, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
     check(control_surfaces_apply_display_page(1, &p) == 0, "103 with a bar: taken");
     g_kbps = 0.0f;
@@ -648,6 +664,183 @@ static void stream_checks(void) {
     run_to(600);
     check(row_is(1, "328 kbps"), "102: whole kbit/s");
     g_kbps = 0.0f;
+}
+
+// The signal meter as it should read on a w-column line: the group (blocks '#'/'o', a space, the number in a
+// field-wide slot) placed per align, the markers one blank clear of it as for any laid-out value.
+static const char *meter_want(uint8_t w, uint8_t align, int lit, const char *num, uint8_t field, char marker) {
+    static char out[24];
+    uint8_t g = (uint8_t)(6 + field), off = align == CS_DALIGN_CENTRE ? (uint8_t)((w - g) / 2)
+                                             : align == CS_DALIGN_RIGHT ? (uint8_t)(w - g) : 0;
+    memset(out, ' ', w);
+    for (int i = 0; i < 5; i++) out[off + i] = i < lit ? '#' : 'o';
+    memcpy(out + off + 6, num, strlen(num));
+    if (marker && align != CS_DALIGN_RIGHT) out[off + g + 1] = marker;
+    if (marker && align != CS_DALIGN_LEFT) out[off - 2] = marker;
+    out[w] = 0;
+    return out;
+}
+
+static float *sig_var(uint8_t noun) { return noun == CS_NOUN_WIFI_RSSI ? &g_rssi : &g_bt_signal; }
+
+// Row r of the panel equals want, trailing blanks included.
+static bool row_eq(uint8_t r, const char *want) {
+    char row[24], inv[24];
+    panel_row(r, row, inv);
+    return !strcmp(row, want);
+}
+
+static void signal_checks(void) {
+    static const uint8_t nouns[] = {CS_NOUN_WIFI_RSSI, CS_NOUN_BT_SIGNAL};
+    static const struct { float dbm; int lit; const char *num; } edges[] = {
+        {-20, 5, "-20 dBm"}, {-50, 5, "-50 dBm"}, {-51, 4, "-51 dBm"}, {-58, 4, "-58 dBm"}, {-59, 3, "-59 dBm"},
+        {-66, 3, "-66 dBm"}, {-67, 2, "-67 dBm"}, {-75, 2, "-75 dBm"}, {-76, 1, "-76 dBm"}, {-99, 1, "-99 dBm"},
+        {-100, 0, "--"}, {-50.4f, 5, "-50 dBm"}, {-50.6f, 4, "-51 dBm"}, {-58.6f, 3, "-59 dBm"},
+    };
+    for (unsigned k = 0; k < 2; k++) {
+        uint8_t noun = nouns[k];
+        float *v = sig_var(noun);
+        *v = -100.0f;
+        setup(CS_DISP_MODEL_LCD1602, noun, 0, 0);
+        for (unsigned i = 0; i < sizeof edges / sizeof edges[0]; i++) {
+            *v = edges[i].dbm;
+            run_to(g_t + 300);
+            const char *want = meter_want(16, CS_DALIGN_LEFT, edges[i].lit, edges[i].num, 7, 0);
+            check(row_eq(1, want), "noun %u at %.1f dBm: \"%s\" wanted", noun, (double)edges[i].dbm, want);
+        }
+    }
+    check(!strcmp(meter_want(16, CS_DALIGN_CENTRE, 4, "-54 dBm", 7, 0), " ####o -54 dBm  "), "the centred 16x2 line");
+
+    // Every alignment on 16, 20 and 21 columns; with no reading the blocks keep their columns and "--" follows
+    // the space.
+    static const struct { uint8_t model, w, row; } wid[] = {
+        {CS_DISP_MODEL_LCD1602, 16, 1}, {CS_DISP_MODEL_CHAR_OLED_16X2, 16, 1}, {CS_DISP_MODEL_LCD2004, 20, 2},
+        {CS_DISP_MODEL_CHAR_OLED_20X2, 20, 1}, {CS_DISP_MODEL_CHAR_OLED_20X4, 20, 2},
+        {CS_DISP_MODEL_SSD1306_128X64, 21, 3}, {CS_DISP_MODEL_SSD1306_128X32, 21, 2},
+        {CS_DISP_MODEL_SH1106_128X64, 21, 3},
+    };
+    for (unsigned i = 0; i < sizeof wid / sizeof wid[0]; i++) {
+        for (uint8_t a = CS_DALIGN_LEFT; a <= CS_DALIGN_RIGHT; a++) {
+            g_bt_signal = -58.0f;
+            setup(wid[i].model, CS_NOUN_BT_SIGNAL, 0, (uint8_t)(a << CS_DCFG_VALUE_ALIGN_SHIFT));
+            run_to(300);
+            const char *want = meter_want(wid[i].w, a, 4, "-58 dBm", 7, 0);
+            check(row_eq(wid[i].row, want), "model %u align %u: \"%s\" wanted", wid[i].model, a, want);
+            char with[24], without[24], inv[24];
+            panel_row(wid[i].row, with, inv);
+            g_bt_signal = -100.0f;
+            run_to(600);
+            want = meter_want(wid[i].w, a, 0, "--", 7, 0);
+            check(row_eq(wid[i].row, want), "model %u align %u, no reading: \"%s\" wanted", wid[i].model, a, want);
+            panel_row(wid[i].row, without, inv);
+            bool same = true;
+            for (uint8_t c = 0; c < wid[i].w; c++)
+                if ((with[c] == '#' || with[c] == 'o') != (without[c] == '#' || without[c] == 'o')) same = false;
+            check(same && strchr(without, '-') && strchr(with, '-') && strchr(without, '-') - without == strchr(with, '-') - with, "model %u align %u: blocks and number start "
+                  "where they were with a reading", wid[i].model, a);
+            if (!s_models[wid[i].model].graphic) {
+                // The outlined block is CGRAM code 6, uploaded with the bar cells; code 5 stays the solid cell.
+                check(!memcmp(&g_cg[DISP_GLYPH_BOX * 8], s_cgram[DISP_GLYPH_BOX - 1], 8) &&
+                          !memcmp(&g_cg[DISP_BAR_SUBCOL * 8], s_cgram[DISP_BAR_SUBCOL - 1], 8),
+                      "model %u: CGRAM holds the solid cell at 5 and the outlined block at 6", wid[i].model);
+            }
+        }
+    }
+
+    // LARGE: 12 columns, the field tightened, every alignment the same full row.
+    for (uint8_t a = CS_DALIGN_LEFT; a <= CS_DALIGN_RIGHT; a++) {
+        g_bt_signal = -58.0f;
+        setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_SIGNAL, CS_DPAGE_LARGE, (uint8_t)(a << CS_DCFG_VALUE_ALIGN_SHIFT));
+        run_to(300);
+        check(row_eq(3, "####o -58dBm"), "LARGE align %u: the tightened group fills the row", a);
+        g_bt_signal = -100.0f;
+        run_to(600);
+        check(row_eq(3, "ooooo --    "), "LARGE align %u, no reading", a);
+    }
+
+    // Too wide: a number wider than the field drops the blocks and is never truncated.
+    g_bt_signal = -99.6f;   // rounds to -100
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_SIGNAL, 0, 0);
+    run_to(300);
+    check(row_is(1, "-100 dBm"), "a number wider than the field: the number alone");
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_SIGNAL, CS_DPAGE_LARGE, 0);
+    run_to(300);
+    check(row_is(3, "-100 dBm"), "LARGE, the same: the number alone");
+
+    // Edit armed: the lock where any laid-out value puts it. Centred on 16 columns needs the tightened field;
+    // LARGE has no room for the group and the marker, so the number stands alone.
+    static const struct { uint8_t model, pflags, align; const char *want; } ed[] = {
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_LEFT, "####o -58 dBm ! "},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_CENTRE, "! ####o -58dBm !"},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_RIGHT, " ! ####o -58 dBm"},
+        {CS_DISP_MODEL_LCD2004, 0, CS_DALIGN_CENTRE, " ! ####o -58 dBm !  "},
+        {CS_DISP_MODEL_SSD1306_128X64, CS_DPAGE_LARGE, CS_DALIGN_LEFT, "-58 dBm !   "},
+    };
+    for (unsigned i = 0; i < sizeof ed / sizeof ed[0]; i++) {
+        g_bt_signal = -58.0f;
+        setup(ed[i].model, CS_NOUN_BT_SIGNAL, ed[i].pflags, (uint8_t)(ed[i].align << CS_DCFG_VALUE_ALIGN_SHIFT));
+        cs_display_set_edit(true);
+        run_to(300);
+        check(row_eq(s_models[ed[i].model].value_row, ed[i].want), "edit armed, model %u align %u: \"%s\" wanted",
+              ed[i].model, ed[i].align, ed[i].want);
+    }
+
+    // A level bar is the meter: the number alone, as before.
+    g_bt_signal = -58.0f;
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_SIGNAL, CS_DPAGE_BAR, CS_DALIGN_CENTRE << CS_DCFG_VALUE_ALIGN_SHIFT);
+    run_to(300);
+    check(row_is(0, "BT Signal -58dBm") && row_is(1, "########2"),
+          "16x2 with a bar: the value folds into the label row, no blocks");
+    setup(CS_DISP_MODEL_LCD2004, CS_NOUN_WIFI_RSSI, CS_DPAGE_BAR, 0);
+    g_rssi = -58.0f;
+    run_to(300);
+    check(row_is(2, "-58 dBm") && row_is(3, "##########3"), "20x4 with a bar: the number alone over the bar");
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_SIGNAL, CS_DPAGE_BAR, 0);
+    run_to(300);
+    check(row_is(3, "-58 dBm") && s_bar_px == 67, "128x64 with a bar: the number alone in the inverted run (%u px)",
+          s_bar_px);
+
+    // Only a change of the number or the blocks redraws.
+    g_rssi = -58.0f;
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_WIFI_RSSI, 0, 0);
+    run_to(300);
+    uint32_t w0 = g_words;
+    run_to(3000);
+    check(g_words == w0, "a steady reading sends nothing (%u words)", g_words - w0);
+    g_rssi = -57.0f;
+    run_to(3300);
+    check(g_words > w0 && row_is(1, "####o -57 dBm"), "a new number redraws");
+    g_rssi = -100.0f, g_bt_signal = -100.0f;
+}
+
+static void signal_samples(void) {
+    static const struct { uint8_t model, pflags, align; bool edit; const char *what; } s[] = {
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_LEFT, false, "16x2 LCD, left"},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_CENTRE, false, "16x2 LCD, centred"},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_RIGHT, false, "16x2 LCD, right"},
+        {CS_DISP_MODEL_LCD2004, 0, CS_DALIGN_LEFT, false, "20x4 LCD, left"},
+        {CS_DISP_MODEL_LCD2004, 0, CS_DALIGN_CENTRE, false, "20x4 LCD, centred"},
+        {CS_DISP_MODEL_LCD2004, 0, CS_DALIGN_RIGHT, false, "20x4 LCD, right"},
+        {CS_DISP_MODEL_SSD1306_128X64, 0, CS_DALIGN_LEFT, false, "128x64 OLED small font, left"},
+        {CS_DISP_MODEL_SSD1306_128X64, 0, CS_DALIGN_CENTRE, false, "128x64 OLED small font, centred"},
+        {CS_DISP_MODEL_SSD1306_128X64, 0, CS_DALIGN_RIGHT, false, "128x64 OLED small font, right"},
+        {CS_DISP_MODEL_SSD1306_128X64, CS_DPAGE_LARGE, CS_DALIGN_CENTRE, false, "128x64 OLED, LARGE"},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_LEFT, true, "16x2 LCD, left, edit armed"},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_CENTRE, true, "16x2 LCD, centred, edit armed (tightened)"},
+        {CS_DISP_MODEL_LCD1602, 0, CS_DALIGN_RIGHT, true, "16x2 LCD, right, edit armed"},
+        {CS_DISP_MODEL_SSD1306_128X64, CS_DPAGE_LARGE, CS_DALIGN_LEFT, true, "LARGE, edit armed (number only)"},
+        {CS_DISP_MODEL_LCD1602, CS_DPAGE_BAR, CS_DALIGN_CENTRE, false, "16x2 LCD, bar (number only)"},
+    };
+    for (unsigned i = 0; i < sizeof s / sizeof s[0]; i++) {
+        g_bt_signal = -54.0f;
+        setup(s[i].model, CS_NOUN_BT_SIGNAL, s[i].pflags, (uint8_t)(s[i].align << CS_DCFG_VALUE_ALIGN_SHIFT));
+        if (s[i].edit) cs_display_set_edit(true);
+        char what[96];
+        snprintf(what, sizeof what, "== 103 BT Signal, %s ('#' filled, 'o' outlined)", s[i].what);
+        frames(what, (const uint32_t[]){300}, 1);
+        g_bt_signal = -100.0f;
+        frames("   no reading", (const uint32_t[]){600}, 1);
+    }
 }
 
 static void checks(void) {
@@ -690,6 +883,7 @@ static void checks(void) {
     trigger_checks();
     wifi_checks();
     stream_checks();
+    signal_checks();
 }
 
 int main(int argc, char **argv) {

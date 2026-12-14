@@ -149,8 +149,9 @@ extern volatile bool sync_started;
 #else
 #define CS_AIRPLAY_RW 0
 #endif
-#define CS_WIFI_RSSI_MIN  -100.0f   // reads here while not joined
-#define CS_WIFI_RSSI_MAX  -20.0f
+// Wi-Fi and Bluetooth signal meters, dBm. The floor means no reading and is shown "--".
+#define CS_RSSI_MIN  -100.0f
+#define CS_RSSI_MAX  -20.0f
 
 // The stream pages (101-106). A meter reads its floor (shown "--") while it has nothing to show.
 #if defined(DSPI_RADIO_AIRPLAY)
@@ -162,8 +163,6 @@ extern volatile bool sync_started;
 #endif
 #define CS_BT_KBPS_MAX       1000      // SBC at the sink's bitpool 53 tops out near 680 kbit/s, AAC at 320
 #define CS_AP_KBPS_MAX       2000      // ALAC can exceed the 1,411 kbit/s of raw 16-bit stereo
-#define CS_BT_SIGNAL_MIN     -60.0f    // no reading; a real one is held above it
-#define CS_BT_SIGNAL_MAX     20.0f
 #define CS_BT_BUFFER_MAX_MS  500
 
 // Latency enum value v is option ID v + 1; the IDs are dense from 1.
@@ -346,7 +345,7 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_TRACK]        = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
     [CS_NOUN_WIFI_STATUS]     = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
     [CS_NOUN_WIFI_IP]         = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
-    [CS_NOUN_WIFI_RSSI]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, Q8(CS_WIFI_RSSI_MIN), Q8(CS_WIFI_RSSI_MAX),
+    [CS_NOUN_WIFI_RSSI]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, Q8(CS_RSSI_MIN), Q8(CS_RSSI_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_WIFI_CONNECTED]  = { CS_KIND_BOOL, 0, CS_BT_RO, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_WIFI_ENABLE]     = { CS_KIND_BOOL, 0, CS_RADIO_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
@@ -355,7 +354,7 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_STREAM]       = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
     [CS_NOUN_BT_BITRATE]      = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, 0, CS_BT_KBPS_MAX, CS_UNIT_KBPS,
                                   CS_TARGET_NONE, 0, 0 },
-    [CS_NOUN_BT_SIGNAL]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, Q8(CS_BT_SIGNAL_MIN), Q8(CS_BT_SIGNAL_MAX),
+    [CS_NOUN_BT_SIGNAL]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, Q8(CS_RSSI_MIN), Q8(CS_RSSI_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_BT_BUFFER]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, 1, CS_BT_BUFFER_MAX_MS, CS_UNIT_MS_LOG,
                                   CS_TARGET_NONE, 0, 0 },
@@ -509,6 +508,11 @@ static void cs_stream_of(uint8_t noun, CsStream *s) {
     else if (noun == CS_NOUN_AIRPLAY_STREAM) airplay_stream_facts(s);
 #endif
     else if (noun == CS_NOUN_BT_STREAM) bt_audio_stream_facts(s);
+}
+
+// A real signal reading in dBm, held above the floor so it never reads as "no reading".
+static float cs_rssi_reading(float v) {
+    return v <= CS_RSSI_MIN ? CS_RSSI_MIN + 1.0f : v > CS_RSSI_MAX ? CS_RSSI_MAX : v;
 }
 
 // Kilobits per second of a stream page's stream, 0 while it is not streaming.
@@ -749,9 +753,8 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         case CS_NOUN_WIFI_RSSI: {
             const WifiJoin *w = &wireless_radio()->wifi;
             // 0 or above is no reading yet: the first link query lands up to 2.5 s after the join.
-            if (!wireless_present() || w->state != WIFI_ST_JOINED || w->rssi >= 0) return CS_WIFI_RSSI_MIN;
-            float v = (float)w->rssi;
-            return v < CS_WIFI_RSSI_MIN ? CS_WIFI_RSSI_MIN : v > CS_WIFI_RSSI_MAX ? CS_WIFI_RSSI_MAX : v;
+            if (!wireless_present() || w->state != WIFI_ST_JOINED || w->rssi >= 0) return CS_RSSI_MIN;
+            return cs_rssi_reading((float)w->rssi);
         }
         case CS_NOUN_WIFI_CONNECTED: {
             const RadioBoot *rb = wireless_radio();
@@ -769,8 +772,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         case CS_NOUN_BT_BITRATE:  return cs_stream_kbps(CS_NOUN_BT_STREAM, (float)CS_BT_KBPS_MAX);
         case CS_NOUN_BT_SIGNAL: {
             int8_t v = wireless_present() ? bt_audio_signal() : (int8_t)BT_RSSI_NONE;
-            if (v == BT_RSSI_NONE) return CS_BT_SIGNAL_MIN;
-            return v <= CS_BT_SIGNAL_MIN ? CS_BT_SIGNAL_MIN + 1.0f : v > CS_BT_SIGNAL_MAX ? CS_BT_SIGNAL_MAX : (float)v;
+            return v == BT_RSSI_NONE ? CS_RSSI_MIN : cs_rssi_reading((float)v);
         }
         case CS_NOUN_BT_BUFFER: {
             uint16_t ms = wireless_present() ? bt_audio_buffer_ms() : 0u;

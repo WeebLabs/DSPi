@@ -1841,7 +1841,7 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     if (wireless_bt_pending() & 0x200u) f |= BT_AF_BOND_QUEUED;
     const RadioStoreRec *r = wireless_store();
     out[25] = r ? (uint8_t)radio_store_bond_count(r) : 0u;
-    out[167] = (uint8_t)bt_audio_signal();   // 0 is a reading, so written on every path (BT_RSSI_NONE none)
+    out[167] = (uint8_t)bt_audio_signal();   // i8 dBm, written on every path (BT_RSSI_NONE none)
     if (s_bt) {
         const BtHost *h = &s_bt->host;
         const BtMediaStats *m = &h->ms;

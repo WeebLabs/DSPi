@@ -77,16 +77,20 @@ static const DispModelDesc s_models[CS_DISP_MODEL_COUNT] = {
     [CS_DISP_MODEL_SH1106_128X64]  = {21, 8, 0, 3, DISP_NO_BAR_ROW, 2, 0, 0x3C, 400000},
 };
 
-// CGRAM bar cells: codes 1-5 fill 1-5 of the 5 glyph columns (code 0 is
-// avoided so bar strings stay NUL-terminated C strings).  Building the
-// solid cell here too means no dependency on the module's ROM block glyph.
-#define DISP_BAR_SUBCOL 5
-static const uint8_t s_bar_cgram[DISP_BAR_SUBCOL][8] = {
+// CGRAM cells: codes 1-5 fill 1-5 of the 5 glyph columns (the bar; 5 is also
+// the signal meter's filled block), code 6 is its outlined block.  Code 0 is
+// avoided so these stay NUL-terminated C strings; code 7 is free (spec s5.4).
+#define DISP_BAR_SUBCOL   5
+#define DISP_GLYPH_BOX    6
+#define DISP_CGRAM_GLYPHS 6
+#define DISP_SIG_FIELD    7   // strlen("-NN dBm"): the signal meter's number field
+static const uint8_t s_cgram[DISP_CGRAM_GLYPHS][8] = {
     {0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x00},
     {0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00},
     {0x1C,0x1C,0x1C,0x1C,0x1C,0x1C,0x1C,0x00},
     {0x1E,0x1E,0x1E,0x1E,0x1E,0x1E,0x1E,0x00},
     {0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x1F,0x00},
+    {0x1F,0x11,0x11,0x11,0x11,0x11,0x1F,0x00},
 };
 
 // HD44780 DDRAM row origins.  US2066 uses 0x20 spacing in 3/4-line mode.
@@ -146,6 +150,11 @@ static const uint8_t s_font[95][5] = {
     {0x44,0x64,0x54,0x4C,0x44}, {0x00,0x08,0x36,0x41,0x00}, // 'z' '{'
     {0x00,0x00,0x7F,0x00,0x00}, {0x00,0x41,0x36,0x08,0x00}, // '|' '}'
     {0x08,0x04,0x08,0x10,0x08},                             // '~'
+};
+
+// The signal meter's blocks at codes 5 and 6, drawn as the CGRAM cells are.
+static const uint8_t s_block_font[2][5] = {
+    {0x7F,0x7F,0x7F,0x7F,0x7F}, {0x7F,0x41,0x41,0x41,0x7F},
 };
 
 // Pixel-doubling LUT: nibble -> byte with each bit repeated.
@@ -331,15 +340,15 @@ static bool disp_init_step(void) {
     const DispModelDesc *m = &s_models[s_model];
     uint16_t i = s_init_pos;
     if (m->pcf) {
-        // Tail of the script: the CGRAM bar cells, one glyph per step (a
-        // whole glyph is 9 bytes, so it needs far more ring than a command).
+        // Tail of the script: the CGRAM cells, one glyph per step (a whole
+        // glyph is 9 bytes, 36 ring words, so it needs far more than a command).
         if (i >= 10) {
             uint8_t g = (uint8_t)(i - 10);
-            if (g >= DISP_BAR_SUBCOL) { s_init_done = true; return true; }
+            if (g >= DISP_CGRAM_GLYPHS) { s_init_done = true; return true; }
             if (txq_free() < 40) return false;
             hd_emit((uint8_t)(0x40 | ((g + 1) * 8)), false, true);
             for (uint8_t k = 0; k < 8; k++)
-                hd_emit(s_bar_cgram[g][k], true, k == 7);
+                hd_emit(s_cgram[g][k], true, k == 7);
             s_init_pos++;
             return true;
         }
@@ -374,13 +383,13 @@ static bool disp_init_step(void) {
             0x0C,
         };
         if (i >= sizeof(seq)) {
-            // Same CGRAM bar cells as the HD44780 path; the sequence has
+            // Same CGRAM cells as the HD44780 path; the sequence has
             // already returned to the base instruction set by here.
             uint8_t g = (uint8_t)(i - sizeof(seq));
-            if (g >= DISP_BAR_SUBCOL) { s_init_done = true; return true; }
+            if (g >= DISP_CGRAM_GLYPHS) { s_init_done = true; return true; }
             if (txq_free() < 20) return false;
             us_cmd((uint8_t)(0x40 | ((g + 1) * 8)));
-            for (uint8_t k = 0; k < 8; k++) us_dat(s_bar_cgram[g][k]);
+            for (uint8_t k = 0; k < 8; k++) us_dat(s_cgram[g][k]);
             s_init_pos++;
             return true;
         }
@@ -514,9 +523,9 @@ static bool disp_row_step(void) {
         uint8_t cx = s_row_col % glyph_w;
         uint8_t px = 0;
         if (ci < ncols && ci < tlen) {
-            char c = text[ci];
-            if (c < 32 || c > 126) c = ' ';
-            const uint8_t *g = s_font[c - 32];
+            uint8_t c = (uint8_t)text[ci];
+            const uint8_t *g = (c == DISP_BAR_SUBCOL || c == DISP_GLYPH_BOX) ? s_block_font[c - DISP_BAR_SUBCOL]
+                             : s_font[(c < 32 || c > 126) ? 0 : c - 32];
             if (large) {
                 if (cx < 10) {
                     uint8_t fb = g[cx / 2];
@@ -760,10 +769,25 @@ static float disp_item_get(const CsDisplayPage *p, bool *ok) {
     return cs_noun_get(p->noun, target, p->index);
 }
 
+#ifdef DSPI_RADIO
+// Lowest whole dBm that lights 2, 3, 4 and 5 signal blocks; any real reading lights at least 1 (spec s5.4).
+static const int8_t k_sig_edge[4] = {-75, -66, -58, -50};
+
+static uint8_t disp_signal_blocks(int dbm) {
+    uint8_t n = 1;
+    for (uint8_t i = 0; i < sizeof(k_sig_edge); i++)
+        if (dbm >= k_sig_edge[i]) n = (uint8_t)(i + 2);
+    return n;
+}
+#endif
+
+// *sig: a signal page's lit block count (0 with no reading), from the same whole dBm the text shows; 0xFF
+// for every other page.
 static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
-                              bool large) {
+                              bool large, uint8_t *sig) {
     const CsNounDesc *nd = &cs_noun_table[p->noun];
     bool ok;
+    *sig = 0xFF;
     float v = disp_item_get(p, &ok);
     if (!ok) { snprintf(out, n, "--"); return; }
 
@@ -785,19 +809,16 @@ static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
         snprintf(out, n, "%s", (v >= 0.5f) ? "Connected" : "Offline");
         return;
     }
-    if (p->noun == CS_NOUN_WIFI_RSSI) {   // the floor is the not-joined reading, not a signal
-        if (v <= cs_noun_table[CS_NOUN_WIFI_RSSI].min_q / 256.0f) snprintf(out, n, "--");
-        else snprintf(out, n, "%d dBm", (int)lrintf(v));
-        return;
-    }
-    // The stream meters read their floor while there is nothing to show. The Bluetooth signal is an offset
-    // from the controller's golden receive range, never dBm.
-    if (p->noun == CS_NOUN_BT_SIGNAL) {
+    // The signal meters read their floor with no reading (not joined, no phone), not a signal.
+    if (p->noun == CS_NOUN_WIFI_RSSI || p->noun == CS_NOUN_BT_SIGNAL) {
         int d = (int)lrintf(v);
-        if (v <= cs_noun_table[CS_NOUN_BT_SIGNAL].min_q / 256.0f) snprintf(out, n, "--");
-        else snprintf(out, n, d > 0 ? "+%d dB" : "%d dB", d);
+        bool none = v <= cs_noun_table[p->noun].min_q / 256.0f;
+        *sig = none ? 0u : disp_signal_blocks(d);
+        if (none) snprintf(out, n, "--");
+        else snprintf(out, n, "%d dBm", d);
         return;
     }
+    // The stream meters read their floor while there is nothing to show.
     if ((p->noun == CS_NOUN_BT_BITRATE || p->noun == CS_NOUN_AIRPLAY_BITRATE || p->noun == CS_NOUN_BT_BUFFER) &&
         v < 0.5f) {
         snprintf(out, n, "--");
@@ -1142,6 +1163,27 @@ static uint8_t disp_merged_room(uint8_t w, uint8_t vw, char marker) {
     return (uint8_t)(vw < w ? w - vw - 1u : 0u);
 }
 
+// A signal page's value as one group, in place: five blocks, a space, then the number in a field as wide as a
+// real reading ("-NN dBm", or "-NNdBm" where only that fits), "--" padded to it, so nothing moves without a
+// reading. False, value untouched, when the group and marker cannot fit w: the number then stands alone.
+static bool disp_signal_group(char *value, uint8_t lit, uint8_t w, uint8_t align, char marker) {
+    uint8_t room = disp_marker_room(w, align, marker);
+    for (uint8_t f = DISP_SIG_FIELD; f >= DISP_SIG_FIELD - 1u; f--) {
+        uint8_t vw = (uint8_t)strlen(value);
+        if (lit && f < DISP_SIG_FIELD) vw--;   // the reading drops its unit space
+        if (6u + f + room > w || vw > f) continue;
+        if (lit && f < DISP_SIG_FIELD) disp_tighten_value(value);
+        char out[DISP_MAX_COLS + 1];
+        memset(out, ' ', 6u + f);
+        for (uint8_t i = 0; i < 5; i++) out[i] = (char)(i < lit ? DISP_BAR_SUBCOL : DISP_GLYPH_BOX);
+        memcpy(out + 6, value, vw);
+        out[6u + f] = '\0';
+        memcpy(value, out, 7u + f);
+        return true;
+    }
+    return false;
+}
+
 static uint16_t disp_hash(const char *t) {
     uint16_t h = 0;
     while (*t) h = (uint16_t)(h * 31u + (uint8_t)*t++);
@@ -1167,11 +1209,12 @@ static void disp_render(void) {
 #endif
     float norm = 0.0f;
     char marker = 0;         // edit marker glyph, 0 while unarmed
+    uint8_t sig = 0xFF;      // signal page block count, 0xFF on other pages
     if (disp_current_item(&it)) {
         large = (it.flags & CS_DPAGE_LARGE) || s_ov_active;
         bar_on = (it.flags & CS_DPAGE_BAR) && disp_bar_norm(&it, &norm);
         // Character modules ignore LARGE, so they keep the long names.
-        disp_format_value(&it, value, sizeof(value), large && m->graphic);
+        disp_format_value(&it, value, sizeof(value), large && m->graphic, &sig);
         // A read-only item shows a lock instead of the adjust chevron.
         if (s_edit)
             marker = disp_item_readonly(&cs_noun_table[it.noun]) ? '!' : '>';
@@ -1203,6 +1246,10 @@ static void disp_render(void) {
             uint8_t lw = !two ? 0u : merged ? disp_merged_room(m->cols, (uint8_t)strlen(value), marker) : m->cols;
             disp_text_lines(it.noun, label, lw, value, it.noun == CS_NOUN_BT_NOW_PLAYING ? 0u : vroom);
         }
+        // With a level bar the bar is the meter, so the signal pages then show the number alone.
+        if (sig != 0xFF && !bar_on)
+            disp_signal_group(value, sig, (large && m->graphic) ? DISP_LARGE_COLS : m->cols,
+                              disp_align(CS_DCFG_VALUE_ALIGN, CS_DCFG_VALUE_ALIGN_SHIFT), marker);
 #endif
         if (merged) {
             disp_tighten_value(value);

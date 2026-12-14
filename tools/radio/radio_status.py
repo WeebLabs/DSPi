@@ -1107,10 +1107,10 @@ def cmd_bt_audio(dev, setting):
           f"live: {flags}; host {name_of(BT_HOST_STATES, r[1])}, last error {name_of(BT_HE, r[2])} "
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
-    sig = struct.unpack_from("<b", r, 167)[0]   # dB from the golden receive range, not dBm; -128 none
+    sig = struct.unpack_from("<b", r, 167)[0]   # dBm; -128 none
     print(f"link       phone {peer}, last disconnect reason 0x{r[14]:02x}, key size {r[15]}; AVDTP "
           f"{name_of(BT_AV, r[16] & 15)}, L2CAP channels open {r[17] & 15}; "
-          f"signal {'none' if sig == -128 else f'{sig:+d} dB (golden range)'}")
+          f"signal {'none' if sig == -128 else f'{sig} dBm'}")
     rc = [n for b, n in ((16, "AVCTP open"), (32, "volume registered"), (64, "phone set volume"),
                          (128, "volume reply queued")) if r[17] & b]
     print(f"avrcp      {', '.join(rc) if rc else 'no AVCTP channel'}")

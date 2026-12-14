@@ -744,7 +744,7 @@ static void avdtp_tests(void) {
 #endif
 }
 
-// Read_RSSI every BT_RSSI_EVERY ticks while the link is up and encrypted, only into an idle command queue.
+// Vendor Read Raw RSSI every BT_RSSI_EVERY ticks while the link is up and encrypted, only into an idle command queue.
 static void rssi_tests(void) {
     CHECK(g_h.rssi == BT_RSSI_NONE, "no reading before the first ask");
     uint32_t t = 0x40500000u, tick = 0x100000u;   // tick 5: clear of the zeroed rssi_at
@@ -756,27 +756,27 @@ static void rssi_tests(void) {
     CHECK(!tx(), "not before the link is encrypted");
     g_h.encrypted = enc;
     bt_host_rssi_kick(&g_h, t);
-    EXPECT_CMD(0x1405);
-    CHECK(g_out[2] == 2 && rd16(g_out + 3) == HANDLE, "Read_RSSI on the phone's handle");
+    EXPECT_CMD(0xFC48);
+    CHECK(g_out[2] == 2 && rd16(g_out + 3) == HANDLE, "raw RSSI ask on the phone's handle");
     bt_host_rssi_kick(&g_h, t + 5u * tick);
     CHECK(!tx(), "never a second ask while one is out");
-    r[2] = (uint8_t)-7;
-    cc(0x1405, 0, r, 3);
-    CHECK(g_h.rssi == -7, "the reading lands (%d)", g_h.rssi);
+    r[2] = (uint8_t)-58;
+    cc(0xFC48, 0, r, 3);
+    CHECK(g_h.rssi == -58, "the dBm reading lands (%d)", g_h.rssi);
     bt_host_rssi_kick(&g_h, t + tick);
     CHECK(!tx(), "not again within BT_RSSI_EVERY");
     bt_host_rssi_kick(&g_h, t + BT_RSSI_EVERY * tick);
-    EXPECT_CMD(0x1405);
+    EXPECT_CMD(0xFC48);
     uint8_t err = g_h.err;
     uint16_t fails = g_h.n[BT_N_CMD_FAILS];
-    cc(0x1405, 0x02, r, 3);
-    CHECK(g_h.rssi == -7 && g_h.err == err && g_h.n[BT_N_CMD_FAILS] == fails + 1u,
+    cc(0xFC48, 0x02, r, 3);
+    CHECK(g_h.rssi == -58 && g_h.err == err && g_h.n[BT_N_CMD_FAILS] == fails + 1u,
           "a failed ask is counted, keeps the last reading and is never the last error");
     bt_host_rename(&g_h);   // something else waits in the queue: no ask goes in behind or ahead of it
     bt_host_rssi_kick(&g_h, t + 2u * BT_RSSI_EVERY * tick);
     int cmds = 0;
     while (tx()) {
-        CHECK(g_type == BT_PKT_CMD && rd16(g_out) != 0x1405, "only the rename's commands (0x%04X)", rd16(g_out));
+        CHECK(g_type == BT_PKT_CMD && rd16(g_out) != 0xFC48, "only the rename's commands (0x%04X)", rd16(g_out));
         cc(rd16(g_out), 0, NULL, 0);
         cmds++;
     }
