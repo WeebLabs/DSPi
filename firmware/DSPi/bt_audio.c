@@ -1841,6 +1841,7 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
     if (wireless_bt_pending() & 0x200u) f |= BT_AF_BOND_QUEUED;
     const RadioStoreRec *r = wireless_store();
     out[25] = r ? (uint8_t)radio_store_bond_count(r) : 0u;
+    out[167] = (uint8_t)bt_audio_signal();   // 0 is a reading, so written on every path (BT_RSSI_NONE none)
     if (s_bt) {
         const BtHost *h = &s_bt->host;
         const BtMediaStats *m = &h->ms;
@@ -1883,7 +1884,8 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         put16(out + 122, BT_N_COUNT);
         for (unsigned i = 0; i < BT_N_COUNT; i++) put16(out + 124 + 2 * i, h->n[i]);
         put16(out + 164, m->seq_drops);
-        put16(out + 166, m->resyncs);
+        _Static_assert(sizeof m->resyncs == 1, "byte 167 is the signal: resyncs must stay u8");
+        out[166] = m->resyncs;
     }
     out[0] = f;
     const BtSel *s = s_sel;
