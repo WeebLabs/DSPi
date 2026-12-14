@@ -8,6 +8,7 @@
 #include <string.h>
 #include "config.h"
 #include "control_surfaces_display.h"
+#include "control_surfaces_text.h"
 #include "audio_input.h"
 #include "input_capture_arena.h"
 #include "audio_pipeline.h"
@@ -1033,6 +1034,7 @@ void bt_audio_poll(bool busy) {
     if (!s_bt) lease_take();
     reach_sync(s_bt);
     bt_host_tick(&s_bt->host, time_us_32());
+    bt_host_rssi_kick(&s_bt->host, time_us_32());
     auto_switch(&s_bt->host);
     auto_return(&s_bt->host);
     bt_note();
@@ -1045,6 +1047,35 @@ void bt_audio_bench_poll(void) {
     if (s && play_due(s, time_us_32())) play_poll(s);
 }
 #endif
+
+void bt_audio_stream_facts(CsStream *o) {
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    memset(o, 0, sizeof *o);
+    o->state = !(s_cfg & BT_CFG_ON) ? CS_STREAM_OFF : !h || !h->connected ? CS_STREAM_IDLE
+             : h->av.state != BT_AV_STREAMING ? CS_STREAM_CONNECTED : CS_STREAM_ON;
+    if (o->state != CS_STREAM_ON) return;
+#ifdef DSPI_BT_AAC
+    if (h->av.codec == BT_CODEC_AAC) {
+        o->codec = "AAC";
+        o->hz = stream_rate(h);
+        o->bps = rate_win_bps(&h->ms.aac_rate, time_us_32());
+        return;
+    }
+#endif
+    o->codec = "SBC";
+    o->hz = rate_of(h->av.sbc);
+    o->bps = sbc_bitrate(h->ms.last_hdr);   // the newest frame's bitpool: phones move it below the maximum
+}
+
+int8_t bt_audio_signal(void) { return s_bt && s_bt->host.connected ? s_bt->host.rssi : (int8_t)BT_RSSI_NONE; }
+
+uint16_t bt_audio_buffer_ms(void) {
+    const BtSel *s = s_sel;
+    if (!s || !bt_audio_live) return 0u;
+    const BtPlay *p = &s->play;
+    float ms = p->ref_n ? p->fill_ms : (float)bt_play_fill_samples(p) * 1000.0f / (float)(p->rate ? p->rate : 44100u);
+    return ms < 1.0f ? 1u : ms > 60000.0f ? 60000u : (uint16_t)(ms + 0.5f);
+}
 
 int bt_audio_remote(uint8_t action) {
     if (!s_bt) return -1;
@@ -1744,7 +1775,7 @@ void bt_audio_aac_status(uint8_t out[BT_AAC_STATUS_LEN]) {
     if (h) {
         const BtMediaStats *m = &h->ms;
         if (h->av.state != BT_AV_IDLE && h->av.codec == BT_CODEC_AAC) memcpy(out + 2, h->av.aac, 6);
-        put32(out + 8, m->aac_win_t && time_us_32() - m->aac_win_t < 2000000u ? m->aac_bps : 0u);
+        put32(out + 8, rate_win_bps(&m->aac_rate, time_us_32()));
         put32(out + 12, m->aac_elems);
         put32(out + 16, m->aac_hdr_errs);
         put32(out + 20, m->aac_skipped);

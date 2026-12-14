@@ -1349,6 +1349,7 @@ bool ap_recv_udp(ApRecv *a, const NetUdpRx *u) {
     }
     r->packets++;
     r->bytes += u->len;
+    rate_win_add(&a->rate, a->now_us(), u->len - 12u);
     capture(a, d + 12, (uint16_t)(u->len - 12u), net_be32(d + 4), net_be16(d + 2), 0);
     return true;
 }

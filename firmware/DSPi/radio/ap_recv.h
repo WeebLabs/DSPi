@@ -11,6 +11,7 @@
 #include "ap_aes.h"
 #include "ap_rsa.h"
 #include "net_tcp.h"
+#include "rate_win.h"
 
 #define AP_PORT_RTSP     5000u
 #define AP_PORT_AUDIO    6000u
@@ -143,6 +144,7 @@ typedef struct {
     uint32_t last_us, ts0, t_anchor, t_rsa0;
     int64_t  d_min;                         // earliest arrival minus RTP time since the anchor, us
     ApRtpStats rtp;
+    RateWin  rate;                          // audio payload bit/s (RTP header excluded), last whole second
     ApInfo   info;
     uint16_t unit_worst[AP_U_COUNT];
     uint32_t job_us, steps;                 // background time and steps since the last clear

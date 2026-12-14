@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -291,6 +291,18 @@ key, and a grouped resolved page borrows a context from the same pool.
 All three display nouns are no-ops (and read idle) without a live display
 component, so they are valid to configure in advance.
 
+Caps v26 adds the stream page nouns (radio builds; the AirPlay two only in
+images built with AirPlay). Rendering is in s5.3, "Stream pages".
+
+| Noun | Value | Kind | Notes |
+|---|---|---|---|
+| `CS_NOUN_BT_STREAM` | 101 | text, display only | `Bluetooth` over `Off`, `Idle`, `Connected` or `SBC 328k 44.1k` |
+| `CS_NOUN_BT_BITRATE` | 102 | continuous kbit/s 0-1000 (`CS_UNIT_KBPS`), read-only | SBC from the newest frame header, AAC measured; 0 (`--`) while not streaming |
+| `CS_NOUN_BT_SIGNAL` | 103 | continuous dB -60..+20, read-only | HCI Read_RSSI of the phone's link: dB from the golden receive range, not dBm; -60 (`--`) with no reading |
+| `CS_NOUN_BT_BUFFER` | 104 | continuous ms 1-500 (`CS_UNIT_MS_LOG`), read-only | the playout fill while Bluetooth plays; 0 (`--`) otherwise |
+| `CS_NOUN_AIRPLAY_STREAM` | 105 | text, display only | `AirPlay` over `Off`, `Idle`, `Connected` or `ALAC 912k 44.1k` |
+| `CS_NOUN_AIRPLAY_BITRATE` | 106 | continuous kbit/s 0-2000 (`CS_UNIT_KBPS`), read-only | audio payload over the last second; 0 (`--`) while not streaming |
+
 ## 5. Fonts and rendering (graphic OLEDs)
 
 One font in flash, none in RAM: 5x8 (ASCII 32-126, 95 x 5 B = ~480 B) giving
@@ -367,14 +379,15 @@ carries `DISP_NO_BAR_ROW` for them; a bar change dirties the value row, the
 same row a value change would.
 
 ### 5.3 Text pages (caps v24)
-*Last updated: 2026-12-11 (Wi-Fi pages 94-96, caps v25). Previously 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
+*Last updated: 2026-12-14 (stream pages 101-106, caps v26). Previously 2026-12-11 (Wi-Fi pages 94-96, caps v25). Previously 2026-12-08 (scroll step set by `CsDisplayCfg.scroll_step`, bus arithmetic at 100 ms). Previously 2026-12-08 (two-line pages 92 and 93, shared scroll clock, pop preference). Previously 2026-12-08 (track progress page). Previously 2026-12-08 (new)*
 
 A text noun (`CS_KIND_TEXT`) has no value, only text. The only ones are
 `BT_TITLE`, `BT_ARTIST` and `BT_ALBUM` (87-89), one field of what the
 connected phone says it is playing on the value line, and the two-line pages
 `BT_NOW_PLAYING` (92) and `BT_TRACK` (93) ("Two-line pages" below), and, from
 caps v25, the radio page's `WIFI_STATUS` (94) and `WIFI_IP` (95) ("Wi-Fi
-pages" below). They exist in radio builds only. Their action
+pages" below), and from caps v26 `BT_STREAM` (101) and `AIRPLAY_STREAM` (105)
+("Stream pages" below; 105 only in images built with AirPlay). They exist in radio builds only. Their action
 mask is 0 and their `dflags` carry `CS_NDF_DISPLAY` (`0x02`), so a page may
 show them but no control, indicator, macro or CYCLE_ALL can use them. In a
 build without a radio `dflags` reads 0 and a page naming one is refused with
@@ -605,6 +618,32 @@ renders `-61 dBm`, or `--` at the -100 floor it reads while not joined.
 nouns never pop the overlay. The enables (98-100) are ordinary writable bools
 that render `On`/`Off`, can be edited from the page, and pop their configured
 page when a host changes them, like any writable item.
+
+**Stream pages (caps v26).** `BT_STREAM` (101) and `AIRPLAY_STREAM` (105) keep
+their labels (`Bluetooth`, `AirPlay`) and put the stream on the value line:
+`Off` (the receiver is switched off), `Idle` (on, no phone or sender),
+`Connected` (a phone or sender is connected but not streaming), or a summary
+while it streams, `SBC 328k 44.1k`, `AAC 256k 44.1k` or `ALAC 912k 44.1k`.
+The bitrate is whole kbit/s and is left out until one is known (`AAC 44.1k`
+for the first second of an AAC stream). A board without a radio reads
+`No radio`. One formatter (`cs_text_stream()` in `control_surfaces_text.c`)
+builds both lines, and every summary fits 16 columns. The text is read at each
+render, so a new bitrate reaches the glass within a frame, but the change
+count hashes only the state, codec and sample rate, so a bitrate wobble never
+restarts a scroll. Neither takes a level bar.
+
+The meters are ordinary read-only continuous nouns and take a bar on a page of
+their own. `BT_BITRATE` (102) and `AIRPLAY_BITRATE` (106) render `328 kbps`
+(unit `CS_UNIT_KBPS`, plain integer kbit/s), or `--` at 0, which they read
+while nothing streams. The SBC figure is calculated from the newest frame
+header (subbands, blocks, channel mode, bitpool and rate, A2DP 12.9), so it
+follows a phone that lowers its bitpool under the negotiated maximum. The AAC
+and AirPlay figures are the payload of the last whole second. `BT_SIGNAL`
+(103) renders `+3 dB`, `0 dB` or `-7 dB`: the controller's Read_RSSI for the
+phone's link, an offset from its golden receive range (0 inside it), never
+dBm. It reads its -60 floor, shown `--`, with no phone or before the first
+reading. `BT_BUFFER` (104) is the playout fill while Bluetooth plays, `180 ms`,
+and `--` otherwise.
 
 ## 6. Driver architecture
 

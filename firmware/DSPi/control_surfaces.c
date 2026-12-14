@@ -141,7 +141,7 @@ CsMacroStep      cs_set_macro_step_val;
 // ---------------------------------------------------------------------------
 
 static const CsCapsHeader s_caps = {
-    .caps_version = 25,
+    .caps_version = 26,
     .max_bindings = CS_MAX_BINDINGS,
     .type_count   = CS_TYPE_COUNT,
     .noun_count   = CS_NOUN_COUNT,
@@ -365,7 +365,7 @@ bool cs_unit_is_log(uint8_t unit) {
 }
 
 static float cs_decode(uint8_t unit, int16_t raw) {
-    return (unit == CS_UNIT_HZ || unit == CS_UNIT_MS_LOG)
+    return (unit == CS_UNIT_HZ || unit == CS_UNIT_MS_LOG || unit == CS_UNIT_KBPS)
          ? (float)raw : (float)raw * (1.0f / 256.0f);
 }
 

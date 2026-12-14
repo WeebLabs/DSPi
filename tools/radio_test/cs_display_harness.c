@@ -1,7 +1,8 @@
 /*
  * cs_display_harness.c: the real display driver (control_surfaces_display.c, included whole) against an
  * emulated panel. The I2C bytes it sends are decoded into what the glass would show: HD44780 DDRAM behind a
- * PCF8574, or SSD1306 pixels read back into glyphs. Fake Bluetooth now playing text, track times and Wi-Fi state.
+ * PCF8574, or SSD1306 pixels read back into glyphs. Fake Bluetooth now playing text, track times, Wi-Fi state
+ * and stream summaries.
  *
  *   cs_display_harness           sample frames of the now playing pages (16x2, 20x4, 128x64)
  *   cs_display_harness --check   assertions only: panel equals the driver's lines, rows step in phase
@@ -27,15 +28,21 @@ void bt_audio_np_progress(uint32_t *pos, uint32_t *len) {
     *len = g_len;
 }
 
-// Fake Wi-Fi lines: the network name over the state, and the address.
+// Fake Wi-Fi lines (the network name over the state, and the address) and stream summaries.
 static const char *g_wifi[3] = {"", "", ""};
 static uint8_t g_wifi_seq = 1;
 static float g_rssi = -100.0f;
-uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
-    if (noun == CS_NOUN_WIFI_IP && !r) return 0u;
+static const char *g_stream = "";
+static uint8_t g_stream_seq = 1;
+static float g_bt_signal = -60.0f, g_kbps;
+uint8_t cs_radio_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+    if ((noun == CS_NOUN_WIFI_IP || noun == CS_NOUN_BT_STREAM || noun == CS_NOUN_AIRPLAY_STREAM) && !r) return 0u;
+    if (noun == CS_NOUN_BT_STREAM || noun == CS_NOUN_AIRPLAY_STREAM) return cs_text_fold(g_stream, out, cap);
     return cs_text_fold(noun == CS_NOUN_WIFI_IP ? g_wifi[2] : g_wifi[r], out, cap);
 }
-uint8_t cs_wifi_text_seq(void) { return g_wifi_seq; }
+uint8_t cs_radio_text_seq(uint8_t noun) {
+    return noun == CS_NOUN_BT_STREAM || noun == CS_NOUN_AIRPLAY_STREAM ? g_stream_seq : g_wifi_seq;
+}
 
 // The firmware's Bluetooth and radio page rows of cs_noun_table and the other trigger nouns (CLIP,
 // DAC_MUTE_TEST, PRESET_RELOAD, PRESET_SAVE), cut from control_surfaces_nouns.c by run.sh.
@@ -50,6 +57,13 @@ uint8_t cs_wifi_text_seq(void) { return g_wifi_seq; }
 #define CS_AIRPLAY_RW CS_RADIO_RW
 #define CS_WIFI_RSSI_MIN  -100.0f
 #define CS_WIFI_RSSI_MAX  -20.0f
+#define CS_AIRPLAY_TEXT   CS_NDF_DISPLAY
+#define CS_AIRPLAY_METER  CS_CONT_RO
+#define CS_BT_KBPS_MAX       1000
+#define CS_AP_KBPS_MAX       2000
+#define CS_BT_SIGNAL_MIN     -60.0f
+#define CS_BT_SIGNAL_MAX     20.0f
+#define CS_BT_BUFFER_MAX_MS  500
 #define Q8(x)  ((int16_t)((x) * 256 + ((x) >= 0 ? 0.5f : -0.5f)))
 const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 #include "cs_noun_rows.inc"
@@ -58,6 +72,8 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
     (void)target, (void)index;
     if (noun == CS_NOUN_WIFI_RSSI) return g_rssi;
+    if (noun == CS_NOUN_BT_SIGNAL) return g_bt_signal;
+    if (noun == CS_NOUN_BT_BITRATE || noun == CS_NOUN_AIRPLAY_BITRATE) return g_kbps;
     uint32_t pos, len;
     bt_audio_np_progress(&pos, &len);
     if (noun != CS_NOUN_BT_PROGRESS || pos == CS_TEXT_UNKNOWN || len == CS_TEXT_UNKNOWN) return 0.0f;
@@ -595,6 +611,45 @@ static void wifi_checks(void) {
           s_txt_off[0]);
 }
 
+static void stream_checks(void) {
+    g_stream = "SBC 328k 44.1k";
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_STREAM, 0, 0);
+    run_to(300);
+    check(row_is(0, "Bluetooth") && row_is(1, "SBC 328k 44.1k"), "101: the noun label over the stream summary");
+    g_stream = "Connected", g_stream_seq++;
+    run_to(600);
+    check(row_is(1, "Connected"), "101: a state change reaches the glass");
+    g_stream = "ALAC 912k 44.1k";
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_AIRPLAY_STREAM, 0, 0);
+    run_to(300);
+    check(row_is(0, "AirPlay") && row_is(1, "ALAC 912k 44.1k"), "105: the noun label over the stream summary");
+    g_stream = "ALAC 905k 44.1k";
+    run_to(600);
+    check(row_is(1, "ALAC 905k 44.1k"), "105: a new bitrate reaches the glass without a seq change");
+    CsDisplayPage p = {CS_NOUN_BT_STREAM, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "101 with a bar: refused");
+    g_bt_signal = -60.0f;
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_SIGNAL, 0, 0);
+    run_to(300);
+    check(row_is(0, "BT Signal") && row_is(1, "--"), "103: no reading reads --");
+    g_bt_signal = 3.0f;
+    run_to(600);
+    check(row_is(1, "+3 dB"), "103: an offset from the golden range, signed, never dBm");
+    g_bt_signal = -7.0f;
+    run_to(900);
+    check(row_is(1, "-7 dB"), "103: below the golden range");
+    p = (CsDisplayPage){CS_NOUN_BT_SIGNAL, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    check(control_surfaces_apply_display_page(1, &p) == 0, "103 with a bar: taken");
+    g_kbps = 0.0f;
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_BITRATE, 0, 0);
+    run_to(300);
+    check(row_is(0, "BT Bitrate") && row_is(1, "--"), "102: not streaming reads --");
+    g_kbps = 328.003f;
+    run_to(600);
+    check(row_is(1, "328 kbps"), "102: whole kbit/s");
+    g_kbps = 0.0f;
+}
+
 static void checks(void) {
     const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
     const char *al = "A Night at the Opera (2011 Remaster) longer";
@@ -634,6 +689,7 @@ static void checks(void) {
     step_checks();
     trigger_checks();
     wifi_checks();
+    stream_checks();
 }
 
 int main(int argc, char **argv) {

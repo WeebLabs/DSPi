@@ -1,6 +1,7 @@
 /*
- * control_surfaces_text.h: free text on the display (the Bluetooth now playing pages), SDK-free:
- * UTF-8 folded to the font's ASCII, track lines joined from fields, the sideways scroll of a line wider than its row, and track times.
+ * control_surfaces_text.h: free text on the display (the Bluetooth now playing and stream pages), SDK-free:
+ * UTF-8 folded to the font's ASCII, track lines joined from fields, the sideways scroll of a line wider than its row,
+ * track times and stream summaries.
  * Spec: Documentation/Features/control_surfaces_display_spec.md, "Text pages".
  */
 #ifndef CONTROL_SURFACES_TEXT_H
@@ -37,5 +38,16 @@ uint8_t cs_text_join(const char *a, const char *b, const char *dup, char *out, u
 // Track progress into out (w + 1 bytes or more): "1:23 / 3:45", else "1:23/3:45" (first choice when tight),
 // else the elapsed time alone, whichever fits w; hours once the length reaches one. "--" with no position.
 uint8_t cs_text_progress(uint32_t pos_ms, uint32_t len_ms, char *out, uint8_t w, bool tight);
+
+// One wireless stream as a stream page shows it (bt_audio_stream_facts(), airplay_stream_facts()).
+enum { CS_STREAM_OFF = 0, CS_STREAM_IDLE, CS_STREAM_CONNECTED, CS_STREAM_ON, CS_STREAM_NO_RADIO };
+typedef struct CsStream {
+    uint8_t     state;   // CS_STREAM_*; the rest is read only while CS_STREAM_ON
+    const char *codec;   // "SBC", "AAC", "ALAC"
+    uint32_t    bps;     // payload bit/s, 0 while not yet known
+    uint32_t    hz;      // sample rate
+} CsStream;
+// The state word, or "SBC 328k 44.1k" (the bitrate left out while unknown), into out (cap bytes). Returns the length.
+uint8_t cs_text_stream(const CsStream *s, char *out, uint8_t cap);
 
 #endif // CONTROL_SURFACES_TEXT_H

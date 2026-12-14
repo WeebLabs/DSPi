@@ -613,6 +613,9 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_WIFI_RSSI] = "Wi-Fi Signal",  [CS_NOUN_WIFI_CONNECTED] = "Wi-Fi Link",
     [CS_NOUN_WIFI_ENABLE] = "Wi-Fi Enable", [CS_NOUN_BT_ENABLE] = "Bluetooth",
     [CS_NOUN_AIRPLAY_ENABLE] = "AirPlay",
+    [CS_NOUN_BT_STREAM] = "Bluetooth",     [CS_NOUN_BT_BITRATE] = "BT Bitrate",
+    [CS_NOUN_BT_SIGNAL] = "BT Signal",     [CS_NOUN_BT_BUFFER] = "BT Buffer",
+    [CS_NOUN_AIRPLAY_STREAM] = "AirPlay",  [CS_NOUN_AIRPLAY_BITRATE] = "AirPlay Bitrate",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -787,6 +790,19 @@ static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
         else snprintf(out, n, "%d dBm", (int)lrintf(v));
         return;
     }
+    // The stream meters read their floor while there is nothing to show. The Bluetooth signal is an offset
+    // from the controller's golden receive range, never dBm.
+    if (p->noun == CS_NOUN_BT_SIGNAL) {
+        int d = (int)lrintf(v);
+        if (v <= cs_noun_table[CS_NOUN_BT_SIGNAL].min_q / 256.0f) snprintf(out, n, "--");
+        else snprintf(out, n, d > 0 ? "+%d dB" : "%d dB", d);
+        return;
+    }
+    if ((p->noun == CS_NOUN_BT_BITRATE || p->noun == CS_NOUN_AIRPLAY_BITRATE || p->noun == CS_NOUN_BT_BUFFER) &&
+        v < 0.5f) {
+        snprintf(out, n, "--");
+        return;
+    }
 #endif
     if (p->noun == CS_NOUN_MACRO) {
         if ((int)v >= CS_MAX_MACROS) { snprintf(out, n, "Idle"); return; }
@@ -831,6 +847,9 @@ static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
             break;
         case CS_UNIT_MS_LOG:
             snprintf(out, n, "%d ms", (int)lroundf(v));
+            break;
+        case CS_UNIT_KBPS:
+            snprintf(out, n, "%d kbps", (int)lroundf(v));
             break;
         default:
             snprintf(out, n, "%d", (int)v);
@@ -1043,9 +1062,15 @@ static uint8_t  s_txt_span;  // the widest overflow of the two: both lines step 
 static uint8_t  s_np_seq;    // now playing change count the pop last saw
 static uint16_t s_np_hash;   // and its title
 
+// The text nouns whose lines come from cs_radio_text(); the rest are now playing.
+static bool disp_radio_text(uint8_t noun) {
+    return noun == CS_NOUN_WIFI_STATUS || noun == CS_NOUN_WIFI_IP || noun == CS_NOUN_BT_STREAM ||
+           noun == CS_NOUN_AIRPLAY_STREAM;
+}
+
 // Full text of line r (0 label, 1 value) of a text page; 0 where that line shows no text.
 static uint8_t disp_np_line(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
-    if (noun == CS_NOUN_WIFI_STATUS || noun == CS_NOUN_WIFI_IP) return cs_wifi_text(noun, r, out, cap);
+    if (disp_radio_text(noun)) return cs_radio_text(noun, r, out, cap);
     const char *title = bt_audio_np_text(0), *artist = bt_audio_np_text(1);
     if (noun == CS_NOUN_BT_NOW_PLAYING) return r ? 0u : cs_text_join(title, artist, NULL, out, cap);
     if (noun == CS_NOUN_BT_TRACK)
@@ -1078,7 +1103,7 @@ static __attribute__((noinline)) void disp_text_lines(uint8_t noun, char *label,
         s_txt_w[r] = w[r];
         if (s_txt_len[r] > w[r] && s_txt_len[r] - w[r] > span) span = (uint8_t)(s_txt_len[r] - w[r]);
     }
-    uint8_t seq = (noun == CS_NOUN_WIFI_STATUS || noun == CS_NOUN_WIFI_IP) ? cs_wifi_text_seq() : bt_audio_np_seq();
+    uint8_t seq = disp_radio_text(noun) ? cs_radio_text_seq(noun) : bt_audio_np_seq();
     uint32_t key = noun | (uint32_t)seq << 8 | (uint32_t)lw << 16 | (uint32_t)vw << 24;
     if (key != s_txt_key) {
         s_txt_key = key;

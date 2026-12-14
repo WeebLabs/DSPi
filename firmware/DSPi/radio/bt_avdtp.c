@@ -699,20 +699,6 @@ static void aac_step_learn(BtAvdtp *a) {
     }
 }
 
-// Payload bytes per second, as the last whole second averaged them.
-static void aac_rate(BtHost *h, uint16_t fn) {
-    BtMediaStats *m = &h->ms;
-    uint32_t now = h->now_us ? h->now_us : 1u;
-    if (!m->aac_win_t) {
-        m->aac_win_t = now;
-    } else if (now - m->aac_win_t >= WIN_US) {
-        m->aac_bps = (uint32_t)((uint64_t)m->aac_win_bytes * 8000000u / (now - m->aac_win_t));
-        m->aac_win_bytes = 0;
-        m->aac_win_t = now;
-    }
-    m->aac_win_bytes += fn;
-}
-
 // One media packet of an AAC stream: LATM elements end where their header says, which may be in a later
 // packet; the marker bit is checked against that, never trusted. Rules: current_architecture.md "Bluetooth AAC stream".
 static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint16_t lost, uint8_t cut) {
@@ -721,7 +707,7 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
     const uint8_t *f = p + hl;
     uint16_t fn = (uint16_t)(n - hl), o = 0, started = 0;
     uint32_t ts = be32(p + 4);
-    aac_rate(h, fn);
+    rate_win_add(&m->aac_rate, h->now_us, fn);
     if (cut || lost) {   // what was open is gone; this packet may be the rest of an element whose start was lost
         bool inside = (a->need || a->hn) && ts == a->ts_cur;
         if (a->need) aac_piece(h, NULL, 0, BT_AAC_ABORT);

@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -138,6 +138,17 @@ USB-only SETs, so only a USB host may set them up. Off USB, a `CS.BINDING`,
 `CS.IR_CMD` or `CS.MACRO_STEP` naming either is refused with `VC_ERR_BLOCKED`,
 and so is `CS.MACRO_FIRE` of a macro holding either. No structure or
 stored-config changes. `noun_count` reads 101.
+Caps v26 appends nouns 101-106, the stream pages (sections 4.3 and 5), radio
+builds only, and one unit, `CS_UNIT_KBPS` (7, plain integer kbit/s, linear;
+section 2.1). `BT_STREAM` (101) and `AIRPLAY_STREAM` (105) are text display
+pages: the receiver's state, or a summary such as `SBC 328k 44.1k` while it
+streams. `BT_BITRATE` (102) and `AIRPLAY_BITRATE` (106) are read-only kbit/s
+meters, `BT_SIGNAL` (103) a read-only dB meter of the phone's link (HCI
+Read_RSSI: an offset from the golden receive range, not dBm) and `BT_BUFFER`
+(104) the playout fill in ms (`CS_UNIT_MS_LOG`). The AirPlay two need an image
+built with AirPlay. All six are read-only, so nothing is set up or sent. A host
+must learn unit 7 before it encodes an indicator threshold on 102 or 106. No
+structure or stored-config changes. `noun_count` reads 107.
 
 Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
 reserved) is `scroll_step`, the text page scroll time per column in 10 ms
@@ -286,6 +297,7 @@ the stepping law:
 | `CS_UNIT_PERCENT` | 4 | 8.8 percent (1 % = 256) | linear | 8.8 percent | 1 % | linear |
 | `CS_UNIT_MS` | 5 | 8.8 ms (1 ms = 256) | linear | 8.8 ms | 0.1 ms | linear |
 | `CS_UNIT_MS_LOG` | 6 | plain integer ms | logarithmic | 8.8 octaves | 1/12 octave | logarithmic |
+| `CS_UNIT_KBPS` | 7 | plain integer kbit/s | linear | 8.8 kbit/s | 1 kbit/s | linear |
 
 `CS_UNIT_MS` is a caps-v4 addition (currently only `OUTPUT_DELAY`); its
 default step is 0.1 ms rather than the one-unit default of the other linear
@@ -295,6 +307,11 @@ units, because whole-ms detents are too coarse for delay alignment.
 exists because 8.8 ms tops out at 127.99 ms and a limiter release runs to
 1000 ms. It encodes and steps exactly like `CS_UNIT_HZ`: whole milliseconds in
 `value`/`range_min`/`range_max`, octaves in `step`.
+
+`CS_UNIT_KBPS` is a caps-v26 addition (currently only the read-only
+`BT_BITRATE` and `AIRPLAY_BITRATE`). Bitrates run past 8.8's 127.99, so
+`value`/`range_min`/`range_max` hold whole kbit/s, as `CS_UNIT_HZ` holds whole
+Hz, but the scale is linear.
 
 Logarithmic stepping multiplies: one detent scales the value by
 `2^(step_octaves)`, so a frequency knob moves in musically even ratios and a
@@ -311,7 +328,7 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
 | 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25; read `noun_count`) |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -395,7 +412,7 @@ reads `max_bindings`. See `control_surfaces_aux_spec.md`.
 
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24 and 0-100 at caps v25).
+Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25 and 0-106 at caps v26).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
@@ -861,6 +878,12 @@ Action-mask groups used below:
 | `WIFI_ENABLE` | 98 | BOOL | - | radio builds only (mask 0 elsewhere) | - | `TOGGLE`, `SET`, `FOLLOW`, `IND_EQUALS` |
 | `BT_ENABLE` | 99 | BOOL | - | radio builds only (mask 0 elsewhere); set up from USB only | - | as `WIFI_ENABLE` |
 | `AIRPLAY_ENABLE` | 100 | BOOL | - | radio builds with AirPlay only (mask 0 elsewhere); set up from USB only | - | as `WIFI_ENABLE` |
+| `BT_STREAM` | 101 | TEXT | - | the Bluetooth receiver's state or stream summary; as `BT_TITLE` | - | none (0) |
+| `BT_BITRATE` | 102 | CONT | KBPS | 0..1000 kbit/s, read-only; 0 while not streaming; radio builds only (mask 0 elsewhere) | - | CONT-RO |
+| `BT_SIGNAL` | 103 | CONT | DB | -60..+20 dB from the golden receive range (not dBm), read-only; -60 with no reading; radio builds only (mask 0 elsewhere) | - | CONT-RO |
+| `BT_BUFFER` | 104 | CONT | MS_LOG | 1..500 ms, read-only; 0 while Bluetooth is not playing; radio builds only (mask 0 elsewhere) | - | CONT-RO |
+| `AIRPLAY_STREAM` | 105 | TEXT | - | the AirPlay receiver's state or stream summary; radio builds with AirPlay only (dflags 0 elsewhere) | - | none (0) |
+| `AIRPLAY_BITRATE` | 106 | CONT | KBPS | 0..2000 kbit/s, read-only; 0 while not streaming; radio builds with AirPlay only (mask 0 elsewhere) | - | CONT-RO |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -978,6 +1001,12 @@ target and dispatches it.
 | `WIFI_ENABLE` | `RADIO.WIFI_ENABLE` (SET, u8) | Switches joining the stored network on or off. Each change is a radio settings flash write, deferred to the main loop, which restarts every output together (audio drops briefly). A value equal to the current one sends nothing, so a `FOLLOW` switch costs no write at boot. Reads the queued value while a write waits, else the stored one, so a second press before the write undoes the first. Reads 0 on a board without a radio, where the SET is refused and dropped. A refused SET is not retried and the host is not told. |
 | `BT_ENABLE` | `RADIO.BT_CONFIG` (SET, u8) | Switches the Bluetooth audio sink on or off. Off clears `BT_CFG_ON` alone. On sets it, and when neither discoverable nor connectable is stored it sets both too, as a host "on" does, since otherwise no phone could find or reconnect to the sink. Auto switch is left as stored. Turning it off is refused (`VC_ERR_STATE`) while Bluetooth is the active or pending input, as a host SET is. Written, read and dropped like `WIFI_ENABLE`. A panel change raises no notification: a host polls `RADIO.BT_CONFIG`. |
 | `AIRPLAY_ENABLE` | `RADIO.AIRPLAY_CONFIG` (SET, u8) | Switches the AirPlay receiver on or off. Written, read and dropped like `WIFI_ENABLE`, with no notification (a host polls `RADIO.AIRPLAY_CONFIG`). Only images built with AirPlay offer it. |
+| `BT_STREAM` | (read-only, `RADIO.BT_AUDIO_STATUS`, `RADIO.BT_AAC_STATUS`) | Display page: the noun label `Bluetooth` over `Off` (sink off), `Idle` (on, no phone), `Connected` (a phone, no stream) or, while the phone streams, the codec, bitrate and rate, `SBC 328k 44.1k` or `AAC 256k 44.1k` (the bitrate left out until known). `No radio` on a board without one. A bitrate change alone does not restart a scroll. No value: nothing can bind it and `CYCLE_ALL` skips it. |
+| `BT_BITRATE` | (read-only) | The stream's bitrate in whole kbit/s, 0 while not streaming (a display shows `--`). SBC is calculated from the newest frame header (subbands, blocks, channel mode, bitpool, rate; A2DP 12.9), so it follows a bitpool the phone lowers below the negotiated maximum. AAC is the payload of the last whole second, as `RADIO.BT_AAC_STATUS` bytes 8-11 report it. |
+| `BT_SIGNAL` | (read-only) | HCI Read_RSSI on the phone's link, asked every 2.1 s while it is connected and encrypted and the command queue is idle. For BR/EDR the controller reports dB above (positive) or below (negative) its golden receive range, 0 inside it; it is not dBm. Clamped to -59..+20; -60 (shown `--`) with no phone or before the first reading. |
+| `BT_BUFFER` | (read-only, `RADIO.BT_AUDIO_STATUS` bytes 180 and 226) | The playout fill in ms while Bluetooth is the input and playing: the filtered fill once the stream has settled, the instantaneous fill before that. 0 (shown `--`) otherwise. |
+| `AIRPLAY_STREAM` | (read-only, `RADIO.AIRPLAY_STATUS`) | Display page: the noun label `AirPlay` over `Off`, `Idle` (on, no sender), `Connected` (a sender's session before RECORD) or `ALAC 912k 44.1k` while recording. Images built with AirPlay only. |
+| `AIRPLAY_BITRATE` | (read-only) | Received RTP audio payload (headers excluded) over the last whole second, in kbit/s; 0 while not recording or after 2 s without audio. Images built with AirPlay only. |
 
 ### 5.1 Enum stepping detail
 

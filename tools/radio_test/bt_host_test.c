@@ -744,6 +744,45 @@ static void avdtp_tests(void) {
 #endif
 }
 
+// Read_RSSI every BT_RSSI_EVERY ticks while the link is up and encrypted, only into an idle command queue.
+static void rssi_tests(void) {
+    CHECK(g_h.rssi == BT_RSSI_NONE, "no reading before the first ask");
+    uint32_t t = 0x40500000u, tick = 0x100000u;   // tick 5: clear of the zeroed rssi_at
+    uint8_t r[3];
+    wr16(r, HANDLE);
+    bool enc = g_h.encrypted;
+    g_h.encrypted = false;
+    bt_host_rssi_kick(&g_h, t);
+    CHECK(!tx(), "not before the link is encrypted");
+    g_h.encrypted = enc;
+    bt_host_rssi_kick(&g_h, t);
+    EXPECT_CMD(0x1405);
+    CHECK(g_out[2] == 2 && rd16(g_out + 3) == HANDLE, "Read_RSSI on the phone's handle");
+    bt_host_rssi_kick(&g_h, t + 5u * tick);
+    CHECK(!tx(), "never a second ask while one is out");
+    r[2] = (uint8_t)-7;
+    cc(0x1405, 0, r, 3);
+    CHECK(g_h.rssi == -7, "the reading lands (%d)", g_h.rssi);
+    bt_host_rssi_kick(&g_h, t + tick);
+    CHECK(!tx(), "not again within BT_RSSI_EVERY");
+    bt_host_rssi_kick(&g_h, t + BT_RSSI_EVERY * tick);
+    EXPECT_CMD(0x1405);
+    uint8_t err = g_h.err;
+    uint16_t fails = g_h.n[BT_N_CMD_FAILS];
+    cc(0x1405, 0x02, r, 3);
+    CHECK(g_h.rssi == -7 && g_h.err == err && g_h.n[BT_N_CMD_FAILS] == fails + 1u,
+          "a failed ask is counted, keeps the last reading and is never the last error");
+    bt_host_rename(&g_h);   // something else waits in the queue: no ask goes in behind or ahead of it
+    bt_host_rssi_kick(&g_h, t + 2u * BT_RSSI_EVERY * tick);
+    int cmds = 0;
+    while (tx()) {
+        CHECK(g_type == BT_PKT_CMD && rd16(g_out) != 0x1405, "only the rename's commands (0x%04X)", rd16(g_out));
+        cc(rd16(g_out), 0, NULL, 0);
+        cmds++;
+    }
+    CHECK(cmds >= 2, "the rename went out (%d commands)", cmds);
+}
+
 static void second_phone(void) {
     uint8_t p[10];
     memcpy(p, k_other, 6);
@@ -761,6 +800,7 @@ static void disconnect(void) {
     d[3] = 0x13;
     evt(0x05, d, 4);
     CHECK(!g_h.connected && g_h.disc_reason == 0x13 && !g_h.av.sig && g_h.ch[0].state == BT_CH_FREE, "link down");
+    CHECK(g_h.rssi == BT_RSSI_NONE, "link down: no signal reading");
 }
 
 static void security_paths(void) {
@@ -1129,7 +1169,7 @@ static void bt_aac_tests(uint16_t sig) {
     aac_send(med, e, n, NULL, AMK_LAST, 0);
     CHECK(g_el_done == done0 + 1 && g_el_hash == g_want_hash && g_el_gaps == gaps0 + 1, "AAC: next good element flagged and intact");
     CHECK(g_el_lost == lost0 + 7, "AAC: the four refused elements count as lost, so their time is kept (%u)", g_el_lost - lost0 - 3);
-    CHECK(m->aac_win_bytes > 0 || m->aac_bps > 0, "AAC: bitrate window counting");
+    CHECK(m->aac_rate.bytes > 0 || m->aac_rate.bps > 0, "AAC: bitrate window counting");
 
     // Random cuts, markers and losses: whatever arrives whole is exact, nothing is handed on twice or torn.
     uint32_t rs = 99u, lost = 0;
@@ -4341,6 +4381,7 @@ int main(int argc, char **argv) {
     uint16_t lcid = open_chan(BT_PSM_SDP, 0x0040, 672);
     CHECK(lcid >= 0x0040, "SDP channel");
     sdp_tests(lcid);
+    rssi_tests();
     avdtp_tests();
     disconnect();
     security_paths();

@@ -64,6 +64,12 @@ uint8_t bt_audio_np_state(void);   // BT_AUDIO_NP_*: NONE without a phone; the p
 #define BT_AUDIO_NP_UNKNOWN 0xFFFFFFFFu
 void bt_audio_np_progress(uint32_t *pos_ms, uint32_t *len_ms);
 
+// Stream pages (control surfaces): plain reads of state already held. Main loop only.
+struct CsStream;
+void bt_audio_stream_facts(struct CsStream *o);   // control_surfaces_text.h CS_STREAM_*, codec, bit/s, rate
+int8_t bt_audio_signal(void);        // the phone's link (Read_RSSI): dB from the golden receive range, BT_RSSI_NONE none
+uint16_t bt_audio_buffer_ms(void);   // the playout fill, filtered once it has settled; 0 unless playing
+
 // Bluetooth as the input source (main.c). Select claims INPUT_ARENA_WIRELESS for the playout;
 // deselect stops it, releases the arena and parks the clock trim.
 void bt_audio_select(void);

@@ -13,6 +13,7 @@
 #include "bt_gatt.h"
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
+#include "rate_win.h"
 #endif
 
 #define BT_ACL_HDR          4u
@@ -54,6 +55,8 @@ enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   
 #define BT_AAC_ELEM_MAX     1600u    // larger elements are refused (Apple VBR peaks at 1,386 B)
 #define BT_AAC_MAX_BITRATE  256000u
 #endif
+#define BT_RSSI_NONE        (-128)
+#define BT_RSSI_EVERY       2u       // 2^20 us ticks between Read_RSSI asks (2.1 s)
 // Scan enable bits, as Write_Scan_Enable takes them.
 #define BT_SCAN_INQUIRY     0x01u    // discoverable
 #define BT_SCAN_PAGE        0x02u    // connectable
@@ -125,7 +128,7 @@ typedef struct {
 #ifdef DSPI_BT_AAC
     uint32_t aac_elems, aac_hdr_errs;            // elements started; headers refused (malformed, other config, too long)
     uint32_t aac_skipped, aac_mark_mis;          // packets dropped as a lost element's rest; markers on an unfinished one
-    uint32_t aac_win_bytes, aac_win_t, aac_bps;  // payload bytes this second, its start, the last second's mean bit/s
+    RateWin  aac_rate;                           // payload bit/s over the last whole second
 #endif
 } BtMediaStats;
 
@@ -340,6 +343,8 @@ typedef struct {
     uint32_t retry_at;       // when the bond in retry is paged again (bt_host_tick() clock)
     uint8_t  retry;          // BT_RETRY_* | bond index of a phone that may still hold the link we lost
     uint8_t  retry_left;     // seconds of the retry window left (BT_RETRY_*_S charged per retry)
+    int8_t   rssi;           // the link's Read_RSSI, dB from the golden receive range; BT_RSSI_NONE none
+    uint8_t  rssi_at;        // last Read_RSSI sent, in 2^20 us units (wraps)
     BtAvrcp  rc;
     BtHostOps ops;
     uint8_t  cmdq[BT_CMDQ_BYTES];
@@ -385,6 +390,9 @@ void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t 
 // Next packet the credits allow: copied to out (cap bytes), its HCI type in *type. 0 when none.
 uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type);
 bool bt_host_tx_due(const BtHost *h);
+// Queues Read_RSSI for the phone's link once BT_RSSI_EVERY has passed, only while it is up and encrypted
+// and nothing else waits for the command queue; the answer lands in rssi. Call often (0.5 s jitter is fine).
+void bt_host_rssi_kick(BtHost *h, uint32_t now_us);
 
 // Internal, between the bt_*.c files of the host.
 bool bt_host_cmd(BtHost *h, uint16_t op, const uint8_t *p, uint8_t n);

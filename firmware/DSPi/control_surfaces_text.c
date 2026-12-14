@@ -236,3 +236,30 @@ uint8_t cs_text_progress(uint32_t pos_ms, uint32_t len_ms, char *out, uint8_t w,
     out[n] = '\0';
     return n;
 }
+
+uint8_t cs_text_stream(const CsStream *s, char *out, uint8_t cap) {
+    static const char *const k_word[] = { "Off", "Idle", "Connected", "", "No radio" };
+    char b[32];   // a 4-letter codec and two 10-digit numbers fit with their units
+    uint8_t n = 0;
+    const char *w = s->state < sizeof k_word / sizeof k_word[0] ? k_word[s->state] : "";
+    if (s->state != CS_STREAM_ON) {
+        while (w[n]) b[n] = w[n], n++;
+    } else {
+        for (const char *c = s->codec ? s->codec : ""; *c && n < 4u; c++) b[n++] = *c;
+        b[n++] = ' ';
+        if (s->bps) {   // whole kbit/s: a wobble below that never reaches the glass
+            n = (uint8_t)(n + put_num(b + n, (s->bps + 500u) / 1000u, 1));
+            b[n++] = 'k';
+            b[n++] = ' ';
+        }
+        uint32_t tenths = (s->hz + 50u) / 100u;   // 44.1k, 48k
+        n = (uint8_t)(n + put_num(b + n, tenths / 10u, 1));
+        if (tenths % 10u) b[n++] = '.', b[n++] = (char)('0' + tenths % 10u);
+        b[n++] = 'k';
+    }
+    if (!cap) return 0;
+    if (n >= cap) n = (uint8_t)(cap - 1u);
+    for (uint8_t i = 0; i < n; i++) out[i] = b[i];
+    out[n] = '\0';
+    return n;
+}

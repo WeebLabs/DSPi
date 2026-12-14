@@ -205,6 +205,29 @@ static void phone_case(void) {
     CHECK(sbc_ref_frame_len(&c) == 119, "119 B frame at bitpool 53");
 }
 
+// sbc_bitrate() from header bytes against the reference frame length, every mode and size, and the usual phone rates.
+static void bitrate_case(void) {
+    static const uint32_t hz[4] = { 16000, 32000, 44100, 48000 };
+    int bad = 0, n = 0;
+    for (int freq = 0; freq < 4; freq++)
+        for (int mode = 0; mode < 4; mode++)
+            for (int M = 4; M <= 8; M += 4)
+                for (int B = 4; B <= 16; B += 4)
+                    for (int bp = 2; bp <= (mode < 2 ? 16 : 32) * M; bp += 7) {
+                        SbcRefCfg c = { freq, B, mode, 0, M, bp };
+                        uint8_t h[3] = { (uint8_t)(freq << 6 | (B / 4 - 1) << 4 | mode << 2 | (M == 8)), (uint8_t)bp, 0 };
+                        uint32_t want = (uint32_t)sbc_ref_frame_len(&c) * 8u * hz[freq] / (uint32_t)(B * M);
+                        bad += sbc_bitrate(h) != want;
+                        n++;
+                    }
+    CHECK(bad == 0, "bitrate: %d of %d header configurations match the reference frame length", n - bad, n);
+    CHECK(sbc_bitrate((const uint8_t[3]){ 0xBD, 53, 0 }) == 327993u, "44.1 kHz joint stereo bitpool 53: 328 kbit/s");
+    CHECK(sbc_bitrate((const uint8_t[3]){ 0xFD, 51, 0 }) == 345000u, "48 kHz joint stereo bitpool 51: 345 kbit/s");
+    CHECK(sbc_bitrate((const uint8_t[3]){ 0xBD, 35, 0 }) == 228768u, "a phone's lowered bitpool 35: 229 kbit/s");
+    CHECK(sbc_bitrate((const uint8_t[3]){ 0, 0, 0 }) == 0u && sbc_bitrate((const uint8_t[3]){ 0xBD, 1, 0 }) == 0u,
+          "no frame yet, or a bitpool under 2: 0");
+}
+
 static void errors_and_fuzz(int rounds) {
     SbcRefCfg c = { 2, 16, 3, 0, 8, 53 };
     SbcRefEnc e;
@@ -416,6 +439,7 @@ int main(int argc, char **argv) {
     }
     matrix();
     phone_case();
+    bitrate_case();
     errors_and_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     return test_summary("sbc_test");
 }

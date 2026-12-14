@@ -16,6 +16,7 @@
 #include "radio/wl_share.h"
 #include "airplay_key.h"
 #include "bt_audio.h"
+#include "control_surfaces_text.h"
 #include "wireless.h"
 
 
@@ -283,6 +284,18 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     out[0] = f;
     put16(out + 84, (uint16_t)(sizeof(InputCaptureArena) - AP_LEASE_OFF));
     put16(out + 86, (uint16_t)AP_LEASE_OFF);
+}
+
+void airplay_stream_facts(CsStream *o) {
+    const ApRecv *a = s_ap;
+    uint8_t st = a ? a->info.state : AP_ST_IDLE;
+    memset(o, 0, sizeof *o);
+    o->state = !s_enabled ? CS_STREAM_OFF : st == AP_ST_IDLE ? CS_STREAM_IDLE
+             : st == AP_ST_RECORD ? CS_STREAM_ON : CS_STREAM_CONNECTED;
+    if (o->state != CS_STREAM_ON) return;
+    o->codec = "ALAC";
+    o->hz = 44100u;   // the one rate the service record offers (sr=44100)
+    o->bps = rate_win_bps(&a->rate, time_us_32());
 }
 
 // Layout in pages/radio.def (AIRPLAY_STREAM). which: 0 this session, 1 every session.

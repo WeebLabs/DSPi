@@ -54,6 +54,8 @@ typedef struct {
 
 // Parses and checks a frame header. Returns the frame length (bytes) or an SBC_E_* value.
 int sbc_parse_header(const uint8_t *p, uint16_t n, SbcHdr *h);
+// Bit rate of a stream of frames with header bytes 1 to 3 hdr (A2DP 12.9 frame length); 0 when they do not parse.
+uint32_t sbc_bitrate(const uint8_t hdr[3]);
 // Silence in the history; call when the stream (or its configuration) starts over.
 void sbc_dec_reset(SbcDec *d);
 // Parses header, CRC, scale factors and bit allocation of the frame at p (n bytes available).

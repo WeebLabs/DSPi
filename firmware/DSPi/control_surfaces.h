@@ -131,6 +131,10 @@
  * signal meter and connected flag, and Wi-Fi, Bluetooth and AirPlay enables.
  * Radio builds only (AirPlay only where it is built).  No structure sizes change.
  *
+ * Caps v26 appends the stream pages (101-106): Bluetooth and AirPlay stream
+ * text pages, bitrates, the Bluetooth link signal and playout buffer, and the
+ * CS_UNIT_KBPS unit.  Radio builds only.  No structure sizes change.
+ *
  * See Documentation/Features/control_surfaces_spec.md.
  */
 
@@ -292,6 +296,13 @@ typedef enum {
     CS_NOUN_WIFI_ENABLE    = 98, // bool: RADIO.WIFI_ENABLE (stored)
     CS_NOUN_BT_ENABLE      = 99, // bool: the BT_CFG_ON bit of RADIO.BT_CONFIG (stored)
     CS_NOUN_AIRPLAY_ENABLE = 100, // bool: RADIO.AIRPLAY_CONFIG (stored; AirPlay images only)
+    // --- caps v26 additions (radio builds) ---
+    CS_NOUN_BT_STREAM      = 101, // text: "Off", "Idle", "Connected" or "SBC 328k 44.1k"
+    CS_NOUN_BT_BITRATE     = 102, // continuous kbps 0..1000, read-only; 0 while not streaming
+    CS_NOUN_BT_SIGNAL      = 103, // continuous dB -60..+20 from the golden receive range (not dBm), read-only
+    CS_NOUN_BT_BUFFER      = 104, // continuous ms 1..500 (log), read-only: the playout fill; 0 while not playing
+    CS_NOUN_AIRPLAY_STREAM = 105, // text: "Off", "Idle", "Connected" or "ALAC 912k 44.1k" (AirPlay images only)
+    CS_NOUN_AIRPLAY_BITRATE = 106, // continuous kbps 0..2000, read-only (AirPlay images only)
     CS_NOUN_COUNT
 } CsNoun;
 
@@ -318,6 +329,7 @@ static inline bool cs_noun_usb_only(uint8_t noun) {
                              // default step 0.1 ms (caps v4+)
 #define CS_UNIT_MS_LOG   6   // plain integer ms; log stepping (step = 8.8
                              // octaves); spans past 8.8's 127 ms (caps v20+)
+#define CS_UNIT_KBPS     7   // plain integer kbit/s; linear stepping (caps v26+)
 
 // Target kinds (CsNounDesc.target_kind); what CsBinding.target addresses.
 #define CS_TARGET_NONE      0   // target/index ignored

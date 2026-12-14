@@ -1,6 +1,7 @@
 /*
  * cs_text_test.c: the display's text fold (UTF-8 to the font's ASCII), the joined track lines, the scroll
- * timeline and the track progress line (firmware/DSPi/control_surfaces_text.c). Optional argument: fuzz rounds.
+ * timeline, the track progress line and the stream summaries (firmware/DSPi/control_surfaces_text.c). Optional
+ * argument: fuzz rounds.
  */
 #include <ctype.h>
 #include <stdbool.h>
@@ -430,6 +431,36 @@ static void progress_tests(void) {
     CHECK(ok, "random positions, lengths and widths: within the width, digits and separators only");
 }
 
+static void stream_is(uint8_t state, const char *codec, uint32_t bps, uint32_t hz, uint8_t cap, const char *want,
+                      int line) {
+    char out[40];
+    memset(out, 0x55, sizeof out);
+    CsStream st = { state, codec, bps, hz };
+    uint8_t n = cs_text_stream(&st, out, cap);
+    CHECK(n == strlen(want) && !strcmp(out, want) && (cap >= sizeof out || (uint8_t)out[cap] == 0x55),
+          "line %d: stream gave \"%s\" (%u), want \"%s\"", line, out, n, want);
+}
+
+static void stream_tests(void) {
+    stream_is(CS_STREAM_OFF, NULL, 0, 0, 17, "Off", __LINE__);
+    stream_is(CS_STREAM_IDLE, "SBC", 327993, 44100, 17, "Idle", __LINE__);
+    stream_is(CS_STREAM_CONNECTED, NULL, 0, 0, 17, "Connected", __LINE__);
+    stream_is(CS_STREAM_NO_RADIO, NULL, 0, 0, 17, "No radio", __LINE__);
+    stream_is(CS_STREAM_ON, "SBC", 327993, 44100, 17, "SBC 328k 44.1k", __LINE__);
+    stream_is(CS_STREAM_ON, "SBC", 345000, 48000, 17, "SBC 345k 48k", __LINE__);
+    stream_is(CS_STREAM_ON, "AAC", 255499, 44100, 17, "AAC 255k 44.1k", __LINE__);
+    stream_is(CS_STREAM_ON, "AAC", 255500, 44100, 17, "AAC 256k 44.1k", __LINE__);
+    stream_is(CS_STREAM_ON, "AAC", 0, 48000, 17, "AAC 48k", __LINE__);   // the first second: no rate yet
+    stream_is(CS_STREAM_ON, "ALAC", 912345, 44100, 17, "ALAC 912k 44.1k", __LINE__);
+    stream_is(CS_STREAM_ON, "ALAC", 1411200, 44100, 17, "ALAC 1411k 44.1k", __LINE__);
+    stream_is(CS_STREAM_ON, "ALAC", 912345, 44100, 10, "ALAC 912k", __LINE__);   // a short cap cuts
+    stream_is(CS_STREAM_ON, "SBC", 327993, 88200, 17, "SBC 328k 88.2k", __LINE__);
+    stream_is(7, NULL, 0, 0, 17, "", __LINE__);
+    char z = 'Z';
+    CsStream st = { CS_STREAM_OFF, NULL, 0, 0 };
+    CHECK(cs_text_stream(&st, &z, 0) == 0 && z == 'Z', "cap 0: nothing written");
+}
+
 int main(int argc, char **argv) {
     fold_tests();
     fold_fuzz(argc > 1 ? atoi(argv[1]) : 200000);
@@ -439,5 +470,6 @@ int main(int argc, char **argv) {
     span_tests();
     step_tests();
     progress_tests();
+    stream_tests();
     return test_summary("cs_text_test");
 }

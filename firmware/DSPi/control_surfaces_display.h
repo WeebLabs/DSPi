@@ -54,10 +54,10 @@ void     cs_display_set_edit(bool on);
 bool cs_display_resolve_current(CsDisplayPage *out);
 
 #ifdef DSPI_RADIO
-// Radio page text (control_surfaces_nouns.c): line r (0 label, 1 value) of a Wi-Fi text noun, its length;
-// 0 where that line shows no text. The seq changes whenever that text does, the signal reading aside.
-uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap);
-uint8_t cs_wifi_text_seq(void);
+// Radio page text (control_surfaces_nouns.c): line r (0 label, 1 value) of a Wi-Fi or stream text noun, its
+// length; 0 where that line shows no text. The seq changes whenever that text does, signal and bitrate aside.
+uint8_t cs_radio_text(uint8_t noun, uint8_t r, char *out, uint8_t cap);
+uint8_t cs_radio_text_seq(uint8_t noun);
 #endif
 
 #endif // CONTROL_SURFACES_DISPLAY_H

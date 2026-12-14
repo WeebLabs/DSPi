@@ -134,6 +134,14 @@ SBC_COLD int sbc_parse_header(const uint8_t *p, uint16_t n, SbcHdr *h) {
     return len > n ? SBC_E_SHORT : (int)len;
 }
 
+SBC_COLD uint32_t sbc_bitrate(const uint8_t hdr[3]) {
+    static const uint16_t k_hz[4] = { 16000u, 32000u, 44100u, 48000u };
+    const uint8_t f[4] = { SBC_SYNC, hdr[0], hdr[1], hdr[2] };
+    SbcHdr h;
+    int len = sbc_parse_header(f, SBC_FRAME_MAX, &h);
+    return len > 0 ? (uint32_t)len * 8u * k_hz[h.freq] / ((uint32_t)h.blocks * h.subbands) : 0u;
+}
+
 // Bit allocation (A2DP spec 12.6.3) for one channel, or for both together in stereo modes. The
 // slice count comes from a histogram of need values, updated as the slice moves down.
 static void RADIO_SBC_RAM(allocate)(SbcDec *d, uint8_t ch0, uint8_t nchs) {

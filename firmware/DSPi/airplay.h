@@ -37,6 +37,9 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
 void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which);
 // Zeroes the AirPlay counters; with set_latency, ms (0 the default) applies from the next stream.
 void airplay_stream_clear(bool set_latency, uint16_t ms);
+// Stream page reads (control surfaces): control_surfaces_text.h CS_STREAM_*, codec, bit/s, rate. Main loop only.
+struct CsStream;
+void airplay_stream_facts(struct CsStream *o);
 // The RSA key, shared with the bench so the key tables are linked once.
 const ApRsaKey *airplay_key(void);
 

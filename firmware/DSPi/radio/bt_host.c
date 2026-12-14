@@ -35,6 +35,7 @@
 #define OP_PAGE_SCAN_TYPE   0x0C47u
 #define OP_EIR              0x0C52u
 #define OP_SSP_MODE         0x0C56u
+#define OP_READ_RSSI        0x1405u
 #define OP_KEY_SIZE         0x1408u
 #define OP_LE_HOST_SUPPORT  0x0C6Du
 #define OP_LE_EVENT_MASK    0x2001u
@@ -310,6 +311,7 @@ static void link_down(BtHost *h) {
     bt_l2_reset(h);
     h->connected = h->encrypted = h->auth_pending = h->disc_sent = false;
     h->key_size = 0;
+    h->rssi = BT_RSSI_NONE;
     h->acl_credits = h->acl_credits_max;
     h->aclq_len = 0;
 }
@@ -495,6 +497,11 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
             note(h, BT_HE_CMD, op, status);
         }
         bt_le_cmd_done(h, op, status);
+        return;
+    }
+    if (op == OP_READ_RSSI) {   // fails when the link drops meanwhile: counted, never the last error
+        if (status) h->n[BT_N_CMD_FAILS]++;
+        else if (rn >= 3 && h->connected && (rd16(r) & 0x0FFFu) == h->handle) h->rssi = (int8_t)r[2];
         return;
     }
     if (status) {
@@ -688,6 +695,14 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
     }
 }
 
+void bt_host_rssi_kick(BtHost *h, uint32_t now_us) {
+    uint8_t t = (uint8_t)(now_us >> 20);
+    if (h->state != BT_HOST_READY || !h->connected || !h->encrypted || h->disc_sent || h->waiting || h->cmdq_len ||
+        (uint8_t)(t - h->rssi_at) < BT_RSSI_EVERY)
+        return;
+    if (cmd_handle(h, OP_READ_RSSI, 0, false)) h->rssi_at = t;
+}
+
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num) {
     uint16_t starts = h->ms.starts;   // bt_audio.c follows this count; a controller restart must not rewind it
     BtHostOps o = *ops;               // ops may be h's own (bt_ctl.c restarts the host with them)
@@ -695,6 +710,7 @@ void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_le
     memset(h, 0, sizeof *h);
     h->ms.starts = starts;
     h->ops = o;
+    h->rssi = BT_RSSI_NONE;
     h->scan = scan;
     h->scan_set = 0xFF;
     h->cmd_credits = 1;

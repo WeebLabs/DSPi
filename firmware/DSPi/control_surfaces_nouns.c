@@ -42,6 +42,9 @@
 #include "wireless.h"
 #include "control_surfaces_text.h"
 #endif
+#if defined(DSPI_RADIO_AIRPLAY)
+#include "airplay.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -148,6 +151,20 @@ extern volatile bool sync_started;
 #endif
 #define CS_WIFI_RSSI_MIN  -100.0f   // reads here while not joined
 #define CS_WIFI_RSSI_MAX  -20.0f
+
+// The stream pages (101-106). A meter reads its floor (shown "--") while it has nothing to show.
+#if defined(DSPI_RADIO_AIRPLAY)
+#define CS_AIRPLAY_TEXT   CS_NDF_DISPLAY
+#define CS_AIRPLAY_METER  CS_CONT_RO
+#else
+#define CS_AIRPLAY_TEXT   0
+#define CS_AIRPLAY_METER  0
+#endif
+#define CS_BT_KBPS_MAX       1000      // SBC at the sink's bitpool 53 tops out near 680 kbit/s, AAC at 320
+#define CS_AP_KBPS_MAX       2000      // ALAC can exceed the 1,411 kbit/s of raw 16-bit stereo
+#define CS_BT_SIGNAL_MIN     -60.0f    // no reading; a real one is held above it
+#define CS_BT_SIGNAL_MAX     20.0f
+#define CS_BT_BUFFER_MAX_MS  500
 
 // Latency enum value v is option ID v + 1; the IDs are dense from 1.
 #define CS_LATENCY_COUNT  OUTPUT_LATENCY_8MS
@@ -335,6 +352,16 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_WIFI_ENABLE]     = { CS_KIND_BOOL, 0, CS_RADIO_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_BT_ENABLE]       = { CS_KIND_BOOL, 0, CS_RADIO_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_AIRPLAY_ENABLE]  = { CS_KIND_BOOL, 0, CS_AIRPLAY_RW, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_STREAM]       = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_BT_TEXT },
+    [CS_NOUN_BT_BITRATE]      = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, 0, CS_BT_KBPS_MAX, CS_UNIT_KBPS,
+                                  CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_SIGNAL]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, Q8(CS_BT_SIGNAL_MIN), Q8(CS_BT_SIGNAL_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_BUFFER]       = { CS_KIND_CONTINUOUS, 0, CS_BT_METER, 1, CS_BT_BUFFER_MAX_MS, CS_UNIT_MS_LOG,
+                                  CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_AIRPLAY_STREAM]  = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_AIRPLAY_TEXT },
+    [CS_NOUN_AIRPLAY_BITRATE] = { CS_KIND_CONTINUOUS, 0, CS_AIRPLAY_METER, 0, CS_AP_KBPS_MAX, CS_UNIT_KBPS,
+                                  CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -474,7 +501,31 @@ static const char *cs_wifi_state_text(const RadioStoreRec *r, const WifiJoin *w,
     }
 }
 
-uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+// A stream page's stream: "No radio" on a board without one.
+static void cs_stream_of(uint8_t noun, CsStream *s) {
+    memset(s, 0, sizeof *s);
+    if (!wireless_present()) s->state = CS_STREAM_NO_RADIO;
+#if defined(DSPI_RADIO_AIRPLAY)
+    else if (noun == CS_NOUN_AIRPLAY_STREAM) airplay_stream_facts(s);
+#endif
+    else if (noun == CS_NOUN_BT_STREAM) bt_audio_stream_facts(s);
+}
+
+// Kilobits per second of a stream page's stream, 0 while it is not streaming.
+static float cs_stream_kbps(uint8_t noun, float max) {
+    CsStream s;
+    cs_stream_of(noun, &s);
+    float k = s.state == CS_STREAM_ON ? (float)s.bps * 0.001f : 0.0f;
+    return k > max ? max : k;
+}
+
+uint8_t cs_radio_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
+    if (noun == CS_NOUN_BT_STREAM || noun == CS_NOUN_AIRPLAY_STREAM) {
+        if (!r) return 0u;
+        CsStream s;
+        cs_stream_of(noun, &s);
+        return cs_text_stream(&s, out, cap);
+    }
     const RadioBoot *rb = wireless_radio();
     const RadioStoreRec *st = wireless_store();
     const WifiJoin *w = &rb->wifi;
@@ -506,11 +557,19 @@ uint8_t cs_wifi_text(uint8_t noun, uint8_t r, char *out, uint8_t cap) {
     return n < 0 ? 0u : n >= cap ? (uint8_t)(cap - 1u) : (uint8_t)n;
 }
 
-uint8_t cs_wifi_text_seq(void) {
-    // Changes with what the lines say, but not with the signal, so a scrolling name is not restarted.
+uint8_t cs_radio_text_seq(uint8_t noun) {
+    // Changes with what the lines say, but not with the signal or bitrate, so a scrolling line is not restarted.
+    uint32_t h;
+    if (noun == CS_NOUN_BT_STREAM || noun == CS_NOUN_AIRPLAY_STREAM) {
+        CsStream s;
+        cs_stream_of(noun, &s);
+        h = (uint32_t)s.state * 31u + (s.codec ? (uint8_t)s.codec[0] : 0u);
+        h = h * 31u + s.hz;
+        return (uint8_t)(h ^ h >> 8 ^ h >> 16 ^ h >> 24);
+    }
     const RadioBoot *rb = wireless_radio();
     const RadioStoreRec *st = wireless_store();
-    uint32_t h = (uint32_t)rb->wifi.state * 31u + rb->wifi.reason;
+    h = (uint32_t)rb->wifi.state * 31u + rb->wifi.reason;
     h = h * 31u + (rb->wifi.state == WIFI_ST_JOINED ? rb->net.ip : 0u);
     h = h * 31u + (st ? st->wifi.ssid_len : 0u);
     h = h * 31u + (st ? st->wifi_enable : 0u);
@@ -707,6 +766,16 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         }
         case CS_NOUN_BT_ENABLE:
             return wireless_present() && (cs_bt_cfg_effective() & BT_CFG_ON) ? 1.0f : 0.0f;
+        case CS_NOUN_BT_BITRATE:  return cs_stream_kbps(CS_NOUN_BT_STREAM, (float)CS_BT_KBPS_MAX);
+        case CS_NOUN_BT_SIGNAL: {
+            int8_t v = wireless_present() ? bt_audio_signal() : (int8_t)BT_RSSI_NONE;
+            if (v == BT_RSSI_NONE) return CS_BT_SIGNAL_MIN;
+            return v <= CS_BT_SIGNAL_MIN ? CS_BT_SIGNAL_MIN + 1.0f : v > CS_BT_SIGNAL_MAX ? CS_BT_SIGNAL_MAX : (float)v;
+        }
+        case CS_NOUN_BT_BUFFER: {
+            uint16_t ms = wireless_present() ? bt_audio_buffer_ms() : 0u;
+            return (float)(ms > CS_BT_BUFFER_MAX_MS ? CS_BT_BUFFER_MAX_MS : ms);
+        }
 #if defined(DSPI_RADIO_AIRPLAY)
         case CS_NOUN_AIRPLAY_ENABLE: {
             const RadioStoreRec *r = wireless_store();
@@ -714,6 +783,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             if (!wireless_present()) return 0.0f;
             return (q ? (q & 1u) : r ? r->airplay : 0u) ? 1.0f : 0.0f;
         }
+        case CS_NOUN_AIRPLAY_BITRATE: return cs_stream_kbps(CS_NOUN_AIRPLAY_STREAM, (float)CS_AP_KBPS_MAX);
 #endif
 #endif
         default: return 0.0f;   // text nouns have no value
