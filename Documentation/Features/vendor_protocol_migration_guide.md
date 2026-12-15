@@ -1589,7 +1589,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.CTRL_CONFIG` | 0x0D | 0x40 | none | 8 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_STATUS` | 0x0D | 0x42 | none | 40 | `DSPI_RADIO` |  |
 | `RADIO.AIRPLAY_CONFIG` | 0x0D | 0x43 | none | 4 | `defined(DSPI_RADIO_AIRPLAY)` |  |
-| `RADIO.AIRPLAY_STATUS` | 0x0D | 0x44 | none | 92 | `defined(DSPI_RADIO_AIRPLAY)` |  |
+| `RADIO.AIRPLAY_STATUS` | 0x0D | 0x44 | none | 156 | `defined(DSPI_RADIO_AIRPLAY)` |  |
 | `RADIO.AIRPLAY_STREAM` | 0x0D | 0x45 | index | 240 | `defined(DSPI_RADIO_AIRPLAY)` |  |
 | `RADIO.CTRL_HOLDER` | 0x0D | 0x46 | none | 56 | `DSPI_RADIO` |  |
 | `RADIO.TELEMETRY` | 0x0D | 0x47 | none | 24 | `DSPI_RADIO` |  |

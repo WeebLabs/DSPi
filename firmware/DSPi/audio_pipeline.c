@@ -36,6 +36,10 @@
 #include "bt_audio.h"
 #include "wireless.h"
 #endif
+#include "audio_input.h"
+#ifdef DSPI_AIRPLAY_INPUT
+#include "airplay.h"
+#endif
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_pwm_multi.h"
@@ -1891,6 +1895,9 @@ void RADIO_LOOP_RAM(siggen_pump)(void) {
          i2s_input_get_state() == I2S_INPUT_RUNNING);
 #if DSPI_RADIO
     streaming = streaming || (active_input_source == INPUT_SOURCE_BLUETOOTH && bt_audio_live);
+#endif
+#ifdef DSPI_AIRPLAY_INPUT
+    streaming = streaming || (active_input_source == INPUT_SOURCE_AIRPLAY && airplay_live);
 #endif
     if (streaming) return;
 

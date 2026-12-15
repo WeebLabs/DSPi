@@ -1,8 +1,9 @@
 /*
  * ap_recv.c: see ap_recv.h. Request bytes are parsed and audio is stored as it arrives inside the
- * radio pass; crypto, replies, resend requests and the consumer run later in ap_recv_step().
+ * radio pass; crypto, replies, resend requests and the playout's units run later in ap_recv_step().
  */
 #include "ap_recv.h"
+#include "ap_play.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -24,20 +25,19 @@ enum { RSA_NONE = 0, RSA_SIGN, RSA_UNWRAP };
 #define AP_REC_RS      0x2000u
 #define AP_REC_SYNC    0x1000u
 #define AP_REC_LEN     0x0FFFu
-#define AP_LOCK_US     1000000u     // audio before the timeline counts as settled (a status flag only)
+#define AP_LOCK_US     1000000u     // audio before the timeline counts as settled
 #define AP_LEAK_US     5000u        // the floor rises 1 us per this long: follows a sender up to 200 ppm slow
 #define AP_SYNC_SANE_US 2000000     // a packet or sync this far from the arrival line is not on it
 #define AP_PPM_REF_US  10000000u
 #define AP_PPM_SPAN_US 1800000000u   // the clock figure's longest span, 30 min
-#define AP_IDLE_US     5000000u     // no packet for this long with the ring empty: the stream has ended
+#define AP_IDLE_US     5000000u     // no packet for this long: the stream has ended
 #define AP_RESEND_US   30000u
 #define AP_HYP_KEEP    48u          // packets a slot waits for a late copy before it is judged (383 ms)
 #define AP_REANCHOR    441000u      // ten seconds of frames
-#define AP_PLAY_MAX    16u          // consumer ticks per step
 #define AP_LAT_MAX_MS  2000u
-#define AP_TYP_PKT     908u         // typical stored packet (record header included), sizes the default latency
-#define AP_DEC_EST_US  40u
-#define AP_INTAKE_MAX  4u           // datagrams taken in per step
+#define AP_WORST_REC   (AP_REC_HDR + AP_WORST_PAY)   // the largest record a 16-bit stereo packet makes
+#define AP_RING_PAD    8u           // a ring end too short for a header is skipped: at most 8 B
+#define AP_SLICE_US    40u          // units start while their last cost fits this; single units reach about 60 us
 
 typedef struct {
     uint32_t t;                     // arrival
@@ -271,11 +271,13 @@ uint16_t ap_recv_ring_pkts(const ApRecv *a) {
     return (uint16_t)(__builtin_popcount((uint32_t)a->st.have) + __builtin_popcount((uint32_t)(a->st.have >> 32)));
 }
 
-// A latency of L holds up to L / 7.98 ms + 1 packets: the ring must take that many typical ones.
+// A latency of L holds at most ceil(L / 7.98 ms) + 1 packets: the ring takes that many worst records,
+// so no stream can overflow it. Also the most a set latency gets.
 uint16_t ap_recv_default_ms(const ApRecv *a) {
     uint32_t cap = a->u_cap & ~3u;
-    if (cap <= AP_TYP_PKT) return 0;
-    uint32_t ms = (cap - AP_TYP_PKT) * (AP_FRAMES * 1000u / 441u) / (AP_TYP_PKT * 100u);
+    uint32_t n = cap > AP_RING_PAD ? (cap - AP_RING_PAD) / AP_WORST_REC : 0u;
+    if (n < 2u) return 0;
+    uint32_t ms = (n - 1u) * AP_FRAMES * 1000u / 44100u;
     return (uint16_t)(ms > AP_LAT_MAX_MS ? AP_LAT_MAX_MS : ms);
 }
 
@@ -373,8 +375,8 @@ static void stream_on(ApRecv *a) {
 static void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t now) {
     ApStream *s = &a->st;
     stream_stop(a);
-    uint32_t ms = a->lat_ms ? a->lat_ms : ap_recv_default_ms(a);
-    if (ms > AP_LAT_MAX_MS) ms = AP_LAT_MAX_MS;
+    uint32_t top = ap_recv_default_ms(a);
+    uint32_t ms = a->lat_ms && a->lat_ms < top ? a->lat_ms : top;
     s->lat_us = ms * 1000u;
     s->playing = true;
     s->play_seq = s->hyp_seq = s->newest = seq;
@@ -383,9 +385,11 @@ static void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t now) {
     s->map_t = s->start_t = s->last_rx = s->base_t = now;
     s->map_ts = ts;
     s->base = 0;
+    s->fell_us = 0;
     s->ppm_ref = false;
     s->hyp_miss_prev = 0;
     s->proof_due = now;
+    s->gen++;
     count(a, AP_S_STARTS);
 }
 
@@ -418,7 +422,10 @@ static void floor_note(ApStream *s, int32_t off, uint32_t now) {
     uint32_t up = (now - s->base_t) / AP_LEAK_US;
     s->base_t += up * AP_LEAK_US;
     s->base = clamp32((int64_t)s->base + up);
-    if (off < s->base) s->base = off;
+    if (off < s->base) {
+        if (!s->locked) s->fell_us += (uint32_t)(s->base - off);   // settling: the first arrivals' jitter
+        s->base = off;
+    }
     s->locked = s->locked || now - s->start_t >= AP_LOCK_US;   // latched: the elapsed time wraps in 71.6 min
 }
 
@@ -605,6 +612,7 @@ static void request_reset(ApRecv *a) {
     a->cseq = AP_CSEQ_NONE;
     a->chal_len = 0;
     a->refuse = false;
+    a->vol_new = false;
 }
 
 static void session_reset(ApRecv *a) {
@@ -645,7 +653,7 @@ static void request_line(ApRecv *a, const char *s, bool cut) {
         return;
     }
     if (a->method == M_ANNOUNCE) {
-        a->have_key = a->have_iv = a->key_ready = false;
+        a->have_key = a->have_iv = a->key_ready = a->alac_ok = false;
         stream_off(a);   // the key text goes where the ring was
     }
 }
@@ -692,6 +700,27 @@ static void volume(ApRecv *a, const char *v) {
     }
     if (x > 14400) x = 14400;
     a->info.volume_cdb = (int16_t)(neg ? -x : x);
+    a->vol_new = true;
+}
+
+// "96 352 0 16 40 10 14 2 255 0 0 44100": payload type, frame length, version, bit depth, pb, mb, kb,
+// channels, max run, max frame bytes, bit rate, sample rate. Taken only if the decoder takes it at 44.1 kHz.
+static void fmtp(ApRecv *a, const char *s) {
+    uint32_t v[12];
+    unsigned k = 0;
+    while (k < 12) {
+        while (*s == ' ') s++;
+        if (*s < '0' || *s > '9') break;
+        uint32_t x = 0;
+        for (; *s >= '0' && *s <= '9' && x < 100000000u; s++) x = x * 10u + (uint32_t)(*s - '0');
+        v[k++] = x;
+    }
+    AlacConfig c = { (uint16_t)(v[1] > 0xFFFFu ? 0u : v[1]), (uint8_t)v[3], (uint8_t)v[4], (uint8_t)v[5], (uint8_t)v[6],
+                     (uint8_t)v[7] };
+    if (k < 12 || v[11] != 44100u || v[3] != 16u || v[4] > 255u || v[5] > 255u || v[6] > 255u || v[7] > 255u) return;
+    if (!alac_config_ok(&c)) return;
+    a->alac = c;
+    a->alac_ok = true;
 }
 
 static void body_line(ApRecv *a, const char *s) {
@@ -705,6 +734,8 @@ static void body_line(ApRecv *a, const char *s) {
             }
         } else if (prefix(s, "a=aesiv:")) {
             a->have_iv = b64_dec(s + 8, (uint16_t)strlen(s + 8), a->iv, sizeof a->iv) == 16;
+        } else if (prefix(s, "a=fmtp:")) {
+            fmtp(a, s + 7);
         }
     } else if (a->method == M_SET_PARAMETER) {
         const char *v = header(s, "volume");
@@ -919,6 +950,11 @@ static uint16_t status_of(ApRecv *a) {
         if (a->refused < 0xFFu) a->refused++;
         return 453;
     }
+    if (m == M_ANNOUNCE && !a->alac_ok) {
+        a->info.err = AP_E_FORMAT;
+        a->info.bad++;
+        return 400;
+    }
     if ((m == M_SETUP && st < AP_ST_ANNOUNCED) || (m == M_RECORD && st < AP_ST_SETUP) ||
         ((m == M_FLUSH || m == M_PAUSE) && st < AP_ST_SETUP)) {
         a->info.err = AP_E_STATE;
@@ -970,6 +1006,9 @@ static void apply(ApRecv *a) {
             a->st.flush_ok = (a->flush_rq & 0x80000000u) != 0;
             a->st.flush_seq = (uint16_t)a->flush_rq;
         }
+        break;
+    case M_SET_PARAMETER:
+        if (a->vol_new) ap_recv_volume(a->info.volume_cdb);
         break;
     case M_TEARDOWN:
         a->info.state = AP_ST_IDLE;
@@ -1125,37 +1164,6 @@ static void fill_note(ApRecv *a) {
     extreme(a, AP_X_BYTES, s->used);
 }
 
-// The consumer: one packet per 352 frames at its due time, played (if decrypted) or missed.
-static void play_tick(ApRecv *a) {
-    ApStream *s = &a->st;
-    uint16_t seq = s->play_seq;
-    fill_note(a);   // the ring as the packet falls due, that packet included
-    ApRec *r = held(a, seq);
-    bool ok = r && (s->dec & bit(seq));
-    if (r && !ok) count(a, AP_S_DEC_LATE);
-    if (r) slot_drop(a, seq);
-    if (ok) {
-        count(a, AP_S_PLAYED);
-        if (s->run_on) extreme(a, AP_X_RUN, s->run);
-        s->run_on = false;
-    } else {
-        count(a, AP_S_MISSED);
-        if (!s->run_on) {
-            count(a, AP_S_UNDERRUNS);
-            s->run_on = true;
-            s->run = 0;
-        }
-        s->run++;
-    }
-    s->play_seq++;
-    s->play_ts += AP_FRAMES;
-    if ((int32_t)(s->play_ts - s->map_ts) > (int32_t)(2u * AP_REANCHOR)) {
-        // Keeps board-time offsets inside 32 bits: the anchor moves by ten seconds on both clocks.
-        s->map_ts += AP_REANCHOR;
-        s->map_t += (uint32_t)ts_us(AP_REANCHOR);
-    }
-}
-
 static void ppm_note(ApRecv *a, uint32_t now) {
     ApStream *s = &a->st;
     if (!s->ppm_ref && now - s->start_t < AP_PPM_REF_US) return;
@@ -1174,17 +1182,83 @@ static void ppm_note(ApRecv *a, uint32_t now) {
     }
 }
 
-// Consumer ticks owed by now. True when it did anything.
-static bool play_poll(ApRecv *a, uint32_t now) {
+static uint32_t flen(const ApRecv *a) { return a->alac_ok ? a->alac.frame_len : AP_FRAMES; }
+
+// The packet due next leaves the ring: played (handed to the playout) or missed.
+static void consumed(ApRecv *a, bool played, uint32_t ts) {
     ApStream *s = &a->st;
-    bool any = false;
-    for (unsigned k = 0; k < AP_PLAY_MAX && s->playing && reached(now, due_of(s, s->play_ts)); k++) {
-        play_tick(a);
-        any = true;
-        if (!s->have && now - s->last_rx >= AP_IDLE_US) stream_ended(a);
+    uint16_t seq = s->play_seq;
+    fill_note(a);   // the ring as the packet falls due, that packet included
+    slot_drop(a, seq);
+    if (played) {
+        count(a, AP_S_PLAYED);
+        if (s->run_on) extreme(a, AP_X_RUN, s->run);
+        s->run_on = false;
+    } else {
+        count(a, AP_S_MISSED);
+        if (!s->run_on) {
+            count(a, AP_S_UNDERRUNS);
+            s->run_on = true;
+            s->run = 0;
+        }
+        s->run++;
     }
-    if (any && (s->play_seq & 127u) == 0 && now - s->last_rx < 100000u) ppm_note(a, now);
-    return any;
+    s->play_seq++;
+    s->play_ts = ts + flen(a);
+    if ((int32_t)(s->play_ts - s->map_ts) > (int32_t)(2u * AP_REANCHOR)) {
+        // Keeps board-time offsets inside 32 bits: the anchor moves by ten seconds on both clocks.
+        s->map_ts += AP_REANCHOR;
+        s->map_t += (uint32_t)ts_us(AP_REANCHOR);
+    }
+    uint32_t now = a->now_us();
+    if ((s->play_seq & 127u) == 0 && now - s->last_rx < 100000u) ppm_note(a, now);
+}
+
+bool ap_recv_ready(const ApRecv *a) {
+    const ApStream *s = &a->st;
+    uint16_t seq = s->play_seq;
+    if (!s->playing || !(s->have & s->dec & bit(seq))) return false;
+    return ((const ApRec *)(const void *)(a->u + s->idx[seq & (AP_IDX - 1u)]))->seq == seq;
+}
+
+int ap_recv_take(ApRecv *a, uint8_t *dst, uint16_t cap, uint32_t min_ts, uint32_t *ts) {
+    ApStream *s = &a->st;
+    if (!ap_recv_ready(a)) return 0;
+    ApRec *r = held(a, s->play_seq);
+    uint16_t n = r->len & AP_REC_LEN;
+    uint32_t t = r->ts;
+    if ((int32_t)(t + flen(a) - min_ts) <= 0 || n + ALAC_PAD > cap) {
+        consumed(a, false, t);
+        return -1;
+    }
+    uint16_t at = pay_at(a, r, 0), first = (uint16_t)(s->cap - at < n ? s->cap - at : n);
+    memcpy(dst, a->u + at, first);
+    memcpy(dst + first, a->u, (size_t)(n - first));
+    memset(dst + n, 0, ALAC_PAD);
+    consumed(a, true, t);
+    *ts = t;
+    return n;
+}
+
+void ap_recv_giveup(ApRecv *a) {
+    ApStream *s = &a->st;
+    if (!s->playing) return;
+    if (held(a, s->play_seq)) count(a, AP_S_DEC_LATE);
+    consumed(a, false, s->play_ts);
+}
+
+uint32_t ap_recv_due_of(const ApRecv *a, uint32_t ts) { return due_of(&a->st, ts); }
+
+uint32_t ap_recv_ts_at(const ApRecv *a, uint32_t t) {
+    const ApStream *s = &a->st;
+    int32_t us = (int32_t)(t - s->map_t - (uint32_t)s->base - s->lat_us);
+    return s->map_ts + (uint32_t)(int32_t)((int64_t)us * 44100 / 1000000);
+}
+
+// No audio for AP_IDLE_US: the stream has ended (anything still held is long past its time).
+static void idle_check(ApRecv *a, uint32_t now) {
+    ApStream *s = &a->st;
+    if (s->playing && now - s->last_rx >= AP_IDLE_US) stream_ended(a);
 }
 
 static void proof_check(ApRecv *a, const uint8_t *p, uint32_t now) {
@@ -1248,7 +1322,7 @@ static bool dec_owed(const ApRecv *a) { return a->key_ready && a->st.playing && 
 bool ap_recv_due(const ApRecv *a, uint32_t now) {
     const ApStream *s = &a->st;
     if (s->raw) return true;
-    if (s->playing && reached(now, due_of(s, s->play_ts))) return true;
+    if (s->playing && reached(now, s->last_rx + AP_IDLE_US)) return true;
     for (unsigned i = 0; i < AP_RESENDS; i++)
         if (resend_due(&s->rs[i], now)) return true;
     return false;
@@ -1259,7 +1333,7 @@ uint32_t ap_recv_next_us(const ApRecv *a, uint32_t now) {
     const ApStream *s = &a->st;
     if (s->raw) return now;
     uint32_t at = now + AP_RESEND_US;
-    if (s->playing) at = due_of(s, s->play_ts);
+    if (s->playing && (int32_t)(s->last_rx + AP_IDLE_US - at) < 0) at = s->last_rx + AP_IDLE_US;
     for (unsigned i = 0; i < AP_RESENDS; i++) {
         const ApResend *r = &s->rs[i];
         if (!r->count) continue;
@@ -1272,7 +1346,8 @@ uint32_t ap_recv_next_us(const ApRecv *a, uint32_t now) {
 bool ap_recv_playing(const ApRecv *a) { return a->st.playing; }
 
 bool ap_recv_busy(const ApRecv *a) {
-    return a->rsa_op != RSA_NONE || a->rq == RQ_REPLY || dec_owed(a) || ap_recv_due(a, a->now_us());
+    return a->rsa_op != RSA_NONE || a->rq == RQ_REPLY || dec_owed(a) || ap_recv_due(a, a->now_us()) ||
+           (a->play && ap_play_wants(a->play, a));
 }
 
 static void unit_note(ApRecv *a, unsigned kind, uint32_t us) {
@@ -1283,6 +1358,7 @@ static void unit_note(ApRecv *a, unsigned kind, uint32_t us) {
 bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
     uint32_t t0 = a->now_us();
     unsigned kind = AP_U_PLAY;
+    bool played = false, aes = false;
     if (a->rsa_op != RSA_NONE) {
         kind = AP_U_RSA;
         int st = ap_rsa_step(&a->rsa, deadline_us);
@@ -1293,23 +1369,40 @@ bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
     } else if (a->rq == RQ_REPLY && reply(a)) {
         kind = AP_U_REPLY;
     } else {
-        for (unsigned k = 0; k < AP_INTAKE_MAX && a->st.raw; k++) intake_one(a);
-        bool played = play_poll(a, t0);
+        idle_check(a, t0);
         resend_poll(a, t0);
-        uint32_t t1 = a->now_us();
-        if (played) unit_note(a, AP_U_PLAY, t1 - t0);
-        // Decryption fills the rest of the step, one block a unit. When the step did nothing else the
-        // first block always runs, so it advances; its cost (cold flash) is not taken as the estimate.
-        uint32_t est = AP_DEC_EST_US, n = t1 - t0 >= 10u ? 1u : 0u;
-        while (a->key_ready && (a->st.dec_busy || dec_pick(a))) {
+        // Units by priority (intake, playout, one decryption block), each judged by the last cost of its
+        // kind (bg_job.h) against the slice: a step ends within AP_SLICE_US plus one unit's excess.
+        uint32_t end = t0 + AP_SLICE_US;
+        if ((int32_t)(deadline_us - end) < 0) end = deadline_us;
+        bool first = a->now_us() - t0 < 10u;
+        for (;;) {
+            unsigned u = a->st.raw ? AP_UNIT_INTAKE
+                       : a->play && ap_play_wants(a->play, a) ? AP_UNIT_PLAY
+                       : a->key_ready && (a->st.dec_busy || dec_pick(a)) ? AP_UNIT_DEC : AP_UNIT_N;
+            if (u == AP_UNIT_N) break;
             uint32_t u0 = a->now_us();
-            if (n && (int32_t)(u0 + est - deadline_us) >= 0) break;
-            dec_unit(a, u0);
+            if (!first && (int32_t)(u0 + a->est_us[u] - end) > 0) break;
+            first = false;
+            bool ran = true;
+            if (u == AP_UNIT_INTAKE) intake_one(a);
+            else if (u == AP_UNIT_PLAY) ran = ap_play_unit(a->play, a);
+            else dec_unit(a, u0);
             uint32_t d = a->now_us() - u0;
-            if (n && d > est) est = d;
-            n++;
+            if (!ran) break;
+            if (u == AP_UNIT_PLAY) {
+                ApPlayStats *ps = &a->play->st;
+                ps->units++;
+                ps->unit_us += d;
+                if (d > ps->unit_worst_us) ps->unit_worst_us = d;
+                uint16_t dk = (uint16_t)(d > 0xFFFFu ? 0xFFFFu : d);
+                if (dk > ps->kind_worst_us[a->play->kind]) ps->kind_worst_us[a->play->kind] = dk;
+            }
+            a->est_us[u] = (uint16_t)(d > 0xFFFFu ? 0xFFFFu : d);
+            played |= u == AP_UNIT_PLAY;
+            aes |= u == AP_UNIT_DEC;
         }
-        if (n) kind = AP_U_AES;
+        if (aes && !played) kind = AP_U_AES;
     }
     uint32_t el = a->now_us() - t0;
     unit_note(a, kind, el);
@@ -1386,7 +1479,9 @@ void ap_recv_start(ApRecv *a) {
     bool (*send)(const uint8_t *, uint16_t, uint32_t, uint16_t, const uint8_t *) = a->send_ctl;
     uint8_t *u = a->u;
     uint16_t cap = a->u_cap, lat = a->lat_ms;
+    struct ApPlay *play = a->play;
     memset(a, 0, offsetof(ApRecv, tx));
+    for (unsigned u = 0; u < AP_UNIT_N; u++) a->est_us[u] = AP_SLICE_US;   // unmeasured: a slice of its own
     a->tcp = t;
     a->net = n;
     a->key = k;
@@ -1396,6 +1491,7 @@ void ap_recv_start(ApRecv *a) {
     a->u = u;
     a->u_cap = cap;
     a->lat_ms = lat;
+    a->play = play;
     stats_fresh(&a->sess);
     stats_fresh(&a->cum);
     session_reset(a);

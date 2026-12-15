@@ -199,9 +199,9 @@ endif()
 # pinned hashes; nothing blob-derived is in the repo. Design: current_architecture.md.
 option(DSPI_RADIO "Build the radio image (RADIO page); runs on boards without a radio too" ON)
 option(DSPI_RADIO_BENCH "Add the radio bench commands (DIAG.RADIO_*); needs DSPI_RADIO" OFF)
-# DSPI_AIRPLAY: the AirPlay receiver in a radio image (needs DSPI_AIRPLAY_KEY). Ignored without
-# DSPI_RADIO, since it defaults ON and non-radio images never hold AirPlay.
-option(DSPI_AIRPLAY "Build the AirPlay receiver (RADIO.AIRPLAY_*); radio builds only" ON)
+# DSPI_AIRPLAY: the AirPlay receiver in a radio image (needs DSPI_AIRPLAY_KEY). OFF: AirPlay is kept
+# for boards with PSRAM (airplay_plan.md section 9). Ignored without DSPI_RADIO.
+option(DSPI_AIRPLAY "Build the AirPlay receiver (RADIO.AIRPLAY_*); radio builds only, for PSRAM boards" OFF)
 set(DSPI_RADIO_FW_DIR "$ENV{HOME}/.pico-sdk/sdk/2.2.0/lib/cyw43-driver/firmware" CACHE PATH
     "cyw43-driver firmware directory the radio blobs are extracted from")
 if (DSPI_RADIO_BENCH AND NOT DSPI_RADIO)
@@ -278,7 +278,7 @@ if (DSPI_RADIO)
             DEPENDS ${AIRPLAY_KEY_TOOL} ${DSPI_AIRPLAY_KEY}
             COMMENT "Generating the AirPlay key header"
             VERBATIM)
-        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c airplay.c ${AIRPLAY_KEY_H})
+        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c radio/ap_play.c radio/alac_dec.c airplay.c ${AIRPLAY_KEY_H})
         target_include_directories(DSPi PRIVATE ${AIRPLAY_GEN_DIR})
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1 DSPI_MDNS_RAOP=1)
     else()
@@ -397,9 +397,14 @@ if (DSPI_AAC_BENCH)
     target_compile_definitions(DSPi PRIVATE DSPI_AAC_BENCH=1)
 endif()
 
-# DSPI_BT_AAC (RP2350 radio builds): AAC-LC as a second Bluetooth codec, the stream layer of
-# bluetooth_aac_plan.md Phase 4 (current_architecture.md "Bluetooth AAC stream"). Off: images unchanged.
-option(DSPI_BT_AAC "Build the Bluetooth AAC sink endpoint and playout; RP2350 radio builds" OFF)
+# DSPI_BT_AAC: AAC-LC as a second Bluetooth codec (current_architecture.md "Bluetooth AAC stream").
+# Default ON for RP2350 radio builds since 2026-12-15, OFF elsewhere; OFF gives an SBC-only image.
+if (DSPI_RADIO AND NOT PICO_PLATFORM STREQUAL "rp2040")
+    set(DSPI_BT_AAC_DEFAULT ON)
+else()
+    set(DSPI_BT_AAC_DEFAULT OFF)
+endif()
+option(DSPI_BT_AAC "Build the Bluetooth AAC sink endpoint and playout; RP2350 radio builds" ${DSPI_BT_AAC_DEFAULT})
 if (DSPI_BT_AAC)
     if (PICO_PLATFORM STREQUAL "rp2040" OR NOT DSPI_RADIO)
         message(FATAL_ERROR "DSPI_BT_AAC needs DSPI_RADIO on RP2350")

@@ -91,6 +91,9 @@ static const OutputLatencyOption *resolve_floor(uint8_t id, uint8_t source, bool
 #if DSPI_RADIO
     if (source == INPUT_SOURCE_BLUETOOTH) barred = OUTPUT_LATENCY_FLAG_STREAM_ONLY;   // radio steps outlast 1 ms
 #endif
+#ifdef DSPI_AIRPLAY_INPUT
+    if (source == INPUT_SOURCE_AIRPLAY) barred = OUTPUT_LATENCY_FLAG_STREAM_ONLY;
+#endif
     if (output_slots_any_pwm()) barred |= OUTPUT_LATENCY_FLAG_NOT_PWM;
     if (opt->flags & barred) {
         for (uint8_t i = 0; i < output_latency_option_count; i++)

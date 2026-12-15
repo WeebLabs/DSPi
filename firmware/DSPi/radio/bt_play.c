@@ -3,6 +3,7 @@
  * an underrun keeps the playout level; only a trim or a refill moves it (sub-plan section 14).
  */
 #include "bt_play.h"
+#include "play_pi.h"
 #include "bt_prof.h"
 #include "radio_ram.h"
 
@@ -13,8 +14,6 @@
 #define SKIP_WINS   2u
 #define REF_WINS    3u
 #define FILL_ALPHA  0.125f
-#define KP          16.0f      // ppm per ms of fill error
-#define KI          0.1f       // ppm per ms per second
 #define REC_GAP     0x8000u    // record length flag (AAC): a discontinuity goes before this element
 #define REC_LOST    0x4000u    // record length flag: a lost frame or element, played as silence
 
@@ -1170,8 +1169,6 @@ int32_t RADIO_HOT_RAM(bt_play_take)(BtPlay *p, uint32_t n) {
 
 // ---- clock estimate ----
 
-static float clampf(float v, float lim) { return v > lim ? lim : v < -lim ? -lim : v; }
-
 bool RADIO_HOT_RAM(bt_play_tick_due)(const BtPlay *p, uint32_t now_us) { return now_us - p->win_t >= WIN_US; }
 
 // An underrun leaves the level where it was, so its window still counts; a trim or refill does not.
@@ -1199,8 +1196,6 @@ bool bt_play_tick(BtPlay *p, uint32_t now_us) {
         return false;
     }
     p->fill_ms += FILL_ALPHA * (f - p->fill_ms);
-    float e = p->fill_ms - p->ref_ms;
-    p->integ = clampf(p->integ + KI * e, (float)BT_PLAY_TRIM_MAX);
-    p->ppm = clampf(KP * e + p->integ, (float)BT_PLAY_TRIM_MAX);
+    play_pi_step(&p->integ, &p->ppm, p->fill_ms - p->ref_ms);
     return true;
 }

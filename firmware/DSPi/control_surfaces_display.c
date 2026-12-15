@@ -632,6 +632,9 @@ static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
 #ifdef DSPI_RADIO
                                             "Bluetooth",
 #endif
+#ifdef DSPI_AIRPLAY_INPUT
+                                            "AirPlay",
+#endif
 };
 static const char *const s_rate_label[]  = {"44.1 kHz", "48 kHz", "96 kHz"};
 static const char *const s_xf_preset_label[] = {"Default", "Chu Moy", "Meier", "Custom"};

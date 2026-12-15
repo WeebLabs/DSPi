@@ -53,13 +53,13 @@ static void get_entry(uint8_t src, const char *stored, char out[INPUT_SOURCE_NAM
 
 bool input_source_name_stage(uint8_t src, const uint8_t *data, uint16_t len,
                              ParamSource tag) {
-    if (!input_source_valid(src)) return false;
+    if (!input_source_valid(src) || src >= INPUT_SOURCE_NAME_SLOTS) return false;
     stage_entry(src, data, len, tag);
     return true;
 }
 
 bool input_source_name_get(uint8_t src, char out[INPUT_SOURCE_NAME_LEN]) {
-    if (!input_source_valid(src)) return false;
+    if (!input_source_valid(src) || src >= INPUT_SOURCE_NAME_SLOTS) return false;
     get_entry(src, preset_stored_input_source_name(src), out);
     return true;
 }

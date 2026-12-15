@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Writes ap_recv_vectors.h for ap_recv_test.c with the openssl command line: the Apple-Response the
-test receiver must send, a wrapped session key with its IV, and encrypted ALAC-like payloads.
+test receiver must send, a wrapped session key with its IV (and both in clear, for the test's own
+encryption of ALAC packets), and encrypted ALAC-like payloads.
 Usage: ap_recv_vectors.py KEY.pem OUT.h WORKDIR"""
 import base64
 import os
@@ -42,6 +43,8 @@ def main(key, out, work):
         f'static const char apv_resp[] = "{base64.b64encode(sig).decode().rstrip("=")}";',
         f'static const char apv_key[] = "{base64.b64encode(wrapped).decode()}";',
         f'static const char apv_iv[] = "{base64.b64encode(AES_IV).decode()}";',
+        f"static const uint8_t apv_aes_key[16] = {carr(AES_KEY)};",
+        f"static const uint8_t apv_aes_iv[16] = {carr(AES_IV)};",
         f"static const uint8_t apv_good[32] = {carr(run(enc, good, work))};",
         f"static const uint8_t apv_bad[32] = {carr(run(enc, bad, work))};",
     ]

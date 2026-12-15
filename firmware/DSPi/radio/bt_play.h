@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "play_pi.h"
 #include "sbc_dec.h"
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
@@ -20,7 +21,7 @@
 #define BT_PLAY_FADE      64u    // fade length at an underrun and at each resume, samples
 #define BT_PLAY_DEPTH_MS  200u   // playout depth ceiling (lateness absorbed); smaller rings use what they hold
 #define BT_PLAY_TOP_ROOM  2u     // frames of ring kept free above the level a trim leaves
-#define BT_PLAY_TRIM_MAX  300    // ppm either way
+#define BT_PLAY_TRIM_MAX  PLAY_PI_TRIM_MAX   // ppm either way
 #define BT_PLAY_LOST_UNSURE 0x8000u   // bt_play_lost(): the count may be wrong (alone: unknown)
 
 #ifdef DSPI_BT_AAC

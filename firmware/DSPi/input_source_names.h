@@ -20,19 +20,20 @@
 // Fixed flash geometry: one spare entry beyond today's sources.
 #define INPUT_SOURCE_NAME_SLOTS  8
 
-_Static_assert(INPUT_SOURCE_LAST < INPUT_SOURCE_NAME_SLOTS,
-               "input source name table must cover every source");
+// AirPlay (8) has no entry until the table grows (wifi_bluetooth/implementation_plan.md D3): unnameable.
+_Static_assert(INPUT_SOURCE_BLUETOOTH < INPUT_SOURCE_NAME_SLOTS,
+               "input source name table must cover every source but AirPlay");
 _Static_assert(NOTIFY_INPUT_SOURCE_NAME_LEN == INPUT_SOURCE_NAME_LEN &&
                DEVICE_NAME_LEN == INPUT_SOURCE_NAME_LEN,
                "the notify events carry a whole name entry");
 
 // Stage a SET from vendor dispatch (any context).  A leading NUL clears the
-// name.  False for an invalid source.
+// name.  False for an invalid source or one with no entry.
 bool input_source_name_stage(uint8_t src, const uint8_t *data, uint16_t len,
                              ParamSource tag);
 
 // Copy the live name (a staged one if unapplied) into out.  All zeros when
-// unnamed.  False for an invalid source.
+// unnamed.  False for an invalid source or one with no entry.
 bool input_source_name_get(uint8_t src, char out[INPUT_SOURCE_NAME_LEN]);
 
 // Board name equivalents of the two above.

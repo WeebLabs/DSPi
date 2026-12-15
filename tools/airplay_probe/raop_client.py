@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Mac-side RAOP (AirPlay 1) sender for the DSPi receiver, stages 4 and 5 (airplay_plan.md).
+"""Mac-side RAOP (AirPlay 1) sender for the DSPi receiver, stages 4 to 9 (airplay_plan.md).
 
 Plays the part of an iPhone: OPTIONS with an Apple-Challenge (the signature is checked against the
 public key in the committed PEM), ANNOUNCE with an OAEP-wrapped AES key, SETUP, RECORD, then
---seconds of encrypted ALAC-sized RTP at 125 packets/s, FLUSH, TEARDOWN and a reconnect. The sent
-counts are compared with RADIO.AIRPLAY_STATUS read over USB.
+--seconds of encrypted ALAC (a stereo test tone, raop_alac.py) at 44100/352 packets/s, FLUSH, TEARDOWN
+and a reconnect. The sent counts are compared with RADIO.AIRPLAY_STATUS read over USB. With AirPlay the
+selected input the tone plays: --tone and --level set it, --escape sends uncompressed frames,
+--volume the sender volume (dB, -144 mute), --pause S a FLUSH mid-stream and a resume S seconds later.
 
 --iphone adds what a real iPhone does around the audio: bursts of three packets every 24 ms, sync
 packets in its format, DMAP and progress SET_PARAMETERs, volume changes and large mDNS queries.
@@ -34,11 +36,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "airplay_key"))
 import gen_key_header as gk  # noqa: E402
+sys.path.insert(0, str(HERE))
+import raop_alac  # noqa: E402
 
 KEY = ROOT / "firmware" / "DSPi" / "radio" / "airplay_key.pem"
 FRAMES = 352
 RATE = 44100 / FRAMES      # packets per second: pacing at 125 makes the sender 2268 ppm slow
-SIZES = (44, 1424)          # RTP datagram bytes (12-byte header included)
 SSRC = 0x5A5A1234
 SENDER_LATENCY = 77175      # the sync packets' RTP-minus-latency gap seen from an iPhone (88200 - 11025)
 LEAD_FRAMES = 1984          # an iPhone's audio runs about 45 ms ahead of its sync "now"
@@ -111,24 +114,24 @@ def verify_response(n, e, resp_b64, challenge, ip, mac):
     return em == b"\x00\x01" + b"\xff" * (256 - 3 - len(msg)) + b"\x00" + msg
 
 
-def make_payloads(key, iv, count=64, seed=20261204):
-    """count ALAC-sized payloads: whole 16-byte blocks AES-CBC encrypted (IV restarts per packet),
-    the trailing partial block left plain, as an iPhone sends them."""
-    rng = random.Random(seed)
+def make_payloads(key, iv, hz, level_db, escape):
+    """A cycle of ALAC packets of the test tone, in order (payload i plays at RTP time ts0 + 352 i): whole
+    16-byte blocks AES-CBC encrypted (IV restarts per packet), the trailing partial block left plain."""
+    used, pcm = raop_alac.tone(hz, level_db)
     out = []
     with tempfile.TemporaryDirectory() as tmp:
         src = os.path.join(tmp, "p.bin")
-        for i in range(count):
-            size = SIZES[0] + (SIZES[1] - SIZES[0]) * i // (count - 1)
-            plen = size - 12
-            pt = bytes([0x20, 0x00, 0x12]) + bytes(rng.getrandbits(8) for _ in range(plen - 3))
-            whole = plen // 16 * 16
+        for left, right in pcm:
+            pt = raop_alac.encode(left, right, escape)
+            whole = len(pt) // 16 * 16
             with open(src, "wb") as f:
                 f.write(pt[:whole])
             ct = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-e", "-nopad", "-K", key.hex(), "-iv", iv.hex(),
                                  "-in", src], check=True, capture_output=True).stdout
             out.append(ct + pt[whole:])
-    rng.shuffle(out)
+    sizes = sorted(len(p) for p in out)
+    print(f"audio      {used:.1f} Hz tone at {level_db:g} dBFS, {'escape' if escape else 'compressed'} ALAC, "
+          f"{sizes[0]} to {sizes[-1]} B a packet")
     return out
 
 
@@ -144,7 +147,7 @@ class Client:
         self.a = a
         self.n, self.e = gk.load(str(KEY))[:2]
         self.aes_key, self.iv = os.urandom(16), os.urandom(16)
-        self.payloads = make_payloads(self.aes_key, self.iv)
+        self.payloads = make_payloads(self.aes_key, self.iv, a.tone, a.level, a.escape)
         self.ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.ctl.bind(("", 0))
         self.tim = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -158,6 +161,7 @@ class Client:
         self.inj = dict(lost=0, reordered=0, dups=0, stalled=0, rs_req=0, rs_pkts=0, rs_sent=0, rs_unknown=0,
                         syncs=0, rtsp=0, mdns=0)
         self.delay = []             # per packet: ms it was held back on purpose (None lost for good)
+        self.pkt_base = 0           # packets of the tone sent before this stream
         self.stop = threading.Event()
 
     def connect(self):
@@ -195,8 +199,13 @@ class Client:
               f"{h.get('audio-latency')}; connect {(time.monotonic() - t0) * 1000:.0f} ms client side")
         if st != 200:
             raise RaopError(f"RECORD: {st}")
-        st, _h, _b, _t = r.request("SET_PARAMETER", uri, {"Content-Type": "text/parameters"}, b"volume: -20.000000\r\n")
         self.rtsp, self.uri = r, uri
+        self.set_volume(self.a.volume)
+
+    def set_volume(self, db):
+        st, *_ = self.rtsp.request("SET_PARAMETER", self.uri, {"Content-Type": "text/parameters"},
+                                   f"volume: {db:.6f}\r\n".encode())
+        print(f"volume     {db:g} dB: {st}")
 
     def _send_sync(self, ts, first):
         # 0x90 (extension bit) on the first sync after RECORD or FLUSH, as an iPhone sends it.
@@ -306,7 +315,7 @@ class Client:
         order = sorted(range(n), key=lambda i: (when[i], i))
         return when, lost, dup, order
 
-    def stream(self, seconds):
+    def stream(self, seconds, first=True):
         n = int(seconds * RATE)
         when, lost, dup, order = self._plan(n)
         seq0, ts0 = self.seq, self.ts
@@ -327,8 +336,8 @@ class Client:
             while (d := due - time.monotonic()) > 0:
                 time.sleep(min(d, 0.002))
             seq, ts = (seq0 + i) & 0xFFFF, (ts0 + i * FRAMES) & 0xFFFFFFFF
-            body = self.payloads[i % len(self.payloads)]
-            pkt = struct.pack(">BBHII", 0x80, 0xE0 if i == 0 else 0x60, seq, ts, SSRC) + body
+            body = self.payloads[(self.pkt_base + i) % len(self.payloads)]   # the tone runs on across a pause
+            pkt = struct.pack(">BBHII", 0x80, 0xE0 if i == 0 and first else 0x60, seq, ts, SSRC) + body
             with self.lock:
                 self.history[seq] = pkt
                 self.history.pop((seq - 1024) & 0xFFFF, None)
@@ -349,6 +358,7 @@ class Client:
                 self.rtsp.request("OPTIONS")
                 next_ka += self.a.keepalive
         self.seq, self.ts = (seq0 + n) & 0xFFFF, (ts0 + n * FRAMES) & 0xFFFFFFFF
+        self.pkt_base += n
         took = time.monotonic() - t0
         time.sleep(0.4)   # late resend requests still answered
         self.stop.set()
@@ -378,6 +388,14 @@ class Client:
                 if ms is None or ms > depth:
                     late[k] += 1
         return missed, late
+
+    def pause(self, seconds, resume_s):
+        """A pause as an iPhone makes one: FLUSH up to the next packet, silence, then the stream resumes
+        where it stopped (a new RTP marker and a first sync)."""
+        st, *_ = self.rtsp.request("FLUSH", self.uri, {"RTP-Info": f"seq={self.seq};rtptime={self.ts}"})
+        print(f"pause      FLUSH {st}, resuming in {seconds:g} s")
+        time.sleep(seconds)
+        self.stream(resume_s)
 
     def finish(self, reconnect_s):
         st, *_ = self.rtsp.request("FLUSH", self.uri, {"RTP-Info": f"seq={self.seq};rtptime={self.ts}"})
@@ -412,6 +430,12 @@ def main(argv=None):
     ap.add_argument("--once", action="store_true", help="no reconnect: FLUSH and TEARDOWN after the stream")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--quiet", action="store_true", help="with --iphone: no RTSP or mDNS traffic during the audio")
+    ap.add_argument("--tone", type=float, default=1000.0, metavar="HZ", help="test tone (rounded to repeat every 64 packets)")
+    ap.add_argument("--level", type=float, default=-20.0, metavar="DBFS")
+    ap.add_argument("--escape", action="store_true", help="uncompressed (escape) ALAC frames")
+    ap.add_argument("--volume", type=float, default=-20.0, metavar="DB", help="sender volume: -30 to 0, -144 mute")
+    ap.add_argument("--pause", type=float, default=0.0, metavar="S", help="FLUSH after the stream, resume S s later")
+    ap.add_argument("--resume-seconds", type=float, default=5.0)
     a = ap.parse_args(argv)
     dev = rs = None
     if not a.no_usb:
@@ -428,6 +452,8 @@ def main(argv=None):
             print("-- poll peaks across the connect (RSA sign and unwrap)")
             rs.cmd_poll_peaks(dev, True)
         c.stream(a.seconds)
+        if a.pause:
+            c.pause(a.pause, a.resume_seconds)
         if dev and a.peaks:
             print("-- poll peaks across the stream")
             rs.cmd_poll_peaks(dev, True)

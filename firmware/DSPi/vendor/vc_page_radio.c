@@ -10,7 +10,7 @@
 #include "audio_input.h"
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
-_Static_assert(AIRPLAY_STATUS_LEN == 92u, "RADIO.AIRPLAY_STATUS length");
+_Static_assert(AIRPLAY_STATUS_LEN == 156u, "RADIO.AIRPLAY_STATUS length");
 #endif
 #include "hardware/timer.h"
 
@@ -389,6 +389,12 @@ static VcResult radio_airplay_config_get(VcCtx *c) {
 static VcResult radio_airplay_config_set(VcCtx *c) {
     RADIO_SET_NEEDS_RADIO();
     if (c->in[0] > 1) return VC_ERR_VALUE;
+#ifdef DSPI_AIRPLAY_INPUT
+    // As Bluetooth's: the input leaves AirPlay before the receiver goes off.
+    if (!c->in[0] && (active_input_source == INPUT_SOURCE_AIRPLAY ||
+                      (input_source_change_pending && pending_input_source == INPUT_SOURCE_AIRPLAY)))
+        return VC_ERR_STATE;
+#endif
     return (VcResult)wireless_airplay_set(c->in[0] != 0);
 }
 

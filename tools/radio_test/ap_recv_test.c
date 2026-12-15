@@ -1,6 +1,7 @@
 /*
- * ap_recv_test.c: the AirPlay receiver core (ap_recv.c) over the real net_tcp.c and net_ip.c, one
- * RTSP client simulated by hand: sessions, malformed input, link loss, the jitter ring, and fuzz loops.
+ * ap_recv_test.c: the AirPlay receiver core (ap_recv.c) and its playout (ap_play.c, alac_dec.c) over the
+ * real net_tcp.c and net_ip.c, one RTSP client simulated by hand: sessions, malformed input, link loss, the
+ * jitter ring, real encrypted ALAC played against a simulated output clock, and fuzz loops.
  *   ap_recv_test [fuzz conversations]   (default 3,000)
  *   ap_recv_test --replay FILE CAP LAT_MS   (arrivals "A us seq ts len" from a capture: the counters)
  */
@@ -8,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ap_aes.h"
+#include "ap_play.h"
 #include "ap_recv.h"
 #include "fake_radio.h"
 #include "net_ip.h"
@@ -23,6 +26,16 @@ static RadioSvc S;
 static NetIf N;
 static NetTcp T;
 static ApRecv A;
+static ApPlay P;
+static int vol_calls;
+static void out_tick(uint32_t dt_us);
+static void out_reset(void);
+static uint32_t out_last;
+static int16_t vol_cdb;
+void ap_recv_volume(int16_t cdb) {
+    vol_calls++;
+    vol_cdb = cdb;
+}
 
 static const uint8_t MAC[6] = { 0x2C, 0xCF, 0x67, 0x9F, 0xA7, 0xE8 };
 static const uint8_t PEER[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
@@ -35,11 +48,10 @@ static int kicks;
 // ap_recv_source_busy() as airplay.c answers it: true while A2DP streams.
 static bool bt_streaming;
 bool ap_recv_source_busy(void) { return bt_streaming; }
-// The shared region: RSA scratch, then the ring. RP2040 gets 4,064 B, RP2350 20,448 B.
-#define U_RP2040 8176u   // ring bytes on target (radio arena 16,384 B, ApLease 4,112 B)
-#define U_RP2350 20464u
+// The shared region: RSA scratch, then the ring, as airplay.c leaves it past the lease and the playout.
+#define U_RP2350 28584u   // 32,768 B less the lease (the playout has its own block)
 static _Alignas(8) uint8_t ubuf[U_RP2350];
-static uint16_t ucap = U_RP2040;
+static uint16_t ucap = U_RP2350;
 static uint16_t lat_ms;
 typedef struct { uint16_t first, n; uint32_t at; } RsReq;
 static RsReq rsq[4096];
@@ -97,10 +109,15 @@ static void setup(void) {
     A.u = ubuf;
     A.u_cap = ucap;
     A.lat_ms = lat_ms;
+    A.play = &P;
     memset(ubuf, 0xA5, sizeof ubuf);
+    memset(&P, 0x5A, sizeof P);
     rsq_n = bad_ctl = 0;
+    vol_calls = 0;
     ap_recv_start(&A);
     set_now(1000);
+    ap_play_init(&P, now_us);
+    out_reset();
 }
 
 static bool parse(void) {
@@ -215,13 +232,17 @@ static void next_check(const char *where) {
     if (!ap_recv_timed(&A)) return;
     uint32_t nx = ap_recv_next_us(&A, now_us);
     CHECK(ap_recv_due(&A, now_us) == (nx == now_us), "%s: next is now exactly when due", where);
+    // Playing, the playout's pulls drive consumption: the receiver's own timers are resends and the idle end.
     CHECK(nx == now_us || ((int32_t)(nx - now_us) > 0 && !ap_recv_due(&A, nx - 1u) &&
-                           (ap_recv_due(&A, nx) || !A.st.playing)),
+                           (ap_recv_due(&A, nx) || nx == now_us + 30000u)),
           "%s: not due before next, due at it (or no timer)", where);
 }
 
-// Runs the background job and TCP until both are quiet.
+// Runs the background job and TCP until both are quiet, the outputs pulling up to now (a gap past 50 ms is
+// the outputs stopped).
 static void pump(void) {
+    if (now_us - out_last > 50000u) out_last = now_us;
+    for (; now_us - out_last >= 500u; out_last += 500u) out_tick(500);
     for (int i = 0; i < 20000; i++) {
         bool any = false;
         CHECK(!ap_recv_due(&A, now_us) || ap_recv_timed(&A), "pump: due implies timed");
@@ -308,12 +329,13 @@ static bool req(const char *s) {
 
 static char sdp[2048];
 static char announce[4096];
+static const char *fmtp = "a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n";   // the line every sender sends
 static void make_announce(int cseq, const char *key, const char *iv) {
     snprintf(sdp, sizeof sdp,
              "v=0\r\no=AirTunes 14232744959281153091 0 IN IP4 192.168.1.29\r\ns=AirTunes\r\ni=Test iPhone\r\n"
              "c=IN IP4 192.168.1.29\r\nt=0 0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 AppleLossless\r\n"
-             "a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\na=rsaaeskey:%s\r\na=aesiv:%s\r\n"
-             "a=min-latency:11025\r\na=max-latency:88200\r\n", key, iv);
+             "%sa=rsaaeskey:%s\r\na=aesiv:%s\r\n"
+             "a=min-latency:11025\r\na=max-latency:88200\r\n", fmtp, key, iv);
     snprintf(announce, sizeof announce,
              "ANNOUNCE rtsp://192.168.1.32/14232744959281153091 RTSP/1.0\r\nContent-Length: %zu\r\n"
              "Content-Type: application/sdp\r\nCSeq: %d\r\nDACP-ID: 53C461C6D28C8281\r\nActive-Remote: 844203502\r\n"
@@ -578,10 +600,12 @@ static void test_busy(void) {
     CHECK(req(simple("OPTIONS", cs++, "")) && has("200 OK") && ap_recv_playing(&A), "playing: keepalive OPTIONS answered");
     snprintf(announce, sizeof announce, "%s", simple("SET_PARAMETER", cs++, "Content-Length: 20\r\nContent-Type: text/parameters\r\n"));
     strcat(announce, "volume: -12.000000\r\n");
-    CHECK(req(announce) && has("200 OK") && A.info.volume_cdb == -1200, "playing: volume answered");
+    CHECK(req(announce) && has("200 OK") && A.info.volume_cdb == -1200 && vol_calls == 1 && vol_cdb == -1200,
+          "playing: volume answered and handed on (%d calls)", vol_calls);
     bt_streaming = false;
     CHECK(req(simple("FLUSH", cs++, "RTP-Info: seq=41;rtptime=14080\r\n")) && has("200 OK") && !ap_recv_playing(&A),
           "FLUSH: not playing (a pause)");
+    CHECK(ap_play_locked(&P, &A) && P.state == AP_PL_RUN, "paused: the playout stays locked, playing silence (%u)", P.state);
     t = now_us;
     for (int i = 0; i < 10; i++) {
         set_now(t + (uint32_t)i * 7982u);   // 352 frames at 44.1 kHz
@@ -595,6 +619,7 @@ static void test_busy(void) {
     CHECK(req(simple("TEARDOWN", cs++, "")) && has("Connection: close"), "TEARDOWN");
     pump();
     CHECK(A.info.state == AP_ST_IDLE && !ap_recv_playing(&A) && !ap_recv_timed(&A), "after TEARDOWN: idle, no timers");
+    CHECK(!ap_play_locked(&P, &A) && P.state == AP_PL_IDLE, "after TEARDOWN: the playout unlocked");
     CHECK(A.refused == 3, "refusals kept across the session (%u)", A.refused);
     ap_recv_clear(&A);
     CHECK(A.refused == 0, "clear zeroes the refusals");
@@ -629,14 +654,204 @@ static void udp_raw(uint16_t dport, const uint8_t *d, uint16_t n) {
     deliver(f, t_udp(f, MAC, PEER, PEER_IP, IP, 53000, dport, n));
 }
 
-static uint16_t pkt(uint8_t *d, uint16_t seq, uint32_t ts, uint16_t plen) {
+// ---- real ALAC packets, encrypted as a sender does (AES-128-CBC over whole blocks, IV fresh each packet) ----
+
+static uint8_t sbox[256];
+static uint8_t rotl8(uint8_t x, unsigned k) { return (uint8_t)(x << k | x >> (8 - k)); }
+static uint8_t xt(uint8_t x) { return (uint8_t)(x << 1 ^ (x & 0x80 ? 0x1B : 0)); }
+static void sbox_init(void) {
+    uint8_t p = 1, q = 1;
+    do {
+        p = (uint8_t)(p ^ (uint8_t)(p << 1) ^ (p & 0x80 ? 0x1B : 0));
+        q ^= (uint8_t)(q << 1);
+        q ^= (uint8_t)(q << 2);
+        q ^= (uint8_t)(q << 4);
+        if (q & 0x80) q ^= 0x09;
+        sbox[p] = (uint8_t)(q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63);
+    } while (p != 1);
+    sbox[0] = 0x63;
+}
+static uint8_t rk[176];
+static void aes_key(const uint8_t k[16]) {
+    memcpy(rk, k, 16);
+    uint8_t rc = 1;
+    for (unsigned i = 16; i < 176; i += 4) {
+        uint8_t t[4] = { rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1] };
+        if (i % 16 == 0) {
+            uint8_t u = t[0];
+            t[0] = (uint8_t)(sbox[t[1]] ^ rc);
+            t[1] = sbox[t[2]];
+            t[2] = sbox[t[3]];
+            t[3] = sbox[u];
+            rc = xt(rc);
+        }
+        for (unsigned j = 0; j < 4; j++) rk[i + j] = (uint8_t)(rk[i - 16 + j] ^ t[j]);
+    }
+}
+static void aes_enc(uint8_t b[16]) {
+    for (unsigned j = 0; j < 16; j++) b[j] ^= rk[j];
+    for (unsigned r = 1; r <= 10; r++) {
+        uint8_t t[16];
+        for (unsigned j = 0; j < 16; j++) t[j] = sbox[b[(j + 4 * (j % 4)) % 16]];   // SubBytes, ShiftRows
+        for (unsigned c = 0; c < 4 && r < 10; c++) {
+            uint8_t *x = t + 4 * c, a0 = x[0], a1 = x[1], a2 = x[2], a3 = x[3], e = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
+            x[0] ^= (uint8_t)(e ^ xt((uint8_t)(a0 ^ a1)));
+            x[1] ^= (uint8_t)(e ^ xt((uint8_t)(a1 ^ a2)));
+            x[2] ^= (uint8_t)(e ^ xt((uint8_t)(a2 ^ a3)));
+            x[3] ^= (uint8_t)(e ^ xt((uint8_t)(a3 ^ a0)));
+        }
+        for (unsigned j = 0; j < 16; j++) b[j] = (uint8_t)(t[j] ^ rk[16 * r + j]);
+    }
+}
+static void cbc_enc(uint8_t *d, uint32_t n) {
+    uint8_t iv[16];
+    memcpy(iv, apv_aes_iv, 16);
+    for (uint32_t k = 0; k + 16 <= n; k += 16) {
+        for (unsigned j = 0; j < 16; j++) d[k + j] ^= iv[j];
+        aes_enc(d + k);
+        memcpy(iv, d + k, 16);
+    }
+}
+
+// The test signal: a function of RTP time alone, noise whose amplitude (and so the packet size, about
+// 700 to 1,100 B) steps from packet to packet.
+static uint32_t sig_ts0;
+static bool sig_full;       // full-scale noise: every packet an escape frame
+static uint16_t pkt_pad;    // packets padded with zeros to this length (ALAC ignores bytes past its end)
+static int16_t sig(uint32_t ts, unsigned ch) {
+    uint32_t i = (ts - sig_ts0) / AP_FRAMES, h = (ts * 2654435761u) ^ (ch ? 0x9E3779B9u : 0u);
+    h ^= h >> 15;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    if (sig_full) return (int16_t)h;
+    int32_t amp = 48 << (i * 7u % 5u);
+    return (int16_t)((int32_t)(h % (uint32_t)(2 * amp + 1)) - amp);
+}
+
+typedef struct { uint8_t *b; uint32_t pos; } BitW;
+static void wb(BitW *w, uint32_t v, unsigned n) {
+    for (unsigned i = n; i--;) {
+        if ((v >> i) & 1u) w->b[w->pos >> 3] |= (uint8_t)(0x80u >> (w->pos & 7u));
+        w->pos++;
+    }
+}
+static void golomb_w(BitW *w, uint32_t n, unsigned k, unsigned esc) {
+    uint32_t m = (1u << k) - 1u, q = k == 1 ? n : n / m, r = k == 1 ? 0 : n % m;
+    if (q >= 9u) {
+        wb(w, 0x1FFu, 9);
+        wb(w, n, esc);
+        return;
+    }
+    wb(w, (1u << q) - 1u, q);
+    wb(w, 0, 1);
+    if (k == 1) return;
+    if (r == 0) wb(w, 0, k - 1);
+    else wb(w, r + 1u, k);
+}
+// Residuals of an order-0 predictor are the samples: the adaptive Rice coder alone (alac_test.c has the rest).
+static void rice_w(BitW *w, const int32_t *x, unsigned n) {
+    uint32_t mb = 10, pb = 40, kb = 14, zmode = 0;
+    for (unsigned i = 0; i < n;) {
+        uint32_t f = x[i] >= 0 ? 2u * (uint32_t)x[i] : 2u * (uint32_t)(-(x[i] + 1)) + 1u;
+        uint32_t k = 31u - (uint32_t)__builtin_clz((mb >> 9) + 3u);
+        if (k > kb) k = kb;
+        golomb_w(w, f - zmode, k, 17);   // after a zero run the next value is sent less one
+        i++;
+        mb = pb * f + mb - ((pb * mb) >> 9);
+        if (f - zmode > 0xFFFFu) mb = 0xFFFFu;
+        zmode = 0;
+        if ((mb << 2) < 512u && i < n) {
+            zmode = 1;
+            k = (uint32_t)__builtin_clz(mb) - 24u + ((mb + 16u) >> 6);
+            uint32_t z = 0;
+            while (i + z < n && x[i + z] == 0 && z < 60000u) z++;
+            golomb_w(w, z, k, 16);
+            i += z;
+            mb = 0;
+        }
+    }
+}
+// One stereo packet of AP_FRAMES frames at RTP time ts (fmtp 352 0 16 40 10 14 2): its length.
+static uint16_t alac_pkt(uint8_t *b, uint32_t ts) {
+    static int32_t x[2][AP_FRAMES];
+    for (unsigned i = 0; i < AP_FRAMES; i++)
+        for (unsigned c = 0; c < 2; c++) x[c][i] = sig(ts + i, c);
+    memset(b, 0, 1500);
+    BitW w = { b, 0 };
+    wb(&w, 1, 3);   // CPE
+    wb(&w, 0, 4 + 12 + 4);
+    wb(&w, 0, 16);   // mixbits, mixres: left and right as they are
+    for (unsigned c = 0; c < 2; c++) {
+        wb(&w, 9, 8);        // mode 0, denominator shift 9
+        wb(&w, 4u << 5, 8);  // pb factor 4, order 0
+    }
+    for (unsigned c = 0; c < 2; c++) rice_w(&w, x[c], AP_FRAMES);
+    wb(&w, 7, 3);
+    if ((w.pos + 7) / 8 > 8u + 4u * AP_FRAMES) {   // larger than raw: an escape frame
+        memset(b, 0, 1500);
+        w.pos = 0;
+        wb(&w, 1, 3);
+        wb(&w, 0, 4 + 12);
+        wb(&w, 1, 4);
+        for (unsigned i = 0; i < AP_FRAMES; i++)
+            for (unsigned c = 0; c < 2; c++) wb(&w, (uint32_t)x[c][i] & 0xFFFFu, 16);
+        wb(&w, 7, 3);
+    }
+    return (uint16_t)((w.pos + 7) / 8);
+}
+
+static uint16_t pkt(uint8_t *d, uint16_t seq, uint32_t ts) {
     d[0] = 0x80;
     d[1] = 0x60;
     t_put16(d + 2, seq);
     t_put32(d + 4, ts);
     t_put32(d + 8, 0x12345678u);
-    for (uint16_t i = 0; i < plen; i++) d[12 + i] = i < 32 ? apv_good[i] : (uint8_t)i;
-    return (uint16_t)(12 + plen);
+    uint16_t n = alac_pkt(d + 12, ts);
+    if (n < pkt_pad) {
+        memset(d + 12 + n, 0, (size_t)(pkt_pad - n));
+        n = pkt_pad;
+    }
+    cbc_enc(d + 12, n);
+    return (uint16_t)(12 + n);
+}
+
+// The encryption round-trips through the receiver's decryptor and the packet through the decoder.
+static void test_alac_packets(void) {
+    sbox_init();
+    aes_key(apv_aes_key);
+    ApAes128 k;
+    ap_aes128_dec_key(&k, apv_aes_key);
+    static uint8_t a[1600], b[1600];
+    static int32_t u[AP_FRAMES], v[AP_FRAMES];
+    unsigned bad = 0, lo = 0xFFFF, hi = 0;
+    sig_ts0 = 777;
+    for (uint32_t i = 0; i < 40; i++) {
+        uint32_t ts = sig_ts0 + i * AP_FRAMES;
+        uint16_t n = alac_pkt(a, ts);
+        if (n < lo) lo = n;
+        if (n > hi) hi = n;
+        memcpy(b, a, n);
+        cbc_enc(b, n);
+        uint8_t iv[16];
+        memcpy(iv, apv_aes_iv, 16);
+        ap_aes128_cbc_dec(&k, iv, b, n / 16u);
+        bad += memcmp(a, b, n) != 0;
+        memset(b + n, 0, ALAC_PAD);
+        AlacConfig c = { AP_FRAMES, 16, 40, 10, 14, 2 };
+        AlacDec d;
+        int r = alac_dec_init(&d, &c, u, v);
+        r = r ? r : alac_dec_begin(&d, b, n);
+        if (!r)
+            do r = alac_dec_step(&d);
+            while (r > 0);
+        int16_t o[AP_FRAMES][2];
+        if (r == 0) alac_dec_output(&d, o, AP_FRAMES);
+        for (unsigned j = 0; r == 0 && j < AP_FRAMES; j++)
+            if (o[j][0] != sig(ts + j, 0) || o[j][1] != sig(ts + j, 1)) r = -9;
+        bad += r != 0;
+    }
+    CHECK(bad == 0, "test packets: encryption round-trips and ALAC decodes bit-exact (%u bad)", bad);
+    printf("test ALAC packets: %u to %u B\n", lo, hi);
 }
 
 #define NP_MAX 10000
@@ -658,11 +873,14 @@ static struct {
     uint32_t garbage;       // fuzz: odds in 1000 of a junk control datagram each tick
     uint32_t age_at;        // at this time the stream is aged as if 71.6 min (start) and 31 min (clock) had passed
     bool aged_ok;           // 2 s after age_at: still locked, clock reference moved
+    uint32_t blackout_at;   // a flash write: the main loop stops this long from here, 0 none
+    uint32_t blackout_us;
+    uint32_t stale_skip;    // slot 0's skip count moved by this before the lock (airplay.c reports it once)
+    uint32_t skip_at, skip_n;   // from skip_at the outputs play skip_n frames dry
 } sc;
 static int order[NP_MAX];
 static struct { uint16_t seq; uint32_t at; } pend[8192];
 static int pend_n;
-static uint16_t plen_of(int i) { return (uint16_t)(700 + (i * 97) % 300); }
 static uint32_t pkt_us(int i) { return (uint32_t)((uint64_t)(uint32_t)i * 352u * 1000000u / 44100u); }
 static uint32_t S5(unsigned i) { return A.sess.n[i]; }
 
@@ -674,7 +892,69 @@ static void sc_reset(int n, uint32_t tail_us) {
     sc.tail_us = tail_us;
     sc.rate = 1.0;
     sc.sync = true;
+    sig_ts0 = sc.ts0;
     for (int i = 0; i < n; i++) sc.arr[i] = pkt_us(i);
+}
+
+// The outputs as airplay.c drives them: the lock handshake (hold, then resync), pulls at 44.1 kHz trimmed
+// by the playout's own ppm, and every frame checked against the signal at its RTP time. A frame may be
+// the signal, the signal faded (same sign, no larger) or silence; anything else is wrong audio or time.
+#define COVER_US 4000u
+static struct {
+    bool locked;
+    double acc;
+    uint32_t frames, exact, faded, wrong, locks;
+    int32_t err_worst;   // |timing error| of the closed windows after the first two, us
+    uint32_t skip_n, skip;   // dry frames still to play; skipped frames owed to the next pull
+    bool skip_go;
+} ov;
+static void out_reset(void) {
+    memset(&ov, 0, sizeof ov);
+    ov.skip_n = sc.skip_n;
+    out_last = now_us;
+}
+static void out_tick(uint32_t dt_us) {
+    bool lk = ap_play_locked(&P, &A);
+    if (lk && !ov.locked) {
+        ap_play_hold(&P);
+        ap_play_resync(&P);
+        ov.locks++;
+        ov.acc = 0;
+        ov.skip += sc.stale_skip;
+    }
+    ov.locked = lk;
+    if (lk) {
+        ov.acc += (double)dt_us * 44100e-6 * (1.0 + (double)P.ppm * 1e-6);
+        uint32_t n = (uint32_t)ov.acc;
+        ov.acc -= n;
+        if (ov.skip_n && ov.skip_go) {
+            uint32_t s = n < ov.skip_n ? n : ov.skip_n;
+            n -= s;
+            ov.skip_n -= s;
+            ov.skip += s;
+        }
+        while (n) {
+            uint32_t k = n > 192u ? 192u : n, r0 = P.rts;
+            int16_t o[192][2];
+            ap_play_pull(&P, &A, o, k, now_us, COVER_US);
+            ap_play_skipped(&P, ov.skip);   // the outputs' dry spell before these frames, seen after the write
+            ov.skip = 0;
+            for (uint32_t i = 0; i < k; i++)
+                for (unsigned c = 0; c < 2; c++) {
+                    int32_t e = sig(r0 + i, c), g = o[i][c];
+                    if (!g) continue;
+                    if (g == e) ov.exact++;
+                    else if ((g > 0) == (e > 0) && (g > 0 ? g < e : g > e)) ov.faded++;
+                    else ov.wrong++;
+                }
+            ov.frames += k;
+            n -= k;
+        }
+    }
+    if (ap_play_tick(&P, now_us) && P.st.windows > 2) {
+        int32_t e = P.st.err_us < 0 ? -P.st.err_us : P.st.err_us;
+        if (e > ov.err_worst) ov.err_worst = e;
+    }
 }
 
 static int cmp_arr(const void *x, const void *y) {
@@ -685,7 +965,7 @@ static int cmp_arr(const void *x, const void *y) {
 
 static void send_audio(int i) {
     static uint8_t d[1600];
-    udp_raw(AP_PORT_AUDIO, d, pkt(d, (uint16_t)(sc.seq0 + i), sc.ts0 + 352u * (uint32_t)i, plen_of(i)));
+    udp_raw(AP_PORT_AUDIO, d, pkt(d, (uint16_t)(sc.seq0 + i), sc.ts0 + 352u * (uint32_t)i));
 }
 
 static void send_resent(int i) {
@@ -693,7 +973,7 @@ static void send_resent(int i) {
     d[0] = 0x80;
     d[1] = 0xD6;
     t_put16(d + 2, 1);
-    udp_raw(AP_PORT_CONTROL, d, (uint16_t)(4 + pkt(d + 4, (uint16_t)(sc.seq0 + i), sc.ts0 + 352u * (uint32_t)i, plen_of(i))));
+    udp_raw(AP_PORT_CONTROL, d, (uint16_t)(4 + pkt(d + 4, (uint16_t)(sc.seq0 + i), sc.ts0 + 352u * (uint32_t)i)));
 }
 
 static void send_sync(bool first, uint32_t t) {
@@ -729,6 +1009,7 @@ static void stream_run(void) {
     uint32_t next_sync = 0;
     bool first_sync = true, flushed = false, chal = false;
     pend_n = 0;
+    out_reset();
     for (uint32_t t = 0; t <= last + sc.tail_us; t += 500) {
         set_now(t0 + t);
         while (k < sc.n && sc.arr[order[k]] <= t) {
@@ -776,6 +1057,15 @@ static void stream_run(void) {
             }
         }
         while (poll()) take();
+        if (sc.blackout_at && t >= sc.blackout_at && t < sc.blackout_at + sc.blackout_us) {
+            if (t == sc.blackout_at) ap_play_hold(&P);   // airplay_flash_restart(); outputs and job stop
+            ov.locked = false;                            // the lock handshake runs again after it
+            continue;
+        }
+        for (int g = 0; g < 64 && ap_recv_busy(&A); g++) ap_recv_step(&A, now_us + 100);
+        if (sc.skip_n && t >= sc.skip_at) ov.skip_go = true;
+        out_tick(500);
+        out_last = now_us;
         for (int g = 0; g < 64 && ap_recv_busy(&A); g++) ap_recv_step(&A, now_us + 100);
         next_check("stream");
         while (poll()) take();
@@ -787,6 +1077,21 @@ static void stream_run(void) {
             }
         check_ring("stream");
     }
+}
+
+// The playout's invariants after a stream: no wrong sample, nothing refused or run dry, every packet played
+// heard whole (fades aside), and the resyncs expected (-1 any).
+static void ov_check(const char *what, int resyncs) {
+    CHECK(ov.wrong == 0 && P.st.bad == 0 && P.st.dry == 0, "%s: %u wrong samples, %u refused, %u dry", what, ov.wrong,
+          P.st.bad, P.st.dry);
+    CHECK((double)(ov.exact + ov.faded) >= 0.99 * 2.0 * AP_FRAMES * S5(AP_S_PLAYED), "%s: %u samples heard for %u packets",
+          what, ov.exact + ov.faded, S5(AP_S_PLAYED));
+    CHECK(resyncs < 0 || P.st.resyncs == (uint32_t)resyncs, "%s: %u resyncs (want %d)", what, P.st.resyncs, resyncs);
+    if (!getenv("AP_VERBOSE")) return;
+    printf("  %s: %u frames out, %u samples exact, %u faded, %u wrong; resyncs %u dry %u bad %u late %u, ppm %.1f, "
+           "worst window error %d us, fill min %u, units %u worst %u us\n", what, ov.frames, ov.exact, ov.faded, ov.wrong,
+           P.st.resyncs, P.st.dry, P.st.bad, P.st.late, (double)P.ppm, ov.err_worst, P.st.fill_min, P.st.units,
+           P.st.unit_worst_us);
 }
 
 static void s5_begin(uint16_t cap, uint16_t lat) {
@@ -807,13 +1112,12 @@ static void expect_hyp(const unsigned want[AP_HYP], const char *what) {
 }
 
 static void test_stream_steady(void) {
-    // RP2040 ring, default latency, small jitter, syncs: everything plays.
-    s5_begin(U_RP2040, 0);
+    // A short latency (40 ms), small jitter, syncs: everything plays.
+    s5_begin(U_RP2350, 40);
     sc_reset(1000, 6000000u);
     for (int i = 0; i < sc.n; i++) sc.arr[i] += (uint32_t)(i * 7919) % 3000u;
     stream_run();
-    printf("RP2040 ring %u B: default latency %u ms, peak %d B in %d packets\n", A.st.cap, ap_recv_default_ms(&A),
-           A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
+    ov_check("stream_steady 1", 1);
     CHECK(S5(AP_S_STARTS) == 1 && S5(AP_S_ARRIVED) == 1000 && S5(AP_S_STORED) == 1000 && S5(AP_S_PLAYED) == 1000,
           "steady: 1000 stored and played (stored %u played %u)", S5(AP_S_STORED), S5(AP_S_PLAYED));
     CHECK(S5(AP_S_MISSED) == 0 && S5(AP_S_UNDERRUNS) == 0 && S5(AP_S_LATE) == 0 && S5(AP_S_OVERFLOW) == 0 &&
@@ -836,6 +1140,7 @@ static void test_stream_steady(void) {
     sc_reset(1000, 6000000u);
     for (int i = 0; i < sc.n; i++) sc.arr[i] = pkt_us(i - i % 3);
     stream_run();
+    ov_check("stream_steady 2", 1);
     printf("RP2350 ring %u B: default latency %u ms, peak %d B in %d packets\n", A.st.cap, ap_recv_default_ms(&A),
            A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
     CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_MISSED) == 0 && S5(AP_S_OVERFLOW) == 0, "bursts: all played (missed %u)",
@@ -849,6 +1154,7 @@ static void test_stream_loss(void) {
     sc_reset(1000, 6000000u);
     for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
     stream_run();
+    ov_check("stream_loss 1", 1);
     CHECK(S5(AP_S_PLAYED) == 990 && S5(AP_S_MISSED) == 10 && S5(AP_S_UNDERRUNS) == 10 && A.sess.max[AP_X_RUN] == 1,
           "loss: played %u missed %u underruns %u longest %d", S5(AP_S_PLAYED), S5(AP_S_MISSED), S5(AP_S_UNDERRUNS),
           A.sess.max[AP_X_RUN]);
@@ -864,6 +1170,7 @@ static void test_stream_loss(void) {
     for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
     sc.answer_us = 5000;
     stream_run();
+    ov_check("stream_loss 2", 1);
     CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_REQ) == 10 && S5(AP_S_RS_GOT) == 10 &&
           S5(AP_S_RS_USEFUL) == 10, "resend: played %u, requests %u, got %u, useful %u", S5(AP_S_PLAYED), S5(AP_S_RS_REQ),
           S5(AP_S_RS_GOT), S5(AP_S_RS_USEFUL));
@@ -876,6 +1183,7 @@ static void test_stream_loss(void) {
     for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
     sc.answer_us = 150000;
     stream_run();
+    ov_check("stream_loss 3", 1);
     CHECK(S5(AP_S_MISSED) == 10 && S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_GOT) == 20 && S5(AP_S_RS_USEFUL) == 0 &&
           S5(AP_S_LATE) == 20, "late resends: missed %u, requests %u, got %u, useful %u, late %u", S5(AP_S_MISSED),
           S5(AP_S_RS_REQ), S5(AP_S_RS_GOT), S5(AP_S_RS_USEFUL), S5(AP_S_LATE));
@@ -889,6 +1197,7 @@ static void test_stream_reorder_dup(void) {
     for (int i = 10; i + 1 < sc.n; i += 50) sc.arr[i] = pkt_us(i + 1) + 2000u;
     for (int i = 5; i < sc.n; i += 10) sc.dup[i] = 1;
     stream_run();
+    ov_check("stream_reorder_dup 1", 1);
     CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_MISSED) == 0 && S5(AP_S_DUP) == 100, "reorder and dup: played %u, dup %u",
           S5(AP_S_PLAYED), S5(AP_S_DUP));
     CHECK(S5(AP_S_RS_REQ) == 20, "reorder: one request each, none repeated (%u)", S5(AP_S_RS_REQ));
@@ -896,11 +1205,13 @@ static void test_stream_reorder_dup(void) {
 
 static void test_stream_stall(void) {
     // Packets 300 to 424 (a second) all arrive with 425: what was due meanwhile is late.
-    s5_begin(U_RP2350, 150);
+    s5_begin(U_RP2350, 143);
     sc_reset(1000, 6000000u);
     for (int i = 300; i < 425; i++) sc.arr[i] = pkt_us(425);
     stream_run();
-    CHECK(S5(AP_S_LATE) == 107 && S5(AP_S_MISSED) == 107 && S5(AP_S_UNDERRUNS) == 1 && A.sess.max[AP_X_RUN] == 107 &&
+    ov_check("stream_stall 1", 1);
+    // 109: the playout gives a packet up AP_GIVEUP frames (4.4 ms) before the outputs reach it, one more than at its due time.
+    CHECK(S5(AP_S_LATE) == 109 && S5(AP_S_MISSED) == 109 && S5(AP_S_UNDERRUNS) == 1 && A.sess.max[AP_X_RUN] == 109 &&
           S5(AP_S_OVERFLOW) == 0, "stall: late %u missed %u underruns %u longest %d overflow %u", S5(AP_S_LATE),
           S5(AP_S_MISSED), S5(AP_S_UNDERRUNS), A.sess.max[AP_X_RUN], S5(AP_S_OVERFLOW));
     unsigned want[AP_HYP];
@@ -913,13 +1224,14 @@ static void test_stream_stall(void) {
     expect_hyp(want, "stall");
     CHECK(S5(AP_S_HYP_EV0) == 1 && S5(AP_S_HYP_EV0 + 6) == 1, "stall: one event at each depth");
 
-    // The RP2040 ring through the same stall, at its default latency.
-    s5_begin(U_RP2040, 0);
+    // The same stall at a short latency (40 ms).
+    s5_begin(U_RP2350, 40);
     sc_reset(1000, 6000000u);
     for (int i = 300; i < 425; i++) sc.arr[i] = pkt_us(425);
     stream_run();
+    ov_check("stream_stall 2", 1);
     CHECK(S5(AP_S_MISSED) >= 110 && S5(AP_S_UNDERRUNS) == 1 && S5(AP_S_PLAYED) + S5(AP_S_MISSED) == 1000,
-          "RP2040 stall: missed %u, overflow %u", S5(AP_S_MISSED), S5(AP_S_OVERFLOW));
+          "short stall: missed %u, overflow %u", S5(AP_S_MISSED), S5(AP_S_OVERFLOW));
 }
 
 static void test_stream_flush(void) {
@@ -930,6 +1242,7 @@ static void test_stream_flush(void) {
     sc.flush_at = pkt_us(500);
     sc.flush_seq = (uint16_t)(sc.seq0 + 600);
     stream_run();
+    ov_check("stream_flush 1", 2);
     CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_STALE) == 3 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_REQ) == 0,
           "flush: starts %u stale %u missed %u requests %u", S5(AP_S_STARTS), S5(AP_S_STALE), S5(AP_S_MISSED), S5(AP_S_RS_REQ));
     CHECK(S5(AP_S_PLAYED) >= 880 && S5(AP_S_PLAYED) <= 900 && A.info.flushes == 1, "flush: played %u", S5(AP_S_PLAYED));
@@ -946,6 +1259,7 @@ static void test_stream_wrap_and_clock(void) {
     for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
     sc.answer_us = 5000;
     stream_run();
+    ov_check("stream_wrap_and_clock 1", 1);
     CHECK(S5(AP_S_PLAYED) == 3000 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_USEFUL) == 30,
           "wrap: played %u missed %u useful %u", S5(AP_S_PLAYED), S5(AP_S_MISSED), S5(AP_S_RS_USEFUL));
     CHECK(A.sess.ppm_x100 > 9000 && A.sess.ppm_x100 < 11000, "sender clock +100 ppm (%d.%02d)", A.sess.ppm_x100 / 100,
@@ -959,6 +1273,7 @@ static void test_stream_wrap_and_clock(void) {
     sc.rate = 1.0 + 150e-6;
     for (int i = 0; i < sc.n; i++) sc.arr[i] = (uint32_t)((double)pkt_us(i) * sc.rate);
     stream_run();
+    ov_check("stream_wrap_and_clock 2", 1);
     CHECK(S5(AP_S_PLAYED) == 3000 && S5(AP_S_MISSED) == 0 && S5(AP_S_HYP_MISS0) == 0, "slow sender: played %u missed %u",
           S5(AP_S_PLAYED), S5(AP_S_MISSED));
     CHECK(A.sess.ppm_x100 < -14000 && A.sess.ppm_x100 > -16000, "sender clock -150 ppm (%d.%02d)", A.sess.ppm_x100 / 100,
@@ -971,6 +1286,7 @@ static void test_stream_wrap_and_clock(void) {
     for (int i = 0; i < sc.n; i++) sc.arr[i] = (uint32_t)((double)pkt_us(i) * sc.rate);
     sc.age_at = 25000000u;
     stream_run();
+    ov_check("stream_wrap_and_clock 3", 1);
     CHECK(sc.aged_ok, "aged stream: still locked, clock reference moved before the wrap");
     CHECK(A.sess.ppm_x100 > 9000 && A.sess.ppm_x100 < 11000, "aged stream: sender clock +100 ppm (%d.%02d)",
           A.sess.ppm_x100 / 100, A.sess.ppm_x100 % 100);
@@ -983,6 +1299,7 @@ static void test_stream_challenge_and_depths(void) {
     sc.chal_at = pkt_us(300);
     rx_n = 0;
     stream_run();
+    ov_check("stream_challenge_and_depths 1", 2);
     char want[400];
     snprintf(want, sizeof want, "Apple-Response: %s\r\n", apv_resp);
     CHECK(next_reply() && has(want), "mid-stream signature correct");
@@ -995,6 +1312,7 @@ static void test_stream_challenge_and_depths(void) {
     static const uint32_t late[7] = { 50, 80, 120, 170, 220, 270, 320 };
     for (int i = 25, j = 0; i < sc.n; i += 50, j++) sc.arr[i] += late[j % 7] * 1000u;
     stream_run();
+    ov_check("stream_challenge_and_depths 2", 1);
     unsigned want_h[AP_HYP] = { 21, 18, 15, 12, 9, 6, 3 };
     expect_hyp(want_h, "depths");
     CHECK(S5(AP_S_MISSED) == 15 && S5(AP_S_LATE) == 15, "depths: at 100 ms, %u missed", S5(AP_S_MISSED));
@@ -1011,10 +1329,122 @@ static void test_stream_challenge_and_depths(void) {
     CHECK(c.n[AP_S_PLAYED] == 0 && A.sess.n[AP_S_PLAYED] == 0 && A.info.job_worst_us == 0, "clear");
 }
 
+// The playout alone: clock tracking over a minute, a flash write, a pause and resume, the format refused.
+// Escape packets padded to AP_WORST_PAY at the default latency: the ring never overflows. Arrivals
+// on time, in bursts of three, and with the floor set by one early packet.
+static void test_worst_packets(void) {
+    for (int m = 0; m < 3; m++) {
+        s5_begin(U_RP2350, 0);
+        sc_reset(1500, 6000000u);
+        sig_full = true;
+        pkt_pad = AP_WORST_PAY;
+        for (int i = 0; i < sc.n; i++)
+            sc.arr[i] = m == 1 ? pkt_us(i - i % 3) : pkt_us(i) + (m == 2 && i != 5 ? 3000u : 0u);
+        stream_run();
+        ov_check("worst packets", 1);
+        printf("worst packets %d: ring %u B, default %u ms, peak %d B in %d packets\n", m, A.st.cap,
+               ap_recv_default_ms(&A), A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
+        CHECK(A.rtp.largest == 12u + AP_WORST_PAY && S5(AP_S_OVERFLOW) == 0 && S5(AP_S_MISSED) == 0,
+              "worst packets %d: largest %u, overflow %u, missed %u", m, A.rtp.largest, S5(AP_S_OVERFLOW),
+              S5(AP_S_MISSED));
+        sig_full = false;
+        pkt_pad = 0;
+    }
+    CHECK(ap_recv_default_ms(&A) >= 140u, "default latency %u ms", ap_recv_default_ms(&A));
+}
+
+static void test_playout(void) {
+    // A sender 100 ppm fast for 72 s: the trim follows without a resync, the timing error settles.
+    s5_begin(U_RP2350, 0);
+    sc_reset(9000, 6000000u);
+    sc.rate = 1.0 - 100e-6;
+    for (int i = 0; i < sc.n; i++) sc.arr[i] = (uint32_t)((double)pkt_us(i) * sc.rate);
+    stream_run();
+    ov_check("playout clock", 1);
+    printf("playout clock, sender +100 ppm for 72 s: trim %.1f ppm, last window error %d us, worst %d us\n",
+           (double)P.ppm, P.st.err_us, ov.err_worst);
+    CHECK(P.ppm > 60.0f && P.ppm < 140.0f && ov.err_worst < 10000, "playout clock: trim %.1f ppm, worst error %d us",
+          (double)P.ppm, ov.err_worst);
+
+    // A 45 ms flash write mid-stream: silence, then the stream again on its own timeline; nothing wrong.
+    s5_begin(U_RP2350, 0);
+    sc_reset(1000, 6000000u);
+    sc.blackout_at = pkt_us(400);
+    sc.blackout_us = 45000u;
+    stream_run();
+    ov_check("flash write", 2);
+    CHECK(S5(AP_S_MISSED) <= 10 && ov.locks == 2, "flash write: %u packets missed, %u locks", S5(AP_S_MISSED), ov.locks);
+
+    // The first packets came 15 ms slow, so the floor falls once they speed up after the sync: the playout
+    // keeps its place (15 ms more depth) and the trim stays on the clock, with no resync.
+    s5_begin(U_RP2350, 0);
+    sc_reset(3000, 6000000u);
+    for (int i = 0; i < 120; i++) sc.arr[i] += 15000u;
+    stream_run();
+    ov_check("timeline step", 1);
+    CHECK(P.st.lag_us >= 14000u && P.st.lag_us <= 16000u && ov.err_worst < 2000 && P.ppm > -20.0f && P.ppm < 20.0f,
+          "timeline step: %u us set aside, worst error %d us, trim %.1f ppm", P.st.lag_us, ov.err_worst, (double)P.ppm);
+
+    // Jitter of 0 to 20 ms with the floor touched only every 200th packet: the floor rises between touches
+    // and falls back at each. That sawtooth is not a timeline step: trim and error stay small.
+    s5_begin(U_RP2350, 0);
+    sc_reset(7500, 6000000u);
+    for (int i = 0; i < sc.n; i++) sc.arr[i] += i % 200 ? 1000u + rnd32() % 19000u : 0u;
+    stream_run();
+    ov_check("sparse floor", 1);
+    CHECK(ov.err_worst < 3000 && P.ppm > -20.0f && P.ppm < 20.0f && P.st.lag_us < 20000u,
+          "sparse floor: worst error %d us, trim %.1f ppm, %u us set aside", ov.err_worst, (double)P.ppm, P.st.lag_us);
+
+    // Slot 0 skipped frames before the stream (AirPlay selected, outputs dry): not owed, time from the timeline.
+    s5_begin(U_RP2350, 0);
+    sc_reset(1000, 6000000u);
+    sc.stale_skip = 2000000u;
+    stream_run();
+    ov_check("stale skips", 1);
+    CHECK(P.st.skips == 0, "stale skips: %u frames taken off the stage", P.st.skips);
+
+    // The outputs ran 300 frames dry mid-stream: the stage gives them up and keeps time, nothing wrong.
+    s5_begin(U_RP2350, 0);
+    sc_reset(1000, 6000000u);
+    sc.skip_at = pkt_us(400);
+    sc.skip_n = 300u;
+    stream_run();
+    ov_check("outputs skipped", 1);
+    CHECK(P.st.skips == 300u, "outputs skipped: %u frames given up (want 300)", P.st.skips);
+
+    // Pause (FLUSH, nothing for 2 s) and resume with a new stream: silence, then a resync.
+    s5_begin(U_RP2350, 0);
+    sc_reset(1000, 6000000u);
+    for (int i = 400; i < sc.n; i++) sc.arr[i] = pkt_us(i) + 2000000u;
+    sc.flush_at = pkt_us(400);
+    sc.flush_seq = (uint16_t)(sc.seq0 + 400);
+    stream_run();
+    ov_check("pause and resume", 2);
+    CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_MISSED) == 0 && ov.locks == 1, "pause: starts %u missed %u locks %u",
+          S5(AP_S_STARTS), S5(AP_S_MISSED), ov.locks);
+
+    // A format the decoder does not take: ANNOUNCE refused, nothing locks.
+    static const char *const bad[] = { "a=fmtp:96 352 0 24 40 10 14 2 255 0 0 44100\r\n",
+                                       "a=fmtp:96 352 0 16 40 10 14 2 255 0 0 48000\r\n",
+                                       "a=fmtp:96 4096 0 16 40 10 14 2 255 0 0 44100\r\n", "" };
+    for (unsigned k = 0; k < 4; k++) {
+        ucap = U_RP2350;
+        setup();
+        pport++;
+        cs = 0;
+        open_conn();
+        fmtp = bad[k];
+        make_announce(cs++, apv_key, apv_iv);
+        CHECK(req(announce) && has("400") && A.info.err == AP_E_FORMAT && !A.alac_ok, "format %u refused (err %u)", k,
+              A.info.err);
+        fmtp = "a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n";
+    }
+}
+
 static void fuzz_stream(long n) {
-    long played = 0, missed = 0;
+    long played = 0, missed = 0, resyncs = 0, dry = 0;
     for (long r = 0; r < n; r++) {
-        uint16_t cap = rnd32() & 1 ? U_RP2040 : (uint16_t)((2400u + rnd32() % (U_RP2350 - 2400u)) & ~3u);
+        uint16_t cap = rnd32() & 1 ? U_RP2350 : (uint16_t)((2400u + rnd32() % (U_RP2350 - 2400u)) & ~3u);
         s5_begin(cap, (uint16_t)(rnd32() % 3 ? 0 : 20 + rnd32() % 300));
         sc_reset(200 + (int)(rnd32() % 300), rnd32() % 2 ? 0 : 6000000u);
         sc.seq0 = (uint16_t)rnd32();
@@ -1041,10 +1471,16 @@ static void fuzz_stream(long n) {
         if (rnd32() % 16 == 0) sc.chal_at = pkt_us((int)(rnd32() % (uint32_t)sc.n));
         stream_run();
         CHECK(A.sess.max[AP_X_BYTES] <= (int32_t)A.st.cap, "fuzz stream %ld: ring within its size", r);
+        // Junk datagrams to the audio port are packets the decoder may refuse; the sender's never are.
+        CHECK(ov.wrong == 0 && (sc.garbage || P.st.bad == 0), "fuzz stream %ld: %u wrong samples, %u refused", r, ov.wrong,
+              P.st.bad);
+        resyncs += P.st.resyncs;
+        dry += P.st.dry;
         played += S5(AP_S_PLAYED);
         missed += S5(AP_S_MISSED);
     }
-    printf("fuzz: %ld streams, %ld packets played, %ld missed\n", n, played, missed);
+    printf("fuzz: %ld streams, %ld packets played, %ld missed; playout %ld resyncs, %ld pulls dry\n", n, played, missed,
+           resyncs, dry);
 }
 
 // ---- fuzz: an iPhone session with bytes changed, cut and resegmented ----
@@ -1138,6 +1574,7 @@ int main(int argc, char **argv) {
     test_malformed();
     test_second_client_and_link();
     test_busy();
+    test_alac_packets();
     test_stream_steady();
     test_stream_loss();
     test_stream_reorder_dup();
@@ -1145,6 +1582,8 @@ int main(int argc, char **argv) {
     test_stream_flush();
     test_stream_wrap_and_clock();
     test_stream_challenge_and_depths();
+    test_playout();
+    test_worst_packets();
     fuzz_stream(n / 10);
     fuzz(n);
     fake_free(&F);

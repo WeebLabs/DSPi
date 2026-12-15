@@ -10,10 +10,10 @@
 #include "wl_share.h"
 #include "test_util.h"
 
-enum { IN_USB, IN_I2S, IN_SPDIF, IN_BT, IN_COUNT };
-static const char *const k_in[IN_COUNT] = { "USB", "I2S", "S/PDIF", "Bluetooth" };
-// RP2040: USB slots and the I2S ring end below the AirPlay lease; S/PDIF and the Bluetooth playout reach it.
-static bool tail_free(int in) { return in == IN_USB || in == IN_I2S; }
+enum { IN_USB, IN_I2S, IN_SPDIF, IN_BT, IN_AP, IN_COUNT };
+static const char *const k_in[IN_COUNT] = { "USB", "I2S", "S/PDIF", "Bluetooth", "AirPlay" };
+// AirPlay holds the arena (and is advertised) only as the selected input.
+static bool ap_sel(int in) { return in == IN_AP; }
 
 typedef struct {
     bool ap_on, sink_on, disc, conn, auto_sw, le_on;   // stored settings
@@ -24,10 +24,10 @@ typedef struct {
 
 static uint8_t cfg_scan(const Model *m) { return (uint8_t)((m->disc ? 1u : 0u) | (m->conn ? 2u : 0u)); }
 
-// airplay_poll(), and airplay_arena_claim() when the input changed under a held lease.
+// airplay_poll(), and airplay_deselect() when the input moved off AirPlay under a held lease.
 static void ap_poll(Model *m) {
-    if (!m->ap_on || (m->ap_leased && !tail_free(m->input))) m->ap_leased = false;
-    if (!m->ap_leased && wl_share_ap_lease(m->ap_on, tail_free(m->input))) m->ap_leased = true;
+    if (!m->ap_on || (m->ap_leased && !ap_sel(m->input))) m->ap_leased = false;
+    if (!m->ap_leased && wl_share_ap_lease(m->ap_on, ap_sel(m->input))) m->ap_leased = true;
 }
 
 // bt_audio_poll(): the lease, then reach_sync().
@@ -54,7 +54,7 @@ static void pass(Model *m, bool bt_first) {
 
 // What each side must show after a pass, from the settings and the input alone: no history, no order.
 static void expect(const Model *m, const char *where) {
-    bool ap = m->ap_on && tail_free(m->input), bt = m->sink_on || m->le_on;
+    bool ap = m->ap_on && ap_sel(m->input), bt = m->sink_on || m->le_on;
     uint8_t scan = m->sink_on && (m->auto_sw || m->input == IN_BT) ? cfg_scan(m) : 0u;
     CHECK(m->ap_leased == ap, "%s: AirPlay %s (want %s; AirPlay %d sink %d BLE %d input %s)", where,
           m->ap_leased ? "leased" : "not leased", ap ? "leased" : "not", m->ap_on, m->sink_on, m->le_on, k_in[m->input]);
@@ -63,7 +63,7 @@ static void expect(const Model *m, const char *where) {
 }
 
 // Boot: every setting and input, both poll orders, three passes. The bench unit's case (bt_cfg 0x0F,
-// AirPlay on, I2S) must come up with both: AirPlay leased and scan 3.
+// AirPlay on and the input) must come up with both: AirPlay leased and scan 3.
 static void boot_tests(void) {
     for (unsigned bits = 0; bits < 64; bits++)
         for (int in = 0; in < IN_COUNT; in++)
@@ -74,7 +74,7 @@ static void boot_tests(void) {
                 expect(&m, order ? "boot, Bluetooth polled first" : "boot, AirPlay polled first");
             }
     for (int order = 0; order < 2; order++) {
-        Model m = { true, true, true, true, true, false, IN_I2S, false, false, 0 };
+        Model m = { true, true, true, true, true, false, IN_AP, false, false, 0 };
         pass(&m, order != 0);
         CHECK(m.ap_leased && m.bt_held && m.scan == 3, "bench unit at boot (order %d): AirPlay leased, scan 3 (%d, %u)", order,
               m.ap_leased, m.scan);
@@ -85,7 +85,7 @@ static void boot_tests(void) {
 static void toggle_tests(void) {
     for (int order = 0; order < 2; order++)
         for (int first = 0; first < 2; first++) {
-            Model m = { true, true, true, true, true, false, IN_I2S, false, false, 0 };
+            Model m = { true, true, true, true, true, false, IN_AP, false, false, 0 };
             pass(&m, order != 0);
             for (int k = 0; k < 2; k++) {
                 bool *a = (first ^ k) ? &m.sink_on : &m.ap_on;
@@ -108,7 +108,7 @@ static void ble_tests(void) {
             pass(&m, false);
             CHECK(m.bt_held, "BLE on: host held (AirPlay %d sink %d input %s)", m.ap_on, m.sink_on, k_in[in]);
             CHECK(m.sink_on || m.scan == 0, "BLE alone: scan 0");
-            CHECK(m.ap_leased == (m.ap_on && tail_free(in)), "BLE on: AirPlay unaffected");
+            CHECK(m.ap_leased == (m.ap_on && ap_sel(in)), "BLE on: AirPlay unaffected");
         }
 }
 
@@ -138,6 +138,20 @@ static void start_tests(void) {
     CHECK(wl_share_bt_start_ok(ap_playing), "AirPlay stopped: the phone may start");
 }
 
+// Idle AirPlay (selected, no stream) never holds Bluetooth off: an auto switch can take the input, and
+// AirPlay's lease and advertisement end with it.
+static void selected_tests(void) {
+    Model m = { true, true, true, true, true, false, IN_AP, false, false, 0 };
+    pass(&m, false);
+    CHECK(m.ap_leased && m.scan == 3 && wl_share_bt_start_ok(false), "AirPlay selected and idle: Bluetooth reachable and may start");
+    m.input = IN_BT;   // the auto switch
+    pass(&m, false);
+    CHECK(!m.ap_leased && m.scan == 3, "Bluetooth took the input: AirPlay not leased, not advertised");
+    m.input = IN_AP;   // the return on disconnect
+    pass(&m, true);
+    CHECK(m.ap_leased, "back on AirPlay: leased again");
+}
+
 // Random settings and inputs between passes in random order: the outcome never depends on what held what before.
 static void fuzz(long n) {
     srand(12345);
@@ -162,6 +176,7 @@ int main(int argc, char **argv) {
     ble_tests();
     auto_tests();
     start_tests();
+    selected_tests();
     fuzz(argc > 1 ? atol(argv[1]) : 200000);
     return test_summary("wl_share_test");
 }

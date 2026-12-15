@@ -41,9 +41,14 @@ RADIO_BT_AAC_STATUS, RADIO_BT_AAC_CONFIG = 0x0D58, 0x0D59   # DSPI_BT_AAC builds
 RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
-AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX BT_STREAMING".split()
+AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX BT_STREAMING FORMAT".split()
 AP_FLAGS = ((0x01, "on"), (0x02, "leased"), (0x04, "lent"), (0x08, "key"), (0x10, "advertised"),
-            (0x20, "no-arena"), (0x40, "bt-streaming"))
+            (0x20, "not-input"), (0x40, "bt-streaming"))
+# From byte 92 (stage 7): AirPlay as the input, and its playout (radio/ap_play.h AP_PL_*).
+AP_IN_FLAGS = ((0x01, "input"), (0x02, "locked"), (0x04, "stream"), (0x08, "alac-ok"), (0x10, "selectable"))
+AP_PL_STATES = "IDLE TIMING RUNNING FADING HELD".split()
+AP_PL_FIELDS = ("trim_x100 err_us resyncs dry skips bad late units unit_us unit_worst_us pull_worst_us fill_min "
+                "windows stage_frames play_off").split()
 AP_FIELDS = ("packets bytes gaps reorder largest max_gap_us hist worst_late_us sign_us unwrap_us connect_us "
              "proofs_ok proofs_bad requests bad sessions flushes control timing foreign volume_cdb discarded "
              "job_worst_us refused lease_bytes lease_off since_ms").split()
@@ -884,12 +889,16 @@ def fmt_join_step(step, joined):
 
 def get_airplay(dev):
     """RADIO.AIRPLAY_STATUS as a dict (layout: firmware/DSPi/vendor/pages/radio.def)."""
-    r = bytes(dev.pget(RADIO_AIRPLAY_STATUS, length=92))
+    r = bytes(dev.pget(RADIO_AIRPLAY_STATUS, length=156))
     v = list(struct.unpack_from("<3IHHI", r, 8)) + [list(struct.unpack_from("<6H", r, 28))]
     v += list(struct.unpack_from("<4I", r, 40)) + list(struct.unpack_from("<9Hh", r, 56))
     v += [struct.unpack_from("<I", r, 76)[0]] + list(struct.unpack_from("<4H", r, 80)) + [struct.unpack_from("<I", r, 88)[0]]
     d = dict(zip(AP_FIELDS, v))
     d.update(flags=r[0], state=r[1], err=r[2], busy_refused=r[3], peer=".".join(str(b) for b in r[4:8]))
+    d.update(in_flags=r[92], pl_state=r[93], staged=struct.unpack_from("<H", r, 94)[0])
+    d.update(zip(AP_PL_FIELDS, struct.unpack_from("<ii7I6H", r, 96)))
+    d["kind_worst"] = list(struct.unpack_from("<5H", r, 144))
+    d["lag_us"] = struct.unpack_from("<H", r, 154)[0]
     return d
 
 
@@ -915,7 +924,16 @@ def fmt_airplay(d, c):
              f"arrival    longest gap {d['max_gap_us'] / 1000:.1f} ms, worst lateness {d['worst_late_us'] / 1000:.1f} ms; "
              f"gaps <10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in d['hist'])}; last packet "
              f"{'never' if d['since_ms'] == 0xFFFFFFFF else str(d['since_ms']) + ' ms ago'}",
-             f"memory     lease {d['lease_bytes']} B at arena offset {d['lease_off']}"]
+             f"memory     arena {d['lease_bytes']} B, playout " + ("in its own block" if d['play_off'] == 0xFFFF else f"at offset {d['play_off']}") + f", stage {d['stage_frames']} frames"]
+    inp = " ".join(n for b, n in AP_IN_FLAGS if d["in_flags"] & b) or "-"
+    lines.append(f"input      {inp}; playout {name_of(AP_PL_STATES, d['pl_state'])}, {d['staged']} frames staged "
+                 f"(lowest {d['fill_min'] if d['fill_min'] != 0xFFFF else '-'}), trim {d['trim_x100'] / 100:+.2f} ppm, "
+                 f"timing error {d['err_us']} us over {d['windows']} windows, timeline steps set aside {d['lag_us']} us")
+    lines.append(f"playout    {d['resyncs']} resyncs, {d['dry']} pulls dry, {d['skips']} frames skipped by the outputs, "
+                 f"{d['bad']} packets refused, {d['late']} taken too late; {d['units']} units, mean "
+                 f"{d['unit_us'] / d['units'] if d['units'] else 0:.1f} us, worst {d['unit_worst_us']} us; worst pull "
+                 f"{d['pull_worst_us']} us; worst unit by kind: take {d['kind_worst'][0]}, decode {d['kind_worst'][1]}, "
+                 f"output {d['kind_worst'][2]}, silence {d['kind_worst'][3]}, give up {d['kind_worst'][4]} us")
     return "\n".join(lines)
 
 
@@ -924,7 +942,7 @@ AS_NAMES = ["arrived", "stored", "played", "missed", "underruns", "late", "dup",
             "decrypted", "rs_req", "rs_asked", "rs_got", "rs_useful", "sync", "starts"]
 AS_FILL_BINS = ["0", "1", "2", "3-4", "5-8", "9-16", "17-32", ">32"]
 AS_DEPTHS = [40, 60, 100, 150, 200, 250, 300]
-AS_UNITS = ["RSA", "begin", "reply part", "consumer", "AES"]
+AS_UNITS = ["RSA", "begin", "reply part", "playout", "AES"]
 AS_EXT = ["run", "bytes", "pkts", "lead_us", "sender_latency"]
 PKT_MS = 352 / 44.1
 

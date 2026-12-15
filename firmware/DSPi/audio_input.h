@@ -22,12 +22,20 @@ typedef enum {
     INPUT_SOURCE_SPDIF3 = 5,   // Optional SPDIF input 3 (disabled until enabled by host)
     INPUT_SOURCE_SPDIF4 = 6,   // Optional SPDIF input 4 (disabled until enabled by host)
     INPUT_SOURCE_BLUETOOTH = 7,   // A2DP sink (DSPI_RADIO builds only; bt_audio.c)
+    INPUT_SOURCE_AIRPLAY = 8,     // AirPlay 1 receiver (DSPI_AIRPLAY_INPUT builds only; airplay.c)
 } InputSource;
 
 #define INPUT_SOURCE_MAX    INPUT_SOURCE_SPDIF4   // Highest wired input; S/PDIF index arithmetic ends here
 // Highest valid value. Bluetooth sits past INPUT_SOURCE_MAX so the S/PDIF block stays contiguous.
 #if DSPI_RADIO
+// AirPlay is an input on RP2350 radio images built with it; RP2040's arena leaves too small a ring.
+#if defined(DSPI_RADIO_AIRPLAY) && PICO_RP2350
+#define DSPI_AIRPLAY_INPUT 1
+#define INPUT_SOURCE_LAST   INPUT_SOURCE_AIRPLAY
+bool airplay_selectable(void);
+#else
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_BLUETOOTH
+#endif
 bool bt_audio_selectable(void);
 void bt_audio_input_chosen(void);   // a switch queued by hand: the auto switch's way back is forgotten
 #else
@@ -282,6 +290,9 @@ static inline bool input_source_selectable(uint8_t src) {
     if (src == INPUT_SOURCE_I2S) return i2s_input_enabled != 0;
 #if DSPI_RADIO
     if (src == INPUT_SOURCE_BLUETOOTH) return bt_audio_selectable();
+#endif
+#ifdef DSPI_AIRPLAY_INPUT
+    if (src == INPUT_SOURCE_AIRPLAY) return airplay_selectable();
 #endif
     if (!input_source_is_spdif(src)) return true;
     return spdif_input_enabled(spdif_index_for_source(src));

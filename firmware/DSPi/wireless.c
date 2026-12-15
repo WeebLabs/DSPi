@@ -428,6 +428,9 @@ void wireless_big_sink_config(bool on, uint32_t peer) {
 void wireless_boot_config(void) {
     const RadioStoreRec *r = wireless_store();
     bt_audio_config(r ? r->bt_cfg : 0);
+#if defined(DSPI_RADIO_AIRPLAY)
+    airplay_config(r && r->airplay);   // before the boot preset asks whether AirPlay is selectable
+#endif
 }
 
 void wireless_init(void) {

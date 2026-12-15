@@ -41,7 +41,7 @@ These costs apply to every option.
 - **Pins.** GPIO 23 (power), 24 (data), 25 (chip select) and 29 (clock) are fixed. The heartbeat LED on GPIO 25 is compiled out on W builds, and `is_pin_in_use()` must reject all four pins.
 - **Peripherals.** One state machine on PIO2 and two DMA channels. PIO0 is full and must not be used.
 - **SPI clock.** The radio's limit is 50 MHz. The PIO divider must follow the selectable system clock so the SPI clock stays under that at 307.2, 384 and 480 MHz.
-- **Servicing.** The driver is polled from the Core 0 main loop, outside interrupt context. Nothing is polled during the 45 ms flash-write blackout. The radio holds packets meanwhile and the jitter buffer covers the gap.
+- **Servicing.** The driver is polled from the Core 0 main loop, outside interrupt context. Nothing is polled during the 45 ms flash-write blackout. Audio is not expected to play through it: the output is faded down before the write and back up after it, and the stream recovers cleanly afterwards.
 
 The Pico 2 W (RP2350) is the target of this plan. Section 13 covers what a Pico W (RP2040) build could carry.
 
@@ -168,7 +168,7 @@ Only one codec is active at a time, so the cost is the largest one offered, not 
 
 A sink cannot limit the LDAC bitrate. The phone chooses 330, 660 or 990 kbps, and most Android phones default to an adaptive mode that moves between them with link quality. The device therefore has to accept 990 kbps when a phone sends it.
 
-The 19 KB arena share is sized for this case. A 990 kbps stream gets 101 ms of ring, and the radio holds roughly another 24 ms in its own flow-control buffers. That covers the 45 ms flash blackout with margin.
+The 19 KB arena share is sized for this case. A 990 kbps stream gets 101 ms of ring, and the radio holds roughly another 24 ms in its own flow-control buffers. The 45 ms flash blackout is not a sizing case: audio is faded out across a flash write, not carried through it (CLAUDE.md, "Flash Write Blackout").
 
 ### 6.4 AAC
 

@@ -4,6 +4,8 @@
 
 Tags: **[M]** measured from `build-rp2350/DSPi/DSPi.elf` (built 2026-12-10) or a bench log, **[S]** fixed by a specification, the source or this design, **[E]** estimate that a phase gate must replace with a measurement.
 
+**Default ON on RP2350 (owner decision, 2026-12-15).** `DSPI_BT_AAC` now defaults ON for RP2350 radio builds and OFF elsewhere, so the shipping RP2350 image (`build-rp2350`) is the AAC image; `-DDSPI_BT_AAC=OFF` still builds SBC only, and RP2040 is unchanged. Still unverified: Mac and Android phones as sources, lip sync, the AAC patent-licence question, the Console and Link follow-ups, and only 44 B of the 7,600 B RAM limit is left. The host suites and a Bluetooth hardware run on this default (after the 2026-12-15 shared-code changes for AirPlay) are also owed.
+
 ## 1. Summary
 
 AAC-LC joins SBC as a second Bluetooth codec on RP2350. iPhones and Macs pick it automatically, and so do most Android phones. The RP2040 keeps SBC only.

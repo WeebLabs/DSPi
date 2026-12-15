@@ -1,8 +1,7 @@
 /*
- * airplay.c: see airplay.h. The receiver's working memory is a lease on the tail of the input
- * capture arena, held only while AirPlay is on and the input that owns the arena leaves that
- * tail unused ("AirPlay receiver (stage 4)" in current_architecture.md). Bluetooth plays no part
- * in the lease; only a stream refuses the other's ("AirPlay and Bluetooth side by side").
+ * airplay.c: see airplay.h. The receiver and the playout live in the input capture arena, which
+ * AirPlay owns only while it is the selected input; only then is it advertised and reachable
+ * ("AirPlay as an input (stage 7)" in current_architecture.md).
  */
 #include "airplay.h"
 
@@ -14,21 +13,20 @@
 #include "radio/radio_boot.h"
 #include "radio/radio_ram.h"
 #include "radio/wl_share.h"
+#include "radio/ap_play.h"
 #include "airplay_key.h"
+#include "audio_input.h"
+#include "audio_pipeline.h"
 #include "bt_audio.h"
+#include "control_surfaces_display.h"
+#include "control_surfaces.h"
 #include "control_surfaces_text.h"
+#include "dsp_pipeline.h"
+#include "input_servo.h"
+#include "output_latency.h"
+#include "usb_audio.h"
 #include "wireless.h"
 
-
-// The lease starts past every member of the inputs it coexists with.
-#if PICO_RP2350
-#define AP_LEASE_OFF 8192u
-_Static_assert(sizeof(((InputCaptureArena *)0)->adat_ring) <= AP_LEASE_OFF, "ADAT ring reaches the AirPlay lease");
-#else
-#define AP_LEASE_OFF 4096u
-_Static_assert(sizeof(((InputCaptureArena *)0)->i2s_ring) <= AP_LEASE_OFF, "I2S ring reaches the AirPlay lease");
-#endif
-_Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= AP_LEASE_OFF, "USB slots reach the AirPlay lease");
 
 typedef struct {
     ApRecv   core;
@@ -38,10 +36,18 @@ typedef struct {
     void    *prev_big_ctx;
     char     name[32];   // the instance name mDNS advertises, until it commits a rename
 } ApLease;
-// The rest of the arena is the shared region: RSA scratch until RECORD, then the jitter ring.
-#define AP_U_OFF ((AP_LEASE_OFF + sizeof(ApLease) + 3u) & ~(size_t)3u)
-#define AP_U_CAP (sizeof(InputCaptureArena) - AP_U_OFF)
-_Static_assert(AP_U_OFF + sizeof(ApRsaScratch) <= sizeof(InputCaptureArena), "AirPlay lease and RSA scratch fit the arena");
+// Arena: the lease, then the ring, whose base and size are set when the lease is taken. On RP2350 the
+// playout has its own .bss block so the ring fits the worst packets at about 143 ms (airplay_plan.md A3).
+#if PICO_RP2350
+static ApPlay s_play;
+#define AP_PLAY_OFF 0xFFFFu   // not in the arena
+#define AP_U_OFF    ((sizeof(ApLease) + 7u) & ~(size_t)7u)
+#else
+#define AP_PLAY_OFF ((sizeof(ApLease) + 7u) & ~(size_t)7u)
+#define AP_U_OFF    ((AP_PLAY_OFF + sizeof(ApPlay) + 3u) & ~(size_t)3u)
+#endif
+#define AP_U_CAP    (sizeof(InputCaptureArena) - AP_U_OFF)
+_Static_assert(AP_U_OFF + sizeof(ApRsaScratch) <= sizeof(InputCaptureArena), "AirPlay lease, playout and RSA scratch fit the arena");
 _Static_assert(AP_U_CAP <= 0xFFFFu, "ring offsets are 16 bits");
 
 // The public half of the AirPlay service record. md=0: no metadata wanted.
@@ -56,17 +62,17 @@ static RadioBoot *s_rb;
 static NetTcp    *s_tcp;
 static NetMdns   *s_mdns;
 static bool       s_enabled;
+static bool       s_sel;          // the selected input: the arena is AirPlay's
 static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the ring's default
+static uint32_t   s_skip_seen;    // slot 0's skipped frames after the last write
+volatile bool     airplay_live;
 
-static ApLease *lease(void) { return (ApLease *)(void *)((uint8_t *)&input_capture_arena + AP_LEASE_OFF); }
-
-static inline bool fits(InputArenaOwner o) {
+static ApLease *lease(void) { return (ApLease *)(void *)&input_capture_arena; }
 #if PICO_RP2350
-    return o == INPUT_ARENA_USB || o == INPUT_ARENA_ADAT;
+static ApPlay *play(void) { return &s_play; }
 #else
-    return o == INPUT_ARENA_USB || o == INPUT_ARENA_I2S;
+static ApPlay *play(void) { return (ApPlay *)(void *)((uint8_t *)&input_capture_arena + AP_PLAY_OFF); }
 #endif
-}
 
 const ApRsaKey *airplay_key(void) { return &ap_airplay_key; }
 
@@ -153,6 +159,7 @@ static void lease_take(void) {
     a->u = (uint8_t *)&input_capture_arena + AP_U_OFF;
     a->u_cap = (uint16_t)AP_U_CAP;
     a->lat_ms = s_latency_ms;
+    a->play = play();
     ap_recv_start(a);
     l->prev_udp = n->on_udp;
     l->prev_udp_ctx = n->udp_ctx;
@@ -183,6 +190,7 @@ static void lease_end(void) {
     n->on_big_udp = l->prev_big;
     n->big_ctx = l->prev_big_ctx;
     s_ap = NULL;
+    airplay_live = false;
     net_mdns_raop(s_mdns, false, AP_PORT_RTSP, k_raop_txt, name_fn, time_us_32());
     wireless_wake();   // the stopped listener owes its connection an RST
 }
@@ -199,9 +207,8 @@ void airplay_config(bool enabled) {
 }
 
 void airplay_poll(void) {
-    if (!s_enabled) return;
     if (!s_ap) {
-        if (!wl_share_ap_lease(s_enabled, fits(input_arena_get_owner()))) return;
+        if (!wl_share_ap_lease(s_enabled, s_sel)) return;
         lease_take();
     }
     // The bench sink's buffer, if lent, gives way to the lease's.
@@ -218,7 +225,7 @@ bool ap_recv_source_busy(void) { return !wl_share_ap_start_ok(bt_audio_streaming
 // An idle lease waits on nothing: RTSP and audio arrive as frames, which bring a full pass on their
 // own ("Wireless poll gate"). Stream timers are flash, asked only while a stream has them.
 uint32_t RADIO_HOT_RAM(airplay_next_us)(uint32_t now) {
-    if (!s_ap) return wl_share_ap_lease(s_enabled, fits(input_arena_get_owner())) ? now : now + AIRPLAY_IDLE_US;
+    if (!s_ap) return wl_share_ap_lease(s_enabled, s_sel) ? now : now + AIRPLAY_IDLE_US;
     if (s_rb->net.link && s_rb->svc.big_buf != s_ap->big) return now;
     return ap_recv_timed(s_ap) ? ap_recv_next_us(s_ap, now) : now + AIRPLAY_IDLE_US;
 }
@@ -230,8 +237,114 @@ void airplay_rename(void) {
     if (memcmp(now, lease()->name, sizeof now) != 0) net_mdns_raop_rename(s_mdns, time_us_32());
 }
 
-void airplay_arena_claim(InputArenaOwner owner) {
-    if (s_ap && !fits(owner)) lease_end();
+// ---- AirPlay as the input source (main.c) ----
+
+bool airplay_selectable(void) {
+#if PICO_RP2350
+    return s_enabled;
+#else
+    return false;   // the arena leaves a 3.4 KB ring: current_architecture.md "AirPlay as an input (stage 7)"
+#endif
+}
+
+void airplay_select(void) {
+    if (s_sel) return;
+    input_arena_claim(INPUT_ARENA_WIRELESS);
+    ap_play_init(play(), time_us_32());
+    s_sel = true;
+    s_skip_seen = slot_skipped_frames(0);
+    wireless_wake();   // the lease and the advertisement follow on the next pass
+}
+
+void airplay_deselect(void) {
+    if (!s_sel) return;
+    s_sel = false;
+    if (s_ap) lease_end();
+    airplay_live = false;
+    input_arena_release(INPUT_ARENA_WIRELESS);
+    input_servo_reset();   // park the VCXO; no longer tracking
+}
+
+bool airplay_sel(void) { return s_sel; }
+
+bool airplay_locked(void) {
+    airplay_live = s_ap && ap_play_locked(play(), s_ap);
+    return airplay_live;
+}
+
+uint32_t airplay_rate(void) { return airplay_live ? 44100u : 0u; }
+
+void airplay_prefill_begin(void) {
+    if (s_ap) ap_play_hold(play());
+}
+
+void airplay_prefill_end(void) {
+    s_skip_seen = slot_skipped_frames(0);   // the outputs were stopped: nothing skipped is owed
+    if (s_ap) ap_play_resync(play());
+}
+
+// Audio is not carried across the blackout: pulls are silence until the handshake after it resyncs.
+void airplay_flash_restart(void) {
+    if (s_ap) ap_play_hold(play());
+}
+
+// Pull model, as Bluetooth's: what slot 0 needs, silence included, with the time its first frame is
+// heard. Decoding runs in the job; a delivery only copies, and kicks the job when the stage runs low.
+void airplay_deliver(void) {
+    ApRecv *a = s_ap;
+    if (!a) return;
+    ApPlay *p = play();
+    bool live = airplay_locked();
+    if (ap_play_wants(p, a)) bg_job_start(&s_job);
+    if (!live || output_type_switch_in_progress || slot_fill_at_target(0)) return;
+    uint32_t min_frames, n = producer_block_bounds(&min_frames);
+    if (!n) return;
+    if (n > 192u) n = 192u;
+    uint32_t now = time_us_32(), fill, fs = audio_state.freq ? audio_state.freq : 44100u;
+    if (!get_slot_consumer_fill_frames(0, &fill)) fill = output_ring_target_frames;
+    int16_t pcm[192][2];
+    ap_play_pull(p, a, pcm, n, now, (uint32_t)((uint64_t)fill * 1000000u / fs));
+    for (uint32_t i = 0; i < n; i++) {   // the preamp is read once a pull, as the S/PDIF poll does
+#if PICO_RP2350
+        buf_l[i] = (float)pcm[i][0] * (1.0f / 32768.0f) * global_preamp_linear[0];
+        buf_r[i] = (float)pcm[i][1] * (1.0f / 32768.0f) * global_preamp_linear[1];
+#else
+        buf_l[i] = fast_mul_q28((int32_t)pcm[i][0] << 14, global_preamp_mul[0]);
+        buf_r[i] = fast_mul_q28((int32_t)pcm[i][1] << 14, global_preamp_mul[1]);
+#endif
+    }
+    process_input_block(n);
+    // Re-anchors since the last write (the idle pump's and this write's) put this pull's frames late by
+    // the dry spell before them. A restart that reset the count is no skip.
+    uint32_t sk = slot_skipped_frames(0);
+    int32_t dsk = (int32_t)(sk - s_skip_seen);
+    s_skip_seen = sk;
+    ap_play_skipped(p, dsk > 0 ? (uint32_t)dsk : 0u);
+    if (ap_play_wants(p, a)) bg_job_start(&s_job);
+}
+
+static float play_hz(void) { return 44100.0f * (1.0f + play()->ppm * 1e-6f); }
+
+void airplay_seed_servo(void) {
+    if (airplay_live) input_servo_seed(play_hz(), 44100u);
+}
+
+void airplay_servo(void) {
+    static uint32_t last_us;
+    if (!s_ap || !airplay_live || audio_state.freq != 44100u) return;
+    ap_play_tick(play(), time_us_32());
+    if (input_servo_tick_due(&last_us)) input_servo_apply(play_hz(), -1);
+}
+
+// The sender's volume moves the user volume (not the mute flag or the master ceiling): -30 to 0 dB as
+// sent; -144, its mute, is the bottom of the range, which is silence (db_to_vol[0] is 0).
+void ap_recv_volume(int16_t cdb) {
+    if (active_input_source != INPUT_SOURCE_AIRPLAY) return;
+    float db = cdb <= -14400 ? -(float)CENTER_VOLUME_INDEX : (float)cdb * 0.01f;
+    if (cdb > -14400 && db < -30.0f) db = -30.0f;
+    if (db > 0.0f) db = 0.0f;
+    update_user_volume(db);
+    cs_display_note_remote(CS_NOUN_USER_VOLUME, 0, 0);
 }
 
 static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
@@ -242,7 +355,7 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     memset(out, 0, AIRPLAY_STATUS_LEN);
     const ApRecv *a = s_ap;
     uint8_t f = s_enabled ? AIRPLAY_F_ENABLED : 0u;
-    if (s_enabled && !a && !fits(input_arena_get_owner())) f |= AIRPLAY_F_NO_ARENA;
+    if (s_enabled && !a && !s_sel) f |= AIRPLAY_F_NO_ARENA;
     if (s_enabled && ap_recv_source_busy()) f |= AIRPLAY_F_BT_STREAMING;
     if (s_mdns->want_raop && s_mdns->state == MDNS_ON) f |= AIRPLAY_F_ADVERTISED;
     put16(out + 82, s_tcp->st.refused);
@@ -282,8 +395,32 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
         put32(out + 88, a->last_us ? (time_us_32() - a->last_us) / 1000u : 0xFFFFFFFFu);
     }
     out[0] = f;
-    put16(out + 84, (uint16_t)(sizeof(InputCaptureArena) - AP_LEASE_OFF));
-    put16(out + 86, (uint16_t)AP_LEASE_OFF);
+    put16(out + 84, (uint16_t)sizeof(InputCaptureArena));
+    put16(out + 86, 0);
+    out[92] = (uint8_t)((s_sel ? 1u : 0u) | (airplay_live ? 2u : 0u) | (a && a->st.playing ? 4u : 0u) |
+                        (a && a->alac_ok ? 8u : 0u) | (airplay_selectable() ? 16u : 0u));
+    put16(out + 140, (uint16_t)AP_STG_N);
+    put16(out + 142, (uint16_t)AP_PLAY_OFF);
+    if (!a) return;
+    const ApPlay *p = play();
+    const ApPlayStats *ps = &p->st;
+    out[93] = p->state;
+    put16(out + 94, (uint16_t)ap_play_fill(p));
+    put32(out + 96, (uint32_t)(int32_t)(p->ppm * 100.0f));
+    put32(out + 100, (uint32_t)ps->err_us);
+    put32(out + 104, ps->resyncs);
+    put32(out + 108, ps->dry);
+    put32(out + 112, ps->skips);
+    put32(out + 116, ps->bad);
+    put32(out + 120, ps->late);
+    put32(out + 124, ps->units);
+    put32(out + 128, ps->unit_us);
+    put16(out + 132, (uint16_t)(ps->unit_worst_us > 0xFFFFu ? 0xFFFFu : ps->unit_worst_us));
+    put16(out + 134, (uint16_t)(ps->pull_worst_us > 0xFFFFu ? 0xFFFFu : ps->pull_worst_us));
+    put16(out + 136, ps->fill_min);
+    put16(out + 138, ps->windows);
+    for (unsigned k = 0; k < AP_UK_N; k++) put16(out + 144 + 2 * k, ps->kind_worst_us[k]);
+    put16(out + 154, ps->lag_us);
 }
 
 void airplay_stream_facts(CsStream *o) {
@@ -333,5 +470,10 @@ void airplay_stream_clear(bool set_latency, uint16_t ms) {
         s_latency_ms = ms;
         if (s_ap) s_ap->lat_ms = ms;
     }
-    if (s_ap) ap_recv_clear(s_ap);
+    if (s_ap) {
+        ap_recv_clear(s_ap);
+        ApPlayStats *ps = &play()->st;
+        memset(ps, 0, sizeof *ps);
+        ps->fill_min = 0xFFFFu;
+    }
 }

@@ -306,6 +306,10 @@ void get_default_channel_name(int ch, uint8_t input_source,
         } else if (input_source == INPUT_SOURCE_BLUETOOTH) {
             snprintf(buf, PRESET_NAME_LEN, "BT %c", (ch % 2 == 0) ? 'L' : 'R');
 #endif
+#ifdef DSPI_AIRPLAY_INPUT
+        } else if (input_source == INPUT_SOURCE_AIRPLAY) {
+            snprintf(buf, PRESET_NAME_LEN, "AirPlay %c", (ch % 2 == 0) ? 'L' : 'R');
+#endif
         } else {  // USB (and any future per-channel source)
             snprintf(buf, PRESET_NAME_LEN, "USB %d", ch + 1);
         }

@@ -37,9 +37,6 @@ static void __attribute__((constructor)) bss_aligned_clear(void) {
 static InputArenaOwner arena_owner = INPUT_ARENA_USB;
 
 void input_arena_claim(InputArenaOwner owner) {
-#if defined(DSPI_RADIO_AIRPLAY)
-    airplay_arena_claim(owner);   // before the new owner's buffers can reach the AirPlay lease
-#endif
     // A second live owner would write another receiver's ring; fail loudly at
     // the start that broke the exclusivity invariant, not later in the audio.
     if (arena_owner != INPUT_ARENA_FREE && arena_owner != owner) {
