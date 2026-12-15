@@ -529,6 +529,37 @@ What each step bought, measured the same way (bench image bytes; the product ima
 - Gate: one hour per phone with no underrun, no inline decode, and clock trim inside ±300 ppm. Pause, resume, track skip, a flash write during play, input switching and reconnect all behave as they do with SBC. Video lip sync checked against the delay report.
 - Gate: an SBC regression pass on the same phones with AAC switched off.
 
+**Phase 5 result (2026-12-14, Pico 2 W and one iPhone) [M].** Logs, scripts and images: `bench_results/bt_aac_onair_2026-12-14/` (its README lists every run). Bench image `build-rp2350-btaac-bench`, Wi-Fi off with no network stored in every run, AirPlay not used, signal −51 to −63 dBm. The iPhone took AAC unprompted on every connection: MPEG-2 LC, 44.1 kHz stereo, VBR 256,000 bit/s (`80 01 04 83 e8 00`), delay report 239.3 ms (SBC 217 ms).
+
+| Run | s playing | Decode % | Worst step µs | Worst slice µs | Underruns | Inline decodes (in a pull) | Packets / missing / seq drops | Bitrate kbit/s mean (min to max) | Queued ms min / mean / max (ref) | Trim ppm |
+|---|---|---|---|---|---|---|---|---|---|---|
+| AAC soak 1 (ended when the phone paused) | 459 | 4.41 | 54 | 89 | 0 | 0 | 20,356 / 0 / 0 | 232 (14 to 248) | 145 / 186 / 199 (199.5) | −1.8 at 30 s, +7.9 at 300 s; +43 in the last 6 s (below) |
+| AAC soak 2 (ended at the monitor's limit) | 3,504 | 4.44 | 56 | 89 | 0 | 0 | 172,303 / 0 / 0 | 234 (15 to 251) | 136 / 190 / 204 (204.2) | 300 to 3,500 s: mean +8.98, sd 1.64; after 15 s −2.8 to +21.5 |
+| AAC, six flash writes, final fix | 243 | 4.48 | 60 | 88 | 0 | 0 | | | 133 / 186 / 200 (200.8) | at most 18.7 |
+| SBC regression, AAC off (reconnect, pause, skips, two flash writes, input switch) | 889 | 1.33 | 47 | 61 | 0 while playing | 0 | 36,506 / 0 / 0 | 236 | 141 / 188 / 205 (200.4) | −6.9 at 120 s, +8.9 at 300 s, +8.5 final |
+
+Mean step times in soak 2: decoder step 20.8 µs, output run 8.5 µs, frame begin 5.4 µs (the injector bench read about 18, 8.2 and 6 to 10 µs). The cpu meter (decode, delivery and servo) peaked at 5.6 %.
+
+| Gate | Result |
+|---|---|
+| Phone selects AAC; `radio_status.py --bt-audio` shows codec, config and bitrate | Pass |
+| One hour per phone, no underrun, no inline decode | Partly met: one unbroken AAC run of 58.4 min (3,504 s) plus 7.7 min before it, 0 underruns and 0 decodes inside a pull. The run stopped at the monitor's limit, 1.6 min short of the hour |
+| Worst step 60 µs, worst slice 100 µs | Pass: 56 and 89 in the soak, 60 and 88 in the flash-write run |
+| Trim inside ±300 ppm | Pass: at most 43 ppm in AAC, 74 ppm before the flash-write fix below |
+| Pause and resume (`--bt-remote`) | Pass, as SBC: the phone suspends about 8 s after a pause in both codecs, and audio is back 0.3 to 0.4 s after play |
+| Track skip | Pass, as SBC: no stream restart, no underrun |
+| Flash write during play | Pass after a fix (below): six writes, filtered queue within 0.9 ms of its reference, trim at most 18.7 ppm. SBC: two writes, within 0.8 ms |
+| Input switch away (USB) and back | Pass, as SBC: playing again within 1 s, the servo starts over |
+| Reconnect from the device (`RADIO.RESTART`) | Pass: link up and AAC configured 9 s after the restart, AAC chosen again. The phone stays paused after a reconnect in both codecs; play resumes in AAC at once |
+| SBC regression with AAC off | Pass: same phone, same behaviour, worst slice 61 µs |
+| Bond across a reflash | Pass, four reflashes: the phone came back without pairing, in AAC when the setting was on |
+
+- **Open question 3 (trim settling).** Answered for this phone: from a fresh reference the trim is within about ±2 ppm of its long-run value (+8 to +9 ppm) after 1 to 5 minutes, the same as SBC on the same phone (−6.9 ppm at 120 s, +8.9 at 300 s). The 23 ms packets do not slow it.
+- **Defect found and fixed: a flash write shortened the AAC latency.** Before the fix each write moved the queue about 2 ms short of the latency it had before (two writes: −4 ms) and the servo ran to −63 and −74 ppm to win it back over minutes. SBC was unaffected. Two errors in `bt_audio_prefill_end()`: it counted the samples an AAC settle still owes to its decode-and-discard skip as queued, and it bounded the move by the 128-sample SBC stage instead of the playout's own (512 in AAC), which forced a move of up to 384 samples whenever the AAC stage was full. Fixed with `bt_play_queued_samples()` and `BT_STG_N()`; see `current_architecture.md` "Bluetooth playout (stage 5)".
+- **The `inline` count after a flash write.** `RADIO.BT_AUDIO_STATUS` counts one inline decode per flash write in both codecs. These are the settle's silence pulls (the handshake's held prefill), not decodes: the bench counter of pulls that ran decode steps stayed 0. Read the gate from the bench counter.
+- **The +43 ppm at the end of soak 1.** In the 6 s before the phone suspended, its payload fell to 14 kbit/s and the queue grew about 2 ms, so the servo sped up. Not investigated. The next stream started from it and was back near +7 ppm within 10 s.
+- **Not verified.** A Mac and an Android phone. Video lip sync against the 239.3 ms delay report. A full unbroken hour. Phone-initiated reconnect and walking out of range. A real S/PDIF AC-3 or DTS stream taking `codec_dec` from AAC on the device (host test only). Wi-Fi joined, and AirPlay running beside an AAC stream. The non-bench image beyond a short play check (0 underruns, worst slice 84 µs).
+
 Then update `current_architecture.md` (memory layout, RP2040 and RP2350 comparison, vendor command table) and the Console.
 
 ## 8. Open questions

@@ -145,6 +145,7 @@ _Static_assert(BT_PLAY_LOST_UNSURE == BT_LOST_UNSURE, "loss reports pass straigh
 #define BT_AAC_STG   (BT_AAC_DEC + ((sizeof(AacDec) + 7u) & ~7u))
 #define BT_AAC_STATE (BT_AAC_STG + BT_PLAY_AAC_STG * 4u)
 #define BT_AAC_RING  ((BT_AAC_STATE + sizeof(BtAac) + 7u) & ~7u)
+_Static_assert(offsetof(BtSel, play) + sizeof(BtPlay) == sizeof(BtSel), "play must be BtSel's last member");
 _Static_assert(sizeof(AacDec) == 13200u, "AAC decoder state over its plan 4.3 share");
 _Static_assert(BT_AAC_RING <= 15808u && BT_SEL_END - BT_AAC_RING >= 12000u, "AAC fixed part and ring (plan 4.3)");
 _Static_assert(BT_SEL_END - BT_AAC_RING >= 6u * (BT_PLAY_AAC_MAX + 2u) && BT_SEL_END - BT_AAC_RING <= 0xFFF0u,
@@ -597,10 +598,10 @@ void bt_audio_prefill_end(void) {
     uint32_t f = slot0_fill();
     int64_t d = (int64_t)(int32_t)(now - s->drain_us) * (int64_t)p->rate / 1000000 + (int64_t)f;
     if (s_settle == 3) {   // after a flash restart: the latency before it, from what came in since
-        int64_t q = bt_play_fill_samples(p);
+        int64_t q = bt_play_queued_samples(p);
         d = q + f - restart_keep(p, now);
         if (d > q - (int64_t)p->pkt) d = q > (int64_t)p->pkt ? q - (int64_t)p->pkt : 0;   // the phone lost some: keep a packet
-        int64_t room = (int64_t)BT_PLAY_STG - bt_play_stage_count(p);
+        int64_t room = (int64_t)BT_STG_N(p) - bt_play_stage_count(p);
         if (d < -room) d = -room;   // more than the stage takes in silence: a shorter latency instead
         s_settle = 0;
         BT_TRACE(5u, now - s_rs_us, (uint32_t)s_rs_q, f, (int32_t)d);
@@ -625,7 +626,7 @@ void bt_audio_flash_restart(void) {
     if (p->state == BT_PLAY_IDLE || p->ending) return;
     if (!s_settle) {   // a second write inside the settle keeps the first's anchor
         s_rs_us = time_us_32();
-        s_rs_q = p->state == BT_PLAY_RUN ? (int32_t)(bt_play_fill_samples(p) + slot0_fill()) : 0;
+        s_rs_q = p->state == BT_PLAY_RUN ? (int32_t)(bt_play_queued_samples(p) + slot0_fill()) : 0;
         s_rs_pushed = p->st.pushed;
         s_rs_ovf = p->st.overflow;
         s_rs_trim = p->st.trimmed;
@@ -1670,7 +1671,7 @@ void bt_audio_headroom_get(uint8_t out[BT_HEADROOM_LEN], uint16_t page) {
     }
     int16_t ppm = p ? (int16_t)(p->ppm * 100.0f) : 0;
     int32_t ref = p && p->ref_n >= 3u ? (int32_t)(p->ref_ms * (float)rate / 1000.0f) - (int32_t)p->top : INT32_MIN;
-    int32_t now = p ? (int32_t)(bt_play_fill_samples(p) > p->skip ? bt_play_fill_samples(p) - p->skip : 0u) - (int32_t)p->top : 0;
+    int32_t now = p ? (int32_t)bt_play_queued_samples(p) - (int32_t)p->top : 0;
     const uint32_t a[16] = {
         h->secs, h->windows, (uint32_t)h->max_hi, h->max_hi == INT32_MIN ? 0xFFFFFFFFu : h->secs - h->max_hi_at,
         (uint32_t)(uint16_t)h->max_hi_ppm | (uint32_t)(uint16_t)ppm << 16, (uint32_t)h->max_hi_lost, (uint32_t)h->max_lo,

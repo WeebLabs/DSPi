@@ -129,6 +129,17 @@ for v in "$HERE"/vectors/*.aac; do
 done
 run python3 -I "$HERE/gen_bench_frames.py" "$WORK/aac_bench_frames.h" "${BV[@]}"
 
+say "== codec_dec hand-over: AAC tables and the S/PDIF AC-3 and DTS decoders through one union, both directions"
+DSPI="$RADIO/.."
+# ASan only: liba52's bit reader shifts signed values, which UBSan stops on.
+run cc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-literal-range -ffp-contract=off \
+    -fsanitize=address -DDSPI_CODEC_OWNER -I"$DSPI" -I"$DSPI/ac3" -I"$RADIO" \
+    -o "$WORK/handover_test" "$HERE/handover_test.c" "$DSPI/codec_stream.c" "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" \
+    "$DSPI"/ac3/{parse,bitstream,bit_allocate,downmix,imdct,crc,ac3_decoder}.c "$DSPI"/dts/{parse,bitstream,qmf,dts_decoder}.c -lm
+run "$WORK/handover_test" "$HERE/../ac3_test/vectors/bench_51_640k.ac3" "$HERE/../ac3_test/vectors/bench_51_640k.ac3.sum" \
+    "$HERE/../dts_test/vectors/bench_51_1509k.dts" "$HERE/../dts_test/vectors/bench_51_1509k.dts.sum" \
+    "$HERE/vectors/bench_a44_st_256cvbr.aac"
+
 say "== Cortex-M33 kernels (aac_dec_m33.S) against the C path under QEMU"
 if command -v arm-none-eabi-gcc >/dev/null && command -v qemu-system-arm >/dev/null; then
     run "$HERE/m33_check.sh" "$V" "$WORK/m33"

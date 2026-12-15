@@ -8,6 +8,7 @@
 #define BT_PLAY_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "sbc_dec.h"
 #ifdef DSPI_BT_AAC
@@ -110,6 +111,13 @@ typedef struct {
     int16_t  stg[BT_PLAY_STG][2];
 #endif
 } BtPlay;
+#ifdef DSPI_BT_AAC
+// An AAC stream overwrites BtPlay from cur on: nothing may follow cur, dec and stg (bt_audio.c layout).
+typedef struct { uint8_t cur[BT_PLAY_FRAME_MAX]; SbcDec dec; int16_t stg[BT_PLAY_STG][2]; } BtPlaySbcTail;
+_Static_assert(offsetof(BtPlay, dec) - offsetof(BtPlay, cur) == offsetof(BtPlaySbcTail, dec) &&
+               offsetof(BtPlay, stg) - offsetof(BtPlay, cur) == offsetof(BtPlaySbcTail, stg) &&
+               sizeof(BtPlay) - offsetof(BtPlay, cur) == sizeof(BtPlaySbcTail), "BtPlay must end with the SBC overlay");
+#endif
 
 #ifdef DSPI_BT_AAC
 #define BT_STG_N(p)      ((uint32_t)(p)->smask + 1u)
@@ -222,6 +230,11 @@ bool bt_play_tick_due(const BtPlay *p, uint32_t now_us);
 // Queued audio: frames ahead of the stage, plus the stage and the frame being decoded.
 uint32_t bt_play_fill_samples(const BtPlay *p);
 uint16_t bt_play_capacity_frames(const BtPlay *p, uint16_t flen);
+// What will still play: the fill less the samples owed to a skip (decoded and discarded, AAC settle).
+static inline uint32_t bt_play_queued_samples(const BtPlay *p) {
+    uint32_t f = bt_play_fill_samples(p);
+    return f > p->skip ? f - p->skip : 0u;
+}
 static inline bool bt_play_ready(const BtPlay *p) {
     return p->state != BT_PLAY_IDLE && (p->state != BT_PLAY_FILL || (p->depth && bt_play_fill_samples(p) >= p->depth));
 }

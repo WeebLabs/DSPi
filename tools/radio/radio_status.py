@@ -37,6 +37,7 @@ RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
 RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
 RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D55, 0x0D56, 0x0D57
+RADIO_BT_AAC_STATUS, RADIO_BT_AAC_CONFIG = 0x0D58, 0x0D59   # DSPI_BT_AAC builds only
 RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
@@ -1076,6 +1077,57 @@ def cmd_bt_now_playing(dev):
     return 0
 
 
+def fmt_aac(e):
+    """A2DP MPEG-2/4 AAC codec element (6 bytes) in words."""
+    ot = [n for b, n in ((0x80, "MPEG-2 LC"), (0x40, "MPEG-4 LC"), (0x20, "MPEG-4 LTP"), (0x10, "MPEG-4 scalable")) if e[0] & b]
+    fs = (e[1] << 4) | (e[2] >> 4)
+    rates = [r for i, r in enumerate((8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000))
+             if fs & (0x800 >> i)]
+    ch = [n for b, n in ((8, "mono"), (4, "stereo")) if e[2] & b]
+    br = ((e[3] & 0x7F) << 16) | (e[4] << 8) | e[5]
+    return (f"{'/'.join(ot) or '?'} {'/'.join(str(r) for r in rates) or '?'} Hz {'/'.join(ch) or '?'}"
+            f"{' VBR' if e[3] & 0x80 else ''} {br} bit/s max")
+
+
+def has_aac(dev):
+    gets, _ = dev.paged_commands().get(RADIO_PAGE, (frozenset(), frozenset()))
+    return (RADIO_BT_AAC_STATUS & 0xFF) in gets
+
+
+def fmt_bt_aac(a, c):
+    """RADIO.BT_AAC_STATUS (48 B) and RADIO.BT_AAC_CONFIG (layout: pages/radio.def)."""
+    flags = [n for b, n in ((1, "endpoint offered"), (2, "write queued"), (4, "tables loaded"), (8, "holds codec_dec"))
+             if a[0] & b]
+    codec = {0: "SBC", 1: "AAC", 0xFF: "none configured"}.get(a[1], a[1])
+    bps, elems, hdr, skipped, mark = struct.unpack_from("<5I", a, 8)
+    gaps, odrops = struct.unpack_from("<2I", a, 28)
+    cap, used, stg, left, tdone, tlen = struct.unpack_from("<6H", a, 36)
+    lines = [f"aac        setting {'on' if c[0] else 'off'}{' (write queued: ' + ('on' if c[2] else 'off') + ')' if c[1] & 1 else ''}; "
+             f"{', '.join(flags) or 'no flags'}; codec configured: {codec}"]
+    if a[1] == 1:
+        lines.append(f"aac config {fmt_aac(a[2:8])} ({a[2:8].hex(' ')}); payload {bps / 1000:.1f} kbit/s (last second)")
+    lines.append(f"aac media  {elems} elements, {hdr} headers refused, {skipped} packets skipped after a loss, "
+                 f"{mark} markers on an unfinished element")
+    if cap:
+        lines.append(f"aac play   ring {used} of {cap} B, stage {stg} samples, frame left {left}; tables {tdone} of {tlen} B; "
+                     f"{gaps} gaps decoded across, {odrops} elements dropped for ring")
+    return "\n".join(lines)
+
+
+def cmd_bt_aac(dev, setting):
+    if not has_aac(dev):
+        print("this image has no AAC endpoint (built without DSPI_BT_AAC)")
+        return 1
+    if setting is not None:
+        dev.pset(RADIO_BT_AAC_CONFIG, bytes([1 if setting == "on" else 0]))
+        for _ in range(50):
+            if not bytes(dev.pget(RADIO_BT_AAC_CONFIG, length=4))[1] & 1:
+                break
+            time.sleep(0.1)
+    print(fmt_bt_aac(bytes(dev.pget(RADIO_BT_AAC_STATUS, length=48)), bytes(dev.pget(RADIO_BT_AAC_CONFIG, length=4))))
+    return 0
+
+
 def cmd_bt_remote(dev, action):
     try:
         dev.pset(RADIO_BT_REMOTE, bytes([BT_REMOTE[action]]))
@@ -1116,7 +1168,10 @@ def cmd_bt_audio(dev, setting):
     print(f"avrcp      {', '.join(rc) if rc else 'no AVCTP channel'}")
     print(fmt_bt_remote(bytes(dev.pget(RADIO_BT_REMOTE, length=8))))
     print(fmt_bt_now_playing(bytes(dev.pget(RADIO_BT_NOW_PLAYING, length=BT_NOW_PLAYING_LEN))))
-    if any(r[18:22]):
+    aac = has_aac(dev)
+    if aac:
+        print(fmt_bt_aac(bytes(dev.pget(RADIO_BT_AAC_STATUS, length=48)), bytes(dev.pget(RADIO_BT_AAC_CONFIG, length=4))))
+    if any(r[18:22]) and not (aac and bytes(dev.pget(RADIO_BT_AAC_STATUS, length=48))[1] == 1):
         print(f"codec      {fmt_sbc(r[18:22])}; newest frame header {r[22]:02x} {r[23]:02x} {r[24]:02x} "
               f"(bitpool {r[23]})")
     pk, by, gaps, frames, ferr, maxgap, late = struct.unpack_from("<7I", r, 32)
@@ -1125,7 +1180,7 @@ def cmd_bt_audio(dev, setting):
     miss = struct.unpack_from("<7H", r, 80)
     ev = struct.unpack_from("<7H", r, 94)
     print(f"media      {pk} packets, {by} bytes, {gaps} missing, {reorder} reordered, sizes {small}..{large} B, "
-          f"{frames} SBC frames, {ferr} payload errors, {starts} starts")
+          f"{frames} frames, {ferr} payload errors, {starts} starts")
     print(f"arrival    longest gap {maxgap / 1000:.1f} ms, worst lateness {late / 1000:.1f} ms; gaps "
           f"<10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in hist)}")
     print("depths     " + ", ".join(f"{d} ms: {m} late in {e} runs" for d, m, e in zip(BT_DEPTHS, miss, ev)))
@@ -1668,6 +1723,9 @@ def main(argv=None):
                          "or off stores the setting first; auto lets a phone reach the unit whatever the input and "
                          "switch the input to Bluetooth when it starts playing, manual (the default) keeps it "
                          "unreachable unless Bluetooth is the input")
+    ap.add_argument("--bt-aac", nargs="?", const="", choices=["", "on", "off"],
+                    help="Bluetooth AAC endpoint (DSPI_BT_AAC images): status; on or off stores the setting first "
+                         "(a stream already configured keeps its codec until the phone reconnects)")
     ap.add_argument("--bt-remote", choices=list(BT_REMOTE),
                     help="send an AVRCP transport command to the connected phone, then print its answer and the "
                          "delay report state")
@@ -1715,6 +1773,8 @@ def main(argv=None):
             return cmd_airplay(dev, a.airplay or None, a.clear, a.latency)
         if a.bt_audio is not None:
             return cmd_bt_audio(dev, a.bt_audio or None)
+        if a.bt_aac is not None:
+            return cmd_bt_aac(dev, a.bt_aac or None)
         if a.bt_remote:
             return cmd_bt_remote(dev, a.bt_remote)
         if a.bt_now_playing:

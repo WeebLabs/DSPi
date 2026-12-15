@@ -217,8 +217,9 @@ static Res run(const Sim *s) {
         if (s->settle_at_s > 0 && !settled && g_p.state == BT_PLAY_FILL && bt_play_ready(&g_p) && t >= (uint64_t)(s->settle_at_s * 1e6)) {
             settled = true;   // as bt_audio.c's restart keep: queue exactly keep samples, then run
             bt_play_settled(&g_p, g_p.depth, s->keep);
-            CHECK(bt_play_fill_samples(&g_p) - g_p.skip == (uint32_t)s->keep, "settle: exactly %d samples queued (%u)", s->keep,
-                  bt_play_fill_samples(&g_p) - g_p.skip);
+            // bt_audio.c's handshake move reads bt_play_queued_samples(): the skip still owed must not count.
+            CHECK(bt_play_queued_samples(&g_p) == (uint32_t)s->keep, "settle: exactly %d samples queued (%u, skip %u)", s->keep,
+                  bt_play_queued_samples(&g_p), g_p.skip);
             r.settle_out = r.n_out;
             r.settle_pushed = k;
         }

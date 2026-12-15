@@ -155,12 +155,6 @@ VC_CMD(0x81, RADIO_SBC_PROF, diag_radio_sbc_prof_get, VC_NONE,
        INDEX, 92, 0, 0, 0, 0, "wValue 0 Q31 frames, 1 PCM16 frames. u8 stages (6), wValue, u16 0; u32 clk_sys Hz, frames, fastest frame cycles, slowest frame cycles; u64 cycles inside the decoder calls; u64 cycles per stage: frame begin (header, CRC, scale factors), bit allocation, unpack and dequantisation, joint stereo, matrixing, window and output; u32 XIP cache accesses, hits inside the calls (both cores and DMA count); u32 cycles of one profiler lap in flash code, in RAM code")
 #endif
 
-#ifdef DSPI_AAC_PROBE
-// Bluetooth AAC capture (bluetooth_aac_plan.md section 7, Phase 0): the stream on the AAC endpoint is measured, never played.
-VC_CMD(0x82, BT_AAC_PROBE, diag_bt_aac_probe_get, diag_bt_aac_probe_set,
-       NONE, 140, 0, 0, 0, 0, "u8 version (2), flags (1 a stream is configured on the AAC endpoint); u8[6] AAC configuration as the phone set it; u32 packets, payload bytes, frames (a frame is the packets of one RTP timestamp, also ended by a marker bit; counted only if all of it arrived), fragments (packets that continue a frame already started), packets lost by sequence, frames whose RTP timestamp step was not 1024; u32 largest byte total of any 12, 13 and 43 consecutive frames; u32 us from the first frame's first packet to the newest frame's; u16 largest packet payload, largest frame, smallest frame, last RTP timestamp step, frames whose first 6 bytes differ from the first frame's, packets with the marker bit (saturates at 65535); u16[13] frames by size in 128-byte bins (last bin 1,536 and over); u8[24] start of the first frame, u8[24] start of the largest frame; u32 bytes of the counted frames; u16 length of the first frame. A zero-length SET clears all but the configuration")
-#endif
-
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
 // Bluetooth AAC stream with no radio: Apple frames as RTP media packets into AVDTP (current_architecture.md "Bluetooth AAC injector (bench)").
 VC_CMD(0x83, BT_AAC_INJECT, diag_bt_aac_inject_get, diag_bt_aac_inject_set,

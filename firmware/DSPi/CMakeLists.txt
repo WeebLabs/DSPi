@@ -319,17 +319,6 @@ if (DSPI_SBC_PROF)
     target_compile_definitions(DSPi PRIVATE DSPI_SBC_PROF=1)
 endif()
 
-# DSPI_AAC_PROBE (bench instrumentation): a second AVDTP sink endpoint for AAC whose stream is
-# measured, never played (bluetooth_aac_plan.md section 7, Phase 0), read through DIAG.BT_AAC_PROBE.
-# Builds without it are byte-identical.
-option(DSPI_AAC_PROBE "Build the Bluetooth AAC stream probe (DIAG.BT_AAC_PROBE); needs DSPI_RADIO_BENCH" OFF)
-if (DSPI_AAC_PROBE)
-    if (NOT DSPI_RADIO_BENCH)
-        message(FATAL_ERROR "DSPI_AAC_PROBE needs DSPI_RADIO_BENCH")
-    endif()
-    target_compile_definitions(DSPi PRIVATE DSPI_AAC_PROBE=1)
-endif()
-
 # DSPI_EQ_PROF (bench instrumentation, RP2350): DWT cycle totals around every
 # dsp_cascade_block() call, read through DIAG.EQ_PROF (eq_prof.h). Release builds leave it OFF.
 option(DSPI_EQ_PROF "Build the EQ cascade cycle profiler (DIAG.EQ_PROF)" OFF)
@@ -414,9 +403,6 @@ option(DSPI_BT_AAC "Build the Bluetooth AAC sink endpoint and playout; RP2350 ra
 if (DSPI_BT_AAC)
     if (PICO_PLATFORM STREQUAL "rp2040" OR NOT DSPI_RADIO)
         message(FATAL_ERROR "DSPI_BT_AAC needs DSPI_RADIO on RP2350")
-    endif()
-    if (DSPI_AAC_PROBE)
-        message(FATAL_ERROR "DSPI_BT_AAC and DSPI_AAC_PROBE both own AVDTP SEID 2")
     endif()
     if (NOT DSPI_AAC_BENCH)
         set(DSPI_AAC_OPT "-Os" CACHE STRING "Optimisation level for the AAC decoder sources")

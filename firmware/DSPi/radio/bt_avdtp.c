@@ -31,34 +31,7 @@ static const uint8_t k_caps[] = { CAT_TRANSPORT, 0, CAT_CODEC, 6, 0x00, 0x00, 0x
 static const uint16_t k_hyp_ms[BT_HYP] = { 20, 40, 60, 100, 150, 200, 300 };
 static const uint16_t k_gap_ms[BT_GAP_BINS - 1] = { 10, 20, 50, 100, 200 };
 
-#ifdef DSPI_AAC_PROBE
-#define SEID_AAC      2u
-// MPEG-2 and MPEG-4 AAC LC, 44.1 and 48 kHz, 1 and 2 channels, VBR, 256,000 bit/s (plan section 6.1).
-static const uint8_t k_caps_aac[] = { CAT_TRANSPORT, 0, CAT_CODEC, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00, CAT_DELAY, 0 };
-static const uint8_t k_win_n[3] = { 12, 13, 43 };
-enum { AAC_SKIP_NONE, AAC_SKIP_TIMED, AAC_SKIP_UNTIMED };   // BtAacProbe.skip
-BtAacProbe bt_aac_probe;
-
-void bt_aac_probe_clear(void) {
-    BtAacProbe *q = &bt_aac_probe, keep = *q;
-    memset(q, 0, sizeof *q);
-    q->on = keep.on;
-    q->tl = keep.tl;
-    q->skip = keep.skip;
-    q->ts_skip = keep.ts_skip;
-    if (keep.cur) {   // cleared mid-frame: its tail must not start a frame
-        q->skip = AAC_SKIP_TIMED;
-        q->ts_skip = keep.ts_cur;
-    }
-    memcpy(q->cfg, keep.cfg, sizeof q->cfg);
-}
-
-// Our endpoints while idle; once configured, only the one the stream is on.
-static bool seid_ours(const BtHost *h, uint8_t s) {
-    if (h->av.state == BT_AV_IDLE) return s == SEID || s == SEID_AAC;
-    return s == (bt_aac_probe.on ? SEID_AAC : SEID);
-}
-#elif defined(DSPI_BT_AAC)
+#ifdef DSPI_BT_AAC
 #define SEID_AAC      2u
 // MPEG-2 and MPEG-4 AAC LC, 44.1 and 48 kHz, 1 and 2 channels, VBR, 256,000 bit/s (plan section 6.1).
 static const uint8_t k_caps_aac[] = { CAT_TRANSPORT, 0, CAT_CODEC, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00, CAT_DELAY, 0 };
@@ -106,39 +79,6 @@ static bool sbc_ok(const uint8_t *s) {
            one_bit(s[1] & 0x03u) && s[2] >= 2u && s[3] <= BT_SBC_MAX_BITPOOL && s[2] <= s[3];
 }
 
-#ifdef DSPI_AAC_PROBE
-// Takes whatever AAC element the phone sets: the capture is of its choice, not a check of it.
-static uint8_t set_config_aac(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat) {
-    if (h->av.state != BT_AV_IDLE) return E_SEP_IN_USE;
-    const uint8_t *aac = NULL;
-    uint8_t dr = 0;
-    for (uint16_t o = 2; o + 2u <= n; o = (uint16_t)(o + 2u + d[o + 1])) {
-        if (o + 2u + d[o + 1] > n) return E_UNSUPPORTED_CONFIG;
-        if (d[o] == CAT_CODEC) {
-            *cat = CAT_CODEC;
-            if (d[o + 1] != 8 || d[o + 2] != 0x00 || d[o + 3] != 0x02) return E_UNSUPPORTED_CONFIG;
-            aac = d + o + 4;
-        } else if (d[o] == CAT_DELAY && !d[o + 1] && h->ops.delay_get) {
-            dr = BT_DR_ON;
-        } else if (d[o] != CAT_TRANSPORT) {
-            *cat = d[o];
-            return E_UNSUPPORTED_CONFIG;
-        }
-    }
-    if (!aac) return E_UNSUPPORTED_CONFIG;
-    memset(&bt_aac_probe, 0, sizeof bt_aac_probe);
-    bt_aac_probe.on = true;
-    memcpy(bt_aac_probe.cfg, aac, 6);
-    // A stand-in SBC element at the stream's rate: bt_audio.c starts its (silent) playout from av.sbc.
-    const uint8_t sbc[4] = { (uint8_t)((aac[2] & 0x80u) ? 0x11u : 0x21u), 0x15, 2, BT_SBC_MAX_BITPOOL };
-    memcpy(h->av.sbc, sbc, 4);
-    h->av.int_seid = (uint8_t)(d[1] >> 2);
-    h->av.state = BT_AV_CONFIGURED;
-    h->av.dr = dr;
-    h->av.dr_sent = 0;
-    return 0;
-}
-#endif
 
 #ifdef DSPI_BT_AAC
 static uint32_t aac_bitrate(const uint8_t *c) { return (uint32_t)(c[3] & 0x7Fu) << 16 | (uint32_t)c[4] << 8 | c[5]; }
@@ -190,9 +130,6 @@ static uint8_t set_config_aac(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *
 
 static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat) {
     *cat = 0;
-#ifdef DSPI_AAC_PROBE
-    if (n >= 2 && (d[0] >> 2) == SEID_AAC) return set_config_aac(h, d, n, cat);
-#endif
 #ifdef DSPI_BT_AAC
     if (n >= 2 && (d[0] >> 2) == SEID_AAC && !h->ops.aac_off) return set_config_aac(h, d, n, cat);
 #endif
@@ -216,9 +153,6 @@ static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat)
     if (!sbc) return E_UNSUPPORTED_CONFIG;
     h->av.int_seid = (uint8_t)(d[1] >> 2);
     memcpy(h->av.sbc, sbc, 4);
-#ifdef DSPI_AAC_PROBE
-    bt_aac_probe.on = false;
-#endif
 #ifdef DSPI_BT_AAC
     h->av.codec = BT_CODEC_SBC;
 #endif
@@ -292,9 +226,6 @@ bool bt_av_send(BtHost *h) {
         n = (h->ini & 1u) ? 14 : 12;   // arg 1: the phone offered delay reporting
     }
     if (!put(h, ph, ini_sig(h->ini), MSG_CMD, d, n)) return false;
-#ifdef DSPI_AAC_PROBE
-    if (ph == BT_INI_SETCONF) bt_aac_probe.on = false;   // our own configuration is always SBC
-#endif
     if (ph == BT_INI_SETCONF) a->state = BT_AV_CONFIGURED;   // ours from here: a phone's Set Configuration finds it in use
 #ifdef DSPI_BT_AAC
     if (ph == BT_INI_SETCONF) a->codec = a->pass ? BT_CODEC_SBC : BT_CODEC_AAC;   // sbc kept until AAC is accepted
@@ -470,11 +401,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     uint8_t st = h->av.state, e, cat;
     switch (sig) {
     case SIG_DISCOVER: {
-#ifdef DSPI_AAC_PROBE
-        uint8_t use = st != BT_AV_IDLE ? 2u : 0u;   // one decoder: a configured stream takes both endpoints
-        uint8_t info[4] = { (uint8_t)(SEID << 2 | use), 0x08, (uint8_t)(SEID_AAC << 2 | use), 0x08 };
-        rsp(h, label, sig, MSG_ACCEPT, info, 4);
-#elif defined(DSPI_BT_AAC)
+#ifdef DSPI_BT_AAC
         uint8_t use = st != BT_AV_IDLE ? 2u : 0u;   // one decoder: a configured stream takes both endpoints
         uint8_t info[4] = { (uint8_t)(SEID << 2 | use), 0x08, (uint8_t)(SEID_AAC << 2 | use), 0x08 };
         rsp(h, label, sig, MSG_ACCEPT, info, h->ops.aac_off ? 2u : 4u);
@@ -486,13 +413,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     }
     case SIG_GET_CAPS:
     case SIG_GET_ALL_CAPS:
-#ifdef DSPI_AAC_PROBE
-        if (dn >= 1 && (d[0] >> 2) == SEID_AAC) {
-            rsp(h, label, sig, MSG_ACCEPT, k_caps_aac, sig == SIG_GET_ALL_CAPS && h->ops.delay_get ? sizeof k_caps_aac : sizeof k_caps_aac - 2u);
-            break;
-        }
-        seid_ok = dn >= 1 && (d[0] >> 2) == SEID;
-#elif defined(DSPI_BT_AAC)
+#ifdef DSPI_BT_AAC
         if (dn >= 1 && (d[0] >> 2) == SEID_AAC && !h->ops.aac_off) {   // capabilities hold whatever the state
             rsp(h, label, sig, MSG_ACCEPT, k_caps_aac, sig == SIG_GET_ALL_CAPS && h->ops.delay_get ? sizeof k_caps_aac : sizeof k_caps_aac - 2u);
             break;
@@ -508,15 +429,6 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         else rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
         break;
     case SIG_GET_CONFIG:
-#ifdef DSPI_AAC_PROBE
-        if (seid_ok && st != BT_AV_IDLE && bt_aac_probe.on) {
-            uint8_t c[14] = { [12] = CAT_DELAY };
-            memcpy(c, k_caps_aac, 6);
-            memcpy(c + 6, bt_aac_probe.cfg, 6);
-            rsp(h, label, sig, MSG_ACCEPT, c, (h->av.dr & BT_DR_ON) ? 14u : 12u);
-            break;
-        }
-#endif
 #ifdef DSPI_BT_AAC
         if (seid_ok && st != BT_AV_IDLE && h->av.codec == BT_CODEC_AAC) {
             uint8_t c[14] = { [12] = CAT_DELAY };
@@ -653,7 +565,7 @@ static void timing(BtHost *h, uint32_t ts, uint16_t smp, uint16_t lost, uint32_t
     }
 }
 
-#if defined(DSPI_AAC_PROBE) || defined(DSPI_BT_AAC)
+#ifdef DSPI_BT_AAC
 static uint16_t sat16(uint32_t v) { return (uint16_t)(v < 0xFFFFu ? v : 0xFFFFu); }
 #endif
 
@@ -803,98 +715,6 @@ static void aac_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint
 }
 #endif
 
-#ifdef DSPI_AAC_PROBE
-
-// The pending frame arrived whole: count it. Its RTP timestamp and arrival are those of its first packet.
-static void aac_frame_end(BtHost *h, BtAacProbe *q) {
-    uint16_t len = q->cur;
-    uint32_t i = q->frames & 63u;
-    q->cur = 0;
-    if (!q->frames) {
-        memcpy(q->first, q->head, BT_AAC_HEAD);
-        q->first_us = q->t_cur;
-        q->frame_min = q->frame_first = len;
-    } else if (memcmp(q->head, q->first, 6)) {
-        q->forms++;
-    }
-    if (q->run) {   // the previous counted frame is this one's neighbour
-        uint32_t d = q->ts_cur - q->ts_prev;
-        q->ts_delta = (uint16_t)(d > 0xFFFFu ? 0xFFFFu : d);
-        if (d != 1024u) q->ts_odd++;
-    }
-    q->ts_prev = q->ts_cur;
-    q->last_us = q->t_cur;
-    if (len < q->frame_min) q->frame_min = len;
-    if (len > q->frame_max) {
-        q->frame_max = len;
-        memcpy(q->big, q->head, BT_AAC_HEAD);
-    }
-    q->hist[len >> 7 < BT_AAC_BINS - 1u ? len >> 7 : BT_AAC_BINS - 1u]++;
-    for (unsigned w = 0; w < 3; w++) {
-        q->sum[w] += len;
-        if (q->run >= k_win_n[w]) q->sum[w] -= q->ring[(i - k_win_n[w]) & 63u];
-        if (q->run + 1u >= k_win_n[w] && q->sum[w] > q->win_max[w]) q->win_max[w] = q->sum[w];
-    }
-    q->ring[i] = len;
-    q->frame_bytes += len;
-    q->frames++;
-    q->run++;
-    h->ms.frames++;
-}
-
-// One media packet of the AAC stream. RFC 3016: every packet of a frame has its RTP timestamp, so a frame
-// ends before a new timestamp or at a marker bit. Rule and loss handling: current_architecture.md "AAC capture probe".
-static void aac_probe_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uint16_t lost, uint8_t cut) {
-    BtAacProbe *q = &bt_aac_probe;
-    const uint8_t *f = p + hl;
-    uint16_t fn = (uint16_t)(n - hl);
-    uint32_t ts = be32(p + 4);
-    bool mark = (p[1] & 0x80u) != 0;
-    q->packets++;
-    q->bytes += fn;
-    q->lost += lost;
-    q->markers += mark;
-    if (fn > q->pkt_max) q->pkt_max = fn;
-    if (cut || lost) {
-        q->run = 0;
-        memset(q->sum, 0, sizeof q->sum);
-        if (cut == CUT_START) {
-            q->cur = 0;
-            q->skip = AAC_SKIP_NONE;
-            q->tl = 0;
-        } else if (q->cur && ts == q->ts_cur) {   // the gap fell inside the pending frame, already timed
-            q->cur = 0;
-            q->skip = AAC_SKIP_TIMED;
-            q->ts_skip = ts;
-        } else if (!q->skip || ts != q->ts_skip) {   // this packet may be the tail of a frame whose start was lost
-            q->cur = 0;
-            q->tl = sat16((uint32_t)q->tl + lost + (q->skip == AAC_SKIP_UNTIMED));
-            q->skip = AAC_SKIP_UNTIMED;
-            q->ts_skip = ts;
-        }
-    }
-    if (q->skip) {
-        if (ts == q->ts_skip && !mark) return;
-        q->tl = sat16((uint32_t)q->tl + (q->skip == AAC_SKIP_UNTIMED));
-        q->skip = AAC_SKIP_NONE;
-        if (ts == q->ts_skip) return;   // the marker ended the skipped frame
-    }
-    if (q->cur && ts != q->ts_cur) aac_frame_end(h, q);
-    if (q->cur) {
-        q->fragments++;
-        q->cur = sat16((uint32_t)q->cur + fn);
-    } else {   // a frame's first packet: lateness is taken here, not when the next timestamp shows it complete
-        memset(q->head, 0, BT_AAC_HEAD);
-        memcpy(q->head, f, fn < BT_AAC_HEAD ? fn : BT_AAC_HEAD);
-        q->cur = fn;
-        q->ts_cur = ts;
-        q->t_cur = h->now_us;
-        if (h->av.state == BT_AV_STREAMING) timing(h, ts, 1024, q->tl, (q->cfg[2] & 0x80u) ? 48000u : 44100u);
-        q->tl = 0;
-    }
-    if (mark) aac_frame_end(h, q);
-}
-#endif
 
 // RTP time per SBC frame (Q12: a frame can be under a tick), from consecutive packets: the first delta over
 // the frames before it, then a rounded 1/16 average that ignores deltas more than 25 % off (a jump).
@@ -988,12 +808,6 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
     a->seq = seq;
     a->seq_ok = true;
     a->seq_probe = false;
-#ifdef DSPI_AAC_PROBE
-    if (bt_aac_probe.on) {
-        aac_probe_media(h, p, hl, n, lost, cut);
-        return;
-    }
-#endif
 #ifdef DSPI_BT_AAC
     if (a->codec == BT_CODEC_AAC) {
         aac_media(h, p, hl, n, lost, cut);
@@ -1078,7 +892,4 @@ void bt_av_kick(BtHost *h, uint32_t now_us) {
 
 void bt_av_reset(BtHost *h) {
     memset(&h->av, 0, sizeof h->av);
-#ifdef DSPI_AAC_PROBE
-    bt_aac_probe.on = false;   // the capture's figures stay readable after the phone leaves
-#endif
 }

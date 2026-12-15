@@ -47,6 +47,12 @@ decoder is also compiled for the Cortex-M33 and checked for double-precision cod
 - **Refusals.** CCE, LFE, PCE, SBR fill payloads, prediction, gain control, SCE in a stereo
   stream, HE-AAC and PS object types, explicit and backward-compatible SBR signalling, 960-sample
   frames, more than one subframe, program or layer: each returns an error, never audio.
+- **`codec_dec` hand-over.** `handover_test.c` runs the committed AC-3, DTS and Apple VBR bench
+  vectors through one `CodecDecoder` union in the order S/PDIF, AAC, S/PDIF and back, applying the
+  `codec_owner.h` rule at each claim. Every decode after a hand-over must equal the clean-union
+  decode bit for bit; the AC-3 and DTS ones are also the device bench `.sum` checksums. DTS is
+  restarted over AAC tables with its cached-filter flags forced to every value. Built with ASan
+  only, because liba52's bit reader shifts signed values and UBSan stops on it.
 
 ## Firmware bench
 
