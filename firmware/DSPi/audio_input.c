@@ -107,7 +107,12 @@ volatile uint8_t pending_input_source = INPUT_SOURCE_USB;
 
 void input_source_queue(uint8_t src, uint8_t by) {
 #if DSPI_RADIO
-    if (by == INPUT_REQ_HAND) bt_audio_input_chosen();
+    if (by == INPUT_REQ_HAND) {
+        bt_audio_input_chosen();
+#ifdef DSPI_AIRPLAY_INPUT
+        airplay_input_chosen();
+#endif
+    }
 #else
     (void)by;
 #endif

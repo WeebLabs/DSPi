@@ -377,25 +377,14 @@ static VcResult radio_ble_status_get(VcCtx *c) {
 }
 
 #if defined(DSPI_RADIO_AIRPLAY)
-static VcResult radio_airplay_config_get(VcCtx *c) {
-    const RadioStoreRec *r = wireless_store();
-    uint16_t q = wireless_airplay_pending();
-    vc_out_u8(c, 0, r ? r->airplay : 0);
-    vc_out_u8(c, 1, (uint8_t)((q ? 1u : 0u) | (r && r->airplay ? 2u : 0u)));
-    vc_out_u8(c, 2, (uint8_t)q);
-    return VC_OK;
-}
-
-static VcResult radio_airplay_config_set(VcCtx *c) {
-    RADIO_SET_NEEDS_RADIO();
-    if (c->in[0] > 1) return VC_ERR_VALUE;
+// As Bluetooth's: the input leaves AirPlay before the receiver goes off.
+static bool ap_input_now(void) {
 #ifdef DSPI_AIRPLAY_INPUT
-    // As Bluetooth's: the input leaves AirPlay before the receiver goes off.
-    if (!c->in[0] && (active_input_source == INPUT_SOURCE_AIRPLAY ||
-                      (input_source_change_pending && pending_input_source == INPUT_SOURCE_AIRPLAY)))
-        return VC_ERR_STATE;
+    return active_input_source == INPUT_SOURCE_AIRPLAY ||
+           (input_source_change_pending && pending_input_source == INPUT_SOURCE_AIRPLAY);
+#else
+    return false;
 #endif
-    return (VcResult)wireless_airplay_set(c->in[0] != 0);
 }
 
 static VcResult radio_airplay_status_get(VcCtx *c) {
@@ -435,23 +424,71 @@ static VcResult radio_bt_audio_status_get(VcCtx *c) {
     return VC_OK;
 }
 
-static VcResult radio_bt_config_get(VcCtx *c) {
+static VcResult bt_cfg_set(uint8_t v) {
+    if (v & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
+    // The input must leave Bluetooth before the sink goes off (the playout would lose its host).
+    if (!(v & BT_CFG_ON) && (active_input_source == INPUT_SOURCE_BLUETOOTH ||
+                             (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH)))
+        return VC_ERR_STATE;
+    return (VcResult)wireless_bt_set(v);
+}
+
+// Wireless audio sources, one row each over the stored bt_cfg, airplay and wl_auto bytes.
+// Layout: pages/radio.def; design: wireless_sources_spec.md section 4.
+enum { WL_SRC_BT = 0, WL_SRC_AIRPLAY, WL_SRC_VBAN, WL_SRC_N };
+enum { WL_F_ON = 0x01, WL_F_DISC = 0x02, WL_F_CONN = 0x04, WL_F_AUTO = 0x08 };
+enum { WL_C_BUILT = 0x01, WL_C_AUTO = 0x02, WL_C_SCAN = 0x04, WL_C_INPUT = 0x08 };
+_Static_assert(WL_F_ON == BT_CFG_ON && WL_F_DISC == BT_CFG_DISCOVERABLE && WL_F_CONN == BT_CFG_CONNECTABLE &&
+               WL_F_AUTO == BT_CFG_AUTO_SWITCH, "the Bluetooth row is bt_cfg");
+
+static void wl_row(VcCtx *c, uint8_t src, uint8_t eff, uint8_t stored, uint8_t caps, uint8_t live) {
+    vc_out_u8(c, 4u + 4u * src, eff);
+    vc_out_u8(c, 5u + 4u * src, stored);
+    vc_out_u8(c, 6u + 4u * src, caps);
+    vc_out_u8(c, 7u + 4u * src, live);
+}
+
+static VcResult radio_wl_sources_get(VcCtx *c) {
     const RadioStoreRec *r = wireless_store();
+    bool radio = wireless_present();
+    vc_out_u8(c, 0, WL_SRC_N);
+    vc_out_u8(c, 1, 4);
+    vc_out_u8(c, 2, wireless_store_write_pending() ? 1u : 0u);
     uint16_t q = wireless_bt_pending();
-    vc_out_u8(c, 0, r ? r->bt_cfg : 0);
-    vc_out_u8(c, 1, (uint8_t)(((q & 0x100u) ? 1u : 0u) | ((q & 0x200u) ? 2u : 0u)));
-    vc_out_u8(c, 2, (uint8_t)q);
+    uint8_t queued = (q & 0x100u) ? 1u << WL_SRC_BT : 0u;
+    uint8_t bt = r ? r->bt_cfg : 0u;
+    wl_row(c, WL_SRC_BT, (q & 0x100u) ? (uint8_t)q : bt, bt, WL_C_BUILT | WL_C_AUTO | WL_C_SCAN | WL_C_INPUT,
+           radio ? bt_audio_wl_live() : 0u);
+#if defined(DSPI_RADIO_AIRPLAY)
+    uint16_t qe = wireless_airplay_pending(), qa = wireless_ap_auto_pending();
+    uint8_t on = r && r->airplay ? WL_F_ON : 0u, au = r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY) ? WL_F_AUTO : 0u;
+    uint8_t eff = (uint8_t)((qe ? ((qe & 1u) ? WL_F_ON : 0u) : on) | (qa ? ((qa & 1u) ? WL_F_AUTO : 0u) : au));
+    if (qe | qa) queued |= 1u << WL_SRC_AIRPLAY;
+#ifdef DSPI_AIRPLAY_INPUT
+    uint8_t caps = WL_C_BUILT | WL_C_AUTO | WL_C_INPUT;
+#else
+    uint8_t caps = WL_C_BUILT | WL_C_AUTO;
+#endif
+    wl_row(c, WL_SRC_AIRPLAY, eff, (uint8_t)(on | au), caps, radio ? airplay_wl_live() : 0u);
+#endif
+    vc_out_u8(c, 3, queued);
     return VC_OK;
 }
 
-static VcResult radio_bt_config_set(VcCtx *c) {
+static VcResult radio_wl_sources_set(VcCtx *c) {
     RADIO_SET_NEEDS_RADIO();
-    if (c->in[0] & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;
-    // The input must leave Bluetooth before the sink goes off (the playout would lose its host).
-    if (!(c->in[0] & BT_CFG_ON) && (active_input_source == INPUT_SOURCE_BLUETOOTH ||
-                                    (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH)))
-        return VC_ERR_STATE;
-    return (VcResult)wireless_bt_set(c->in[0]);
+    uint8_t src = c->in[0], v = c->in[1];
+    if (src >= WL_SRC_N) return VC_ERR_VALUE;
+    if (src == WL_SRC_BT) return bt_cfg_set(v);
+#if defined(DSPI_RADIO_AIRPLAY)
+    if (src == WL_SRC_AIRPLAY) {
+        if (v & (uint8_t)~(WL_F_ON | WL_F_AUTO)) return VC_ERR_VALUE;
+        if (!(v & WL_F_ON) && ap_input_now()) return VC_ERR_STATE;
+        VcResult e = (VcResult)wireless_airplay_set((v & WL_F_ON) != 0);
+        return e != VC_OK ? e : (VcResult)wireless_ap_auto_set((v & WL_F_AUTO) != 0);
+    }
+#endif
+    return VC_ERR_UNSUPPORTED;   // not built in this image (VBAN never yet)
 }
 
 static VcResult radio_bt_remote_get(VcCtx *c) {

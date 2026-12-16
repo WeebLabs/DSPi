@@ -294,8 +294,8 @@ typedef enum {
     CS_NOUN_WIFI_RSSI      = 96, // continuous dB(m) -100..-20, read-only; -100 while not joined
     CS_NOUN_WIFI_CONNECTED = 97, // bool, read-only: joined with an address
     CS_NOUN_WIFI_ENABLE    = 98, // bool: RADIO.WIFI_ENABLE (stored)
-    CS_NOUN_BT_ENABLE      = 99, // bool: the BT_CFG_ON bit of RADIO.BT_CONFIG (stored)
-    CS_NOUN_AIRPLAY_ENABLE = 100, // bool: RADIO.AIRPLAY_CONFIG (stored; AirPlay images only)
+    CS_NOUN_BT_ENABLE      = 99, // bool: the BT_CFG_ON bit of RADIO.WL_SOURCES row 0 (stored)
+    CS_NOUN_AIRPLAY_ENABLE = 100, // bool: the enable bit of RADIO.WL_SOURCES row 1 (stored; AirPlay images only)
     // --- caps v26 additions (radio builds) ---
     CS_NOUN_BT_STREAM      = 101, // text: "Off", "Idle", "Connected" or "SBC 328k 44.1k"
     CS_NOUN_BT_BITRATE     = 102, // continuous kbps 0..1000, read-only; 0 while not streaming
@@ -306,7 +306,7 @@ typedef enum {
     CS_NOUN_COUNT
 } CsNoun;
 
-// Nouns whose command is a USB-only SET (RADIO.BT_CONFIG, RADIO.AIRPLAY_CONFIG). The front panel may
+// Nouns whose command is a USB-only SET (RADIO.WL_SOURCES). The front panel may
 // send it, so only USB may bind one or fire a macro holding one; see current_architecture.md, "Radio page nouns".
 static inline bool cs_noun_usb_only(uint8_t noun) {
     return noun == CS_NOUN_BT_ENABLE || noun == CS_NOUN_AIRPLAY_ENABLE;

@@ -182,6 +182,9 @@ typedef struct {
 // Clears the session (not the owner's fields) and listens on AP_PORT_RTSP in TCP slot 0. u must be
 // 4-byte aligned and at least sizeof(ApRsaScratch); what lies past the scratch need is ring.
 void ap_recv_start(ApRecv *a);
+// After ap_recv_start(): an open connection on AP_PORT_RTSP that another listener accepted (the doorman,
+// ap_door.h) becomes the session, with head (n bytes it took) as the first bytes of its first request.
+void ap_recv_adopt(ApRecv *a, const uint8_t *head, uint16_t n);
 // Stops listening (aborting any connection). The struct may be reused once this returns.
 void ap_recv_stop(ApRecv *a);
 // NetIf UDP datagram (small or large frame). Returns false when the port is not AirPlay's.

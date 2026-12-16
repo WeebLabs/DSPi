@@ -82,9 +82,12 @@ void net_tcp_listen(NetTcp *t, uint8_t li, uint16_t port, const NetTcpOps *ops, 
     if (li >= NET_TCP_LISTENERS) return;
     NetTcpListen *l = &t->lst[li];
     if (t->state != TCP_CLOSED && t->li == li) {
-        if (ops && l->tx == tx && l->port == port) {
-            l->ops = ops;   // same listener refreshed: the connection stays
+        // Same port refreshed: the connection stays, on a new send buffer only while the old holds nothing.
+        if (ops && l->port == port && (l->tx == tx || !t->txl)) {
+            l->ops = ops;
             l->ctx = ctx;
+            l->tx = tx;
+            l->tx_cap = tx_cap;
             return;
         }
         if (t->state == TCP_TIME_WAIT) {

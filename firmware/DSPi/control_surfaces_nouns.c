@@ -484,6 +484,20 @@ static uint8_t cs_bt_cfg_effective(void) {
     return (q & 0x100u) ? (uint8_t)q : r ? r->bt_cfg : 0u;
 }
 
+// RADIO.WL_SOURCES rows and the bits the nouns touch (pages/radio.def).
+enum { CS_WL_SRC_BT = 0, CS_WL_SRC_AIRPLAY = 1, CS_WL_ON = 0x01, CS_WL_AUTO = 0x08 };
+
+#if defined(DSPI_RADIO_AIRPLAY)
+// The AirPlay row (enable 1, auto switch 8) as it will stand once any queued write lands.
+static uint8_t cs_ap_row_effective(void) {
+    const RadioStoreRec *r = wireless_store();
+    uint16_t qe = wireless_airplay_pending(), qa = wireless_ap_auto_pending();
+    bool on = qe ? (qe & 1u) != 0 : (r && r->airplay);
+    bool au = qa ? (qa & 1u) != 0 : (r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY));
+    return (uint8_t)((on ? CS_WL_ON : 0u) | (au ? CS_WL_AUTO : 0u));
+}
+#endif
+
 // The Wi-Fi state in a panel's ~10 value columns.
 static const char *cs_wifi_state_text(const RadioStoreRec *r, const WifiJoin *w, bool ip) {
     switch (w->state) {
@@ -779,12 +793,8 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             return (float)(ms > CS_BT_BUFFER_MAX_MS ? CS_BT_BUFFER_MAX_MS : ms);
         }
 #if defined(DSPI_RADIO_AIRPLAY)
-        case CS_NOUN_AIRPLAY_ENABLE: {
-            const RadioStoreRec *r = wireless_store();
-            uint16_t q = wireless_airplay_pending();
-            if (!wireless_present()) return 0.0f;
-            return (q ? (q & 1u) : r ? r->airplay : 0u) ? 1.0f : 0.0f;
-        }
+        case CS_NOUN_AIRPLAY_ENABLE:
+            return wireless_present() && (cs_ap_row_effective() & CS_WL_ON) ? 1.0f : 0.0f;
         case CS_NOUN_AIRPLAY_BITRATE: return cs_stream_kbps(CS_NOUN_AIRPLAY_STREAM, (float)CS_AP_KBPS_MAX);
 #endif
 #endif
@@ -800,6 +810,7 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
     uint16_t id, addr = 0;
     float f = value;              // f32 payload (len 4)
     uint8_t u = (uint8_t)value;   // u8 payload (len 1)
+    uint8_t wl[2] = { 0, 0 };     // RADIO.WL_SOURCES row SET (len 2)
     uint16_t len = 4;
     switch (noun) {
         case CS_NOUN_USER_VOLUME:        id = VC_ROUTE_USER_VOLUME;      break;
@@ -891,18 +902,24 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
         // Every write is a flash write with an output restart: a FOLLOW switch re-sends its position at
         // each boot, so an unchanged value sends nothing.
         case CS_NOUN_WIFI_ENABLE:
-#if defined(DSPI_RADIO_AIRPLAY)
-        case CS_NOUN_AIRPLAY_ENABLE:
-#endif
             u = (value >= 0.5f) ? 1 : 0;
             if ((cs_noun_get(noun, 0, 0) >= 0.5f) == (u != 0)) return true;
-#if defined(DSPI_RADIO_AIRPLAY)
-            id = (noun == CS_NOUN_WIFI_ENABLE) ? VC_RADIO_WIFI_ENABLE : VC_RADIO_AIRPLAY_CONFIG;
-#else
             id = VC_RADIO_WIFI_ENABLE;
-#endif
             len = 1;
             break;
+#if defined(DSPI_RADIO_AIRPLAY)
+        case CS_NOUN_AIRPLAY_ENABLE: {
+            // The row SET writes the auto switch too, so it carries the effective one unchanged.
+            uint8_t row = cs_ap_row_effective();
+            uint8_t on = (value >= 0.5f) ? CS_WL_ON : 0u;
+            if ((row & CS_WL_ON) == on) return true;
+            wl[0] = CS_WL_SRC_AIRPLAY;
+            wl[1] = (uint8_t)((row & ~CS_WL_ON) | on);
+            id = VC_RADIO_WL_SOURCES;
+            len = 2;
+            break;
+        }
+#endif
         case CS_NOUN_BT_ENABLE: {
             // Off clears the on bit alone. On with neither scan bit set adds both, as a host "on" does,
             // or no phone could find or reconnect to the sink.
@@ -913,8 +930,10 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             else
                 u = (uint8_t)(cfg & ~BT_CFG_ON);
             if (u == cfg) return true;
-            id = VC_RADIO_BT_CONFIG;
-            len = 1;
+            wl[0] = CS_WL_SRC_BT;
+            wl[1] = u;
+            id = VC_RADIO_WL_SOURCES;
+            len = 2;
             break;
         }
 #endif
@@ -997,7 +1016,8 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             }
             break;
     }
-    const void *payload = (len == 4) ? (const void *)&f : (len == 1) ? (const void *)&u : NULL;
+    const void *payload = (len == 4) ? (const void *)&f : (len == 2) ? (const void *)wl
+                        : (len == 1) ? (const void *)&u : NULL;
     return vc_set(CTRL_SOURCE_GPIO, id, addr, payload, len) != VC_ERR_BUSY;
 }
 

@@ -1553,6 +1553,13 @@ void ap_recv_start(ApRecv *a) {
     net_tcp_listen(t, 0, AP_PORT_RTSP, &k_ops, a, a->tx, AP_TX_BYTES);
 }
 
+void ap_recv_adopt(ApRecv *a, const uint8_t *head, uint16_t n) {
+    NetTcp *t = a->tcp;
+    if (t->state != TCP_ESTABLISHED || t->li != 0 || t->lport != AP_PORT_RTSP) return;
+    tcp_event(a, t, TCP_EV_OPEN, 0);
+    if (n) tcp_recv(a, t, head, n);
+}
+
 void ap_recv_stop(ApRecv *a) {
     net_tcp_listen(a->tcp, 0, 0, NULL, NULL, NULL, 0);
     session_end(a);

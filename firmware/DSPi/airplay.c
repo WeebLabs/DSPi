@@ -1,13 +1,14 @@
 /*
- * airplay.c: see airplay.h. The receiver and the playout live in the input capture arena, which
- * AirPlay owns only while it is the selected input; only then is it advertised and reachable
- * ("AirPlay as an input (stage 7)" in current_architecture.md).
+ * airplay.c: see airplay.h. The receiver and the playout live in the input capture arena, which AirPlay
+ * owns only while it is the selected input. With auto switch on, a doorman holds a sender's first request
+ * while the input switch hands the arena over (wireless_sources_spec.md section 6).
  */
 #include "airplay.h"
 
 #include <string.h>
 #include "bg_job.h"
 #include "input_source_names.h"
+#include "radio/ap_door.h"
 #include "radio/ap_recv.h"
 #include "radio/net_mdns.h"
 #include "radio/radio_boot.h"
@@ -35,7 +36,6 @@ typedef struct {
     void    *prev_udp_ctx;
     NetUdpFn prev_big;
     void    *prev_big_ctx;
-    char     name[32];   // the instance name mDNS advertises, until it commits a rename
 } ApLease;
 // Arena: the lease, then the ring, whose base and size are set when the lease is taken. On RP2350 the
 // playout has its own .bss block so the ring fits the worst packets at about 143 ms (airplay_plan.md A3).
@@ -63,7 +63,13 @@ static RadioBoot *s_rb;
 static NetTcp    *s_tcp;
 static NetMdns   *s_mdns;
 static bool       s_enabled;
+static bool       s_auto;         // stored auto switch: the doorman listens while AirPlay is not leased
 static bool       s_sel;          // the selected input: the arena is AirPlay's
+static bool       s_claim;        // the doorman requested the switch; ends when the session plays or ends
+static uint8_t    s_ret;          // the input the auto switch left, plus one (WL_AUTO_NONE): RAM only
+static uint32_t   s_live_us;      // last full pass that saw a session: the return waits WL_SHARE_HOLD_US after it
+static ApDoor     s_door;
+static char       s_name[32];     // the instance name mDNS advertises, until it commits a rename
 static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the ring's default
 static uint32_t   s_skip_seen;    // slot 0's skipped frames after the last write
 volatile bool     airplay_live;
@@ -79,14 +85,9 @@ const ApRsaKey *airplay_key(void) { return &ap_airplay_key; }
 
 static uint32_t now_us(void) { return time_us_32(); }
 static void kick(void) { bg_job_start(&s_job); }
-// The lease holds the advertised name; with no lease (goodbye after it ended) the unit name stands in.
 static void name_fn(char out[32], bool commit) {
-    if (!s_ap) {
-        device_name_get(out);
-        return;
-    }
-    if (commit) device_name_get(lease()->name);
-    memcpy(out, lease()->name, 32);
+    if (commit) device_name_get(s_name);
+    memcpy(out, s_name, 32);
 }
 
 // The job runs outside the radio poll: TCP output it leaves (reply bytes, a FIN, the window that reopens
@@ -219,6 +220,127 @@ static bool on_big(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     return l->prev_big ? l->prev_big(l->prev_big_ctx, n, s, u) : false;
 }
 
+// ---- the doorman (radio/ap_door.h), from the TCP callbacks inside radio passes and from airplay_poll() ----
+
+static bool door_accept(void *ctx, uint32_t ip, uint16_t port) {
+    (void)ctx, (void)ip, (void)port;
+    return s_door.st == AP_DOOR_IDLE;
+}
+
+static uint16_t door_space(void *ctx) {
+    (void)ctx;
+    uint8_t st = s_door.st;
+    return st == AP_DOOR_IDLE || st == AP_DOOR_PEEK ? (uint16_t)(AP_DOOR_PEEK_N - s_door.n)
+         : st == AP_DOOR_WAIT ? 0u : (uint16_t)NET_TCP_WND_MAX;
+}
+
+static void door_reply(NetTcp *t) {
+    net_tcp_write(t, s_door.buf, ap_door_reply(&s_door));
+    net_tcp_close(t);
+    s_door.st = AP_DOOR_SHUT;
+}
+
+static void door_refuse(NetTcp *t) {
+    if (ap_door_refuse(&s_door)) door_reply(t);
+    wireless_wake();   // the window opens
+}
+
+static bool target_is(uint8_t src) {
+    return (input_source_change_pending ? pending_input_source : active_input_source) == src;
+}
+
+// The first request's opening bytes are in: the arbiter decides (wl_share.h wl_share_ap_auto()).
+static void door_decide(NetTcp *t) {
+    if (!ap_door_peek_ok(&s_door)) {
+        net_tcp_abort(t);
+        s_door.st = AP_DOOR_SHUT;
+        return;
+    }
+    uint8_t v = wl_share_ap_auto(s_enabled, s_auto, airplay_selectable(), bt_audio_streaming(), input_source_change_pending,
+                                 pending_input_source == INPUT_SOURCE_AIRPLAY);
+    uint8_t from = wl_share_auto_from(active_input_source, INPUT_SOURCE_BLUETOOTH, bt_audio_auto_ret());
+    if (v == WL_AP_TAKE && !input_source_request(INPUT_SOURCE_AIRPLAY, INPUT_REQ_AP_AUTO)) v = WL_AP_REFUSE;
+    if (v == WL_AP_REFUSE) {
+        door_refuse(t);
+        return;
+    }
+    if (v == WL_AP_TAKE) {
+        s_ret = wl_share_auto_arm(s_ret, from, INPUT_SOURCE_AIRPLAY);
+        s_claim = true;
+        s_live_us = time_us_32();
+    }
+    s_door.st = AP_DOOR_WAIT;
+    s_door.until = time_us_32() + AP_DOOR_WAIT_US;
+    wireless_wake();
+}
+
+static uint16_t door_recv(void *ctx, NetTcp *t, const uint8_t *d, uint16_t n) {
+    (void)ctx;
+    if (s_door.st == AP_DOOR_PEEK) {
+        uint16_t k = ap_door_peek(&s_door, d, n);
+        if (s_door.n == AP_DOOR_PEEK_N) door_decide(t);
+        return k;
+    }
+    if (s_door.st == AP_DOOR_REFUSE && ap_door_scan(&s_door, d, n)) door_reply(t);
+    return s_door.st == AP_DOOR_WAIT ? 0u : n;   // a waiting window is shut
+}
+
+static void door_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
+    (void)ctx, (void)why;
+    if (ev == TCP_EV_OPEN) {
+        s_door.st = AP_DOOR_PEEK;
+        s_door.n = 0;
+        s_door.until = time_us_32() + AP_DOOR_PEEK_US;
+    } else if (ev == TCP_EV_PEER_FIN) {
+        net_tcp_close(t);
+        if (s_door.st != AP_DOOR_REFUSE) s_door.st = AP_DOOR_SHUT;
+    } else if (ev == TCP_EV_END && s_door.st != AP_DOOR_OFF) {
+        s_door.st = AP_DOOR_IDLE;
+        s_door.n = 0;
+    }
+}
+
+static const NetTcpOps k_door_ops = { door_accept, door_recv, door_space, door_event };
+
+// Listening follows the settings; a peek or a wait past its deadline (or a switch gone elsewhere) ends.
+static void door_sync(uint32_t now) {
+    bool want = wl_share_ap_door(airplay_selectable(), s_auto, s_ap != NULL);   // selectable: enabled, RP2350
+    if (want && s_door.st == AP_DOOR_OFF) {
+        memset(&s_door, 0, sizeof s_door);
+        s_door.st = AP_DOOR_IDLE;
+        net_tcp_listen(s_tcp, 0, AP_PORT_RTSP, &k_door_ops, NULL, s_door.buf, AP_DOOR_BUF);
+    } else if (!want && s_door.st != AP_DOOR_OFF && !s_ap) {
+        s_door.st = AP_DOOR_OFF;
+        net_tcp_listen(s_tcp, 0, 0, NULL, NULL, NULL, 0);
+        wireless_wake();   // the connection, if any, owes an RST
+    }
+    bool late = (int32_t)(now - s_door.until) >= 0;
+    if (s_door.st == AP_DOOR_PEEK && late) {
+        net_tcp_abort(s_tcp);
+        s_door.st = AP_DOOR_SHUT;
+        wireless_wake();
+    } else if (s_door.st == AP_DOOR_WAIT && (late || !target_is(INPUT_SOURCE_AIRPLAY))) {
+        door_refuse(s_tcp);
+    }
+}
+
+static void adv_sync(void) {
+    bool want = s_ap || s_door.st != AP_DOOR_OFF;
+    if (want != s_mdns->want_raop) net_mdns_raop(s_mdns, want, AP_PORT_RTSP, k_raop_txt, name_fn, time_us_32());
+}
+
+// The session's end, then the return once no session has followed for WL_SHARE_HOLD_US (spec section 7).
+static void auto_poll(uint32_t now) {
+    bool live = s_door.st == AP_DOOR_WAIT || (s_ap && (s_ap->info.state != AP_ST_IDLE || ap_recv_playing(s_ap)));
+    if (s_claim && s_door.st != AP_DOOR_WAIT && !(s_ap && s_ap->info.state != AP_ST_IDLE && !ap_recv_playing(s_ap)))
+        s_claim = false;
+    if (live) s_live_us = now;
+    bool gone = !live && now - s_live_us >= WL_SHARE_HOLD_US;
+    uint8_t target = input_source_change_pending ? pending_input_source : active_input_source;
+    uint8_t r = wl_share_auto_return(&s_ret, s_enabled && s_auto, target, INPUT_SOURCE_AIRPLAY, gone);
+    if (r != WL_AUTO_NONE) input_source_request((uint8_t)(r - 1u), INPUT_REQ_AP_AUTO);
+}
+
 static void lease_take(void) {
     ApLease *l = lease();
     ApRecv *a = &l->core;
@@ -233,7 +355,6 @@ static void lease_take(void) {
     a->u_cap = (uint16_t)AP_U_CAP;
     a->lat_ms = s_latency_ms;
     a->play = play();
-    ap_recv_start(a);
     l->prev_udp = n->on_udp;
     l->prev_udp_ctx = n->udp_ctx;
     l->prev_big = n->on_big_udp;
@@ -247,7 +368,12 @@ static void lease_take(void) {
     s_job.ctx = a;
     bg_job_register(&s_job);
     s_ap = a;
-    net_mdns_raop(s_mdns, true, AP_PORT_RTSP, k_raop_txt, name_fn, time_us_32());
+    // A connection the doorman holds becomes the session; one it is refusing is reset first.
+    uint8_t ds = s_door.st;
+    if (ds == AP_DOOR_REFUSE || ds == AP_DOOR_SHUT) net_tcp_listen(s_tcp, 0, 0, NULL, NULL, NULL, 0);
+    s_door.st = AP_DOOR_OFF;
+    ap_recv_start(a);
+    if (ds == AP_DOOR_PEEK || ds == AP_DOOR_WAIT) ap_recv_adopt(a, s_door.buf, s_door.n);
 }
 
 // Nothing of the lease is touched after this returns.
@@ -264,8 +390,7 @@ static void lease_end(void) {
     n->big_ctx = l->prev_big_ctx;
     s_ap = NULL;
     airplay_live = false;
-    net_mdns_raop(s_mdns, false, AP_PORT_RTSP, k_raop_txt, name_fn, time_us_32());
-    wireless_wake();   // the stopped listener owes its connection an RST
+    wireless_wake();   // the stopped listener owes its connection an RST; the doorman and mDNS follow
 }
 
 void airplay_init(RadioBoot *rb, NetTcp *t, NetMdns *m) {
@@ -277,16 +402,21 @@ void airplay_init(RadioBoot *rb, NetTcp *t, NetMdns *m) {
     s_mdns = m;
 }
 
-void airplay_config(bool enabled) {
+void airplay_config(bool enabled, bool auto_sw) {
     s_enabled = enabled;
+    s_auto = auto_sw;
+    if (!(enabled && auto_sw)) s_ret = WL_AUTO_NONE;   // the return belongs to the auto switch
     if (!enabled && s_ap) lease_end();
+    wireless_wake();   // the doorman and the advertisement follow
 }
 
 void airplay_poll(void) {
-    if (!s_ap) {
-        if (!wl_share_ap_lease(s_enabled, s_sel)) return;
-        lease_take();
-    }
+    uint32_t now = time_us_32();
+    door_sync(now);
+    if (!s_ap && wl_share_ap_lease(s_enabled, s_sel)) lease_take();
+    auto_poll(now);
+    adv_sync();
+    if (!s_ap) return;
     // The bench sink's buffer, if lent, gives way to the lease's.
     RadioSvc *s = &s_rb->svc;
     if (s_rb->net.link && s->big_buf != s_ap->big) radio_svc_lend_big(s, s_ap->big, AP_BIG_BYTES);
@@ -294,6 +424,15 @@ void airplay_poll(void) {
 }
 
 bool airplay_playing(void) { return s_ap && ap_recv_playing(s_ap); }
+bool airplay_started(void) { return s_claim || airplay_playing(); }
+uint8_t airplay_auto_ret(void) { return s_ret; }
+void airplay_input_chosen(void) { s_ret = WL_AUTO_NONE; }
+
+uint8_t airplay_wl_live(void) {
+    return (uint8_t)((active_input_source == INPUT_SOURCE_AIRPLAY ? 1u : 0u) |
+                     (s_mdns && s_mdns->want_raop && s_mdns->state == MDNS_ON ? 2u : 0u) | (airplay_playing() ? 4u : 0u) |
+                     (s_ret != WL_AUTO_NONE ? 8u : 0u) | (s_door.st == AP_DOOR_WAIT ? 16u : 0u));
+}
 
 // Asked by ap_recv.c at a stream's ANNOUNCE, SETUP and RECORD, never per pass.
 bool ap_recv_source_busy(void) { return !wl_share_ap_start_ok(bt_audio_streaming()); }
@@ -307,10 +446,10 @@ uint32_t RADIO_HOT_RAM(airplay_next_us)(uint32_t now) {
 }
 
 void airplay_rename(void) {
-    if (!s_ap) return;
+    if (!s_mdns->want_raop) return;
     char now[32];
     device_name_get(now);
-    if (memcmp(now, lease()->name, sizeof now) != 0) net_mdns_raop_rename(s_mdns, time_us_32());
+    if (memcmp(now, s_name, sizeof now) != 0) net_mdns_raop_rename(s_mdns, time_us_32());
 }
 
 // ---- AirPlay as the input source (main.c) ----

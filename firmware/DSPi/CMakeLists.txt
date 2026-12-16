@@ -278,7 +278,7 @@ if (DSPI_RADIO)
             DEPENDS ${AIRPLAY_KEY_TOOL} ${DSPI_AIRPLAY_KEY}
             COMMENT "Generating the AirPlay key header"
             VERBATIM)
-        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c radio/ap_play.c radio/alac_dec.c airplay.c ${AIRPLAY_KEY_H})
+        target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c radio/ap_door.c radio/ap_play.c radio/alac_dec.c airplay.c ${AIRPLAY_KEY_H})
         # The M33 order-4 ALAC predictor, in RAM (tools/alac_test/m33_check.sh); RP2040 keeps the C pred4().
         if (NOT PICO_PLATFORM STREQUAL "rp2040")
             target_sources(DSPi PRIVATE radio/alac_dec_m33.S)

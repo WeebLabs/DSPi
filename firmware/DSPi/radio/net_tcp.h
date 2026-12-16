@@ -80,7 +80,8 @@ typedef struct NetTcp {
 // Installs the receive hook on n.
 void net_tcp_init(NetTcp *t, NetIf *n);
 // Slot li listens on port; tx is the app's send buffer. ops NULL stops listening and aborts
-// that listener's connection.
+// that listener's connection. The same port again hands its connection to the new ops (and to a new
+// buffer while the old one holds nothing); otherwise the connection is aborted.
 void net_tcp_listen(NetTcp *t, uint8_t li, uint16_t port, const NetTcpOps *ops, void *ctx,
                     uint8_t *tx, uint16_t tx_cap);
 // While UP: once net_tcp_next_us() is reached, or at once on link or address loss. Queues at most

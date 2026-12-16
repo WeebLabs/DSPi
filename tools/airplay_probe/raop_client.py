@@ -500,7 +500,7 @@ def main(argv=None):
     after = rs.get_airplay(dev)
     if a.once:
         return compare_stream(c, rs, stream, before, after)
-    print(rs.fmt_airplay(after, rs.get_airplay_config(dev)))
+    print(rs.fmt_airplay(after, rs.get_airplay_row(dev)))
     got = after["packets"] - before["packets"]
     got_b = after["bytes"] - before["bytes"]
     ok = got == c.sent and got_b == c.sent_bytes

@@ -35,8 +35,10 @@ DIAG_BT_HEADROOM = 0xF080
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
-RADIO_AIRPLAY_CONFIG, RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D43, 0x0D44, 0x0D45
-RADIO_BT_AUDIO_STATUS, RADIO_BT_CONFIG, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D55, 0x0D56, 0x0D57
+RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D44, 0x0D45   # 0x0D43 retired (AIRPLAY_CONFIG)
+RADIO_WL_SOURCES = 0x0D49   # the Bluetooth and AirPlay settings since BT_CONFIG and AIRPLAY_CONFIG retired
+WL_BT, WL_AIRPLAY = 0, 1   # RADIO.WL_SOURCES row indices
+RADIO_BT_AUDIO_STATUS, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D56, 0x0D57   # 0x0D55 retired
 RADIO_BT_AAC_STATUS, RADIO_BT_AAC_CONFIG = 0x0D58, 0x0D59   # DSPI_BT_AAC builds only
 RADIO_CTRL_CONFIG = 0x0D40
 DIAG_PATH_PROF = 0xF07B
@@ -728,7 +730,7 @@ def cmd_wifi_test(dev, which):
         def kept():   # stored settings scope 2 must leave alone; no key, token or phone address
             w, c = get_wifi(dev), bytes(dev.pget(RADIO_CTRL_CONFIG, length=8))
             return (get_ssid(dev), w["security"], w["flags"] & 0x11, get_country(dev)[0], dev.pget(WIFI_ENABLE)[0],
-                    c[0], c[1] & 1, c[2:4], bytes(dev.pget(RADIO_BT_CONFIG, length=4))[0])
+                    c[0], c[1] & 1, c[2:4], get_wl_sources(dev)["rows"][WL_BT][1])
         check(refused(dev, WIFI_FORGET, b"\x03") == "VALUE", "forget scope 3: VALUE")
         before = kept()
         r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
@@ -902,14 +904,33 @@ def get_airplay(dev):
     return d
 
 
-def get_airplay_config(dev):
-    r = bytes(dev.pget(RADIO_AIRPLAY_CONFIG, length=4))
-    return {"stored": r[0], "flags": r[1], "queued": r[2]}
+def get_wl_sources(dev):
+    """RADIO.WL_SOURCES: header flags, the mask of rows with a write queued, and rows of
+    (settings in effect, stored, capabilities, live)."""
+    r = bytes(dev.pget(RADIO_WL_SOURCES, length=16))
+    return {"flags": r[2], "queued": r[3], "rows": [tuple(r[4 + 4 * i:8 + 4 * i]) for i in range(r[0])]}
+
+
+def set_wl_source(dev, src, bits):
+    """Store one row's settings, then wait up to 5 s for the queued write to land."""
+    dev.pset(RADIO_WL_SOURCES, bytes([src, bits]))
+    for _ in range(50):
+        if not get_wl_sources(dev)["queued"] & (1 << src):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def get_airplay_row(dev):
+    w = get_wl_sources(dev)
+    eff, stored = w["rows"][WL_AIRPLAY][:2]
+    return {"stored": stored & 1, "auto": stored & 8, "effective": eff, "queued": w["queued"] & (1 << WL_AIRPLAY)}
 
 
 def fmt_airplay(d, c):
     on = " ".join(n for b, n in AP_FLAGS if d["flags"] & b) or "off"
-    lines = [f"airplay    stored {'on' if c['stored'] else 'off'}{' (write queued)' if c['flags'] & 1 else ''}; "
+    lines = [f"airplay    stored {'on' if c['stored'] else 'off'}, auto switch {'on' if c['auto'] else 'off'}"
+             f"{' (write queued)' if c['queued'] else ''}; "
              f"live: {on}; session {name_of(AP_STATES, d['state'])}, last error {name_of(AP_ERRORS, d['err'])}, "
              f"peer {d['peer']}",
              f"rtsp       {d['requests']} requests, {d['bad']} bad, {d['sessions']} sessions, {d['flushes']} flushes, "
@@ -1159,21 +1180,18 @@ def cmd_bt_remote(dev, action):
 
 def cmd_bt_audio(dev, setting):
     if setting is not None:
-        cur = bytes(dev.pget(RADIO_BT_CONFIG, length=4))[0]
+        cur = get_wl_sources(dev)["rows"][WL_BT][1]
         if setting in ("auto", "manual"):   # the auto switch bit alone, the rest as stored
             cfg = cur | 8 if setting == "auto" else cur & ~8
         else:   # on and hidden keep the stored auto switch bit
             cfg = {"off": 0, "on": 7 | (cur & 8), "hidden": 5 | (cur & 8)}[setting]
-        dev.pset(RADIO_BT_CONFIG, bytes([cfg]))
-        for _ in range(50):
-            if not bytes(dev.pget(RADIO_BT_CONFIG, length=4))[1] & 1:
-                break
-            time.sleep(0.1)
-    c = bytes(dev.pget(RADIO_BT_CONFIG, length=4))
+        set_wl_source(dev, WL_BT, cfg)
+    w = get_wl_sources(dev)
     r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
     flags = " ".join(n for b, n in BT_AF if r[0] & b) or "off"
     op = struct.unpack_from("<H", r, 4)[0]
-    print(f"bt audio   stored 0x{c[0]:02x} (1 on, 2 discoverable, 4 connectable, 8 auto switch){' (write queued)' if c[1] & 1 else ''}; "
+    print(f"bt audio   stored 0x{w['rows'][WL_BT][1]:02x} (1 on, 2 discoverable, 4 connectable, 8 auto switch)"
+          f"{' (write queued)' if w['queued'] & (1 << WL_BT) else ''}; "
           f"live: {flags}; host {name_of(BT_HOST_STATES, r[1])}, last error {name_of(BT_HE, r[2])} "
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
@@ -1255,15 +1273,13 @@ def cmd_bt_inject(dev, spec):
 
 def cmd_airplay(dev, setting, clear=False, latency=None):
     if setting is not None:
-        dev.pset(RADIO_AIRPLAY_CONFIG, bytes([1 if setting == "on" else 0]))
-        for _ in range(50):
-            if not get_airplay_config(dev)["flags"] & 1:
-                break
-            time.sleep(0.1)
+        eff = get_wl_sources(dev)["rows"][WL_AIRPLAY][0]
+        bits = {"on": eff | 1, "off": eff & ~1, "auto": eff | 8, "manual": eff & ~8}[setting]
+        set_wl_source(dev, WL_AIRPLAY, bits)
     if clear or latency is not None:
         bits = (1 if clear else 0) | (2 if latency is not None else 0)
         dev.pset(RADIO_AIRPLAY_STREAM, struct.pack("<BH", bits, latency or 0))
-    print(fmt_airplay(get_airplay(dev), get_airplay_config(dev)))
+    print(fmt_airplay(get_airplay(dev), get_airplay_row(dev)))
     for which in (0, 1):
         print(fmt_stream(get_airplay_stream(dev, which)))
     if clear:
@@ -1734,8 +1750,8 @@ def main(argv=None):
     ap.add_argument("--mdns", action="store_true", help="mDNS responder state, host name and counters")
     ap.add_argument("--name-check", action="store_true",
                     help="rename the unit to a dummy over USB, read back each radio name, restore the name")
-    ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off"],
-                    help="AirPlay receiver status; on or off stores the enable first")
+    ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off", "auto", "manual"],
+                    help="AirPlay receiver status; on or off stores the enable first, auto or manual its auto switch")
     ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden", "auto", "manual"],
                     help="Bluetooth audio sink status; on (discoverable, connectable), hidden (connectable only) "
                          "or off stores the setting first; auto lets a phone reach the unit whatever the input and "

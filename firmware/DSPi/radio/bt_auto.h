@@ -8,15 +8,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "bt_host.h"
+#include "wl_share.h"
 
 // The input to return to, stored plus one so zeroed .bss (a reboot) reads as none.
-#define BT_AUTO_NONE 0u
+#define BT_AUTO_NONE WL_AUTO_NONE
 
 // The auto switch queued the move from `active` to Bluetooth `bt`: remember where it came from.
 // Bluetooth already playing (a pause and resume) keeps what an earlier move remembered.
-static inline uint8_t bt_auto_arm(uint8_t ret, uint8_t active, uint8_t bt) {
-    return active == bt ? ret : (uint8_t)(active + 1u);
-}
+static inline uint8_t bt_auto_arm(uint8_t ret, uint8_t active, uint8_t bt) { return wl_share_auto_arm(ret, active, bt); }
 
 // The link is gone for good: down with the controller up and no reconnect round or stale-link retry
 // paging (a controller restart is followed by one), so a phone that comes straight back finds Bluetooth.
@@ -27,10 +26,7 @@ static inline bool bt_auto_link_gone(const BtHost *h, bool ctl_ready) {
 // The input to request now (plus one), BT_AUTO_NONE when nothing is due. target: the input playing or
 // queued. *ret is spent when the return fires, and dropped with auto switch off or Bluetooth no longer the target.
 static inline uint8_t bt_auto_return(uint8_t *ret, bool auto_on, uint8_t target, uint8_t bt, bool gone) {
-    uint8_t r = *ret;
-    if (r == BT_AUTO_NONE || (auto_on && target == bt && !gone)) return BT_AUTO_NONE;
-    *ret = BT_AUTO_NONE;
-    return auto_on && target == bt ? r : BT_AUTO_NONE;
+    return wl_share_auto_return(ret, auto_on, target, bt, gone);
 }
 
 // NOTIFY_EVT_BT_STATE byte 4.

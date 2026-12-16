@@ -324,10 +324,14 @@ static bool bond_at(void *ctx, uint8_t i, uint8_t addr[6]) {
 
 static void name_fn(char out[32]) { device_name_get(out); }
 
-// Asked by bt_avdtp.c at each AVDTP Start, never per pass.
+// Asked by bt_avdtp.c at each AVDTP Start, never per pass. AirPlay counts from its auto switch's request.
 static bool start_ok(void *ctx) {
     (void)ctx;
-    return wl_share_bt_start_ok(airplay_plays());
+#if defined(DSPI_RADIO_AIRPLAY)
+    return wl_share_bt_start_ok(airplay_started());
+#else
+    return wl_share_bt_start_ok(false);
+#endif
 }
 
 static bool le_addr(void *ctx, uint8_t addr[6]) {
@@ -771,10 +775,13 @@ static void auto_switch(const BtHost *h) {
     if (h->ms.starts == s_auto_seen) return;
     s_auto_seen = h->ms.starts;   // a start already stopped again switches nothing
     if (h->av.state != BT_AV_STREAMING || !(s_cfg & BT_CFG_AUTO_SWITCH) || input_source_change_pending) return;
-    uint8_t from = active_input_source;
+    uint8_t active = active_input_source, from = active;
+#ifdef DSPI_AIRPLAY_INPUT
+    from = wl_share_auto_from(active, INPUT_SOURCE_AIRPLAY, airplay_auto_ret());
+#endif
     if (!input_source_request(INPUT_SOURCE_BLUETOOTH, INPUT_REQ_BT_AUTO)) return;
     s_ret = bt_auto_arm(s_ret, from, INPUT_SOURCE_BLUETOOTH);
-    if (from != INPUT_SOURCE_BLUETOOTH) s_note.moved |= BT_NOTE_M_AUTO;
+    if (active != INPUT_SOURCE_BLUETOOTH) s_note.moved |= BT_NOTE_M_AUTO;
 }
 
 // The phone's link is gone for good after an auto switch: back through the same deferred switch.
@@ -788,6 +795,15 @@ static void auto_return(const BtHost *h) {
 
 void bt_audio_input_chosen(void) {
     s_ret = BT_AUTO_NONE;   // any context: the next poll's bt_note() reports the dropped arm
+}
+
+uint8_t bt_audio_auto_ret(void) { return s_ret; }
+
+uint8_t bt_audio_wl_live(void) {
+    const BtHost *h = s_bt ? &s_bt->host : NULL;
+    return (uint8_t)((active_input_source == INPUT_SOURCE_BLUETOOTH ? 1u : 0u) |
+                     (h && bt_host_scan_out(h) ? 2u : 0u) | (bt_audio_streaming() ? 4u : 0u) |
+                     (s_ret != BT_AUTO_NONE ? 8u : 0u));
 }
 
 void bt_audio_config(uint8_t cfg) {

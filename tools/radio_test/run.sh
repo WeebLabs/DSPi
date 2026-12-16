@@ -27,7 +27,7 @@ CRYPTO=("$RADIO/ap_rsa.c" "$RADIO/ap_sha1.c" "$RADIO/ap_aes.c")
 KEY="${DSPI_AIRPLAY_KEY:-$RADIO/airplay_key.pem}"
 
 echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
-for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c"; do
+for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_door.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
@@ -90,6 +90,9 @@ cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_host_test_btaac" 
 echo "== wl_share_test (AirPlay and Bluetooth side by side: both polls in either order; fuzz: 200000 passes)"
 cc "${CFLAGS[@]}" -o "$WORK/wl_share_test" "$HERE/wl_share_test.c"
 "$WORK/wl_share_test" 200000 || status=1
+echo "== wl_auto_test (wireless sources' auto switch: AirPlay's take or refuse, both returns, the doorman's bytes; fuzz: 200000 steps)"
+cc "${CFLAGS[@]}" -o "$WORK/wl_auto_test" "$HERE/wl_auto_test.c" "$RADIO/ap_door.c"
+"$WORK/wl_auto_test" 200000 || status=1
 
 echo "== bt_gatt_test (fixed GATT database and ATT server: iOS and Android discovery, errors; fuzz: 200000 PDUs)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_gatt_test" "$HERE/bt_gatt_test.c" "$RADIO/bt_gatt.c"
@@ -158,7 +161,7 @@ done
 
 echo "== ap_recv_test (AirPlay RTSP, RTP and the jitter ring over net_tcp.c; fuzz: 300 streams, 3000 conversations)"
 python3 -I "$HERE/ap_recv_vectors.py" "$KEY" "$WORK/ap_recv_vectors.h" "$WORK"
-cc "${CFLAGS[@]}" -I"$WORK" -o "$WORK/ap_recv_test" "$HERE/ap_recv_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c"
+cc "${CFLAGS[@]}" -I"$WORK" -o "$WORK/ap_recv_test" "$HERE/ap_recv_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c" "$RADIO/ap_door.c"
 "$WORK/ap_recv_test" 3000 || status=1
 
 BLOBS=""

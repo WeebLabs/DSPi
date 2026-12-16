@@ -36,12 +36,13 @@ static void test_layout(void) {
     CHECK(offsetof(RadioStoreRec, wifi) == 12 && offsetof(RadioStoreRec, country) == 112 &&
           offsetof(RadioStoreRec, bonds) == 132 && offsetof(RadioStoreRec, ctrl_port) == 340 &&
           offsetof(RadioStoreRec, airplay) == 342 && offsetof(RadioStoreRec, bt_cfg) == 343 &&
-          offsetof(RadioStoreRec, bt_aac_off) == 344 && offsetof(RadioStoreRec, reserved) == 345,
+          offsetof(RadioStoreRec, bt_aac_off) == 344 && offsetof(RadioStoreRec, wl_auto) == 345 &&
+          offsetof(RadioStoreRec, reserved) == 346,
           "v1 field offsets");
     RadioStoreRec r;
     radio_store_defaults(&r);
     CHECK(r.magic == RADIO_STORE_MAGIC && r.version == 1 && r.size == 384 && memcmp(r.country, "XX", 2) == 0 &&
-          r.wifi_enable == 1 && r.ctrl_enable == RADIO_CTRL_OPEN && r.wifi.ssid_len == 0, "defaults");
+          r.wifi_enable == 1 && r.ctrl_enable == RADIO_CTRL_OPEN && r.wifi.ssid_len == 0 && r.wl_auto == 0, "defaults");
     put(&r);
     CHECK(radio_store_view(sector, sizeof sector) == (const RadioStoreRec *)sector, "defaults read back");
     CHECK(radio_store_view(sector, 100) == NULL, "short view refused");

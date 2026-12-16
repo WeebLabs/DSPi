@@ -1588,15 +1588,14 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.MDNS_STATUS` | 0x0D | 0x31 | none | 56 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_CONFIG` | 0x0D | 0x40 | none | 8 | `DSPI_RADIO` |  |
 | `RADIO.CTRL_STATUS` | 0x0D | 0x42 | none | 40 | `DSPI_RADIO` |  |
-| `RADIO.AIRPLAY_CONFIG` | 0x0D | 0x43 | none | 4 | `defined(DSPI_RADIO_AIRPLAY)` |  |
 | `RADIO.AIRPLAY_STATUS` | 0x0D | 0x44 | none | 156 | `defined(DSPI_RADIO_AIRPLAY)` |  |
 | `RADIO.AIRPLAY_STREAM` | 0x0D | 0x45 | index | 240 | `defined(DSPI_RADIO_AIRPLAY)` |  |
 | `RADIO.CTRL_HOLDER` | 0x0D | 0x46 | none | 56 | `DSPI_RADIO` |  |
 | `RADIO.TELEMETRY` | 0x0D | 0x47 | none | 24 | `DSPI_RADIO` |  |
 | `RADIO.BLE_STATUS` | 0x0D | 0x48 | none | 52 | `DSPI_RADIO` |  |
+| `RADIO.WL_SOURCES` | 0x0D | 0x49 | none | 16 | `DSPI_RADIO` |  |
 | `RADIO.BT_STATUS` | 0x0D | 0x50 | none | 92 | `DSPI_RADIO` |  |
 | `RADIO.BT_AUDIO_STATUS` | 0x0D | 0x54 | none | 256 | `DSPI_RADIO` |  |
-| `RADIO.BT_CONFIG` | 0x0D | 0x55 | none | 4 | `DSPI_RADIO` |  |
 | `RADIO.BT_REMOTE` | 0x0D | 0x56 | none | 8 | `DSPI_RADIO` |  |
 | `RADIO.BT_NOW_PLAYING` | 0x0D | 0x57 | none | 172 | `DSPI_RADIO` |  |
 | `RADIO.BT_AAC_STATUS` | 0x0D | 0x58 | none | 48 | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |  |

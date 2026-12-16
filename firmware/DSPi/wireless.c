@@ -65,6 +65,11 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x
 #else
 #define OP_BT_AAC 0u
 #endif
+#if defined(DSPI_RADIO_AIRPLAY)
+#define OP_AP_AUTO 0x1000u
+#else
+#define OP_AP_AUTO 0u
+#endif
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -111,6 +116,7 @@ static uint8_t   s_op_ctrl;
 static uint16_t  s_op_port;
 #if defined(DSPI_RADIO_AIRPLAY)
 static uint8_t   s_op_airplay;
+static bool      s_op_ap_auto;
 #endif
 static uint8_t   s_op_bt;
 #ifdef DSPI_BT_AAC
@@ -435,7 +441,7 @@ void wireless_boot_config(void) {
     const RadioStoreRec *r = wireless_store();
     bt_audio_config(r ? r->bt_cfg : 0);
 #if defined(DSPI_RADIO_AIRPLAY)
-    airplay_config(r && r->airplay);   // before the boot preset asks whether AirPlay is selectable
+    airplay_config(r && r->airplay, r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY));   // before the boot preset asks whether AirPlay is selectable
 #endif
 }
 
@@ -468,7 +474,7 @@ void wireless_init(void) {
 #endif
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_init(&s_radio, &s_tcp, &s_mdns);   // after the hooks it chains in front of
-    airplay_config(r && r->airplay);
+    airplay_config(r && r->airplay, r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY));
 #endif
     bt_audio_init(&s_radio);
 #ifdef DSPI_BT_AAC
@@ -951,7 +957,8 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     }
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
-        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC);
+        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
+                             OP_AP_AUTO);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -1008,6 +1015,8 @@ void wireless_store_write(void) {
     }
 #if defined(DSPI_RADIO_AIRPLAY)
     if (ops & OP_AIRPLAY) n->airplay = s_op_airplay;
+    if (ops & OP_AP_AUTO)
+        n->wl_auto = (uint8_t)((n->wl_auto & ~RADIO_WL_AUTO_AIRPLAY) | (s_op_ap_auto ? RADIO_WL_AUTO_AIRPLAY : 0u));
 #endif
     if (ops & OP_BT) n->bt_cfg = s_op_bt;
 #ifdef DSPI_BT_AAC
@@ -1036,7 +1045,7 @@ void wireless_store_write(void) {
     if (token_changed) ctrl_radio_drop_holder(CW_TE_TOKEN);
     mdns_config();
 #if defined(DSPI_RADIO_AIRPLAY)
-    airplay_config(r && r->airplay);
+    airplay_config(r && r->airplay, r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY));
 #endif
     if (ops & OP_FORGET_BT) bt_audio_unpair();
 #ifdef DSPI_BT_AAC
@@ -1115,6 +1124,13 @@ uint8_t wireless_airplay_set(bool on) {
 }
 
 uint16_t wireless_airplay_pending(void) { return (uint16_t)((s_ops & OP_AIRPLAY) ? 0x100u | s_op_airplay : 0u); }
+
+uint8_t wireless_ap_auto_set(bool on) {
+    s_op_ap_auto = on;
+    return queue_op(OP_AP_AUTO);
+}
+
+uint16_t wireless_ap_auto_pending(void) { return (uint16_t)((s_ops & OP_AP_AUTO) ? 0x100u | s_op_ap_auto : 0u); }
 #endif
 
 uint8_t wireless_bt_set(uint8_t cfg) {

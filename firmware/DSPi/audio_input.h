@@ -33,6 +33,7 @@ typedef enum {
 #define DSPI_AIRPLAY_INPUT 1
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_AIRPLAY
 bool airplay_selectable(void);
+void airplay_input_chosen(void);   // as bt_audio_input_chosen(), for AirPlay's auto switch
 #else
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_BLUETOOTH
 #endif
@@ -299,8 +300,8 @@ static inline bool input_source_selectable(uint8_t src) {
 }
 
 // Who asks for a switch. Anything queued by hand (host, control, preset, bulk, factory reset) forgets
-// the input the Bluetooth auto switch would return to ("Bluetooth return on disconnect").
-enum { INPUT_REQ_HAND = 0, INPUT_REQ_BT_AUTO = 1, INPUT_REQ_RESTATE = 2 };
+// the input the Bluetooth or AirPlay auto switch would return to ("Bluetooth return on disconnect").
+enum { INPUT_REQ_HAND = 0, INPUT_REQ_BT_AUTO = 1, INPUT_REQ_RESTATE = 2, INPUT_REQ_AP_AUTO = 3 };
 // The deferred switch (main.c applies it) that every requester shares. False: src is not selectable.
 bool input_source_request(uint8_t src, uint8_t by);
 // The same with no selectable check (main.c consumes an unselectable target as a no-op).

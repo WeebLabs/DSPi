@@ -93,7 +93,7 @@ uint8_t wireless_wifi_country_set(const char cc[2]);
 uint8_t wireless_wifi_enable_set(bool on);
 uint16_t wireless_wifi_enable_pending(void);   // 0x100 | enable while that write is queued
 const RadioStoreRec *wireless_store(void);
-// RADIO.BT_CONFIG: queue a bt_cfg write (BT_CFG_* bits); pending: 0x100 | queued value, plus
+// RADIO.WL_SOURCES Bluetooth row: queue a bt_cfg write (BT_CFG_* bits); pending: 0x100 | queued value, plus
 // 0x200 while a bond from pairing waits for its write.
 uint8_t wireless_bt_set(uint8_t cfg);
 uint16_t wireless_bt_pending(void);
@@ -112,6 +112,8 @@ uint16_t wireless_ctrl_pending(void);   // 0x100 | bits while a config write is 
 #if defined(DSPI_RADIO_AIRPLAY)
 uint8_t wireless_airplay_set(bool on);       // queues the stored AirPlay enable (VcResult)
 uint16_t wireless_airplay_pending(void);     // 0x100 | enable while that write is queued
+uint8_t wireless_ap_auto_set(bool on);       // queues AirPlay's auto switch (wl_auto bit, VcResult)
+uint16_t wireless_ap_auto_pending(void);     // 0x100 | auto switch while that write is queued
 #endif
 const WifiScanEntry *wireless_scan_table(void);   // NULL unless scan results are held
 

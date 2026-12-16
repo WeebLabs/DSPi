@@ -14,7 +14,7 @@
 
 struct RadioBoot;
 
-// RADIO.BT_CONFIG bits, stored in the radio record (bt_cfg).
+// RADIO.WL_SOURCES Bluetooth row bits, stored in the radio record (bt_cfg).
 #define BT_CFG_ON           0x01u   // the audio sink host runs behind every input
 #define BT_CFG_DISCOVERABLE 0x02u
 #define BT_CFG_CONNECTABLE  0x04u
@@ -38,6 +38,9 @@ void bt_audio_rename(void);          // the unit name changed: the controller's 
 void bt_audio_le_config(bool on);
 BtHost *bt_audio_le_host(void);       // the host while an LE central is connected, else NULL
 bool bt_audio_streaming(void);       // AVDTP streaming (the phone sent START), whether or not playout is ready
+// The input the auto switch would return to, plus one (BT_AUTO_NONE), and RADIO.WL_SOURCES live flags.
+uint8_t bt_audio_auto_ret(void);
+uint8_t bt_audio_wl_live(void);
 // Settings write (wireless.c): moves a bond paired since the last write into the record.
 void bt_audio_bond_apply(RadioStoreRec *n);
 // Bonds forgotten (wireless.c, after the write): drops the link and the unwritten bond.

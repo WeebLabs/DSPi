@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "ap_aes.h"
+#include "ap_door.h"
 #include "ap_play.h"
 #include "ap_recv.h"
 #include "fake_radio.h"
@@ -49,7 +50,7 @@ static int kicks;
 static bool bt_streaming;
 bool ap_recv_source_busy(void) { return bt_streaming; }
 // The shared region: RSA scratch, then the ring, as airplay.c leaves it past the lease and the playout.
-#define U_RP2350 28584u   // 32,768 B less the lease (the playout has its own block)
+#define U_RP2350 28616u   // 32,768 B less the lease (the playout has its own block)
 static _Alignas(8) uint8_t ubuf[U_RP2350];
 static uint16_t ucap = U_RP2350;
 static uint16_t lat_ms;
@@ -470,6 +471,74 @@ static void test_session(void) {
     pport++;
     to_record();
     CHECK(A.info.sessions == 2 && A.info.state == AP_ST_RECORD, "resumed on a new connection");
+}
+
+// AirPlay's doorman (airplay.c, radio/ap_door.c) accepted the connection and peeked at 8 bytes while the
+// input switched: the receiver adopts it and the session runs exactly as one it accepted itself.
+static ApDoor door;
+static bool d_accept(void *ctx, uint32_t ip, uint16_t port) {
+    (void)ctx, (void)ip, (void)port;
+    return true;
+}
+static uint16_t d_recv(void *ctx, NetTcp *t, const uint8_t *d, uint16_t n) {
+    (void)ctx, (void)t;
+    return ap_door_peek(&door, d, n);
+}
+static uint16_t d_space(void *ctx) {
+    (void)ctx;
+    return (uint16_t)(AP_DOOR_PEEK_N - door.n);
+}
+static void d_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) { (void)ctx, (void)t, (void)ev, (void)why; }
+static const NetTcpOps DOOR_OPS = { d_accept, d_recv, d_space, d_event };
+
+static void test_adopt(void) {
+    for (int lost_update = 0; lost_update < 2; lost_update++) {
+        setup();
+        memset(&door, 0, sizeof door);
+        door.st = AP_DOOR_PEEK;
+        net_tcp_listen(&T, 0, AP_PORT_RTSP, &DOOR_OPS, NULL, door.buf, AP_DOOR_BUF);   // the lease ended: the doorman
+        p_seq = 0x7000u;
+        rx_n = 0;
+        fin_in = rst_in = false;
+        build(pport, p_seq, 0, F_SYN, NULL, 0);
+        deliver(fr, fr_len);
+        p_seq++;
+        CHECK(poll() && o.fl == (F_SYN | F_ACK) && o.wnd == AP_DOOR_PEEK_N, "doorman SYN-ACK offers 8 (%u)", o.wnd);
+        p_ack = o.seq + 1;
+        build(pport, p_seq, p_ack, F_ACK, NULL, 0);
+        deliver(fr, fr_len);
+        char ex[96];
+        snprintf(ex, sizeof ex, "Apple-Challenge: %s\r\n", apv_chal);
+        const char *r1 = simple("OPTIONS", 1, ex);
+        size_t n1 = strlen(r1);
+        build(pport, p_seq, p_ack, F_ACK | F_PSH, (const uint8_t *)r1, (uint16_t)n1);
+        deliver(fr, fr_len);
+        CHECK(door.n == 8 && ap_door_peek_ok(&door) && T.rcv == p_seq + 8, "8 bytes peeked, the rest not acknowledged");
+        CHECK(poll() && o.wnd == 0, "window shut while the switch runs (%u)", o.wnd);
+        set_now(now_us + 30000);   // the input switch
+        ap_recv_start(&A);
+        ap_recv_adopt(&A, door.buf, door.n);
+        CHECK(T.state == TCP_ESTABLISHED && A.info.state == AP_ST_CONNECTED, "adopted (state %u)", A.info.state);
+        CHECK(poll() && o.wnd >= NET_TCP_MSS, "window update at once (%u)", o.wnd);
+        if (lost_update) set_now(now_us + 400000);   // the update lost: the sender's zero-window probe finds it open
+        p_seq += 8;
+        send_bytes(r1 + 8, n1 - 8, 536);
+        char want[400];
+        snprintf(want, sizeof want, "Apple-Response: %s\r\n", apv_resp);
+        CHECK(next_reply() && has("RTSP/1.0 200 OK") && has("CSeq: 1") && has(want), "the peeked OPTIONS is answered, signed");
+        cs = 2;
+        make_announce(cs++, apv_key, apv_iv);
+        CHECK(req(announce) && has("200 OK") && A.key_ready, "ANNOUNCE after adoption (err %u)", A.info.err);
+        CHECK(req(simple("SETUP", cs++, "Transport: RTP/AVP/UDP;unicast;mode=record;timing_port=62040;control_port=51132\r\n")) &&
+                  has("Session: 1"),
+              "SETUP");
+        CHECK(req(simple("RECORD", cs++, "Range: npt=0-\r\nRTP-Info: seq=1;rtptime=0\r\n")) && A.info.state == AP_ST_RECORD,
+              "RECORD after adoption");
+    }
+    // Nothing to adopt: a connection on another listener, or none, is left alone.
+    setup();
+    ap_recv_adopt(&A, (const uint8_t *)"OPTIONS ", 8);
+    CHECK(A.info.state == AP_ST_IDLE && T.state == TCP_CLOSED, "no connection: nothing adopted");
 }
 
 static void test_malformed(void) {
@@ -1574,6 +1643,7 @@ int main(int argc, char **argv) {
         return replay(argv[2], (uint16_t)atoi(argv[3]), (uint16_t)atoi(argv[4]));
     long n = argc > 1 ? atol(argv[1]) : 3000;
     test_session();
+    test_adopt();
     test_malformed();
     test_second_client_and_link();
     test_busy();

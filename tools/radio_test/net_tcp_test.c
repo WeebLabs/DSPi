@@ -435,6 +435,49 @@ static void test_zero_window(void) {
     CHECK(poll() && o.seq + o.dlen == p_ack + 300u && o.dlen >= 299, "window opens: data flows (%u)", o.dlen);
 }
 
+// A listener refreshed on the same port (AirPlay's doorman handing a connection to the receiver): the
+// connection stays and moves to the new buffer while the old one holds nothing; otherwise it is aborted.
+static int ev2_open, ev2_end;
+static uint16_t space2 = 4096;
+static uint16_t b_recv(void *ctx, NetTcp *t, const uint8_t *d, uint16_t n) {
+    (void)ctx, (void)t, (void)d;
+    return n;
+}
+static uint16_t b_space(void *ctx) { (void)ctx; return space2; }
+static void b_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
+    (void)ctx, (void)t, (void)why;
+    ev2_open += ev == TCP_EV_OPEN;
+    ev2_end += ev == TCP_EV_END;
+}
+static const NetTcpOps OPS2 = { a_accept, b_recv, b_space, b_event };
+
+static void test_handover(void) {
+    static uint8_t tx2[1024];
+    setup();
+    app_space = 8;
+    p_seq = 500;
+    build(PPORT, PORT, p_seq, 0, F_SYN, 65535, NULL, 0, 1460);
+    deliver(fr, fr_len);
+    p_seq++;
+    CHECK(poll() && o.fl == (F_SYN | F_ACK) && o.wnd == 8, "SYN-ACK offers the 8-byte peek (wnd %u)", o.wnd);
+    p_ack = o.seq + 1;
+    send_p(F_ACK, NULL, 0);
+    send_p(F_ACK | F_PSH, (const uint8_t *)"OPTIONS * RTSP/1.0\r\n", 20);
+    p_seq += 8;
+    CHECK(app_rxl == 8 && poll() && o.ack == p_seq && o.wnd == 0, "8 bytes taken, window shut (wnd %u)", o.wnd);
+    ev2_open = ev2_end = 0;
+    space2 = 4096;
+    net_tcp_listen(&T, 0, PORT, &OPS2, NULL, tx2, sizeof tx2);
+    CHECK(T.state == TCP_ESTABLISHED && ev_end == 0 && ev2_end == 0, "refresh keeps the connection (state %u)", T.state);
+    CHECK(poll() && o.wnd >= NET_TCP_MSS && o.ack == p_seq, "window update at once (wnd %u)", o.wnd);
+    CHECK(net_tcp_write(&T, "RTSP/1.0 200 OK", 15) == 15 && poll() && o.dlen == 15 && !memcmp(o.data, "RTSP/1.0 200 OK", 15),
+          "the new buffer sends");
+    // Unacknowledged bytes in the new buffer: a refresh to yet another buffer cannot keep them.
+    net_tcp_listen(&T, 0, PORT, &OPS, NULL, app_tx, sizeof app_tx);
+    CHECK(ev2_end == 1 && T.state != TCP_ESTABLISHED, "refresh with bytes owed in the old buffer aborts");
+    CHECK(poll() && (o.fl & F_RST), "and the RST goes out");
+}
+
 static void test_fin(void) {
     // Passive close: data + FIN in one segment.
     setup();
@@ -743,6 +786,7 @@ int main(int argc, char **argv) {
     test_dup_syn();
     test_ooo();
     test_zero_window();
+    test_handover();
     test_fin();
     test_simultaneous_close();
     test_rst();

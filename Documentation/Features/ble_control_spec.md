@@ -577,7 +577,7 @@ Exactly the commands refused over UDP are refused over BLE, with `VC_ERR_BLOCKED
 
 - The one wired-only SET, `SYS.ENTER_BOOTLOADER`.
 - Every command flagged `USB_ONLY` in `dspi_commands.json`, in both directions, except `STORE.ALL_PARAMS_CHUNK`.
-- Every SET flagged `SET_USB_ONLY` (among them `RADIO.CTRL_CONFIG`, `RADIO.BT_CONFIG`, `RADIO.WIFI_FORGET`).
+- Every SET flagged `SET_USB_ONLY` (among them `RADIO.CTRL_CONFIG`, `RADIO.WL_SOURCES`, which replaced `RADIO.BT_CONFIG` on 2026-12-16, `RADIO.WIFI_FORGET`).
 - `STORE.ALL_PARAMS` (single shot) and `MEAS.RTA_BANDS_ALL`.
 
 Together these mean a BLE client cannot switch BLE or Wi-Fi control on or off, change the token, or enter the bootloader.
