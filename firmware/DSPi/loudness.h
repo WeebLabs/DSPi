@@ -41,7 +41,6 @@ typedef struct {
 
 typedef struct { LoudnessBqState f[LOUDNESS_BIQUAD_COUNT]; } LoudnessOutputState;
 
-int32_t fast_mul_q28(int32_t a, int32_t b);   // dsp_pipeline.c
 #endif
 
 // Per-output filter state, indexed by output channel.  Each output is only
@@ -71,6 +70,17 @@ void loudness_process_output_block(const LoudnessCoeffs * __restrict lc_arr,
                                    LoudnessOutputState * __restrict st_out,
                                    float * __restrict buf, uint32_t n);
 #else
+// fast_mul_q28() with the al*bl term kept and the result rounded.  Its dropped term and truncation
+// bias every product, and the near-DC low shelf pole turns that into a volume-dependent DC offset.
+static inline int32_t loudness_mul_q28(int32_t a, int32_t b) {
+    int32_t ah = a >> 16;
+    uint32_t al = a & 0xFFFF;
+    int32_t bh = b >> 16;
+    uint32_t bl = b & 0xFFFF;
+    int32_t mid = ah * (int32_t)bl + (int32_t)(al * bh) + (int32_t)((al * bl) >> 16) + 0x800;
+    return ((ah * bh) << 4) + (mid >> 12);
+}
+
 static inline void loudness_process_output_block(const LoudnessCoeffs * __restrict lc_arr,
                                                  LoudnessOutputState * __restrict st_out,
                                                  int32_t * __restrict buf, uint32_t n) {
@@ -81,9 +91,9 @@ static inline void loudness_process_output_block(const LoudnessCoeffs * __restri
         int32_t s1 = st->s1, s2 = st->s2;
         for (uint32_t i = 0; i < n; i++) {
             int32_t x = buf[i];
-            int32_t y = fast_mul_q28(lc->b0, x) + s1;
-            s1 = fast_mul_q28(lc->b1, x) - fast_mul_q28(lc->a1, y) + s2;
-            s2 = fast_mul_q28(lc->b2, x) - fast_mul_q28(lc->a2, y);
+            int32_t y = loudness_mul_q28(lc->b0, x) + s1;
+            s1 = loudness_mul_q28(lc->b1, x) - loudness_mul_q28(lc->a1, y) + s2;
+            s2 = loudness_mul_q28(lc->b2, x) - loudness_mul_q28(lc->a2, y);
             buf[i] = y;
         }
         st->s1 = s1;

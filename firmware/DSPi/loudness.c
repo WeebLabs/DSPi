@@ -13,23 +13,25 @@ const LoudnessCoeffs *volatile current_loudness_coeffs = NULL;
 LoudnessOutputState loudness_output_state[NUM_OUTPUT_CHANNELS];
 
 // ----------------------------------------------------------------------------
-// ISO 226:2003 Constants for evaluation frequencies
-// We only need 2 frequencies: ~50 Hz (low shelf) and ~10 kHz (high shelf).
-// Values are from ISO 226:2003 Annex Table 1.  Lu is signed (negative for
-// frequencies away from 1 kHz where the ear is less sensitive); the prior
-// firmware had Lu sign-flipped and αf at 10 kHz off by ~10%, which inflated
-// the contour-derived compensation by roughly 2.5×.
+// ISO 226:2003 Table 1 values at the two shelf anchor frequencies.  Lu is
+// signed (negative away from 1 kHz).
 // ----------------------------------------------------------------------------
 
-// ISO 226:2003 Table 1, f = 50 Hz: αf = 0.432, Lu = -15.9, Tf = 44.0
-#define ISO_50_TF   44.0f
-#define ISO_50_AF   0.432f
-#define ISO_50_LU   (-15.9f)
+// f = 31.5 Hz: af = 0.480, Lu = -23.0, Tf = 59.5
+#define ISO_31_5_TF  59.5f
+#define ISO_31_5_AF  0.480f
+#define ISO_31_5_LU  (-23.0f)
 
-// ISO 226:2003 Table 1, f = 10000 Hz: αf = 0.271, Lu = -10.7, Tf = 13.9
-#define ISO_10K_TF  13.9f
-#define ISO_10K_AF  0.271f
-#define ISO_10K_LU  (-10.7f)
+// f = 12500 Hz: af = 0.301, Lu = -3.1, Tf = 12.3
+#define ISO_12K5_TF  12.3f
+#define ISO_12K5_AF  0.301f
+#define ISO_12K5_LU  (-3.1f)
+
+// A 120 Hz Q 0.4 shelf is about 87 % of its plateau at 31.5 Hz; this lands it on the ISO value there.
+#define LOW_SHELF_ANCHOR_SCALE  1.15f
+
+// Past about 18 dB the RP2040 Q28 b1 of the 10 kHz shelf overflows at 96 kHz.
+#define HIGH_SHELF_MAX_DB  12.0f
 
 // ----------------------------------------------------------------------------
 // ISO 226:2003 SPL calculation (Equations 1-2 from the standard)
@@ -174,10 +176,9 @@ static void compute_shelf_coeffs(float freq, float Q, float gain_db,
 // One volume step's two shelves.
 static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, float sample_rate,
                              LoudnessCoeffs out[LOUDNESS_BIQUAD_COUNT]) {
-    // Low shelf: fc=200 Hz, Q=0.707
-    // High shelf: fc=6000 Hz, Q=0.707
-    static const float shelf_freq[2] = { 200.0f, 6000.0f };
-    static const float shelf_Q = 0.707f;
+    // Fit to ISO 226 from 20 Hz to 12.5 kHz: current_architecture.md "Loudness Compensation".
+    static const float shelf_freq[2] = { 120.0f, 10000.0f };
+    static const float shelf_Q[2] = { 0.4f, 1.0f };
 
     // Volume in dB: index 0 = -60 dB (silent), index 60 = 0 dB
     float vol_db = (float)(vol_idx - 60);
@@ -187,18 +188,17 @@ static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, fl
     if (effective_phon < 20.0f) effective_phon = 20.0f;
     if (effective_phon > ref_spl) effective_phon = ref_spl;
 
-    // Low shelf gain from ISO 226 at 50 Hz
-    float low_gain_db = loudness_compensation_db(
-        ISO_50_TF, ISO_50_AF, ISO_50_LU,
+    float low_gain_db = LOW_SHELF_ANCHOR_SCALE * loudness_compensation_db(
+        ISO_31_5_TF, ISO_31_5_AF, ISO_31_5_LU,
         ref_spl, effective_phon, intensity_pct);
 
-    // High shelf gain from ISO 226 at 10 kHz
     float high_gain_db = loudness_compensation_db(
-        ISO_10K_TF, ISO_10K_AF, ISO_10K_LU,
+        ISO_12K5_TF, ISO_12K5_AF, ISO_12K5_LU,
         ref_spl, effective_phon, intensity_pct);
+    if (high_gain_db > HIGH_SHELF_MAX_DB) high_gain_db = HIGH_SHELF_MAX_DB;
 
-    compute_shelf_coeffs(shelf_freq[0], shelf_Q, low_gain_db, 0, sample_rate, &out[0]);
-    compute_shelf_coeffs(shelf_freq[1], shelf_Q, high_gain_db, 1, sample_rate, &out[1]);
+    compute_shelf_coeffs(shelf_freq[0], shelf_Q[0], low_gain_db, 0, sample_rate, &out[0]);
+    compute_shelf_coeffs(shelf_freq[1], shelf_Q[1], high_gain_db, 1, sample_rate, &out[1]);
 }
 
 // State the next compute is for; a begin overwrites it, so bursts collapse.
@@ -231,8 +231,11 @@ static bool set_want(bool enabled, uint8_t vol_index, float ref_spl, float inten
     }
     if (vol_index >= LOUDNESS_VOL_STEPS) vol_index = LOUDNESS_VOL_STEPS - 1;
     if (sample_rate < 1.0f) sample_rate = 48000.0f;
-    if (ref_spl < LOUDNESS_REF_SPL_MIN) ref_spl = LOUDNESS_REF_SPL_MIN;
+    // Bulk SET and preset load pass these raw; the negated tests also catch NaN.
+    if (!(ref_spl >= LOUDNESS_REF_SPL_MIN)) ref_spl = LOUDNESS_REF_SPL_MIN;
     if (ref_spl > LOUDNESS_REF_SPL_MAX) ref_spl = LOUDNESS_REF_SPL_MAX;
+    if (!(intensity_pct >= LOUDNESS_INTENSITY_MIN)) intensity_pct = LOUDNESS_INTENSITY_MIN;
+    if (intensity_pct > LOUDNESS_INTENSITY_MAX) intensity_pct = LOUDNESS_INTENSITY_MAX;
     want.vol_index = vol_index;
     want.ref_spl = ref_spl;
     want.intensity_pct = intensity_pct;
