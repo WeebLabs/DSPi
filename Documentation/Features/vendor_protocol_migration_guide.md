@@ -1453,6 +1453,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DYN.LOUDNESS_REF` | 0x07 | 0x31 | none | 4 |  |  |
 | `DYN.LOUDNESS_INTENSITY` | 0x07 | 0x32 | none | 4 |  |  |
 | `DYN.LOUDNESS_MASK` | 0x07 | 0x33 | none | 2 |  |  |
+| `DYN.LOUDNESS_TREBLE` | 0x07 | 0x34 | none | 1 |  |  |
 | `FX.CROSSFEED_ENABLE` | 0x08 | 0x10 | none | 1 |  |  |
 | `FX.CROSSFEED_PRESET` | 0x08 | 0x11 | none | 1 |  |  |
 | `FX.CROSSFEED_FREQ` | 0x08 | 0x12 | none | 4 |  |  |

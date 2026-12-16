@@ -108,8 +108,16 @@ extern const LoudnessCoeffs *volatile current_loudness_coeffs;
 
 // Recompute for this state as a background job (bg_job.h) and publish when done.
 // A later call before the job runs replaces the state; enabled=false publishes NULL now.
-void loudness_update_begin(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, float sample_rate);
+void loudness_update_begin(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, bool treble,
+                           float sample_rate);
 // Boot only: the same, computed and published before returning.
-void loudness_update_now(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, float sample_rate);
+void loudness_update_now(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, bool treble,
+                         float sample_rate);
+
+// WireGlobalParams.loudness_enabled: bit 0 on, bit 1 treble off.  Off is always 0, so hosts that test
+// for non-zero still read the enable correctly; the treble flag rides only while loudness is on.
+static inline uint8_t loudness_wire_enable(bool enabled, bool treble) {
+    return enabled ? (treble ? 1 : 3) : 0;
+}
 
 #endif // LOUDNESS_H

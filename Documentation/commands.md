@@ -443,7 +443,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 1 | 15 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
-| 0x07 | `DYN` | 1 | 17 | Limiter, leveller, loudness |
+| 0x07 | `DYN` | 2 | 18 | Limiter, leveller, loudness |
 | 0x08 | `FX` | 3 | 74 | Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer |
 | 0x09 | `MEAS` | 1 | 20 | Level meters, clip flags, spectrum analyser, signal generator |
 | 0x0A | `CS` | 1 | 26 | Control Surfaces |
@@ -1104,6 +1104,7 @@ Dynamics. This page holds the per-output brickwall limiter, the volume leveller 
 | 0x31 | `LOUDNESS_REF` | G, S | none | 4 | 4 |  | Loudness reference SPL, f32, clamped |
 | 0x32 | `LOUDNESS_INTENSITY` | G, S | none | 4 | 4 |  | Loudness intensity, f32 percent, clamped |
 | 0x33 | `LOUDNESS_MASK` | G, S | none | 2 | 2 |  | Loudness output mask, u16 |
+| 0x34 | `LOUDNESS_TREBLE` | G, S | none | 1 | 1 |  | Loudness treble shelf, non-zero enables; zero leaves the bass shelf only |
 
 <!-- VC:END DYN -->
 
@@ -1152,8 +1153,11 @@ Loudness compensation boosts low and high frequencies as the user volume falls, 
 | `DYN.LOUDNESS_REF` | f32 | Reference level, 40 to 100 dB SPL, clamped |
 | `DYN.LOUDNESS_INTENSITY` | f32 | 0 to 200 percent, clamped |
 | `DYN.LOUDNESS_MASK` | u16 | Bit k is output k. Default `0xFFFF`. Bits past the output count are stored and ignored |
+| `DYN.LOUDNESS_TREBLE` | u8 | non-zero enables the treble shelf (default). Zero leaves the bass shelf only |
 
 The compensation follows `ROUTE.USER_VOLUME` (or LG Sound Sync, when it drives the volume). Spec: `Features/loudness_compensation_spec.md`.
+
+`DYN.LOUDNESS_ENABLE` still reads back 0 or 1. In bulk parameters and notify, `global.loudness_enabled` carries the treble choice as bit 1 (set means treble off), and only while loudness is on, so the byte is 0, 1 or 3. A host that treats any non-zero value as on is unaffected.
 
 ---
 
@@ -2196,7 +2200,7 @@ Offsets are bytes from the start of the structure. Arrays are sized for RP2350 o
 | Offset | Size | Section | Contents |
 |---:|---:|---|---|
 | 0 | 16 | `header` | `WireHeader` (19.4) |
-| 16 | 16 | `global` | f32 preamp_gain_db (legacy baseline, `preamp` overrides it); u8 bypass; u8 loudness_enabled; u16 loudness_output_mask; f32 loudness_ref_spl; f32 loudness_intensity_pct |
+| 16 | 16 | `global` | f32 preamp_gain_db (legacy baseline, `preamp` overrides it); u8 bypass; u8 loudness_enabled (bit 0 on; bit 1 treble off, set only while on); u16 loudness_output_mask; f32 loudness_ref_spl; f32 loudness_intensity_pct |
 | 32 | 16 | `crossfeed` | u8 enabled; u8 preset; u8 itd_enabled; u8 output_pair_mask; f32 custom_fc; f32 custom_feed_db; u32 reserved |
 | 48 | 16 | `legacy` | Retired. Zero on GET, ignored on SET |
 | 64 | 64 | `delays` | f32 delay_ms[16], by channel |
@@ -2579,6 +2583,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | LOUDNESS_INTENSITY | [`DYN.LOUDNESS_INTENSITY`](#12-dyn-0x07) | `0x0732` |  |
 | LOUDNESS_MASK | [`DYN.LOUDNESS_MASK`](#12-dyn-0x07) | `0x0733` |  |
 | LOUDNESS_REF | [`DYN.LOUDNESS_REF`](#12-dyn-0x07) | `0x0731` |  |
+| LOUDNESS_TREBLE | [`DYN.LOUDNESS_TREBLE`](#12-dyn-0x07) | `0x0734` |  |
 | MACRO | [`CS.MACRO`](#15-cs-0x0a) | `0x0A50` |  |
 | MACRO_CANCEL | [`CS.MACRO_CANCEL`](#15-cs-0x0a) | `0x0A59` |  |
 | MACRO_FIRE | [`CS.MACRO_FIRE`](#15-cs-0x0a) | `0x0A58` |  |

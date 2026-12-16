@@ -61,7 +61,7 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     float    preamp_gain_db;         // Preamp gain
     uint8_t  bypass;                 // Master EQ bypass (0/1)
-    uint8_t  loudness_enabled;       // Loudness compensation (0/1)
+    uint8_t  loudness_enabled;       // Bit 0 on, bit 1 treble off (only while on): loudness_wire_enable()
     uint16_t loudness_output_mask;   // Bit k: loudness processes output channel k (V19+)
     float    loudness_ref_spl;       // Reference SPL
     float    loudness_intensity_pct; // Intensity percentage

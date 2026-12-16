@@ -163,7 +163,21 @@ static VcResult dyn_loud_enable_get(VcCtx *c) {
 static VcResult dyn_loud_enable_set(VcCtx *c) {
     loudness_enabled = (vc_in_u8(c, 0) != 0);
     loudness_recompute_pending = true;
-    uint8_t v = loudness_enabled ? 1 : 0;
+    uint8_t v = loudness_wire_enable(loudness_enabled, loudness_treble_enabled);
+    notify_param_write(offsetof(WireBulkParams, global.loudness_enabled), 1, &v);
+    return VC_OK;
+}
+
+static VcResult dyn_loud_treble_get(VcCtx *c) {
+    vc_out_u8(c, 0, loudness_treble_enabled ? 1 : 0);
+    return VC_OK;
+}
+
+// The wire carries this as bit 1 of global.loudness_enabled, so that byte is what changes.
+static VcResult dyn_loud_treble_set(VcCtx *c) {
+    loudness_treble_enabled = (vc_in_u8(c, 0) != 0);
+    loudness_recompute_pending = true;
+    uint8_t v = loudness_wire_enable(loudness_enabled, loudness_treble_enabled);
     notify_param_write(offsetof(WireBulkParams, global.loudness_enabled), 1, &v);
     return VC_OK;
 }

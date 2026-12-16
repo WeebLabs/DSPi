@@ -1,4 +1,4 @@
-VC_PAGE(DYN, 0x07, 1, "Limiter, leveller, loudness")
+VC_PAGE(DYN, 0x07, 2, "Limiter, leveller, loudness")
 
 VC_CMD(0x10, LIMITER_ENABLE, dyn_limiter_get, dyn_limiter_set,
        OUTPUT_ALL, 4, 4, 4, 0, 0, "Limiter enable as f32 (non-zero enables); linked outputs follow")
@@ -36,3 +36,5 @@ VC_CMD(0x32, LOUDNESS_INTENSITY, dyn_loud_intensity_get, dyn_loud_intensity_set,
        NONE, 4, 4, 4, 0, 0, "Loudness intensity, f32 percent, clamped")
 VC_CMD(0x33, LOUDNESS_MASK, dyn_loud_mask_get, dyn_loud_mask_set,
        NONE, 2, 2, 2, 0, 0, "Loudness output mask, u16")
+VC_CMD(0x34, LOUDNESS_TREBLE, dyn_loud_treble_get, dyn_loud_treble_set,
+       NONE, 1, 1, 1, 0, 0, "Loudness treble shelf, non-zero enables; zero leaves the bass shelf only")

@@ -1,6 +1,6 @@
 # Loudness Compensation Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-16 (shelves refit to ISO 226; `DYN.LOUDNESS_TREBLE` for bass only). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -10,11 +10,11 @@ The compensation is keyed to the **user volume** (the same value the OS volume s
 
 ### Key characteristics
 
-- **ISO 226:2003 derived:** Correction amounts are computed from the standard's equal-loudness contour equations at 50 Hz (bass) and 10 kHz (treble), not from an arbitrary "smile" curve.
+- **ISO 226:2003 derived:** Correction amounts are computed from the standard's equal-loudness contour equations at 31.5 Hz (bass) and 12.5 kHz (treble), not from an arbitrary "smile" curve.
 - **Volume-keyed:** A precomputed 61-step coefficient table maps every user-volume position (-60..0 dB, 1 dB steps) to a filter pair. Volume changes re-select coefficients instantly; no computation happens in the audio path.
 - **Per-output processing with an output mask:** The filters run independently on each *output* channel selected by `loudness_output_mask`. Compensate headphones but not speakers, all 9 outputs of a 7.1 system, or any other combination. CPU is spent only on selected outputs.
 - **Works in every input mode:** Stereo, S/PDIF, I2S, and multichannel USB (4/6/8 channels). Earlier firmware bypassed loudness entirely when a multichannel USB alt was active; that restriction is gone.
-- **Two shelving filters per output:** Low shelf at 200 Hz, high shelf at 6 kHz, both Q = 0.707. Filter gains vary with volume; corner frequencies do not.
+- **Two shelving filters per output:** Low shelf at 120 Hz (Q 0.4), high shelf at 10 kHz (Q 1.0). Filter gains vary with volume; corner frequencies do not. The treble shelf can be turned off for bass-only compensation.
 - **Zero added latency:** The shelves are minimum-phase IIR filters with no sample delay. Inter-output sample alignment is untouched in every mode and transition.
 - **Free when idle:** At or near the reference volume the computed shelf gains round to 0 dB and the filters self-bypass; an enabled output then costs almost nothing.
 
@@ -82,8 +82,10 @@ The firmware evaluates this at two frequencies only:
 
 | Frequency | Tf | af | Lu | Drives |
 |-----------|-----|------|------|--------|
-| 50 Hz | 44.0 | 0.432 | -15.9 | low shelf gain |
-| 10 kHz | 13.9 | 0.271 | -10.7 | high shelf gain |
+| 31.5 Hz | 59.5 | 0.480 | -23.0 | low shelf gain (x 1.15) |
+| 12.5 kHz | 12.3 | 0.301 | -3.1 | high shelf gain (capped at +12 dB) |
+
+A 120 Hz Q 0.4 shelf has reached about 87 % of its plateau at 31.5 Hz, so the low shelf gain is 1.15 times the correction there, which puts the curve on the ISO value at 31.5 Hz. The fit and its limits are in `current_architecture.md`, "Shelf Fit".
 
 ### 2.2 Compensation amount
 
@@ -92,11 +94,11 @@ For a volume-reduced listening level, the required correction at each frequency 
 ```
 effective_phon = clamp(ref_spl + volume_db, 20, ref_spl)   // volume_db is <= 0
 flat_change    = effective_phon - ref_spl                   // the volume knob's effect at 1 kHz
-freq_change    = Lp(f, effective_phon) - Lp(f, ref_spl)     // its effect at 50 Hz / 10 kHz
+freq_change    = Lp(f, effective_phon) - Lp(f, ref_spl)     // its effect at 31.5 Hz / 12.5 kHz
 gain_db        = (freq_change - flat_change) * intensity_pct / 100
 ```
 
-At `volume_db = 0` the correction is zero. As volume drops the correction grows, more steeply at 50 Hz than at 10 kHz (matching the contours). The 20-phon floor stops the correction growing without bound at extreme attenuation.
+At `volume_db = 0` the correction is zero. As volume drops the correction grows, more steeply at 31.5 Hz than at 12.5 kHz (matching the contours). The 20-phon floor stops the correction growing without bound at extreme attenuation.
 
 ### 2.3 The volume-keyed coefficient table
 
@@ -113,8 +115,10 @@ The volume that keys the table is the **user-perceived volume**: the UAC1 host s
 
 | Filter | Corner | Q | Gain source |
 |--------|--------|-----|-------------|
-| Low shelf | 200 Hz | 0.707 | ISO 226 correction at 50 Hz |
-| High shelf | 6 kHz | 0.707 | ISO 226 correction at 10 kHz |
+| Low shelf | 120 Hz | 0.4 | 1.15 x the ISO 226 correction at 31.5 Hz |
+| High shelf | 10 kHz | 1.0 | ISO 226 correction at 12.5 kHz, at most +12 dB; 0 dB (bypassed) while `DYN.LOUDNESS_TREBLE` is off |
+
+Until 2026-12-16 both shelves were Q 0.707, at 200 Hz and 6 kHz, with gains from 50 Hz and 10 kHz. That design ran about 2 dB high around 80 to 160 Hz and flattened out below 60 Hz.
 
 Both filters follow the RBJ Audio-EQ-Cookbook shelf response. RP2350 realizes them as Cytomic (Simper) SVF shelves in single-precision float; RP2040 as Direct Form 2 biquads in Q28 fixed point. The two implementations are matched in response; coefficients are recomputed for the active sample rate.
 
@@ -229,9 +233,21 @@ Firmware support detection: the mask is in the bulk payload from wire format **V
 
 ---
 
+### 4.5 treble
+
+| Property | Value |
+|----------|-------|
+| **Type** | bool (1 byte on wire) |
+| **Range** | 0 (bass only) or 1 (bass and treble) |
+| **Default** | 1 |
+| **Command** | `DYN.LOUDNESS_TREBLE` (page 0x07, command 0x34), GET and SET |
+| **Payload** | exactly 1 byte: `0x00` = treble shelf off, nonzero = on |
+
+Turns the treble shelf off, leaving the bass correction alone. The change is not ramped, the same as the enable. Firmware support detection: the command is on `DYN` page revision 2 and later (2026-12-16); older firmware answers `VC_ERR_UNKNOWN`.
+
 ## 5. Vendor protocol details
 
-The four parameters are four commands in the `DYN` page (0x07) of the paged protocol (see `../commands.md`). Each command is one number for both directions: writes are `bmRequestType 0x41`, reads are `bmRequestType 0xC1`. `bRequest` is the command number, `wIndex` is `(0x07 << 8) | 2`, `wValue` is 0 and the data stage is the payload or the response. The same commands work over the UART and I2C control transports (no USB-only gating).
+The five parameters are five commands in the `DYN` page (0x07) of the paged protocol (see `../commands.md`). Each command is one number for both directions: writes are `bmRequestType 0x41`, reads are `bmRequestType 0xC1`. `bRequest` is the command number, `wIndex` is `(0x07 << 8) | 2`, `wValue` is 0 and the data stage is the payload or the response. The same commands work over the UART and I2C control transports (no USB-only gating).
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size |
 |---|---|---|---|---|---|
@@ -239,6 +255,7 @@ The four parameters are four commands in the `DYN` page (0x07) of the paged prot
 | `DYN.LOUDNESS_REF` | 0x07 | 0x31 | GET, SET | none (0) | GET 4, SET 4 |
 | `DYN.LOUDNESS_INTENSITY` | 0x07 | 0x32 | GET, SET | none (0) | GET 4, SET 4 |
 | `DYN.LOUDNESS_MASK` | 0x07 | 0x33 | GET, SET | none (0) | GET 2, SET 2 |
+| `DYN.LOUDNESS_TREBLE` | 0x07 | 0x34 | GET, SET | none (0) | GET 1, SET 1 |
 
 A SET with the wrong payload length is `VC_ERR_LENGTH`, a non-zero `wValue` is `VC_ERR_ADDRESS`, and a NaN or infinite float is `VC_ERR_VALUE` (nothing is stored). A rejected SET STALLs on USB and the reason is readable from `SYS.LAST_RESULT`.
 
@@ -252,6 +269,7 @@ Headphones on outputs 1-2 only:  SET 0x33, payload [03 00]            (mask 0x00
 Stereo mains + PDM sub (RP2350): SET 0x33, payload [03 01]            (mask 0x0103)
 Everything:                      SET 0x33, payload [FF FF]            (mask 0xFFFF)
 Read mask back:                  GET 0x33 -> 2 bytes LE
+Bass only:                       SET 0x34, payload [00]
 ```
 
 ### 5.1 Notifications
@@ -265,14 +283,16 @@ Every SET emits a `PARAM_WRITE` notification (see `notification_protocol_v2_spec
 | loudness_ref_spl | 24 | 4 |
 | loudness_intensity_pct | 28 | 4 |
 
+The byte at offset 21 is 0 when loudness is off, 1 when on, and 3 when on with the treble shelf off (bit 1). `DYN.LOUDNESS_TREBLE` reports there too. While loudness is off the byte is 0 whatever the treble setting, so a treble change made then produces no notification: read `DYN.LOUDNESS_TREBLE` when loudness turns on.
+
 ### 5.2 Bulk parameters
 
-The `global` section of `WireBulkParams` carries all four parameters:
+The `global` section of `WireBulkParams` carries all five parameters, the treble choice as bit 1 of `loudness_enabled`:
 
 ```
 offset 16: f32 preamp_gain_db
 offset 20: u8  bypass
-offset 21: u8  loudness_enabled
+offset 21: u8  loudness_enabled         (bit 0 on; bit 1 treble off, set only while on)
 offset 22: u16 loudness_output_mask     (V19+; reserved bytes before V19)
 offset 24: f32 loudness_ref_spl
 offset 28: f32 loudness_intensity_pct
@@ -285,7 +305,8 @@ The mask occupies what were reserved bytes, so the section (and the whole payloa
 ## 6. Persistence
 
 - **User presets (flash):** all four parameters are stored per preset. The mask was tail-appended at slot version **V26**; presets saved by older firmware (V21-V25) load with the mask defaulted to 0xFFFF. Preset save and load commands: `STORE.PRESET_SAVE` and `STORE.PRESET_LOAD` (see `user_presets_spec.md`).
-- **Factory reset:** enabled = 0, ref_spl = 87.0, intensity = 100.0, mask = 0xFFFF.
+- **Treble:** stored per preset in a former padding byte after `enabled` (no slot version change; presets saved before 2026-12-16 load with treble on).
+- **Factory reset:** enabled = 0, ref_spl = 87.0, intensity = 100.0, mask = 0xFFFF, treble on.
 - Like every other parameter, the mask takes effect immediately on write but persists only when the user saves a preset.
 
 ---
@@ -336,9 +357,9 @@ Clear that output's bit. It receives the mix at unit-calibrated level regardless
 A minimal, correct integration:
 
 1. **Detect support.** Read the bulk header (`STORE.ALL_PARAMS` GET, first 16 bytes) and check `format_version`. `>= 19` means the output mask exists; older firmware supports only enable/ref/intensity (and applies loudness to everything, stereo modes only).
-2. **Read state on connect.** Either parse the `global` section of the bulk payload (offsets in section 5.2) or issue the four GETs (`DYN.LOUDNESS_ENABLE`, `DYN.LOUDNESS_REF`, `DYN.LOUDNESS_INTENSITY`, `DYN.LOUDNESS_MASK`).
+2. **Read state on connect.** Either parse the `global` section of the bulk payload (offsets in section 5.2) or issue the GETs (`DYN.LOUDNESS_ENABLE`, `DYN.LOUDNESS_REF`, `DYN.LOUDNESS_INTENSITY`, `DYN.LOUDNESS_MASK`, and `DYN.LOUDNESS_TREBLE` where it exists). The bulk payload only shows the treble choice while loudness is on, so read `DYN.LOUDNESS_TREBLE` directly.
 3. **Build the UI.**
-   - Enable toggle.
+   - Enable toggle, and a "Treble" toggle (default on) for bass-only compensation.
    - Reference SPL slider, 40-100 dB, default 87, step 1 dB. Label it as "SPL at full volume" and consider a calibration hint (play pink noise at 0 dB volume, measure, enter the number).
    - Intensity slider, 0-200%, default 100.
    - One checkbox per output channel for the mask, labeled with the user's output names (readable via `ROUTE.CHANNEL_NAME`) and gated to the platform's output count (`SYS.PLATFORM` or the bulk header's `num_output_channels`). Warn or auto-group when the user splits a bass-managed pair (see section 8).
@@ -359,6 +380,7 @@ Common mistakes to avoid:
 
 | Date | Change |
 |------|--------|
+| 2026-12-16 | Shelves refit to ISO 226: low shelf 120 Hz Q 0.4 (1.15 x the 31.5 Hz correction), high shelf 10 kHz Q 1.0 (12.5 kHz correction, at most +12 dB). `DYN.LOUDNESS_TREBLE` (0x34) turns the treble shelf off; bit 1 of the bulk `loudness_enabled` byte. |
 | 2026-11-16 | Firmware 1.1.7: the four parameters moved to the paged protocol as `DYN.LOUDNESS_ENABLE`, `DYN.LOUDNESS_REF`, `DYN.LOUDNESS_INTENSITY` and `DYN.LOUDNESS_MASK`. |
 | 2026-07-09 | Per-output rework: loudness moved from the stereo input bus (pre-matrix, stereo-input modes only) to per-output processing after the output gain; added `loudness_output_mask` (1.1.6 opcodes 0xFA/0xFB, now `DYN.LOUDNESS_MASK`, wire V19, preset slot V26); multichannel input modes now supported; per-output state with deterministic clearing. |
 | earlier | Stereo-only implementation: two shelves on the input bus, enable/ref/intensity (1.1.6 opcodes 0x58-0x5D), skipped when a multichannel USB alt was active. |

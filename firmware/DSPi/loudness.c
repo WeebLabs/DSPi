@@ -174,7 +174,7 @@ static void compute_shelf_coeffs(float freq, float Q, float gain_db,
 // ----------------------------------------------------------------------------
 
 // One volume step's two shelves.
-static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, float sample_rate,
+static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, bool treble, float sample_rate,
                              LoudnessCoeffs out[LOUDNESS_BIQUAD_COUNT]) {
     // Fit to ISO 226 from 20 Hz to 12.5 kHz: current_architecture.md "Loudness Compensation".
     static const float shelf_freq[2] = { 120.0f, 10000.0f };
@@ -192,9 +192,9 @@ static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, fl
         ISO_31_5_TF, ISO_31_5_AF, ISO_31_5_LU,
         ref_spl, effective_phon, intensity_pct);
 
-    float high_gain_db = loudness_compensation_db(
+    float high_gain_db = treble ? loudness_compensation_db(
         ISO_12K5_TF, ISO_12K5_AF, ISO_12K5_LU,
-        ref_spl, effective_phon, intensity_pct);
+        ref_spl, effective_phon, intensity_pct) : 0.0f;
     if (high_gain_db > HIGH_SHELF_MAX_DB) high_gain_db = HIGH_SHELF_MAX_DB;
 
     compute_shelf_coeffs(shelf_freq[0], shelf_Q[0], low_gain_db, 0, sample_rate, &out[0]);
@@ -204,12 +204,13 @@ static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, fl
 // State the next compute is for; a begin overwrites it, so bursts collapse.
 static struct {
     uint8_t vol_index;
+    bool    treble;
     float   ref_spl, intensity_pct, sample_rate;
 } want;
 
 static void compute_and_publish(void) {
     LoudnessCoeffs *dst = loudness_coeff_bufs[current_loudness_coeffs == loudness_coeff_bufs[0] ? 1 : 0];
-    compute_vol_step(want.vol_index, want.ref_spl, want.intensity_pct, want.sample_rate, dst);
+    compute_vol_step(want.vol_index, want.ref_spl, want.intensity_pct, want.treble, want.sample_rate, dst);
     current_loudness_coeffs = dst;
 }
 
@@ -223,7 +224,8 @@ static bool update_job_step(void *ctx, uint32_t deadline_us) {
 static BgJob update_job = { BG_JOB_LOUDNESS, update_job_step, NULL, false };
 
 // Returns false (and publishes NULL) when loudness is off.
-static bool set_want(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, float sample_rate) {
+static bool set_want(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, bool treble,
+                     float sample_rate) {
     if (!enabled) {
         bg_job_cancel(&update_job);
         current_loudness_coeffs = NULL;
@@ -237,20 +239,23 @@ static bool set_want(bool enabled, uint8_t vol_index, float ref_spl, float inten
     if (!(intensity_pct >= LOUDNESS_INTENSITY_MIN)) intensity_pct = LOUDNESS_INTENSITY_MIN;
     if (intensity_pct > LOUDNESS_INTENSITY_MAX) intensity_pct = LOUDNESS_INTENSITY_MAX;
     want.vol_index = vol_index;
+    want.treble = treble;
     want.ref_spl = ref_spl;
     want.intensity_pct = intensity_pct;
     want.sample_rate = sample_rate;
     return true;
 }
 
-void loudness_update_begin(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, float sample_rate) {
-    if (!set_want(enabled, vol_index, ref_spl, intensity_pct, sample_rate)) return;
+void loudness_update_begin(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, bool treble,
+                           float sample_rate) {
+    if (!set_want(enabled, vol_index, ref_spl, intensity_pct, treble, sample_rate)) return;
     bg_job_register(&update_job);
     bg_job_start(&update_job);
 }
 
-void loudness_update_now(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, float sample_rate) {
-    if (!set_want(enabled, vol_index, ref_spl, intensity_pct, sample_rate)) return;
+void loudness_update_now(bool enabled, uint8_t vol_index, float ref_spl, float intensity_pct, bool treble,
+                         float sample_rate) {
+    if (!set_want(enabled, vol_index, ref_spl, intensity_pct, treble, sample_rate)) return;
     bg_job_cancel(&update_job);
     compute_and_publish();
 }

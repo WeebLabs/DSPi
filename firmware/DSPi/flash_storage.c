@@ -1376,7 +1376,8 @@ typedef struct __attribute__((packed, may_alias)) {
     uint8_t padding2;
     // Loudness (V3)
     uint8_t loudness_enabled;
-    uint8_t padding3[3];
+    uint8_t loudness_treble_off;     // 1: bass shelf only.  Older slots hold 0 here (zeroed on save), so only 1 means off
+    uint8_t padding3[2];
     float loudness_ref_spl;
     float loudness_intensity_pct;
     // Crossfeed (V4)
@@ -1828,6 +1829,7 @@ extern void update_master_volume(float db);
 extern volatile bool loudness_enabled;
 extern volatile float loudness_ref_spl;
 extern volatile float loudness_intensity_pct;
+extern volatile bool loudness_treble_enabled;
 extern volatile bool loudness_recompute_pending;
 extern volatile uint16_t loudness_output_mask;
 extern volatile CrossfeedConfig crossfeed_config;
@@ -4174,6 +4176,7 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
 
     // Loudness
     slot->loudness_enabled = loudness_enabled ? 1 : 0;
+    slot->loudness_treble_off = loudness_treble_enabled ? 0 : 1;
     slot->loudness_output_mask = loudness_output_mask;
     slot->loudness_ref_spl = loudness_ref_spl;
     slot->loudness_intensity_pct = loudness_intensity_pct;
@@ -4539,6 +4542,7 @@ static void apply_slot_to_live(const PresetSlot *slot) {
 
     // Loudness
     loudness_enabled = (slot->loudness_enabled != 0);
+    loudness_treble_enabled = (slot->loudness_treble_off != 1);
     if (slot->version >= 26) loudness_output_mask = slot->loudness_output_mask;
     else loudness_output_mask = LOUDNESS_DEFAULT_OUTPUT_MASK;
     loudness_ref_spl = slot->loudness_ref_spl;
@@ -5687,6 +5691,7 @@ static void apply_factory_defaults(void) {
 
     // Loudness
     loudness_enabled = false;
+    loudness_treble_enabled = true;
     loudness_output_mask = LOUDNESS_DEFAULT_OUTPUT_MASK;
     loudness_ref_spl = 87.0f;
     loudness_intensity_pct = 100.0f;

@@ -426,6 +426,7 @@ def _baseline(dev, profile):
 
     # Each sits on a different part of the chain, so none covers the others.
     dev.pset_u8("DYN.LOUDNESS_ENABLE", 0)
+    _optional(lambda: dev.pset_u8("DYN.LOUDNESS_TREBLE", 1))   # loudness_shape expects the treble shelf
     dev.pset_u8("FX.CROSSFEED_ENABLE", 0)
     dev.pset_u8("DYN.LEVELLER_ENABLE", 0)
     dev.pset_u8("FX.PSYBASS_ENABLE", 0)

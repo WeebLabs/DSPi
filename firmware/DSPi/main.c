@@ -2224,7 +2224,7 @@ void core0_init() {
 
     // Published before audio starts (uses loaded or default params)
     loudness_update_now(loudness_enabled, effective_vol_index,
-                        loudness_ref_spl, loudness_intensity_pct, 48000.0f);
+                        loudness_ref_spl, loudness_intensity_pct, loudness_treble_enabled, 48000.0f);
 
     // Initial volume leveller setup (uses loaded or default params)
     leveller_compute_coefficients(&leveller_coeffs, (const LevellerConfig *)&leveller_config, 48000.0f);
@@ -3318,7 +3318,7 @@ int main(void) {
         if (loudness_recompute_pending) {
             loudness_recompute_pending = false;
             loudness_update_begin(loudness_enabled, effective_vol_index, loudness_ref_spl,
-                                  loudness_intensity_pct, (float)audio_state.freq);
+                                  loudness_intensity_pct, loudness_treble_enabled, (float)audio_state.freq);
         }
 
         // Handle crossfeed coefficient updates: compute into the inactive

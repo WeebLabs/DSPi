@@ -7,7 +7,7 @@ import math
 import struct
 
 from ..framework import test
-from ..helpers import INF, NAN, expect_stall, finite_rule, nonfinite_refused, require_page
+from ..helpers import INF, NAN, expect_stall, finite_rule, nonfinite_refused, push_bulk, read_bulk, require_page
 
 DYN = 0x07
 LIM = ["LIMITER_ENABLE", "LIMITER_THRESHOLD", "LIMITER_RELEASE", "LIMITER_LINK_GROUP"]
@@ -113,7 +113,7 @@ RANGES = {
     "LEVELLER_ENABLE": (0, 1), "LEVELLER_AMOUNT": (0.0, 100.0), "LEVELLER_SPEED": (0, 1, 2),
     "LEVELLER_MAX_GAIN": (0.0, 35.0), "LEVELLER_LOOKAHEAD": (0, 1), "LEVELLER_GATE": (-96.0, 0.0),
     "LEVELLER_MASKS": None, "LOUDNESS_ENABLE": (0, 1), "LOUDNESS_REF": (40.0, 100.0),
-    "LOUDNESS_INTENSITY": (0.0, 200.0), "LOUDNESS_MASK": None,
+    "LOUDNESS_INTENSITY": (0.0, 200.0), "LOUDNESS_MASK": None, "LOUDNESS_TREBLE": (0, 1),
 }
 SCALARS = [
     ("LEVELLER_ENABLE", 1, RANGES["LEVELLER_ENABLE"],
@@ -138,6 +138,8 @@ SCALARS = [
      [(_f(50.0), _f(50.0)), (_f(-1.0), _f(0.0)), (_f(500.0), _f(200.0))]),
     ("LOUDNESS_MASK", 2, RANGES["LOUDNESS_MASK"],
      [(b"\x34\x01", b"\x34\x01"), (b"\x00\x00", b"\x00\x00")]),
+    ("LOUDNESS_TREBLE", 1, RANGES["LOUDNESS_TREBLE"],
+     [(b"\x00", b"\x00"), (b"\x80", b"\x01"), (b"\x01", b"\x01")]),
 ]
 
 
@@ -192,3 +194,29 @@ def nonfinite_floats_refused(dev, profile, chk):
     for name in ("LEVELLER_AMOUNT", "LEVELLER_MAX_GAIN", "LEVELLER_GATE", "LOUDNESS_REF", "LOUDNESS_INTENSITY"):
         nonfinite_refused(chk, lambda: dev.pget(f"DYN.{name}"), lambda pl: dev.pset(f"DYN.{name}", pl),
                           [(NAN, "NaN"), (INF, "infinity")], name)
+
+LOUD_BYTE = 21   # WireBulkParams.global.loudness_enabled: bit 0 on, bit 1 treble off (only while on)
+
+
+@test("paged_dyn", mutating=True)
+def loudness_treble_wire_byte(dev, profile, chk):
+    """DYN.LOUDNESS_TREBLE rides bit 1 of the bulk enable byte only while loudness is on; ENABLE still reads 0 or 1."""
+    require_page(dev, DYN)
+    saved = {n: dev.pget(f"DYN.{n}") for n in ("LOUDNESS_ENABLE", "LOUDNESS_TREBLE")}
+    try:
+        dev.pset("DYN.LOUDNESS_ENABLE", b"\x01"); dev.pset("DYN.LOUDNESS_TREBLE", b"\x00")
+        chk.eq(dev.pget("DYN.LOUDNESS_ENABLE"), b"\x01", "ENABLE reads exactly 1 with treble off")
+        blob = bytearray(read_bulk(dev, profile))
+        chk.eq(blob[LOUD_BYTE], 3, "bulk byte, on with treble off")
+        blob[LOUD_BYTE] = 1
+        push_bulk(dev, bytes(blob))
+        chk.eq(dev.pget("DYN.LOUDNESS_TREBLE"), b"\x01", "bulk byte 1 turns treble back on")
+        dev.pset("DYN.LOUDNESS_TREBLE", b"\x00")
+        blob[LOUD_BYTE] = 0
+        push_bulk(dev, bytes(blob))
+        chk.eq(dev.pget("DYN.LOUDNESS_ENABLE"), b"\x00", "bulk byte 0 turns loudness off")
+        chk.eq(dev.pget("DYN.LOUDNESS_TREBLE"), b"\x00", "bulk byte 0 keeps the treble choice")
+        chk.eq(read_bulk(dev, profile)[LOUD_BYTE], 0, "bulk byte reads 0 while off, whatever treble")
+    finally:
+        for n, raw in saved.items():
+            dev.pset(f"DYN.{n}", raw)

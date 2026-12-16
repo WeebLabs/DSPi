@@ -143,7 +143,7 @@ int main(void) {
     for (int ri = 0; ri < 3; ri++)
         for (int vol = 0; vol < LOUDNESS_VOL_STEPS; vol += 6)
             for (int spl = 75; spl <= 95; spl += 10) {
-                loudness_update_now(true, (uint8_t)vol, (float)spl, 100.0f, rates[ri]);
+                loudness_update_now(true, (uint8_t)vol, (float)spl, 100.0f, true, rates[ri]);
                 const LoudnessCoeffs *lc = (const LoudnessCoeffs *)current_loudness_coeffs;
                 if (!lc) continue;
                 LoudnessCoeffs cp[2]; memcpy(cp, lc, sizeof cp);

@@ -34,8 +34,10 @@ static double iso_comp(int i, int idx, double spl, double inten) {
 }
 
 // The intended design: RBJ shelves, gains from the ISO anchors (low at 31.5 Hz x 1.15, high at 12.5 kHz capped at 12 dB).
+static bool model_treble = true;   // the treble flag the model expects; false leaves the bass shelf only
 static double model_gain(int shelf, int idx, double spl, double inten) {
     if (shelf == 0) return 1.15 * iso_comp(2, idx, spl, inten);
+    if (!model_treble) return 0;
     double g = iso_comp(28, idx, spl, inten);
     return g > 12 ? 12 : g;
 }
@@ -135,17 +137,18 @@ static double kernel_gain_db(const LoudnessCoeffs *p, double f, double fs, doubl
 }
 
 // Firmware state and main loop, as main.c / usb_audio.c drive loudness.c.
-static struct { bool en; uint8_t idx; float spl, inten, rate; bool pending; } fw;
+static struct { bool en, treble; uint8_t idx; float spl, inten, rate; bool pending; } fw;
 static int jobs_run;
 static void set_vol(uint8_t i) { fw.idx = i; if (fw.en) fw.pending = true; }
 static void set_en(bool e)     { fw.en = e; fw.pending = true; }
 static void set_spl(float v)   { fw.spl = v; fw.pending = true; }
 static void set_int(float v)   { fw.inten = v; fw.pending = true; }
 static void set_rate(float v)  { fw.rate = v; fw.pending = true; }
+static void set_treble(bool t) { fw.treble = t; fw.pending = true; }
 static void main_pass(void) {
     if (fw.pending) {
         fw.pending = false;
-        loudness_update_begin(fw.en, fw.idx, fw.spl, fw.inten, fw.rate);
+        loudness_update_begin(fw.en, fw.idx, fw.spl, fw.inten, fw.treble, fw.rate);
     }
     if (job && job->active) {
         const LoudnessCoeffs *before = current_loudness_coeffs;
@@ -158,6 +161,8 @@ static void settle_and_check(const char *what) {
     main_pass(); main_pass();
     CHECK(!fw.pending && !(job && job->active), "%s: did not settle", what);
     if (!fw.en) { CHECK(current_loudness_coeffs == NULL, "%s: not NULL while disabled", what); return; }
+    model_treble = fw.treble;
+    CHECK(fw.treble || current_loudness_coeffs[1].bypass, "%s: treble shelf not bypassed while off", what);
     CHECK(matches(current_loudness_coeffs, fw.idx, fw.spl, fw.inten, fw.rate),
           "%s: idx %d spl %g int %g rate %g differs from model", what, fw.idx, fw.spl, fw.inten, fw.rate);
 }
@@ -168,7 +173,7 @@ int main(void) {
     double worst = 0;
     for (unsigned s = 0; s < 4; s++) for (unsigned i = 0; i < 4; i++) for (unsigned r = 0; r < 3; r++)
         for (int v = 0; v < LOUDNESS_VOL_STEPS; v++) {
-            loudness_update_now(true, (uint8_t)v, spls[s], ints[i], rates[r]);
+            loudness_update_now(true, (uint8_t)v, spls[s], ints[i], true, rates[r]);
             double e = current_loudness_coeffs ? model_err(current_loudness_coeffs, v, spls[s], ints[i], rates[r]) : 99;
             bool ok = e < MODEL_TOL_DB;
             CHECK(ok, "now: idx %d spl %g int %g rate %g off model by %.3f dB", v, spls[s], ints[i], rates[r], e);
@@ -182,7 +187,7 @@ int main(void) {
     double iso_worst = 0;
     for (unsigned c = 0; c < 8; c++) {
         int idx = 60 + cases[c][1];
-        loudness_update_now(true, (uint8_t)idx, cases[c][0], 100, 48000);
+        loudness_update_now(true, (uint8_t)idx, cases[c][0], 100, true, 48000);
         for (int i = 0; i < 29; i++) {
             double e = fabs(pair_db(current_loudness_coeffs, F[i], 48000) - iso_comp(i, idx, cases[c][0], 100));
             if (e > iso_worst) iso_worst = e;
@@ -197,7 +202,7 @@ int main(void) {
     static const double kf[] = { 50, 1000, 12500 };
     double kworst = 0, dcworst = -300;
     for (unsigned a = 0; a < 3; a++) for (unsigned b = 0; b < 2; b++) for (unsigned c = 0; c < 2; c++) for (unsigned d = 0; d < 2; d++) {
-        loudness_update_now(true, (uint8_t)kidx[a], kspl[b], kint[c], krate[d]);
+        loudness_update_now(true, (uint8_t)kidx[a], kspl[b], kint[c], true, krate[d]);
         for (unsigned e = 0; e < 3; e++) {
             double dc, g = kernel_gain_db(current_loudness_coeffs, kf[e], krate[d], &dc);
             double err = fabs(g - model_db(kf[e], kidx[a], kspl[b], kint[c], krate[d]));
@@ -209,8 +214,19 @@ int main(void) {
     }
     printf("kernel: worst gain error %.3f dB, worst DC %.1f dBFS\n", kworst, dcworst);
 
-    fw.en = true; fw.idx = 30; fw.spl = 87; fw.inten = 100; fw.rate = 48000;
-    loudness_update_now(fw.en, fw.idx, fw.spl, fw.inten, fw.rate);
+    // Bass only: the treble shelf is bypassed and the kernel passes 12.5 kHz at the bass shelf's own gain there.
+    model_treble = false;
+    loudness_update_now(true, 10, 87, 200, false, 96000);
+    CHECK(current_loudness_coeffs[1].bypass, "treble off: high shelf not bypassed");
+    CHECK(matches(current_loudness_coeffs, 10, 87, 200, 96000), "treble off: differs from bass-only model");
+    double g12 = kernel_gain_db(current_loudness_coeffs, 12500, 96000, NULL);
+    CHECK(fabs(g12 - model_db(12500, 10, 87, 200, 96000)) < 0.2, "treble off: kernel 12.5 kHz gain %.3f dB", g12);
+    CHECK(loudness_wire_enable(false, false) == 0 && loudness_wire_enable(true, true) == 1 &&
+          loudness_wire_enable(true, false) == 3, "wire enable byte encoding");
+    model_treble = true;
+
+    fw.en = true; fw.treble = true; fw.idx = 30; fw.spl = 87; fw.inten = 100; fw.rate = 48000;
+    loudness_update_now(fw.en, fw.idx, fw.spl, fw.inten, fw.treble, fw.rate);
     CHECK(matches(current_loudness_coeffs, 30, 87, 100, 48000), "boot publish");
 
     set_vol(10); settle_and_check("volume change");
@@ -231,6 +247,11 @@ int main(void) {
     set_vol(12); main_pass(); set_en(false); settle_and_check("disable with compute pending");
     set_vol(33); set_en(true); set_en(false); set_en(true); settle_and_check("toggle burst");
     for (int k = 0; k < 7; k++) { set_vol((uint8_t)(k * 9)); settle_and_check("alternating buffers"); }
+    set_treble(false); settle_and_check("treble off");
+    set_vol(20); settle_and_check("volume change, treble off");
+    set_en(false); settle_and_check("disable, treble off");
+    set_en(true); settle_and_check("enable keeps treble off");
+    set_treble(true); settle_and_check("treble back on");
 
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails != 0;

@@ -64,6 +64,7 @@ extern volatile bool user_mute;
 extern volatile bool loudness_enabled;
 extern volatile float loudness_ref_spl;
 extern volatile float loudness_intensity_pct;
+extern volatile bool loudness_treble_enabled;   // false: bass shelf only (DYN.LOUDNESS_TREBLE)
 // Set by anything that changes the coefficients' inputs (volume, enable, ref
 // SPL, intensity, rate); the main loop clears it and calls loudness_update_begin().
 extern volatile bool loudness_recompute_pending;

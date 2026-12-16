@@ -15,6 +15,7 @@
 #include "dsp_pipeline.h"
 #include "crossover.h"
 #include "usb_audio.h"
+#include "loudness.h"     // loudness_wire_enable
 #include "crossfeed.h"
 #include "leveller.h"
 #include "lg_sound_sync.h"
@@ -100,6 +101,7 @@ extern volatile bool user_mute;
 extern volatile bool loudness_enabled;
 extern volatile float loudness_ref_spl;
 extern volatile float loudness_intensity_pct;
+extern volatile bool loudness_treble_enabled;
 extern volatile bool loudness_recompute_pending;
 extern volatile uint16_t loudness_output_mask;
 extern volatile CrossfeedConfig crossfeed_config;
@@ -143,7 +145,7 @@ void bulk_params_collect(WireBulkParams *out) {
     // Global params
     out->global.preamp_gain_db = global_preamp_db[0];  // Legacy field: channel 0
     out->global.bypass = bypass_master_eq ? 1 : 0;
-    out->global.loudness_enabled = loudness_enabled ? 1 : 0;
+    out->global.loudness_enabled = loudness_wire_enable(loudness_enabled, loudness_treble_enabled);
     out->global.loudness_output_mask = loudness_output_mask;
     out->global.loudness_ref_spl = loudness_ref_spl;
     out->global.loudness_intensity_pct = loudness_intensity_pct;
@@ -435,7 +437,9 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
 
     bypass_master_eq = (in->global.bypass != 0);
 
+    // Any non-zero enables; with loudness off the stored treble choice is kept.
     loudness_enabled = (in->global.loudness_enabled != 0);
+    if (loudness_enabled) loudness_treble_enabled = !(in->global.loudness_enabled & 2);
     loudness_output_mask = in->global.loudness_output_mask;
     loudness_ref_spl = in->global.loudness_ref_spl;
     loudness_intensity_pct = in->global.loudness_intensity_pct;

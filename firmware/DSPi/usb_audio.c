@@ -238,6 +238,7 @@ MatrixMixer matrix_mixer = {0};
 volatile bool loudness_enabled = false;
 volatile float loudness_ref_spl = 87.0f;
 volatile float loudness_intensity_pct = 100.0f;
+volatile bool loudness_treble_enabled = true;
 volatile bool loudness_recompute_pending = false;
 volatile uint16_t loudness_output_mask = LOUDNESS_DEFAULT_OUTPUT_MASK;
 
