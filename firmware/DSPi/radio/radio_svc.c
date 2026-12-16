@@ -8,6 +8,13 @@
 
 #include <string.h>
 
+#ifdef DSPI_VBAN_PROBE
+#include "vban_probe.h"
+#define VP_DROP(why, len) vban_probe_drop(why, len)
+#else
+#define VP_DROP(why, len) ((void)0)
+#endif
+
 _Alignas(4) uint8_t radio_pkt[RADIO_PKT_BYTES];
 
 #define SYNC_TIMEOUT_US  200u
@@ -87,6 +94,13 @@ static void ioctl_queue(RadioSvc *s, uint32_t cmd, bool set, uint16_t used, uint
     s->ioctl_deadline = now_us(s) + RADIO_IOCTL_TIMEOUT_US;
     s->ioctl_rx_seen = false;
     s->ioctl_state = RADIO_IOCTL_QUEUED;
+#ifdef DSPI_VBAN_PROBE
+    const uint8_t *nm = radio_pkt + SDPCM_CTL_HDR_LEN;
+    if ((cmd == WLC_SET_VAR || cmd == WLC_GET_VAR) && !memcmp(nm, "bsscfg:", 7)) nm += 7;
+    uint32_t tag = cmd == WLC_SET_VAR || cmd == WLC_GET_VAR ? (uint32_t)nm[0] | (uint32_t)nm[1] << 8 |
+                   (uint32_t)nm[2] << 16 | (uint32_t)nm[3] << 24 : 0u;
+    vban_probe_note(VP_EV_IOCTL, (uint16_t)(cmd | (set ? 0x8000u : 0u)), tag);
+#endif
 }
 
 int radio_ioctl_start(RadioSvc *s, uint32_t cmd, bool set, const void *payload,
@@ -152,6 +166,20 @@ int radio_ioctl_start_gather(RadioSvc *s, uint32_t cmd, const void *head, uint16
     return RADIO_OK;
 }
 
+#ifdef DSPI_VBAN_PROBE
+int radio_ioctl_get_big(RadioSvc *s, uint32_t cmd, const void *head, uint16_t head_len, uint8_t *buf,
+                        uint16_t body_len, uint16_t cap) {
+    if (SDPCM_CTL_HDR_LEN + (uint32_t)head_len + body_len > cap) return RADIO_ERR_ARG;
+    int r = radio_ioctl_start_gather(s, cmd, head, head_len, buf, body_len);
+    if (r) return r;
+    s->ioctl_set = false;
+    s->ioctl_resp_cap = (uint16_t)(head_len + body_len);
+    s->vp_resp = buf;
+    s->vp_cap = cap;
+    return RADIO_OK;
+}
+#endif
+
 int radio_ioctl_poll(RadioSvc *s, uint16_t *resp_len, int32_t *status) {
     switch (s->ioctl_state) {
     case RADIO_IOCTL_IDLE:
@@ -196,6 +224,9 @@ int RADIO_UDP_RAM(radio_eth_send)(RadioSvc *s, uint16_t len) {
         memset(radio_pkt + RADIO_ETH_OFF + len, 0, 60u - len);
         len = 60u;
     }
+#ifdef DSPI_VBAN_PROBE
+    vban_probe_tx(radio_pkt + RADIO_ETH_OFF, len);
+#endif
     s->tx_eth_len = (uint16_t)(RADIO_ETH_OFF + len);
     s->tx_eth_deadline = now_us(s) + RADIO_ETH_TX_TIMEOUT_US;
     return RADIO_OK;
@@ -257,8 +288,29 @@ static void rx_complete(RadioSvc *s) {
     int r = radio_bus_finish(s->bus);
     s->rx_phase = RADIO_RX_IDLE;
     if (s->rx_kind == KIND_DISCARD) return;
+#ifdef DSPI_VBAN_PROBE
+    if (s->rx_kind == KIND_RESP && s->vp_whole && r >= 0) {
+        uint8_t *f = s->vp_resp;
+        s->vp_whole = false;
+        memcpy(f, s->rx_hdr, peek_len(s));
+        if (s->rx_cdc_late) {
+            CdcHdr cdc;
+            cdc_parse(f + s->rx_off - CDC_HDR_LEN, CDC_HDR_LEN, &cdc);
+            if (cdc.id != s->sdpcm.ioctl_id) return;
+            if (cdc.len < s->rx_copy) s->rx_copy = (uint16_t)cdc.len;
+            s->ioctl_status = cdc.status;
+        }
+        memmove(f, f + s->rx_off, s->rx_copy);
+        s->ioctl_len = s->rx_copy;
+        s->ioctl_state = RADIO_IOCTL_DONE;
+        s->handed++;
+        return;
+    }
+    s->vp_whole = false;
+#endif
     if (r < 0) {
         s->stats.frame_errors++;
+        VP_DROP(VP_DROP_BUS, s->rx_frame_len);
         if (s->rx_kind == KIND_RESP) ioctl_fail(s, r);
         return;
     }
@@ -298,6 +350,7 @@ static void rx_complete(RadioSvc *s) {
     if (off < 0 || radio_event_parse(radio_pkt + s->rx_off + off,
                                      (uint16_t)(avail - s->rx_off - off), &ev) < 0) {
         s->stats.rx_discards++;
+        VP_DROP(VP_DROP_EVENT, s->rx_frame_len);
         return;
     }
     s->stats.events++;
@@ -315,6 +368,7 @@ static void eth_deliver(RadioSvc *s) {
         if (e >= kept ||
             !s->eth_filter(s->ev_ctx, radio_pkt + e, (uint16_t)(kept - e), (uint16_t)(s->rx_copy - e))) {
             s->stats.rx_discards++;
+            VP_DROP(VP_DROP_FILTER, s->rx_copy);
             return;
         }
         s->rx_off = (uint16_t)e;
@@ -357,6 +411,18 @@ static void rx_go(RadioSvc *s) {
         if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
         return;
     }
+#ifdef DSPI_VBAN_PROBE
+    if (s->rx_kind == KIND_RESP && s->vp_whole) {
+        if (b->state == RADIO_BUS_HELD) {
+            if (padded > peek) radio_bus_append_rx(b, s->vp_resp + peek, (uint16_t)(padded - peek));
+            radio_bus_resume(b);
+        }
+        s->rx_phase = RADIO_RX_BODY;
+        xfer_mark(s, now_us(s));
+        if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
+        return;
+    }
+#endif
     if (s->rx_kind == KIND_RESP) {
         uint32_t end = (uint32_t)s->rx_off + s->rx_copy;
         if (end > peek) want = round4(end - peek);
@@ -365,6 +431,7 @@ static void rx_go(RadioSvc *s) {
         if (want > BODY_CAP) {
             want = BODY_CAP;
             s->stats.rx_discards++;
+            VP_DROP(VP_DROP_CUT, s->rx_frame_len);
         }
     }
     if (want > padded - peek) want = (uint16_t)(padded - peek);
@@ -392,12 +459,14 @@ static void rx_data(RadioSvc *s, const uint8_t *h, uint16_t avail, const SdpcmRx
     if (!late) eth += 4u * h[rx->hdr_len + 3];
     if (eth >= rx->len || eth >= RADIO_PKT_BYTES) {
         s->stats.rx_discards++;
+        VP_DROP(VP_DROP_HDR, rx->len);
         return;
     }
     if (!late) {
         uint16_t seen = (uint16_t)(avail > eth ? avail - eth : 0);
         if (!s->eth_filter(s->ev_ctx, h + eth, seen, (uint16_t)(rx->len - eth))) {
             s->stats.rx_discards++;
+            VP_DROP(VP_DROP_FILTER, rx->len);
             return;
         }
         // The lent buffer starts at the word holding the Ethernet header, so the body after the
@@ -414,6 +483,7 @@ static void rx_data(RadioSvc *s, const uint8_t *h, uint16_t avail, const SdpcmRx
     if (s->ioctl_state == RADIO_IOCTL_QUEUED || s->tx_eth_len) {
         s->stats.rx_discards++;
         s->stats.eth_drops++;
+        VP_DROP(VP_DROP_BUSY, rx->len);
         return;
     }
     s->rx_kind = KIND_DATA;
@@ -432,8 +502,16 @@ static void rx_header(RadioSvc *s) {
     s->rx_kind = KIND_DISCARD;
     s->stats.f2_rx++;
     if (s->ioctl_state == RADIO_IOCTL_QUEUED) s->ioctl_rx_seen = true;
+#ifdef DSPI_VBAN_PROBE
+    uint8_t vp_prev = s->sdpcm.rx_seq;
+    bool vp_bad = false;
+#endif
     if (sdpcm_parse(&s->sdpcm, h, avail, &rx) < 0 || rx.len > len) {
         s->stats.frame_errors++;
+        VP_DROP(VP_DROP_FRAME, len);
+#ifdef DSPI_VBAN_PROBE
+        vp_bad = true;
+#endif
     } else if (rx.credit_only) {
         // credit already applied by the parse
     } else if (rx.chan == SDPCM_CHAN_CONTROL) {
@@ -449,6 +527,14 @@ static void rx_header(RadioSvc *s) {
             if (!late && cdc.len < plen) plen = cdc.len;
             if (plen > s->ioctl_resp_cap) plen = s->ioctl_resp_cap;
             if (off + plen > RADIO_PKT_BYTES) plen = RADIO_PKT_BYTES - off;
+#ifdef DSPI_VBAN_PROBE
+            s->vp_whole = s->vp_resp && round4(len) <= s->vp_cap;
+            if (s->vp_whole) {
+                plen = rx.len - off;
+                if (!late && cdc.len < plen) plen = cdc.len;
+                if (plen > s->ioctl_resp_cap) plen = s->ioctl_resp_cap;
+            }
+#endif
             if (s->tx_eth_len) eth_drop(s);
             s->rx_kind = KIND_RESP;
             s->rx_cdc_late = late;
@@ -475,7 +561,11 @@ static void rx_header(RadioSvc *s) {
         rx_data(s, h, avail, &rx);
     } else {
         s->stats.rx_discards++;   // data, unknown channel, or an event while a request waits
+        VP_DROP(VP_DROP_CHAN, (uint16_t)(rx.chan << 12 | (rx.len & 0xFFFu)));
     }
+#ifdef DSPI_VBAN_PROBE
+    if (!vp_bad) vban_probe_rx_seq(vp_prev, rx.seq, s->sdpcm.flow);
+#endif
     rx_go(s);
 }
 
@@ -610,8 +700,13 @@ static void xfer_abort(RadioSvc *s) {
         eth_drop(s);
     else if (s->rx_phase == RADIO_RX_TX || (s->rx_phase == RADIO_RX_BODY && s->rx_kind == KIND_RESP))
         ioctl_fail(s, RADIO_ERR_TIMEOUT);
-    else if (s->rx_phase == RADIO_RX_BODY)
+    else if (s->rx_phase == RADIO_RX_BODY) {
         s->stats.frame_errors++;
+        VP_DROP(VP_DROP_ABORT, s->rx_frame_len);
+    }
+#ifdef DSPI_VBAN_PROBE
+    s->vp_whole = false;
+#endif
     // Drop the half-read frame in the radio; the write also refreshes the stale status word.
     if (s->rx_phase == RADIO_RX_BODY) radio_reg_write(s->bus, RADIO_FN_BP, RADIO_F1_FRAME_CTRL, 1, 1);
     s->rx_phase = RADIO_RX_IDLE;
@@ -785,6 +880,7 @@ void radio_svc_take_big(RadioSvc *s) {
             radio_bus_finish(s->bus);
             s->rx_phase = RADIO_RX_IDLE;
             s->stats.rx_discards++;
+            VP_DROP(VP_DROP_TAKE, s->rx_frame_len);
         } else {
             xfer_abort(s);
         }

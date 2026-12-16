@@ -26,11 +26,13 @@
 #define AP_GAP_BINS      6u      // arrival gaps: under 10, 20, 50, 100, 200 ms, and longer
 #define AP_FRAMES        352u    // frames per ALAC packet
 #define AP_IDX           64u     // sequence index of the ring (a power of two)
-#define AP_WORST_PAY     1420u   // largest ALAC payload: a 352-frame stereo escape packet is 1,416 B
+#define AP_WORST_PAY     1416u   // largest ALAC payload: a 352-frame stereo (CPE) escape packet, frame count included
+#define AP_LAT_DEFAULT_MS 150u   // the latency a stream gets with lat_ms 0, when the ring holds it
 #define AP_HYP           7u      // hypothetical depths: 40, 60, 100, 150, 200, 250, 300 ms
 #define AP_FILL_BINS     8u      // ring fill in packets: 0, 1, 2, 3-4, 5-8, 9-16, 17-32, more
 #define AP_RESENDS       4u      // resend ranges in flight
-#define AP_STEP_CAP_US   100u    // airplay_plan.md: no step past about 100 us
+#define AP_STEP_CAP_US   250u    // a step's deadline at most this far out (the job runs only with a 300 us budget)
+#define AP_STEP_OVER_US  100u    // steps_over counts steps past this (hosts read it as "past 100 us")
 enum { AP_UNIT_DEC = 0, AP_UNIT_PLAY, AP_UNIT_INTAKE, AP_UNIT_N };   // kinds of job unit
 
 // Session states. Values reach hosts (RADIO.AIRPLAY_STATUS): append only.
@@ -157,7 +159,7 @@ typedef struct {
     ApInfo   info;
     uint16_t unit_worst[AP_U_COUNT];
     uint32_t job_us, steps;                 // background time and steps since the last clear
-    uint16_t steps_over;                    // steps past AP_STEP_CAP_US
+    uint16_t steps_over;                    // steps past AP_STEP_OVER_US
     uint16_t est_us[3];                     // last cost of each kind of job unit (AP_UNIT_*)
     uint32_t flush_rq;                      // FLUSH RTP-Info seq, with bit 31 set when given
     ApStream st;
@@ -208,7 +210,9 @@ static inline __attribute__((always_inline)) bool ap_recv_timed(const ApRecv *a)
 uint32_t ap_recv_next_us(const ApRecv *a, uint32_t now);
 // Zeroes every counter, the cumulative ones included.
 void ap_recv_clear(ApRecv *a);
-// The latency a stream gets with lat_ms 0, from the ring size.
+// The most latency the ring holds in worst packets (a set latency is clamped to it), and the latency a
+// stream gets with lat_ms 0: AP_LAT_DEFAULT_MS, or the most when the ring is shorter.
+uint16_t ap_recv_max_ms(const ApRecv *a);
 uint16_t ap_recv_default_ms(const ApRecv *a);
 // Packets in the ring now.
 uint16_t ap_recv_ring_pkts(const ApRecv *a);

@@ -1635,6 +1635,11 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.BT_HEADROOM` | 0xF0 | 0x80 | index | 256 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_SBC_PROF` | 0xF0 | 0x81 | index | 92 | `DSPI_SBC_PROF` |  |
 | `DIAG.BT_AAC_INJECT` | 0xF0 | 0x83 | index | 256 | `defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)` |  |
+| `DIAG.VBAN_PROBE` | 0xF0 | 0x84 | index | 256 | `DSPI_VBAN_PROBE` |  |
+| `DIAG.VBAN_PROBE_LOG` | 0xF0 | 0x85 | index | 256 | `DSPI_VBAN_PROBE` |  |
+| `DIAG.RADIO_KNOB` | 0xF0 | 0x86 | index | 256 | `DSPI_VBAN_PROBE` |  |
+| `DIAG.VBAN_PROBE_RADIO_LOG` | 0xF0 | 0x87 | index | 256 | `DSPI_VBAN_PROBE` |  |
+| `DIAG.AP_PROF` | 0xF0 | 0x88 | index | 64 | `DSPI_AP_PROF` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

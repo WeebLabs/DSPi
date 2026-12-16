@@ -37,7 +37,13 @@
 #ifdef DSPI_AAC_BENCH
 #include "aac_bench.h"
 #endif
+#ifdef DSPI_AP_PROF
+#include "airplay.h"
+#endif
 
+#ifdef DSPI_VBAN_PROBE
+#include "vban_probe.h"
+#endif
 #if DSPI_CLOCK_DIAG
 // Served on every transport. The assert below keeps it inside the UART and I2C reply buffer.
 static VcResult diag_clock_diag_get(VcCtx *c) {
@@ -557,6 +563,50 @@ static VcResult diag_bt_prof_set(VcCtx *c) {
     bt_prof_reset();
     return VC_OK;
 }
+#endif
+
+#ifdef DSPI_AP_PROF
+static VcResult diag_ap_prof_get(VcCtx *c) {
+    return airplay_prof_read(c->out, c->addr) ? VC_OK : VC_ERR_ADDRESS;
+}
+
+static VcResult diag_ap_prof_set(VcCtx *c) {
+    (void)c;
+    airplay_prof_clear();
+    return VC_OK;
+}
+#endif
+
+#ifdef DSPI_VBAN_PROBE
+static VcResult diag_vban_probe_get(VcCtx *c) {
+    return vban_probe_get(c->out, c->addr) ? VC_OK : VC_ERR_ADDRESS;
+}
+
+static VcResult diag_vban_probe_set(VcCtx *c) {
+    (void)c;
+    vban_probe_clear();
+    return VC_OK;
+}
+
+static VcResult diag_vban_probe_log_get(VcCtx *c) {
+    vban_probe_log(c->out, c->addr);
+    return VC_OK;
+}
+
+static VcResult diag_radio_knob_get(VcCtx *c) {
+    vban_probe_knob_get(c->out, c->addr);
+    return VC_OK;
+}
+
+static VcResult diag_radio_knob_set(VcCtx *c) {
+    return vban_probe_knob_set(c->in, c->in_len) ? VC_OK : VC_ERR_STATE;
+}
+
+static VcResult diag_vban_probe_radio_log_get(VcCtx *c) {
+    vban_probe_radio_log(c->out, c->addr);
+    return VC_OK;
+}
+_Static_assert(VBAN_PROBE_REPLY <= VC_REPLY_MAX, "DIAG.VBAN_PROBE exceeds the reply buffer");
 #endif
 
 #define VC_PAGE_DEF "pages/diag.def"

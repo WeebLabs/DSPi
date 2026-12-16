@@ -244,6 +244,19 @@ static inline __attribute__((always_inline)) bool reachable(void) {
                                      (input_source_change_pending && pending_input_source == INPUT_SOURCE_BLUETOOTH));
 }
 
+#ifdef WL_SHARE_WIFI_STREAMS
+static WlHold s_wifi;   // classic scans held off around a Wi-Fi audio stream (wl_share.h)
+#endif
+// Inlined for the RAM poll gate.
+static inline __attribute__((always_inline)) bool wifi_hold(uint32_t now) {
+#ifdef WL_SHARE_WIFI_STREAMS
+    return wl_share_hold_on(&s_wifi, now);
+#else
+    (void)now;
+    return false;
+#endif
+}
+
 static inline __attribute__((always_inline)) bool lease_wanted(void) {
     return wl_share_bt_lease((s_cfg & BT_CFG_ON) != 0, s_le_on);
 }
@@ -719,11 +732,19 @@ static void reach_sync(BtLease *l) {
         l->link.scan = scan;
         bt_host_set_scan(&l->host, scan);
     }
+#ifdef WL_SHARE_WIFI_STREAMS
+    bt_host_scan_hold(&l->host, wifi_hold(time_us_32()));
+#endif
     if (!r) bt_host_disconnect(&l->host);
 }
 
-static inline __attribute__((always_inline)) bool reach_due(const BtLease *l) {
+static inline __attribute__((always_inline)) bool reach_due(const BtLease *l, uint32_t now) {
     bool r = reachable();
+#ifdef WL_SHARE_WIFI_STREAMS
+    if (bt_host_scan_held(&l->host) != wifi_hold(now)) return true;
+#else
+    (void)now;
+#endif
     return l->link.scan != scan_want(r) || (!r && l->host.connected && !l->host.disc_sent);
 }
 
@@ -1021,12 +1042,16 @@ bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     const BtSel *s = s_sel;
     if (s && play_due(s, now)) return true;
     const BtLease *l = s_bt;
-    if (l) return l->host.ms.starts != s_auto_seen || reach_due(l);
+    if (l) return l->host.ms.starts != s_auto_seen || reach_due(l, now);
     return true;   // the lease to take
 }
 
 void bt_audio_poll(bool busy) {
     (void)busy;
+#ifdef WL_SHARE_WIFI_STREAMS
+    // A new Wi-Fi source ORs its own terms in here. A stream's start waits for this full pass.
+    wl_share_hold_pass(&s_wifi, airplay_plays(), airplay_sel(), time_us_32());
+#endif
     if (!lease_wanted()) {
         bt_note();   // the lease ended with the sink: one event says the phone is gone
         return;
@@ -1855,7 +1880,11 @@ void bt_audio_status(uint8_t out[BT_AUDIO_STATUS_LEN]) {
         out[2] = h->err;
         out[3] = h->err_status;
         put16(out + 4, h->err_op);
+#ifdef WL_SHARE_WIFI_STREAMS
+        out[6] = h->scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE);   // the wanted scan; out[7] shows the hold
+#else
         out[6] = h->scan;
+#endif
         out[7] = h->scan_set;
         for (unsigned i = 0; i < 6; i++) out[8 + i] = h->peer[5 - i];
         out[14] = h->disc_reason;

@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "bt_gatt.h"
+#include "wl_share.h"
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
 #include "rate_win.h"
@@ -60,6 +61,7 @@ enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   
 // Scan enable bits, as Write_Scan_Enable takes them.
 #define BT_SCAN_INQUIRY     0x01u    // discoverable
 #define BT_SCAN_PAGE        0x02u    // connectable
+#define BT_SCAN_HELD        0x80u    // BtHost.scan only: a Wi-Fi stream holds the written scan at 0 (wl_share.h)
 
 typedef struct {
     // Bond store (radio record). find copies the key and returns true; new records a fresh one.
@@ -290,7 +292,7 @@ enum { BT_DR_ON = 1, BT_DR_SENT = 2, BT_DR_ACK = 4, BT_DR_NAK = 8 };
 // Small offsets for the fields bt_host_tx_due() and bt_ctl.c rx_gap() read from RAM: ops stays below them.
 typedef struct {
     uint8_t  state, step;    // BT_HOST_*, config script step
-    uint8_t  scan, scan_set; // wanted and last written Write_Scan_Enable (0xFF never)
+    uint8_t  scan, scan_set; // wanted (with BT_SCAN_HELD) and last written Write_Scan_Enable (0xFF never)
     bool     waiting;        // a command is out
     uint8_t  cmd_credits, acl_credits, acl_credits_max;
     uint8_t  le_owed;        // BT_LE_OWED_*: LE work bt_host_tx() would send (bt_le.h)
@@ -355,6 +357,19 @@ enum { BT_INI_NONE = 0, BT_INI_PAGE, BT_INI_CANCEL, BT_INI_AUTH, BT_INI_NEXT, BT
 void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_len, uint16_t acl_num);
 // Without BT_SCAN_PAGE wanted, a connection request that still arrives is rejected.
 void bt_host_set_scan(BtHost *h, uint8_t scan);
+#ifdef WL_SHARE_WIFI_STREAMS
+// Write_Scan_Enable as sent. Inlined for bt_host_tx_due() in RAM.
+static inline __attribute__((always_inline)) uint8_t bt_host_scan_out(const BtHost *h) {
+    return wl_share_bt_scan_out(h->scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE), (h->scan & BT_SCAN_HELD) != 0);
+}
+// Only the written scan moves: the wanted scan, the reconnect round, the link and BLE stay as they are.
+static inline void bt_host_scan_hold(BtHost *h, bool on) {
+    h->scan = (uint8_t)(on ? h->scan | BT_SCAN_HELD : h->scan & ~BT_SCAN_HELD);
+}
+static inline __attribute__((always_inline)) bool bt_host_scan_held(const BtHost *h) { return (h->scan & BT_SCAN_HELD) != 0; }
+#else
+#define bt_host_scan_out(h) ((h)->scan)   // a macro keeps the RAM gate's code as it was
+#endif
 void bt_host_disconnect(BtHost *h);   // drops the link, if any, with one Disconnect until it is down
 // The unit name changed: Write_Local_Name and the EIR go again through the command queue, if the
 // controller already has them. Safe in any state; repeated calls before the sends coalesce.

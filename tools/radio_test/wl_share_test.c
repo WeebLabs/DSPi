@@ -1,10 +1,11 @@
 /*
  * wl_share_test.c: AirPlay and the Bluetooth sink side by side (radio/wl_share.h), through a model of the
- * two glue polls (airplay_poll(), bt_audio_poll()) in either order. The refusals themselves run on the
- * real protocol code in ap_recv_test.c (453) and bt_host_test.c (AVDTP Start).
+ * two glue polls (airplay_poll(), bt_audio_poll()) in either order, and the scan pause during a stream.
+ * The refusals and the written scan run on the real code in ap_recv_test.c and bt_host_test.c.
  *   wl_share_test [fuzz steps]   (default 200,000)
  */
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "wl_share.h"
@@ -19,7 +20,13 @@ typedef struct {
     bool ap_on, sink_on, disc, conn, auto_sw, le_on;   // stored settings
     int input;
     bool ap_leased, bt_held;                             // what the polls hold
-    uint8_t scan;                                        // Write_Scan_Enable as reach_sync() leaves it
+    uint8_t scan;                                        // the wanted scan as reach_sync() leaves it (link.scan)
+    bool ap_play;                                        // the sender streams (counts only while leased)
+    uint64_t now;                                        // model time; the rules see its low 32 bits
+    WlHold hold;
+    uint8_t out;                                         // Write_Scan_Enable as sent (bt_host_scan_out())
+    bool seen;                                           // reference: a pass saw AirPlay playing as the input,
+    uint64_t last_play;                                  // the last such pass
 } Model;
 
 static uint8_t cfg_scan(const Model *m) { return (uint8_t)((m->disc ? 1u : 0u) | (m->conn ? 2u : 0u)); }
@@ -30,15 +37,25 @@ static void ap_poll(Model *m) {
     if (!m->ap_leased && wl_share_ap_lease(m->ap_on, ap_sel(m->input))) m->ap_leased = true;
 }
 
-// bt_audio_poll(): the lease, then reach_sync().
+// bt_audio_poll(): the hold, the lease, then reach_sync().
 static void bt_poll(Model *m) {
+    bool playing = m->ap_play && m->ap_leased;
+    wl_share_hold_pass(&m->hold, playing, ap_sel(m->input), (uint32_t)m->now);
+    if (playing && ap_sel(m->input)) m->seen = true, m->last_play = m->now;
+    if (!ap_sel(m->input)) m->seen = false;
     if (!wl_share_bt_lease(m->sink_on, m->le_on)) {
         m->bt_held = false;
-        m->scan = 0;
+        m->scan = m->out = 0;
         return;
     }
     m->bt_held = true;
     m->scan = wl_share_bt_reachable(m->sink_on, m->auto_sw, m->input == IN_BT) ? cfg_scan(m) : 0u;
+    m->out = wl_share_bt_scan_out(m->scan, wl_share_hold_on(&m->hold, (uint32_t)m->now));
+}
+
+// The reference hold: AirPlay the input and seen playing within WL_SHARE_HOLD_US before now.
+static bool ref_held(const Model *m) {
+    return ap_sel(m->input) && m->seen && m->now - m->last_play < WL_SHARE_HOLD_US;
 }
 
 // One wireless pass: wireless.c runs AirPlay first; the reverse order must give the same result.
@@ -60,6 +77,9 @@ static void expect(const Model *m, const char *where) {
           m->ap_leased ? "leased" : "not leased", ap ? "leased" : "not", m->ap_on, m->sink_on, m->le_on, k_in[m->input]);
     CHECK(m->bt_held == bt && m->scan == scan, "%s: Bluetooth held %d scan %u (want %d, %u; AirPlay %d sink %d BLE %d input %s)",
           where, m->bt_held, m->scan, bt, scan, m->ap_on, m->sink_on, m->le_on, k_in[m->input]);
+    uint8_t out = bt && !ref_held(m) ? scan : 0u;
+    CHECK(!m->bt_held || m->out == out, "%s: scan sent %u (want %u; wanted %u, playing %d, input %s)", where, m->out, out,
+          m->scan, m->ap_play, k_in[m->input]);
 }
 
 // Boot: every setting and input, both poll orders, three passes. The bench unit's case (bt_cfg 0x0F,
@@ -69,12 +89,12 @@ static void boot_tests(void) {
         for (int in = 0; in < IN_COUNT; in++)
             for (int order = 0; order < 2; order++) {
                 Model m = { bits & 1, (bits >> 1) & 1, (bits >> 2) & 1, (bits >> 3) & 1, (bits >> 4) & 1, (bits >> 5) & 1, in,
-                            false, false, 0 };
+                            false, false, 0, false, 0, { 0, false }, 0, false, 0 };
                 for (int p = 0; p < 3; p++) pass(&m, order != 0);
                 expect(&m, order ? "boot, Bluetooth polled first" : "boot, AirPlay polled first");
             }
     for (int order = 0; order < 2; order++) {
-        Model m = { true, true, true, true, true, false, IN_AP, false, false, 0 };
+        Model m = { true, true, true, true, true, false, IN_AP, false, false, 0, false, 0, { 0, false }, 0, false, 0 };
         pass(&m, order != 0);
         CHECK(m.ap_leased && m.bt_held && m.scan == 3, "bench unit at boot (order %d): AirPlay leased, scan 3 (%d, %u)", order,
               m.ap_leased, m.scan);
@@ -85,7 +105,7 @@ static void boot_tests(void) {
 static void toggle_tests(void) {
     for (int order = 0; order < 2; order++)
         for (int first = 0; first < 2; first++) {
-            Model m = { true, true, true, true, true, false, IN_AP, false, false, 0 };
+            Model m = { true, true, true, true, true, false, IN_AP, false, false, 0, false, 0, { 0, false }, 0, false, 0 };
             pass(&m, order != 0);
             for (int k = 0; k < 2; k++) {
                 bool *a = (first ^ k) ? &m.sink_on : &m.ap_on;
@@ -104,7 +124,7 @@ static void toggle_tests(void) {
 static void ble_tests(void) {
     for (unsigned bits = 0; bits < 4; bits++)
         for (int in = 0; in < IN_COUNT; in++) {
-            Model m = { bits & 1, (bits >> 1) & 1, true, true, false, true, in, false, false, 0 };
+            Model m = { bits & 1, (bits >> 1) & 1, true, true, false, true, in, false, false, 0, false, 0, { 0, false }, 0, false, 0 };
             pass(&m, false);
             CHECK(m.bt_held, "BLE on: host held (AirPlay %d sink %d input %s)", m.ap_on, m.sink_on, k_in[in]);
             CHECK(m.sink_on || m.scan == 0, "BLE alone: scan 0");
@@ -116,7 +136,7 @@ static void ble_tests(void) {
 static void auto_tests(void) {
     for (int in = 0; in < IN_COUNT; in++)
         for (int a = 0; a < 2; a++) {
-            Model m = { true, true, true, true, a != 0, false, in, false, false, 0 };
+            Model m = { true, true, true, true, a != 0, false, in, false, false, 0, false, 0, { 0, false }, 0, false, 0 };
             pass(&m, false);
             CHECK(m.scan == (a || in == IN_BT ? 3u : 0u), "auto switch %d, input %s: scan %u", a, k_in[in], m.scan);
         }
@@ -141,7 +161,7 @@ static void start_tests(void) {
 // Idle AirPlay (selected, no stream) never holds Bluetooth off: an auto switch can take the input, and
 // AirPlay's lease and advertisement end with it.
 static void selected_tests(void) {
-    Model m = { true, true, true, true, true, false, IN_AP, false, false, 0 };
+    Model m = { true, true, true, true, true, false, IN_AP, false, false, 0, false, 0, { 0, false }, 0, false, 0 };
     pass(&m, false);
     CHECK(m.ap_leased && m.scan == 3 && wl_share_bt_start_ok(false), "AirPlay selected and idle: Bluetooth reachable and may start");
     m.input = IN_BT;   // the auto switch
@@ -152,11 +172,68 @@ static void selected_tests(void) {
     CHECK(m.ap_leased, "back on AirPlay: leased again");
 }
 
+// The bench unit (bt_cfg 0x0F, AirPlay the input) through a stream: passes every 100 ms, as the LED
+// heartbeat brings at the least. Returns the scan sent after the pass at each step.
+static void steps(Model *m, int n, bool playing, const char *what, uint8_t want) {
+    for (int k = 0; k < n; k++) {
+        m->ap_play = playing;
+        m->now += 100000u;
+        pass(m, (k & 1) != 0);
+        expect(m, what);
+        CHECK(m->out == want, "%s, step %d: scan sent %u (want %u)", what, k, m->out, want);
+        CHECK(m->scan == 3, "%s, step %d: the wanted scan stays 3 (%u): no reconnect round, the link stays", what, k, m->scan);
+    }
+}
+
+static void pause_tests(void) {
+    Model m = { true, true, true, true, true, false, IN_AP, false, false, 0, false, 0xFFFFFFFFu - 3000000u, { 0, false }, 0,
+                false, 0 };
+    pass(&m, false);
+    CHECK(m.out == 3, "idle AirPlay: scans on (%u)", m.out);
+    steps(&m, 1, true, "stream starts: off at the first pass", 0);
+    steps(&m, 50, true, "playing across the 32-bit time wrap", 0);
+    steps(&m, 7, false, "a skip: FLUSH, 0.7 s without audio", 0);
+    steps(&m, 20, true, "the next track", 0);
+    steps(&m, 49, false, "pause (FLUSH, TEARDOWN), 4.9 s", 0);
+    steps(&m, 10, true, "resume on a new connection within the hold", 0);
+    steps(&m, 49, false, "stop, 4.9 s", 0);
+    steps(&m, 1, false, "stop, 5.0 s: the hold is over", 3);
+    steps(&m, 30, false, "idle after the stream", 3);
+    steps(&m, 1, true, "a new stream", 0);
+    m.input = IN_BT;   // a hand choice or the auto switch moves the input: the hold ends with AirPlay's selection
+    m.now += 100000u;
+    pass(&m, false);
+    CHECK(m.out == 3 && !m.ap_leased, "AirPlay deselected mid-stream: scans back at once (%u)", m.out);
+    // Only AirPlay as the input holds: elsewhere a stream cannot play, with or without auto switch.
+    for (int in = 0; in < IN_COUNT; in++)
+        for (int a = 0; a < 2; a++) {
+            Model o = { true, true, true, true, a != 0, false, in, false, false, 0, true, 1000u, { 0, false }, 0, false, 0 };
+            for (int p = 0; p < 3; p++, o.now += 100000u) pass(&o, p & 1);
+            CHECK(o.out == (in == IN_AP ? 0u : o.scan), "input %s, auto %d: scan sent %u (wanted %u)", k_in[in], a, o.out, o.scan);
+        }
+    // BLE control alone (sink off): no classic scan either way, and the host stays held.
+    Model b = { true, false, true, true, true, true, IN_AP, false, false, 0, true, 0, { 0, false }, 0, false, 0 };
+    for (int p = 0; p < 3; p++, b.now += 100000u) pass(&b, false);
+    CHECK(b.bt_held && b.out == 0 && wl_share_hold_on(&b.hold, (uint32_t)b.now), "BLE alone: held host, scan 0");
+    // A hold left armed past half the 32-bit clock reads as over, not as 35 minutes more.
+    WlHold h = { 0, false };
+    wl_share_hold_pass(&h, true, true, 100u);
+    CHECK(wl_share_hold_on(&h, 100u + WL_SHARE_HOLD_US - 1u) && !wl_share_hold_on(&h, 100u + WL_SHARE_HOLD_US),
+          "hold ends at WL_SHARE_HOLD_US");
+    for (uint32_t late = WL_SHARE_HOLD_US; late < 0xF0000000u; late += 0x01000000u)
+        CHECK(!wl_share_hold_on(&h, 100u + late), "stale hold %u us on reads over", late);
+}
+
 // Random settings and inputs between passes in random order: the outcome never depends on what held what before.
 static void fuzz(long n) {
     srand(12345);
-    Model m = { true, true, true, true, true, false, IN_I2S, false, false, 0 };
+    Model m = { true, true, true, true, true, false, IN_I2S, false, false, 0, false, 0xFFFFFFFFu - 60000000u, { 0, false }, 0,
+                false, 0 };
+    long held = 0;
     for (long i = 0; i < n; i++) {
+        int t = rand() % 100;
+        m.now += t < 90 ? (uint32_t)(rand() % 400000) : t < 99 ? (uint32_t)(rand() % 8000000) : (uint32_t)rand() % 0x80000000u;
+        if (rand() % 6 == 0) m.ap_play = !m.ap_play;
         int r = rand() % 8;
         if (r == 0) m.ap_on = !m.ap_on;
         else if (r == 1) m.sink_on = !m.sink_on;
@@ -167,7 +244,10 @@ static void fuzz(long n) {
         else if (r == 6) m.conn = !m.conn;
         pass(&m, rand() & 1);
         expect(&m, "fuzz");
+        held += m.bt_held && m.scan && !m.out;
     }
+    printf("fuzz: %ld passes, %ld with the scan held off\n", n, held);
+    CHECK(held > n / 200, "fuzz reaches the hold");
 }
 
 int main(int argc, char **argv) {
@@ -177,6 +257,7 @@ int main(int argc, char **argv) {
     auto_tests();
     start_tests();
     selected_tests();
+    pause_tests();
     fuzz(argc > 1 ? atol(argv[1]) : 200000);
     return test_summary("wl_share_test");
 }

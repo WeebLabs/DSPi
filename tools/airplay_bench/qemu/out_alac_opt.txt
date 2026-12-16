@@ -1,0 +1,17 @@
+cal ticks per 4M instr t=80000
+tone begin=275 rice=81560 pred31=0 pred=244 out=5229 aes_1blk=113596 aes_pkt=109413
+  hash h=2605808397
+  meta pkts=300 bytes=1213 order_x10=0 mixed_pkts=0 modesum=0 steps_x10=140
+  units_x10 begin=0 rice_u=120 p31_u=0 pred_u=20 out_u=60 aes_blocks=752 -=0
+mus_apple begin=507 rice=81666 pred31=0 pred=146006 out=8787 aes_1blk=55564 aes_pkt=53533
+  hash h=1347108863
+  meta pkts=300 bytes=596 order_x10=40 mixed_pkts=300 modesum=0 steps_x10=160
+  units_x10 begin=0 rice_u=120 p31_u=0 pred_u=40 out_u=60 aes_blocks=367 -=0
+loud_apple begin=506 rice=81655 pred31=0 pred=152585 out=8766 aes_1blk=76023 aes_pkt=73232
+  hash h=421742565
+  meta pkts=300 bytes=812 order_x10=40 mixed_pkts=299 modesum=0 steps_x10=160
+  units_x10 begin=0 rice_u=120 p31_u=0 pred_u=40 out_u=60 aes_blocks=503 -=0
+loud_ffmpeg begin=573 rice=81660 pred31=0 pred=246404 out=6700 aes_1blk=72137 aes_pkt=69495
+  hash h=421742565
+  meta pkts=300 bytes=770 order_x10=56 mixed_pkts=124 modesum=0 steps_x10=178
+  units_x10 begin=0 rice_u=120 p31_u=0 pred_u=58 out_u=60 aes_blocks=477 -=0

@@ -1779,6 +1779,64 @@ static void rc_aac_tests(const BtHostOps *ops0) {
 }
 #endif
 
+#ifdef WL_SHARE_WIFI_STREAMS
+// The Wi-Fi stream hold (wl_share.h): only Write_Scan_Enable goes to 0. A connected link, a page round
+// in progress and the wanted scan are untouched, and the hold ending starts no round.
+static void scan_hold_tests(void) {
+    BtHostOps plain = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL AAC_OPS };
+    bt_host_init(&g_h, &plain, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    bt_host_scan_hold(&g_h, true);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 0 && g_h.connected && (g_h.scan & 3u) == 3u, "held: scan 0 written, the link kept, scan 3 still wanted");
+    cc(0x0C1A, 0, NULL, 0);
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY | BT_SCAN_PAGE);   // reach_sync() with nothing changed
+    CHECK(!tx() && bt_host_scan_held(&g_h), "the same wanted scan under the hold: nothing sent, still held");
+    bt_host_scan_hold(&g_h, false);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 3 && g_h.connected, "hold over: scan 3 written, the link kept");
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(!tx(), "nothing more");
+
+    BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL AAC_OPS };
+    rc_ready(&ops);
+    uint8_t ini = g_h.ini;
+    bt_host_scan_hold(&g_h, true);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 0 && g_h.ini == ini, "held during a round: scan 0 written, the page out kept (no cancel)");
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(!tx(), "held: nothing more");
+    conn_complete(k_bonds[0], 0x04, 0);   // the round carries on under the hold
+    EXPECT_PAGE(k_bonds[1]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[1], 0x04, 0);
+    EXPECT_PAGE(k_bonds[2]);
+    cs(0x0405, 0);
+    conn_complete(k_bonds[2], 0x04, 0);
+    CHECK(!tx() && BT_INI_PH(g_h.ini) == BT_INI_WAIT, "round over under the hold, retry waiting as without it");
+    g_h.ini = g_h.retry = 0;   // retry_tests() owns the retry; here only what the hold's end starts matters
+    bt_host_scan_hold(&g_h, false);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 3 && g_h.ini == 0, "hold over with no link: scan 3 written, no new round");
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(!tx(), "nothing more");
+    // A wanted change under the hold keeps its own round rules; the written scan stays 0.
+    bt_host_scan_hold(&g_h, true);
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY);
+    CHECK(!tx() && (g_h.scan & 3u) == BT_SCAN_INQUIRY && bt_host_scan_held(&g_h), "unreachable under the hold: 0 already written");
+    bt_host_set_scan(&g_h, BT_SCAN_INQUIRY | BT_SCAN_PAGE);
+    EXPECT_PAGE(k_bonds[0]);
+    CHECK(bt_host_scan_held(&g_h), "reachable again under the hold: a round as without it");
+    cs(0x0405, 0);
+    CHECK(!tx(), "and no scan write");
+    bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    CHECK(!bt_host_scan_held(&g_h), "a controller restart clears the hold (bt_audio.c's gate sets it again)");
+}
+#endif
+
 static void reconnect_tests(void) {
     BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL AAC_OPS };
     uint16_t conns0, sig;
@@ -3996,6 +4054,9 @@ int main(int argc, char **argv) {
     rename_tests(&ops);
     reach_tests(&ops);
     reconnect_tests();
+#ifdef WL_SHARE_WIFI_STREAMS
+    scan_hold_tests();
+#endif
     retry_tests();
     rc_fuzz(argc > 1 ? atoi(argv[1]) : 20000);
     printf("reconnect fuzz: connections %u, L2CAP connections %u, AVDTP signals %u\n", g_h.n[BT_N_CONNS], g_h.n[BT_N_L2_CONNS], g_h.n[BT_N_AV_SIGNALS]);

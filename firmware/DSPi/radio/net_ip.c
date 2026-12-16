@@ -6,6 +6,9 @@
 #include "radio_ram.h"
 
 #include <string.h>
+#ifdef DSPI_VBAN_PROBE
+#include "vban_probe.h"
+#endif
 
 #define ETH_IPV4   0x0800u
 #define ETH_ARP    0x0806u
@@ -328,6 +331,9 @@ void net_eth_rx_big(NetIf *n, RadioSvc *s, const uint8_t *eth, uint16_t len) {
         }
     }
     if (!used) n->st.dropped++;
+#ifdef DSPI_VBAN_PROBE
+    if (!used) vban_probe_big_drop(eth, len);
+#endif
 #ifdef DSPI_RADIO_BENCH
     uint32_t t2 = radio_svc_now(s);
     NetBigProf *b = &net_big_prof;

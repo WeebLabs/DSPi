@@ -5,6 +5,8 @@
  *   --synth F.caf SRC.s16 SEED N CH      write N frames of a seeded encoder (every feature) and its source PCM
  *   --fuzz F.caf ITER SEED               mutated packets: no fault, no step past its bound
  *   --trunc F.caf                        every packet cut at every length
+ *   --diff F.caf ITER SEED               every packet, then mutated ones, against the frozen alac_ref.c
+ *   --blob F.bin REF.s16                 [u16 length][packet] records (RAOP fmtp) against REF, orders seen
  */
 #include "alac_dec.h"
 
@@ -377,6 +379,104 @@ static int synth(const char *fcaf, const char *fsrc, uint32_t seed, unsigned npk
     return 0;
 }
 
+// ---- the frozen reference decoder (alac_ref.c, entry points renamed by run.sh) ----
+
+int ref_alac_dec_init(AlacDec *d, const AlacConfig *c, int32_t *u, int32_t *v);
+int ref_alac_dec_begin(AlacDec *d, const uint8_t *p, uint32_t len);
+int ref_alac_dec_step(AlacDec *d);
+void ref_alac_dec_output(AlacDec *d, int16_t (*out)[2], uint32_t k);
+static int32_t ru[MAXF], rv[MAXF];
+static int16_t rpcm[MAXF][2];
+static uint8_t rbuf[MAXPKT + ALAC_PAD];
+
+static int ref_decode(AlacDec *d, const uint8_t *p, uint32_t n) {
+    memcpy(rbuf, p, n);
+    memset(rbuf + n, 0, ALAC_PAD);
+    int r = ref_alac_dec_begin(d, rbuf, n);
+    if (r) return r;
+    while ((r = ref_alac_dec_step(d)) > 0) {}
+    if (r < 0) return r;
+    uint32_t k = alac_dec_samples(d);
+    for (uint32_t i = 0; i < k; i += 64) ref_alac_dec_output(d, rpcm + i, k - i < 64 ? k - i : 64);
+    return (int)k;
+}
+
+// Both decoders on the same packet: the same result and, when decoded, the same samples.
+static void diff_one(AlacDec *d, AlacDec *r, const uint8_t *p, uint32_t n, uint32_t *same, uint32_t *decoded) {
+    int a = decode(d, p, n), b = ref_decode(r, p, n);
+    if (a != b) { printf("FAIL: result %d, reference %d (%u B)\n", a, b, n); fails++; return; }
+    if (a > 0 && memcmp(pcm, rpcm, (size_t)a * sizeof pcm[0])) { printf("FAIL: samples differ (%u B)\n", n); fails++; return; }
+    (*same)++;
+    *decoded += a > 0;
+}
+
+// Every packet of f as is, then iters mutations of them (as --fuzz), against the reference decoder.
+static int diff(const char *f, uint32_t iters, uint32_t seed) {
+    Caf c;
+    if (caf_read(f, &c)) return 1;
+    if (c.cfg.frame_len > MAXF) c.cfg.frame_len = MAXF;
+    AlacDec d, r;
+    if (alac_dec_init(&d, &c.cfg, bu, bv) || ref_alac_dec_init(&r, &c.cfg, ru, rv)) {
+        printf("FAIL: %s config refused\n", f);
+        fails++;
+        return 1;
+    }
+    uint32_t same = 0, decoded = 0;
+    for (uint32_t i = 0; i < c.n; i++)
+        if (c.len[i] <= MAXPKT) diff_one(&d, &r, c.data + c.off[i], c.len[i], &same, &decoded);
+    rng = seed;
+    static uint8_t m[MAXPKT];
+    for (uint32_t it = 0; it < iters; it++) {
+        uint32_t i = rnd() % c.n, n = c.len[i];
+        if (n > MAXPKT) continue;
+        memcpy(m, c.data + c.off[i], n);
+        unsigned kind = rnd() % 4u;
+        if (kind == 0) for (unsigned j = 1 + rnd() % 4u; j--;) m[rnd() % n] ^= (uint8_t)(1u << (rnd() % 8u));
+        else if (kind == 1) for (unsigned j = 1 + rnd() % 16u; j--;) m[rnd() % n] = (uint8_t)rnd();
+        else if (kind == 2) n = 1 + rnd() % n;
+        else for (unsigned j = 0; j < n; j++) m[j] = (uint8_t)rnd();
+        diff_one(&d, &r, m, n, &same, &decoded);
+    }
+    printf("diff %s: %u packets the same as the reference (%u decoded)\n", f, same, decoded);
+    return 0;
+}
+
+// A blob of [u16 little-endian length][packet] records (RAOP's fmtp) against the source PCM, with the
+// predictor orders and mixing seen.
+static int blob(const char *f, const char *ref) {
+    size_t n, rn;
+    uint8_t *b = slurp(f, &n);
+    int16_t *rp = (int16_t *)slurp(ref, &rn);
+    if (!b || !rp) { printf("FAIL: no %s or %s\n", f, ref); fails++; return 1; }
+    AlacConfig cfg = { 352, 16, 40, 10, 14, 2 };
+    AlacDec d;
+    alac_dec_init(&d, &cfg, bu, bv);
+    uint64_t at = 0, mism = 0, bytes = 0;
+    uint32_t pk = 0, ord[33] = { 0 }, mixed = 0, modes = 0;
+    for (size_t o = 0; o + 2 <= n;) {
+        uint32_t len = b[o] | (uint32_t)b[o + 1] << 8;
+        o += 2;
+        if (o + len > n) break;
+        int k = decode(&d, b + o, len);
+        if (k < 0) { printf("FAIL: %s packet %u error %d\n", f, pk, k); fails++; break; }
+        for (int c = 0; c < 2; c++) ord[d.cp[c].num > 32 ? 32 : d.cp[c].num]++;
+        mixed += d.mixres != 0;
+        modes += d.cp[0].mode || d.cp[1].mode;
+        for (int j = 0; j < k; j++, at++)
+            for (unsigned ch = 0; ch < 2; ch++)
+                if (at * 2 + ch >= rn / 2 || rp[at * 2 + ch] != pcm[j][ch]) mism++;
+        o += len;
+        bytes += len;
+        pk++;
+    }
+    CHECK(mism == 0 && at * 4 == rn, "%s: %llu samples differ, %llu frames for %zu B", f, (unsigned long long)mism,
+          (unsigned long long)at, rn);
+    printf("%s: %u packets, mean %llu B, %s; channels at order 4: %u, order 8: %u, other: %u; mixed %u, mode set %u\n",
+           f, pk, pk ? (unsigned long long)(bytes / pk) : 0ull, mism ? "MISMATCH" : "bit exact", ord[4], ord[8],
+           2 * pk - ord[4] - ord[8], mixed, modes);
+    return 0;
+}
+
 // ---- robustness ----
 
 static int fuzz(const char *f, uint32_t iters, uint32_t seed) {
@@ -445,6 +545,8 @@ int main(int argc, char **argv) {
     else if (argc >= 7 && !strcmp(argv[1], "--synth")) synth(argv[2], argv[3], (uint32_t)atoi(argv[4]), (unsigned)atoi(argv[5]), (unsigned)atoi(argv[6]));
     else if (argc >= 5 && !strcmp(argv[1], "--fuzz")) fuzz(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]));
     else if (argc >= 3 && !strcmp(argv[1], "--trunc")) trunc_all(argv[2]);
+    else if (argc >= 5 && !strcmp(argv[1], "--diff")) diff(argv[2], (uint32_t)atoi(argv[3]), (uint32_t)atoi(argv[4]));
+    else if (argc >= 4 && !strcmp(argv[1], "--blob")) blob(argv[2], argv[3]);
     else { fprintf(stderr, "usage: see the header comment\n"); return 2; }
     return fails ? 1 : 0;
 }

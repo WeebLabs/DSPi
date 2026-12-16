@@ -1,7 +1,7 @@
 #!/bin/bash
-# Host tests of the ALAC decoder (firmware/DSPi/radio/alac_dec.c): FFmpeg's encoder at RAOP's 352-frame
-# packets and at 4,096, a seeded encoder covering every feature, all against the source PCM (ALAC is
-# lossless) and FFmpeg's decoder; then truncation and fuzzing under ASan and UBSan.
+# Host tests of the ALAC decoder (firmware/DSPi/radio/alac_dec.c): FFmpeg's and Apple's encoders, a seeded
+# encoder with every feature, all against the source PCM (ALAC is lossless); truncation and fuzzing under ASan
+# and UBSan; and the frozen reference decoder (alac_ref.c) on real and mutated packets. MUSIC=F.bin adds a blob.
 #
 #   tools/alac_test/run.sh [workdir]
 
@@ -29,9 +29,12 @@ if command -v arm-none-eabi-gcc >/dev/null; then
 fi
 
 say "== build (ASan, UBSan): 352-frame build as the firmware, and a 4,096-frame build for FFmpeg's own packets"
+REN="-Dalac_dec_init=ref_alac_dec_init -Dalac_dec_begin=ref_alac_dec_begin -Dalac_dec_step=ref_alac_dec_step"
+REN="$REN -Dalac_dec_output=ref_alac_dec_output -Dalac_config_ok=ref_alac_config_ok"
 for f in 352 4096; do
-    run cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-        -DALAC_MAX_FRAMES=${f}u -I"$RADIO" -o "$WORK/alac_test_$f" "$HERE/alac_test.c" "$RADIO/alac_dec.c"
+    SAN="-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DALAC_MAX_FRAMES=${f}u"
+    run cc $SAN $REN -I"$RADIO" -c "$HERE/alac_ref.c" -o "$WORK/alac_ref_$f.o"
+    run cc $SAN -I"$RADIO" -o "$WORK/alac_test_$f" "$HERE/alac_test.c" "$RADIO/alac_dec.c" "$WORK/alac_ref_$f.o"
 done
 T="$WORK/alac_test_352"
 T4="$WORK/alac_test_4096"
@@ -66,6 +69,23 @@ for i in $(seq 0 23); do
     run "$T" --caf "$V/sl$i.caf" "$V/sl$i.s16" 352
 done
 
+if command -v afconvert >/dev/null; then
+    say "== Apple's encoder (afconvert) at RAOP's 352 frames, as an iPhone sends: 24 slices, one packet each"
+    for i in $(seq 0 23); do
+        off=$(( (i * 15373 + 2000) % (8 * 44100 - 352) ))
+        dd if="$V/st.s16" of="$V/ap$i.s16" bs=4 skip=$off count=352 2>/dev/null
+        "$FF" -v error -y -f s16le -ar 44100 -ac 2 -i "$V/ap$i.s16" "$V/ap$i.wav"
+        afconvert -f caff -d alac "$V/ap$i.wav" "$V/ap$i.caf" 2>/dev/null
+        run "$T" --caf "$V/ap$i.caf" "$V/ap$i.s16" 352
+    done
+else
+    say "== Apple's encoder: SKIPPED (no afconvert)"
+fi
+if [ -n "${MUSIC:-}" ]; then
+    say "== packet blob $MUSIC (tools/airplay_bench/make_music.py) against its PCM"
+    run "$T" --blob "$MUSIC" "${MUSIC%.bin}.s16"
+fi
+
 say "== seeded encoder at 352 frames: orders 0 to 30, mode 15, mixing 0 to 4, escapes, zero runs, partial frames"
 for s in 1 2 3 4; do
     ch=2; [ $s = 4 ] && ch=1
@@ -82,6 +102,12 @@ run "$T" --fuzz "$V/syn1.caf" 200000 11
 run "$T" --fuzz "$V/syn4.caf" 100000 12
 run "$T" --fuzz "$V/sl5.caf" 100000 13
 run "$T4" --fuzz "$V/ff4096_c2_o8_30.caf" 20000 14
+
+say "== against the frozen reference decoder (alac_ref.c): every packet, then mutated ones"
+for f in syn1 syn2 syn3 syn4 sl3 sl5; do run "$T" --diff "$V/$f.caf" 50000 21; done
+[ -f "$V/ap3.caf" ] && run "$T" --diff "$V/ap3.caf" 50000 22
+run "$T4" --diff "$V/ff4096_c2_o8_30.caf" 5000 23
+run "$T4" --diff "$V/ff4096_c2_o4_6.caf" 5000 24
 
 echo
 fails="$(grep '^FAIL' "$LOG" | sort -u)"

@@ -4,6 +4,7 @@
  */
 #include "ap_recv.h"
 #include "ap_play.h"
+#include "ap_prof.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -35,9 +36,10 @@ enum { RSA_NONE = 0, RSA_SIGN, RSA_UNWRAP };
 #define AP_HYP_KEEP    48u          // packets a slot waits for a late copy before it is judged (383 ms)
 #define AP_REANCHOR    441000u      // ten seconds of frames
 #define AP_LAT_MAX_MS  2000u
-#define AP_WORST_REC   (AP_REC_HDR + AP_WORST_PAY)   // the largest record a 16-bit stereo packet makes
+#define AP_WORST_REC   (AP_REC_HDR + ((AP_WORST_PAY + 3u) & ~3u))   // the largest record a 16-bit stereo packet makes
 #define AP_RING_PAD    8u           // a ring end too short for a header is skipped: at most 8 B
-#define AP_SLICE_US    40u          // units start while their last cost fits this; single units reach about 60 us
+#define AP_SLICE_US    150u         // units start while their last cost fits this; single units reach about 110 us
+#define AP_AES_RUN     16u          // blocks a decryption unit runs (33 us typical, 50 us worst, measured from RAM)
 
 typedef struct {
     uint32_t t;                     // arrival
@@ -272,13 +274,18 @@ uint16_t ap_recv_ring_pkts(const ApRecv *a) {
 }
 
 // A latency of L holds at most ceil(L / 7.98 ms) + 1 packets: the ring takes that many worst records,
-// so no stream can overflow it. Also the most a set latency gets.
-uint16_t ap_recv_default_ms(const ApRecv *a) {
+// so no stream can overflow it.
+uint16_t ap_recv_max_ms(const ApRecv *a) {
     uint32_t cap = a->u_cap & ~3u;
     uint32_t n = cap > AP_RING_PAD ? (cap - AP_RING_PAD) / AP_WORST_REC : 0u;
     if (n < 2u) return 0;
     uint32_t ms = (n - 1u) * AP_FRAMES * 1000u / 44100u;
     return (uint16_t)(ms > AP_LAT_MAX_MS ? AP_LAT_MAX_MS : ms);
+}
+
+uint16_t ap_recv_default_ms(const ApRecv *a) {
+    uint16_t top = ap_recv_max_ms(a);
+    return top < AP_LAT_DEFAULT_MS ? top : (uint16_t)AP_LAT_DEFAULT_MS;
 }
 
 // ---- hypothetical depths: each packet judged once, from its best arrival against the envelope ----
@@ -375,8 +382,8 @@ static void stream_on(ApRecv *a) {
 static void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t now) {
     ApStream *s = &a->st;
     stream_stop(a);
-    uint32_t top = ap_recv_default_ms(a);
-    uint32_t ms = a->lat_ms && a->lat_ms < top ? a->lat_ms : top;
+    uint32_t top = ap_recv_max_ms(a);
+    uint32_t ms = !a->lat_ms ? ap_recv_default_ms(a) : a->lat_ms < top ? a->lat_ms : top;
     s->lat_us = ms * 1000u;
     s->playing = true;
     s->play_seq = s->hyp_seq = s->newest = seq;
@@ -1285,7 +1292,7 @@ static bool dec_pick(ApRecv *a) {
     return true;
 }
 
-// One unit: one AES block of the packet in progress (whole blocks only; the tail stays plain).
+// One unit: up to AP_AES_RUN blocks of the packet in progress (whole blocks only; the tail stays plain).
 static void dec_unit(ApRecv *a, uint32_t now) {
     ApStream *s = &a->st;
     ApRec *r = held(a, s->dec_seq);
@@ -1294,20 +1301,31 @@ static void dec_unit(ApRecv *a, uint32_t now) {
         return;
     }
     uint16_t blocks = (uint16_t)((r->len & AP_REC_LEN) / 16u);
-    if (s->dec_blk < blocks) {
+    uint32_t n = blocks - s->dec_blk < AP_AES_RUN ? blocks - s->dec_blk : AP_AES_RUN;
+    if (n) {
         uint16_t at = pay_at(a, r, 16u * s->dec_blk);
-        if (at + 16u <= s->cap) {
-            ap_aes128_cbc_dec(&a->aes, s->dec_iv, a->u + at, 1);
+#if AP_PROF_ON
+        uint32_t c0 = ap_prof_now();
+#endif
+        if (at + 16u <= s->cap) {   // the blocks up to the end of the ring, in one call
+            uint32_t fit = (s->cap - at) / 16u;
+            if (n > fit) n = fit;
+            ap_aes128_cbc_dec(&a->aes, s->dec_iv, a->u + at, n);
         } else {   // a block across the end of the ring
             uint8_t b[16];
             uint16_t k = (uint16_t)(s->cap - at);
+            n = 1;
             memcpy(b, a->u + at, k);
             memcpy(b + k, a->u, 16u - k);
             ap_aes128_cbc_dec(&a->aes, s->dec_iv, b, 1);
             memcpy(a->u + at, b, k);
             memcpy(a->u, b + k, 16u - k);
         }
-        s->dec_blk++;
+#if AP_PROF_ON
+        ap_prof.aes_cyc += ap_prof_now() - c0;
+        ap_prof.aes_blocks += n;
+#endif
+        s->dec_blk = (uint16_t)(s->dec_blk + n);
     }
     if (s->dec_blk >= blocks) {
         s->dec |= bit(s->dec_seq);
@@ -1350,12 +1368,24 @@ bool ap_recv_busy(const ApRecv *a) {
            (a->play && ap_play_wants(a->play, a));
 }
 
+#if AP_PROF_ON
+static void prof_unit(unsigned b, bool first, uint32_t cyc) {
+    ap_prof.cyc[b][first] += cyc;
+    ap_prof.n[b][first]++;
+    if (cyc > ap_prof.worst[b][first]) ap_prof.worst[b][first] = cyc;
+}
+#endif
+
 static void unit_note(ApRecv *a, unsigned kind, uint32_t us) {
     uint16_t v = (uint16_t)(us > 0xFFFFu ? 0xFFFFu : us);
     if (v > a->unit_worst[kind]) a->unit_worst[kind] = v;
 }
 
 bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
+#if AP_PROF_ON
+    uint32_t pc0 = ap_prof_now(), pun = 0;
+    bool punits = false;
+#endif
     uint32_t t0 = a->now_us();
     unsigned kind = AP_U_PLAY;
     bool played = false, aes = false;
@@ -1376,6 +1406,9 @@ bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
         uint32_t end = t0 + AP_SLICE_US;
         if ((int32_t)(deadline_us - end) < 0) end = deadline_us;
         bool first = a->now_us() - t0 < 10u;
+#if AP_PROF_ON
+        punits = true;
+#endif
         for (;;) {
             unsigned u = a->st.raw ? AP_UNIT_INTAKE
                        : a->play && ap_play_wants(a->play, a) ? AP_UNIT_PLAY
@@ -1383,11 +1416,25 @@ bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
             if (u == AP_UNIT_N) break;
             uint32_t u0 = a->now_us();
             if (!first && (int32_t)(u0 + a->est_us[u] - end) > 0) break;
+#if AP_PROF_ON
+            bool pf = pun == 0;
+            uint32_t uc0 = ap_prof_now();
+#endif
             first = false;
             bool ran = true;
             if (u == AP_UNIT_INTAKE) intake_one(a);
             else if (u == AP_UNIT_PLAY) ran = ap_play_unit(a->play, a);
             else dec_unit(a, u0);
+#if AP_PROF_ON
+            {
+                static const uint8_t k_kind[AP_UK_N] = { AP_PROF_TAKE, AP_PROF_RICE, AP_PROF_OUT, AP_PROF_ZERO,
+                                                         AP_PROF_GIVEUP };
+                unsigned pb = u == AP_UNIT_INTAKE ? AP_PROF_INTAKE : u == AP_UNIT_DEC ? AP_PROF_AES
+                            : !ran ? AP_PROF_ZERO : a->play->kind == AP_UK_DEC ? ap_prof.bucket : k_kind[a->play->kind];
+                prof_unit(pb, pf, ap_prof_now() - uc0);
+                pun++;
+            }
+#endif
             uint32_t d = a->now_us() - u0;
             if (!ran) break;
             if (u == AP_UNIT_PLAY) {
@@ -1405,10 +1452,16 @@ bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
         if (aes && !played) kind = AP_U_AES;
     }
     uint32_t el = a->now_us() - t0;
+#if AP_PROF_ON
+    ap_prof.last_step = ap_prof_now() - pc0;
+    ap_prof.step_cyc += ap_prof.last_step;
+    if (!punits) ap_prof.other_steps++;
+    else ap_prof.unit_hist[pun < 4u ? pun : pun < 8u ? 4u : 5u]++;
+#endif
     unit_note(a, kind, el);
     a->job_us += el;
     a->steps++;
-    if (el > AP_STEP_CAP_US) a->steps_over++;
+    if (el > AP_STEP_OVER_US) a->steps_over++;
     if (el > a->info.job_worst_us) a->info.job_worst_us = (uint16_t)(el > 0xFFFFu ? 0xFFFFu : el);
     return !ap_recv_busy(a);
 }

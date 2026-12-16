@@ -5,7 +5,8 @@ Plays the part of an iPhone: OPTIONS with an Apple-Challenge (the signature is c
 public key in the committed PEM), ANNOUNCE with an OAEP-wrapped AES key, SETUP, RECORD, then
 --seconds of encrypted ALAC (a stereo test tone, raop_alac.py) at 44100/352 packets/s, FLUSH, TEARDOWN
 and a reconnect. The sent counts are compared with RADIO.AIRPLAY_STATUS read over USB. With AirPlay the
-selected input the tone plays: --tone and --level set it, --escape sends uncompressed frames,
+selected input the tone plays: --tone and --level set it, --escape sends uncompressed frames, --alac FILE
+sends pre-encoded packets instead (tools/airplay_bench/make_music.py),
 --volume the sender volume (dB, -144 mute), --pause S a FLUSH mid-stream and a resume S seconds later.
 
 --iphone adds what a real iPhone does around the audio: bursts of three packets every 24 ms, sync
@@ -135,6 +136,29 @@ def make_payloads(key, iv, hz, level_db, escape):
     return out
 
 
+def make_file_payloads(key, iv, path):
+    """Pre-encoded ALAC packets from a file of [u16 little-endian length][packet] records (as
+    tools/airplay_bench/make_music.py writes), encrypted as make_payloads() does, played in a loop."""
+    blob = Path(path).read_bytes()
+    out, at = [], 0
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "p.bin")
+        while at + 2 <= len(blob):
+            n = struct.unpack_from("<H", blob, at)[0]
+            pt = blob[at + 2:at + 2 + n]
+            at += 2 + n
+            whole = len(pt) // 16 * 16
+            with open(src, "wb") as f:
+                f.write(pt[:whole])
+            ct = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-e", "-nopad", "-K", key.hex(), "-iv", iv.hex(),
+                                 "-in", src], check=True, capture_output=True).stdout
+            out.append(ct + pt[whole:])
+    sizes = [len(p) for p in out]
+    print(f"audio      {len(out)} ALAC packets from {path}, mean {sum(sizes) / len(sizes):.0f} B, "
+          f"{min(sizes)} to {max(sizes)} B")
+    return out
+
+
 def usb_device():
     sys.path.insert(0, str(ROOT))
     from tools.dspi_test.device import DspiDevice
@@ -147,7 +171,8 @@ class Client:
         self.a = a
         self.n, self.e = gk.load(str(KEY))[:2]
         self.aes_key, self.iv = os.urandom(16), os.urandom(16)
-        self.payloads = make_payloads(self.aes_key, self.iv, a.tone, a.level, a.escape)
+        self.payloads = (make_file_payloads(self.aes_key, self.iv, a.alac) if a.alac else
+                         make_payloads(self.aes_key, self.iv, a.tone, a.level, a.escape))
         self.ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.ctl.bind(("", 0))
         self.tim = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -433,6 +458,7 @@ def main(argv=None):
     ap.add_argument("--tone", type=float, default=1000.0, metavar="HZ", help="test tone (rounded to repeat every 64 packets)")
     ap.add_argument("--level", type=float, default=-20.0, metavar="DBFS")
     ap.add_argument("--escape", action="store_true", help="uncompressed (escape) ALAC frames")
+    ap.add_argument("--alac", metavar="FILE", help="send these 352-frame ALAC packets in a loop instead of the tone")
     ap.add_argument("--volume", type=float, default=-20.0, metavar="DB", help="sender volume: -30 to 0, -144 mute")
     ap.add_argument("--pause", type=float, default=0.0, metavar="S", help="FLUSH after the stream, resume S s later")
     ap.add_argument("--resume-seconds", type=float, default=5.0)

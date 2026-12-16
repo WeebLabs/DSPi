@@ -36,6 +36,10 @@ DATA_BUDGET = {"rp2040": 82128, "rp2350": 118448}
 # kernels, 5,508 B for the AAC decoder's RAM set (current_architecture.md "AAC M33 kernels (RP2350)") and
 # 1,120 B for its output path and steps (current_architecture.md "AAC output path in RAM").
 RADIO_DATA_EXTRA = {"rp2040": 12640, "rp2350": 8632 + 3256 + 5508 + 1120}
+# AirPlay builds only (they link ap_recv_step): the AES-CBC loop and its two tables, 1,896 B measured, and
+# the M33 order-4 ALAC predictor, 408 B measured; both approved by the owner 2026-12-16
+# (current_architecture.md "AirPlay job speed-up").
+AIRPLAY_DATA_EXTRA = {"rp2040": 0, "rp2350": 1896 + 408}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {
@@ -667,7 +671,9 @@ def check_elf(elf, baseline):
     else:
         lines.append("  baseline unavailable for platform %s" % platform)
 
-    budget = DATA_BUDGET[platform] + (RADIO_DATA_EXTRA[platform] if radio else 0)
+    airplay = any(s["name"] == "ap_recv_step" for s in syms)
+    budget = DATA_BUDGET[platform] + (RADIO_DATA_EXTRA[platform] if radio else 0) + \
+        (AIRPLAY_DATA_EXTRA[platform] if airplay else 0)
     if data > budget:
         lines.append("  FAIL  .data %d exceeds budget %d" % (data, budget))
         fails += 1

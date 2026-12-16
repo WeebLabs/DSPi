@@ -1,10 +1,18 @@
 /*
  * ap_aes.c: AES-128 decryption, CBC mode, for AirPlay audio packets (FIPS 197). One 1 KB
- * decryption table plus rotations, both S-boxes, all in flash. Tables generated from FIPS 197.
+ * decryption table plus rotations, both S-boxes. Tables generated from FIPS 197.
  */
 #include "ap_aes.h"
 
 #include <string.h>
+
+// RP2350 radio builds: the CBC loop and its two tables run from RAM, a measured 1,9xx B of .data
+// that check_ram_placement.py budgets (current_architecture.md "AirPlay job speed-up").
+#if defined(DSPI_RADIO) && defined(PICO_RP2350) && PICO_RP2350
+#define AES_RAM(name) __attribute__((section(".time_critical." #name))) name
+#else
+#define AES_RAM(name) name
+#endif
 
 static const uint8_t k_sbox[256] = {
     0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
@@ -25,7 +33,7 @@ static const uint8_t k_sbox[256] = {
     0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
 };
 
-static const uint8_t k_isbox[256] = {
+static const uint8_t AES_RAM(k_isbox)[256] = {
     0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB,
     0x7C, 0xE3, 0x39, 0x82, 0x9B, 0x2F, 0xFF, 0x87, 0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB,
     0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2, 0x23, 0x3D, 0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E,
@@ -45,7 +53,7 @@ static const uint8_t k_isbox[256] = {
 };
 
 // Td0[x] = InvSubBytes(x) times the InvMixColumns column {0e, 09, 0d, 0b}, big-endian packed.
-static const uint32_t k_td0[256] = {
+static const uint32_t AES_RAM(k_td0)[256] = {
     0x51F4A750u, 0x7E416553u, 0x1A17A4C3u, 0x3A275E96u, 0x3BAB6BCBu, 0x1F9D45F1u, 0xACFA58ABu, 0x4BE30393u,
     0x2030FA55u, 0xAD766DF6u, 0x88CC7691u, 0xF5024C25u, 0x4FE5D7FCu, 0xC52ACBD7u, 0x26354480u, 0xB562A38Fu,
     0xDEB15A49u, 0x25BA1B67u, 0x45EA0E98u, 0x5DFEC0E1u, 0xC32F7502u, 0x814CF012u, 0x8D4697A3u, 0x6BD3F9C6u,
@@ -80,19 +88,23 @@ static const uint32_t k_td0[256] = {
     0x39A80171u, 0x080CB3DEu, 0xD8B4E49Cu, 0x6456C190u, 0x7BCB8461u, 0xD532B670u, 0x486C5C74u, 0xD0B85742u,
 };
 
-static uint32_t ror8(uint32_t x) { return (x >> 8) | (x << 24); }
-static uint32_t td(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+static inline __attribute__((always_inline)) uint32_t ror8(uint32_t x) { return (x >> 8) | (x << 24); }
+static inline __attribute__((always_inline)) uint32_t td(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     // Td1..Td3 are Td0 rotated right by 8, 16 and 24 bits.
     return k_td0[a] ^ ror8(k_td0[b] ^ ror8(k_td0[c] ^ ror8(k_td0[d])));
 }
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
-static void put32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
+// Big-endian words at any alignment: one load and a byte reverse on the M33.
+static inline __attribute__((always_inline)) uint32_t ld_be(const uint8_t *p) {
+    uint32_t w;
+    memcpy(&w, p, 4);
+    return __builtin_bswap32(w);
+}
+static inline __attribute__((always_inline)) void st_be(uint8_t *p, uint32_t v) {
+    v = __builtin_bswap32(v);
+    memcpy(p, &v, 4);
 }
 
 void ap_aes128_dec_key(ApAes128 *k, const uint8_t key[16]) {
@@ -118,33 +130,32 @@ void ap_aes128_dec_key(ApAes128 *k, const uint8_t key[16]) {
         }
 }
 
-static void dec_block(const uint32_t *rk, const uint8_t in[16], uint8_t out[16]) {
-    uint32_t s0 = get32(in) ^ rk[0], s1 = get32(in + 4) ^ rk[1];
-    uint32_t s2 = get32(in + 8) ^ rk[2], s3 = get32(in + 12) ^ rk[3];
-    for (unsigned r = 1; r < 10; r++) {
+void AES_RAM(ap_aes128_cbc_dec)(const ApAes128 *k, uint8_t iv[16], uint8_t *buf, uint32_t blocks) {
+    uint32_t v0 = ld_be(iv), v1 = ld_be(iv + 4), v2 = ld_be(iv + 8), v3 = ld_be(iv + 12);
+    for (; blocks; blocks--, buf += 16) {
+        const uint32_t *rk = k->rk;
+        uint32_t c0 = ld_be(buf), c1 = ld_be(buf + 4), c2 = ld_be(buf + 8), c3 = ld_be(buf + 12);
+        uint32_t s0 = c0 ^ rk[0], s1 = c1 ^ rk[1], s2 = c2 ^ rk[2], s3 = c3 ^ rk[3];
+        for (unsigned r = 1; r < 10; r++) {
+            rk += 4;
+            uint32_t t0 = td(s0 >> 24, (s3 >> 16) & 0xFF, (s2 >> 8) & 0xFF, s1 & 0xFF) ^ rk[0];
+            uint32_t t1 = td(s1 >> 24, (s0 >> 16) & 0xFF, (s3 >> 8) & 0xFF, s2 & 0xFF) ^ rk[1];
+            uint32_t t2 = td(s2 >> 24, (s1 >> 16) & 0xFF, (s0 >> 8) & 0xFF, s3 & 0xFF) ^ rk[2];
+            uint32_t t3 = td(s3 >> 24, (s2 >> 16) & 0xFF, (s1 >> 8) & 0xFF, s0 & 0xFF) ^ rk[3];
+            s0 = t0, s1 = t1, s2 = t2, s3 = t3;
+        }
         rk += 4;
-        uint32_t t0 = td(s0 >> 24, (s3 >> 16) & 0xFF, (s2 >> 8) & 0xFF, s1 & 0xFF) ^ rk[0];
-        uint32_t t1 = td(s1 >> 24, (s0 >> 16) & 0xFF, (s3 >> 8) & 0xFF, s2 & 0xFF) ^ rk[1];
-        uint32_t t2 = td(s2 >> 24, (s1 >> 16) & 0xFF, (s0 >> 8) & 0xFF, s3 & 0xFF) ^ rk[2];
-        uint32_t t3 = td(s3 >> 24, (s2 >> 16) & 0xFF, (s1 >> 8) & 0xFF, s0 & 0xFF) ^ rk[3];
-        s0 = t0, s1 = t1, s2 = t2, s3 = t3;
-    }
-    rk += 4;
 #define LAST(a, b, c, d) ((uint32_t)k_isbox[(a) >> 24] << 24 | (uint32_t)k_isbox[((b) >> 16) & 0xFF] << 16 | \
                           (uint32_t)k_isbox[((c) >> 8) & 0xFF] << 8 | k_isbox[(d) & 0xFF])
-    put32(out, LAST(s0, s3, s2, s1) ^ rk[0]);
-    put32(out + 4, LAST(s1, s0, s3, s2) ^ rk[1]);
-    put32(out + 8, LAST(s2, s1, s0, s3) ^ rk[2]);
-    put32(out + 12, LAST(s3, s2, s1, s0) ^ rk[3]);
+        st_be(buf, LAST(s0, s3, s2, s1) ^ rk[0] ^ v0);
+        st_be(buf + 4, LAST(s1, s0, s3, s2) ^ rk[1] ^ v1);
+        st_be(buf + 8, LAST(s2, s1, s0, s3) ^ rk[2] ^ v2);
+        st_be(buf + 12, LAST(s3, s2, s1, s0) ^ rk[3] ^ v3);
 #undef LAST
-}
-
-void ap_aes128_cbc_dec(const ApAes128 *k, uint8_t iv[16], uint8_t *buf, uint32_t blocks) {
-    uint8_t c[16];
-    for (; blocks; blocks--, buf += 16) {
-        memcpy(c, buf, 16);
-        dec_block(k->rk, c, buf);
-        for (unsigned i = 0; i < 16; i++) buf[i] ^= iv[i];
-        memcpy(iv, c, 16);
+        v0 = c0, v1 = c1, v2 = c2, v3 = c3;
     }
+    st_be(iv, v0);
+    st_be(iv + 4, v1);
+    st_be(iv + 8, v2);
+    st_be(iv + 12, v3);
 }

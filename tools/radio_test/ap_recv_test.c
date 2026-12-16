@@ -1330,27 +1330,30 @@ static void test_stream_challenge_and_depths(void) {
 }
 
 // The playout alone: clock tracking over a minute, a flash write, a pause and resume, the format refused.
-// Escape packets padded to AP_WORST_PAY at the default latency: the ring never overflows. Arrivals
-// on time, in bursts of three, and with the floor set by one early packet.
+// Escape packets padded to AP_WORST_PAY at the default latency and at the most the ring holds: the ring
+// never overflows. Arrivals on time, in bursts of three, and with the floor set by one early packet.
 static void test_worst_packets(void) {
-    for (int m = 0; m < 3; m++) {
-        s5_begin(U_RP2350, 0);
+    s5_begin(U_RP2350, 0);
+    uint16_t top = ap_recv_max_ms(&A);
+    CHECK(ap_recv_default_ms(&A) == AP_LAT_DEFAULT_MS && top >= AP_LAT_DEFAULT_MS, "RP2350 ring: default %u ms, most %u ms",
+          ap_recv_default_ms(&A), top);
+    for (int m = 0; m < 6; m++) {
+        s5_begin(U_RP2350, m < 3 ? 0 : top);
         sc_reset(1500, 6000000u);
         sig_full = true;
         pkt_pad = AP_WORST_PAY;
         for (int i = 0; i < sc.n; i++)
-            sc.arr[i] = m == 1 ? pkt_us(i - i % 3) : pkt_us(i) + (m == 2 && i != 5 ? 3000u : 0u);
+            sc.arr[i] = m % 3 == 1 ? pkt_us(i - i % 3) : pkt_us(i) + (m % 3 == 2 && i != 5 ? 3000u : 0u);
         stream_run();
         ov_check("worst packets", 1);
-        printf("worst packets %d: ring %u B, default %u ms, peak %d B in %d packets\n", m, A.st.cap,
-               ap_recv_default_ms(&A), A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
+        printf("worst packets %d: ring %u B, latency %u ms, peak %d B in %d packets\n", m, A.st.cap,
+               m < 3 ? ap_recv_default_ms(&A) : top, A.sess.max[AP_X_BYTES], A.sess.max[AP_X_PKTS]);
         CHECK(A.rtp.largest == 12u + AP_WORST_PAY && S5(AP_S_OVERFLOW) == 0 && S5(AP_S_MISSED) == 0,
               "worst packets %d: largest %u, overflow %u, missed %u", m, A.rtp.largest, S5(AP_S_OVERFLOW),
               S5(AP_S_MISSED));
         sig_full = false;
         pkt_pad = 0;
     }
-    CHECK(ap_recv_default_ms(&A) >= 140u, "default latency %u ms", ap_recv_default_ms(&A));
 }
 
 static void test_playout(void) {

@@ -106,6 +106,11 @@ typedef struct RadioSvc {
     uint8_t   pause_step;
     const char *ref_ver;      // boot's version string, compared by the F2 pause run
 #endif
+#ifdef DSPI_VBAN_PROBE
+    uint8_t  *vp_resp;        // radio_ioctl_get_big(): whole response frame lands here, not in radio_pkt
+    uint16_t  vp_cap;
+    bool      vp_whole;       // the response being read goes to vp_resp
+#endif
     // Internal: frame in flight and the queued request.
     uint8_t   rx_kind;        // what the frame being read becomes when it completes
     bool      rx_cdc_late;    // response CDC or data BDC header lies past the peek; checked on completion
@@ -183,6 +188,13 @@ void radio_svc_take_big(RadioSvc *s);
 // ioctl cmd; otherwise the iovar name on WLC_SET_VAR.
 int  radio_ioctl_set_parts(RadioSvc *s, uint32_t cmd, const char *name, const void *a, uint16_t alen,
                            const void *b, uint16_t blen, uint16_t vlen);
+
+#ifdef DSPI_VBAN_PROBE
+// Probe-only GET whose buffer (zeroed, 4-byte aligned, cap bytes) goes out as the request body and
+// takes the whole response frame back, so answers past radio_pkt fit. The caller clears s->vp_resp.
+int  radio_ioctl_get_big(RadioSvc *s, uint32_t cmd, const void *head, uint16_t head_len, uint8_t *buf,
+                         uint16_t body_len, uint16_t cap);
+#endif
 
 #ifdef DSPI_RADIO_BENCH
 // Bench: fn 1 holds an F1 64-byte backplane read after its first 8 data bytes; fn 2 holds

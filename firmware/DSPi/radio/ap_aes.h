@@ -1,5 +1,5 @@
 /*
- * ap_aes.h: AES-128-CBC decryption for AirPlay audio (SDK-free, flash only). Not constant
+ * ap_aes.h: AES-128-CBC decryption for AirPlay audio (SDK-free; CBC loop in RAM on RP2350). Not constant
  * time: the AirPlay session key protects nothing worth a timing attack on this device.
  * Design: "AirPlay crypto (stage 3)" in Documentation/current_architecture.md.
  */

@@ -30,6 +30,9 @@
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 #endif
+#ifdef DSPI_VBAN_PROBE
+#include "vban_probe.h"
+#endif
 
 #include "hardware/adc.h"
 #include "hardware/resets.h"
@@ -380,6 +383,9 @@ static uint32_t sink_sum(const uint8_t *p, uint16_t n) {
 static bool big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     (void)ctx, (void)n, (void)s;
     WirelessBigSink *k = &s_big;
+#ifdef DSPI_VBAN_PROBE
+    if (vban_probe_udp(u)) return true;
+#endif
     if (u->dport != BIG_SINK_PORT) {
         k->other_port++;
         return false;
@@ -448,6 +454,9 @@ void wireless_init(void) {
     join_apply(r, time_us_32());
     ctrl_radio_init(&s_radio);
     ctrl_radio_config(r);
+#ifdef DSPI_VBAN_PROBE
+    vban_probe_init(&s_radio.net);
+#endif
     net_mdns_init(&s_mdns, &s_radio.net, k_mdns_txt, usb_descriptor_str_serial);
     mdns_config();
 #if defined(DSPI_RADIO_TCP)
@@ -650,6 +659,9 @@ static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
     if (pm == 1 || pm == 4 || pm == 5 || pm == 6) return true;
     if ((s_big.on && s_radio.net.link && !s->big_buf) || (!s_big.on && s->big_buf == s_big_buf)) return true;
 #endif
+#ifdef DSPI_VBAN_PROBE
+    if (vban_probe_knob_due()) return true;
+#endif
     return ctrl_radio_due(&s_radio, now) || bt_audio_poll_due(now) || net_mdns_due(&s_mdns, &s_radio.net, now);
 }
 
@@ -751,6 +763,9 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
     big_sink_poll();
     pm_query();
 #endif
+#ifdef DSPI_VBAN_PROBE
+    if (!s_led_pending) vban_probe_knob_poll(&s_radio.svc);
+#endif
     BTP(btp_mark(BTP_P_BENCH);)
     name_follow();
     bool again = ctrl_radio_poll(&s_radio);
@@ -778,6 +793,9 @@ RADIO_COLD void wireless_cpu_window(void) {
     wireless_cpu_q8 = (uint16_t)(q8 > 25600u ? 25600u : q8);
     s_cpu_us = 0;
     wireless_cpu_win_us = now;
+#ifdef DSPI_VBAN_PROBE
+    vban_probe_window(wireless_cpu_q8, wireless_passes);
+#endif
     cpu0_load_idle_publish();
 }
 

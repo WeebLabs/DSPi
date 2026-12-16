@@ -14,6 +14,7 @@
 #include "radio/radio_ram.h"
 #include "radio/wl_share.h"
 #include "radio/ap_play.h"
+#include "radio/ap_prof.h"
 #include "airplay_key.h"
 #include "audio_input.h"
 #include "audio_pipeline.h"
@@ -95,7 +96,76 @@ static void step_after(const ApRecv *a, uint16_t txl, uint8_t flags, uint8_t rq,
     else if (done && ap_recv_timed(a)) wireless_due_by(ap_recv_next_us(a, time_us_32()));
 }
 
+#if AP_PROF_ON
+#include "hardware/clocks.h"
+ApProf ap_prof;
+
+void airplay_prof_clear(void) {
+    m33_hw->demcr |= M33_DEMCR_TRCENA_BITS;
+    m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
+    memset(&ap_prof, 0, sizeof ap_prof);
+    uint32_t hz = clock_get_hz(clk_sys);
+    ap_prof.cyc_100 = hz / 10000u;
+    ap_prof.cyc_300 = hz / 10000u * 3u;
+    ap_prof.t_clear = time_us_32();
+}
+
+static void pp32(uint8_t *o, uint32_t v) { memcpy(o, &v, 4); }
+static void pp64(uint8_t *o, uint64_t v) { memcpy(o, &v, 8); }
+
+bool airplay_prof_read(uint8_t *o, uint16_t idx) {
+    const ApProf *p = &ap_prof;
+    memset(o, 0, 64);
+    if (idx < AP_PROF_N) {
+        for (unsigned f = 0; f < 2u; f++) {   // later units, then first units of their step
+            pp32(o + 4u * f, p->n[idx][f]);
+            pp64(o + 8u + 8u * f, p->cyc[idx][f]);
+            pp32(o + 24u + 4u * f, p->worst[idx][f]);
+        }
+    } else if (idx == 0x80u) {
+        pp32(o, clock_get_hz(clk_sys));
+        pp32(o + 4, time_us_32() - p->t_clear);
+        o[8] = AP_PROF_N;
+        o[9] = AP_PROF_STEP_BINS;
+        o[10] = AP_PROF_UNIT_BINS;
+        pp64(o + 12, p->aes_cyc);
+        pp32(o + 20, p->aes_blocks);
+        pp64(o + 24, p->step_cyc);
+        pp64(o + 32, p->wrap_cyc);
+        pp32(o + 40, p->steps);
+        pp32(o + 44, p->other_steps);
+        pp32(o + 48, p->step_worst);
+        pp32(o + 52, p->steps_100);
+        pp32(o + 56, p->steps_300);
+    } else if (idx == 0x81u) {
+        for (unsigned i = 0; i < AP_PROF_STEP_BINS; i++) pp32(o + 4u * i, p->step_hist[i]);
+        for (unsigned i = 0; i < AP_PROF_UNIT_BINS; i++) pp32(o + 32u + 4u * i, p->unit_hist[i]);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// The whole job step, wrapper included; the bins are in us at clk_sys.
+static void prof_step(uint32_t cyc) {
+    static const uint16_t k_us[AP_PROF_STEP_BINS - 1u] = { 20u, 40u, 60u, 100u, 150u, 200u, 300u };
+    ApProf *p = &ap_prof;
+    p->wrap_cyc += cyc - p->last_step;
+    p->steps++;
+    if (cyc > p->step_worst) p->step_worst = cyc;
+    if (cyc > p->cyc_100) p->steps_100++;
+    if (cyc > p->cyc_300) p->steps_300++;
+    uint32_t us = cyc / (p->cyc_100 / 100u ? p->cyc_100 / 100u : 1u), b = 0;
+    while (b < AP_PROF_STEP_BINS - 1u && us >= k_us[b]) b++;
+    p->step_hist[b]++;
+}
+#endif
+
 static bool job_step(void *ctx, uint32_t deadline_us) {
+#if AP_PROF_ON
+    uint32_t pc0 = ap_prof_now();
+    ap_prof.last_step = 0;
+#endif
     uint32_t dl = time_us_32() + AP_STEP_CAP_US;
     if ((int32_t)(deadline_us - dl) < 0) dl = deadline_us;
     const ApRecv *a = ctx;
@@ -111,6 +181,9 @@ static bool job_step(void *ctx, uint32_t deadline_us) {
     bool done = ap_recv_step(ctx, dl);
 #endif
     step_after(a, txl, flags, rq, done);
+#if AP_PROF_ON
+    prof_step(ap_prof_now() - pc0);
+#endif
     return done;
 }
 
@@ -196,6 +269,9 @@ static void lease_end(void) {
 }
 
 void airplay_init(RadioBoot *rb, NetTcp *t, NetMdns *m) {
+#if AP_PROF_ON
+    airplay_prof_clear();
+#endif
     s_rb = rb;
     s_tcp = t;
     s_mdns = m;

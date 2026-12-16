@@ -279,6 +279,10 @@ if (DSPI_RADIO)
             COMMENT "Generating the AirPlay key header"
             VERBATIM)
         target_sources(DSPi PRIVATE radio/ap_rsa.c radio/ap_sha1.c radio/ap_aes.c radio/ap_recv.c radio/ap_play.c radio/alac_dec.c airplay.c ${AIRPLAY_KEY_H})
+        # The M33 order-4 ALAC predictor, in RAM (tools/alac_test/m33_check.sh); RP2040 keeps the C pred4().
+        if (NOT PICO_PLATFORM STREQUAL "rp2040")
+            target_sources(DSPi PRIVATE radio/alac_dec_m33.S)
+        endif()
         target_include_directories(DSPi PRIVATE ${AIRPLAY_GEN_DIR})
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1 DSPI_MDNS_RAOP=1)
     else()
@@ -296,6 +300,32 @@ if (DSPI_RADIO)
     endif()
 else()
     message(STATUS "DSPI_RADIO is OFF: no AirPlay in this image, whatever DSPI_AIRPLAY says")
+endif()
+
+# DSPI_VBAN_PROBE (bench measurement): VBAN arrival statistics on UDP 6980, read through DIAG.VBAN_PROBE.
+# Discards the audio; nothing reaches the audio path. Builds without it are byte-identical.
+option(DSPI_VBAN_PROBE "Build the VBAN arrival probe (DIAG.VBAN_PROBE); needs DSPI_RADIO_BENCH" OFF)
+if (DSPI_VBAN_PROBE)
+    if (NOT DSPI_RADIO_BENCH)
+        message(FATAL_ERROR "DSPI_VBAN_PROBE needs DSPI_RADIO_BENCH")
+    endif()
+    target_sources(DSPi PRIVATE vban_probe.c)
+    target_compile_definitions(DSPi PRIVATE DSPI_VBAN_PROBE=1)
+    # Probe-only: never start the Bluetooth controller, to measure Wi-Fi with no coexistence partner.
+    option(DSPI_VBAN_PROBE_NO_BT "VBAN probe build with the Bluetooth controller never started" OFF)
+    if (DSPI_VBAN_PROBE_NO_BT)
+        target_compile_definitions(DSPi PRIVATE DSPI_VBAN_PROBE_NO_BT=1)
+    endif()
+endif()
+
+# DSPI_AMPDU_RX_OFF (bench A/B): boot the radio with A-MPDU receive off (iovar ampdu_rx 0).
+# Shipping decision open; see "A-MPDU receive off (bench option)" in current_architecture.md.
+option(DSPI_AMPDU_RX_OFF "Bench: boot the radio with A-MPDU receive off (ampdu_rx 0); needs DSPI_RADIO" OFF)
+if (DSPI_AMPDU_RX_OFF)
+    if (NOT DSPI_RADIO)
+        message(FATAL_ERROR "DSPI_AMPDU_RX_OFF needs DSPI_RADIO")
+    endif()
+    target_compile_definitions(DSPi PRIVATE DSPI_AMPDU_RX_OFF=1)
 endif()
 
 # DSPI_BT_PROF (bench instrumentation): core 0 time split of Bluetooth playback (radio/bt_prof.h),
@@ -317,6 +347,16 @@ if (DSPI_SBC_PROF)
         message(FATAL_ERROR "DSPI_SBC_PROF needs DSPI_RADIO_BENCH on RP2350")
     endif()
     target_compile_definitions(DSPi PRIVATE DSPI_SBC_PROF=1)
+endif()
+
+# DSPI_AP_PROF (bench instrumentation, RP2350): DWT cycle laps of the AirPlay job (radio/ap_prof.h),
+# read through DIAG.AP_PROF. Builds without it are byte-identical.
+option(DSPI_AP_PROF "Build the AirPlay job profiler (DIAG.AP_PROF); needs DSPI_AIRPLAY, RP2350" OFF)
+if (DSPI_AP_PROF)
+    if (NOT DSPI_AIRPLAY OR NOT DSPI_RADIO OR PICO_PLATFORM STREQUAL "rp2040")
+        message(FATAL_ERROR "DSPI_AP_PROF needs DSPI_AIRPLAY in an RP2350 radio build")
+    endif()
+    target_compile_definitions(DSPi PRIVATE DSPI_AP_PROF=1)
 endif()
 
 # DSPI_EQ_PROF (bench instrumentation, RP2350): DWT cycle totals around every

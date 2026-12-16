@@ -248,7 +248,7 @@ void bt_host_rename(BtHost *h) {
 bool RADIO_HOT_RAM(bt_host_tx_due)(const BtHost *h) {
     if ((h->aclq_len && h->acl_credits) || ((h->le_owed & BT_LE_OWED_ACL) && h->le_credits)) return true;
     if (h->waiting || !h->cmd_credits) return false;
-    return h->cmdq_len || h->state == BT_HOST_CONFIG || (h->state == BT_HOST_READY && h->scan != h->scan_set) ||
+    return h->cmdq_len || h->state == BT_HOST_CONFIG || (h->state == BT_HOST_READY && bt_host_scan_out(h) != h->scan_set) ||
            (h->le_owed & BT_LE_OWED_CMD);
 }
 
@@ -266,11 +266,11 @@ static uint16_t host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
             n = q_pop(h->cmdq, &h->cmdq_len, out, cap);
         } else if (h->state == BT_HOST_CONFIG && cap >= 3u + 248u) {
             n = script_cmd(h, out);
-        } else if (h->state == BT_HOST_READY && h->scan != h->scan_set && cap >= 4u) {
+        } else if (h->state == BT_HOST_READY && bt_host_scan_out(h) != h->scan_set && cap >= 4u) {
             wr16(out, OP_SCAN_ENABLE);
             out[2] = 1;
-            out[3] = h->scan;
-            h->scan_set = h->scan;
+            out[3] = bt_host_scan_out(h);
+            h->scan_set = out[3];
             n = 4;
         } else if (h->le_owed & BT_LE_OWED_CMD) {
             n = bt_le_cmd(h, out, cap);
@@ -725,7 +725,11 @@ void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_le
 // Connectable again (reachable, or the setting) starts a round; no longer connectable ends one.
 void bt_host_set_scan(BtHost *h, uint8_t scan) {
     uint8_t was = h->scan;
+#ifdef WL_SHARE_WIFI_STREAMS
+    h->scan = (uint8_t)((was & BT_SCAN_HELD) | (scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE)));
+#else
     h->scan = scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE);
+#endif
     if (!(h->scan & BT_SCAN_PAGE)) round_stop(h);
     else if (!(was & BT_SCAN_PAGE)) round_start(h);
 }

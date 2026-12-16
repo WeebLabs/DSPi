@@ -7,6 +7,9 @@
 #include "radio_ram.h"
 
 #include <string.h>
+#ifdef DSPI_VBAN_PROBE
+#include "vban_probe.h"
+#endif
 
 #define WRAP_ARM          0x18103000u
 #define WRAP_SRAM         0x18104000u
@@ -233,6 +236,10 @@ static const IoOp k_io[] = {
     // apsta before country: once country is set the radio answers apsta with -5 (NOTDOWN).
     { RADIO_STEP_TUNE,       IO_SETVAR,        4, 0,              "bus:txglom", k_u32_0 },
     { RADIO_STEP_TUNE,       IO_SETVAR,        4, 0,              "apsta", k_u32_1 },
+#ifdef DSPI_AMPDU_RX_OFF
+    // Bench A/B only. Like apsta, refused with -5 (NOTDOWN) once the country is set (seen on hardware).
+    { RADIO_STEP_TUNE,       IO_SETVAR,        4, 0,              "ampdu_rx", k_u32_0 },
+#endif
     { RADIO_STEP_COUNTRY,    IO_COUNTRY,      12, 0,              "country", NULL },
     { RADIO_STEP_COUNTRY,    IO_WAIT_MS,       0, 100,            NULL, NULL },
     { RADIO_STEP_COUNTRY,    IO_GET_COUNTRY,  12, 0,              "country", NULL },
@@ -284,7 +291,9 @@ static void go_up(RadioBoot *rb, uint32_t now) {
     if (ms > rb->boot_ms_worst) rb->boot_ms_worst = ms;
     if (rb->ups == 1 || ms < rb->boot_ms_best) rb->boot_ms_best = ms;
     rb->up_since_us = now;
+#if !(defined(DSPI_VBAN_PROBE) && defined(DSPI_VBAN_PROBE_NO_BT))
     bt_ctl_start(&rb->bt, now);
+#endif
 }
 
 static int ioctl_unit(RadioBoot *rb, uint32_t now) {
@@ -682,6 +691,9 @@ static const RadioBlobs k_no_blobs;
 
 static void on_event(void *ctx, const RadioEvent *ev) {
     RadioBoot *rb = ctx;
+#ifdef DSPI_VBAN_PROBE
+    vban_probe_event(ev);
+#endif
     wifi_join_event(&rb->wifi, ev);
     wifi_scan_event(&rb->scan, ev, now_us(rb));
 }

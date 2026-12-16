@@ -159,6 +159,9 @@ static void check_sequence(uint32_t clm_len) {
         { 262, false, "clmload_status", 4, NULL },
         { 263, true, "bus:txglom", 4, v0 },
         { 263, true, "apsta", 4, v1 },
+#ifdef DSPI_AMPDU_RX_OFF
+        { 263, true, "ampdu_rx", 4, v0 },
+#endif
         { 263, true, "country", 12, vcountry },
         { 262, false, "country", 12, NULL },
         { 64, true, "", 4, v0 },

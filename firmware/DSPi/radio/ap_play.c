@@ -3,6 +3,7 @@
  * gap, a late packet or a resync is arithmetic on two times; frames behind rts are never staged.
  */
 #include "ap_play.h"
+#include "ap_prof.h"
 #include "play_pi.h"
 
 #include <stddef.h>
@@ -138,6 +139,7 @@ bool ap_play_unit(ApPlay *p, ApRecv *a) {
     switch (p->phase) {
     case PH_DEC: {
         p->kind = AP_UK_DEC;
+        AP_PROF_BUCKET(p->dec.phase == 0u ? AP_PROF_RICE : AP_PROF_PRED);   // 0: alac_dec.c P_RICE
         int r = alac_dec_step(&p->dec);
         if (r < 0) {
             p->st.bad++;
@@ -157,6 +159,7 @@ bool ap_play_unit(ApPlay *p, ApRecv *a) {
         return out_unit(p);
     case PH_BEGIN:
         p->kind = AP_UK_DEC;
+        AP_PROF_BUCKET(AP_PROF_BEGIN);
         if (!p->cfg_ok || alac_dec_begin(&p->dec, p->pkt, p->pkt_n) != 0) {
             p->st.bad++;
             conceal(p, p->pts + flen);

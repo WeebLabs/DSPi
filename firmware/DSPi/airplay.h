@@ -56,5 +56,10 @@ struct CsStream;
 void airplay_stream_facts(struct CsStream *o);
 // The RSA key, shared with the bench so the key tables are linked once.
 const ApRsaKey *airplay_key(void);
+#ifdef DSPI_AP_PROF
+// DIAG.AP_PROF (radio/ap_prof.h): page idx into out (64 B); false for an unknown page. Clear restarts.
+bool airplay_prof_read(uint8_t *out, uint16_t idx);
+void airplay_prof_clear(void);
+#endif
 
 #endif // AIRPLAY_H
