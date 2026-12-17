@@ -13,7 +13,7 @@
 
 // Wi-Fi audio stream sources built in: each new one ORs its build flag in here and a term into the
 // wl_share_hold_pass() call in bt_audio.c. Without one the scan pause compiles out.
-#if defined(DSPI_RADIO_AIRPLAY)
+#if defined(DSPI_RADIO_AIRPLAY) || defined(DSPI_RADIO_VBAN)
 #define WL_SHARE_WIFI_STREAMS 1
 #endif
 

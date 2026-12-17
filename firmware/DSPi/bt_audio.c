@@ -33,6 +33,9 @@
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 #endif
+#if defined(DSPI_RADIO_VBAN)
+#include "vban.h"
+#endif
 #ifdef DSPI_BT_PROF
 #include "hardware/clocks.h"
 #endif
@@ -228,9 +231,11 @@ volatile uint16_t bt_audio_cpu_q8;
 
 static BtSel *sel_mem(void) { return (BtSel *)(void *)&input_capture_arena; }
 
-// An AirPlay stream refuses AVDTP Start (BT_AF_AIRPLAY_PLAYING); idle, the two run side by side.
+// A Wi-Fi stream (AirPlay or VBAN) refuses AVDTP Start (BT_AF_AIRPLAY_PLAYING); idle, they run side by side.
 static inline bool airplay_plays(void) {
-#if defined(DSPI_RADIO_AIRPLAY)
+#if defined(DSPI_RADIO_VBAN)
+    return airplay_playing() || vban_playing();
+#elif defined(DSPI_RADIO_AIRPLAY)
     return airplay_playing();
 #else
     return false;
@@ -327,7 +332,9 @@ static void name_fn(char out[32]) { device_name_get(out); }
 // Asked by bt_avdtp.c at each AVDTP Start, never per pass. AirPlay counts from its auto switch's request.
 static bool start_ok(void *ctx) {
     (void)ctx;
-#if defined(DSPI_RADIO_AIRPLAY)
+#if defined(DSPI_RADIO_VBAN)
+    return wl_share_bt_start_ok(airplay_started() || vban_started());
+#elif defined(DSPI_RADIO_AIRPLAY)
     return wl_share_bt_start_ok(airplay_started());
 #else
     return wl_share_bt_start_ok(false);
@@ -788,6 +795,9 @@ static void auto_switch(const BtHost *h) {
 #ifdef DSPI_AIRPLAY_INPUT
     from = wl_share_auto_from(active, INPUT_SOURCE_AIRPLAY, airplay_auto_ret());
 #endif
+#ifdef DSPI_VBAN_INPUT
+    from = wl_share_auto_from(from, INPUT_SOURCE_VBAN, vban_auto_ret());
+#endif
     if (!input_source_request(INPUT_SOURCE_BLUETOOTH, INPUT_REQ_BT_AUTO)) return;
     s_ret = bt_auto_arm(s_ret, from, INPUT_SOURCE_BLUETOOTH);
     if (active != INPUT_SOURCE_BLUETOOTH) s_note.moved |= BT_NOTE_M_AUTO;
@@ -1075,7 +1085,11 @@ void bt_audio_poll(bool busy) {
     (void)busy;
 #ifdef WL_SHARE_WIFI_STREAMS
     // A new Wi-Fi source ORs its own terms in here. A stream's start waits for this full pass.
+#if defined(DSPI_RADIO_VBAN)
+    wl_share_hold_pass(&s_wifi, airplay_plays(), airplay_sel() || vban_sel(), time_us_32());
+#else
     wl_share_hold_pass(&s_wifi, airplay_plays(), airplay_sel(), time_us_32());
+#endif
 #endif
     if (!lease_wanted()) {
         bt_note();   // the lease ended with the sink: one event says the phone is gone

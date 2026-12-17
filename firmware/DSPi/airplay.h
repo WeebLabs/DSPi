@@ -46,7 +46,7 @@ void airplay_select(void);
 void airplay_deselect(void);
 bool airplay_sel(void);              // selected: AirPlay holds the arena
 bool airplay_locked(void);           // a session records and its stream started (or plays on after a FLUSH)
-extern volatile bool airplay_live;   // the same, for RAM callers
+extern volatile bool wifi_input_live;   // the Wi-Fi input (AirPlay or VBAN) is locked, for RAM callers
 uint32_t airplay_rate(void);         // 44100 while locked, else 0
 void airplay_deliver(void);          // a delivery point: pulls up to slot 0's target, kicks the decoder
 void airplay_seed_servo(void);       // at lock, outputs stopped
@@ -57,6 +57,7 @@ void airplay_servo(void);            // each pass while playing
 void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]);
 // Jitter ring and stream statistics (RADIO.AIRPLAY_STREAM): which 0 this session, 1 every session.
 void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which);
+uint16_t airplay_latency_ms(void);   // AIRPLAY_STREAM's set latency, else AP_LAT_DEFAULT_MS (VBAN uses it too)
 // Zeroes the AirPlay counters; with set_latency, ms (0 the default) applies from the next stream.
 void airplay_stream_clear(bool set_latency, uint16_t ms);
 // Stream page reads (control surfaces): control_surfaces_text.h CS_STREAM_*, codec, bit/s, rate. Main loop only.

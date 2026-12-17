@@ -20,9 +20,9 @@
 // Fixed flash geometry: one spare entry beyond today's sources.
 #define INPUT_SOURCE_NAME_SLOTS  8
 
-// AirPlay (8) has no entry until the table grows (wifi_bluetooth/implementation_plan.md D3): unnameable.
+// AirPlay (8) and VBAN (9) have no entry until the table grows (wifi_bluetooth/implementation_plan.md D3): unnameable.
 _Static_assert(INPUT_SOURCE_BLUETOOTH < INPUT_SOURCE_NAME_SLOTS,
-               "input source name table must cover every source but AirPlay");
+               "input source name table must cover every source but the Wi-Fi ones");
 _Static_assert(NOTIFY_INPUT_SOURCE_NAME_LEN == INPUT_SOURCE_NAME_LEN &&
                DEVICE_NAME_LEN == INPUT_SOURCE_NAME_LEN,
                "the notify events carry a whole name entry");

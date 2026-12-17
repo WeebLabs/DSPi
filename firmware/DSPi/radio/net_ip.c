@@ -214,7 +214,11 @@ static bool RADIO_UDP_RAM(udp_rx)(NetIf *n, RadioSvc *s, uint8_t *eth, uint16_t 
     }
     if (cut) {
         n->st.oversize++;
+#ifdef DSPI_RADIO_VBAN
+        return net_udp_cut(n, u);   // flash: VBAN's auto switch reads the header
+#else
         return false;
+#endif
     }
     if (!n->on_udp || !n->ip) return false;
     NetUdpRx r = { src, dst, net_be16(u), net_be16(u + 2), eth + 6, u + NET_UDP_HDR,

@@ -113,6 +113,9 @@ void input_source_queue(uint8_t src, uint8_t by) {
 #ifdef DSPI_AIRPLAY_INPUT
         airplay_input_chosen();
 #endif
+#ifdef DSPI_VBAN_INPUT
+        vban_input_chosen();
+#endif
     }
 #else
     (void)by;

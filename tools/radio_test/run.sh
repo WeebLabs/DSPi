@@ -27,7 +27,7 @@ CRYPTO=("$RADIO/ap_rsa.c" "$RADIO/ap_sha1.c" "$RADIO/ap_aes.c")
 KEY="${DSPI_AIRPLAY_KEY:-$RADIO/airplay_key.pem}"
 
 echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
-for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_door.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c"; do
+for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_door.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c" "$RADIO/vban_recv.c"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
@@ -168,6 +168,10 @@ echo "== ap_recv_test (AirPlay RTSP, RTP and the jitter ring over net_tcp.c; fuz
 python3 -I "$HERE/ap_recv_vectors.py" "$KEY" "$WORK/ap_recv_vectors.h" "$WORK"
 cc "${CFLAGS[@]}" -I"$WORK" -o "$WORK/ap_recv_test" "$HERE/ap_recv_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c" "$RADIO/ap_door.c"
 "$WORK/ap_recv_test" 3000 || status=1
+
+echo "== vban_recv_test (VBAN receiver: headers, sender lock, reorder, loss fade, holdoff, two-span ring, resync, start-up depth, stream end, clock, read-out reference)"
+cc "${CFLAGS[@]}" -o "$WORK/vban_recv_test" "$HERE/vban_recv_test.c" "$RADIO/vban_recv.c" -lm
+"$WORK/vban_recv_test" || status=1
 
 BLOBS=""
 for d in "$ROOT/build-rp2040-radio/DSPi/radio_blobs" "$ROOT/build-rp2350-radio/DSPi/radio_blobs"; do

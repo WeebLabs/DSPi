@@ -12,6 +12,8 @@
 #include "vendor/vc_ctrl.h"
 
 void ctrl_radio_init(RadioBoot *rb);
+// The control port's datagram hook, which ctrl_radio_init() installs (hooks in front of it call it).
+bool ctrl_radio_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u);
 // From the stored record (NULL: defaults, control off). Called at boot and after every write.
 void ctrl_radio_config(const RadioStoreRec *r);
 // The holder, any owed control-taken notice, telemetry and the saved SET are dropped. why: CW_TE_TOKEN or CW_TE_RESTART.

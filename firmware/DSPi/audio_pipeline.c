@@ -1897,7 +1897,7 @@ void RADIO_LOOP_RAM(siggen_pump)(void) {
     streaming = streaming || (active_input_source == INPUT_SOURCE_BLUETOOTH && bt_audio_live);
 #endif
 #ifdef DSPI_AIRPLAY_INPUT
-    streaming = streaming || (active_input_source == INPUT_SOURCE_AIRPLAY && airplay_live);
+    streaming = streaming || (INPUT_SOURCE_IS_WIFI(active_input_source) && wifi_input_live);
 #endif
     if (streaming) return;
 

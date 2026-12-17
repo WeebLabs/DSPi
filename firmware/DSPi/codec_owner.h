@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 // AC-3 and DTS match CODEC_AC3 and CODEC_DTS (static-asserted where both are visible).
-// AIRPLAY: the block is lent to the AirPlay jitter ring while AirPlay is the input.
+// AIRPLAY: the block is lent to the Wi-Fi input's ring (AirPlay's or VBAN's) while one is the input.
 enum { CODEC_OWNER_NONE = 0, CODEC_OWNER_AC3 = 1, CODEC_OWNER_DTS = 2, CODEC_OWNER_AAC = 3, CODEC_OWNER_AIRPLAY = 4 };
 
 // AC-3 and DTS pass the union between them inside the S/PDIF codec stream. AAC and AirPlay take it

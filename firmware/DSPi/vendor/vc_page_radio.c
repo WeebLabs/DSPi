@@ -12,6 +12,10 @@
 #include "airplay.h"
 _Static_assert(AIRPLAY_STATUS_LEN == 156u, "RADIO.AIRPLAY_STATUS length");
 #endif
+#if defined(DSPI_RADIO_VBAN)
+#include "vban.h"
+_Static_assert(VBAN_STATUS_LEN == 134u && VBAN_NAME_LEN == 34u, "RADIO.VBAN_STATUS and VBAN_NAME lengths");
+#endif
 #include "hardware/timer.h"
 
 // No radio fitted (wireless_probe()): every SET refuses before it reaches state wireless_init() never
@@ -465,6 +469,13 @@ static VcResult radio_wl_sources_get(VcCtx *c) {
 #endif
     wl_row(c, WL_SRC_AIRPLAY, eff, (uint8_t)(on | au), caps, radio ? airplay_wl_live() : 0u);
 #endif
+#if defined(DSPI_RADIO_VBAN)
+    uint16_t qv = wireless_vban_pending();
+    uint8_t von = r && r->vban ? WL_F_ON : 0u, vau = r && (r->wl_auto & RADIO_WL_AUTO_VBAN) ? WL_F_AUTO : 0u;
+    uint8_t veff = qv ? (uint8_t)(((qv & 1u) ? WL_F_ON : 0u) | ((qv & 2u) ? WL_F_AUTO : 0u)) : (uint8_t)(von | vau);
+    if (qv) queued |= 1u << WL_SRC_VBAN;
+    wl_row(c, WL_SRC_VBAN, veff, (uint8_t)(von | vau), WL_C_BUILT | WL_C_AUTO | WL_C_INPUT, radio ? vban_wl_live() : 0u);
+#endif
     vc_out_u8(c, 3, queued);
     return VC_OK;
 }
@@ -482,8 +493,47 @@ static VcResult radio_wl_sources_set(VcCtx *c) {
         return e != VC_OK ? e : (VcResult)wireless_ap_auto_set((v & WL_F_AUTO) != 0);
     }
 #endif
-    return VC_ERR_UNSUPPORTED;   // not built in this image (VBAN never yet)
+#if defined(DSPI_RADIO_VBAN)
+    if (src == WL_SRC_VBAN) {
+        if (v & (uint8_t)~(WL_F_ON | WL_F_AUTO)) return VC_ERR_VALUE;
+        if (!(v & WL_F_ON) && (active_input_source == INPUT_SOURCE_VBAN ||
+                               (input_source_change_pending && pending_input_source == INPUT_SOURCE_VBAN)))
+            return VC_ERR_STATE;
+        return (VcResult)wireless_vban_set((v & WL_F_ON) != 0, (v & WL_F_AUTO) != 0);
+    }
+#endif
+    return VC_ERR_UNSUPPORTED;   // not built in this image
 }
+
+#if defined(DSPI_RADIO_VBAN)
+static VcResult radio_vban_status_get(VcCtx *c) {
+    if (!wireless_present()) return VC_OK;   // vban_init() never ran
+    vban_status(c->out);
+    return VC_OK;
+}
+
+static VcResult radio_vban_status_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    if (c->in[0] != 1u) return VC_ERR_VALUE;
+    vban_status_clear();
+    return VC_OK;
+}
+
+static VcResult radio_vban_name_get(VcCtx *c) {
+    const RadioStoreRec *r = wireless_store();
+    const uint8_t *q = wireless_vban_name_pending();
+    vc_out_u8(c, 0, q ? 1u : 0u);
+    if (r) memcpy(c->out + 18, r->vban_name, 16);
+    if (q) memcpy(c->out + 2, q, 16);
+    else if (r) memcpy(c->out + 2, r->vban_name, 16);
+    return VC_OK;
+}
+
+static VcResult radio_vban_name_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    return (VcResult)wireless_vban_name_set(c->in, c->in_len);
+}
+#endif
 
 static VcResult radio_bt_remote_get(VcCtx *c) {
     if (!wireless_present()) return VC_OK;

@@ -38,7 +38,8 @@ RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
 RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D44, 0x0D45
 RADIO_WL_SOURCES = 0x0D49   # the Bluetooth and AirPlay settings since BT_CONFIG and AIRPLAY_CONFIG retired
-WL_BT, WL_AIRPLAY = 0, 1   # RADIO.WL_SOURCES row indices
+WL_BT, WL_AIRPLAY, WL_VBAN = 0, 1, 2   # RADIO.WL_SOURCES row indices
+RADIO_VBAN_STATUS, RADIO_VBAN_NAME = 0x0D4A, 0x0D4B
 RADIO_BT_AUDIO_STATUS, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D56, 0x0D57   # 0x0D55 retired
 RADIO_BT_AAC_STATUS, RADIO_BT_AAC_CONFIG = 0x0D58, 0x0D59   # DSPI_BT_AAC builds only
 RADIO_CTRL_CONFIG = 0x0D40
@@ -269,7 +270,7 @@ def fmt_input_sources(dev):
         valid, sel = struct.unpack("<HH", bytes(dev.pget(INPUT_SOURCES, length=4)))
     except PagedStall:
         return None
-    return f"inputs     valid {valid:#06x}, selectable {sel:#06x} (bluetooth {'yes' if sel & 0x80 else 'no'}, airplay {'yes' if sel & 0x100 else 'no'})"
+    return f"inputs     valid {valid:#06x}, selectable {sel:#06x} (bluetooth {'yes' if sel & 0x80 else 'no'}, airplay {'yes' if sel & 0x100 else 'no'}, vban {'yes' if sel & 0x200 else 'no'})"
 
 
 def cmd_status(dev, bt=False):
@@ -1302,6 +1303,64 @@ def cmd_bt_inject(dev, spec):
     return 0
 
 
+VB_FLAGS = [(1, "on"), (2, "auto"), (4, "input"), (8, "locked"), (16, "stream"), (32, "holdoff"), (64, "buffer-lent"),
+            (128, "codec-lent")]
+VB_COUNTERS = "packets bytes lost late reordered duplicates foreign refused bad past_ring".split()
+
+
+def get_vban(dev):
+    """RADIO.VBAN_STATUS and RADIO.VBAN_NAME as a dict (layouts: firmware/DSPi/vendor/pages/radio.def)."""
+    r = bytes(dev.pget(RADIO_VBAN_STATUS, length=134))
+    n = bytes(dev.pget(RADIO_VBAN_NAME, length=34))
+    s = lambda b: b.split(b"\0")[0].decode("latin-1")
+    d = {"flags": r[0], "state": r[1], "ch": r[2], "fmt": r[3], "peer": ".".join(str(b) for b in r[4:8]),
+         "name": s(r[12:28]), "name_queued": n[0] & 1, "want": s(n[2:18]), "stored_name": s(n[18:34]),
+         "auto_flags": r[132], "ret": r[133]}
+    d["port"], d["spp"] = struct.unpack_from("<HH", r, 8)
+    d["rate"], d["lat_ms"], d["most_ms"], d["ring"], d["fill"] = struct.unpack_from("<IHHII", r, 28)
+    d.update(zip(VB_COUNTERS, struct.unpack_from("<10I", r, 44)))
+    d["max_gap"] = struct.unpack_from("<I", r, 84)[0]
+    d["hist"] = list(struct.unpack_from("<6H", r, 88))
+    d["underruns"], d["silent"], d["resyncs"], d["skips"], ppm, d["err_us"] = struct.unpack_from("<4Iii", r, 100)
+    d["ppm"] = ppm / 100
+    d["windows"], d["streams"], d["since_ms"] = struct.unpack_from("<HHI", r, 124)
+    return d
+
+
+def fmt_vban(d, row):
+    live = " ".join(n for b, n in VB_FLAGS if d["flags"] & b) or "off"
+    eff, stored = row[:2]
+    lines = [f"vban       stored {'on' if stored & 1 else 'off'}, auto switch {'on' if stored & 8 else 'off'}; "
+             f"stream name '{d['want']}'{' (write queued)' if d['name_queued'] else ''}; live: {live}; "
+             f"auto: {'return armed' if d['auto_flags'] & 1 else 'no return'}"
+             f"{', switch requested' if d['auto_flags'] & 2 else ''}"]
+    if not d["flags"] & 4:
+        return "\n".join(lines + ["           not the input: nothing more to show"])
+    since = "never" if d["since_ms"] == 0xFFFFFFFF else f"{d['since_ms']} ms ago"
+    lines += [f"stream     '{d['name']}' from {d['peer']}:{d['port']}, {d['rate']} Hz, {d['ch']} ch, {d['spp']} samples "
+              f"a packet; playout {name_of(AP_PL_STATES, d['state'])}, latency {d['lat_ms']} ms (most {d['most_ms']}), "
+              f"fill {d['fill']} of {d['ring']} frames; last packet {since}",
+              "packets    " + ", ".join(f"{d[k]} {k.replace('_', ' ')}" for k in VB_COUNTERS),
+              f"gaps       longest {d['max_gap']} us; <10/<20/<50/<100/<200/more ms: {'/'.join(map(str, d['hist']))}",
+              f"playout    {d['underruns']} underruns, {d['silent']} silent frames, {d['resyncs']} resyncs, "
+              f"{d['skips']} frames skipped, {d['streams']} streams",
+              f"clock      trim {d['ppm']:+.2f} ppm, depth error {d['err_us']:+d} us, {d['windows']} windows"]
+    return "\n".join(lines)
+
+
+def cmd_vban(dev, setting, clear=False, name=None):
+    if setting is not None:
+        eff = get_wl_sources(dev)["rows"][WL_VBAN][0]
+        bits = {"on": eff | 1, "off": eff & ~1, "auto": eff | 8, "manual": eff & ~8}[setting]
+        set_wl_source(dev, WL_VBAN, bits)
+    if name is not None:
+        dev.pset(RADIO_VBAN_NAME, name.encode("latin-1")[:16] or b"\0")
+    if clear:
+        dev.pset(RADIO_VBAN_STATUS, bytes([1]))
+    print(fmt_vban(get_vban(dev), get_wl_sources(dev)["rows"][WL_VBAN]))
+    return 0
+
+
 def cmd_airplay(dev, setting, clear=False, latency=None):
     if setting is not None:
         eff = get_wl_sources(dev)["rows"][WL_AIRPLAY][0]
@@ -1783,6 +1842,11 @@ def main(argv=None):
                     help="rename the unit to a dummy over USB, read back each radio name, restore the name")
     ap.add_argument("--airplay", nargs="?", const="", choices=["", "on", "off", "auto", "manual"],
                     help="AirPlay receiver status; on or off stores the enable first, auto or manual its auto switch")
+    ap.add_argument("--vban", nargs="?", const="", choices=["", "on", "off", "auto", "manual"],
+                    help="VBAN input status (RP2350 AirPlay images); on or off stores the enable first, auto or manual "
+                         "its auto switch; --clear clears its counters")
+    ap.add_argument("--vban-name", metavar="NAME",
+                    help="with --vban: store the stream name its auto switch takes (empty: none)")
     ap.add_argument("--bt-audio", nargs="?", const="", choices=["", "on", "off", "hidden", "auto", "manual"],
                     help="Bluetooth audio sink status; on (discoverable, connectable), hidden (connectable only) "
                          "or off stores the setting first; auto lets a phone reach the unit whatever the input and "
@@ -1839,6 +1903,8 @@ def main(argv=None):
             return cmd_usb(dev)
         if a.airplay is not None:
             return cmd_airplay(dev, a.airplay or None, a.clear, a.latency)
+        if a.vban is not None:
+            return cmd_vban(dev, a.vban or None, a.clear, a.vban_name)
         if a.bt_audio is not None:
             return cmd_bt_audio(dev, a.bt_audio or None)
         if a.bt_aac is not None:

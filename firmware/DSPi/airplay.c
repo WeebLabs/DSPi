@@ -46,7 +46,17 @@ typedef struct {
 // Arena: the lease, then the ring, whose base and size are set when the lease is taken. On RP2350 the
 // playout has its own .bss block and the ring runs on into codec_dec ("AirPlay ring loan", current_architecture.md).
 #if PICO_RP2350
+// AirPlay's playout, or VBAN's state while VBAN is the input (only the input's holder touches it).
+#ifdef DSPI_RADIO_VBAN
+#include "vban.h"
+static union { ApPlay ap; VbanBlock vb; } s_play;
+_Static_assert(sizeof(VbanBlock) <= sizeof(ApPlay), "VBAN's block takes no RAM beyond AirPlay's playout");
+VbanBlock *vban_block(void) { return &s_play.vb; }
+#define AP_PLAY_BLOCK (&s_play.ap)
+#else
 static ApPlay s_play;
+#define AP_PLAY_BLOCK (&s_play)
+#endif
 #define AP_PLAY_OFF 0xFFFFu   // not in the arena
 #define AP_U_OFF    ((sizeof(ApLease) + 7u) & ~(size_t)7u)
 #else
@@ -86,11 +96,11 @@ static char       s_name[32];     // the instance name mDNS advertises, until it
 static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the ring's default
 static uint32_t   s_skip_seen;    // slot 0's skipped frames after the last write
 static uint8_t   *s_lent;         // codec_dec, held from select to deselect; NULL: the arena-only ring
-volatile bool     airplay_live;
+volatile bool     wifi_input_live;
 
 static ApLease *lease(void) { return (ApLease *)(void *)&input_capture_arena; }
 #if PICO_RP2350
-static ApPlay *play(void) { return &s_play; }
+static ApPlay *play(void) { return AP_PLAY_BLOCK; }
 #else
 static ApPlay *play(void) { return (ApPlay *)(void *)((uint8_t *)&input_capture_arena + AP_PLAY_OFF); }
 #endif
@@ -270,9 +280,16 @@ static void door_decide(NetTcp *t) {
         s_door.st = AP_DOOR_SHUT;
         return;
     }
-    uint8_t v = wl_share_ap_auto(s_enabled, s_auto, airplay_selectable(), bt_audio_streaming(), input_source_change_pending,
-                                 pending_input_source == INPUT_SOURCE_AIRPLAY);
+#ifdef DSPI_RADIO_VBAN
+    bool other = bt_audio_streaming() || vban_playing();   // VBAN's stream counts as Bluetooth's does
+    uint8_t from = wl_share_auto_from(wl_share_auto_from(active_input_source, INPUT_SOURCE_BLUETOOTH, bt_audio_auto_ret()),
+                                      INPUT_SOURCE_VBAN, vban_auto_ret());
+#else
+    bool other = bt_audio_streaming();
     uint8_t from = wl_share_auto_from(active_input_source, INPUT_SOURCE_BLUETOOTH, bt_audio_auto_ret());
+#endif
+    uint8_t v = wl_share_ap_auto(s_enabled, s_auto, airplay_selectable(), other, input_source_change_pending,
+                                 pending_input_source == INPUT_SOURCE_AIRPLAY);
     if (v == WL_AP_TAKE && !input_source_request(INPUT_SOURCE_AIRPLAY, INPUT_REQ_AP_AUTO)) v = WL_AP_REFUSE;
     if (v == WL_AP_REFUSE) {
         door_refuse(t);
@@ -405,7 +422,7 @@ static void lease_end(void) {
     n->on_big_udp = l->prev_big;
     n->big_ctx = l->prev_big_ctx;
     s_ap = NULL;
-    airplay_live = false;
+    wifi_input_live = false;
     wireless_wake();   // the stopped listener owes its connection an RST; the doorman and mDNS follow
 }
 
@@ -442,6 +459,9 @@ AP_HOT_FLASH(44) void airplay_poll(void) {
 bool airplay_playing(void) { return s_ap && ap_recv_playing(s_ap); }
 bool airplay_started(void) { return s_claim || airplay_playing(); }
 uint8_t airplay_auto_ret(void) { return s_ret; }
+#ifdef DSPI_RADIO_VBAN
+uint16_t airplay_latency_ms(void) { return s_latency_ms ? s_latency_ms : (uint16_t)AP_LAT_DEFAULT_MS; }
+#endif
 void airplay_input_chosen(void) { s_ret = WL_AUTO_NONE; }
 
 uint8_t airplay_wl_live(void) {
@@ -494,7 +514,7 @@ void airplay_deselect(void) {
     if (!s_sel) return;
     s_sel = false;
     if (s_ap) lease_end();
-    airplay_live = false;
+    wifi_input_live = false;
 #if AP_LOAN
     codec_dec_release(CODEC_OWNER_AIRPLAY);
 #endif
@@ -506,11 +526,11 @@ void airplay_deselect(void) {
 bool airplay_sel(void) { return s_sel; }
 
 bool airplay_locked(void) {
-    airplay_live = s_ap && ap_play_locked(play(), s_ap);
-    return airplay_live;
+    wifi_input_live = s_ap && ap_play_locked(play(), s_ap);
+    return wifi_input_live;
 }
 
-uint32_t airplay_rate(void) { return airplay_live ? 44100u : 0u; }
+uint32_t airplay_rate(void) { return wifi_input_live ? 44100u : 0u; }
 
 void airplay_prefill_begin(void) {
     if (s_ap) ap_play_hold(play());
@@ -564,12 +584,12 @@ AP_HOT_FLASH(40) void airplay_deliver(void) {
 static float play_hz(void) { return 44100.0f * (1.0f + play()->ppm * 1e-6f); }
 
 void airplay_seed_servo(void) {
-    if (airplay_live) input_servo_seed(play_hz(), 44100u);
+    if (wifi_input_live) input_servo_seed(play_hz(), 44100u);
 }
 
 AP_HOT_FLASH(43) void airplay_servo(void) {
     static uint32_t last_us;
-    if (!s_ap || !airplay_live || audio_state.freq != 44100u) return;
+    if (!s_ap || !wifi_input_live || audio_state.freq != 44100u) return;
     ap_play_tick(play(), time_us_32());
     if (input_servo_tick_due(&last_us)) input_servo_apply(play_hz(), -1);
 }
@@ -635,7 +655,7 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     out[0] = f;
     put16(out + 84, (uint16_t)sizeof(InputCaptureArena));
     put16(out + 86, AP_LENT_BYTES(s_lent));
-    out[92] = (uint8_t)((s_sel ? 1u : 0u) | (airplay_live ? 2u : 0u) | (a && a->st.playing ? 4u : 0u) |
+    out[92] = (uint8_t)((s_sel ? 1u : 0u) | (s_sel && wifi_input_live ? 2u : 0u) | (a && a->st.playing ? 4u : 0u) |
                         (a && a->alac_ok ? 8u : 0u) | (airplay_selectable() ? 16u : 0u) |
                         (a && a->st.playing && a->st.hold ? 32u : 0u));
     put16(out + 140, (uint16_t)AP_STG_N);

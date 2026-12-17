@@ -233,13 +233,11 @@ static const uint8_t k_gpioout[8] = { 3, 0, 0, 0, 3, 0, 0, 0 };   // GPIO 1 SMPS
 static const IoOp k_io[] = {
     { RADIO_STEP_CLM,        IO_CLM,           0, 0,              NULL, NULL },
     { RADIO_STEP_CLM_STATUS, IO_GET_ZERO,      4, 0,              "clmload_status", NULL },
-    // apsta before country: once country is set the radio answers apsta with -5 (NOTDOWN).
+    // apsta and ampdu_rx before country: once country is set the radio answers both with -5 (NOTDOWN).
+    // ampdu_rx 0: current_architecture.md "A-MPDU receive off".
     { RADIO_STEP_TUNE,       IO_SETVAR,        4, 0,              "bus:txglom", k_u32_0 },
     { RADIO_STEP_TUNE,       IO_SETVAR,        4, 0,              "apsta", k_u32_1 },
-#ifdef DSPI_AMPDU_RX_OFF
-    // Bench A/B only. Like apsta, refused with -5 (NOTDOWN) once the country is set (seen on hardware).
     { RADIO_STEP_TUNE,       IO_SETVAR,        4, 0,              "ampdu_rx", k_u32_0 },
-#endif
     { RADIO_STEP_COUNTRY,    IO_COUNTRY,      12, 0,              "country", NULL },
     { RADIO_STEP_COUNTRY,    IO_WAIT_MS,       0, 100,            NULL, NULL },
     { RADIO_STEP_COUNTRY,    IO_GET_COUNTRY,  12, 0,              "country", NULL },

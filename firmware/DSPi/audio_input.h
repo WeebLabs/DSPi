@@ -23,6 +23,7 @@ typedef enum {
     INPUT_SOURCE_SPDIF4 = 6,   // Optional SPDIF input 4 (disabled until enabled by host)
     INPUT_SOURCE_BLUETOOTH = 7,   // A2DP sink (DSPI_RADIO builds only; bt_audio.c)
     INPUT_SOURCE_AIRPLAY = 8,     // AirPlay 1 receiver (DSPI_AIRPLAY_INPUT builds only; airplay.c)
+    INPUT_SOURCE_VBAN = 9,        // VBAN receiver (DSPI_VBAN_INPUT builds only; vban.c)
 } InputSource;
 
 #define INPUT_SOURCE_MAX    INPUT_SOURCE_SPDIF4   // Highest wired input; S/PDIF index arithmetic ends here
@@ -31,9 +32,19 @@ typedef enum {
 // AirPlay is an input on RP2350 radio images built with it; RP2040's arena leaves too small a ring.
 #if defined(DSPI_RADIO_AIRPLAY) && PICO_RP2350
 #define DSPI_AIRPLAY_INPUT 1
-#define INPUT_SOURCE_LAST   INPUT_SOURCE_AIRPLAY
 bool airplay_selectable(void);
 void airplay_input_chosen(void);   // as bt_audio_input_chosen(), for AirPlay's auto switch
+#if defined(DSPI_RADIO_VBAN)
+// VBAN takes over AirPlay's memory as the input, so it exists exactly where the AirPlay input does.
+#define DSPI_VBAN_INPUT 1
+#define INPUT_SOURCE_LAST   INPUT_SOURCE_VBAN
+bool vban_selectable(void);
+void vban_input_chosen(void);
+#else
+#define INPUT_SOURCE_LAST   INPUT_SOURCE_AIRPLAY
+#endif
+// The Wi-Fi inputs, AirPlay and VBAN: the last two sources, so RAM callers test them with one compare.
+#define INPUT_SOURCE_IS_WIFI(src) ((src) >= INPUT_SOURCE_AIRPLAY)
 #else
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_BLUETOOTH
 #endif
@@ -296,6 +307,9 @@ static inline bool input_source_selectable(uint8_t src) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (src == INPUT_SOURCE_AIRPLAY) return airplay_selectable();
 #endif
+#ifdef DSPI_VBAN_INPUT
+    if (src == INPUT_SOURCE_VBAN) return vban_selectable();
+#endif
     if (!input_source_is_spdif(src)) return true;
     return spdif_input_enabled(spdif_index_for_source(src));
 }
@@ -312,7 +326,7 @@ static inline bool input_source_present(uint8_t src) {
     if (src == INPUT_SOURCE_BLUETOOTH) return !wireless_absent;
 #endif
 #ifdef DSPI_AIRPLAY_INPUT
-    if (src == INPUT_SOURCE_AIRPLAY) return !wireless_absent;
+    if (INPUT_SOURCE_IS_WIFI(src)) return !wireless_absent;
 #endif
 #endif
     return true;
@@ -324,8 +338,8 @@ uint32_t input_sources_masks(void);
 void input_sources_notify_sync(void);
 
 // Who asks for a switch. Anything queued by hand (host, control, preset, bulk, factory reset) forgets
-// the input the Bluetooth or AirPlay auto switch would return to ("Bluetooth return on disconnect").
-enum { INPUT_REQ_HAND = 0, INPUT_REQ_BT_AUTO = 1, INPUT_REQ_RESTATE = 2, INPUT_REQ_AP_AUTO = 3 };
+// the input a wireless auto switch would return to ("Bluetooth return on disconnect").
+enum { INPUT_REQ_HAND = 0, INPUT_REQ_BT_AUTO = 1, INPUT_REQ_RESTATE = 2, INPUT_REQ_AP_AUTO = 3, INPUT_REQ_VB_AUTO = 4 };
 // The deferred switch (main.c applies it) that every requester shares. False: src is not selectable.
 bool input_source_request(uint8_t src, uint8_t by);
 // The same with no selectable check (main.c consumes an unselectable target as a no-op).

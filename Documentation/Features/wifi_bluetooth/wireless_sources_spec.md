@@ -8,9 +8,11 @@
 
 *Amended 2026-12-17: the Wi-Fi stream hold also stops BLE control while Wi-Fi control is on (section 8, "BLE control").*
 
+*Amended 2026-12-17: VBAN is built in RP2350 AirPlay images (sections 3, 4 and 10; current_architecture.md "VBAN as an input").*
+
 ## 1. What the user gets
 
-Every wireless audio source (Bluetooth, AirPlay, and VBAN later) has the same two switches. **Enabled**: the source exists and can be picked as the input. **Auto switch**: the source is reachable while another input is selected, and a sender that starts a stream takes the input; when that stream ends the input goes back to where it was. Bluetooth keeps its own two extra switches (discoverable, connectable). The list is of sources, not codecs: SBC against AAC stays the phone's negotiation (`RADIO.BT_AAC_CONFIG`).
+Every wireless audio source (Bluetooth, AirPlay and VBAN) has the same two switches. **Enabled**: the source exists and can be picked as the input. **Auto switch**: the source is reachable while another input is selected, and a sender that starts a stream takes the input; when that stream ends the input goes back to where it was. Bluetooth keeps its own two extra switches (discoverable, connectable). The list is of sources, not codecs: SBC against AAC stays the phone's negotiation (`RADIO.BT_AAC_CONFIG`).
 
 With AirPlay's auto switch on, an iPhone or Mac sees the DSPi in its AirPlay list whatever the input is. Picking it switches the DSPi to AirPlay (the outputs fade, the switch runs, the AirPlay session then connects and plays), and when the sender stops, the input goes back. With it off (the default, and what every unit has after the update) nothing changes: AirPlay is advertised only while it is the selected input.
 
@@ -33,7 +35,7 @@ AirPlay follows the same rules with one AirPlay-specific difference in the retur
 |---|---|---|---|---|---|
 | Bluetooth | 0 | `bt_cfg` bit 1 | `bt_cfg` bit 8 | discoverable `bt_cfg` 2, connectable 4 | every radio image |
 | AirPlay | 1 | `airplay` byte (0 or 1) | `wl_auto` bit 1 (new) | none | `DSPI_AIRPLAY` images, RP2350 input |
-| VBAN | 2 | reserved | `wl_auto` bit 2 (reserved) | none | not built |
+| VBAN | 2 | `vban` byte (0 or 1, offset 346) | `wl_auto` bit 2 | stream name `vban_name[16]` (offset 347) | `DSPI_AIRPLAY` images, RP2350 only |
 
 **One stored truth.** The command reads and writes the same bytes the retired commands did. `bt_cfg` keeps its exact bits and is the Bluetooth row. `airplay` keeps 0 or 1 and is the AirPlay row's enable bit. AirPlay's auto switch lives in a new byte, `wl_auto`, taken from `reserved[]` of radio record layout v1 (the record stays 384 B, version 1, append only).
 
@@ -51,11 +53,11 @@ Radio builds (`DSPI_RADIO`), default images included. `VC_F_SET_USB_ONLY | VC_F_
 - u8 settings in effect: the queued value while a write waits, else the stored one. Bits: 1 enabled, 2 discoverable, 4 connectable, 8 auto switch. For Bluetooth these are exactly the `bt_cfg` bits; AirPlay and VBAN use 1 and 8 only.
 - u8 settings stored (as above, the record's value).
 - u8 capabilities: 1 built in this image, 2 has auto switch, 4 has discoverable and connectable, 8 selectable as an input on this platform.
-- u8 live: 1 the input now, 2 reachable or advertised now, 4 a stream plays, 8 a return is armed (the auto switch moved the input here), 16 an AirPlay session waits for the input switch.
+- u8 live: 1 the input now, 2 reachable or advertised now (VBAN: listening on UDP 6980), 4 a stream plays, 8 a return is armed (the auto switch moved the input here), 16 an AirPlay session or a VBAN auto switch waits for the input switch.
 
-*Amended 2026-12-16:* the source picker takes which sources exist (valid mask: with no radio fitted, Bluetooth and AirPlay are absent) and which are selectable from `INPUT.SOURCES` (0x0313), bit 7 Bluetooth and bit 8 AirPlay, not from these rows. An enable change from any client lands there as `NOTIFY_EVT_INPUT_SOURCES` (0x16), carrying both masks.
+*Amended 2026-12-16:* the source picker takes which sources exist (valid mask: with no radio fitted, Bluetooth and AirPlay are absent) and which are selectable from `INPUT.SOURCES` (0x0313), bit 7 Bluetooth, bit 8 AirPlay and bit 9 VBAN (2026-12-17), not from these rows. An enable change from any client lands there as `NOTIFY_EVT_INPUT_SOURCES` (0x16), carrying both masks.
 
-**SET, 2 B.** u8 source index, u8 settings bits. Bluetooth: any of 0x0F. AirPlay: 1 and 8 only, else `VC_ERR_VALUE`. A source not built (AirPlay without `DSPI_AIRPLAY`, VBAN always): `VC_ERR_UNSUPPORTED`. Index past 2: `VC_ERR_VALUE`. Turning a source's enable off while it is the input or the pending input: `VC_ERR_STATE`. The value is stored by the deferred settings write, then applied.
+**SET, 2 B.** u8 source index, u8 settings bits. Bluetooth: any of 0x0F. AirPlay and VBAN: 1 and 8 only, else `VC_ERR_VALUE`. A source not built (AirPlay without `DSPI_AIRPLAY`, VBAN without it or on RP2040): `VC_ERR_UNSUPPORTED`. Index past 2: `VC_ERR_VALUE`. Turning a source's enable off while it is the input or the pending input: `VC_ERR_STATE`. The value is stored by the deferred settings write, then applied.
 
 **The old commands (retired 2026-12-16).** This command was first added beside `RADIO.BT_CONFIG` (0x55) and `RADIO.AIRPLAY_CONFIG` (0x43), which were kept as two more views of the same bytes so the third-party ESP32 front panel, which checks their replies strictly, would keep working. The owner chose to replace them rather than carry two ways to write one setting, and not to keep the front panel's compatibility. Both are deleted from `radio.def` and answer `VC_ERR_UNKNOWN`, and the `RADIO` page went to revision 2. Nothing a host could do is lost:
 
@@ -144,13 +146,20 @@ Measured against 6be5edb built from the same configuration (`arm-none-eabi-size`
 |---|---|---|---|
 | `build-rp2040` (default) | 0 | 0 | +296 B |
 | `build-rp2350` (default) | 0 | 0 | +320 B |
-| AirPlay-on RP2350 (`DSPI_AIRPLAY=ON`, `DSPI_AMPDU_RX_OFF=ON`) | +156 B | 0 | +3,248 B |
+| AirPlay-on RP2350 (`DSPI_AIRPLAY=ON`, A-MPDU receive off, then a bench option) | +156 B | 0 | +3,248 B |
 
 The 156 B are `s_door` (`ApDoor`, 116 B: state, counts, CSeq, deadline and the 104 B buffer), `s_name` (32 B, the advertised name, out of `ApLease`), `s_live_us` (4 B, the return's clock) and four bytes: `s_auto`, `s_claim`, `s_ret` and `s_op_ap_auto` (the queued setting). The stop condition (more than about 1 KB) was not reached. Pre-lease RAM, everything AirPlay holds while advertising without the arena: these 156 B, nothing else. `ApLease` is 32 B smaller (4,152 B), so the ring is 28,616 B and still holds 20 worst records. The radio record stays 384 B.
 
 ## 10. VBAN
 
-The row and its `wl_auto` bit are reserved and report not built. VBAN has no session and no advertisement: any host on the network can send a stream at any time, and there is nothing to refuse it with. So when VBAN is built its auto switch must default off, or be tied to a named sender (stream name plus source address) chosen by the user, and its "stream ended" must be a silence timeout. It also joins `WL_SHARE_WIFI_STREAMS` and the scan pause with one term.
+*Rewritten 2026-12-17: built.* VBAN is built in RP2350 AirPlay images (`DSPI_RADIO_VBAN`, set with `DSPI_AIRPLAY`), as input source 9. Design, memory and measurements: current_architecture.md "VBAN as an input".
+
+VBAN has no session and no advertisement: any host on the network can send a stream at any time, and there is nothing to refuse it with. So:
+- **Enabled** (`vban` byte, row bit 1). VBAN can be picked as the input and listens on UDP 6980. As the input it plays any valid stream (16-bit stereo PCM, 44.1 or 48 kHz), locked to the first sender (IP, port, stream name) until that stream is silent for 2 s.
+- **Auto switch** (`wl_auto` bit 2, row bit 8), off by default. Not the input, VBAN reads only packet headers. A packet whose stream name equals the stored name (`RADIO.VBAN_NAME`, 16 bytes; an empty name matches nothing) takes the input by the doorman's rule (`wl_share_ap_auto()`), with a playing Bluetooth or AirPlay stream as the other one, and arms the return (`wl_share_auto_arm()`, `INPUT_REQ_VB_AUTO`). The stream name, not the sender's address, is the key, so a sender keeps its claim across a DHCP change.
+- **Stream ended** is the 2 s silence timeout. The return fires `WL_SHARE_HOLD_US` (5 s) after the last live stream, through `wl_share_auto_return()`. A request with no stream after it lapses after 2 s.
+- **The other sources.** A playing VBAN stream refuses AVDTP Start and AirPlay's doorman, arms the Wi-Fi stream hold (scans paused, idle classic link dropped, BLE control stopped while Wi-Fi control is on) and is one term of `WL_SHARE_WIFI_STREAMS`. Each source's return chain skips the others (`wl_share_auto_from()`).
+- **Turning it off** while it is the input or the pending input is `VC_ERR_STATE`, as for the others.
 
 ## 11. Tests
 

@@ -92,6 +92,8 @@ uint8_t wireless_wifi_forget(uint8_t scope);   // 0 the network, 1 every radio s
 uint8_t wireless_wifi_enable_set(bool on);
 uint16_t wireless_wifi_enable_pending(void);   // 0x100 | enable while that write is queued
 const RadioStoreRec *wireless_store(void);
+// The large-frame buffer back from the radio service if buf is the one lent; nothing writes it after.
+void wireless_big_return(const uint8_t *buf);
 // RADIO.WL_SOURCES Bluetooth row: queue a bt_cfg write (BT_CFG_* bits); pending: 0x100 | queued value, plus
 // 0x200 while a bond from pairing waits for its write.
 uint8_t wireless_bt_set(uint8_t cfg);
@@ -113,6 +115,10 @@ uint8_t wireless_airplay_set(bool on);       // queues the stored AirPlay enable
 uint16_t wireless_airplay_pending(void);     // 0x100 | enable while that write is queued
 uint8_t wireless_ap_auto_set(bool on);       // queues AirPlay's auto switch (wl_auto bit, VcResult)
 uint16_t wireless_ap_auto_pending(void);     // 0x100 | auto switch while that write is queued
+uint8_t wireless_vban_set(bool on, bool auto_sw);   // queues VBAN's enable and auto switch (VcResult)
+uint16_t wireless_vban_pending(void);       // 0x100 | 1 on | 2 auto switch while that write is queued
+uint8_t wireless_vban_name_set(const uint8_t *p, uint8_t n);   // 1 to 16 bytes, NUL padded (VcResult)
+const uint8_t *wireless_vban_name_pending(void);   // the queued name (16 bytes), NULL when none is
 #endif
 const WifiScanEntry *wireless_scan_table(void);   // NULL unless scan results are held
 
@@ -142,6 +148,7 @@ typedef struct {
 } WirelessBigSink;
 const WirelessBigSink *wireless_big_sink(void);
 void wireless_big_sink_config(bool on, uint32_t peer);   // clears the counters; peer 0 takes any source
+bool wireless_big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u);   // large-frame hook (vban.c calls it)
 
 // wireless_poll() peaks by the phase in force at the call's start (DIAG.RADIO_POLL_PEAKS).
 enum { WPHASE_BT_BRINGUP = 0, WPHASE_WIFI_IDLE, WPHASE_CONNECTING, WPHASE_JOINED, WPHASE_SCAN, WPHASE_COUNT };

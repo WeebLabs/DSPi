@@ -283,6 +283,10 @@ if (DSPI_RADIO)
         # The M33 order-4 ALAC predictor, in RAM (tools/alac_test/m33_check.sh); RP2040 keeps the C pred4().
         if (NOT PICO_PLATFORM STREQUAL "rp2040")
             target_sources(DSPi PRIVATE radio/alac_dec_m33.S)
+            # VBAN input rides on AirPlay: it takes over AirPlay's memory while it is the input
+            # (current_architecture.md "VBAN as an input"). RP2350 only, as the AirPlay input is.
+            target_sources(DSPi PRIVATE radio/vban_recv.c vban.c)
+            target_compile_definitions(DSPi PRIVATE DSPI_RADIO_VBAN=1)
         endif()
         target_include_directories(DSPi PRIVATE ${AIRPLAY_GEN_DIR})
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_AIRPLAY=1 DSPI_MDNS_RAOP=1)
@@ -310,6 +314,9 @@ if (DSPI_VBAN_PROBE)
     if (NOT DSPI_RADIO_BENCH)
         message(FATAL_ERROR "DSPI_VBAN_PROBE needs DSPI_RADIO_BENCH")
     endif()
+    if (DSPI_AIRPLAY AND NOT PICO_PLATFORM STREQUAL "rp2040")
+        message(FATAL_ERROR "DSPI_VBAN_PROBE and the VBAN input (DSPI_AIRPLAY on RP2350) both listen on UDP 6980")
+    endif()
     target_sources(DSPi PRIVATE vban_probe.c)
     target_compile_definitions(DSPi PRIVATE DSPI_VBAN_PROBE=1)
     # Probe-only: never start the Bluetooth controller, to measure Wi-Fi with no coexistence partner.
@@ -317,16 +324,6 @@ if (DSPI_VBAN_PROBE)
     if (DSPI_VBAN_PROBE_NO_BT)
         target_compile_definitions(DSPi PRIVATE DSPI_VBAN_PROBE_NO_BT=1)
     endif()
-endif()
-
-# DSPI_AMPDU_RX_OFF (bench A/B): boot the radio with A-MPDU receive off (iovar ampdu_rx 0).
-# Shipping decision open; see "A-MPDU receive off (bench option)" in current_architecture.md.
-option(DSPI_AMPDU_RX_OFF "Bench: boot the radio with A-MPDU receive off (ampdu_rx 0); needs DSPI_RADIO" OFF)
-if (DSPI_AMPDU_RX_OFF)
-    if (NOT DSPI_RADIO)
-        message(FATAL_ERROR "DSPI_AMPDU_RX_OFF needs DSPI_RADIO")
-    endif()
-    target_compile_definitions(DSPi PRIVATE DSPI_AMPDU_RX_OFF=1)
 endif()
 
 # DSPI_BT_PROF (bench instrumentation): core 0 time split of Bluetooth playback (radio/bt_prof.h),

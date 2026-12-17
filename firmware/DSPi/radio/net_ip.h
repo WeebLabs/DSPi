@@ -56,7 +56,7 @@ typedef struct NetIf {
     uint32_t sec_us;         // time_us of the last whole second counted
     NetStats st;
     NetDhcp  dhcp;
-    NetUdpFn on_udp;         // bound addresses only, never a cut datagram
+    NetUdpFn on_udp;         // bound addresses only, never a cut datagram (VBAN images: net_udp_cut())
     void    *udp_ctx;
     NetEthFn on_mcast;       // Phase 5 discovery: mDNS and IGMP
     void    *mcast_ctx;
@@ -65,6 +65,10 @@ typedef struct NetIf {
     NetUdpFn on_big_udp;     // datagrams in frames over the packet buffer (radio_svc_lend_big)
     void    *big_ctx;
 } NetIf;
+#ifdef DSPI_RADIO_VBAN
+// A datagram cut at the packet buffer (vban.c): udp is its UDP header, followed by only the start of the data.
+bool net_udp_cut(NetIf *n, const uint8_t *udp);
+#endif
 
 void net_init(NetIf *n, const uint8_t mac[6]);
 // Link state from Wi-Fi each pass: every rise restarts DHCP, every fall drops the address.

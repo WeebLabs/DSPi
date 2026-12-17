@@ -191,7 +191,7 @@ bool RADIO_HOT_RAM(ctrl_radio_ble_step)(void) {
     return true;
 }
 
-static bool RADIO_UDP_RAM(on_udp)(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
+bool RADIO_UDP_RAM(ctrl_radio_udp)(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     (void)ctx;
     // Source address 0, port 0 is how ctrl_wire tells the BLE central apart.
     if (u->dport != s_cw.port || !u->sport) return false;
@@ -204,7 +204,7 @@ static bool RADIO_UDP_RAM(on_udp)(void *ctx, NetIf *n, RadioSvc *s, const NetUdp
 
 void ctrl_radio_init(RadioBoot *rb) {
     ctrl_wire_init(&s_cw);
-    rb->net.on_udp = on_udp;
+    rb->net.on_udp = ctrl_radio_udp;
     rb->net.udp_ctx = NULL;
 }
 

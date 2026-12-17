@@ -1596,6 +1596,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.TELEMETRY` | 0x0D | 0x47 | none | 24 | `DSPI_RADIO` |  |
 | `RADIO.BLE_STATUS` | 0x0D | 0x48 | none | 52 | `DSPI_RADIO` |  |
 | `RADIO.WL_SOURCES` | 0x0D | 0x49 | none | 16 | `DSPI_RADIO` |  |
+| `RADIO.VBAN_STATUS` | 0x0D | 0x4A | none | 134 | `defined(DSPI_RADIO_VBAN)` |  |
+| `RADIO.VBAN_NAME` | 0x0D | 0x4B | none | 34 | `defined(DSPI_RADIO_VBAN)` |  |
 | `RADIO.BT_STATUS` | 0x0D | 0x50 | none | 92 | `DSPI_RADIO` |  |
 | `RADIO.BT_AUDIO_STATUS` | 0x0D | 0x54 | none | 256 | `DSPI_RADIO` |  |
 | `RADIO.BT_REMOTE` | 0x0D | 0x56 | none | 8 | `DSPI_RADIO` |  |

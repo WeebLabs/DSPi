@@ -31,6 +31,9 @@
 #if defined(DSPI_RADIO_AIRPLAY)
 #include "airplay.h"
 #endif
+#if defined(DSPI_RADIO_VBAN)
+#include "vban.h"
+#endif
 #ifdef DSPI_VBAN_PROBE
 #include "vban_probe.h"
 #endif
@@ -70,6 +73,13 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_ENABLE = 0x1
 #define OP_AP_AUTO 0x1000u
 #else
 #define OP_AP_AUTO 0u
+#endif
+#if defined(DSPI_RADIO_VBAN)
+#define OP_VBAN    0x2000u   // enable and auto switch, s_op_vban
+#define OP_VB_NAME 0x4000u
+#else
+#define OP_VBAN    0u
+#define OP_VB_NAME 0u
 #endif
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
@@ -117,6 +127,10 @@ static uint16_t  s_op_port;
 #if defined(DSPI_RADIO_AIRPLAY)
 static uint8_t   s_op_airplay;
 static bool      s_op_ap_auto;
+#endif
+#if defined(DSPI_RADIO_VBAN)
+static uint8_t   s_op_vban;           // 1 on, 2 auto switch
+static uint8_t   s_op_vb_name[16];
 #endif
 static uint8_t   s_op_bt;
 #ifdef DSPI_BT_AAC
@@ -387,7 +401,7 @@ static uint32_t sink_sum(const uint8_t *p, uint16_t n) {
     return sum;
 }
 
-static bool big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
+bool wireless_big_sink_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     (void)ctx, (void)n, (void)s;
     WirelessBigSink *k = &s_big;
 #ifdef DSPI_VBAN_PROBE
@@ -444,6 +458,9 @@ void wireless_boot_config(void) {
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_config(r && r->airplay, r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY));   // before the boot preset asks whether AirPlay is selectable
 #endif
+#if defined(DSPI_RADIO_VBAN)
+    vban_config(r && r->vban, r && (r->wl_auto & RADIO_WL_AUTO_VBAN));
+#endif
 }
 
 void wireless_init(void) {
@@ -470,7 +487,10 @@ void wireless_init(void) {
 #endif
 #ifdef DSPI_RADIO_BENCH
     tcp_echo_listen();
-    s_radio.net.on_big_udp = big_sink_udp;
+    s_radio.net.on_big_udp = wireless_big_sink_udp;
+#endif
+#if defined(DSPI_RADIO_VBAN)
+    vban_init(&s_radio.net);   // calls the control and bench hooks it replaces
 #endif
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_init(&s_radio, &s_tcp, &s_mdns);   // after the hooks it chains in front of
@@ -805,6 +825,9 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
     airplay_poll();
     BTP(btp_mark(BTP_P_AIRPLAY);)
 #endif
+#if defined(DSPI_RADIO_VBAN)
+    vban_poll(&s_radio.svc, s_radio.net.link);
+#endif
     bt_audio_poll(s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
     BTP(btp_mark(BTP_P_BTAUDIO);)
     net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
@@ -983,7 +1006,7 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
         s_ops &= (uint16_t)~(OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
-                             OP_AP_AUTO);
+                             OP_AP_AUTO | OP_VBAN | OP_VB_NAME);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -1036,6 +1059,13 @@ void wireless_store_write(void) {
     if (ops & OP_AP_AUTO)
         n->wl_auto = (uint8_t)((n->wl_auto & ~RADIO_WL_AUTO_AIRPLAY) | (s_op_ap_auto ? RADIO_WL_AUTO_AIRPLAY : 0u));
 #endif
+#if defined(DSPI_RADIO_VBAN)
+    if (ops & OP_VBAN) {
+        n->vban = s_op_vban & 1u;
+        n->wl_auto = (uint8_t)((n->wl_auto & ~RADIO_WL_AUTO_VBAN) | ((s_op_vban & 2u) ? RADIO_WL_AUTO_VBAN : 0u));
+    }
+    if (ops & OP_VB_NAME) memcpy(n->vban_name, s_op_vb_name, sizeof n->vban_name);
+#endif
     if (ops & OP_BT) n->bt_cfg = s_op_bt;
 #ifdef DSPI_BT_AAC
     if (ops & OP_BT_AAC) n->bt_aac_off = s_op_bt_aac ? 0u : 1u;
@@ -1062,6 +1092,9 @@ void wireless_store_write(void) {
     mdns_config();
 #if defined(DSPI_RADIO_AIRPLAY)
     airplay_config(r && r->airplay, r && (r->wl_auto & RADIO_WL_AUTO_AIRPLAY));
+#endif
+#if defined(DSPI_RADIO_VBAN)
+    vban_config(r && r->vban, r && (r->wl_auto & RADIO_WL_AUTO_VBAN));
 #endif
     if (ops & OP_FORGET_BT) bt_audio_unpair();
 #ifdef DSPI_BT_AAC
@@ -1144,6 +1177,28 @@ uint8_t wireless_ap_auto_set(bool on) {
 
 uint16_t wireless_ap_auto_pending(void) { return (uint16_t)((s_ops & OP_AP_AUTO) ? 0x100u | s_op_ap_auto : 0u); }
 #endif
+
+#if defined(DSPI_RADIO_VBAN)
+uint8_t wireless_vban_set(bool on, bool auto_sw) {
+    s_op_vban = (uint8_t)((on ? 1u : 0u) | (auto_sw ? 2u : 0u));
+    return queue_op(OP_VBAN);
+}
+
+uint16_t wireless_vban_pending(void) { return (uint16_t)((s_ops & OP_VBAN) ? 0x100u | s_op_vban : 0u); }
+
+uint8_t wireless_vban_name_set(const uint8_t *p, uint8_t n) {
+    if (!n || n > sizeof s_op_vb_name) return VC_ERR_VALUE;
+    memset(s_op_vb_name, 0, sizeof s_op_vb_name);
+    for (uint8_t i = 0; i < n && p[i]; i++) s_op_vb_name[i] = p[i];   // nothing past a NUL
+    return queue_op(OP_VB_NAME);
+}
+
+const uint8_t *wireless_vban_name_pending(void) { return (s_ops & OP_VB_NAME) ? s_op_vb_name : NULL; }
+#endif
+
+void wireless_big_return(const uint8_t *buf) {
+    if (s_inited && s_radio.svc.big_buf == buf) radio_svc_take_big(&s_radio.svc);
+}
 
 uint8_t wireless_bt_set(uint8_t cfg) {
     if (cfg & (uint8_t)~BT_CFG_MASK) return VC_ERR_VALUE;

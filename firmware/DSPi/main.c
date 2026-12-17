@@ -75,6 +75,9 @@
 #ifdef DSPI_AIRPLAY_INPUT
 #include "airplay.h"
 #endif
+#ifdef DSPI_VBAN_INPUT
+#include "vban.h"
+#endif
 #endif
 
 // Same stamp SYS.BUILD_INFO reports, embedded in the UF2's binary info
@@ -143,12 +146,20 @@ static bool wl_prefilling = false;
 #else
 #define SRC_IS_AP(src)       false
 #endif
-#define SRC_IS_WL(src)       ((src) == INPUT_SOURCE_BLUETOOTH || SRC_IS_AP(src))
+#ifdef DSPI_VBAN_INPUT
+#define SRC_IS_VB(src)       ((src) == INPUT_SOURCE_VBAN)
+#else
+#define SRC_IS_VB(src)       false
+#endif
+#define SRC_IS_WL(src)       ((src) == INPUT_SOURCE_BLUETOOTH || SRC_IS_AP(src) || SRC_IS_VB(src))
 
-// The source's hooks; AirPlay's mirror Bluetooth's one for one (airplay.h).
+// The source's hooks; AirPlay's and VBAN's mirror Bluetooth's one for one (airplay.h, vban.h).
 static bool wl_locked(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) return airplay_locked();
+#endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) return vban_locked();
 #endif
     return bt_audio_locked();
 }
@@ -156,11 +167,17 @@ static uint32_t wl_rate(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) return airplay_rate();
 #endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) return vban_rate();
+#endif
     return bt_audio_rate();
 }
 static void wl_prefill_begin(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) { airplay_prefill_begin(); return; }
+#endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) { vban_prefill_begin(); return; }
 #endif
     bt_audio_prefill_begin();
 }
@@ -168,11 +185,17 @@ static void wl_seed_servo(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) { airplay_seed_servo(); return; }
 #endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) { vban_seed_servo(); return; }
+#endif
     bt_audio_seed_servo();
 }
 static void wl_prefill_end(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) { airplay_prefill_end(); return; }
+#endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) { vban_prefill_end(); return; }
 #endif
     bt_audio_prefill_end();
 }
@@ -180,14 +203,27 @@ static void wl_servo(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) { airplay_servo(); return; }
 #endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) { vban_servo(); return; }
+#endif
     bt_audio_servo();
 }
 static void wl_flash_restart(void) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (SRC_IS_AP(active_input_source)) { airplay_flash_restart(); return; }
 #endif
+#ifdef DSPI_VBAN_INPUT
+    if (SRC_IS_VB(active_input_source)) { vban_flash_restart(); return; }
+#endif
     bt_audio_flash_restart();
 }
+#ifdef DSPI_VBAN_INPUT
+// The Wi-Fi input's delivery, out of the RAM producer pass so that pass keeps one compare for both.
+static void __attribute__((noinline)) wl_wifi_deliver(void) {
+    if (SRC_IS_VB(active_input_source)) vban_deliver();
+    else airplay_deliver();
+}
+#endif
 
 // Flash entry for the RAM-pinned reset path; noinline keeps it out of the RAM callers.
 // Delivery itself is called directly. Releases each wireless input but keep.
@@ -199,6 +235,12 @@ static void __attribute__((noinline)) wl_input_release(uint8_t keep) {
 #ifdef DSPI_AIRPLAY_INPUT
     if (!SRC_IS_AP(keep) && airplay_sel()) {
         airplay_deselect();
+        wl_prefilling = false;
+    }
+#endif
+#ifdef DSPI_VBAN_INPUT
+    if (!SRC_IS_VB(keep) && vban_sel()) {
+        vban_deselect();
         wl_prefilling = false;
     }
 #endif
@@ -1313,7 +1355,7 @@ bool pipeline_producer_is_streaming(void) {
     if (active_input_source == INPUT_SOURCE_BLUETOOTH && bt_audio_live) return true;
 #endif
 #ifdef DSPI_AIRPLAY_INPUT
-    if (active_input_source == INPUT_SOURCE_AIRPLAY && airplay_live) return true;
+    if (INPUT_SOURCE_IS_WIFI(active_input_source) && wifi_input_live) return true;
 #endif
     if (active_input_source == INPUT_SOURCE_I2S &&
         i2s_input_get_state() == I2S_INPUT_RUNNING) return true;
@@ -1374,7 +1416,10 @@ static void RADIO_LOOP_RAM(pipeline_service_producer)(bool lock_gated) {
     } else if (active_input_source == INPUT_SOURCE_BLUETOOTH) {
         bt_audio_deliver();
 #endif
-#ifdef DSPI_AIRPLAY_INPUT
+#ifdef DSPI_VBAN_INPUT
+    } else if (INPUT_SOURCE_IS_WIFI(active_input_source)) {
+        wl_wifi_deliver();
+#elif defined(DSPI_AIRPLAY_INPUT)
     } else if (active_input_source == INPUT_SOURCE_AIRPLAY) {
         airplay_deliver();
 #endif
@@ -2309,6 +2354,11 @@ void core0_init() {
     } else if (active_input_source == INPUT_SOURCE_AIRPLAY) {
         prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
         airplay_select();
+#endif
+#ifdef DSPI_VBAN_INPUT
+    } else if (active_input_source == INPUT_SOURCE_VBAN) {
+        prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+        vban_select();
 #endif
     } else if (active_input_source == INPUT_SOURCE_I2S) {
         // Defensive parity with the SPDIF branch.  In practice
@@ -4074,6 +4124,12 @@ int main(void) {
                         wl_prefilling = false;
                     } else
 #endif
+#ifdef DSPI_VBAN_INPUT
+                    if (old_source == INPUT_SOURCE_VBAN) {
+                        vban_deselect();   // ring, buffer and arena released, trim parked
+                        wl_prefilling = false;
+                    } else
+#endif
                     {
                         spdif_input_stop();
                         spdif_prefilling = false;
@@ -4242,6 +4298,10 @@ int main(void) {
 #ifdef DSPI_AIRPLAY_INPUT
                 } else if (new_source == INPUT_SOURCE_AIRPLAY) {
                     airplay_select();   // muted until a stream records
+#endif
+#ifdef DSPI_VBAN_INPUT
+                } else if (new_source == INPUT_SOURCE_VBAN) {
+                    vban_select();   // muted until a stream locks
 #endif
                 } else if (new_source == INPUT_SOURCE_I2S) {
                     // Apply rate + MCK and start the input, but do NOT enable

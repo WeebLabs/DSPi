@@ -19,7 +19,7 @@
 #define RADIO_CTRL_BLE        0x02u
 #define RADIO_CTRL_OPEN       0x04u         // UDP control without the token check (open mode)
 #define RADIO_WL_AUTO_AIRPLAY 0x01u         // wl_auto bits: a source's auto switch (Bluetooth's is in bt_cfg)
-#define RADIO_WL_AUTO_VBAN    0x02u         // reserved: VBAN is not built
+#define RADIO_WL_AUTO_VBAN    0x02u
 
 // Layout v1. Fields are append-only; a newer firmware's longer record still reads as v1.
 typedef struct {
@@ -39,7 +39,9 @@ typedef struct {
     uint8_t   bt_cfg;        // Bluetooth audio: bt_audio.h BT_CFG_* bits; older records read 0 (off)
     uint8_t   bt_aac_off;    // 1: the Bluetooth AAC endpoint is hidden (RADIO.BT_AAC_CONFIG); older records read 0 (on)
     uint8_t   wl_auto;       // RADIO_WL_AUTO_*; older records read 0 (off). Not in `airplay`, which older firmware reads as nonzero = on
-    uint8_t   reserved[38];
+    uint8_t   vban;          // 1: the VBAN input is on; older records read 0 (off)
+    uint8_t   vban_name[16]; // VBAN stream name the auto switch takes, NUL padded; older records read empty (none)
+    uint8_t   reserved[21];
 } RadioStoreRec;
 
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");
