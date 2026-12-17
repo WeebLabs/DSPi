@@ -43,11 +43,12 @@
        {"cmd": 65, "name": "ALL_PARAMS_CHUNK", "id": 577, "get": true, "set": true, "addr": "OFFSET", "get_len": "var", "set_min": 0, "set_max": 0, "flags": ["USB_ONLY", "BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order"}
      ],
      "reserved": []},
-    {"page": 3, "mnemonic": "INPUT", "revision": 2, "doc": "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode",
+    {"page": 3, "mnemonic": "INPUT", "revision": 3, "doc": "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode",
      "commands": [
        {"cmd": 16, "name": "SOURCE", "id": 784, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Active input source; a SET switches source on the main loop"},
        {"cmd": 17, "name": "STATUS", "id": 785, "get": true, "set": false, "addr": "NONE", "get_len": 12, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100"},
        {"cmd": 18, "name": "SOURCE_NAME", "id": 786, "get": true, "set": true, "addr": "SOURCE", "get_len": 32, "set_min": 1, "set_max": 32, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "User name of one input source; a leading NUL clears it"},
+       {"cmd": 19, "name": "SOURCES", "id": 787, "get": true, "set": false, "addr": "NONE", "get_len": 4, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "u16 valid mask (bit n: this board can ever offer source n; ADAT only on RP2350, Bluetooth and AirPlay only with a radio fitted), u16 selectable mask (bit n: a SET of SOURCE to n is accepted now; always inside valid). Little-endian"},
        {"cmd": 32, "name": "SPDIF_RX_STATUS", "id": 800, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "S/PDIF receiver status packet"},
        {"cmd": 33, "name": "SPDIF_RX_CH_STATUS", "id": 801, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "S/PDIF channel status bytes"},
        {"cmd": 34, "name": "SPDIF_RX_PIN", "id": 802, "get": true, "set": true, "addr": "SPDIF_RX", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "GPIO of one S/PDIF input; 0xFF restores its default"},

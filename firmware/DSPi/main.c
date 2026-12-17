@@ -2729,6 +2729,7 @@ int main(void) {
             if ((uint32_t)(now_us - pin_gen_last_us) >= 50000u) {
                 pin_gen_last_us = now_us;
                 pin_generation_sync(true);
+                input_sources_notify_sync();   // INPUT.SOURCES edge, same 50 ms cadence
             }
         }
 

@@ -1,4 +1,4 @@
-VC_PAGE(INPUT, 0x03, 2, "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode")
+VC_PAGE(INPUT, 0x03, 3, "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode")
 
 VC_CMD(0x10, SOURCE, input_source_get, input_source_set,
        NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "Active input source; a SET switches source on the main loop")
@@ -6,6 +6,8 @@ VC_CMD(0x11, STATUS, input_status_get, VC_NONE,
        NONE, 12, 0, 0, 0, 0, "Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100")
 VC_CMD(0x12, SOURCE_NAME, input_source_name_get_h, input_source_name_set_h,
        SOURCE, 32, 1, 32, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "User name of one input source; a leading NUL clears it")
+VC_CMD(0x13, SOURCES, input_sources_get, VC_NONE,
+       NONE, 4, 0, 0, 0, 0, "u16 valid mask (bit n: this board can ever offer source n; ADAT only on RP2350, Bluetooth and AirPlay only with a radio fitted), u16 selectable mask (bit n: a SET of SOURCE to n is accepted now; always inside valid). Little-endian")
 
 VC_CMD(0x20, SPDIF_RX_STATUS, input_spdif_rx_status_get, VC_NONE,
        NONE, 16, 0, 0, 0, 0, "S/PDIF receiver status packet")

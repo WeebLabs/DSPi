@@ -41,6 +41,7 @@ WL_BT, WL_AIRPLAY = 0, 1   # RADIO.WL_SOURCES row indices
 RADIO_BT_AUDIO_STATUS, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D56, 0x0D57   # 0x0D55 retired
 RADIO_BT_AAC_STATUS, RADIO_BT_AAC_CONFIG = 0x0D58, 0x0D59   # DSPI_BT_AAC builds only
 RADIO_CTRL_CONFIG = 0x0D40
+INPUT_SOURCES = 0x0313   # u16 valid mask, u16 selectable mask (bit n = input source n)
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
 AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX BT_STREAMING FORMAT".split()
@@ -259,6 +260,15 @@ def wait_up(dev, timeout_s=5.0):
     return False
 
 
+def fmt_input_sources(dev):
+    """INPUT.SOURCES as one line; None on firmware older than INPUT page revision 3."""
+    try:
+        valid, sel = struct.unpack("<HH", bytes(dev.pget(INPUT_SOURCES, length=4)))
+    except PagedStall:
+        return None
+    return f"inputs     valid {valid:#06x}, selectable {sel:#06x} (bluetooth {'yes' if sel & 0x80 else 'no'}, airplay {'yes' if sel & 0x100 else 'no'})"
+
+
 def cmd_status(dev, bt=False):
     s = get_status(dev)
     print(fmt_status(s))
@@ -266,6 +276,9 @@ def cmd_status(dev, bt=False):
     if presence:
         print(presence)
     print(f"version    {get_version(dev) if s['state'] == ST_UP else '(radio not up)'}")
+    sources = fmt_input_sources(dev)
+    if sources:
+        print(sources)
     print("bus stats")
     print(fmt_stats(get_bus_stats(dev)))
     ok = s["state"] == ST_UP

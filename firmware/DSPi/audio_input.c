@@ -17,6 +17,7 @@
 #else
 #define RADIO_LOOP_RAM(fn) fn
 #endif
+#include "notify.h"
 #include <string.h>
 
 // Shared capture storage for the mutually exclusive input receivers. The
@@ -127,6 +128,24 @@ bool input_source_request(uint8_t src, uint8_t by) {
     if (!input_source_selectable(src)) return false;
     input_source_queue(src, by);
     return true;
+}
+
+_Static_assert(INPUT_SOURCE_LAST < 16, "INPUT.SOURCES masks are u16");
+uint32_t input_sources_masks(void) {
+    uint32_t valid = 0, selectable = 0;
+    for (uint8_t n = 0; n <= INPUT_SOURCE_LAST; n++) {
+        if (input_source_present(n)) valid |= 1u << n;
+        if (input_source_selectable(n)) selectable |= 1u << n;
+    }
+    return valid | (selectable & valid) << 16;   // selectable is always a subset of valid
+}
+
+void input_sources_notify_sync(void) {
+    static uint32_t s_sent;   // 0 until seeded: USB is always valid
+    uint32_t m = input_sources_masks();
+    if (m == s_sent) return;
+    if (s_sent) notify_push_input_sources((uint16_t)m, (uint16_t)(m >> 16));
+    s_sent = m;
 }
 
 // Deferred I2S clock-mode apply (handled in main loop)

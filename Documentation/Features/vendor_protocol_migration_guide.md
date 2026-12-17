@@ -1383,6 +1383,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `INPUT.SOURCE` | 0x03 | 0x10 | none | 1 |  |  |
 | `INPUT.STATUS` | 0x03 | 0x11 | none | 12 |  |  |
 | `INPUT.SOURCE_NAME` | 0x03 | 0x12 | source ID | 32 |  |  |
+| `INPUT.SOURCES` | 0x03 | 0x13 | none | 4 |  |  |
 | `INPUT.SPDIF_RX_STATUS` | 0x03 | 0x20 | none | 16 |  |  |
 | `INPUT.SPDIF_RX_CH_STATUS` | 0x03 | 0x21 | none | 24 |  |  |
 | `INPUT.SPDIF_RX_PIN` | 0x03 | 0x22 | S/PDIF input | 1 |  |  |

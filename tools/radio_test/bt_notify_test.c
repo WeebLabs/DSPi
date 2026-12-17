@@ -1,5 +1,5 @@
 /*
- * bt_notify_test.c: the Bluetooth notify events (0x13 state, 0x14 now playing, 0x15 AAC) through the real notify.c ring,
+ * bt_notify_test.c: the Bluetooth notify events (0x13 state, 0x14 now playing, 0x15 AAC) and INPUT.SOURCES (0x16) through notify.c,
  * and when bt_audio.c's bt_note() finds them due (radio/bt_auto.h).
  */
 #include <string.h>
@@ -127,5 +127,23 @@ int main(void) {
     n = next(NOTIFY_CONSUMER_UDP, b);
     CHECK(pkt_is(b, n, NOTIFY_EVT_BT_AAC, (const uint8_t[]){ 0, 0, 0, 0 }), "AAC off, SBC configured");
 #endif
+    // INPUT.SOURCES masks (0x16): every consumer formats it, a burst coalesces to the latest masks.
+    while (next(NOTIFY_CONSUMER_USB, b)) {}
+    while (next(NOTIFY_CONSUMER_UART, b)) {}
+    while (next(NOTIFY_CONSUMER_UDP, b)) {}
+    notify_push_input_sources(0x00FF, 0x0003);
+    notify_push_input_sources(0x01FF, 0x0083);
+    n = next(NOTIFY_CONSUMER_USB, b);
+    uint8_t s0 = b[3];
+    CHECK(pkt_is(b, n, NOTIFY_EVT_INPUT_SOURCES, (const uint8_t[]){ 0xFF, 0x01, 0x83, 0x00 }) && !next(NOTIFY_CONSUMER_USB, b),
+          "sources: [2, 0x16, 0, seq, 0x01FF, 0x0083], one for the burst");
+    n = next(NOTIFY_CONSUMER_UART, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_INPUT_SOURCES, (const uint8_t[]){ 0xFF, 0x01, 0x83, 0x00 }) && b[3] == s0, "sources: UART");
+    n = next(NOTIFY_CONSUMER_UDP, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_INPUT_SOURCES, (const uint8_t[]){ 0xFF, 0x01, 0x83, 0x00 }), "sources: UDP holder");
+    notify_push_input_sources(0x01FF, 0x0001);
+    n = next(NOTIFY_CONSUMER_USB, b);
+    CHECK(pkt_is(b, n, NOTIFY_EVT_INPUT_SOURCES, (const uint8_t[]){ 0xFF, 0x01, 0x01, 0x00 }) && b[3] == (uint8_t)(s0 + 1u),
+          "sources: the next change has the next sequence number");
     return test_summary("bt_notify_test");
 }

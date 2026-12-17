@@ -502,6 +502,17 @@ void notify_push_pin_map_changed(uint32_t generation) {
     restore_interrupts(flags);
 }
 
+void notify_push_input_sources(uint16_t valid, uint16_t selectable) {
+    uint32_t flags = save_and_disable_interrupts();
+    uint8_t idx = ring_find_event_locked(NOTIFY_EVT_INPUT_SOURCES);
+    NotifyRingEntry e = { .event_id = NOTIFY_EVT_INPUT_SOURCES };
+    NotifyRingEntry *t = idx != 0xFF ? &notify_ring[idx] : &e;
+    memcpy(&t->value[0], &valid, 2);
+    memcpy(&t->value[2], &selectable, 2);
+    if (idx == 0xFF) ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+
 #ifdef DSPI_RADIO
 void notify_push_radio(uint8_t subsystem, uint8_t state, uint8_t reason) {
     uint32_t flags = save_and_disable_interrupts();
@@ -829,6 +840,16 @@ uint16_t notify_peek_next_for(NotifyConsumer c, uint8_t *out_buf, uint16_t max_l
             memcpy(&out_buf[8], &e.value[1], NOTIFY_INPUT_SOURCE_NAME_LEN);
             return 8 + NOTIFY_INPUT_SOURCE_NAME_LEN;
         }
+
+        case NOTIFY_EVT_INPUT_SOURCES:
+            // 8 bytes: valid mask, selectable mask, both u16 LE.
+            if (max_len < 8) return 0;
+            out_buf[0] = NOTIFY_V2_VERSION;
+            out_buf[1] = NOTIFY_EVT_INPUT_SOURCES;
+            out_buf[2] = 0;
+            out_buf[3] = seq;
+            memcpy(&out_buf[4], e.value, 4);
+            return 8;
 
         case NOTIFY_EVT_PIN_MAP_CHANGED: {
             // 8 bytes: pin map generation (LE) in bytes 4..7.

@@ -134,6 +134,24 @@ def input_blocks_agree(dev, profile, chk):
 
 
 @test("paged_input")
+def sources_masks_agree(dev, profile, chk):
+    """INPUT.SOURCES: valid is what the board can offer, selectable lies inside it, wired bits match the blocks."""
+    require_page(dev, INPUT)
+    if not has_command(dev, "INPUT.SOURCES", "GET"):
+        raise Skip("no INPUT.SOURCES on this build")
+    valid, sel = struct.unpack("<HH", read_len(chk, dev, "INPUT.SOURCES", 4))
+    chk.eq(valid & 0x7, 0x7, f"valid mask {valid:#06x} holds USB, S/PDIF 1 and I2S")
+    chk.eq(bool(valid & (1 << INPUT_ADAT)), profile.platform_id == 1, "ADAT valid only on RP2350")
+    chk.eq(sel & ~valid, 0, f"selectable {sel:#06x} lies inside valid {valid:#06x}")
+    chk.ok(valid & (1 << _source(dev)), "the active source is valid")
+    b = input_blocks(dev)
+    for src in (INPUT_USB, 1, INPUT_I2S, 4, 5, 6):
+        chk.eq(bool(sel & (1 << src)), _source_in_block(src, b), f"source {src} selectable == its block")
+    if not b["adat"]:
+        chk.eq(sel & (1 << INPUT_ADAT), 0, "ADAT not selectable while its block is off")
+
+
+@test("paged_input")
 def address_length_direction_errors(dev, profile, chk):
     """Bad addresses, lengths and directions STALL with the matching VC code."""
     require_page(dev, INPUT)

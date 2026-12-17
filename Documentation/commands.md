@@ -439,7 +439,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 |---|---|---|---|---|
 | 0x01 | `SYS` | 2 | 20 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
 | 0x02 | `STORE` | 1 | 12 | Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters |
-| 0x03 | `INPUT` | 2 | 24 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
+| 0x03 | `INPUT` | 3 | 25 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
 | 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 1 | 15 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
@@ -675,6 +675,7 @@ Input source selection, the S/PDIF, I2S and ADAT receivers, LG Sound Sync, AC-3 
 | 0x10 | `SOURCE` | G, S | none | 1 | 1 | DEFERRED, RESTART | Active input source; a SET switches source on the main loop |
 | 0x11 | `STATUS` | G | none | 12 | - |  | Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100 |
 | 0x12 | `SOURCE_NAME` | G, S | source ID | 32 | 1-32 | DEFERRED, FLASH, RESTART | User name of one input source; a leading NUL clears it |
+| 0x13 | `SOURCES` | G | none | 4 | - |  | u16 valid mask (bit n: this board can ever offer source n; ADAT only on RP2350, Bluetooth and AirPlay only with a radio fitted), u16 selectable mask (bit n: a SET of SOURCE to n is accepted now; always inside valid). Little-endian |
 | 0x20 | `SPDIF_RX_STATUS` | G | none | 16 | - |  | S/PDIF receiver status packet |
 | 0x21 | `SPDIF_RX_CH_STATUS` | G | none | 24 | - |  | S/PDIF channel status bytes |
 | 0x22 | `SPDIF_RX_PIN` | G, S | S/PDIF input | 1 | 1 | DEFERRED, RESTART | GPIO of one S/PDIF input; 0xFF restores its default |
@@ -2669,6 +2670,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | SIGGEN_TYPE_DESC | [`MEAS.SIGGEN_TYPE_DESC`](#14-meas-0x09) | `0x0943` |  |
 | SLOT_NAME | [`CS.SLOT_NAME`](#15-cs-0x0a) | `0x0A21` |  |
 | SOURCE | [`INPUT.SOURCE`](#8-input-0x03) | `0x0310` |  |
+| SOURCES | [`INPUT.SOURCES`](#8-input-0x03) | `0x0313` |  |
 | SOURCE_NAME | [`INPUT.SOURCE_NAME`](#8-input-0x03) | `0x0312` |  |
 | SPATIAL_ATTEN | [`FX.SPATIAL_ATTEN`](#13-fx-0x08) | `0x08B8` |  |
 | SPATIAL_BASS_WIDTH | [`FX.SPATIAL_BASS_WIDTH`](#13-fx-0x08) | `0x08B5` |  |

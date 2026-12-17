@@ -127,6 +127,10 @@
 #endif
 #endif
 
+// v2 INPUT.SOURCES masks changed, from the main loop's 50 ms check; never at boot. Coalesced, latest wins.
+// Packet (8 bytes): [ver=2, evt=0x16, flags=0, seq, valid_LE16, selectable_LE16]
+#define NOTIFY_EVT_INPUT_SOURCES     0x16
+
 // v2 protocol version byte (first byte of every v2 packet)
 #define NOTIFY_V2_VERSION            0x02
 
@@ -231,6 +235,9 @@ void notify_push_device_name(const char *name, ParamSource src);
 
 // Pin map generation changed (NOTIFY_EVT_PIN_MAP_CHANGED).  Main loop only.
 void notify_push_pin_map_changed(uint32_t generation);
+
+// INPUT.SOURCES masks changed (NOTIFY_EVT_INPUT_SOURCES).  Main loop only.
+void notify_push_input_sources(uint16_t valid, uint16_t selectable);
 
 #ifdef DSPI_RADIO
 // Radio link state (NOTIFY_EVT_RADIO); a queued unsent entry is refreshed.  Main loop only.

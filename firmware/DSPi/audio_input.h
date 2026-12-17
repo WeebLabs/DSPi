@@ -38,6 +38,7 @@ void airplay_input_chosen(void);   // as bt_audio_input_chosen(), for AirPlay's 
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_BLUETOOTH
 #endif
 bool bt_audio_selectable(void);
+extern bool wireless_absent;   // wireless.h: true when no radio is fitted
 void bt_audio_input_chosen(void);   // a switch queued by hand: the auto switch's way back is forgotten
 #else
 #define INPUT_SOURCE_LAST   INPUT_SOURCE_MAX
@@ -298,6 +299,29 @@ static inline bool input_source_selectable(uint8_t src) {
     if (!input_source_is_spdif(src)) return true;
     return spdif_input_enabled(spdif_index_for_source(src));
 }
+
+// Valid AND possible on this board, whatever its settings: INPUT.SOURCES valid mask. Radio fitted is
+// wireless.h wireless_present(); bench builds keep Bluetooth, as bt_audio_selectable() does.
+static inline bool input_source_present(uint8_t src) {
+    if (!input_source_valid(src)) return false;
+#if !PICO_RP2350
+    if (src == INPUT_SOURCE_ADAT) return false;
+#endif
+#if DSPI_RADIO
+#ifndef DSPI_RADIO_BENCH
+    if (src == INPUT_SOURCE_BLUETOOTH) return !wireless_absent;
+#endif
+#ifdef DSPI_AIRPLAY_INPUT
+    if (src == INPUT_SOURCE_AIRPLAY) return !wireless_absent;
+#endif
+#endif
+    return true;
+}
+
+// INPUT.SOURCES: valid mask (input_source_present) in bits 0..15, selectable within it in 16..31.
+uint32_t input_sources_masks(void);
+// Main loop: push NOTIFY_EVT_INPUT_SOURCES when the masks moved. The first call only seeds.
+void input_sources_notify_sync(void);
 
 // Who asks for a switch. Anything queued by hand (host, control, preset, bulk, factory reset) forgets
 // the input the Bluetooth or AirPlay auto switch would return to ("Bluetooth return on disconnect").

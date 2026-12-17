@@ -51,6 +51,14 @@ static VcResult input_status_get(VcCtx *c) {
     return VC_OK;
 }
 
+// The masks NOTIFY_EVT_INPUT_SOURCES reports, from the same function.
+static VcResult input_sources_get(VcCtx *c) {
+    uint32_t m = input_sources_masks();
+    vc_out_u16(c, 0, (uint16_t)m);
+    vc_out_u16(c, 2, (uint16_t)(m >> 16));
+    return VC_OK;
+}
+
 static VcResult input_source_name_get_h(VcCtx *c) {
     if (!input_source_name_get((uint8_t)c->addr, (char *)c->out)) return VC_ERR_ADDRESS;
     return VC_OK;
