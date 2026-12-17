@@ -424,14 +424,14 @@ static void test_session(void) {
     strcat(announce, "volume\r\n");
     CHECK(req(announce) && has("Content-Length: 20") && has("\r\n\r\nvolume: -20.000000\r\n"), "GET_PARAMETER volume");
 
-    // RTP: 125 packets/s, sizes 44 to 1,424 B, one gap, one reordered, control and timing traffic.
+    // RTP: 125 packets/s, sizes 44 to 1,424 B, one gap, one reordered (past the 5 s holdoff), control and timing traffic.
     uint32_t t = now_us;
     uint16_t seq = 1000;
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 800; i++) {
         set_now(t + (uint32_t)((uint64_t)i * 352u * 1000000u / 44100u));
         uint16_t plen = (uint16_t)(32 + (i * 37) % (1424 - 44));
         if (i == 100) seq++;                                  // one lost
-        if (i == 200) rtp(AP_PORT_AUDIO, PEER_IP, (uint16_t)(seq - 3), (uint32_t)(i - 3) * 352u, apv_good, 32);   // reordered
+        if (i == 700) rtp(AP_PORT_AUDIO, PEER_IP, (uint16_t)(seq - 3), (uint32_t)(i - 3) * 352u, apv_good, 32);   // reordered
         rtp(AP_PORT_AUDIO, PEER_IP, seq++, (uint32_t)i * 352u, i == 150 ? apv_bad : apv_good, plen);
         if (i % 125 == 0) rtp(AP_PORT_CONTROL, PEER_IP, 7, 0, NULL, 8);
         if (i == 10) rtp(AP_PORT_TIMING, PEER_IP, 7, 0, NULL, 20);
@@ -439,26 +439,26 @@ static void test_session(void) {
         pump();
     }
     const ApRtpStats *r = &A.rtp;
-    CHECK(r->packets == 301 && r->gaps == 1 && r->reorder == 1, "packets %u gaps %u reorder %u", r->packets, r->gaps,
+    CHECK(r->packets == 801 && r->gaps == 1 && r->reorder == 1, "packets %u gaps %u reorder %u", r->packets, r->gaps,
           r->reorder);
     CHECK(r->largest == 12 + 32 + (uint16_t)((299 * 37) % 1380) || r->largest >= 1300, "largest %u", r->largest);
-    CHECK(r->control == 3 && r->timing == 1 && r->foreign == 1, "control %u timing %u foreign %u", r->control, r->timing,
+    CHECK(r->control == 7 && r->timing == 1 && r->foreign == 1, "control %u timing %u foreign %u", r->control, r->timing,
           r->foreign);
-    CHECK(r->proofs_ok >= 2 && r->proofs_bad == 0, "key proofs: %u good, %u bad", r->proofs_ok, r->proofs_bad);
-    // Arrivals in the first second of the stream, before its timeline settles, are not counted.
+    CHECK(r->proofs_ok >= 6 && r->proofs_bad == 0, "key proofs: %u good, %u bad", r->proofs_ok, r->proofs_bad);
+    // Arrivals in the first 5 s of the stream (627 packets) are not counted.
     CHECK(r->hist[0] > 150 && r->hist[0] < 200 && r->hist[0] + r->hist[1] + r->hist[2] == r->hist[0] && r->max_gap_us <= 8000,
-          "settled 8 ms arrivals in the first bin (%u, max %u us)", r->hist[0], r->max_gap_us);
+          "8 ms arrivals after the holdoff in the first bin (%u, max %u us)", r->hist[0], r->max_gap_us);
     CHECK(r->worst_late_us > 23000 && r->worst_late_us < 25000, "worst lateness is the reordered packet, 3 frames (%u us)",
           r->worst_late_us);
     // A packet 30 ms late, then a second of packets with a bad header: the proof catches it.
     set_now(now_us + 38000);
-    rtp(AP_PORT_AUDIO, PEER_IP, seq++, 300u * 352u, apv_good, 100);
+    rtp(AP_PORT_AUDIO, PEER_IP, seq++, 800u * 352u, apv_good, 100);
     pump();   // arrival statistics are taken in by the job
     CHECK(r->worst_late_us >= 29000 && r->hist[2] == 1, "late packet seen (%u us)", r->worst_late_us);
     t = now_us;
     for (int i = 0; i < 150; i++) {
         set_now(t + (uint32_t)((uint64_t)i * 352u * 1000000u / 44100u));
-        rtp(AP_PORT_AUDIO, PEER_IP, seq++, (301u + (uint32_t)i) * 352u, apv_bad, 100);
+        rtp(AP_PORT_AUDIO, PEER_IP, seq++, (801u + (uint32_t)i) * 352u, apv_bad, 100);
         pump();
     }
     CHECK(r->proofs_bad >= 1, "a wrong header is caught");
@@ -1135,7 +1135,8 @@ static void stream_run(void) {
             A.st.ref_t -= 0x70000000u;
             A.st.ref_base += (int32_t)((int64_t)A.sess.ppm_x100 * 0x70000000 / 100000000);
         }
-        if (sc.age_at && t == sc.age_at + 2000000u) sc.aged_ok = A.st.locked && now_us - A.st.ref_t < 2000000u;
+        if (sc.age_at && t == sc.age_at + 2000000u)
+            sc.aged_ok = A.st.locked && !A.st.hold && now_us - A.st.ref_t < 2000000u;
         if (sc.garbage && rnd32() % 1000u < sc.garbage) {
             uint8_t g[64];
             uint16_t gn = (uint16_t)(rnd32() % sizeof g);
@@ -1246,7 +1247,8 @@ static void test_stream_steady(void) {
 }
 
 static void test_stream_loss(void) {
-    unsigned ten[AP_HYP] = { 10, 10, 10, 10, 10, 10, 10 };
+    // Depths count only packets judged after the 5 s holdoff: of the ten lost, 637 to 937.
+    unsigned four[AP_HYP] = { 4, 4, 4, 4, 4, 4, 4 };
     // 1% loss, nobody answers: two requests each, nine one-packet underruns (packet 37 falls while the stream settles).
     s5_begin(U_RP2350, 100);
     sc_reset(1000, 6000000u);
@@ -1259,8 +1261,8 @@ static void test_stream_loss(void) {
     CHECK(S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_ASKED) == 20 && S5(AP_S_RS_GOT) == 0, "loss: 20 requests (%u)", S5(AP_S_RS_REQ));
     CHECK(rsq_n == 20 && rsq[0].first == sc.seq0 + 37 && rsq[0].n == 1 && rsq[1].first == sc.seq0 + 37 &&
           rsq[1].at - rsq[0].at >= 30000u && rsq[1].at - rsq[0].at <= 31000u, "loss: request, then one more 30 ms later");
-    expect_hyp(ten, "loss");
-    CHECK(S5(AP_S_HYP_EV0) == 10 && S5(AP_S_HYP_EV0 + 6) == 10, "loss: ten events at every depth");
+    expect_hyp(four, "loss");
+    CHECK(S5(AP_S_HYP_EV0) == 4 && S5(AP_S_HYP_EV0 + 6) == 4, "loss: four events at every depth");
 
     // Answered after 5 ms: nothing missed, one request each.
     s5_begin(U_RP2350, 100);
@@ -1285,7 +1287,7 @@ static void test_stream_loss(void) {
     CHECK(S5(AP_S_MISSED) == 9 && S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_GOT) == 20 && S5(AP_S_RS_USEFUL) == 0 &&
           S5(AP_S_LATE) == 20, "late resends: missed %u, requests %u, got %u, useful %u, late %u", S5(AP_S_MISSED),
           S5(AP_S_RS_REQ), S5(AP_S_RS_GOT), S5(AP_S_RS_USEFUL), S5(AP_S_LATE));
-    unsigned want[AP_HYP] = { 10, 10, 10, 10, 0, 0, 0 };   // best copy about 158 ms late
+    unsigned want[AP_HYP] = { 4, 4, 4, 4, 0, 0, 0 };   // best copy about 158 ms late
     expect_hyp(want, "late resends");
 }
 
@@ -1317,10 +1319,10 @@ static void test_stream_reorder_dup(void) {
 }
 
 static void test_stream_stall(void) {
-    // Packets 300 to 424 (a second) all arrive with 425: what was due meanwhile is late.
+    // Packets 700 to 824 (a second, past the holdoff) all arrive with 825: what was due meanwhile is late.
     s5_begin(U_RP2350, 143);
     sc_reset(1000, 6000000u);
-    for (int i = 300; i < 425; i++) sc.arr[i] = pkt_us(425);
+    for (int i = 700; i < 825; i++) sc.arr[i] = pkt_us(825);
     stream_run();
     ov_check("stream_stall 1", 1);
     // 109: the playout gives a packet up AP_GIVEUP frames (4.4 ms) before the outputs reach it, one more than at its due time.
@@ -1331,8 +1333,8 @@ static void test_stream_stall(void) {
     for (unsigned k = 0; k < AP_HYP; k++) {
         static const unsigned d[AP_HYP] = { 40, 60, 100, 150, 200, 250, 300 };
         want[k] = 0;
-        for (int i = 300; i < 425; i++)
-            if ((pkt_us(425) - pkt_us(i)) / 2000u * 2u > d[k]) want[k]++;
+        for (int i = 700; i < 825; i++)
+            if ((pkt_us(825) - pkt_us(i)) / 2000u * 2u > d[k]) want[k]++;
     }
     expect_hyp(want, "stall");
     CHECK(S5(AP_S_HYP_EV0) == 1 && S5(AP_S_HYP_EV0 + 6) == 1, "stall: one event at each depth");
@@ -1357,6 +1359,62 @@ static void test_stream_start_stall(void) {
           S5(AP_S_UNDERRUNS));
     CHECK(A.rtp.max_gap_us < 20000u && A.rtp.worst_late_us < 20000u, "start stall: gap %u us, lateness %u us not counted",
           A.rtp.max_gap_us, A.rtp.worst_late_us);
+}
+
+// Packets first to first + n - 1 all arrive with first + n: a 479 ms stall when n is 60.
+static void stall_at(int first, int n) {
+    for (int i = first; i < first + n; i++) sc.arr[i] = sc.arr[first + n];
+}
+static uint32_t hyp_total(void) {
+    uint32_t m = 0;
+    for (unsigned k = 0; k < AP_HYP; k++) m += S5(AP_S_HYP_MISS0 + k);
+    return m;
+}
+static bool hold_clean(void) {
+    return A.rtp.max_gap_us < 20000u && A.rtp.worst_late_us < 20000u && A.rtp.hist[5] == 0 && hyp_total() == 0;
+}
+static bool hold_seen(void) {
+    return A.rtp.max_gap_us > 470000u && A.rtp.worst_late_us > 470000u && A.rtp.hist[5] == 1 && hyp_total() > 0;
+}
+
+// Gaps, lateness and depths wait 5 s after each stream start (first packet, after FLUSH, after an idle end).
+static void test_stream_holdoff(void) {
+    s5_begin(U_RP2350, 143);
+    sc_reset(1000, 6000000u);
+    stall_at(250, 60);   // 2 s in
+    stream_run();
+    CHECK(hold_clean() && A.rtp.hist[0] > 300, "holdoff: stall 2 s in not recorded (gap %u us, lateness %u us, depth "
+          "misses %u, 8 ms arrivals after it %u)", A.rtp.max_gap_us, A.rtp.worst_late_us, hyp_total(), A.rtp.hist[0]);
+    CHECK(!A.st.playing && A.st.hold, "holdoff: set again once the stream has ended");
+
+    s5_begin(U_RP2350, 143);
+    sc_reset(1000, 6000000u);
+    stall_at(800, 60);   // 6.4 s in
+    stream_run();
+    CHECK(hold_seen(), "holdoff: the same stall 6.4 s in recorded (gap %u us, lateness %u us, depth misses %u)",
+          A.rtp.max_gap_us, A.rtp.worst_late_us, hyp_total());
+
+    // FLUSH at 6.4 s, the next stream 2 s later: the stall 2 s into it is not recorded, one 6 s into it is.
+    for (int late = 0; late < 2; late++) {
+        s5_begin(U_RP2350, 143);
+        sc_reset(late ? 1800 : 1500, 6000000u);
+        for (int i = 800; i < sc.n; i++) sc.arr[i] = pkt_us(i) + 2000000u;
+        sc.flush_at = pkt_us(800);
+        sc.flush_seq = (uint16_t)(sc.seq0 + 800);
+        stall_at(late ? 1550 : 1050, 60);
+        stream_run();
+        CHECK(S5(AP_S_STARTS) == 2 && (late ? hold_seen() : hold_clean()), "holdoff after FLUSH, stall %s s in: %s (gap %u "
+              "us, lateness %u us, depth misses %u)", late ? "6" : "2", late ? "recorded" : "not recorded",
+              A.rtp.max_gap_us, A.rtp.worst_late_us, hyp_total());
+    }
+
+    // No FLUSH: 7 s without packets end the stream. The gap is not recorded and lateness restarts its line.
+    s5_begin(U_RP2350, 143);
+    sc_reset(1700, 6000000u);
+    for (int i = 800; i < sc.n; i++) sc.arr[i] = pkt_us(i) + 7000000u;
+    stream_run();
+    CHECK(S5(AP_S_STARTS) == 2 && hold_clean() && A.rtp.hist[0] > 300, "holdoff after an idle end: gap %u us, lateness "
+          "%u us, depth misses %u", A.rtp.max_gap_us, A.rtp.worst_late_us, hyp_total());
 }
 
 static void test_stream_flush(void) {
@@ -1412,7 +1470,7 @@ static void test_stream_wrap_and_clock(void) {
     sc.age_at = 25000000u;
     stream_run();
     ov_check("stream_wrap_and_clock 3", 1);
-    CHECK(sc.aged_ok, "aged stream: still locked, clock reference moved before the wrap");
+    CHECK(sc.aged_ok, "aged stream: still locked, holdoff still over, clock reference moved before the wrap");
     CHECK(A.sess.ppm_x100 > 9000 && A.sess.ppm_x100 < 11000, "aged stream: sender clock +100 ppm (%d.%02d)",
           A.sess.ppm_x100 / 100, A.sess.ppm_x100 % 100);
 }
@@ -1431,11 +1489,11 @@ static void test_stream_challenge_and_depths(void) {
     CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_MISSED) == 0 && S5(AP_S_PLAYED) >= 580, "mid-stream signature: starts %u played %u",
           S5(AP_S_STARTS), S5(AP_S_PLAYED));
 
-    // Lateness by design: every 50th packet late by 50 to 320 ms. Each depth misses what exceeds it.
+    // Lateness by design: past the holdoff, every 50th packet late by 50 to 320 ms. Each depth misses what exceeds it.
     s5_begin(U_RP2350, 100);
-    sc_reset(1050, 6000000u);
+    sc_reset(1750, 6000000u);
     static const uint32_t late[7] = { 50, 80, 120, 170, 220, 270, 320 };
-    for (int i = 25, j = 0; i < sc.n; i += 50, j++) sc.arr[i] += late[j % 7] * 1000u;
+    for (int i = 675, j = 0; i < sc.n; i += 50, j++) sc.arr[i] += late[j % 7] * 1000u;
     stream_run();
     ov_check("stream_challenge_and_depths 2", 1);
     unsigned want_h[AP_HYP] = { 21, 18, 15, 12, 9, 6, 3 };
@@ -1791,6 +1849,7 @@ int main(int argc, char **argv) {
     test_restart_misses();
     test_stream_stall();
     test_stream_start_stall();
+    test_stream_holdoff();
     test_stream_flush();
     test_stream_wrap_and_clock();
     test_stream_challenge_and_depths();

@@ -636,7 +636,8 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     put16(out + 84, (uint16_t)sizeof(InputCaptureArena));
     put16(out + 86, AP_LENT_BYTES(s_lent));
     out[92] = (uint8_t)((s_sel ? 1u : 0u) | (airplay_live ? 2u : 0u) | (a && a->st.playing ? 4u : 0u) |
-                        (a && a->alac_ok ? 8u : 0u) | (airplay_selectable() ? 16u : 0u));
+                        (a && a->alac_ok ? 8u : 0u) | (airplay_selectable() ? 16u : 0u) |
+                        (a && a->st.playing && a->st.hold ? 32u : 0u));
     put16(out + 140, (uint16_t)AP_STG_N);
     put16(out + 142, (uint16_t)AP_PLAY_OFF);
     if (!a) return;

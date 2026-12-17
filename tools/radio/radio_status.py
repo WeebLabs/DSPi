@@ -50,7 +50,8 @@ AP_ERRORS = "NONE REQUEST METHOD STATE CHALLENGE KEY UNWRAP TX BT_STREAMING FORM
 AP_FLAGS = ((0x01, "on"), (0x02, "leased"), (0x04, "lent"), (0x08, "key"), (0x10, "advertised"),
             (0x20, "not-input"), (0x40, "bt-streaming"))
 # From byte 92 (stage 7): AirPlay as the input, and its playout (radio/ap_play.h AP_PL_*).
-AP_IN_FLAGS = ((0x01, "input"), (0x02, "locked"), (0x04, "stream"), (0x08, "alac-ok"), (0x10, "selectable"))
+AP_IN_FLAGS = ((0x01, "input"), (0x02, "locked"), (0x04, "stream"), (0x08, "alac-ok"), (0x10, "selectable"),
+               (0x20, "settling"))
 AP_PL_STATES = "IDLE TIMING RUNNING FADING HELD".split()
 AP_PL_FIELDS = ("trim_x100 err_us resyncs dry skips bad late units unit_us unit_worst_us pull_worst_us fill_min "
                 "windows stage_frames play_off").split()
@@ -964,7 +965,9 @@ def fmt_airplay(d, c):
              f"worst step {d['job_worst_us']} us",
              f"rtp        {d['packets']} packets, {d['bytes']} bytes, {d['gaps']} missing, {d['reorder']} reordered, "
              f"largest {d['largest']} B; control {d['control']}, timing {d['timing']}, foreign {d['foreign']}",
-             f"arrival    longest gap {d['max_gap_us'] / 1000:.1f} ms, worst lateness {d['worst_late_us'] / 1000:.1f} ms; "
+             f"arrival    (from 5 s after each stream start"
+             f"{'; settling now' if d['in_flags'] & 0x20 else ''}) longest gap {d['max_gap_us'] / 1000:.1f} ms, "
+             f"worst lateness {d['worst_late_us'] / 1000:.1f} ms; "
              f"gaps <10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in d['hist'])}; last packet "
              f"{'never' if d['since_ms'] == 0xFFFFFFFF else str(d['since_ms']) + ' ms ago'}",
              f"memory     arena {d['lease_bytes']} B, "
@@ -1050,7 +1053,8 @@ def fmt_stream(d):
         f"steps      worst us: " + ", ".join(f"{n} {v}" for n, v in zip(AS_UNITS, d["unit_worst"])) +
         f"; {d['steps']} steps, {d['job_us'] / 1e6:.2f} s in all, {d['steps_over']} "
         f"({100.0 * d['steps_over'] / max(d['steps'], 1):.1f} %) past 100 us (since the last clear)",
-        "hypothetical depths (from arrival times alone; a packet misses a depth when it arrives later than that):",
+        "hypothetical depths (from arrival times alone, from 5 s after each stream start; a packet misses a depth when it "
+        "arrives later than that):",
         fmt_hyp(d),
     ]
     if total:

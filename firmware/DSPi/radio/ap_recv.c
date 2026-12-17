@@ -33,6 +33,7 @@ enum { RSA_NONE = 0, RSA_SIGN, RSA_UNWRAP };
 #define AP_PPM_REF_US  10000000u
 #define AP_PPM_SPAN_US 1800000000u   // the clock figure's longest span, 30 min
 #define AP_IDLE_US     5000000u     // no packet for this long: the stream has ended
+#define AP_HOLD_US     5000000u     // arrival gaps, lateness and depths go unrecorded this long after a stream start
 #define AP_RESEND_US   30000u
 #define AP_HYP_KEEP    48u          // packets a slot waits for a late copy before it is judged (383 ms)
 #define AP_REANCHOR    441000u      // ten seconds of frames
@@ -342,6 +343,7 @@ uint16_t ap_recv_default_ms(const ApRecv *a) {
 
 static AP_HOT_FLASH(08) void hyp_judge(ApRecv *a, bool missing, uint8_t v) {
     ApStream *s = &a->st;
+    if (s->hold) return;   // judged 383 ms after arrival, so the holdoff ends that much early for depths
     for (unsigned i = 0; i < AP_HYP; i++) {
         uint8_t b = (uint8_t)(1u << i);
         if (missing || (uint32_t)v * 2u > k_hyp_ms[i]) {
@@ -408,6 +410,7 @@ static void stream_stop(ApRecv *a) {
     if (s->run_on) extreme(a, AP_X_RUN, s->run);
     for (uint64_t m = s->have; m; m &= m - 1u) ring_free(a, rec_at(a, s->idx[ctz64(m)]));
     s->playing = s->locked = s->run_on = s->dec_busy = s->newest_ok = false;
+    s->hold = true;   // after hyp_end(): until the next start's holdoff ends, nothing is recorded
     s->have = s->dec = 0;
     memset(s->rs, 0, sizeof s->rs);
     memset(s->hyp, 0xFF, sizeof s->hyp);
@@ -448,6 +451,7 @@ static AP_COLD void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t 
     s->hyp_miss_prev = 0;
     s->proof_due = now;
     s->gen++;
+    a->anchored = false;   // a new timeline: the lateness line restarts at the next packet
     count(a, AP_S_STARTS);
 }
 
@@ -485,6 +489,7 @@ static void floor_note(ApStream *s, int32_t off, uint32_t now) {
         s->base = off;
     }
     s->locked = s->locked || now - s->start_t >= AP_LOCK_US;   // latched: the elapsed time wraps in 71.6 min
+    if (now - s->start_t >= AP_HOLD_US) s->hold = false;        // only clears, so the wrap cannot set it
     s->warm = s->warm || s->locked;
 }
 
@@ -558,9 +563,10 @@ static AP_COLD void sync_in(ApRecv *a, uint32_t less, uint32_t rtp, uint32_t now
 
 static const uint32_t k_bins_us[AP_GAP_BINS - 1] = { 10000u, 20000u, 50000u, 100000u, 200000u };
 
-// The stage 4 arrival statistics of one audio packet.
+// The stage 4 arrival statistics of one audio packet. Gaps and lateness wait out the holdoff (ApStream.hold).
 static void rtp_stats(ApRecv *a, uint16_t seq, uint32_t ts, uint16_t len, uint32_t now) {
     ApRtpStats *r = &a->rtp;
+    bool rec = !a->st.hold;
     if (len > r->largest) r->largest = len;
     if (!a->seq_valid) {
         a->seq_valid = true;
@@ -574,9 +580,7 @@ static void rtp_stats(ApRecv *a, uint16_t seq, uint32_t ts, uint16_t len, uint32
             inc16(&r->reorder);
         }
     }
-    // The start-up burst and stall of a new stream are not the network: settled streams only.
-    bool settled = a->st.locked || a->st.warm;
-    if (a->last_us && settled) {
+    if (a->last_us && rec) {
         uint32_t g = now - a->last_us;
         if (g > r->max_gap_us) r->max_gap_us = g;
         unsigned b = 0;
@@ -596,7 +600,7 @@ static void rtp_stats(ApRecv *a, uint16_t seq, uint32_t ts, uint16_t len, uint32
         if (dv < a->d_min) a->d_min = dv;
         uint64_t l64 = (uint64_t)(dv - a->d_min);
         uint32_t late = l64 > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)l64;
-        if (settled && late > r->worst_late_us) r->worst_late_us = late;
+        if (rec && late > r->worst_late_us) r->worst_late_us = late;
     }
 }
 

@@ -92,6 +92,7 @@ typedef struct {
 typedef struct {
     bool     on, playing, locked, ppm_ref;
     bool     warm;                           // locked once since SETUP: a restart's misses count from its start
+    bool     hold;                           // no stream, or within AP_HOLD_US of start_t: arrival statistics wait
     uint16_t cap, head, tail, used;          // byte ring over ApRecv.u, then ApRecv.u2
     uint16_t seam;                           // ring offset where the span at u ends (cap with no u2)
     uint16_t idx[AP_IDX];                    // record offset by sequence number mod AP_IDX
