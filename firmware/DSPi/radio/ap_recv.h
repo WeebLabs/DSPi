@@ -163,9 +163,9 @@ typedef struct {
     RateWin  rate;                          // audio payload bit/s (RTP header excluded), last whole second
     ApInfo   info;
     uint16_t unit_worst[AP_U_COUNT];
-    uint32_t job_us, steps;                 // background time and steps since the last clear
-    uint16_t steps_over;                    // steps past AP_STEP_OVER_US
     uint16_t est_us[3];                     // last cost of each kind of job unit (AP_UNIT_*)
+    uint32_t job_us, steps;                 // background time and steps since the last clear
+    uint32_t steps_over;                    // steps past AP_STEP_OVER_US
     uint32_t flush_rq;                      // FLUSH RTP-Info seq, with bit 31 set when given
     ApStream st;
     ApStreamStats sess, cum;                // this (or the last) session, and every earlier one

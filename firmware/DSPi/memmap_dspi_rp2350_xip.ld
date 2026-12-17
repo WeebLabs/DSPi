@@ -124,6 +124,9 @@ SECTIONS
            The extra newlib patterns cover Arm GNU toolchains that link
            libg.a with libc_a-*.o member names; the SDK pattern misses them
            and mem* would silently land in flash. */
+        /* DSPi: AirPlay hot flash run (AP_HOT_FLASH in radio/radio_ram.h), contiguous and in key
+           order. Matches nothing in images without AirPlay. See "AirPlay hot flash run". */
+        *(SORT_BY_NAME(.text.ap_hot.*))
         *(EXCLUDE_FILE(*libgcc.a: *libc.a:*lib_a-mem*.o *libm.a:
             *libg.a:*lib_a-mem*.o *libc.a:*libc_a-mem*.o *libg.a:*libc_a-mem*.o
             *tinyusb/src/device/usbd.c.o *tinyusb/src/device/usbd_control.c.o

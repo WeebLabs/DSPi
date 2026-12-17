@@ -5,6 +5,7 @@
 #include "ap_recv.h"
 #include "ap_play.h"
 #include "ap_prof.h"
+#include "radio_ram.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -196,18 +197,21 @@ static void extreme(ApRecv *a, unsigned i, int32_t v) {
 }
 
 static void count(ApRecv *a, unsigned i) { a->sess.n[i]++; }
+// The 16-bit status counters saturate: a wrapped count reads as a small one.
+static void inc16(uint16_t *c) { if (*c != 0xFFFFu) (*c)++; }
 
 // ---- jitter ring ----
 
+// Ring accessors stay inline on the per-packet path. AP_COLD keeps rare work out of the hot flash
+// run ("AirPlay hot flash run" in current_architecture.md).
+#define AP_RING_INLINE static inline __attribute__((always_inline))
+#define AP_COLD __attribute__((noinline, cold))
+
 // Ring offset x as an address: the span at u up to the seam, then the span at u2.
-static uint8_t *ring_p(const ApRecv *a, uint32_t x) {
+AP_RING_INLINE uint8_t *ring_p(const ApRecv *a, uint32_t x) {
     return x < a->st.seam ? a->u + x : a->u2 + (x - a->st.seam);
 }
-static ApRec *rec_at(ApRecv *a, uint16_t off) { return (ApRec *)(void *)ring_p(a, off); }
-static uint16_t rec_off(const ApRecv *a, const ApRec *r) {
-    uintptr_t d = (uintptr_t)r - (uintptr_t)a->u;
-    return (uint16_t)(d < a->st.seam ? d : a->st.seam + ((uintptr_t)r - (uintptr_t)a->u2));
-}
+AP_RING_INLINE ApRec *rec_at(ApRecv *a, uint16_t off) { return (ApRec *)(void *)ring_p(a, off); }
 static uint16_t rec_size(uint16_t len) { return (uint16_t)(AP_REC_HDR + ((len + 3u) & ~3u)); }
 // No variable 64-bit shift, ctzll or popcountll: on M0+ those call helpers the SDK places in RAM.
 static unsigned ctz64(uint64_t m) {
@@ -220,34 +224,51 @@ static uint64_t bit(uint16_t seq) {
     return k < 32u ? b : (uint64_t)b << 32;
 }
 
+// Ring offset of the record in seq's slot (valid while held() finds it).
+AP_RING_INLINE uint16_t slot_off(const ApStream *s, uint16_t seq) { return s->idx[seq & (AP_IDX - 1u)]; }
+
 // The record of seq, or NULL.
-static ApRec *held(ApRecv *a, uint16_t seq) {
+AP_RING_INLINE ApRec *held(ApRecv *a, uint16_t seq) {
     ApStream *s = &a->st;
     if (!(s->have & bit(seq))) return NULL;
-    ApRec *r = rec_at(a, s->idx[seq & (AP_IDX - 1u)]);
+    ApRec *r = rec_at(a, slot_off(s, seq));
     return r->seq == seq ? r : NULL;
 }
 
 // Offset x of the ring, wrapped once.
-static uint16_t wrap(const ApStream *s, uint32_t x) { return (uint16_t)(x >= s->cap ? x - s->cap : x); }
+AP_RING_INLINE uint16_t wrap(const ApStream *s, uint32_t x) { return (uint16_t)(x >= s->cap ? x - s->cap : x); }
 // Bytes from offset x to the end of its span (the seam or the ring's end).
-static uint16_t ring_run(const ApStream *s, uint16_t x) { return (uint16_t)(x < s->seam ? s->seam - x : s->cap - x); }
+AP_RING_INLINE uint16_t ring_run(const ApStream *s, uint16_t x) {
+    return (uint16_t)(x < s->seam ? s->seam - x : s->cap - x);
+}
+// Payload byte offset of the record at ring offset off, plus k.
+AP_RING_INLINE uint16_t pay_at(const ApRecv *a, uint16_t off, uint32_t k) {
+    return wrap(&a->st, (uint32_t)off + AP_REC_HDR + k);
+}
 
-// n bytes at offset x, in two pieces when they cross a span end (a record crosses at most one).
-static void ring_get(const ApRecv *a, uint8_t *dst, uint16_t x, uint16_t n) {
-    uint16_t run = ring_run(&a->st, x), first = run < n ? run : n;
+// n bytes at offset x across a span end, in two pieces (a record crosses at most one end).
+static AP_COLD void ring_get_split(const ApRecv *a, uint8_t *dst, uint16_t x, uint16_t n) {
+    uint16_t first = ring_run(&a->st, x);
     memcpy(dst, ring_p(a, x), first);
     memcpy(dst + first, ring_p(a, wrap(&a->st, (uint32_t)x + first)), (size_t)(n - first));
 }
-static void ring_put(ApRecv *a, uint16_t x, const uint8_t *src, uint16_t n) {
-    uint16_t run = ring_run(&a->st, x), first = run < n ? run : n;
+static AP_COLD void ring_put_split(ApRecv *a, uint16_t x, const uint8_t *src, uint16_t n) {
+    uint16_t first = ring_run(&a->st, x);
     memcpy(ring_p(a, x), src, first);
     memcpy(ring_p(a, wrap(&a->st, (uint32_t)x + first)), src + first, (size_t)(n - first));
+}
+AP_RING_INLINE void ring_get(const ApRecv *a, uint8_t *dst, uint16_t x, uint16_t n) {
+    if (__builtin_expect(ring_run(&a->st, x) < n, 0)) ring_get_split(a, dst, x, n);
+    else memcpy(dst, ring_p(a, x), n);
+}
+AP_RING_INLINE void ring_put(ApRecv *a, uint16_t x, const uint8_t *src, uint16_t n) {
+    if (__builtin_expect(ring_run(&a->st, x) < n, 0)) ring_put_split(a, x, src, n);
+    else memcpy(ring_p(a, x), src, n);
 }
 
 // Room for a record of n payload bytes at the head. The header never crosses a span end (a span's
 // last 4 or 8 bytes are skipped); the payload may run on into the next span.
-static ApRec *ring_alloc(ApRecv *a, uint16_t n) {
+static AP_HOT_FLASH(33) ApRec *ring_alloc(ApRecv *a, uint16_t n, uint16_t *off) {
     ApStream *s = &a->st;
     if (s->used == 0) s->head = s->tail = s->proc = 0;
     uint16_t run = ring_run(s, s->head);
@@ -257,11 +278,12 @@ static ApRec *ring_alloc(ApRecv *a, uint16_t n) {
     uint16_t at = wrap(s, (uint32_t)s->head + pad);
     s->head = wrap(s, (uint32_t)at + need);
     s->used = (uint16_t)(s->used + pad + need);
+    *off = at;
     return rec_at(a, at);
 }
 
 // Frees one record; the tail moves past every freed record (and skipped end) in front of it.
-static void ring_free(ApRecv *a, ApRec *r) {
+static AP_HOT_FLASH(09) void ring_free(ApRecv *a, ApRec *r) {
     ApStream *s = &a->st;
     r->len |= AP_REC_FREE;
     while (s->used) {
@@ -279,12 +301,7 @@ static void ring_free(ApRecv *a, ApRec *r) {
     }
 }
 
-// Payload byte offset of record r, plus k.
-static uint16_t pay_at(ApRecv *a, const ApRec *r, uint32_t k) {
-    return wrap(&a->st, (uint32_t)rec_off(a, r) + AP_REC_HDR + k);
-}
-
-static void slot_drop(ApRecv *a, uint16_t seq) {
+static AP_HOT_FLASH(10) void slot_drop(ApRecv *a, uint16_t seq) {
     ApStream *s = &a->st;
     ApRec *r = held(a, seq);
     if (r) ring_free(a, r);
@@ -323,7 +340,7 @@ uint16_t ap_recv_default_ms(const ApRecv *a) {
 
 // ---- hypothetical depths: each packet judged once, from its best arrival against the envelope ----
 
-static void hyp_judge(ApRecv *a, bool missing, uint8_t v) {
+static AP_HOT_FLASH(08) void hyp_judge(ApRecv *a, bool missing, uint8_t v) {
     ApStream *s = &a->st;
     for (unsigned i = 0; i < AP_HYP; i++) {
         uint8_t b = (uint8_t)(1u << i);
@@ -347,7 +364,7 @@ static void hyp_retire_to(ApRecv *a, uint16_t end) {
     }
 }
 
-static void hyp_end(ApRecv *a) {
+static AP_COLD void hyp_end(ApRecv *a) {
     ApStream *s = &a->st;
     if (s->newest_ok) hyp_retire_to(a, (uint16_t)(s->newest + 1u));
 }
@@ -413,7 +430,7 @@ static void stream_on(ApRecv *a) {
     s->on = true;
 }
 
-static void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t now) {
+static AP_COLD void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t now) {
     ApStream *s = &a->st;
     stream_stop(a);
     uint32_t top = ap_recv_max_ms(a);
@@ -434,7 +451,7 @@ static void stream_start(ApRecv *a, uint16_t seq, uint32_t ts, uint32_t now) {
     count(a, AP_S_STARTS);
 }
 
-static void resend_add(ApRecv *a, uint16_t first, uint16_t n) {
+static AP_COLD void resend_add(ApRecv *a, uint16_t first, uint16_t n) {
     ApStream *s = &a->st;
     int16_t behind = (int16_t)(s->play_seq - first);
     if (behind > 0) {
@@ -471,9 +488,9 @@ static void floor_note(ApStream *s, int32_t off, uint32_t now) {
     s->warm = s->warm || s->locked;
 }
 
-// Takes in an audio record (stored at arrival) or frees it; one not stored (the ring was full) only
-// counts. now is its arrival time.
-static void audio_in(ApRecv *a, ApRec *r, bool resent, bool stored) {
+// Takes in an audio record (stored at arrival, at ring offset at) or frees it; one not stored (the ring
+// was full) only counts. now is its arrival time.
+static void audio_in(ApRecv *a, ApRec *r, uint16_t at, bool resent, bool stored) {
     ApStream *s = &a->st;
     uint16_t seq = r->seq;
     uint32_t ts = r->ts, now = r->t;
@@ -521,14 +538,14 @@ static void audio_in(ApRecv *a, ApRec *r, bool resent, bool stored) {
     }
     if (s->have & bit(seq)) slot_drop(a, (uint16_t)(seq - AP_IDX));   // never expected: a slot left behind
     r->len &= (uint16_t)AP_REC_LEN;
-    s->idx[seq & (AP_IDX - 1u)] = rec_off(a, r);
+    s->idx[seq & (AP_IDX - 1u)] = at;
     s->have |= bit(seq);
     s->dec &= ~bit(seq);
     count(a, AP_S_STORED);
     if (resent) count(a, AP_S_RS_USEFUL);
 }
 
-static void sync_in(ApRecv *a, uint32_t less, uint32_t rtp, uint32_t now) {
+static AP_COLD void sync_in(ApRecv *a, uint32_t less, uint32_t rtp, uint32_t now) {
     ApStream *s = &a->st;
     count(a, AP_S_SYNC);
     extreme(a, AP_X_SLAT, (int32_t)(rtp - less));
@@ -554,7 +571,7 @@ static void rtp_stats(ApRecv *a, uint16_t seq, uint32_t ts, uint16_t len, uint32
             r->gaps += (uint32_t)(ds - 1);
             a->last_seq = seq;
         } else {
-            r->reorder++;
+            inc16(&r->reorder);
         }
     }
     // The start-up burst and stall of a new stream are not the network: settled streams only.
@@ -564,7 +581,7 @@ static void rtp_stats(ApRecv *a, uint16_t seq, uint32_t ts, uint16_t len, uint32
         if (g > r->max_gap_us) r->max_gap_us = g;
         unsigned b = 0;
         while (b < AP_GAP_BINS - 1u && g >= k_bins_us[b]) b++;
-        r->hist[b]++;
+        inc16(&r->hist[b]);
     }
     a->last_us = now ? now : 1u;
     // Lateness: arrival minus RTP time (44.1 kHz, about 22.676 us per sample) against its minimum.
@@ -583,8 +600,8 @@ static void rtp_stats(ApRecv *a, uint16_t seq, uint32_t ts, uint16_t len, uint32
     }
 }
 
-// One datagram taken in, in arrival order: from the ring, or (stored false) a header alone.
-static void take_in(ApRecv *a, ApRec *r, const uint8_t *p, bool stored) {
+// One datagram taken in, in arrival order: from the ring at offset at, or (stored false) a header alone.
+static AP_HOT_FLASH(07) void take_in(ApRecv *a, ApRec *r, uint16_t at, const uint8_t *p, bool stored) {
     ApStream *s = &a->st;
     uint16_t len = r->len & AP_REC_LEN;
     if (r->len & AP_REC_SYNC) {
@@ -595,43 +612,44 @@ static void take_in(ApRecv *a, ApRec *r, const uint8_t *p, bool stored) {
     bool resent = (r->len & AP_REC_RS) != 0;
     count(a, resent ? AP_S_RS_GOT : AP_S_ARRIVED);
     if (!resent) rtp_stats(a, r->seq, r->ts, (uint16_t)(len + 12u), r->t);
-    audio_in(a, r, resent, stored);
+    audio_in(a, r, at, resent, stored);
     extreme(a, AP_X_BYTES, s->used);
 }
 
-static void intake_one(ApRecv *a) {
+static AP_HOT_FLASH(06) void intake_one(ApRecv *a) {
     ApStream *s = &a->st;
-    uint16_t run = ring_run(s, s->proc);
-    if (run < AP_REC_HDR) s->proc = wrap(s, (uint32_t)s->proc + run);   // a skipped span end
-    ApRec *r = rec_at(a, s->proc);
-    s->proc = wrap(s, (uint32_t)s->proc + rec_size(r->len & AP_REC_LEN));
+    uint16_t at = s->proc, run = ring_run(s, at);
+    if (__builtin_expect(run < AP_REC_HDR, 0)) at = wrap(s, (uint32_t)at + run);   // a skipped span end
+    ApRec *r = rec_at(a, at);
+    s->proc = wrap(s, (uint32_t)at + rec_size(r->len & AP_REC_LEN));
     s->raw--;
-    take_in(a, r, ring_p(a, pay_at(a, r, 0)), true);
+    take_in(a, r, at, ring_p(a, pay_at(a, at, 0)), true);
 }
 
 // Inside the radio pass: copy the datagram into the ring with its arrival time, nothing more. With
 // the ring full, what waits is taken in first (it may free room); failing that, this one only counts.
-static void capture(ApRecv *a, const uint8_t *d, uint16_t n, uint32_t ts, uint16_t seq, uint16_t kind) {
+static AP_HOT_FLASH(32) void capture(ApRecv *a, const uint8_t *d, uint16_t n, uint32_t ts, uint16_t seq, uint16_t kind) {
     ApStream *s = &a->st;
     if (!s->on) {
         count(a, kind & AP_REC_SYNC ? AP_S_SYNC : kind & AP_REC_RS ? AP_S_RS_GOT : AP_S_ARRIVED);
         return;
     }
-    ApRec *r = n <= AP_REC_LEN ? ring_alloc(a, n) : NULL;
+    uint16_t at = 0;
+    ApRec *r = n <= AP_REC_LEN ? ring_alloc(a, n, &at) : NULL;
     while (!r && s->raw && n <= AP_REC_LEN) {
         intake_one(a);
-        r = ring_alloc(a, n);
+        r = ring_alloc(a, n, &at);
     }
     if (!r) {
         ApRec h = { a->now_us(), ts, seq, (uint16_t)((n & AP_REC_LEN) | kind) };
-        take_in(a, &h, d, false);
+        take_in(a, &h, 0, d, false);
         return;
     }
     r->t = a->now_us();
     r->ts = ts;
     r->seq = seq;
     r->len = (uint16_t)(n | kind | AP_REC_NEW);
-    ring_put(a, pay_at(a, r, 0), d, n);
+    ring_put(a, pay_at(a, at, 0), d, n);
     s->raw++;
     a->kick();
 }
@@ -672,7 +690,7 @@ static void session_reset(ApRecv *a) {
 
 static void request_done(ApRecv *a) {
     a->rq = RQ_REPLY;
-    a->info.requests++;
+    inc16(&a->info.requests);
     a->kick();
 }
 
@@ -890,7 +908,7 @@ static void tcp_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
         a->sess_live = true;
         a->info.peer = t->pip;
         memcpy(a->peer_mac, t->mac, 6);
-        a->info.sessions++;
+        inc16(&a->info.sessions);
         a->info.state = AP_ST_CONNECTED;
     } else if (ev == TCP_EV_PEER_FIN) {
         if (a->rq == RQ_REPLY) a->rflags |= RF_CLOSE;   // after the reply owed
@@ -906,7 +924,7 @@ static const NetTcpOps k_ops = { tcp_accept, tcp_recv, tcp_space, tcp_event };
 
 // Starts the RSA operation a request needs, if any. The ANNOUNCE key is decoded in one step and
 // the unwrap begun in the next (rpart 1 marks the decode as done; the reply starts it again at 0).
-static void begin(ApRecv *a) {
+static AP_COLD void begin(ApRecv *a) {
     if (a->rflags & RF_BAD) {
         a->rflags |= RF_BEGUN;
         return;
@@ -959,7 +977,7 @@ static void begin(ApRecv *a) {
     }
 }
 
-static void rsa_done(ApRecv *a, int st) {
+static AP_COLD void rsa_done(ApRecv *a, int st) {
     uint32_t wall = a->now_us() - a->t_rsa0;
     if (a->rsa_op == RSA_SIGN) {
         a->info.sign_us = wall;
@@ -982,7 +1000,7 @@ static uint16_t status_of(ApRecv *a) {
     uint8_t m = a->method, st = a->info.state;
     if (a->rflags & RF_BAD) {
         if (!a->info.err || a->method == M_NONE) a->info.err = AP_E_REQUEST;
-        a->info.bad++;
+        inc16(&a->info.bad);
         return 400;
     }
     if (m == M_NONE || m == M_GET) {
@@ -996,7 +1014,7 @@ static uint16_t status_of(ApRecv *a) {
     }
     if (m == M_ANNOUNCE && !a->alac_ok) {
         a->info.err = AP_E_FORMAT;
-        a->info.bad++;
+        inc16(&a->info.bad);
         return 400;
     }
     if ((m == M_SETUP && st < AP_ST_ANNOUNCED) || (m == M_RECORD && st < AP_ST_SETUP) ||
@@ -1044,7 +1062,7 @@ static void apply(ApRecv *a) {
         break;
     case M_FLUSH:
     case M_PAUSE:
-        a->info.flushes++;
+        inc16(&a->info.flushes);
         rtp_anchor(a);
         if (a->st.on) {
             stream_ended(a);
@@ -1118,7 +1136,7 @@ static void reply_tail(ApRecv *a, bool ok) {
 
 // Writes the owed reply, one part per step: the head, the Apple-Response of a signed OPTIONS in
 // pieces of AP_SIG_PART bytes, then the tail. False while the send buffer cannot take a whole reply.
-static bool reply(ApRecv *a) {
+static AP_COLD bool reply(ApRecv *a) {
     if (a->rpart == 0) {
         uint16_t room = net_tcp_tx_free(a->tcp);
         if (!room && a->tcp->txl < AP_TX_BYTES) {
@@ -1230,7 +1248,7 @@ static void ppm_note(ApRecv *a, uint32_t now) {
 static uint32_t flen(const ApRecv *a) { return a->alac_ok ? a->alac.frame_len : AP_FRAMES; }
 
 // The packet due next leaves the ring: played (handed to the playout) or missed.
-static void consumed(ApRecv *a, bool played, uint32_t ts) {
+static AP_HOT_FLASH(16) void consumed(ApRecv *a, bool played, uint32_t ts) {
     ApStream *s = &a->st;
     uint16_t seq = s->play_seq;
     fill_note(a);   // the ring as the packet falls due, that packet included
@@ -1259,14 +1277,14 @@ static void consumed(ApRecv *a, bool played, uint32_t ts) {
     if ((s->play_seq & 127u) == 0 && now - s->last_rx < 100000u) ppm_note(a, now);
 }
 
-bool ap_recv_ready(const ApRecv *a) {
+AP_HOT_FLASH(14) bool ap_recv_ready(const ApRecv *a) {
     const ApStream *s = &a->st;
     uint16_t seq = s->play_seq;
     if (!s->playing || !(s->have & s->dec & bit(seq))) return false;
-    return ((const ApRec *)(const void *)ring_p(a, s->idx[seq & (AP_IDX - 1u)]))->seq == seq;
+    return ((const ApRec *)(const void *)ring_p(a, slot_off(s, seq)))->seq == seq;
 }
 
-int ap_recv_take(ApRecv *a, uint8_t *dst, uint16_t cap, uint32_t min_ts, uint32_t *ts) {
+AP_HOT_FLASH(15) int ap_recv_take(ApRecv *a, uint8_t *dst, uint16_t cap, uint32_t min_ts, uint32_t *ts) {
     ApStream *s = &a->st;
     if (!ap_recv_ready(a)) return 0;
     ApRec *r = held(a, s->play_seq);
@@ -1276,7 +1294,7 @@ int ap_recv_take(ApRecv *a, uint8_t *dst, uint16_t cap, uint32_t min_ts, uint32_
         consumed(a, false, t);
         return -1;
     }
-    ring_get(a, dst, pay_at(a, r, 0), n);
+    ring_get(a, dst, pay_at(a, slot_off(s, s->play_seq), 0), n);
     memset(dst + n, 0, ALAC_PAD);
     consumed(a, true, t);
     *ts = t;
@@ -1309,8 +1327,7 @@ static void proof_check(ApRecv *a, const uint8_t *p, uint32_t now) {
     a->st.proof_due = now + AP_PROOF_US;
     // ALAC frame header: stereo element tag (or mono), 12 unused bits zero.
     bool ok = (p[0] == 0x20u || p[0] == 0x00u) && p[1] == 0 && (p[2] & 0xE0u) == 0;
-    if (ok) a->rtp.proofs_ok++;
-    else a->rtp.proofs_bad++;
+    inc16(ok ? &a->rtp.proofs_ok : &a->rtp.proofs_bad);
 }
 
 // The next packet to decrypt: the earliest held and not yet decrypted, from the one due next.
@@ -1336,10 +1353,10 @@ static void dec_unit(ApRecv *a, uint32_t now) {
         s->dec_busy = false;
         return;
     }
-    uint16_t blocks = (uint16_t)((r->len & AP_REC_LEN) / 16u);
+    uint16_t blocks = (uint16_t)((r->len & AP_REC_LEN) / 16u), off = slot_off(s, s->dec_seq);
     uint32_t n = blocks - s->dec_blk < AP_AES_RUN ? blocks - s->dec_blk : AP_AES_RUN;
     if (n) {
-        uint16_t at = pay_at(a, r, 16u * s->dec_blk), run = ring_run(s, at);
+        uint16_t at = pay_at(a, off, 16u * s->dec_blk), run = ring_run(s, at);
 #if AP_PROF_ON
         uint32_t c0 = ap_prof_now();
 #endif
@@ -1350,9 +1367,9 @@ static void dec_unit(ApRecv *a, uint32_t now) {
         } else {   // a block across a span end
             uint8_t b[16];
             n = 1;
-            ring_get(a, b, at, 16u);
+            ring_get_split(a, b, at, 16u);
             ap_aes128_cbc_dec(&a->aes, s->dec_iv, b, 1);
-            ring_put(a, at, b, 16u);
+            ring_put_split(a, at, b, 16u);
         }
 #if AP_PROF_ON
         ap_prof.aes_cyc += ap_prof_now() - c0;
@@ -1364,13 +1381,13 @@ static void dec_unit(ApRecv *a, uint32_t now) {
         s->dec |= bit(s->dec_seq);
         s->dec_busy = false;
         count(a, AP_S_DECRYPTED);
-        if ((r->len & AP_REC_LEN) >= 3u) proof_check(a, ring_p(a, pay_at(a, r, 0)), now);   // 4-aligned: never split
+        if ((r->len & AP_REC_LEN) >= 3u) proof_check(a, ring_p(a, pay_at(a, off, 0)), now);   // 4-aligned: never split
     }
 }
 
 static bool dec_owed(const ApRecv *a) { return a->key_ready && a->st.playing && (a->st.have & ~a->st.dec) != 0; }
 
-bool ap_recv_due(const ApRecv *a, uint32_t now) {
+AP_HOT_FLASH(05) bool ap_recv_due(const ApRecv *a, uint32_t now) {
     const ApStream *s = &a->st;
     if (s->raw) return true;
     if (s->playing && reached(now, s->last_rx + AP_IDLE_US)) return true;
@@ -1396,7 +1413,7 @@ uint32_t ap_recv_next_us(const ApRecv *a, uint32_t now) {
 
 bool ap_recv_playing(const ApRecv *a) { return a->st.playing; }
 
-bool ap_recv_busy(const ApRecv *a) {
+AP_HOT_FLASH(04) bool ap_recv_busy(const ApRecv *a) {
     return a->rsa_op != RSA_NONE || a->rq == RQ_REPLY || dec_owed(a) || ap_recv_due(a, a->now_us()) ||
            (a->play && ap_play_wants(a->play, a));
 }
@@ -1414,7 +1431,7 @@ static void unit_note(ApRecv *a, unsigned kind, uint32_t us) {
     if (v > a->unit_worst[kind]) a->unit_worst[kind] = v;
 }
 
-bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
+AP_HOT_FLASH(03) bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
 #if AP_PROF_ON
     uint32_t pc0 = ap_prof_now(), pun = 0;
     bool punits = false;
@@ -1501,16 +1518,16 @@ bool ap_recv_step(ApRecv *a, uint32_t deadline_us) {
 
 // ---- radio pass ----
 
-bool ap_recv_udp(ApRecv *a, const NetUdpRx *u) {
+AP_HOT_FLASH(31) bool ap_recv_udp(ApRecv *a, const NetUdpRx *u) {
     if (u->dport < AP_PORT_AUDIO || u->dport > AP_PORT_TIMING) return false;
     ApRtpStats *r = &a->rtp;
     if (a->info.state < AP_ST_SETUP || u->src != a->info.peer) {
-        r->foreign++;
+        inc16(&r->foreign);
         return true;
     }
     const uint8_t *d = u->data;
     if (u->dport == AP_PORT_CONTROL) {
-        r->control++;
+        inc16(&r->control);
         uint8_t pt = u->len >= 4u ? (uint8_t)(d[1] & 0x7Fu) : 0u;
         if (pt == 0x54u && u->len >= 20u)
             capture(a, d + 4, 4, net_be32(d + 16), 0, AP_REC_SYNC);
@@ -1519,11 +1536,11 @@ bool ap_recv_udp(ApRecv *a, const NetUdpRx *u) {
         return true;
     }
     if (u->dport == AP_PORT_TIMING) {
-        r->timing++;
+        inc16(&r->timing);
         return true;
     }
     if (u->len < 12u || (d[0] & 0xC0u) != 0x80u) {
-        r->foreign++;
+        inc16(&r->foreign);
         return true;
     }
     r->packets++;

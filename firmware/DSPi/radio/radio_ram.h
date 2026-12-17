@@ -19,4 +19,12 @@
 // Keeps a cold helper out of a RAM-placed caller (it would otherwise be inlined into RAM).
 #define RADIO_COLD __attribute__((noinline))
 
+// AirPlay RP2350 builds: the job's hot flash functions linked as one run in key order, caller first,
+// so no two of them share an XIP cache set ("AirPlay hot flash run"). Flash, not RAM.
+#if DSPI_RADIO_AIRPLAY && PICO_RP2350
+#define AP_HOT_FLASH(key) __attribute__((section(".text.ap_hot." #key), aligned(8)))
+#else
+#define AP_HOT_FLASH(key)
+#endif
+
 #endif

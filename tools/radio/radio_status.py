@@ -1003,7 +1003,7 @@ def get_airplay_stream(dev, which):
     d["hyp_miss"] = list(n[k + 8:k + 15])
     d["hyp_ev"] = list(n[k + 15:k + 22])
     end = 72 + 4 * count
-    d["job_us"], d["steps"], d["steps_over"] = struct.unpack_from("<IIH", r, end)
+    d["job_us"], d["steps"], d["steps_over"] = struct.unpack_from("<III", r, end)
     return d
 
 
@@ -1040,7 +1040,8 @@ def fmt_stream(d):
         f"sync       {d['sync']} packets, lead over arrivals {ext(d, 'lead_us', 0.001, ' ms')}, sender latency "
         f"{ext(d, 'sender_latency', unit=' frames')}; sender clock {d['ppm']:+.2f} ppm",
         f"steps      worst us: " + ", ".join(f"{n} {v}" for n, v in zip(AS_UNITS, d["unit_worst"])) +
-        f"; {d['steps']} steps, {d['job_us'] / 1e6:.2f} s in all, {d['steps_over']} past 100 us (since the last clear)",
+        f"; {d['steps']} steps, {d['job_us'] / 1e6:.2f} s in all, {d['steps_over']} "
+        f"({100.0 * d['steps_over'] / max(d['steps'], 1):.1f} %) past 100 us (since the last clear)",
         "hypothetical depths (from arrival times alone; a packet misses a depth when it arrives later than that):",
         fmt_hyp(d),
     ]

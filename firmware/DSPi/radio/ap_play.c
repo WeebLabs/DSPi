@@ -5,6 +5,7 @@
 #include "ap_play.h"
 #include "ap_prof.h"
 #include "play_pi.h"
+#include "radio_ram.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -34,7 +35,7 @@ static void to_fade(ApPlay *p) {
 }
 
 // Session and stream changes the receiver made since the last look.
-static void refresh(ApPlay *p, ApRecv *a) {
+static AP_HOT_FLASH(13) void refresh(ApPlay *p, ApRecv *a) {
     if (!session(a)) {
         p->state = AP_PL_IDLE;
         p->phase = PH_NONE;
@@ -94,7 +95,7 @@ static void conceal(ApPlay *p, uint32_t to) {
     p->phase = PH_GAP;
 }
 
-static bool out_unit(ApPlay *p) {
+static AP_HOT_FLASH(17) bool out_unit(ApPlay *p) {
     if (ahead(p->pts, p->wts) > 0) {   // the time before this packet is silence
         p->kind = AP_UK_ZERO;
         stage_zero(p, p->pts);
@@ -123,7 +124,7 @@ static bool out_unit(ApPlay *p) {
     return true;
 }
 
-bool ap_play_wants(const ApPlay *p, const ApRecv *a) {
+AP_HOT_FLASH(11) bool ap_play_wants(const ApPlay *p, const ApRecv *a) {
     if (p->state != AP_PL_RUN || !session(a)) return false;
     if (a->st.playing && p->gen != a->st.gen) return false;
     int32_t fill = ahead(p->wts, p->rts);
@@ -131,7 +132,7 @@ bool ap_play_wants(const ApPlay *p, const ApRecv *a) {
     return p->phase != PH_NONE || !a->st.playing || fill < (int32_t)AP_GIVEUP || ap_recv_ready(a);
 }
 
-bool ap_play_unit(ApPlay *p, ApRecv *a) {
+AP_HOT_FLASH(12) bool ap_play_unit(ApPlay *p, ApRecv *a) {
     refresh(p, a);
     if (!ap_play_wants(p, a)) return false;
     if (ahead(p->wts, p->rts) < 0) p->wts = p->rts;   // the outputs ran past what was staged
@@ -239,7 +240,7 @@ void ap_play_skipped(ApPlay *p, uint32_t frames) {
     p->fresh = false;
 }
 
-void ap_play_pull(ApPlay *p, ApRecv *a, int16_t (*o)[2], uint32_t n, uint32_t now, uint32_t cover_us) {
+AP_HOT_FLASH(41) void ap_play_pull(ApPlay *p, ApRecv *a, int16_t (*o)[2], uint32_t n, uint32_t now, uint32_t cover_us) {
     uint32_t t0 = a->now_us();
     refresh(p, a);
     p->st.pulls++;
@@ -300,7 +301,7 @@ void ap_play_pull(ApPlay *p, ApRecv *a, int16_t (*o)[2], uint32_t n, uint32_t no
     if (el > p->st.pull_worst_us) p->st.pull_worst_us = el;
 }
 
-bool ap_play_tick(ApPlay *p, uint32_t now) {
+AP_HOT_FLASH(42) bool ap_play_tick(ApPlay *p, uint32_t now) {
     if (now - p->win_t < AP_WIN_US) return false;
     p->win_t = now;
     bool ok = p->state == AP_PL_RUN && p->win_n && !p->win_bad;
@@ -310,7 +311,7 @@ bool ap_play_tick(ApPlay *p, uint32_t now) {
     p->win_bad = false;
     if (!ok) return false;
     p->st.err_us = mean;
-    p->st.windows++;
+    if (p->st.windows != 0xFFFFu) p->st.windows++;   // saturates for the status
     play_pi_step(&p->integ, &p->ppm, -(float)mean * 0.001f);
     return true;
 }

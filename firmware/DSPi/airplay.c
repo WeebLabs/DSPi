@@ -97,8 +97,8 @@ static ApPlay *play(void) { return (ApPlay *)(void *)((uint8_t *)&input_capture_
 
 const ApRsaKey *airplay_key(void) { return &ap_airplay_key; }
 
-static uint32_t now_us(void) { return time_us_32(); }
-static void kick(void) { bg_job_start(&s_job); }
+static AP_HOT_FLASH(01) uint32_t now_us(void) { return time_us_32(); }
+static AP_HOT_FLASH(02) void kick(void) { bg_job_start(&s_job); }
 static void name_fn(char out[32], bool commit) {
     if (commit) device_name_get(s_name);
     memcpy(out, s_name, 32);
@@ -176,7 +176,7 @@ static void prof_step(uint32_t cyc) {
 }
 #endif
 
-static bool job_step(void *ctx, uint32_t deadline_us) {
+static AP_HOT_FLASH(00) bool job_step(void *ctx, uint32_t deadline_us) {
 #if AP_PROF_ON
     uint32_t pc0 = ap_prof_now();
     ap_prof.last_step = 0;
@@ -228,7 +228,7 @@ static bool on_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     return l->prev_udp ? l->prev_udp(l->prev_udp_ctx, n, s, u) : false;
 }
 
-static bool on_big(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
+static AP_HOT_FLASH(30) bool on_big(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     ApLease *l = ctx;
     if (ap_recv_udp(&l->core, u)) return true;
     return l->prev_big ? l->prev_big(l->prev_big_ctx, n, s, u) : false;
@@ -426,7 +426,7 @@ void airplay_config(bool enabled, bool auto_sw) {
     wireless_wake();   // the doorman and the advertisement follow
 }
 
-void airplay_poll(void) {
+AP_HOT_FLASH(44) void airplay_poll(void) {
     uint32_t now = time_us_32();
     door_sync(now);
     if (!s_ap && wl_share_ap_lease(s_enabled, s_sel)) lease_take();
@@ -528,7 +528,7 @@ void airplay_flash_restart(void) {
 
 // Pull model, as Bluetooth's: what slot 0 needs, silence included, with the time its first frame is
 // heard. Decoding runs in the job; a delivery only copies, and kicks the job when the stage runs low.
-void airplay_deliver(void) {
+AP_HOT_FLASH(40) void airplay_deliver(void) {
     ApRecv *a = s_ap;
     if (!a) return;
     ApPlay *p = play();
@@ -567,7 +567,7 @@ void airplay_seed_servo(void) {
     if (airplay_live) input_servo_seed(play_hz(), 44100u);
 }
 
-void airplay_servo(void) {
+AP_HOT_FLASH(43) void airplay_servo(void) {
     static uint32_t last_us;
     if (!s_ap || !airplay_live || audio_state.freq != 44100u) return;
     ap_play_tick(play(), time_us_32());
@@ -700,7 +700,7 @@ void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which) {
     memcpy(out + 72, x.n, sizeof x.n);
     put32(out + 228, a->job_us);
     put32(out + 232, a->steps);
-    put16(out + 236, a->steps_over);
+    put32(out + 236, a->steps_over);
 }
 
 void airplay_stream_clear(bool set_latency, uint16_t ms) {

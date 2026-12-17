@@ -3,6 +3,7 @@
  * overflow it, so a hostile packet decodes to noise and never to undefined behaviour.
  */
 #include "alac_dec.h"
+#include "radio_ram.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -242,7 +243,7 @@ int alac_dec_init(AlacDec *d, const AlacConfig *c, int32_t *u, int32_t *v) {
     return 0;
 }
 
-int alac_dec_begin(AlacDec *d, const uint8_t *p, uint32_t len) {
+AP_HOT_FLASH(18) int alac_dec_begin(AlacDec *d, const uint8_t *p, uint32_t len) {
     d->phase = P_DONE;
     d->n = 0;
     if (!d->cfg.frame_len) return ALAC_E_CONFIG;
@@ -301,7 +302,7 @@ static void chan_next(AlacDec *d) {
     }
 }
 
-int alac_dec_step(AlacDec *d) {
+AP_HOT_FLASH(19) int alac_dec_step(AlacDec *d) {
     switch (d->phase) {
     case P_RICE: {
         int r = rice_step(d);
@@ -342,7 +343,7 @@ int alac_dec_step(AlacDec *d) {
 
 static inline int16_t pcm16(int32_t v) { return (int16_t)(uint16_t)(uint32_t)v; }
 
-void alac_dec_output(AlacDec *d, int16_t (*out)[2], uint32_t k) {
+AP_HOT_FLASH(20) void alac_dec_output(AlacDec *d, int16_t (*out)[2], uint32_t k) {
     const int32_t *u = d->buf[0] + d->out, *v = d->buf[d->nch - 1u] + d->out;
     if (k > (uint32_t)(d->n - d->out)) k = d->n - d->out;
     if (d->mixres) {
