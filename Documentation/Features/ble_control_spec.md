@@ -1,6 +1,6 @@
 # BLE Control Transport
 
-*Last updated: 2026-12-13*
+*Last updated: 2026-12-17 (BLE control stops while a Wi-Fi audio stream plays, in AirPlay builds with Wi-Fi control on: section 4.5)*
 *Status: implemented. Hardware-tested on RP2040 (Pico W) with one macOS central only. That includes the request notification gate (7.5), the 2 s reassembly timeout (9.4) and the 30 s idle disconnect (4.4), run on 2026-12-13. See section 15.*
 *Platforms: radio builds, RP2040 (Pico W) and RP2350 (Pico 2 W)*
 
@@ -82,7 +82,7 @@ The SET replaces all three bits and the port. To change only the BLE bit, read t
 
 ### 3.1 When the device advertises
 
-The device advertises only while all of these hold. BLE control is on, the Bluetooth host is running, and no central is connected. **Advertising stops while a central is connected** and resumes after it disconnects. There is therefore never more than one central, and while it stays connected no other client can find the device. A central that sends no request for 30 s is disconnected (section 4.4).
+The device advertises only while all of these hold. BLE control is on, the Bluetooth host is running, and no central is connected. **Advertising stops while a central is connected** and resumes after it disconnects. There is therefore never more than one central, and while it stays connected no other client can find the device. A central that sends no request for 30 s is disconnected (section 4.4). In AirPlay builds the device also stops advertising while a Wi-Fi audio stream plays, if Wi-Fi control is on (section 4.5).
 
 ### 3.2 Advertising parameters
 
@@ -178,11 +178,28 @@ The device disconnects a central, with reason 0x13, when no request from it has 
 
 The device checks about every 0.5 s, so the disconnect comes between 30.0 and about 30.5 s. It is an ordinary disconnect (section 4.3): a BLE holder is freed and advertising resumes. A holder must send a request at least every 10 s to keep control (section 11), so a client that keeps control never meets this timeout. A client must still disconnect when it is done, since the slot stays taken for up to 30 s otherwise.
 
+### 4.5 During a Wi-Fi audio stream
+
+*Added 2026-12-17 (owner decision). AirPlay builds only. Host-tested; not yet run on hardware.*
+
+The radio's one antenna serves Wi-Fi and Bluetooth, so the device keeps Bluetooth off the air while a Wi-Fi audio stream (AirPlay) plays. That includes BLE control: an AirPlay user controls the unit over Wi-Fi. This applies only while Wi-Fi control is on (`RADIO.CTRL_CONFIG` bit 0x01). With Wi-Fi control off, BLE would be the only wireless control, so BLE is left exactly as in the rest of this document.
+
+The hold starts with the stream's first audio and lasts until 5 s after its last audio (a skip or a quick pause and resume stays inside it). While it holds:
+
+- **No advertising.** The device cannot be found or connected over BLE. A central that connects in a race is disconnected at once with reason 0x13 and counted in "centrals refused".
+- **A connected central is disconnected** with reason 0x13 (Remote User Terminated Connection) within about 0.5 s of the stream's first audio. If the controller refuses the disconnect it is sent again 1 to 2 s later. It is an ordinary disconnect (section 4.3): a BLE holder is freed at once, so a Wi-Fi client can claim control with a plain HELLO, and a Wi-Fi holder is never affected.
+- **Traffic in flight.** A half-written request is discarded unrun, and so is a complete one not yet run. A request already run keeps its effect and only its reply is lost, as with any disconnect. A notification being sent is not lost: the next holder receives it. A SET already accepted completes, including its flash write. A chunked `STORE.ALL_PARAMS_CHUNK` SET is applied only when its last chunk arrives, so an interrupted one changes nothing.
+- **Afterwards.** Advertising resumes 5 s after the stream's last audio, exactly as configured (not at all if BLE control is off). The device does not reconnect anything: the client reconnects by itself.
+
+`RADIO.BLE_STATUS` byte 1 bit 64 (section 14) reads 1 while advertising is held off. USB, UART and I2C control are never affected.
+
+A client that sees a 0x13 disconnect while the unit plays AirPlay should not retry in a tight loop. It should offer Wi-Fi control, or scan again in the background.
+
 ---
 
 ## 5. Physical layer and coexistence notes
 
-The radio is a CYW43439 shared by Wi-Fi, classic Bluetooth audio and BLE on one antenna. The firmware does not change BLE behaviour for Wi-Fi traffic. It lengthens the advertising interval during A2DP streaming (section 3.2) and leaves connected-link scheduling to the controller. Coexistence of BLE control with SBC or AAC streaming, and with AirPlay streaming, under load is untested (section 15).
+The radio is a CYW43439 shared by Wi-Fi, classic Bluetooth audio and BLE on one antenna. The firmware does not change BLE behaviour for Wi-Fi traffic. It lengthens the advertising interval during A2DP streaming (section 3.2) and leaves connected-link scheduling to the controller. In AirPlay builds BLE control stops while an AirPlay stream plays, if Wi-Fi control is on (section 4.5). Coexistence of BLE control with SBC or AAC streaming under load, and with AirPlay streaming while Wi-Fi control is off, is untested (section 15).
 
 ---
 
@@ -624,7 +641,7 @@ GET only, 52 B, any transport (USB, UART, I2C, UDP, BLE). With no radio fitted e
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | Flags. 1 BLE control on. 2 Bluetooth host running. 4 advertising. 8 central connected. 16 reply notifications on (CCCD bit 0 set). 32 BLE address stored. 64 the holder of control is on BLE. 128 advertising halted by a controller error |
-| 1 | 1 | Advertising set-up steps done. 1 address, 2 parameters, 4 advertising data, 8 scan response, 16 advertising on, 32 slow interval (A2DP streaming) |
+| 1 | 1 | Advertising set-up steps done. 1 address, 2 parameters, 4 advertising data, 8 scan response, 16 advertising on, 32 slow interval (A2DP streaming). 64 advertising held off by a Wi-Fi audio stream (AirPlay builds, section 4.5) |
 | 2 | 1 | Message state. 0 idle, 1 gathering a request, 2 request waiting for dispatch, 3 sending a message |
 | 3 | 1 | LE packets the controller still takes (0 to byte 17) |
 | 4 | 6 | Own random static address, most significant byte first. Valid when flag 32 is set, even while BLE is off |

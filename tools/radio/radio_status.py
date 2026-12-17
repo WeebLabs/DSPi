@@ -41,6 +41,7 @@ WL_BT, WL_AIRPLAY = 0, 1   # RADIO.WL_SOURCES row indices
 RADIO_BT_AUDIO_STATUS, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D56, 0x0D57   # 0x0D55 retired
 RADIO_BT_AAC_STATUS, RADIO_BT_AAC_CONFIG = 0x0D58, 0x0D59   # DSPI_BT_AAC builds only
 RADIO_CTRL_CONFIG = 0x0D40
+RADIO_BLE_STATUS = 0x0D48
 INPUT_SOURCES = 0x0313   # u16 valid mask, u16 selectable mask (bit n = input source n)
 DIAG_PATH_PROF = 0xF07B
 AP_STATES = "IDLE CONNECTED ANNOUNCED SETUP RECORD".split()
@@ -1208,6 +1209,9 @@ def cmd_bt_audio(dev, setting):
           f"{' (write queued)' if w['queued'] & (1 << WL_BT) else ''}; "
           f"live: {flags}; host {name_of(BT_HOST_STATES, r[1])}, last error {name_of(BT_HE, r[2])} "
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
+    le = bytes(dev.pget(RADIO_BLE_STATUS, length=52))   # byte 1 bit 64: advertising held off by a Wi-Fi stream
+    print(f"ble        advertising wanted {le[0] & 1} written {le[0] >> 2 & 1}"
+          f"{' (held: Wi-Fi stream)' if le[1] & 64 else ''}; central {'connected' if le[0] & 8 else 'none'}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
     sig = struct.unpack_from("<b", r, 167)[0]   # dBm; -128 none
     print(f"link       phone {peer}, last disconnect reason 0x{r[14]:02x}, key size {r[15]}; AVDTP "

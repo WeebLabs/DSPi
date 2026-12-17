@@ -6,6 +6,8 @@
 
 *Amended 2026-12-17: the Wi-Fi stream hold also drops an idle classic Bluetooth link (section 8, "Scan pause").*
 
+*Amended 2026-12-17: the Wi-Fi stream hold also stops BLE control while Wi-Fi control is on (section 8, "BLE control").*
+
 ## 1. What the user gets
 
 Every wireless audio source (Bluetooth, AirPlay, and VBAN later) has the same two switches. **Enabled**: the source exists and can be picked as the input. **Auto switch**: the source is reachable while another input is selected, and a sender that starts a stream takes the input; when that stream ends the input goes back to where it was. Bluetooth keeps its own two extra switches (discoverable, connectable). The list is of sources, not codecs: SBC against AAC stays the phone's negotiation (`RADIO.BT_AAC_CONFIG`).
@@ -130,7 +132,7 @@ Everything else is Bluetooth's. The remembered input is RAM only. A hand choice 
 - **Latency options.** A switch to AirPlay by auto switch runs `output_latency_apply(..., INPUT_SOURCE_AIRPLAY)` like a manual one: 0.67 and 1 ms resolve to 2 ms while AirPlay is the input; the requested option is kept and comes back with the return.
 - **Step budget.** The AirPlay job still runs only with the lease, so only while AirPlay is the input and the 300 µs budget holds. The doorman's work is a few byte compares inside the TCP receive callback.
 - **Scan pause.** Unchanged: `WlHold` arms on an AirPlay stream with AirPlay selected. The claim does not arm it. Amended 2026-12-17: under the hold an idle classic link is disconnected (reason 0x13) and no reconnect round runs. Neither return is touched: Bluetooth's arm is already spent or dropped because the target is AirPlay, and AirPlay's remembered input was taken at the doorman (current_architecture.md "Classic link dropped during a Wi-Fi stream").
-- **BLE control.** Untouched.
+- **BLE control.** Amended 2026-12-17 (owner decision: no Bluetooth radio activity of any kind while a Wi-Fi stream plays). Under the same hold, and only while Wi-Fi control is on, BLE advertising is off, a connected central is disconnected (reason 0x13, a refused Disconnect retried after 1 to 2 s) and a new one is refused. A BLE control holder is freed with its link, so a Wi-Fi client can claim control at once. With Wi-Fi control off BLE is untouched, so wireless control is never lost. Advertising returns as configured when the hold ends. Neither auto switch nor return depends on BLE (current_architecture.md "BLE control stopped during a Wi-Fi stream").
 - **AirPlay off while AirPlay is the input.** Still `VC_ERR_STATE`, now through this command only.
 - **Flash writes.** The settings write goes through the existing deferred radio settings write with its fade. Nothing is sized to carry audio across it.
 

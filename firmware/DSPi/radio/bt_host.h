@@ -250,6 +250,8 @@ enum { BT_LE_T_NONE = 0, BT_LE_T_BUSY, BT_LE_T_SENT };
 enum { BT_LE_A_ADDR = 1, BT_LE_A_PARAMS = 2, BT_LE_A_DATA = 4, BT_LE_A_RSP = 8, BT_LE_A_ON = 16,
        BT_LE_A_SLOW = 32, BT_LE_A_FAIL = 64 };
 enum { BT_LE_OWED_CMD = 1, BT_LE_OWED_ACL = 2 };
+// The Wi-Fi stream hold (bt_le_hold()): ON advertising off and no central taken, DROP our Disconnect owed once.
+enum { BT_LE_H_ON = 1, BT_LE_H_DROP = 2 };
 // Counters (RADIO.BLE_STATUS, by index). Append only.
 enum { BT_LE_N_CONNS = 0, BT_LE_N_DISCONNECTS, BT_LE_N_REJECTS, BT_LE_N_ATT_IN, BT_LE_N_ATT_ERR, BT_LE_N_MSG_IN,
        BT_LE_N_MSG_OUT, BT_LE_N_FRAG_DROP, BT_LE_N_PREEMPT, BT_LE_N_RSP_DROP, BT_LE_N_NOTIFY_OFF, BT_LE_N_ADV_ERR,
@@ -264,6 +266,9 @@ typedef struct {
     bool     disc_sent;      // our Disconnect for the link is out
     bool     kill_out;       // the Disconnect out is kill's
     bool     idle_drop;      // the central went idle (BT_LE_IDLE_US): our Disconnect is owed
+#ifdef WL_SHARE_WIFI_STREAMS
+    uint8_t  hold;           // BT_LE_H_*; sits in what was padding
+#endif
     uint16_t kill;           // 0x8000 | a refused central's handle, owed a Disconnect; 0 none
     bool     wr_ok;          // the command write being gathered continues the message
     bool     wr_req;         // ... and is a Write Request, owed a Write Response
@@ -362,8 +367,8 @@ void bt_host_set_scan(BtHost *h, uint8_t scan);
 static inline __attribute__((always_inline)) uint8_t bt_host_scan_out(const BtHost *h) {
     return wl_share_bt_scan_out(h->scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE), (h->scan & BT_SCAN_HELD) != 0);
 }
-// The written scan goes to 0 and a reconnect round stops; none starts while held. The wanted scan, the
-// link and BLE stay as they are (bt_audio.c drops the link itself, wl_share_bt_drop()).
+// The written scan goes to 0 and a reconnect round stops; none starts while held. The wanted scan and the
+// link stay (bt_audio.c drops the link itself, wl_share_bt_drop()); BLE has its own, bt_le_hold().
 void bt_host_scan_hold(BtHost *h, bool on);
 static inline __attribute__((always_inline)) bool bt_host_scan_held(const BtHost *h) { return (h->scan & BT_SCAN_HELD) != 0; }
 #else

@@ -22,6 +22,12 @@ void bt_le_tick(BtHost *h, uint32_t now_us);
 // ops.le_on changed: advertising follows; switching off drops the central.
 void bt_le_enable(BtHost *h, bool on);
 void bt_le_rename(BtHost *h);   // the scan response carries the name: written again
+#ifdef WL_SHARE_WIFI_STREAMS
+// The Wi-Fi stream hold: advertising off and new centrals refused while on; ops.le_on is untouched, so
+// advertising returns as configured. bt_le_hold_drop(): one Disconnect (0x13) for the central, if any.
+void bt_le_hold(BtHost *h, bool on);
+void bt_le_hold_drop(BtHost *h);
+#endif
 
 // The control message layer, for the ctrl_wire glue. A whole request, or NULL when none waits. One
 // that waits while reply notifications are off is dropped here, unrun, so no request runs unanswered.

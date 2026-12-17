@@ -738,10 +738,15 @@ static void reach_sync(BtLease *l) {
     }
 #ifdef WL_SHARE_WIFI_STREAMS
     uint32_t now = time_us_32();
-    bt_host_scan_hold(&l->host, wifi_hold(now));
+    const RadioStoreRec *rec = wireless_store();
+    bool held = wifi_hold(now), wctl = rec && (rec->ctrl_enable & RADIO_CTRL_UDP);
+    bt_host_scan_hold(&l->host, held);
+    bt_le_hold(&l->host, wl_share_le_held(held, wctl));
     const BtHost *h = &l->host;
     if (wl_share_bt_drop(&s_wifi, h->connected, h->av.state == BT_AV_STREAMING, h->disc_sent, now))
         bt_host_disconnect(&l->host);   // reason 0x13: the phone keeps the bond
+    if (wl_share_le_drop(&s_wifi, h->le_conn, wctl, h->le.disc_sent, now))
+        bt_le_hold_drop(&l->host);      // its BLE control holder goes with the link (ctrl_radio_ble_link())
 #endif
     if (!r) bt_host_disconnect(&l->host);
 }
@@ -1860,6 +1865,9 @@ void bt_audio_ble_status(uint8_t out[BT_BLE_STATUS_LEN]) {
         if (h->le_conn && (l->att.cccd & BT_GATT_CCCD_NOTIFY)) f |= 16u;
         if (l->adv & BT_LE_A_FAIL) f |= 128u;
         out[1] = (uint8_t)(l->adv & 0x3Fu);
+#ifdef WL_SHARE_WIFI_STREAMS
+        if (l->hold & BT_LE_H_ON) out[1] |= 64u;   // held off by a Wi-Fi stream
+#endif
         out[2] = l->mst;
         out[3] = h->le_credits;
         for (unsigned i = 0; i < 6; i++) out[10 + i] = l->peer[6 - i];

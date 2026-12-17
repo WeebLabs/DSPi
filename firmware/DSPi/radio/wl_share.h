@@ -68,14 +68,15 @@ WL_SHARE_INLINE uint8_t wl_share_auto_from(uint8_t active, uint8_t other, uint8_
 }
 
 // Classic page and inquiry scans are written 0 while a Wi-Fi audio stream plays and for WL_SHARE_HOLD_US
-// after it stops, unless its source is deselected. The classic link and reconnect round go too; BLE stays.
+// after it stops, unless its source is deselected. The classic link, reconnect round and BLE control go too.
 #define WL_SHARE_HOLD_US 5000000u
 #define WL_SHARE_DROP_TICKS 2u   // 2^20 us ticks: a Disconnect that failed is sent again 1 to 2 s later
+enum { WL_DROP_BT = 0, WL_DROP_LE, WL_DROP_N };   // the links the hold drops: classic ACL, BLE control
 typedef struct {
-    uint32_t until;     // the hold's end
+    uint32_t until;                  // the hold's end
     bool     on;
-    bool     dropped;   // a Disconnect went for the link up now, at drop_at
-    uint8_t  drop_at;   // 2^20 us ticks (wraps)
+    uint8_t  dropped;                // bit n: a Disconnect went for link n (WL_DROP_*) up now, at drop_at[n]
+    uint8_t  drop_at[WL_DROP_N];     // 2^20 us ticks (wraps)
 } WlHold;
 
 // Held: armed, with its end at most WL_SHARE_HOLD_US ahead (an end left behind by a time wrap is over).
@@ -89,25 +90,37 @@ WL_SHARE_INLINE void wl_share_hold_pass(WlHold *h, bool playing, bool selected, 
         h->until = now + WL_SHARE_HOLD_US;
         h->on = true;
     } else if (!selected || !wl_share_hold_on(h, now)) {
-        h->on = h->dropped = false;
+        h->on = false;
+        h->dropped = 0;
     }
 }
 
 // Write_Scan_Enable as sent: the wanted scan, or 0 under the hold.
 WL_SHARE_INLINE uint8_t wl_share_bt_scan_out(uint8_t want, bool held) { return held ? 0u : want; }
 
-// Each full Bluetooth poll (the 0.5 s heartbeat at least): true when a classic link under the hold gets its
-// Disconnect now. None while one is out; a retry on the same link waits WL_SHARE_DROP_TICKS. A playing
-// A2DP stream keeps its link: AirPlay is refused while it plays (wl_share_ap_start_ok()).
-WL_SHARE_INLINE bool wl_share_bt_drop(WlHold *h, bool linked, bool streaming, bool disc_out, uint32_t now) {
-    uint8_t t = (uint8_t)(now >> 20);
-    if (!linked) h->dropped = false;
-    if (!wl_share_hold_on(h, now) || !linked || streaming || disc_out ||
-        (h->dropped && (uint8_t)(t - h->drop_at) < WL_SHARE_DROP_TICKS))
+// Each full Bluetooth poll (the 0.5 s heartbeat at least): true when link (WL_DROP_*) under the hold gets its
+// Disconnect now. None while one is out or keep is set; a retry on the same link waits WL_SHARE_DROP_TICKS.
+WL_SHARE_INLINE bool wl_share_drop(WlHold *h, uint8_t link, bool linked, bool keep, bool disc_out, uint32_t now) {
+    uint8_t t = (uint8_t)(now >> 20), bit = (uint8_t)(1u << link);
+    if (!linked) h->dropped = (uint8_t)(h->dropped & ~bit);
+    if (!wl_share_hold_on(h, now) || !linked || keep || disc_out ||
+        ((h->dropped & bit) && (uint8_t)(t - h->drop_at[link]) < WL_SHARE_DROP_TICKS))
         return false;
-    h->dropped = true;
-    h->drop_at = t;
+    h->dropped = (uint8_t)(h->dropped | bit);
+    h->drop_at[link] = t;
     return true;
+}
+
+// The classic link. A playing A2DP stream keeps it: AirPlay is refused while it plays (wl_share_ap_start_ok()).
+WL_SHARE_INLINE bool wl_share_bt_drop(WlHold *h, bool linked, bool streaming, bool disc_out, uint32_t now) {
+    return wl_share_drop(h, WL_DROP_BT, linked, streaming, disc_out, now);
+}
+
+// BLE control (advertising off, the central dropped) follows the hold only while Wi-Fi control is on:
+// without it BLE would be the only wireless control left during the stream.
+WL_SHARE_INLINE bool wl_share_le_held(bool held, bool wifi_ctrl) { return held && wifi_ctrl; }
+WL_SHARE_INLINE bool wl_share_le_drop(WlHold *h, bool linked, bool wifi_ctrl, bool disc_out, uint32_t now) {
+    return wl_share_drop(h, WL_DROP_LE, linked, !wifi_ctrl, disc_out, now);
 }
 
 #endif // WL_SHARE_H
