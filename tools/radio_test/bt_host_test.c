@@ -1780,8 +1780,8 @@ static void rc_aac_tests(const BtHostOps *ops0) {
 #endif
 
 #ifdef WL_SHARE_WIFI_STREAMS
-// The Wi-Fi stream hold (wl_share.h): only Write_Scan_Enable goes to 0. A connected link, a page round
-// in progress and the wanted scan are untouched, and the hold ending starts no round.
+// The Wi-Fi stream hold (wl_share.h): Write_Scan_Enable goes to 0 and a page round stops, none starting
+// while held. The wanted scan and the link stay (bt_audio.c drops the link: classic_drop_tests()).
 static void scan_hold_tests(void) {
     BtHostOps plain = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL AAC_OPS };
     bt_host_init(&g_h, &plain, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
@@ -1801,39 +1801,138 @@ static void scan_hold_tests(void) {
 
     BtHostOps ops = { rc_bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, rc_bond_at, NULL, NULL, NULL AAC_OPS };
     rc_ready(&ops);
-    uint8_t ini = g_h.ini;
     bt_host_scan_hold(&g_h, true);
+    EXPECT_CMD(0x0408);
+    CHECK(!memcmp(g_out + 3, k_bonds[0], 6) && BT_INI_PH(g_h.ini) == BT_INI_CANCEL, "held during a round: the page cancelled");
+    cc(0x0408, 0, k_bonds[0], 6);
     EXPECT_CMD(0x0C1A);
-    CHECK(g_out[3] == 0 && g_h.ini == ini, "held during a round: scan 0 written, the page out kept (no cancel)");
+    CHECK(g_out[3] == 0, "then scan 0");
     cc(0x0C1A, 0, NULL, 0);
-    CHECK(!tx(), "held: nothing more");
-    conn_complete(k_bonds[0], 0x04, 0);   // the round carries on under the hold
+    conn_complete(k_bonds[0], 0x02, 0);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "round over under the hold: no next page, no retry");
+    bt_host_scan_hold(&g_h, true);
+    CHECK(!tx() && g_h.ini == 0, "held again: nothing");
+    bt_host_scan_hold(&g_h, false);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 3 && g_h.ini == 0, "hold over with no link: scan 3 written, no new round");
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(!tx(), "nothing more");
+
+    // A retry waiting when the hold comes is dropped: the tick pages nobody.
+    rc_ready(&ops);
+    conn_complete(k_bonds[0], 0x04, 0);
     EXPECT_PAGE(k_bonds[1]);
     cs(0x0405, 0);
     conn_complete(k_bonds[1], 0x04, 0);
     EXPECT_PAGE(k_bonds[2]);
     cs(0x0405, 0);
     conn_complete(k_bonds[2], 0x04, 0);
-    CHECK(!tx() && BT_INI_PH(g_h.ini) == BT_INI_WAIT, "round over under the hold, retry waiting as without it");
-    g_h.ini = g_h.retry = 0;   // retry_tests() owns the retry; here only what the hold's end starts matters
-    bt_host_scan_hold(&g_h, false);
-    EXPECT_CMD(0x0C1A);
-    CHECK(g_out[3] == 3 && g_h.ini == 0, "hold over with no link: scan 3 written, no new round");
-    cc(0x0C1A, 0, NULL, 0);
-    CHECK(!tx(), "nothing more");
-    // A wanted change under the hold keeps its own round rules; the written scan stays 0.
+    CHECK(!tx() && BT_INI_PH(g_h.ini) == BT_INI_WAIT && (g_h.retry & BT_RETRY_ON), "round over, retry waiting");
     bt_host_scan_hold(&g_h, true);
     EXPECT_CMD(0x0C1A);
     cc(0x0C1A, 0, NULL, 0);
+    g_now += BT_RETRY_TIMEOUT_US * 2u;
+    bt_host_tick(&g_h, g_now);
+    CHECK(!tx() && g_h.ini == 0 && g_h.retry == 0, "held: the retry is gone, no page at its time");
+
+    // A wanted change under the hold starts no round; the written scan stays 0.
     bt_host_set_scan(&g_h, BT_SCAN_INQUIRY);
     CHECK(!tx() && (g_h.scan & 3u) == BT_SCAN_INQUIRY && bt_host_scan_held(&g_h), "unreachable under the hold: 0 already written");
     bt_host_set_scan(&g_h, BT_SCAN_INQUIRY | BT_SCAN_PAGE);
-    EXPECT_PAGE(k_bonds[0]);
-    CHECK(bt_host_scan_held(&g_h), "reachable again under the hold: a round as without it");
-    cs(0x0405, 0);
-    CHECK(!tx(), "and no scan write");
+    CHECK(!tx() && g_h.ini == 0 && bt_host_scan_held(&g_h), "reachable again under the hold: no round, no scan write");
+    bt_host_scan_hold(&g_h, false);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 3 && g_h.ini == 0, "hold over: scan 3, still no round (the board never pages for the hold)");
+    cc(0x0C1A, 0, NULL, 0);
     bt_host_init(&g_h, &ops, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
     CHECK(!bt_host_scan_held(&g_h), "a controller restart clears the hold (bt_audio.c's gate sets it again)");
+    bt_host_scan_hold(&g_h, true);   // set again during the script, as reach_sync() does
+    static const uint16_t seq[] = { SCRIPT_OPS };
+    for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++) {
+        EXPECT_CMD(seq[i]);
+        cc(seq[i], 0, NULL, 0);
+    }
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 0 && g_h.state == BT_HOST_READY && g_h.ini == 0, "ready under the hold: scan 0, no round");
+    cc(0x0C1A, 0, NULL, 0);
+    CHECK(!tx(), "nothing more");
+}
+
+// bt_audio.c reach_sync() under the hold: wl_share_bt_drop() decides, bt_host_disconnect() sends.
+static void drop_pass(WlHold *w) {
+    if (wl_share_bt_drop(w, g_h.connected, g_h.av.state == BT_AV_STREAMING, g_h.disc_sent, g_now)) bt_host_disconnect(&g_h);
+}
+
+static void classic_drop_tests(void) {
+    BtHostOps plain = { bond_find, bond_new, name, media, NULL, 0xFEAA, 0x0110, NULL, NULL, NULL, NULL AAC_OPS };
+    WlHold w = { 0 };
+    bt_host_init(&g_h, &plain, BT_SCAN_INQUIRY | BT_SCAN_PAGE, 1021, 8);
+    config_script();
+    connect(k_phone);
+    g_now = 1000000u;
+    drop_pass(&w);
+    CHECK(!tx() && g_h.connected, "no hold: the link stays");
+    wl_share_hold_pass(&w, true, true, g_now);
+    bt_host_scan_hold(&g_h, true);
+    drop_pass(&w);
+    EXPECT_CMD(0x0406);
+    CHECK(rd16(g_out + 3) == HANDLE && g_out[5] == 0x13 && g_h.disc_sent, "held: Disconnect, remote user terminated");
+    cs(0x0406, 0x0C);   // refused: the next is due one to two seconds on, never at once
+    CHECK(!g_h.disc_sent && g_h.connected, "a failed Disconnect leaves the link up");
+    EXPECT_CMD(0x0C1A);
+    cc(0x0C1A, 0, NULL, 0);
+    for (int i = 0; i < 50; i++) {
+        g_now += 10000u;
+        drop_pass(&w);
+    }
+    CHECK(!tx(), "no retry within the same tick window");
+    g_now += 2u << 20;
+    wl_share_hold_pass(&w, true, true, g_now);
+    drop_pass(&w);
+    EXPECT_CMD(0x0406);
+    CHECK(g_out[5] == 0x13, "retried after WL_SHARE_DROP_TICKS");
+    cs(0x0406, 0);
+    drop_pass(&w);
+    CHECK(!tx(), "one out: nothing more");
+    uint8_t d[4] = { 0 };
+    wr16(d + 1, HANDLE);
+    d[3] = 0x16;   // local host terminated, as the controller reports our own Disconnect
+    evt(0x05, d, 4);
+    CHECK(!g_h.connected && g_h.ini == 0 && !tx(), "down: no page back, no scan write (still held)");
+    drop_pass(&w);
+
+    // A phone getting in under the hold (a scan 0 not yet written): dropped once it is up, whatever the gap.
+    connect(k_phone);
+    drop_pass(&w);
+    EXPECT_CMD(0x0406);
+    CHECK(g_out[5] == 0x13, "a link up under the hold goes too");
+    cs(0x0406, 0);
+    evt(0x05, d, 4);
+
+    // A playing A2DP stream keeps its link (AirPlay is refused while it plays).
+    connect(k_phone);
+    g_h.av.state = BT_AV_STREAMING;
+    g_now += 3u << 20;
+    drop_pass(&w);
+    CHECK(!tx() && g_h.connected, "streaming: kept");
+    g_h.av.state = BT_AV_OPEN;
+    drop_pass(&w);
+    EXPECT_CMD(0x0406);
+    CHECK(g_out[5] == 0x13, "the stream suspended under the hold: dropped");
+    cs(0x0406, 0);
+    evt(0x05, d, 4);
+
+    // The hold over: a link stays, and BLE never sees any of it (another handle, bt_le_test.c).
+    g_now += WL_SHARE_HOLD_US;
+    wl_share_hold_pass(&w, false, true, g_now);
+    bt_host_scan_hold(&g_h, false);
+    EXPECT_CMD(0x0C1A);
+    CHECK(g_out[3] == 3, "hold over: scan 3 written");
+    cc(0x0C1A, 0, NULL, 0);
+    connect(k_phone);
+    drop_pass(&w);
+    CHECK(!tx() && g_h.connected && !w.dropped, "no hold: the phone's own reconnect stays");
+    disconnect();
 }
 #endif
 
@@ -4056,6 +4155,7 @@ int main(int argc, char **argv) {
     reconnect_tests();
 #ifdef WL_SHARE_WIFI_STREAMS
     scan_hold_tests();
+    classic_drop_tests();
 #endif
     retry_tests();
     rc_fuzz(argc > 1 ? atoi(argv[1]) : 20000);

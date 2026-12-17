@@ -391,6 +391,9 @@ void bt_host_ini(BtHost *h, uint8_t ini) {
 }
 
 static void round_start(BtHost *h) {
+#ifdef WL_SHARE_WIFI_STREAMS
+    if (h->scan & BT_SCAN_HELD) return;
+#endif
     if (h->state == BT_HOST_READY && (h->scan & BT_SCAN_PAGE) && !h->connected && !h->ini) bt_host_ini(h, BT_INI(BT_INI_PAGE, 0));
 }
 
@@ -416,6 +419,13 @@ static void round_stop(BtHost *h) {
         if (h->connected && !h->disc_sent) disconnect(h, REASON_AUTH_FAIL);
     }
 }
+
+#ifdef WL_SHARE_WIFI_STREAMS
+void bt_host_scan_hold(BtHost *h, bool on) {
+    if (on && !(h->scan & BT_SCAN_HELD)) round_stop(h);   // a phone it reached would only be dropped again
+    h->scan = (uint8_t)(on ? h->scan | BT_SCAN_HELD : h->scan & ~BT_SCAN_HELD);
+}
+#endif
 
 // The link went down: only a paged phone that refused our key goes on to the next bond.
 static void link_gone(BtHost *h) {

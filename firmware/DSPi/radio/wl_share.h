@@ -68,11 +68,14 @@ WL_SHARE_INLINE uint8_t wl_share_auto_from(uint8_t active, uint8_t other, uint8_
 }
 
 // Classic page and inquiry scans are written 0 while a Wi-Fi audio stream plays and for WL_SHARE_HOLD_US
-// after it stops, unless its source is deselected. The link, the reconnect round and BLE are untouched.
+// after it stops, unless its source is deselected. The classic link and reconnect round go too; BLE stays.
 #define WL_SHARE_HOLD_US 5000000u
+#define WL_SHARE_DROP_TICKS 2u   // 2^20 us ticks: a Disconnect that failed is sent again 1 to 2 s later
 typedef struct {
-    uint32_t until;   // the hold's end
+    uint32_t until;     // the hold's end
     bool     on;
+    bool     dropped;   // a Disconnect went for the link up now, at drop_at
+    uint8_t  drop_at;   // 2^20 us ticks (wraps)
 } WlHold;
 
 // Held: armed, with its end at most WL_SHARE_HOLD_US ahead (an end left behind by a time wrap is over).
@@ -86,11 +89,25 @@ WL_SHARE_INLINE void wl_share_hold_pass(WlHold *h, bool playing, bool selected, 
         h->until = now + WL_SHARE_HOLD_US;
         h->on = true;
     } else if (!selected || !wl_share_hold_on(h, now)) {
-        h->on = false;
+        h->on = h->dropped = false;
     }
 }
 
 // Write_Scan_Enable as sent: the wanted scan, or 0 under the hold.
 WL_SHARE_INLINE uint8_t wl_share_bt_scan_out(uint8_t want, bool held) { return held ? 0u : want; }
+
+// Each full Bluetooth poll (the 0.5 s heartbeat at least): true when a classic link under the hold gets its
+// Disconnect now. None while one is out; a retry on the same link waits WL_SHARE_DROP_TICKS. A playing
+// A2DP stream keeps its link: AirPlay is refused while it plays (wl_share_ap_start_ok()).
+WL_SHARE_INLINE bool wl_share_bt_drop(WlHold *h, bool linked, bool streaming, bool disc_out, uint32_t now) {
+    uint8_t t = (uint8_t)(now >> 20);
+    if (!linked) h->dropped = false;
+    if (!wl_share_hold_on(h, now) || !linked || streaming || disc_out ||
+        (h->dropped && (uint8_t)(t - h->drop_at) < WL_SHARE_DROP_TICKS))
+        return false;
+    h->dropped = true;
+    h->drop_at = t;
+    return true;
+}
 
 #endif // WL_SHARE_H

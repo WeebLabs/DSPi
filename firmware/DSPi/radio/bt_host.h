@@ -362,10 +362,9 @@ void bt_host_set_scan(BtHost *h, uint8_t scan);
 static inline __attribute__((always_inline)) uint8_t bt_host_scan_out(const BtHost *h) {
     return wl_share_bt_scan_out(h->scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE), (h->scan & BT_SCAN_HELD) != 0);
 }
-// Only the written scan moves: the wanted scan, the reconnect round, the link and BLE stay as they are.
-static inline void bt_host_scan_hold(BtHost *h, bool on) {
-    h->scan = (uint8_t)(on ? h->scan | BT_SCAN_HELD : h->scan & ~BT_SCAN_HELD);
-}
+// The written scan goes to 0 and a reconnect round stops; none starts while held. The wanted scan, the
+// link and BLE stay as they are (bt_audio.c drops the link itself, wl_share_bt_drop()).
+void bt_host_scan_hold(BtHost *h, bool on);
 static inline __attribute__((always_inline)) bool bt_host_scan_held(const BtHost *h) { return (h->scan & BT_SCAN_HELD) != 0; }
 #else
 #define bt_host_scan_out(h) ((h)->scan)   // a macro keeps the RAM gate's code as it was

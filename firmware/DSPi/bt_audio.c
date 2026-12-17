@@ -737,7 +737,11 @@ static void reach_sync(BtLease *l) {
         bt_host_set_scan(&l->host, scan);
     }
 #ifdef WL_SHARE_WIFI_STREAMS
-    bt_host_scan_hold(&l->host, wifi_hold(time_us_32()));
+    uint32_t now = time_us_32();
+    bt_host_scan_hold(&l->host, wifi_hold(now));
+    const BtHost *h = &l->host;
+    if (wl_share_bt_drop(&s_wifi, h->connected, h->av.state == BT_AV_STREAMING, h->disc_sent, now))
+        bt_host_disconnect(&l->host);   // reason 0x13: the phone keeps the bond
 #endif
     if (!r) bt_host_disconnect(&l->host);
 }
@@ -745,7 +749,7 @@ static void reach_sync(BtLease *l) {
 static inline __attribute__((always_inline)) bool reach_due(const BtLease *l, uint32_t now) {
     bool r = reachable();
 #ifdef WL_SHARE_WIFI_STREAMS
-    if (bt_host_scan_held(&l->host) != wifi_hold(now)) return true;
+    if (bt_host_scan_held(&l->host) != wifi_hold(now)) return true;   // a link drop under the hold waits for a full pass
 #else
     (void)now;
 #endif

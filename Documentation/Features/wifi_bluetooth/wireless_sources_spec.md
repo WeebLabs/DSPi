@@ -4,6 +4,8 @@
 
 *Amended 2026-12-16: `RADIO.BT_CONFIG` and `RADIO.AIRPLAY_CONFIG` are retired and `RADIO.WL_SOURCES` is the only command for these settings (section 4, "The old commands").*
 
+*Amended 2026-12-17: the Wi-Fi stream hold also drops an idle classic Bluetooth link (section 8, "Scan pause").*
+
 ## 1. What the user gets
 
 Every wireless audio source (Bluetooth, AirPlay, and VBAN later) has the same two switches. **Enabled**: the source exists and can be picked as the input. **Auto switch**: the source is reachable while another input is selected, and a sender that starts a stream takes the input; when that stream ends the input goes back to where it was. Bluetooth keeps its own two extra switches (discoverable, connectable). The list is of sources, not codecs: SBC against AAC stays the phone's negotiation (`RADIO.BT_AAC_CONFIG`).
@@ -49,9 +51,9 @@ Radio builds (`DSPI_RADIO`), default images included. `VC_F_SET_USB_ONLY | VC_F_
 - u8 capabilities: 1 built in this image, 2 has auto switch, 4 has discoverable and connectable, 8 selectable as an input on this platform.
 - u8 live: 1 the input now, 2 reachable or advertised now, 4 a stream plays, 8 a return is armed (the auto switch moved the input here), 16 an AirPlay session waits for the input switch.
 
-**SET, 2 B.** u8 source index, u8 settings bits. Bluetooth: any of 0x0F. AirPlay: 1 and 8 only, else `VC_ERR_VALUE`. A source not built (AirPlay without `DSPI_AIRPLAY`, VBAN always): `VC_ERR_UNSUPPORTED`. Index past 2: `VC_ERR_VALUE`. Turning a source's enable off while it is the input or the pending input: `VC_ERR_STATE`. The value is stored by the deferred settings write, then applied.
-
 *Amended 2026-12-16:* the source picker takes which sources exist (valid mask: with no radio fitted, Bluetooth and AirPlay are absent) and which are selectable from `INPUT.SOURCES` (0x0313), bit 7 Bluetooth and bit 8 AirPlay, not from these rows. An enable change from any client lands there as `NOTIFY_EVT_INPUT_SOURCES` (0x16), carrying both masks.
+
+**SET, 2 B.** u8 source index, u8 settings bits. Bluetooth: any of 0x0F. AirPlay: 1 and 8 only, else `VC_ERR_VALUE`. A source not built (AirPlay without `DSPI_AIRPLAY`, VBAN always): `VC_ERR_UNSUPPORTED`. Index past 2: `VC_ERR_VALUE`. Turning a source's enable off while it is the input or the pending input: `VC_ERR_STATE`. The value is stored by the deferred settings write, then applied.
 
 **The old commands (retired 2026-12-16).** This command was first added beside `RADIO.BT_CONFIG` (0x55) and `RADIO.AIRPLAY_CONFIG` (0x43), which were kept as two more views of the same bytes so the third-party ESP32 front panel, which checks their replies strictly, would keep working. The owner chose to replace them rather than carry two ways to write one setting, and not to keep the front panel's compatibility. Both numbers are now `VC_RESERVED` and answer `VC_ERR_UNKNOWN`, and the `RADIO` page went to revision 2. Nothing a host could do is lost:
 
@@ -127,7 +129,7 @@ Everything else is Bluetooth's. The remembered input is RAM only. A hand choice 
 - **Output slot alignment.** The auto switch and the return are `input_source_request()` calls. The main loop's switch handler (fade, `stop_foreign_input_receivers()`, `perform_rate_change()`, `airplay_select()`, the lock handshake and `enable_outputs_in_sync()`) is untouched; nothing in this change calls `complete_pipeline_reset()` or touches the output path.
 - **Latency options.** A switch to AirPlay by auto switch runs `output_latency_apply(..., INPUT_SOURCE_AIRPLAY)` like a manual one: 0.67 and 1 ms resolve to 2 ms while AirPlay is the input; the requested option is kept and comes back with the return.
 - **Step budget.** The AirPlay job still runs only with the lease, so only while AirPlay is the input and the 300 µs budget holds. The doorman's work is a few byte compares inside the TCP receive callback.
-- **Scan pause.** Unchanged: `WlHold` arms on an AirPlay stream with AirPlay selected. The claim does not arm it.
+- **Scan pause.** Unchanged: `WlHold` arms on an AirPlay stream with AirPlay selected. The claim does not arm it. Amended 2026-12-17: under the hold an idle classic link is disconnected (reason 0x13) and no reconnect round runs. Neither return is touched: Bluetooth's arm is already spent or dropped because the target is AirPlay, and AirPlay's remembered input was taken at the doorman (current_architecture.md "Classic link dropped during a Wi-Fi stream").
 - **BLE control.** Untouched.
 - **AirPlay off while AirPlay is the input.** Still `VC_ERR_STATE`, now through this command only.
 - **Flash writes.** The settings write goes through the existing deferred radio settings write with its fade. Nothing is sized to carry audio across it.
