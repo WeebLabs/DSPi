@@ -456,8 +456,8 @@ if (DSPI_BT_AAC)
     endif()
     target_compile_definitions(DSPi PRIVATE DSPI_BT_AAC=1)
 endif()
-# codec_dec's owner tag (codec_owner.h): any build where AAC may borrow the AC-3 and DTS state.
-if (DSPI_AAC_BENCH OR DSPI_BT_AAC)
+# codec_dec's owner tag (codec_owner.h): any build where AAC or the AirPlay ring may borrow the AC-3 and DTS state.
+if (DSPI_AAC_BENCH OR DSPI_BT_AAC OR (DSPI_AIRPLAY AND DSPI_RADIO AND NOT PICO_PLATFORM STREQUAL "rp2040"))
     target_compile_definitions(DSPi PRIVATE DSPI_CODEC_OWNER=1)
 endif()
 # Embedded Apple frames in the iPhone's LATM form: the decode bench, and the AAC mode of the Bluetooth

@@ -27,7 +27,8 @@
 #define AP_FRAMES        352u    // frames per ALAC packet
 #define AP_IDX           64u     // sequence index of the ring (a power of two)
 #define AP_WORST_PAY     1416u   // largest ALAC payload: a 352-frame stereo (CPE) escape packet, frame count included
-#define AP_LAT_DEFAULT_MS 150u   // the latency a stream gets with lat_ms 0, when the ring holds it
+#define AP_SPAN_MIN      4108u   // the largest record: no record crosses both span ends of a two-span ring
+#define AP_LAT_DEFAULT_MS 250u   // the latency a stream gets with lat_ms 0, when the ring holds it
 #define AP_HYP           7u      // hypothetical depths: 40, 60, 100, 150, 200, 250, 300 ms
 #define AP_FILL_BINS     8u      // ring fill in packets: 0, 1, 2, 3-4, 5-8, 9-16, 17-32, more
 #define AP_RESENDS       4u      // resend ranges in flight
@@ -90,7 +91,9 @@ typedef struct {
 // Jitter ring. Records (arrival order): ApRec then the payload, padded to 4 bytes.
 typedef struct {
     bool     on, playing, locked, ppm_ref;
-    uint16_t cap, head, tail, used;          // byte ring in ApRecv.u
+    bool     warm;                           // locked once since SETUP: a restart's misses count from its start
+    uint16_t cap, head, tail, used;          // byte ring over ApRecv.u, then ApRecv.u2
+    uint16_t seam;                           // ring offset where the span at u ends (cap with no u2)
     uint16_t idx[AP_IDX];                    // record offset by sequence number mod AP_IDX
     uint64_t have, dec;                      // slots holding a record, and those decrypted
     uint16_t play_seq, newest;               // next slot due; newest sequence number stored or seen
@@ -130,6 +133,8 @@ typedef struct {
     bool         (*send_ctl)(const uint8_t *p, uint16_t n, uint32_t ip, uint16_t port, const uint8_t mac[6]);
     uint8_t       *u;                     // shared region: RSA scratch until RECORD, then the ring
     uint16_t       u_cap;
+    uint8_t       *u2;                    // a second span the ring runs on into (4-byte aligned), NULL for none
+    uint16_t       u2_cap;                // used when both spans hold AP_SPAN_MIN and the total fits 16 bits
     uint16_t       lat_ms;                // fixed latency of the next stream, 0 for the ring's own default
     struct ApPlay *play;                  // the playout the job runs units of, NULL for none
     // RTSP intake
@@ -217,6 +222,8 @@ void ap_recv_clear(ApRecv *a);
 // stream gets with lat_ms 0: AP_LAT_DEFAULT_MS, or the most when the ring is shorter.
 uint16_t ap_recv_max_ms(const ApRecv *a);
 uint16_t ap_recv_default_ms(const ApRecv *a);
+// Ring capacity in use (or that a stream would get): the span at u plus any usable span at u2.
+uint16_t ap_recv_ring_bytes(const ApRecv *a);
 // Packets in the ring now.
 uint16_t ap_recv_ring_pkts(const ApRecv *a);
 

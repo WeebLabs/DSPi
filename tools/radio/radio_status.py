@@ -54,7 +54,7 @@ AP_PL_FIELDS = ("trim_x100 err_us resyncs dry skips bad late units unit_us unit_
                 "windows stage_frames play_off").split()
 AP_FIELDS = ("packets bytes gaps reorder largest max_gap_us hist worst_late_us sign_us unwrap_us connect_us "
              "proofs_ok proofs_bad requests bad sessions flushes control timing foreign volume_cdb discarded "
-             "job_worst_us refused lease_bytes lease_off since_ms").split()
+             "job_worst_us refused lease_bytes lent_bytes since_ms").split()
 MDNS_STATES = "OFF JOIN PROBE ANNOUNCE ON BYE".split()
 MDNS_RECORDS = "A NSEC(host) PTR SRV TXT NSEC(instance) PTR(meta)".split()
 MDNS_COUNTERS = ("queries answered responses legacy known limited probes conflicts malformed igmp_queries "
@@ -958,7 +958,8 @@ def fmt_airplay(d, c):
              f"arrival    longest gap {d['max_gap_us'] / 1000:.1f} ms, worst lateness {d['worst_late_us'] / 1000:.1f} ms; "
              f"gaps <10/<20/<50/<100/<200/longer ms: {'/'.join(str(x) for x in d['hist'])}; last packet "
              f"{'never' if d['since_ms'] == 0xFFFFFFFF else str(d['since_ms']) + ' ms ago'}",
-             f"memory     arena {d['lease_bytes']} B, playout " + ("in its own block" if d['play_off'] == 0xFFFF else f"at offset {d['play_off']}") + f", stage {d['stage_frames']} frames"]
+             f"memory     arena {d['lease_bytes']} B, "
+             + (f"codec decoder block {d['lent_bytes']} B lent to the ring, " if d['lent_bytes'] else "") + "playout " + ("in its own block" if d['play_off'] == 0xFFFF else f"at offset {d['play_off']}") + f", stage {d['stage_frames']} frames"]
     inp = " ".join(n for b, n in AP_IN_FLAGS if d["in_flags"] & b) or "-"
     lines.append(f"input      {inp}; playout {name_of(AP_PL_STATES, d['pl_state'])}, {d['staged']} frames staged "
                  f"(lowest {d['fill_min'] if d['fill_min'] != 0xFFFF else '-'}), trim {d['trim_x100'] / 100:+.2f} ppm, "

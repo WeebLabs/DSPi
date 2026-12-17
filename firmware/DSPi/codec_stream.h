@@ -44,6 +44,7 @@ _Static_assert(sizeof(AacTables) <= sizeof(Ac3Decoder) || sizeof(AacTables) <= s
                "AAC tables must not grow codec_dec (bluetooth_aac_plan.md 4.4)");
 // spdif_input.c holds the owner tag. A claim codec_owner_may_claim() refuses panics.
 CodecDecoder *codec_dec_claim(uint8_t owner);
+CodecDecoder *codec_dec_try_claim(uint8_t owner);   // NULL where codec_dec_claim() would panic
 void codec_dec_release(uint8_t owner);
 uint8_t codec_dec_owner(void);
 #endif

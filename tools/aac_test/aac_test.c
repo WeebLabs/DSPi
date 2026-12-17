@@ -1267,23 +1267,25 @@ static int run_bench_sum(const char *aac, const char *sum_path)
     return 0;
 }
 
-// The codec_dec owner rule (bluetooth_aac_plan.md 4.4): AAC and the S/PDIF codecs never share.
+// The codec_dec owner rule (bluetooth_aac_plan.md 4.4): AAC, the AirPlay loan and the S/PDIF codecs never share.
 static void test_codec_owner(void)
 {
-    static const uint8_t all[] = { CODEC_OWNER_NONE, CODEC_OWNER_AC3, CODEC_OWNER_DTS, CODEC_OWNER_AAC };
-    for (unsigned i = 0; i < 4; i++) {
-        for (unsigned j = 0; j < 4; j++) {
+    static const uint8_t all[] = { CODEC_OWNER_NONE, CODEC_OWNER_AC3, CODEC_OWNER_DTS, CODEC_OWNER_AAC, CODEC_OWNER_AIRPLAY };
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned j = 0; j < 5; j++) {
             uint8_t cur = all[i], want = all[j];
             bool spdif = cur == CODEC_OWNER_AC3 || cur == CODEC_OWNER_DTS;
-            bool expect = want != CODEC_OWNER_NONE &&
-                          (cur == CODEC_OWNER_NONE || cur == want || (spdif && want != CODEC_OWNER_AAC));
+            bool spdif_want = want == CODEC_OWNER_AC3 || want == CODEC_OWNER_DTS;
+            bool expect = want != CODEC_OWNER_NONE && (cur == CODEC_OWNER_NONE || cur == want || (spdif && spdif_want));
             CHECK(codec_owner_may_claim(cur, want) == expect, "codec owner %u claim %u", cur, want);
         }
     }
     CHECK(!codec_owner_may_claim(CODEC_OWNER_AC3, CODEC_OWNER_AAC) && !codec_owner_may_claim(CODEC_OWNER_DTS, CODEC_OWNER_AAC) &&
           !codec_owner_may_claim(CODEC_OWNER_AAC, CODEC_OWNER_AC3) && !codec_owner_may_claim(CODEC_OWNER_AAC, CODEC_OWNER_DTS) &&
-          !codec_owner_may_claim(CODEC_OWNER_NONE, 4), "codec owner cross-claims");
-    printf("codec_dec owner rule: AAC and AC-3/DTS refuse each other, AC-3 and DTS hand over\n");
+          !codec_owner_may_claim(CODEC_OWNER_AIRPLAY, CODEC_OWNER_AAC) && !codec_owner_may_claim(CODEC_OWNER_AAC, CODEC_OWNER_AIRPLAY) &&
+          !codec_owner_may_claim(CODEC_OWNER_AIRPLAY, CODEC_OWNER_AC3) && !codec_owner_may_claim(CODEC_OWNER_DTS, CODEC_OWNER_AIRPLAY) &&
+          !codec_owner_may_claim(CODEC_OWNER_NONE, 5), "codec owner cross-claims");
+    printf("codec_dec owner rule: AAC, AirPlay and AC-3/DTS refuse each other, AC-3 and DTS hand over\n");
 }
 
 // ---------------------------------------------------------------- coverage

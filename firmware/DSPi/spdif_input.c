@@ -137,6 +137,10 @@ CodecDecoder *codec_dec_claim(uint8_t owner) {
     return &codec_dec;
 }
 
+CodecDecoder *codec_dec_try_claim(uint8_t owner) {
+    return codec_owner_may_claim(codec_dec_tag, owner) ? codec_dec_claim(owner) : NULL;
+}
+
 void codec_dec_release(uint8_t owner) {
     if (codec_dec_tag == owner) codec_dec_tag = CODEC_OWNER_NONE;
 }
@@ -788,10 +792,10 @@ void spdif_input_get_bitstream_status(SpdifBitstreamStatus *out) {
     out->burst_period = bs_det.period;
     out->burst_count  = bs_det.burst_count;
 #if PICO_RP2350
-    // The decoder union holds whichever codec ran last; none after a reset.
+    // The decoder union holds whichever codec ran last; none after a reset or while AAC or AirPlay holds it.
     out->decode_cpu_pct = spdif_decode_cpu_pct;
 #if defined(DSPI_CODEC_OWNER)
-    switch (codec_dec_tag == CODEC_OWNER_AAC ? CODEC_NONE : codec_stream_codec(&codec_stream)) {
+    switch (codec_dec_tag >= CODEC_OWNER_AAC ? CODEC_NONE : codec_stream_codec(&codec_stream)) {
 #else
     switch (codec_stream_codec(&codec_stream)) {
 #endif

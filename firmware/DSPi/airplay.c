@@ -20,6 +20,12 @@
 #include "audio_input.h"
 #include "audio_pipeline.h"
 #include "bt_audio.h"
+#if PICO_RP2350 && defined(DSPI_CODEC_OWNER)
+#include "codec_stream.h"
+#define AP_LOAN 1   // codec_dec is lent to the ring while AirPlay is the input
+#else
+#define AP_LOAN 0
+#endif
 #include "control_surfaces_display.h"
 #include "control_surfaces.h"
 #include "control_surfaces_text.h"
@@ -38,7 +44,7 @@ typedef struct {
     void    *prev_big_ctx;
 } ApLease;
 // Arena: the lease, then the ring, whose base and size are set when the lease is taken. On RP2350 the
-// playout has its own .bss block so the ring fits the worst packets at about 143 ms (airplay_plan.md A3).
+// playout has its own .bss block and the ring runs on into codec_dec ("AirPlay ring loan", current_architecture.md).
 #if PICO_RP2350
 static ApPlay s_play;
 #define AP_PLAY_OFF 0xFFFFu   // not in the arena
@@ -50,6 +56,13 @@ static ApPlay s_play;
 #define AP_U_CAP    (sizeof(InputCaptureArena) - AP_U_OFF)
 _Static_assert(AP_U_OFF + sizeof(ApRsaScratch) <= sizeof(InputCaptureArena), "AirPlay lease, playout and RSA scratch fit the arena");
 _Static_assert(AP_U_CAP <= 0xFFFFu, "ring offsets are 16 bits");
+#if AP_LOAN
+_Static_assert(AP_U_CAP + sizeof(CodecDecoder) <= 0xFFFCu && _Alignof(CodecDecoder) >= 4,
+               "the ring's two spans fit 16-bit offsets, the lent one 4-byte aligned");
+#define AP_LENT_BYTES(p) ((p) ? (uint16_t)sizeof(CodecDecoder) : 0u)
+#else
+#define AP_LENT_BYTES(p) 0u
+#endif
 
 // The public half of the AirPlay service record. md=0: no metadata wanted.
 static const char k_raop_txt[] = "txtvers=1\nch=2\ncn=0,1\net=0,1\nek=1\nmd=0\npw=false\nsm=false\nsr=44100\nss=16\n"
@@ -72,6 +85,7 @@ static ApDoor     s_door;
 static char       s_name[32];     // the instance name mDNS advertises, until it commits a rename
 static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the ring's default
 static uint32_t   s_skip_seen;    // slot 0's skipped frames after the last write
+static uint8_t   *s_lent;         // codec_dec, held from select to deselect; NULL: the arena-only ring
 volatile bool     airplay_live;
 
 static ApLease *lease(void) { return (ApLease *)(void *)&input_capture_arena; }
@@ -353,6 +367,8 @@ static void lease_take(void) {
     a->send_ctl = send_ctl;
     a->u = (uint8_t *)&input_capture_arena + AP_U_OFF;
     a->u_cap = (uint16_t)AP_U_CAP;
+    a->u2 = s_lent;
+    a->u2_cap = AP_LENT_BYTES(s_lent);
     a->lat_ms = s_latency_ms;
     a->play = play();
     l->prev_udp = n->on_udp;
@@ -465,6 +481,9 @@ bool airplay_selectable(void) {
 void airplay_select(void) {
     if (s_sel) return;
     input_arena_claim(INPUT_ARENA_WIRELESS);
+#if AP_LOAN
+    s_lent = (uint8_t *)codec_dec_try_claim(CODEC_OWNER_AIRPLAY);   // NULL only while the AAC bench runs
+#endif
     ap_play_init(play(), time_us_32());
     s_sel = true;
     s_skip_seen = slot_skipped_frames(0);
@@ -476,6 +495,10 @@ void airplay_deselect(void) {
     s_sel = false;
     if (s_ap) lease_end();
     airplay_live = false;
+#if AP_LOAN
+    codec_dec_release(CODEC_OWNER_AIRPLAY);
+#endif
+    s_lent = NULL;
     input_arena_release(INPUT_ARENA_WIRELESS);
     input_servo_reset();   // park the VCXO; no longer tracking
 }
@@ -611,7 +634,7 @@ void airplay_status(uint8_t out[AIRPLAY_STATUS_LEN]) {
     }
     out[0] = f;
     put16(out + 84, (uint16_t)sizeof(InputCaptureArena));
-    put16(out + 86, 0);
+    put16(out + 86, AP_LENT_BYTES(s_lent));
     out[92] = (uint8_t)((s_sel ? 1u : 0u) | (airplay_live ? 2u : 0u) | (a && a->st.playing ? 4u : 0u) |
                         (a && a->alac_ok ? 8u : 0u) | (airplay_selectable() ? 16u : 0u));
     put16(out + 140, (uint16_t)AP_STG_N);
@@ -656,7 +679,7 @@ void airplay_stream(uint8_t out[AIRPLAY_STREAM_LEN], uint8_t which) {
     const ApRecv *a = s_ap;
     out[1] = which;
     put16(out + 2, AP_S_COUNT);
-    put16(out + 4, (uint16_t)AP_U_CAP);
+    put16(out + 4, a ? ap_recv_ring_bytes(a) : (uint16_t)(AP_U_CAP + AP_LENT_BYTES(s_lent)));
     put16(out + 8, s_latency_ms);
     if (!a) return;
     const ApStream *st = &a->st;

@@ -49,10 +49,13 @@ static int kicks;
 // ap_recv_source_busy() as airplay.c answers it: true while A2DP streams.
 static bool bt_streaming;
 bool ap_recv_source_busy(void) { return bt_streaming; }
-// The shared region: RSA scratch, then the ring, as airplay.c leaves it past the lease and the playout.
-#define U_RP2350 28616u   // 32,768 B less the lease (the playout has its own block)
+// The shared region: RSA scratch, then the ring, as airplay.c leaves it past the lease and the playout;
+// the ring runs on into the lent codec_dec block (U2), whose own buffer lets ASan catch a seam overrun.
+#define U_RP2350 28608u   // 32,768 B less the lease (the playout has its own block)
+#define U2_RP2350 18976u  // sizeof(CodecDecoder) on RP2350
 static _Alignas(8) uint8_t ubuf[U_RP2350];
-static uint16_t ucap = U_RP2350;
+static _Alignas(8) uint8_t ubuf2[U2_RP2350];
+static uint16_t ucap = U_RP2350, u2cap = U2_RP2350;
 static uint16_t lat_ms;
 typedef struct { uint16_t first, n; uint32_t at; } RsReq;
 static RsReq rsq[4096];
@@ -107,11 +110,15 @@ static void setup(void) {
     A.now_us = clock_fn;
     A.kick = kick_fn;
     A.send_ctl = send_ctl_fn;
-    A.u = ubuf;
+    // Each span ends at its buffer's end, so ASan sees any write past the seam or the ring's end.
+    A.u = ubuf + ((sizeof ubuf - (ucap & ~3u)) & ~(size_t)3);
     A.u_cap = ucap;
+    A.u2 = u2cap ? ubuf2 + ((sizeof ubuf2 - (u2cap & ~3u)) & ~(size_t)3) : NULL;
+    A.u2_cap = u2cap;
     A.lat_ms = lat_ms;
     A.play = &P;
     memset(ubuf, 0xA5, sizeof ubuf);
+    memset(ubuf2, 0xA5, sizeof ubuf2);
     memset(&P, 0x5A, sizeof P);
     rsq_n = bad_ctl = 0;
     vol_calls = 0;
@@ -438,7 +445,9 @@ static void test_session(void) {
     CHECK(r->control == 3 && r->timing == 1 && r->foreign == 1, "control %u timing %u foreign %u", r->control, r->timing,
           r->foreign);
     CHECK(r->proofs_ok >= 2 && r->proofs_bad == 0, "key proofs: %u good, %u bad", r->proofs_ok, r->proofs_bad);
-    CHECK(r->hist[0] == 300 && r->max_gap_us <= 8000, "8 ms arrivals in the first bin (max %u us)", r->max_gap_us);
+    // Arrivals in the first second of the stream, before its timeline settles, are not counted.
+    CHECK(r->hist[0] > 150 && r->hist[0] < 200 && r->hist[0] + r->hist[1] + r->hist[2] == r->hist[0] && r->max_gap_us <= 8000,
+          "settled 8 ms arrivals in the first bin (%u, max %u us)", r->hist[0], r->max_gap_us);
     CHECK(r->worst_late_us > 23000 && r->worst_late_us < 25000, "worst lateness is the reordered packet, 3 frames (%u us)",
           r->worst_late_us);
     // A packet 30 ms late, then a second of packets with a bad header: the proof catches it.
@@ -1061,11 +1070,29 @@ static void send_req_inline(const char *r) {
     p_seq += (uint32_t)strlen(r);
 }
 
+// A record as ap_recv.c lays it out (ApRec), and where its bytes fell against the span ends.
+typedef struct { uint32_t t, ts; uint16_t seq, len; } TRec;
+static struct { unsigned fill, cross, hdr_end, end_cross, seen2; } seam;
 static void check_ring(const char *where) {
     const ApStream *s = &A.st;
-    CHECK(s->used <= s->cap && s->cap <= A.u_cap && (s->used == 0) == (s->have == 0 && s->raw == 0) &&
-              (s->dec & ~s->have) == 0,
+    bool two = A.u2 && s->seam < s->cap;
+    CHECK(s->used <= s->cap && s->seam <= s->cap && s->cap <= A.u_cap + (A.u2 ? A.u2_cap : 0) &&
+              (s->used == 0) == (s->have == 0 && s->raw == 0) && (s->dec & ~s->have) == 0,
           "%s: ring consistent (used %u cap %u)", where, s->used, s->cap);
+    if (!s->on) return;
+    for (unsigned k = 0; k < AP_IDX; k++) {
+        if (!(s->have >> k & 1u)) continue;
+        uint16_t off = s->idx[k], end = off < s->seam ? s->seam : s->cap;
+        const TRec *r = (const TRec *)(const void *)(off < s->seam ? A.u + off : A.u2 + (off - s->seam));
+        uint32_t sz = 12u + (((r->len & 0x0FFFu) + 3u) & ~3u);
+        CHECK(end - off >= 12u && (r->seq & (AP_IDX - 1u)) == k, "%s: record header at %u inside its span", where, off);
+        seam.seen2 += two && off >= s->seam;
+        if (!two) continue;
+        seam.fill += off + sz == s->seam;
+        seam.cross += off < s->seam && off + sz > s->seam;
+        seam.hdr_end += off + 12u == s->seam;
+        seam.end_cross += off >= s->seam && off + sz > s->cap;
+    }
 }
 
 static void stream_run(void) {
@@ -1163,8 +1190,9 @@ static void ov_check(const char *what, int resyncs) {
            P.st.unit_worst_us);
 }
 
-static void s5_begin(uint16_t cap, uint16_t lat) {
+static void s5_begin2(uint16_t cap, uint16_t cap2, uint16_t lat) {
     ucap = cap;
+    u2cap = cap2;
     lat_ms = lat;
     setup();
     pport++;
@@ -1172,6 +1200,7 @@ static void s5_begin(uint16_t cap, uint16_t lat) {
     to_record();
     rsq_n = 0;
 }
+static void s5_begin(uint16_t cap, uint16_t lat) { s5_begin2(cap, U2_RP2350, lat); }
 
 static void expect_hyp(const unsigned want[AP_HYP], const char *what) {
     for (unsigned k = 0; k < AP_HYP; k++) {
@@ -1218,13 +1247,13 @@ static void test_stream_steady(void) {
 
 static void test_stream_loss(void) {
     unsigned ten[AP_HYP] = { 10, 10, 10, 10, 10, 10, 10 };
-    // 1% loss, nobody answers: two requests each, ten one-packet underruns.
+    // 1% loss, nobody answers: two requests each, nine one-packet underruns (packet 37 falls while the stream settles).
     s5_begin(U_RP2350, 100);
     sc_reset(1000, 6000000u);
     for (int i = 37; i < sc.n; i += 100) sc.arr[i] = LOST;
     stream_run();
     ov_check("stream_loss 1", 1);
-    CHECK(S5(AP_S_PLAYED) == 990 && S5(AP_S_MISSED) == 10 && S5(AP_S_UNDERRUNS) == 10 && A.sess.max[AP_X_RUN] == 1,
+    CHECK(S5(AP_S_PLAYED) == 990 && S5(AP_S_MISSED) == 9 && S5(AP_S_UNDERRUNS) == 9 && A.sess.max[AP_X_RUN] == 1,
           "loss: played %u missed %u underruns %u longest %d", S5(AP_S_PLAYED), S5(AP_S_MISSED), S5(AP_S_UNDERRUNS),
           A.sess.max[AP_X_RUN]);
     CHECK(S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_ASKED) == 20 && S5(AP_S_RS_GOT) == 0, "loss: 20 requests (%u)", S5(AP_S_RS_REQ));
@@ -1253,11 +1282,26 @@ static void test_stream_loss(void) {
     sc.answer_us = 150000;
     stream_run();
     ov_check("stream_loss 3", 1);
-    CHECK(S5(AP_S_MISSED) == 10 && S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_GOT) == 20 && S5(AP_S_RS_USEFUL) == 0 &&
+    CHECK(S5(AP_S_MISSED) == 9 && S5(AP_S_RS_REQ) == 20 && S5(AP_S_RS_GOT) == 20 && S5(AP_S_RS_USEFUL) == 0 &&
           S5(AP_S_LATE) == 20, "late resends: missed %u, requests %u, got %u, useful %u, late %u", S5(AP_S_MISSED),
           S5(AP_S_RS_REQ), S5(AP_S_RS_GOT), S5(AP_S_RS_USEFUL), S5(AP_S_LATE));
     unsigned want[AP_HYP] = { 10, 10, 10, 10, 0, 0, 0 };   // best copy about 158 ms late
     expect_hyp(want, "late resends");
+}
+
+// After a pause (FLUSH, then a new stream 2 s on) a packet lost 160 ms into the new stream is a miss
+// and an underrun: only the session's first settling is exempt.
+static void test_restart_misses(void) {
+    s5_begin(U_RP2350, 100);
+    sc_reset(1000, 6000000u);
+    for (int i = 400; i < sc.n; i++) sc.arr[i] = pkt_us(i) + 2000000u;
+    sc.arr[420] = LOST;
+    sc.flush_at = pkt_us(400);
+    sc.flush_seq = (uint16_t)(sc.seq0 + 400);
+    stream_run();
+    ov_check("restart misses", 2);
+    CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_MISSED) == 1 && S5(AP_S_UNDERRUNS) == 1, "restart: starts %u missed %u underruns %u",
+          S5(AP_S_STARTS), S5(AP_S_MISSED), S5(AP_S_UNDERRUNS));
 }
 
 static void test_stream_reorder_dup(void) {
@@ -1301,6 +1345,18 @@ static void test_stream_stall(void) {
     ov_check("stream_stall 2", 1);
     CHECK(S5(AP_S_MISSED) >= 110 && S5(AP_S_UNDERRUNS) == 1 && S5(AP_S_PLAYED) + S5(AP_S_MISSED) == 1000,
           "short stall: missed %u, overflow %u", S5(AP_S_MISSED), S5(AP_S_OVERFLOW));
+}
+
+static void test_stream_start_stall(void) {
+    // Packets 20 to 75 all arrive with 76, inside the first second: the start, so no gap, lateness or underrun.
+    s5_begin(U_RP2350, 143);
+    sc_reset(1000, 6000000u);
+    for (int i = 20; i < 76; i++) sc.arr[i] = pkt_us(76);
+    stream_run();
+    CHECK(S5(AP_S_MISSED) == 0 && S5(AP_S_UNDERRUNS) == 0, "start stall: missed %u underruns %u", S5(AP_S_MISSED),
+          S5(AP_S_UNDERRUNS));
+    CHECK(A.rtp.max_gap_us < 20000u && A.rtp.worst_late_us < 20000u, "start stall: gap %u us, lateness %u us not counted",
+          A.rtp.max_gap_us, A.rtp.worst_late_us);
 }
 
 static void test_stream_flush(void) {
@@ -1425,6 +1481,86 @@ static void test_worst_packets(void) {
     }
 }
 
+// The ring over the arena and the lent block. Worst packets (1,428 B records) over spans cut so a record
+// fills span 0 exactly, leaves 4 or 8 B too few for a header, ends its header at the seam or splits its
+// payload (and an AES block) across it; latency at the most the ring holds. Every sample is checked.
+static void test_ring_seam(void) {
+    static const uint16_t cut[] = { 0, 4, 8, 12, 20, 700 };
+    memset(&seam, 0, sizeof seam);
+    for (unsigned g = 0; g < 12; g++) {
+        uint16_t c0 = (uint16_t)(1428u * (g < 6 ? 14u : 9u) + cut[g % 6]);
+        uint16_t c1 = (uint16_t)(1428u * (g < 6 ? 6u : 12u) + cut[(g + 3) % 6]);
+        s5_begin2(c0, c1, 0);
+        uint16_t top = ap_recv_max_ms(&A);
+        s5_begin2(c0, c1, top);
+        sc_reset(1500, 6000000u);
+        sc.sync = g & 1;   // without syncs the first pass lays records at 1428 k exactly
+        sig_full = true;
+        pkt_pad = AP_WORST_PAY;
+        stream_run();
+        ov_check("ring seam", 1);
+        CHECK(A.st.seam == c0 && A.st.cap == c0 + c1 && S5(AP_S_OVERFLOW) == 0 && S5(AP_S_MISSED) == 0 &&
+                  S5(AP_S_PLAYED) == 1500 && A.sess.max[AP_X_BYTES] > (int32_t)c0,
+              "ring seam %u (%u + %u B, %u ms): played %u, missed %u, overflow %u, peak %d B", g, c0, c1, top, S5(AP_S_PLAYED),
+              S5(AP_S_MISSED), S5(AP_S_OVERFLOW), A.sess.max[AP_X_BYTES]);
+        sig_full = false;
+        pkt_pad = 0;
+    }
+    CHECK(seam.fill && seam.cross && seam.hdr_end && seam.end_cross && seam.seen2,
+          "seam cases met: span 0 filled %u, payload across %u, header at the seam %u, across the end %u", seam.fill,
+          seam.cross, seam.hdr_end, seam.end_cross);
+
+    // A 60-packet burst at once, far past the ring: the excess counts as overflow and what was kept plays right.
+    s5_begin(U_RP2350, 0);
+    sc_reset(600, 6000000u);
+    sig_full = true;
+    pkt_pad = AP_WORST_PAY;
+    for (int i = 200; i < 260; i++) sc.arr[i] = pkt_us(200);
+    stream_run();
+    ov_check("ring burst", -1);
+    CHECK(S5(AP_S_OVERFLOW) > 0 && A.sess.max[AP_X_BYTES] <= (int32_t)A.st.cap && A.sess.max[AP_X_BYTES] > (int32_t)U_RP2350,
+          "ring burst: overflow %u, peak %d of %u B", S5(AP_S_OVERFLOW), A.sess.max[AP_X_BYTES], A.st.cap);
+    sig_full = false;
+    pkt_pad = 0;
+
+    // The lent span is used only when both spans hold the largest record; otherwise the arena-only ring,
+    // whose latency clamps to what it holds. 47,584 B hold 33 worst records: 32 packets, 255 ms.
+    static const uint16_t c2[] = { U2_RP2350, 0, AP_SPAN_MIN - 4u, AP_SPAN_MIN };
+    for (unsigned k = 0; k < 4; k++) {
+        s5_begin2(U_RP2350, c2[k], 0);
+        bool used = k != 1 && k != 2;
+        uint16_t top = ap_recv_max_ms(&A), want = k == 0 ? 255u : k == 3 ? 167u : 151u;
+        CHECK(A.st.cap == U_RP2350 + (used ? c2[k] : 0u) && A.st.seam == U_RP2350 && top == want &&
+                  ap_recv_default_ms(&A) == (top < AP_LAT_DEFAULT_MS ? top : AP_LAT_DEFAULT_MS),
+              "lent span %u B: ring %u B, most %u ms (want %u), default %u ms", c2[k], A.st.cap, top, want,
+              ap_recv_default_ms(&A));
+    }
+    // Spans whose total passes 16 bits: the lent span is cut to fit, and dropped when the cut leaves it too small.
+    for (unsigned k = 0; k < 2; k++) {
+        ApRecv x;
+        memset(&x, 0, sizeof x);
+        x.u = ubuf;
+        x.u2 = ubuf2;
+        x.u_cap = k ? 61440u : 50000u;
+        x.u2_cap = U2_RP2350;
+        uint16_t want = k ? 61440u : 0xFFFCu;
+        CHECK(ap_recv_ring_bytes(&x) == want, "spans %u + %u B: ring %u B (want %u)", x.u_cap, x.u2_cap,
+              ap_recv_ring_bytes(&x), want);
+    }
+    s5_begin2(AP_SPAN_MIN - 4u, U2_RP2350, 0);
+    CHECK(A.st.cap == AP_SPAN_MIN - 4u, "a span 0 under the largest record keeps the ring to it (%u B)", A.st.cap);
+    s5_begin2(U_RP2350, 0, 0);
+    sc_reset(1000, 6000000u);
+    sig_full = true;
+    pkt_pad = AP_WORST_PAY;
+    stream_run();
+    ov_check("arena-only ring", 1);
+    CHECK(S5(AP_S_PLAYED) == 1000 && S5(AP_S_OVERFLOW) == 0 && A.st.lat_us == 151000u && A.sess.max[AP_X_BYTES] <= (int32_t)U_RP2350,
+          "arena-only ring: played %u, overflow %u", S5(AP_S_PLAYED), S5(AP_S_OVERFLOW));
+    sig_full = false;
+    pkt_pad = 0;
+}
+
 static void test_playout(void) {
     // A sender 100 ppm fast for 72 s: the trim follows without a resync, the timing error settles.
     s5_begin(U_RP2350, 0);
@@ -1517,7 +1653,8 @@ static void fuzz_stream(long n) {
     long played = 0, missed = 0, resyncs = 0, dry = 0;
     for (long r = 0; r < n; r++) {
         uint16_t cap = rnd32() & 1 ? U_RP2350 : (uint16_t)((2400u + rnd32() % (U_RP2350 - 2400u)) & ~3u);
-        s5_begin(cap, (uint16_t)(rnd32() % 3 ? 0 : 20 + rnd32() % 300));
+        uint16_t cap2 = rnd32() % 3 == 0 ? 0 : rnd32() & 1 ? U2_RP2350 : (uint16_t)(rnd32() % U2_RP2350);
+        s5_begin2(cap, cap2, (uint16_t)(rnd32() % 3 ? 0 : 20 + rnd32() % 300));
         sc_reset(200 + (int)(rnd32() % 300), rnd32() % 2 ? 0 : 6000000u);
         sc.seq0 = (uint16_t)rnd32();
         sc.ts0 = rnd32();
@@ -1651,12 +1788,15 @@ int main(int argc, char **argv) {
     test_stream_steady();
     test_stream_loss();
     test_stream_reorder_dup();
+    test_restart_misses();
     test_stream_stall();
+    test_stream_start_stall();
     test_stream_flush();
     test_stream_wrap_and_clock();
     test_stream_challenge_and_depths();
     test_playout();
     test_worst_packets();
+    test_ring_seam();
     fuzz_stream(n / 10);
     fuzz(n);
     fake_free(&F);
