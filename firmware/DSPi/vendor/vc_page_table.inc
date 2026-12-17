@@ -23,11 +23,9 @@
 // Pass 1: page constants and handler prototypes.
 #define VC_PAGE(m, num, rev, doc) enum { vc_this_page_ = (num), vc_this_rev_ = (rev) };
 #define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc) VC_PROTO_(g) VC_PROTO_(s)
-#define VC_RESERVED(c, note)
 #include VC_PAGE_DEF
 #undef VC_PAGE
 #undef VC_CMD
-#undef VC_RESERVED
 
 // Pass 2: static checks per entry.
 #define VC_PAGE(m, num, rev, doc)
@@ -42,17 +40,13 @@
     _Static_assert(!VC_IS_NONE_(VC_PROBE_##s) || ((smin) == 0 && (smax) == 0),        \
                    "command " #name ": no SET handler needs SET_MIN and SET_MAX of 0"); \
     _Static_assert((a) >= 0 && (a) <= 255, "command " #name ": ARG outside 0-255");
-#define VC_RESERVED(c, note) \
-    _Static_assert((c) >= 0x10 && (c) <= 0xFF, "reserved number outside 0x10-0xFF");
 #include VC_PAGE_DEF
 #undef VC_PAGE
 #undef VC_CMD
-#undef VC_RESERVED
 
-// Pass 3: a duplicate command number (or one also marked reserved) is a duplicate case.
+// Pass 3: a duplicate command number is a duplicate case.
 #define VC_PAGE(m, num, rev, doc)
 #define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc) case (c):
-#define VC_RESERVED(c, note) case (c):
 __attribute__((unused)) static void vc_page_dup_check_(int n) {
     switch (n) {
 #include VC_PAGE_DEF
@@ -61,7 +55,6 @@ __attribute__((unused)) static void vc_page_dup_check_(int n) {
 }
 #undef VC_PAGE
 #undef VC_CMD
-#undef VC_RESERVED
 
 // Pass 4: the table. The trailing zero entry keeps an empty page legal C.
 #define VC_PAGE(m, num, rev, doc)
@@ -70,14 +63,12 @@ __attribute__((unused)) static void vc_page_dup_check_(int n) {
       .get_len = (gl), .flags = (fl), .arg = (a),                         \
       .get = VC_IIF(VC_IS_NONE_(VC_PROBE_##g))((VcHandler)0, g),           \
       .set = VC_IIF(VC_IS_NONE_(VC_PROBE_##s))((VcHandler)0, s) },
-#define VC_RESERVED(c, note)
 static const VcCmd vc_page_cmds_[] = {
 #include VC_PAGE_DEF
     { 0 }
 };
 #undef VC_PAGE
 #undef VC_CMD
-#undef VC_RESERVED
 
 _Static_assert(sizeof(vc_page_cmds_) / sizeof(vc_page_cmds_[0]) - 1 <= 240,
                "a page holds at most 240 commands");
@@ -90,10 +81,8 @@ _Static_assert(sizeof(vc_page_cmds_) / sizeof(vc_page_cmds_[0]) - 1 <= 240,
         .cmds = vc_page_cmds_ };                                              \
     _Static_assert((int)VC_MNEM_OF_##m == (int)vc_this_page_, "VC_MNEM block for this page is wrong in vc_ids.h");
 #define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc)
-#define VC_RESERVED(c, note)
 #include VC_PAGE_DEF
 #undef VC_PAGE
 #undef VC_CMD
-#undef VC_RESERVED
 
 #undef VC_PAGE_DEF

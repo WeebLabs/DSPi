@@ -275,10 +275,18 @@ static int clm_submit(RadioBoot *rb) {
                                     (uint16_t)chunk);
 }
 
-// country iovar: abbreviation (4), revision -1 for any, country code (4).
+#ifdef DSPI_RADIO_BENCH
+#define COUNTRY_REV(rb) ((rb)->country_rev)
+#else
+#define COUNTRY_REV(rb) ((int32_t)RADIO_WIFI_COUNTRY_REV)
+#endif
+
+// country iovar: abbreviation (4), i32 revision, country code (4). The XX fallback asks for any revision.
 static int country_submit(RadioBoot *rb) {
-    uint8_t v[12] = { (uint8_t)rb->country_eff[0], (uint8_t)rb->country_eff[1], 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+    int32_t rev = (rb->country_flags & RADIO_COUNTRY_FALLBACK) ? -1 : COUNTRY_REV(rb);
+    uint8_t v[12] = { (uint8_t)rb->country_eff[0], (uint8_t)rb->country_eff[1], 0, 0, 0, 0, 0, 0,
                       (uint8_t)rb->country_eff[0], (uint8_t)rb->country_eff[1], 0, 0 };
+    memcpy(v + 4, &rev, 4);
     return radio_iovar_set(&rb->svc, "country", v, sizeof v);
 }
 
@@ -342,8 +350,9 @@ static int ioctl_unit(RadioBoot *rb, uint32_t now) {
     int32_t st = 0;
     r = radio_ioctl_poll(&rb->svc, &n, &st);
     if (r == RADIO_PENDING) return U_WAIT;
-    if (r == RADIO_ERR_IOCTL && op->kind == IO_COUNTRY && memcmp(rb->country_eff, "XX", 2) != 0) {
-        // The CLM has no entry for this country: fall back to worldwide rather than fail the boot.
+    if (r == RADIO_ERR_IOCTL && op->kind == IO_COUNTRY && !(rb->country_flags & RADIO_COUNTRY_FALLBACK)) {
+        // Refused: join on worldwide rather than not at all, flagged with the radio's status for hosts.
+        rb->country_status = (int8_t)(st < -128 ? -128 : st > 127 ? 127 : st);
         memcpy(rb->country_eff, "XX", 2);
         rb->country_flags |= RADIO_COUNTRY_FALLBACK;
         rb->sub = i;
@@ -737,7 +746,10 @@ void radio_boot_init(RadioBoot *rb, const RadioBusOps *ops, void *ctx, const Rad
     wifi_join_init(&rb->wifi);
     net_init(&rb->net, rb->mac);
     bt_ctl_init(&rb->bt, rb->blobs->btfw, rb->blobs->btfw_len);
-    memcpy(rb->country, "XX", 2);
+    memcpy(rb->country, RADIO_WIFI_COUNTRY, 2);
+#ifdef DSPI_RADIO_BENCH
+    rb->country_rev = RADIO_WIFI_COUNTRY_REV;
+#endif
     rb->state = RADIO_STATE_OFF;
 }
 
@@ -776,6 +788,7 @@ void radio_boot_restart(RadioBoot *rb, bool verify) {
 #endif
     memcpy(rb->country_eff, rb->country, 2);
     rb->country_flags = 0;
+    rb->country_status = 0;
     rb->chip_id = 0;
     rb->bus_err = 0;
     memset(rb->mac, 0, sizeof rb->mac);

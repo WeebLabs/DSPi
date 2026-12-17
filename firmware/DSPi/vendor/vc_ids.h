@@ -29,7 +29,6 @@
 #define VC_PAGE(m, num, rev, doc) VC_PAGE_##m = (num), VC_IDS_CAT(VC_MNEM_OF_, VC_MNEM) = (num),
 #define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc) \
     VC_IDS_CAT3(VC_, VC_MNEM, _##name) = (VC_IDS_CAT(VC_PAGE_, VC_MNEM) << 8) | (c),
-#define VC_RESERVED(c, note)
 
 enum {
 #define VC_MNEM SYS
@@ -80,6 +79,5 @@ enum {
 
 #undef VC_PAGE
 #undef VC_CMD
-#undef VC_RESERVED
 
 #endif // VC_IDS_H

@@ -50,7 +50,7 @@ def get_ssid(dev):
 
 def get_country(dev):
     r = dev.pget(WIFI_COUNTRY, length=6)
-    return r[0:2].decode("ascii", "replace"), r[2:4].decode("ascii", "replace"), r[4]
+    return r[2:4].decode("ascii", "replace"), bool(r[4] & 1)   # in use, refused (XX fallback)
 
 
 def fmt_wifi(w, ssid=None):
@@ -72,10 +72,9 @@ def fmt_wifi(w, ssid=None):
 
 
 def cmd_status(dev):
-    stored, used, cflags = get_country(dev)
+    used, refused = get_country(dev)
     print(fmt_wifi(get_wifi(dev), get_ssid(dev)))
-    print(f"country    stored {stored}, in use {used}"
-          f"{' (the radio refused the stored code)' if cflags & 1 else ''}")
+    print(f"country    {used}{' (the radio refused the fixed code)' if refused else ''}")
     return 0
 
 
@@ -104,10 +103,6 @@ def cmd_join(dev, a):
     sec = SECURITY[a.security]
     if not key and sec not in (0, 1):
         sys.exit(f"{a.security} needs a passphrase")
-    if a.country:
-        dev.pset(WIFI_COUNTRY, a.country.upper().encode("ascii"))
-        if not wait_write(dev):
-            sys.exit("the country write did not finish")
     dev.pset(WIFI_SSID, raw)
     if key:
         dev.pset(WIFI_PASSPHRASE, key[:32], addr=0)
@@ -141,7 +136,6 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ssid", help="network name (prompted when absent); the passphrase is always prompted")
     ap.add_argument("--security", choices=sorted(SECURITY), default="auto")
-    ap.add_argument("--country", help="two-letter country code, stored before joining (restarts the radio)")
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--forget", choices=["wifi", "all", "bt"], help="bt: every Bluetooth pairing, nothing else")

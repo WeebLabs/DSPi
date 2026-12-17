@@ -28,7 +28,7 @@ typedef struct {
     uint16_t  size;          // record bytes, CRC included
     uint32_t  crc;
     WifiCreds wifi;
-    char      country[4];    // two letters, zero padded; "XX" is worldwide
+    uint8_t   reserved0[4];  // unused, zeros: holds the layout of records already saved on units
     uint8_t   wifi_enable;
     uint8_t   ctrl_enable;   // RADIO_CTRL_*: wireless control transports
     uint8_t   ble_addr[6];
@@ -52,7 +52,6 @@ const RadioStoreRec *radio_store_view(const void *p, uint32_t avail);
 // Copies the valid record at p into r, or fills r with defaults. Returns true when valid.
 bool radio_store_load(RadioStoreRec *r, const void *p, uint32_t avail);
 
-bool radio_country_ok(const char cc[2]);                 // two letters A to Z
 // Passphrase bytes as the host sends them: half 0 starts over, half 1 continues at byte 32.
 // Returns false on a bad half, length or ordering.
 bool radio_store_key_part(RadioStoreRec *r, uint8_t half, const uint8_t *p, uint8_t n);

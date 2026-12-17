@@ -13,6 +13,7 @@
 #define FAKE_LOG_MAX    96
 #define FAKE_LOG_DATA   64
 #define FAKE_CLM_MAX    8192u
+#define FAKE_CLM_CHUNKS 16
 #define FAKE_BUF        2304u
 #define FAKE_BT_PAGES   16      // 4 KB pages of Bluetooth patch memory, allocated on first touch
 #define FAKE_BT_LOG     64      // host-to-Bluetooth records kept, oldest overwritten
@@ -81,6 +82,7 @@ typedef struct FakeRadio {
     int32_t fail_status;
     uint32_t clm_status;    // value returned by clmload_status
     const char *bad_country;   // the country iovar is refused (-2) for this code
+    uint32_t chan_info;        // per_chan_info answer (WL_CHAN_* bits)
     double credit_stall_until;
     // Inbound flood beyond the host's drain rate, as measured on hardware: no new credit is
     // granted, and F2 stops taking frames once the host has spent the window it holds.
@@ -112,6 +114,7 @@ typedef struct FakeRadio {
     uint8_t expect_seq, tx_seq, credit;
     bool country_set, wl_up;
     char country[2];        // as last set
+    int32_t country_rev;
     uint8_t bssid[6];       // answers to WLC_GET_BSSID, GET_CHANNEL and GET_RSSI
     uint8_t channel;
     int32_t rssi;
@@ -134,7 +137,7 @@ typedef struct FakeRadio {
     int nlog;
     uint8_t clm[FAKE_CLM_MAX];
     uint32_t clm_len;
-    uint16_t clm_flags[8], clm_chunk[8];
+    uint16_t clm_flags[FAKE_CLM_CHUNKS], clm_chunk[FAKE_CLM_CHUNKS];
     int clm_chunks;
     const uint8_t *expect_fw;
     uint32_t expect_fw_len;

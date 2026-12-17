@@ -149,7 +149,10 @@ typedef struct {
 } Exp;
 
 static const uint8_t v0[4] = { 0 }, v1[4] = { 1 }, v4[4] = { 4 }, v8[4] = { 8 };
-static const uint8_t vcountry[12] = { 'X', 'X', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 'X', 'X', 0, 0 };
+// The fixed code with its explicit revision (RADIO_WIFI_COUNTRY_REV 0).
+static const uint8_t vcountry[12] = { RADIO_WIFI_COUNTRY[0], RADIO_WIFI_COUNTRY[1], 0, 0, 0, 0, 0, 0,
+                                      RADIO_WIFI_COUNTRY[0], RADIO_WIFI_COUNTRY[1], 0, 0 };
+_Static_assert(RADIO_WIFI_COUNTRY_REV == 0, "vcountry spells revision 0");
 static const uint8_t vevents[28] = { 0, 0, 0, 0, 0x49, 0x1D, 0x81, 0x00, 0x00, 0x40, 0x02, 0x00, 0x20 };
 static const uint8_t vgpio[8] = { 3, 0, 0, 0, 3, 0, 0, 0 };
 

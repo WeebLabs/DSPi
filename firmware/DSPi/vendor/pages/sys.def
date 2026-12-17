@@ -36,7 +36,6 @@ VC_CMD(0x42, BUFFER_STATS, sys_buffer_stats_get, VC_NONE,
        NONE, 44, 0, 0, 0, 0, "BufferStatsPacket; each read advances its sequence counter")
 VC_CMD(0x43, PIPELINE_STATS, sys_pipeline_stats_get, VC_NONE,
        NONE, 24, 0, 0, 0, 0, "Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes")
-VC_RESERVED(0x44, "retired: PDM_STATS")
 VC_CMD(0x45, SPDIF_TX_STATS, sys_spdif_tx_stats_get, VC_NONE,
        NONE, 24, 0, 0, 0, 0, "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3")
 VC_CMD(0x4F, STATS_RESET, VC_NONE, sys_stats_reset_set,

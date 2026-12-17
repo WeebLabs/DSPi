@@ -1,5 +1,5 @@
 // Radio (CYW43439) on Pico W and Pico 2 W builds. Error and step numbers: radio/radio_boot.h.
-VC_PAGE(RADIO, 0x0D, 2, "Wireless radio status, Wi-Fi join and settings, Bluetooth status")
+VC_PAGE(RADIO, 0x0D, 3, "Wireless radio status, Wi-Fi join and settings, Bluetooth status")
 
 #ifdef DSPI_RADIO
 VC_CMD(0x10, STATUS, radio_status_get, VC_NONE,
@@ -18,12 +18,13 @@ VC_CMD(0x20, WIFI_SSID, radio_wifi_ssid_get, radio_wifi_ssid_set,
        NONE, 33, 1, 32, VC_F_SET_USB_ONLY, 0, "GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT")
 VC_CMD(0x21, WIFI_PASSPHRASE, VC_NONE, radio_wifi_key_set,
        INDEX, 0, 1, 32, VC_F_USB_ONLY, 0, "SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK")
-VC_CMD(0x22, WIFI_COUNTRY, radio_wifi_country_get, radio_wifi_country_set,
-       NONE, 6, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio")
+// One fixed country for every unit: current_architecture.md "Wi-Fi country".
+VC_CMD(0x22, WIFI_COUNTRY, radio_wifi_country_get, VC_NONE,
+       NONE, 6, 0, 0, 0, 0, "GET only, the country is fixed in the firmware: char[2] the code asked for, char[2] the code in use as the radio reports it, u8 flags (1 the radio refused the fixed code, XX in use; 2 a radio settings write is queued), 0")
 VC_CMD(0x23, WIFI_COMMIT, VC_NONE, radio_wifi_commit_set,
        NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join")
 VC_CMD(0x24, WIFI_FORGET, VC_NONE, radio_wifi_forget_set,
-       NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE")
+       NONE, 0, 1, 1, VC_F_SET_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE")
 VC_CMD(0x25, WIFI_STATUS, radio_wifi_status_get, VC_NONE,
        NONE, 40, 0, 0, 0, 0, "u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason")
 VC_CMD(0x26, WIFI_ENABLE, radio_wifi_enable_get, radio_wifi_enable_set,
@@ -46,7 +47,6 @@ VC_CMD(0x41, CTRL_TOKEN, VC_NONE, radio_ctrl_token_set,
        NONE, 0, 8, 8, VC_F_USB_ONLY | VC_F_DEFERRED | VC_F_FLASH, 0, "SET only: the 8-byte wireless control token; all zero removes it. Never readable")
 VC_CMD(0x42, CTRL_STATUS, radio_ctrl_status_get, VC_NONE,
        NONE, 40, 0, 0, 0, 0, "u8 flags (1 UDP on, 2 token provisioned, 4 peer registered, 8 address bound), wire version; u16 port; u8[4] peer IP; u16 peer port, peer ms left; u16 datagrams, dispatched, malformed, bad token, rate limited, disabled, deduplicated, busy, replies lost, notifications, DISCOVER replies, worst dispatch us, its command ID, notifications dropped")
-VC_RESERVED(0x43, "retired: AIRPLAY_CONFIG, use WL_SOURCES")
 #endif
 #if defined(DSPI_RADIO_AIRPLAY)
 // AirPlay receiver: RTSP and RTP statistics (stage 4), then the playout while AirPlay is the input (stage 7).
@@ -77,7 +77,6 @@ VC_CMD(0x50, BT_STATUS, radio_bt_status_get, VC_NONE,
 // Fields and counter indices: current_architecture.md "Bluetooth audio".
 VC_CMD(0x54, BT_AUDIO_STATUS, radio_bt_audio_status_get, VC_NONE,
        NONE, 256, 0, 0, 0, 0, "u8 flags (1 on, 2 host running, 4 controller ready, 8 phone connected, 16 link encrypted, 32 streaming, 64 on and an AirPlay stream plays: AVDTP Start is refused, 128 bond write queued), host state (0 idle, 1 configuring, 2 ready), last error (radio/bt_host.h BT_HE_*; 9 AVRCP: detail the PDU ID rejected, 255 not implemented, 254 fragmented, opcode the AV/C opcode), its detail; u16 its opcode; u8 scan wanted, scan written (1 discoverable, 2 connectable; 255 not yet); u8[6] phone address (MSB first; while not connected, the last phone, or the bonded phone a reconnect is paging); u8 last disconnect reason, encryption key size; u8 AVDTP state (low 4 bits: 0 idle, 1 configured, 2 open, 3 streaming) with delay reporting flags (16 the phone configured delay reporting, 32 a report sent, 64 the phone accepted the last report, 128 it rejected it), L2CAP channels open (low 4 bits) with AVRCP flags (16 AVCTP open, 32 the phone is registered for volume changes, 64 the phone has set the volume on this link, 128 a volume reply waits for queue room); u8[4] SBC configuration (A2DP codec element); u8[3] SBC header bytes 1 to 3 of the newest frame; u8 bonds stored; u16 frames decoded, bad frames (low 16 bits), output peak of the last second (PCM16); u32 media packets, bytes, sequence gaps, SBC frames, payload errors, longest arrival gap us, worst lateness us; u16 reordered, smallest packet, largest packet, stream starts; u16[6] arrival gaps under 10, 20, 50, 100, 200 ms and longer; u16[7] packets later than 20, 40, 60, 100, 150, 200, 300 ms; u16[7] runs of them; u32 ring records in, records out, chunks; u16 records dropped, counter count; u16[20] counters (radio/bt_host.h BT_N_*); u16 media packets the sequence check discarded (old, or a jump not yet confirmed); u8 sequence restarts taken inside a stream (saturates at 255); i8 the phone's link signal in dBm (vendor Read Raw RSSI 0xFC48; -128 no reading). From 168, zero unless Bluetooth is the input: u8 playout state (0 idle, 1 filling, 2 playing, 3 underrun, 4 refilling), flags (1 selected, 2 locked, 4 bench injector, 8 draining after a suspend); u16 fill now, lowest, highest (SBC frames; lowest and highest since the stream started playing), ring capacity (frames), playout depth ms, fill now ms x10, clock reference ms x10; u32 underruns, underrun total ms, late frames dropped, overflow drops, frames trimmed, frames received, frames decoded, bad frames; i32 clock trim ppm x100; u16 decode and delivery CPU per mille of the last second, worst decode slice us, worst delivery us, filtered fill ms x10; u32 stream rate Hz, silence played ms; u16 clock estimator windows closed while playing, windows it used, deliveries that waited for decode, deliveries that decoded inline (low 16 bits); bench builds, else 0: u32 decode slices, steps; u16 slices past 100 us (low 16 bits), worst step us")
-VC_RESERVED(0x55, "retired: BT_CONFIG, use WL_SOURCES")
 // AVRCP Controller pass-through and AVDTP delay reporting: current_architecture.md "AVRCP transport commands".
 VC_CMD(0x56, BT_REMOTE, radio_bt_remote_get, radio_bt_remote_set,
        NONE, 8, 1, 1, 0, 0, "SET u8 action, a press and release sent to the phone (1 play, 2 pause, 3 stop, 4 next track, 5 previous track, 6 play/pause toggle: pause while streaming unless the phone accepted a pause or stop on this stream; else VC_ERR_VALUE). VC_ERR_STATE without an AVRCP channel, VC_ERR_BUSY while the send queue lacks room for both packets. GET u8 flags (1 AVRCP channel open, 2 a toggle would send pause, 4 the phone configured delay reporting, 8 a report sent, 16 the phone accepted the last report, 32 it rejected it), last action sent, the phone's answer to the last press (0 none yet, 8 not implemented, 9 accepted, 10 rejected, 15 interim), presses sent (wraps); u16 delay last reported (0.1 ms), delay now (0.1 ms; what a report would carry)")

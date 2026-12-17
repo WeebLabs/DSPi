@@ -12,6 +12,9 @@
 #ifdef DSPI_RADIO_BENCH
 #include "wireless.h"
 #ifdef DSPI_RADIO_BENCH
+#include "radio/cc_probe.h"
+#endif
+#ifdef DSPI_RADIO_BENCH
 #include "radio/net_tcp.h"
 #endif
 #include "usb_health.h"
@@ -442,6 +445,21 @@ static VcResult diag_radio_big_set(VcCtx *c) {
     wireless_big_sink_config(c->in[0] != 0, peer);
     return VC_OK;
 }
+
+static VcResult diag_radio_country_get(VcCtx *c) {
+    wireless_country_reply(c->out);
+    return VC_OK;
+}
+
+static VcResult diag_radio_country_set(VcCtx *c) {
+    if (c->in_len != 8 && c->in_len != 32) return VC_ERR_LENGTH;
+    char extra[24] = { 0 };
+    if (c->in_len == 32) memcpy(extra, c->in + 8, sizeof extra);
+    int32_t rev;
+    memcpy(&rev, c->in + 4, 4);
+    return (VcResult)wireless_country_try(c->in[0], (const char *)c->in + 1, rev, extra);
+}
+_Static_assert(CC_PROBE_REPLY <= VC_REPLY_MAX, "DIAG.RADIO_COUNTRY exceeds the reply buffer");
 #endif
 
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_RADIO_AIRPLAY)

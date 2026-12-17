@@ -89,7 +89,6 @@ uint8_t wireless_wifi_ssid_set(const uint8_t *p, uint8_t n);
 uint8_t wireless_wifi_key_set(uint8_t half, const uint8_t *p, uint8_t n);
 uint8_t wireless_wifi_commit(uint8_t security);
 uint8_t wireless_wifi_forget(uint8_t scope);   // 0 the network, 1 every radio setting, 2 the Bluetooth bonds
-uint8_t wireless_wifi_country_set(const char cc[2]);
 uint8_t wireless_wifi_enable_set(bool on);
 uint16_t wireless_wifi_enable_pending(void);   // 0x100 | enable while that write is queued
 const RadioStoreRec *wireless_store(void);
@@ -125,6 +124,10 @@ void wireless_store_write(void);
 #ifdef DSPI_RADIO_BENCH
 #include "radio/bt_snoop.h"
 int wireless_pause_start(uint8_t fn, uint16_t hold_ms);
+// DIAG.RADIO_COUNTRY: op 1 boots the radio on cc and rev (cc 0, 0: the fixed code), op 2 reads again;
+// both arm the readout, extra an optional iovar GET. VcResult.
+uint8_t wireless_country_try(uint8_t op, const char cc[2], int32_t rev, const char extra[24]);
+void wireless_country_reply(uint8_t *o);   // CC_PROBE_REPLY bytes
 uint8_t wireless_ctrl_enable_set(uint8_t bits);   // queues a ctrl_enable write (VcResult)
 void wireless_net_force(uint8_t what);           // dhcp_force(): 1 renew, 2 rebind, 3 expire
 const BtSnoop *wireless_bt_snoop(void);   // HCI capture since the last radio restart

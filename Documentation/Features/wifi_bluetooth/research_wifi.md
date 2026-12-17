@@ -104,7 +104,7 @@ The total of the mandatory waits is roughly 400 to 500 ms. The plan did not ment
 - The country decides which channels are legal and the transmit power limits. `XX` is the safe default. It allows channels 1 to 11 in practice. (BEL)
 - Channels 12 and 13 need a country that permits them. A setup AP should use channel 1, 6 or 11 so it is legal everywhere. (EST)
 - The firmware image uses a "minimal CLM" build and the Pico W ships a 984-byte CLM blob (BLOB tag `clm_min`, `noclminc`; blob length from the SDK header and EMB repo file size). I could not see which country codes the ROM regulatory table supports. The SDK header lists dozens of countries. Console should offer a country list and the device should report whether the `country` SET succeeded. A bench check is needed. (open risk)
-- Country can be stored in the same flash record as the credentials. (EST)
+- Country can be stored in the same flash record as the credentials. (EST) Superseded 2026-12-17: DSPi sends one fixed code from the firmware and stores none (current_architecture.md "Wi-Fi country").
 
 ### 1.5 Event mask
 

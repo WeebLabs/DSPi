@@ -784,7 +784,7 @@ Rules for every phase. `flash_program_staged()` quiesces the bus before the blac
 | Phase | Console work |
 |---|---|
 | 0 | Show radio status, version and MAC when the RADIO page is present in `SYS.PAGE_LIST`. Show `PIN_FN_RADIO` claims |
-| 2 | Wi-Fi settings panel. SSID, passphrase entry (write-only), country, status |
+| 2 | Wi-Fi settings panel. SSID, passphrase entry (write-only), status (the country is fixed in the firmware since 2026-12-17; the Console's country control is being removed) |
 | 4 | Enable switch, token generation and storage in the keychain, provisioning over USB |
 | 5 | Wi-Fi transport. Browse `_dspi._udp`, DISCOVER fallback, chunked bulk, notifications, reconnect |
 | 6 | Bluetooth input source, pairing window, bond list and forget, stream stats |

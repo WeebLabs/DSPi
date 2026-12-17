@@ -57,7 +57,7 @@ Radio builds (`DSPI_RADIO`), default images included. `VC_F_SET_USB_ONLY | VC_F_
 
 **SET, 2 B.** u8 source index, u8 settings bits. Bluetooth: any of 0x0F. AirPlay: 1 and 8 only, else `VC_ERR_VALUE`. A source not built (AirPlay without `DSPI_AIRPLAY`, VBAN always): `VC_ERR_UNSUPPORTED`. Index past 2: `VC_ERR_VALUE`. Turning a source's enable off while it is the input or the pending input: `VC_ERR_STATE`. The value is stored by the deferred settings write, then applied.
 
-**The old commands (retired 2026-12-16).** This command was first added beside `RADIO.BT_CONFIG` (0x55) and `RADIO.AIRPLAY_CONFIG` (0x43), which were kept as two more views of the same bytes so the third-party ESP32 front panel, which checks their replies strictly, would keep working. The owner chose to replace them rather than carry two ways to write one setting, and not to keep the front panel's compatibility. Both numbers are now `VC_RESERVED` and answer `VC_ERR_UNKNOWN`, and the `RADIO` page went to revision 2. Nothing a host could do is lost:
+**The old commands (retired 2026-12-16).** This command was first added beside `RADIO.BT_CONFIG` (0x55) and `RADIO.AIRPLAY_CONFIG` (0x43), which were kept as two more views of the same bytes so the third-party ESP32 front panel, which checks their replies strictly, would keep working. The owner chose to replace them rather than carry two ways to write one setting, and not to keep the front panel's compatibility. Both are deleted from `radio.def` and answer `VC_ERR_UNKNOWN`, and the `RADIO` page went to revision 2. Nothing a host could do is lost:
 
 | Retired | Use |
 |---|---|

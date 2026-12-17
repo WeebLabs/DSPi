@@ -249,7 +249,7 @@ def _parse_cmd(args, page_no, path, line):
     errs = []
     where = "%s:%d: %s" % (path, line, name)
     if get_fn is None and set_fn is None:
-        errs.append("%s has neither a GET nor a SET handler (retire it with VC_RESERVED)" % where)
+        errs.append("%s has neither a GET nor a SET handler (delete the row)" % where)
     if get_fn is None and get_len != 0:
         errs.append("%s: GET_LEN must be 0 when get_fn is VC_NONE" % where)
     if get_fn is not None and get_len == 0:
@@ -299,7 +299,7 @@ def _split_call(toks, k, path):
     raise DefError(["%s:%d: macro call never closed" % (path, open_line)])
 
 
-ARITY = {"VC_PAGE": 4, "VC_CMD": 11, "VC_RESERVED": 2}
+ARITY = {"VC_PAGE": 4, "VC_CMD": 11}
 
 
 def parse_def_text(text, path):
@@ -309,7 +309,7 @@ def parse_def_text(text, path):
     page = None
     cond = None
     entries = []      # (number, kind, line) in file order, for the ordering check
-    commands, reserved = [], []
+    commands = []
     k = 0
     while k < len(toks):
         t = toks[k]
@@ -338,7 +338,7 @@ def parse_def_text(text, path):
                 errs.append("%s:%d: unsupported preprocessor line %r" % (path, t[2], t[1]))
             continue
         if t[0] != "IDENT" or k + 1 >= len(toks) or toks[k + 1][0] != "(":
-            errs.append("%s:%d: expected VC_PAGE, VC_CMD or VC_RESERVED, got %r" % (path, t[2], t[1]))
+            errs.append("%s:%d: expected VC_PAGE or VC_CMD, got %r" % (path, t[2], t[1]))
             break
         if t[1] not in ARITY:
             errs.append("%s:%d: unknown macro %s" % (path, t[2], t[1]))
@@ -366,20 +366,16 @@ def parse_def_text(text, path):
                     "mnemonic": mnem,
                     "revision": _ranged(args[2], "page revision", 1, 255, path, line),
                     "doc": _string(args[3], "page description", path, line),
-                    "commands": commands, "reserved": reserved,
+                    "commands": commands,
                     "file": path, "line": line,
                 }
             elif page is None:
                 errs.append("%s:%d: %s before VC_PAGE" % (path, line, t[1]))
-            elif t[1] == "VC_CMD":
+            else:
                 c = _parse_cmd(args, page["page"], path, line)
                 c["build"] = cond[0] if cond else None
                 commands.append(c)
                 entries.append((c["cmd"], c["name"], line))
-            else:
-                num = _ranged(args[0], "reserved number", 0x10, 0xFF, path, line)
-                reserved.append({"cmd": num, "note": _string(args[1], "reserved note", path, line)})
-                entries.append((num, "VC_RESERVED", line))
         except ValueError as e:
             errs.extend(str(e).split("\n"))
     if cond:
@@ -391,17 +387,14 @@ def parse_def_text(text, path):
     prev = None
     for num, label, line in entries:
         if num in seen_num:
-            what = "reserved number collides with" if "VC_RESERVED" in (label, seen_num[num][0]) \
-                else "duplicate command number, also"
-            errs.append("%s:%d: 0x%02X %s %s at line %d"
-                        % (path, line, num, what, seen_num[num][0], seen_num[num][1]))
+            errs.append("%s:%d: 0x%02X duplicate command number, also %s at line %d"
+                        % (path, line, num, seen_num[num][0], seen_num[num][1]))
         else:
             seen_num[num] = (label, line)
-        if label != "VC_RESERVED":
-            if label in seen_name:
-                errs.append("%s:%d: duplicate command name %s (line %d)"
-                            % (path, line, label, seen_name[label]))
-            seen_name[label] = line
+        if label in seen_name:
+            errs.append("%s:%d: duplicate command name %s (line %d)"
+                        % (path, line, label, seen_name[label]))
+        seen_name[label] = line
         if prev is not None and num < prev[0]:
             errs.append("%s:%d: 0x%02X after 0x%02X; entries must ascend" % (path, line, num, prev[0]))
         prev = (num, line)
@@ -447,7 +440,6 @@ def parse_pages(pages_dir):
     pages.sort(key=lambda p: p["page"])
     for p in pages:
         p["commands"].sort(key=lambda c: c["cmd"])
-        p["reserved"].sort(key=lambda r: r["cmd"])
         del p["file"], p["line"]
     return pages
 
@@ -503,15 +495,14 @@ def render_json(reg):
     for pi, p in enumerate(reg["pages"]):
         out.append('    {"page": %d, "mnemonic": %s, "revision": %d, "doc": %s,'
                    % (p["page"], _j(p["mnemonic"]), p["revision"], _j(p["doc"])))
-        for key in ("commands", "reserved"):
-            items = p[key]
-            if not items:
-                out.append('     "%s": []%s' % (key, "," if key == "commands" else "}"))
-                continue
-            out.append('     "%s": [' % key)
+        items = p["commands"]
+        if not items:
+            out.append('     "commands": []}')
+        else:
+            out.append('     "commands": [')
             for ii, item in enumerate(items):
                 out.append("       " + _j(item) + ("," if ii + 1 < len(items) else ""))
-            out.append("     ]" + ("," if key == "commands" else "}"))
+            out.append("     ]}")
         if pi + 1 < len(reg["pages"]):
             out[-1] += ","
     out += ["  ]", "}"]
@@ -544,12 +535,8 @@ def _set_bytes(c):
 def render_page_table(page):
     rows = ["| Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |",
             "|---|---|---|---|---|---|---|---|"]
-    entries = [(c["cmd"], 0, c) for c in page["commands"]] + \
-              [(r["cmd"], 1, r) for r in page["reserved"]]
-    for num, is_res, e in sorted(entries, key=lambda x: (x[0], x[1])):
-        if is_res:
-            rows.append("| 0x%02X | _reserved_ | - | - | - | - | - | %s |" % (num, _md(e["note"])))
-            continue
+    for e in page["commands"]:
+        num = e["cmd"]
         get = "-" if e["get_len"] is None else str(e["get_len"])
         notes = _md(e["doc"])
         if e["build"]:
@@ -1134,11 +1121,8 @@ def render_listing(reg):
     for p in reg["pages"]:
         out.append("page 0x%02X %-8s rev %d  %d cmds  %s" % (
             p["page"], p["mnemonic"], p["revision"], len(p["commands"]), p["doc"]))
-        entries = [(c["cmd"], 0, c) for c in p["commands"]] + [(r["cmd"], 1, r) for r in p["reserved"]]
-        for num, is_res, e in sorted(entries, key=lambda x: (x[0], x[1])):
-            if is_res:
-                out.append("  0x%02X %-28s %s" % (num, "(reserved)", e["note"]))
-                continue
+        for e in p["commands"]:
+            num = e["cmd"]
             get = "-" if e["get_len"] is None else str(e["get_len"])
             extra = " ".join(e["flags"]) + ((" [#if %s]" % e["build"]) if e["build"] else "")
             out.append(("  0x%02X %-28s %-5s %-13s get=%-4s set=%-6s %s" % (

@@ -626,7 +626,7 @@ static void clm_absorb(FakeRadio *f, const uint8_t *v, uint32_t vlen) {
     uint32_t chunk = rd32(v + 4);
     if (type != 2) violation(f, "clmload type %u", type);
     if (chunk != vlen - 12) violation(f, "clmload chunk length %u, carried %u", chunk, vlen - 12);
-    if (f->clm_chunks < 8) {
+    if (f->clm_chunks < FAKE_CLM_CHUNKS) {
         f->clm_flags[f->clm_chunks] = flag;
         f->clm_chunk[f->clm_chunks] = (uint16_t)chunk;
     }
@@ -699,7 +699,7 @@ static void fw_rx_frame(FakeRadio *f, const uint8_t *p, uint32_t n) {
     int32_t status = 0;
     if (var && set && strcmp(name, "country") == 0) {
         if (f->bad_country && vlen >= 2 && memcmp(val, f->bad_country, 2) == 0) status = -2;
-        else if (vlen >= 2) { f->country_set = true; memcpy(f->country, val, 2); }
+        else if (vlen >= 8) { f->country_set = true; memcpy(f->country, val, 2); memcpy(&f->country_rev, val + 4, 4); }
     }
     if (cmd == 23 && !set && f->unassociated) status = -17;
     if (cmd == 2) f->wl_up = true;
@@ -743,8 +743,10 @@ static void fw_rx_frame(FakeRadio *f, const uint8_t *p, uint32_t n) {
             wr32(rp, f->clm_status);
         } else if (strcmp(name, "country") == 0 && clen >= 12) {
             memcpy(rp, f->country, 2);
-            wr32(rp + 4, 0xFFFFFFFFu);
+            wr32(rp + 4, (uint32_t)f->country_rev);
             memcpy(rp + 8, f->country, 2);
+        } else if (strcmp(name, "per_chan_info") == 0 && clen >= 4) {
+            wr32(rp, f->chan_info);
         }
     } else if (!set) {
         uint8_t *rp = rc + 16;

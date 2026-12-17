@@ -7,6 +7,5 @@ VC_CMD(0x21, OUTPUT_GAIN,   route_out_field_get, route_out_field_set, OUTPUT_ALL
 VC_CMD(0x22, OUTPUT_MUTE,   route_out_field_get, route_out_field_set, OUTPUT_ALL, 1, 1, 1, 0, ROUTE_FIELD_MUTE,   "Output mute | 0 or 1")
 #if PICO_RP2350
 VC_CMD(0x30, UPMIX_ENABLE,  route_upmix_get,     route_upmix_set,     NONE, 1, 1, 1, 0, 3, "Stereo upmixer enable")
-VC_RESERVED(0x31, "upmixer tuning")
 #endif
 VC_CMD(0x50, MASTER_VOLUME, route_master_get,    route_master_set,    NONE, 4, 4, 4, 0, 0x00, "Master volume ceiling dB, f32")

@@ -832,7 +832,7 @@ class FakePagedFirmware:
                          "set_min": (c.srange or (0, 0))[0], "set_max": (c.srange or (0, 0))[1],
                          "flags": [], "arg": "0", "build": None, "doc": ""})
         real = json.loads((ROOT / D.REGISTRY_REL).read_text())
-        sys_pg = {"page": 1, "mnemonic": "SYS", "revision": 2, "doc": "", "commands": cmds, "reserved": []}
+        sys_pg = {"page": 1, "mnemonic": "SYS", "revision": 2, "doc": "", "commands": cmds}
         return {"protocol": {"major": 1, "minor": 0},
                 "pages": [sys_pg] + [p for p in real["pages"] if p["page"] != 1]}
 

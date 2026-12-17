@@ -61,7 +61,6 @@ class GoodInput(unittest.TestCase):
         self.assertEqual(route["MASTER_VOLUME"]["arg"], "0")
         self.assertEqual(route["UPMIX_ENABLE"]["build"], "PICO_RP2350")
         self.assertIsNone(route["MASTER_VOLUME"]["build"])
-        self.assertEqual(pages["ROUTE"]["reserved"], [{"cmd": 0x31, "note": "upmixer tuning"}])
         store = {c["name"]: c for c in pages["STORE"]["commands"]}
         self.assertEqual(store["ALL_PARAMS"]["flags"], ["USB_ONLY", "BULK"])
 
@@ -85,8 +84,8 @@ class GoodInput(unittest.TestCase):
     def test_list(self):
         rc, out, _ = run_cli(["--pages", FIX_PAGES, "--core-h", FIX_CORE, "--list"])
         self.assertEqual(rc, 0)
-        self.assertIn("0x1F (reserved)", out)
-        self.assertLess(out.index("0x1F (reserved)"), out.index("0x20 PLATFORM"))
+        self.assertIn("0x20 PLATFORM", out)
+        self.assertNotIn("reserved", out)
 
 
 class Docs(unittest.TestCase):
@@ -102,7 +101,6 @@ class Docs(unittest.TestCase):
         self.assertTrue(new.startswith("intro\n") and new.endswith("tail\n"))
         self.assertIn("| 0x20 | `OUTPUT_ENABLE` | G, S | output, 0xFF = all (SET) | 1 | 1 |  |", new)
         self.assertIn("Output mute \\| 0 or 1", new)
-        self.assertIn("| 0x31 | _reserved_ |", new)
         self.assertIn("(build: `PICO_RP2350` only)", new)
         self.assertIn("| 0x05 | `ROUTE` | 2 | 6 | Matrix, outputs, volume |", new)
         self.assertEqual(g.rewrite_doc_blocks(new, self.pages), (new, 2))
@@ -174,7 +172,6 @@ class BadInput(unittest.TestCase):
             (HDR + cmd() + cmd(name="BAR"), "duplicate command number", 3),
             (HDR + cmd() + cmd(num="0x11"), "duplicate command name FOO", 3),
             (HDR + cmd(num="0x12") + cmd(num="0x11", name="BAR"), "must ascend", 3),
-            (HDR + cmd() + 'VC_RESERVED(0x10, "x")\n', "reserved number collides", 3),
             (HDR + cmd(addr="WIDGET"), "unknown ADDR_KIND 'WIDGET'", 2),
             (HDR + cmd(addr="ADDR(NONE)"), "nested '('", 2),
             (HDR + cmd(flags="VC_F_RP2350"), "unknown flag 'VC_F_RP2350'", 2),
@@ -201,7 +198,7 @@ class BadInput(unittest.TestCase):
             (HDR + cmd(arg="256"), "ARG 256", 2),
             (HDR + cmd(num="010"), "invalid number", 2),
             (HDR + 'VC_CMD(0x10, FOO, a, b, NONE, 1, 1, 1, 0, "doc")\n', "takes 11", 2),
-            (HDR + 'VC_RESERVED(0x10)\n', "takes 2", 2),
+            (HDR + 'VC_RESERVED(0x10, "x")\n', "unknown macro VC_RESERVED", 2),
             (HDR + 'VC_THING(1)\n', "unknown macro VC_THING", 2),
             (HDR + cmd().rstrip("\n") + ";\n", "unexpected character ';'", 2),
             (HDR + "#if PICO_RP2350\n" + cmd() + "#else\n#endif\n", "#else is not allowed", 4),

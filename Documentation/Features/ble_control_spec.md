@@ -164,7 +164,7 @@ The device has no preferences and requests nothing.
 
 A disconnect from either side resets the per-connection state. The ATT MTU returns to 23, both CCCDs are cleared, and any partial message in either direction is discarded. **If the central held control, control is freed at once** (section 11). The BLE address stays the same, and advertising resumes.
 
-A radio restart (for example `RADIO.WIFI_COUNTRY`, which restarts the radio) drops the central the same way.
+A radio restart (for example `RADIO.RESTART` sent over USB) drops the central the same way.
 
 ### 4.4 Idle timeout
 
@@ -627,7 +627,6 @@ UDP and BLE use the same bulk buffer. While a UDP or USB transfer holds it, a BL
 |---|---|
 | `RADIO.TELEMETRY` SET | 250 ms interval floor (section 12.2) |
 | `RADIO.WIFI_ENABLE` 0 | Leaves the Wi-Fi network only. The BLE link is not affected |
-| `RADIO.WIFI_COUNTRY` SET | Restarts the radio, which drops the BLE central. The reply may not arrive |
 | `STORE.FACTORY_RESET`, preset load and save, flash writes | Allowed. Radio settings are kept. The radio is paused briefly during the flash write, which can delay the reply. Not yet exercised over BLE |
 
 Every other command behaves exactly as over UDP.

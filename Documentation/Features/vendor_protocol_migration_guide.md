@@ -946,7 +946,7 @@ The structures, in full.
 | 20 | u32 | PWM late writes, all slots: frames Core 0 wrote after the PWM pump had read them. Not reset by `SYS.STATS_RESET`. Added 2026-12-02 |
 | 20 | u32 | Reserved, 0 |
 
-`0x0144` is retired (`SYS` page revision 2). The PDM output it reported no longer exists, so 1.1.6 selectors 3 to 6 have no replacement and read as 0.
+`0x0144` no longer exists and answers `VC_ERR_UNKNOWN` (`SYS` page revision 2). The PDM output it reported is gone, so 1.1.6 selectors 3 to 6 have no replacement and read as 0.
 
 `SYS.SPDIF_TX_STATS` (`0x0145`, 24 bytes) is six u32 counters. Offset 0 is `spdif_underruns`. Despite its name it counts USB audio packet gaps longer than 2 ms and shorter than 50 ms (none are counted during a preset load), the gaps that would starve the outputs. It does not measure the S/PDIF transmitters, although 1.1.6 described it as S/PDIF underruns. Offset 4 is the total of output DMA starvations, and offsets 8, 12, 16 and 20 are the starvations of output slots 0, 1, 2 and 3. Slots 2 and 3 read 0 on RP2040.
 
@@ -1641,6 +1641,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.RADIO_KNOB` | 0xF0 | 0x86 | index | 256 | `DSPI_VBAN_PROBE` |  |
 | `DIAG.VBAN_PROBE_RADIO_LOG` | 0xF0 | 0x87 | index | 256 | `DSPI_VBAN_PROBE` |  |
 | `DIAG.AP_PROF` | 0xF0 | 0x88 | index | 64 | `DSPI_AP_PROF` |  |
+| `DIAG.RADIO_COUNTRY` | 0xF0 | 0x89 | none | 256 | `DSPI_RADIO_BENCH` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

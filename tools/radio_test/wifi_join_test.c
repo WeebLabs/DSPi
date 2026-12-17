@@ -331,6 +331,8 @@ static void test_radio_restart(void) {
 
 static void test_country(void) {
     setup(&g_blobs);
+    CHECK(memcmp(RB.country, RADIO_WIFI_COUNTRY, 2) == 0 && RB.country_rev == RADIO_WIFI_COUNTRY_REV,
+          "the fixed code is asked for by default");
     memcpy(RB.country, "GB", 2);
     boot(false);
     check_up("country GB");
@@ -345,6 +347,13 @@ static void test_country(void) {
     CHECK(RB.state == RADIO_STATE_UP, "refused country: the boot still reaches UP (error %u)", RB.error);
     CHECK(memcmp(RB.country_eff, "XX", 2) == 0 && (RB.country_flags & RADIO_COUNTRY_FALLBACK),
           "refused country: XX in use, fallback flagged");
+    CHECK(RB.country_status == -2, "refused country: the radio's status kept (%d)", RB.country_status);
+    i = -1;
+    for (int k = 0; k < F.nlog; k++)
+        if (F.log[k].cmd == C_SETVAR && strcmp(F.log[k].name, "country") == 0) i = k;
+    int32_t rev = 0;
+    if (i >= 0) memcpy(&rev, F.log[i].data + 4, 4);
+    CHECK(i >= 0 && memcmp(F.log[i].data, "XX", 2) == 0 && rev == -1, "refused country: XX asked with revision -1");
     CHECK(F.violations == 0, "country: no violations (%s)", F.first_violation);
 }
 

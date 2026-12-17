@@ -25,6 +25,7 @@
 #include "vendor/vc_core.h"
 #ifdef DSPI_RADIO_BENCH
 #include "radio/bt_snoop.h"
+#include "radio/cc_probe.h"
 #include "usb_health.h"
 #endif
 #if defined(DSPI_RADIO_AIRPLAY)
@@ -58,7 +59,7 @@
 #define COEX_RETRY_US       1000000u  // a failed btc_mode write is tried again this much later
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
-enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_COUNTRY = 0x08, OP_ENABLE = 0x10,
+enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_ENABLE = 0x10,
        OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
 #ifdef DSPI_BT_AAC
 #define OP_BT_AAC 0x800u
@@ -107,7 +108,6 @@ static uint32_t  s_poll_worst_us;
 static uint16_t  s_ops;               // OP_*
 static uint8_t   s_stage;             // STAGE_*
 static uint8_t   s_op_enable;
-static char      s_op_country[2];
 static uint16_t  s_note;              // last NOTIFY_EVT_RADIO sent: state << 8 | reason, plus 1
 static uint32_t  s_stage_until;
 static bool      s_scan_hold;         // the scan table holds the region (with or without a stage)
@@ -125,6 +125,7 @@ static bool      s_op_bt_aac;
 static uint8_t   s_name_gen;          // device_name_generation() the radio names last followed
 #ifdef DSPI_RADIO_BENCH
 static bool      s_led_gap_long;      // double blink: the next off period is the long one
+static CcProbe   s_cc;                // DIAG.RADIO_COUNTRY readout
 #endif
 
 #define STAGE_REC ((RadioStoreRec *)(void *)transient_region.bytes)
@@ -456,7 +457,6 @@ void wireless_init(void) {
     wireless_big_sink_config(true, 0);
 #endif
     const RadioStoreRec *r = wireless_store();
-    if (r && radio_country_ok(r->country)) memcpy(s_radio.country, r->country, 2);
     join_apply(r, time_us_32());
     ctrl_radio_init(&s_radio);
     ctrl_radio_config(r);
@@ -483,6 +483,27 @@ void wireless_init(void) {
     bt_audio_le_config(r && (r->ctrl_enable & RADIO_CTRL_BLE));
     radio_boot_restart(&s_radio, false);   // the sink enable is already set by wireless_boot_config()
 }
+
+#ifdef DSPI_RADIO_BENCH
+// The tried code holds until the next try or reset; a restart applies it exactly as a boot would.
+uint8_t wireless_country_try(uint8_t op, const char cc[2], int32_t rev, const char extra[24]) {
+    if (!s_inited) return VC_ERR_UNSUPPORTED;
+    if (op == 1) {
+        bool fixed = !cc[0] && !cc[1];
+        if (!fixed && (cc[0] < '0' || cc[0] > 'Z' || cc[1] < '0' || cc[1] > 'Z')) return VC_ERR_VALUE;
+        memcpy(s_radio.country, fixed ? RADIO_WIFI_COUNTRY : cc, 2);
+        s_radio.country_rev = fixed ? RADIO_WIFI_COUNTRY_REV : rev;
+    } else if (op != 2) {
+        return VC_ERR_VALUE;
+    }
+    cc_probe_arm(&s_cc, extra);
+    if (op == 1) wireless_restart(false);
+    else wireless_wake();
+    return VC_OK;
+}
+
+void wireless_country_reply(uint8_t *o) { cc_probe_reply(&s_cc, &s_radio, o); }
+#endif
 
 void wireless_restart(bool verify) {
     s_led_pending = false;
@@ -668,6 +689,9 @@ static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
 #ifdef DSPI_VBAN_PROBE
     if (vban_probe_knob_due()) return true;
 #endif
+#ifdef DSPI_RADIO_BENCH
+    if (cc_probe_due(&s_cc)) return true;
+#endif
     return ctrl_radio_due(&s_radio, now) || bt_audio_poll_due(now) || net_mdns_due(&s_mdns, &s_radio.net, now);
 }
 
@@ -768,6 +792,7 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *sn
 #ifdef DSPI_RADIO_BENCH
     big_sink_poll();
     pm_query();
+    if (s_radio.state == RADIO_STATE_UP && !s_led_pending) cc_probe_poll(&s_cc, &s_radio.svc);
 #endif
 #ifdef DSPI_VBAN_PROBE
     if (!s_led_pending) vban_probe_knob_poll(&s_radio.svc);
@@ -957,15 +982,9 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     }
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
-        s_ops &= (uint16_t)~(OP_COUNTRY | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
+        s_ops &= (uint16_t)~(OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
                              OP_AP_AUTO);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
-}
-
-uint8_t wireless_wifi_country_set(const char cc[2]) {
-    if (!radio_country_ok(cc)) return VC_ERR_VALUE;
-    memcpy(s_op_country, cc, 2);
-    return queue_op(OP_COUNTRY);
 }
 
 uint8_t wireless_wifi_enable_set(bool on) {
@@ -1007,7 +1026,6 @@ void wireless_store_write(void) {
     uint16_t ops = s_ops;
     if (ops & OP_FORGET_ALL) radio_store_forget(n, true);
     if (ops & OP_FORGET) radio_store_forget(n, false);
-    if (ops & OP_COUNTRY) memcpy(n->country, s_op_country, 2);
     if (ops & OP_ENABLE) n->wifi_enable = s_op_enable;
     if (ops & OP_CTRL) {
         n->ctrl_enable = s_op_ctrl;
@@ -1031,8 +1049,6 @@ void wireless_store_write(void) {
     const RadioStoreRec *o = wireless_store();
     bool join_changed = !o || memcmp(&o->wifi, &n->wifi, sizeof n->wifi) != 0 || o->wifi_enable != n->wifi_enable;
     bool token_changed = !o || memcmp(o->token, n->token, sizeof n->token) != 0;
-    char cc[2];
-    memcpy(cc, radio_country_ok(n->country) ? n->country : "XX", 2);
     int err = radio_sector_program(sizeof *n);
     memset(transient_region.bytes, 0, TRANSIENT_RADIO_STAGE_BYTES);
     s_stage = 0;
@@ -1055,10 +1071,6 @@ void wireless_store_write(void) {
     bt_audio_config(r ? r->bt_cfg : 0);
     if (join_changed || err) join_apply(r, now);
     s_radio.wifi.hold = false;
-    if (memcmp(cc, s_radio.country, 2) != 0) {
-        memcpy(s_radio.country, cc, 2);
-        wireless_restart(false);
-    }
     wireless_wake();
 }
 

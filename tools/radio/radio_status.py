@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.dspi_test.device import (Disconnected, DspiDevice, PagedStall, ProtocolError,  # noqa: E402
                                     Stall, Timeout)
-from tools.radio.wifi_setup import (REASONS, STATES, WIFI_COMMIT, WIFI_COUNTRY, WIFI_ENABLE,  # noqa: E402
+from tools.radio.wifi_setup import (REASONS, STATES, WIFI_COMMIT, WIFI_ENABLE,  # noqa: E402
                                     WIFI_FORGET, WIFI_PASSPHRASE, WIFI_SSID, fmt_wifi, get_country, get_ssid,
                                     get_wifi, wait_write)
 
@@ -32,10 +32,11 @@ DIAG_USB_EP0_STATE = 0xF07D
 DIAG_BT_INJECT = 0xF07E
 DIAG_BT_PROF = 0xF07F
 DIAG_BT_HEADROOM = 0xF080
+DIAG_RADIO_COUNTRY = 0xF089   # bench: the regulatory domain in use (--country)
 DIAG_RADIO_CTRL, DIAG_POLL_PEAKS, DIAG_NET_RENEW = 0xF075, 0xF076, 0xF077
 RADIO_NET_STATUS = 0x0D30
 RADIO_MDNS_STATUS = 0x0D31
-RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D44, 0x0D45   # 0x0D43 retired (AIRPLAY_CONFIG)
+RADIO_AIRPLAY_STATUS, RADIO_AIRPLAY_STREAM = 0x0D44, 0x0D45
 RADIO_WL_SOURCES = 0x0D49   # the Bluetooth and AirPlay settings since BT_CONFIG and AIRPLAY_CONFIG retired
 WL_BT, WL_AIRPLAY = 0, 1   # RADIO.WL_SOURCES row indices
 RADIO_BT_AUDIO_STATUS, RADIO_BT_REMOTE, RADIO_BT_NOW_PLAYING = 0x0D54, 0x0D56, 0x0D57   # 0x0D55 retired
@@ -662,7 +663,6 @@ def cmd_wifi_test(dev, which):
         check(refused(dev, WIFI_PASSPHRASE, get=True) is not None, "GET WIFI_PASSPHRASE is refused")
         check(refused(dev, WIFI_SSID, b"x" * 33) is not None, "33-byte SSID refused")
         check(refused(dev, WIFI_COMMIT, b"\x02") == "STATE", "COMMIT with nothing staged: STATE")
-        check(refused(dev, WIFI_COUNTRY, b"gb") == "VALUE", "lower-case country: VALUE")
         for key, sec, what in ((b"short12", 2, "7-byte passphrase"), (b"z" * 64, 2, "64 non-hex digits"),
                                (b"0123456789abcdef" * 4, 3, "WPA3 with a PMK"), (b"pass\nword", 2, "control byte")):
             dev.pset(WIFI_SSID, b"DSPi-format-test")
@@ -710,23 +710,7 @@ def cmd_wifi_test(dev, which):
         time.sleep(2.0)
         check(get_wifi(dev)["attempts"] > 0, "enabled again: attempts resume")
 
-    if which in ("country", "all"):
-        for cc in ("GB", "US", "DE", "JP", "QQ", "XX"):
-            before = get_status(dev)["attempts"]
-            dev.pset(WIFI_COUNTRY, cc.encode())
-            wait_write(dev)
-            s = wait_boot(dev, before, 6.0)
-            stored, used, cflags = get_country(dev)
-            b = wait_bt(dev, -1, 3.0)
-            print(f"  country {cc}: stored {stored}, in use {used}, flags {cflags}, radio "
-                  f"{name_of(STATE_NAMES, s['state']) if s else '?'}, Bluetooth "
-                  f"{name_of(BT_STATE_NAMES, b['state']) if b else '?'}")
-            check(stored == cc and s and s["state"] == ST_UP and b and b["state"] == BT_READY,
-                  f"country {cc}: stored, radio UP, Bluetooth READY")
-
     if which in ("factory", "all"):
-        dev.pset(WIFI_COUNTRY, b"GB")
-        wait_write(dev)
         ctrl0 = dev.pget(DIAG_RADIO_CTRL)[0]
         dev.pset(DIAG_RADIO_CTRL, b"\x07")
         wait_write(dev)
@@ -736,14 +720,14 @@ def cmd_wifi_test(dev, which):
         time.sleep(1.0)
         wait_write(dev)
         check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "factory reset keeps wireless control and open mode")
-        check(get_ssid(dev) == ssid and get_country(dev)[0] == "GB", "factory reset keeps network and country")
+        check(get_ssid(dev) == ssid, "factory reset keeps the network")
         dev.pset(DIAG_RADIO_CTRL, bytes([ctrl0]))
         wait_write(dev)
 
     if which in ("forget-bt", "all"):
         def kept():   # stored settings scope 2 must leave alone; no key, token or phone address
             w, c = get_wifi(dev), bytes(dev.pget(RADIO_CTRL_CONFIG, length=8))
-            return (get_ssid(dev), w["security"], w["flags"] & 0x11, get_country(dev)[0], dev.pget(WIFI_ENABLE)[0],
+            return (get_ssid(dev), w["security"], w["flags"] & 0x11, dev.pget(WIFI_ENABLE)[0],
                     c[0], c[1] & 1, c[2:4], get_wl_sources(dev)["rows"][WL_BT][1])
         check(refused(dev, WIFI_FORGET, b"\x03") == "VALUE", "forget scope 3: VALUE")
         before = kept()
@@ -755,25 +739,22 @@ def cmd_wifi_test(dev, which):
         r = bytes(dev.pget(RADIO_BT_AUDIO_STATUS, length=256))
         check(r[25] == 0 and not r[0] & 0x80, "forget Bluetooth: bonds stored 0, none queued")
         check(not r[0] & 0x10, "forget Bluetooth: no encrypted link (a phone may reconnect but cannot authenticate)")
-        check(kept() == before, "forget Bluetooth: SSID, security, country, Wi-Fi enable, control config and "
+        check(kept() == before, "forget Bluetooth: SSID, security, Wi-Fi enable, control config and "
                                 "Bluetooth config unchanged")
         dev.pset(WIFI_FORGET, b"\x02")
         check(not get_wifi(dev)["flags"] & 4, "forget Bluetooth again with none stored: no write queued")
 
     if which in ("forget", "all"):
-        dev.pset(WIFI_COUNTRY, b"GB")
-        wait_write(dev)
         dev.pset(WIFI_FORGET, b"\x00")
         wait_write(dev)
         w = get_wifi(dev)
         check(get_ssid(dev) == b"" and not w["flags"] & 0x11 and w["state"] == 0, "forget Wi-Fi: network gone, OFF")
-        check(get_country(dev)[0] == "GB", "forget Wi-Fi: country kept")
         dev.pset(DIAG_RADIO_CTRL, b"\x01")
         wait_write(dev)
         dev.pset(WIFI_FORGET, b"\x01")
         wait_write(dev)
-        check(get_country(dev)[0] == "XX" and dev.pget(DIAG_RADIO_CTRL)[0] == 4 and dev.pget(WIFI_ENABLE)[0] == 1,
-              "forget all: country XX, control off, open mode on, Wi-Fi enabled (defaults)")
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 4 and dev.pget(WIFI_ENABLE)[0] == 1,
+              "forget all: control off, open mode on, Wi-Fi enabled (defaults)")
     check(wait_up(dev, 6.0), "radio UP at the end")
     return 0 if ok else 1
 
@@ -807,6 +788,33 @@ def fmt_security(sec, cipher):
     if names[0] not in ("open", "WEP"):
         txt += f" pairwise {ciph(0)} group {ciph(2)}"
     return txt + (" (IEs cut short)" if sec & 0x20 else "")
+
+
+def cmd_country(dev):
+    """DIAG.RADIO_COUNTRY op 2: one readout of the domain in use. Marks: A active, P passive, R radar, X invalid."""
+    dev.pset(DIAG_RADIO_COUNTRY, b"\x02" + bytes(7))   # op 2: read again, no restart
+    end = time.monotonic() + 10.0
+    while True:
+        r = bytes(dev.pget(DIAG_RADIO_COUNTRY, length=256))
+        if r[0] == 3 or time.monotonic() > end:
+            break
+        time.sleep(0.1)
+    n = r[24]
+    st = struct.unpack_from("<10i", r, 156)
+    chans = struct.unpack_from("<6I", r, 60)
+    qtx = struct.unpack_from("<I", r, 84)[0]
+    print(f"readout state {r[0]}; asked {r[4:6].decode()}/{struct.unpack_from('<i', r, 8)[0]}, in use "
+          f"{r[6:8].decode()}, refused {'yes, status ' + str(struct.unpack_from('<b', r, 3)[0]) if r[2] & 1 else 'no'}")
+    print(f"country iovar: {r[12:14].decode('ascii', 'replace')}/{struct.unpack_from('<i', r, 16)[0]} "
+          f"{r[20:22].decode('ascii', 'replace')} (status {st[0]})")
+    print(f"valid channels ({n}, status {st[1]}): {list(r[28:28 + min(n, 32)])}")
+    for i, ch in enumerate((1, 6, 11, 12, 13, 14)):
+        f = chans[i]
+        m = "X" if not f & 2 else (("P" if f & 0x40 else "") + ("R" if f & 0x08 else "") + ("r" if f & 0x80 else "") or "A")
+        print(f"  channel {ch:2d}: per_chan_info 0x{f:08X} {m} (status {st[2 + i]})")
+    print(f"qtxpower {(qtx & 0x7FFFFFFF) / 4:.2f} dBm{' override' if qtx >> 31 else ''} (status {st[8]})")
+    print(f"radio state {r[196]}, Wi-Fi state {r[197]}, joined channel {r[198]}, RSSI {struct.unpack_from('<b', r, 199)[0]}")
+    return 0
 
 
 def cmd_scan(dev, ssid=None, timeout_s=12.0):
@@ -1807,10 +1815,12 @@ def main(argv=None):
                     help="with --airplay: fixed latency of the next stream (0 the ring's default, else 20 to 2000)")
     ap.add_argument("--scan", nargs="?", const="", metavar="SSID",
                     help="scan for Wi-Fi networks; an SSID also probes for that (hidden) network")
-    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "country", "factory", "forget-bt", "forget",
-                                            "all"],
+    ap.add_argument("--wifi-test", choices=["formats", "store", "enable", "factory", "forget-bt", "forget", "all"],
                     help="credential-free Wi-Fi checks with dummy values (factory and forget need a bench build; "
                          "forget-bt and all erase every Bluetooth pairing)")
+    ap.add_argument("--country", action="store_true",
+                    help="bench: what the radio allows under the country in use (valid channels, per-channel "
+                         "flags for 1, 6, 11, 12, 13, 14, transmit power); no restart")
     a = ap.parse_args(argv)
     try:
         dev = DspiDevice()
@@ -1819,7 +1829,8 @@ def main(argv=None):
                     [DIAG_NET_RENEW] if a.renew else [DIAG_BT_INJECT] if a.bt_inject is not None else
                     [DIAG_BT_PROF] if a.bt_prof is not None else
                     [DIAG_BT_HEADROOM] if a.bt_headroom is not None else
-                    [DIAG_RADIO_CTRL] if a.wifi_test in ("factory", "forget", "all") else [])
+                    [DIAG_RADIO_CTRL] if a.wifi_test in ("factory", "forget", "all") else
+                    [DIAG_RADIO_COUNTRY] if a.country else [])
         if a.usb:
             return cmd_usb(dev)
         if a.airplay is not None:
@@ -1852,10 +1863,12 @@ def main(argv=None):
             return 0
         if a.net or a.renew:
             return cmd_net(dev, a.renew)
+        if a.country:
+            return cmd_country(dev)
         if a.wifi:
-            stored, used, cflags = get_country(dev)
+            used, refused_cc = get_country(dev)
             print(fmt_wifi(get_wifi(dev), get_ssid(dev)))
-            print(f"country    stored {stored}, in use {used}{' (refused, fell back)' if cflags & 1 else ''}")
+            print(f"country    {used}{' (the radio refused the fixed code, fell back)' if refused_cc else ''}")
             return 0
         if a.wifi_test:
             return cmd_wifi_test(dev, a.wifi_test)

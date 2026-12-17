@@ -93,7 +93,12 @@ typedef struct {
     const uint8_t *btfw;  uint32_t btfw_len;
 } RadioBlobs;
 
-#define RADIO_COUNTRY_FALLBACK 0x01u   // the radio refused the stored country; XX is in use
+// The one Wi-Fi country every unit asks for, with its CLM revision ("Wi-Fi country" in
+// current_architecture.md). Never a code that enables channel 14.
+#define RADIO_WIFI_COUNTRY     "DE"
+#define RADIO_WIFI_COUNTRY_REV 0
+
+#define RADIO_COUNTRY_FALLBACK 0x01u   // the radio refused the fixed country; XX is in use
 
 // Bench upload check: chip RAM read back after the upload, before the core starts.
 typedef struct {
@@ -116,9 +121,10 @@ typedef struct RadioBoot {
     uint8_t    error_step;     // step that failed
     int8_t     bus_err;        // bus result behind the last failure, 0 for a value check
     uint16_t   error_detail;   // failing sub-position << 8 | -bus_err (RADIO.STATUS)
-    char       country[2];     // requested before each boot; "XX" is worldwide
+    char       country[2];     // asked for at each boot: RADIO_WIFI_COUNTRY unless a bench try set another
     char       country_eff[2]; // as the radio reports it after the boot
     uint8_t    country_flags;  // RADIO_COUNTRY_*
+    int8_t     country_status; // the radio's status when it refused country[], 0 when it accepted
     uint16_t   boots;          // boot attempts since reset
     uint16_t   ups;            // boots that reached UP
     int32_t    ioctl_status;   // CDC status of the failing ioctl
@@ -139,6 +145,7 @@ typedef struct RadioBoot {
     uint32_t   crc;            // running CRC during the verify step
     RadioVerify verify;
     uint16_t   pass_us[3];     // last UP pass: service, Wi-Fi scan and join, Bluetooth
+    int32_t    country_rev;    // revision sent with country[]
 #endif
     WifiJoin   wifi;           // runs while UP; reset with the radio
     WifiScan   scan;           // table owned by the caller (wireless.c: transient region)

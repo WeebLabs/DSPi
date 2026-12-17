@@ -196,7 +196,7 @@ endif()
 
 # DSPI_RADIO: Pico W / Pico 2 W variant with the from-scratch CYW43439 driver (radio/).
 # The blobs are extracted from DSPI_RADIO_FW_DIR into the build dir and checked against
-# pinned hashes; nothing blob-derived is in the repo. Design: current_architecture.md.
+# pinned hashes; nothing blob-derived is in the repo. The CLM is the 1YN one ("Wi-Fi country").
 option(DSPI_RADIO "Build the radio image (RADIO page); runs on boards without a radio too" ON)
 option(DSPI_RADIO_BENCH "Add the radio bench commands (DIAG.RADIO_*); needs DSPI_RADIO" OFF)
 # DSPI_AIRPLAY: the AirPlay receiver in a radio image (needs DSPI_AIRPLAY_KEY). OFF: AirPlay is kept
@@ -223,12 +223,13 @@ if (DSPI_RADIO)
         COMMAND python3 -I ${RADIO_EXTRACT} ${DSPI_RADIO_FW_DIR} ${RADIO_BLOB_DIR}
         COMMAND ${CMAKE_COMMAND} -DDIR=${RADIO_BLOB_DIR}
                 -DSHA_fw=5555e0261da2610a500d68c18d895cace0152bbefbf76f4aa683ebce77e3d7eb
-                -DSHA_clm=e712b3d218e8b1e2747b092e03b8b0afcb8c8c8e355d2a4a0d47b493800f3f89
+                -DSHA_clm=4f8441948b47d62eb7b5df952615651c7834fce2fb2257b917bc117f0ceed9ac
                 -DSHA_btfw=d974384d0aa8124d30084f30d13519a3ed3b9f759f7ddd6a34ef3dcf1441bcf7
                 -DSHA_nvram=36fa0ddfac5a899e2ec1fbe2f618cf319b58952bed24a26abe4f89f06c9a7664
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_blobs_check.cmake
         DEPENDS ${RADIO_EXTRACT} ${CMAKE_CURRENT_SOURCE_DIR}/radio/radio_blobs_check.cmake
                 ${DSPI_RADIO_FW_DIR}/wb43439A0_7_95_49_00_combined.h
+                ${DSPI_RADIO_FW_DIR}/w43439_sdio_1yn_7_95_59_combined.h
                 ${DSPI_RADIO_FW_DIR}/cyw43_btfw_43439.h ${DSPI_RADIO_FW_DIR}/wifi_nvram_43439.h
         COMMENT "Extracting and checking the CYW43439 blobs"
         VERBATIM)
@@ -290,7 +291,7 @@ if (DSPI_RADIO)
     endif()
     if (DSPI_RADIO_BENCH)
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_BENCH=1)
-        target_sources(DSPi PRIVATE radio/bt_snoop.c usb_health.c sbc_bench.c)
+        target_sources(DSPi PRIVATE radio/bt_snoop.c radio/cc_probe.c usb_health.c sbc_bench.c)
         if (DSPI_AIRPLAY)
             target_sources(DSPi PRIVATE airplay_bench.c)
         endif()

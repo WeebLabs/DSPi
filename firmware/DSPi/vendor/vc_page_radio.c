@@ -132,16 +132,10 @@ static VcResult radio_wifi_key_set(VcCtx *c) {
 
 static VcResult radio_wifi_country_get(VcCtx *c) {
     const RadioBoot *rb = wireless_radio();
-    const RadioStoreRec *r = wireless_store();
-    memcpy(c->out, r ? r->country : "XX", 2);
+    memcpy(c->out, rb->country, 2);
     memcpy(c->out + 2, rb->country_eff, 2);
     vc_out_u8(c, 4, (uint8_t)((rb->country_flags & RADIO_COUNTRY_FALLBACK) | (wireless_store_write_pending() ? 2u : 0u)));
     return VC_OK;
-}
-
-static VcResult radio_wifi_country_set(VcCtx *c) {
-    RADIO_SET_NEEDS_RADIO();
-    return (VcResult)wireless_wifi_country_set((const char *)c->in);
 }
 
 static VcResult radio_wifi_commit_set(VcCtx *c) {

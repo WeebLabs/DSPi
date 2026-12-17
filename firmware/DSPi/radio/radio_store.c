@@ -9,8 +9,6 @@
 
 void radio_store_defaults(RadioStoreRec *r) {
     memset(r, 0, sizeof *r);
-    r->country[0] = 'X';
-    r->country[1] = 'X';
     r->wifi_enable = 1;
     r->ctrl_enable = RADIO_CTRL_OPEN;  // open mode on by default; UDP control itself stays off
     radio_store_seal(r);
@@ -40,10 +38,6 @@ bool radio_store_load(RadioStoreRec *r, const void *p, uint32_t avail) {
     }
     memcpy(r, v, sizeof *r);
     return true;
-}
-
-bool radio_country_ok(const char cc[2]) {
-    return cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z';
 }
 
 bool radio_store_key_part(RadioStoreRec *r, uint8_t half, const uint8_t *p, uint8_t n) {

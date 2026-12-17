@@ -33,7 +33,7 @@ static void set_ssid(RadioStoreRec *r, const char *s) {
 
 static void test_layout(void) {
     CHECK(sizeof(RadioStoreRec) == 384, "record is 384 bytes");
-    CHECK(offsetof(RadioStoreRec, wifi) == 12 && offsetof(RadioStoreRec, country) == 112 &&
+    CHECK(offsetof(RadioStoreRec, wifi) == 12 && offsetof(RadioStoreRec, reserved0) == 112 &&
           offsetof(RadioStoreRec, bonds) == 132 && offsetof(RadioStoreRec, ctrl_port) == 340 &&
           offsetof(RadioStoreRec, airplay) == 342 && offsetof(RadioStoreRec, bt_cfg) == 343 &&
           offsetof(RadioStoreRec, bt_aac_off) == 344 && offsetof(RadioStoreRec, wl_auto) == 345 &&
@@ -41,11 +41,19 @@ static void test_layout(void) {
           "v1 field offsets");
     RadioStoreRec r;
     radio_store_defaults(&r);
-    CHECK(r.magic == RADIO_STORE_MAGIC && r.version == 1 && r.size == 384 && memcmp(r.country, "XX", 2) == 0 &&
-          r.wifi_enable == 1 && r.ctrl_enable == RADIO_CTRL_OPEN && r.wifi.ssid_len == 0 && r.wl_auto == 0, "defaults");
+    CHECK(r.magic == RADIO_STORE_MAGIC && r.version == 1 && r.size == 384 &&
+          !(r.reserved0[0] | r.reserved0[1] | r.reserved0[2] | r.reserved0[3]) && r.wifi_enable == 1 && r.ctrl_enable == RADIO_CTRL_OPEN && r.wifi.ssid_len == 0 && r.wl_auto == 0, "defaults");
     put(&r);
     CHECK(radio_store_view(sector, sizeof sector) == (const RadioStoreRec *)sector, "defaults read back");
     CHECK(radio_store_view(sector, 100) == NULL, "short view refused");
+    // Older firmware stored a country at offset 112: such a record still loads, those bytes ignored.
+    RadioStoreRec old, out;
+    radio_store_defaults(&old);
+    memcpy((uint8_t *)&old + 112, "GB", 2);
+    radio_store_seal(&old);
+    put(&old);
+    CHECK(radio_store_load(&out, sector, sizeof sector) && out.wifi_enable == 1 && out.reserved0[0] == 'G',
+          "a record with an old country loads unchanged");
 }
 
 static void test_corruption(void) {
@@ -60,7 +68,7 @@ static void test_corruption(void) {
     }
     memset(sector, 0xFF, sizeof sector);
     CHECK(!radio_store_load(&out, sector, sizeof sector) && out.wifi.ssid_len == 0 &&
-          memcmp(out.country, "XX", 2) == 0, "erased sector loads defaults");
+          out.reserved0[0] == 0, "erased sector loads defaults");
     put(&r);
     CHECK(radio_store_load(&out, sector, sizeof sector) && out.wifi.ssid_len == 4, "valid record loads");
 }
@@ -136,7 +144,6 @@ static void test_transforms(void) {
     set_ssid(&r, "Home");
     radio_store_key_part(&r, 0, ctl, 8);
     CHECK(radio_store_finish(&r, WIFI_SEC_WPA2, true) == WIFI_R_BAD_CONFIG, "control character refused");
-    CHECK(radio_country_ok("GB") && !radio_country_ok("gb") && !radio_country_ok("G1"), "country letters");
 }
 
 static void test_forget(void) {
@@ -144,13 +151,12 @@ static void test_forget(void) {
     radio_store_defaults(&r);
     set_ssid(&r, "Home");
     stage_key(&r, "correct horse", WIFI_SEC_WPA2);
-    memcpy(r.country, "GB", 2);
     r.ctrl_enable = RADIO_CTRL_UDP | RADIO_CTRL_BLE;
     memset(r.bonds, 0x77, sizeof r.bonds);
     memset(r.token, 0x33, sizeof r.token);
     RadioStoreRec b = r;
     radio_store_forget(&b, false);
-    CHECK(b.wifi.ssid_len == 0 && b.wifi.key_len == 0 && b.wifi.key[0] == 0 && memcmp(b.country, "GB", 2) == 0 &&
+    CHECK(b.wifi.ssid_len == 0 && b.wifi.key_len == 0 && b.wifi.key[0] == 0 &&
           b.bonds[0][0] == 0x77 && b.ctrl_enable == r.ctrl_enable, "forget Wi-Fi: network gone, the rest kept");
     radio_store_forget(&b, true);
     RadioStoreRec d;
@@ -208,7 +214,6 @@ static void test_bonds(void) {
     // Scope 2: bonds only. Everything else, Bluetooth switches included, is byte-identical.
     set_ssid(&r, "Home");
     stage_key(&r, "correct horse", WIFI_SEC_WPA2);
-    memcpy(r.country, "GB", 2);
     r.ctrl_enable = RADIO_CTRL_UDP;
     r.ctrl_port = 5000;
     r.airplay = 1;

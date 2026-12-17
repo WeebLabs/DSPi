@@ -23,9 +23,6 @@
        {"cmd": 79, "name": "STATS_RESET", "id": 335, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Bitmask; bit 0 resets buffer watermarks and worst-gap fields"},
        {"cmd": 80, "name": "PIN_STATE", "id": 336, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask"},
        {"cmd": 81, "name": "PIN_CLAIMS", "id": 337, "get": true, "set": false, "addr": "NONE", "get_len": "var", "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Generation, entry count, then one 4-byte claim per pin use, sorted by GPIO"}
-     ],
-     "reserved": [
-       {"cmd": 68, "note": "retired: PDM_STATS"}
      ]},
     {"page": 2, "mnemonic": "STORE", "revision": 1, "doc": "Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters",
      "commands": [
@@ -41,8 +38,7 @@
        {"cmd": 48, "name": "FACTORY_RESET", "id": 560, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written"},
        {"cmd": 64, "name": "ALL_PARAMS", "id": 576, "get": true, "set": true, "addr": "NONE", "get_len": 5920, "set_min": 0, "set_max": 0, "flags": ["BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams V38; a SET must be the whole struct"},
        {"cmd": 65, "name": "ALL_PARAMS_CHUNK", "id": 577, "get": true, "set": true, "addr": "OFFSET", "get_len": "var", "set_min": 0, "set_max": 0, "flags": ["USB_ONLY", "BULK", "DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 3, "mnemonic": "INPUT", "revision": 3, "doc": "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode",
      "commands": [
        {"cmd": 16, "name": "SOURCE", "id": 784, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Active input source; a SET switches source on the main loop"},
@@ -70,8 +66,7 @@
        {"cmd": 80, "name": "LG_SOUND_SYNC_ENABLE", "id": 848, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "LG Sound Sync decoding enable"},
        {"cmd": 81, "name": "LG_SOUND_SYNC_STATUS", "id": 849, "get": true, "set": false, "addr": "NONE", "get_len": 16, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "LG Sound Sync status packet"},
        {"cmd": 96, "name": "DECODE_CONFIG", "id": 864, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 4, "mnemonic": "OUTPUT", "revision": 1, "doc": "Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute",
      "commands": [
        {"cmd": 16, "name": "TYPE", "id": 1040, "get": true, "set": true, "addr": "SLOT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM"},
@@ -90,8 +85,7 @@
        {"cmd": 64, "name": "DAC_MUTE_CONFIG", "id": 1088, "get": true, "set": true, "addr": "NONE", "get_len": 16, "set_min": 16, "set_max": 16, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "DAC hardware mute pin, polarity and timing"},
        {"cmd": 65, "name": "DAC_MUTE_TEST", "id": 1089, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "Pulse the DAC hardware mute pin for about one second"},
        {"cmd": 66, "name": "DAC_MUTE_PIN_AVAIL", "id": 1090, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pins the DAC hardware mute could take: status, flags, generation, valid and free masks"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 5, "mnemonic": "ROUTE", "revision": 1, "doc": "Matrix, per-output controls, delays, channel names, preamp, master and user volume",
      "commands": [
        {"cmd": 16, "name": "MATRIX_ROUTE", "id": 1296, "get": true, "set": true, "addr": "IN_OUT", "get_len": 8, "set_min": 8, "set_max": 8, "flags": [], "arg": "0", "build": null, "doc": "One crosspoint: u8 enabled, u8 phase invert, u16 reserved, f32 gain dB"},
@@ -109,15 +103,13 @@
        {"cmd": 83, "name": "MASTER_VOLUME_SAVED", "id": 1363, "get": true, "set": false, "addr": "NONE", "get_len": 4, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Saved independent master volume, f32 dB"},
        {"cmd": 96, "name": "USER_VOLUME", "id": 1376, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "User volume, f32 dB, clamped to -60..0, 1/256 dB steps"},
        {"cmd": 97, "name": "USER_MUTE", "id": 1377, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "User mute, non-zero mutes"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 6, "mnemonic": "FILTER", "revision": 1, "doc": "EQ and crossover bands, bypasses",
      "commands": [
        {"cmd": 16, "name": "BAND", "id": 1552, "get": true, "set": true, "addr": "CH_BAND", "get_len": 16, "set_min": 16, "set_max": 16, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "One PEQ or crossover band: u8 type, u8 bypass, u16 qp_x512, f32 freq, f32 Q, f32 gain dB"},
        {"cmd": 17, "name": "BAND_BYPASS", "id": 1553, "get": true, "set": true, "addr": "CH_BAND", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Bypass one band, exactly 1 bypasses"},
        {"cmd": 18, "name": "EQ_BYPASS", "id": 1554, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Master EQ bypass, non-zero bypasses"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 7, "mnemonic": "DYN", "revision": 2, "doc": "Limiter, leveller, loudness",
      "commands": [
        {"cmd": 16, "name": "LIMITER_ENABLE", "id": 1808, "get": true, "set": true, "addr": "OUTPUT_ALL", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Limiter enable as f32 (non-zero enables); linked outputs follow"},
@@ -138,8 +130,7 @@
        {"cmd": 50, "name": "LOUDNESS_INTENSITY", "id": 1842, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Loudness intensity, f32 percent, clamped"},
        {"cmd": 51, "name": "LOUDNESS_MASK", "id": 1843, "get": true, "set": true, "addr": "NONE", "get_len": 2, "set_min": 2, "set_max": 2, "flags": [], "arg": "0", "build": null, "doc": "Loudness output mask, u16"},
        {"cmd": 52, "name": "LOUDNESS_TREBLE", "id": 1844, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Loudness treble shelf, non-zero enables; zero leaves the bass shelf only"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 8, "mnemonic": "FX", "revision": 3, "doc": "Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer",
      "commands": [
        {"cmd": 16, "name": "CROSSFEED_ENABLE", "id": 2064, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Crossfeed on or off (u8 bool)"},
@@ -216,8 +207,7 @@
        {"cmd": 184, "name": "SPATIAL_ATTEN", "id": 2232, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": ["DEFERRED"], "arg": "SPATIAL_PARAM_ATTEN", "build": null, "doc": "Crosstalk cancellation attenuation per pass in dB (f32, clamped 2.5-20)"},
        {"cmd": 185, "name": "SPATIAL_MID", "id": 2233, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": ["DEFERRED"], "arg": "SPATIAL_PARAM_MID", "build": null, "doc": "Crosstalk cancellation mid-path amount in percent (f32, clamped 0-100)"},
        {"cmd": 186, "name": "SPATIAL_TRIM", "id": 2234, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": ["DEFERRED"], "arg": "SPATIAL_PARAM_TRIM", "build": null, "doc": "Spatializer output trim in dB (f32, clamped -12-0)"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 9, "mnemonic": "MEAS", "revision": 1, "doc": "Level meters, clip flags, spectrum analyser, signal generator",
      "commands": [
        {"cmd": 16, "name": "LEVELS", "id": 2320, "get": true, "set": false, "addr": "NONE", "get_len": "var", "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Peaks per channel (u16 each), cpu0, cpu1, u32 clip flags, active input count"},
@@ -240,8 +230,7 @@
        {"cmd": 72, "name": "SIGGEN_START", "id": 2376, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_START", "build": null, "doc": "Start, or restart, with the applied config"},
        {"cmd": 73, "name": "SIGGEN_STOP", "id": 2377, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_STOP", "build": null, "doc": "Fade out, then stop"},
        {"cmd": 74, "name": "SIGGEN_STOP_NOW", "id": 2378, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_STOP_NOW", "build": null, "doc": "Stop at once, no fade"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 10, "mnemonic": "CS", "revision": 1, "doc": "Control Surfaces",
      "commands": [
        {"cmd": 16, "name": "CAPS", "id": 2576, "get": true, "set": false, "addr": "NONE", "get_len": 52, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Capability header and component type table"},
@@ -270,8 +259,7 @@
        {"cmd": 113, "name": "DISPLAY_CAPS", "id": 2673, "get": true, "set": false, "addr": "NONE", "get_len": 4, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Display page count and model count"},
        {"cmd": 114, "name": "DISPLAY_PAGE", "id": 2674, "get": true, "set": true, "addr": "CS_PAGE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "One display page; all zero is empty"},
        {"cmd": 115, "name": "DISPLAY_STATUS", "id": 2675, "get": true, "set": false, "addr": "NONE", "get_len": 8, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Link state, shown page, live model and I2C NAK count"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 11, "mnemonic": "XPORT", "revision": 1, "doc": "UART and I2C control transports",
      "commands": [
        {"cmd": 16, "name": "UART_CONFIG", "id": 2832, "get": true, "set": true, "addr": "NONE", "get_len": 8, "set_min": 8, "set_max": 8, "flags": ["SET_USB_ONLY", "DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": null, "doc": "Stored UART control config; the apply result is in STATUS"},
@@ -279,8 +267,7 @@
        {"cmd": 18, "name": "STATUS", "id": 2834, "get": true, "set": false, "addr": "NONE", "get_len": 8, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Last apply result and live state of each control transport"},
        {"cmd": 19, "name": "UART_PIN_AVAIL", "id": 2835, "get": true, "set": false, "addr": "NONE", "get_len": 72, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "UART TX and RX pins by instance: status, flags, generation, valid and free masks"},
        {"cmd": 20, "name": "I2C_PIN_AVAIL", "id": 2836, "get": true, "set": false, "addr": "NONE", "get_len": 72, "set_min": 0, "set_max": 0, "flags": [], "arg": "1", "build": null, "doc": "I2C SDA and SCL pins by instance: status, flags, generation, valid and free masks"}
-     ],
-     "reserved": []},
+     ]},
     {"page": 12, "mnemonic": "CLOCK", "revision": 1, "doc": "I2S clock pins and modes, MCK",
      "commands": [
        {"cmd": 16, "name": "I2S_BCK_PIN", "id": 3088, "get": true, "set": true, "addr": "ROLE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "RESTART"], "arg": "0", "build": null, "doc": "BCK GPIO of role 0 master or unified, 1 slave (LRCLK is BCK + 1); 0xFF restores the default"},
@@ -292,9 +279,8 @@
        {"cmd": 33, "name": "MCK_PIN", "id": 3105, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "MCK GPIO, a clk_gpout pin; 0xFF restores the default"},
        {"cmd": 34, "name": "MCK_MULTIPLIER", "id": 3106, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "MCK multiplier, 0 for 128x or 1 for 256x"},
        {"cmd": 35, "name": "MCK_PIN_AVAIL", "id": 3107, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Pins MCK could take: status, flags, generation, valid and free masks"}
-     ],
-     "reserved": []},
-    {"page": 13, "mnemonic": "RADIO", "revision": 2, "doc": "Wireless radio status, Wi-Fi join and settings, Bluetooth status",
+     ]},
+    {"page": 13, "mnemonic": "RADIO", "revision": 3, "doc": "Wireless radio status, Wi-Fi join and settings, Bluetooth status",
      "commands": [
        {"cmd": 16, "name": "STATUS", "id": 3344, "get": true, "set": false, "addr": "NONE", "get_len": 32, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "u8 state, error, failing step, step; u32 boot ms; u16 chip id; u8 rev, flags; u8[6] MAC; u16 boots, ups, failure detail (position << 8 | -bus result); i32 ioctl status; u32 ms up"},
        {"cmd": 17, "name": "FW_VERSION", "id": 3345, "get": true, "set": false, "addr": "NONE", "get_len": 80, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "Radio firmware 'ver' string, NUL padded"},
@@ -303,9 +289,9 @@
        {"cmd": 20, "name": "PRESENCE", "id": 3348, "get": true, "set": false, "addr": "NONE", "get_len": 8, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "u8 1 no radio fitted (plain Pico; the radio stays off and RADIO.STATUS error is NO_RADIO 17), 0 radio assumed present; u8 ID check flags (1 ran: the ADC saw the plain-board divider, 2 the radio answered its test register, which overrules the ADC); u16 GPIO 29 ADC mean with GPIO 25 low and the pull-down on, the same with the pull-up on, the plain-board threshold (counts, 3.3 V full scale 4095; no radio when the pull-down mean is above it)"},
        {"cmd": 32, "name": "WIFI_SSID", "id": 3360, "get": true, "set": true, "addr": "NONE", "get_len": 33, "set_min": 1, "set_max": 32, "flags": ["SET_USB_ONLY"], "arg": "0", "build": "DSPI_RADIO", "doc": "GET stored network: u8 length, SSID[32]. SET stages a new SSID (1 to 32 bytes) for WIFI_COMMIT"},
        {"cmd": 33, "name": "WIFI_PASSPHRASE", "id": 3361, "get": false, "set": true, "addr": "INDEX", "get_len": null, "set_min": 1, "set_max": 32, "flags": ["USB_ONLY"], "arg": "0", "build": "DSPI_RADIO", "doc": "SET only: passphrase bytes, wValue half 0 (bytes 0 to 31, starts over) or 1 (bytes 32 to 63); 64 hex digits become a PMK"},
-       {"cmd": 34, "name": "WIFI_COUNTRY", "id": 3362, "get": true, "set": true, "addr": "NONE", "get_len": 6, "set_min": 2, "set_max": 2, "flags": ["DEFERRED", "FLASH", "RESTART"], "arg": "0", "build": "DSPI_RADIO", "doc": "GET: char[2] stored, char[2] in use, u8 flags (1 radio refused the stored code, 2 write queued), 0. SET: two letters A to Z; restarts the radio"},
+       {"cmd": 34, "name": "WIFI_COUNTRY", "id": 3362, "get": true, "set": false, "addr": "NONE", "get_len": 6, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "GET only, the country is fixed in the firmware: char[2] the code asked for, char[2] the code in use as the radio reports it, u8 flags (1 the radio refused the fixed code, XX in use; 2 a radio settings write is queued), 0"},
        {"cmd": 35, "name": "WIFI_COMMIT", "id": 3363, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 1, "set_max": 1, "flags": ["SET_USB_ONLY", "DEFERRED", "FLASH"], "arg": "0", "build": "DSPI_RADIO", "doc": "SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join"},
-       {"cmd": 36, "name": "WIFI_FORGET", "id": 3364, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 1, "set_max": 1, "flags": ["SET_USB_ONLY", "DEFERRED", "FLASH"], "arg": "0", "build": "DSPI_RADIO", "doc": "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE"},
+       {"cmd": 36, "name": "WIFI_FORGET", "id": 3364, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 1, "set_max": 1, "flags": ["SET_USB_ONLY", "DEFERRED", "FLASH"], "arg": "0", "build": "DSPI_RADIO", "doc": "SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE"},
        {"cmd": 37, "name": "WIFI_STATUS", "id": 3365, "get": true, "set": false, "addr": "NONE", "get_len": 40, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason"},
        {"cmd": 38, "name": "WIFI_ENABLE", "id": 3366, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED", "FLASH"], "arg": "0", "build": "DSPI_RADIO", "doc": "u8 0 or 1: join the stored network"},
        {"cmd": 39, "name": "WIFI_SCAN", "id": 3367, "get": true, "set": true, "addr": "NONE", "get_len": 16, "set_min": 1, "set_max": 33, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "GET: u8 state (0 idle, 1 waiting, 2 running, 3 done, 4 failed), entries, capacity, flags (1 results held, 2 directed); u16 results heard, dropped; u32 ms (running: so far); i32 final event status or error. SET: u8 1 start (then an optional SSID of 1 to 32 bytes for a hidden network) or 0 drop the results"},
@@ -327,10 +313,6 @@
        {"cmd": 87, "name": "BT_NOW_PLAYING", "id": 3415, "get": true, "set": false, "addr": "NONE", "get_len": 172, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_RADIO", "doc": "u8 flags (1 AVRCP channel open, 2 the phone is registered for track changes, 4 for play status changes, 8 it refused track changes, 16 it refused play status, 32 play status known, 64 playing: a toggle would send pause, 128 a track text request waits for its answer), play status as the phone reported it (0 stopped, 1 playing, 2 paused, 3 seeking forward, 4 seeking back, 255 error or none reported), text change count (+1 each time any of the text changes, wraps), progress flags (1 the position advances: add the time since this reply to interpolate, 2 the length came from the track attributes rather than the play status, 4 a play status request waits for its answer, 8 the phone gives no position: no periodic requests, 16 the phone is registered for position changes, 32 it refused them: play status requests every 10.5 s while playing instead); char[64] title, char[48] artist, char[48] album: UTF-8, NUL padded, each cut at a character boundary to fit with its NUL; all empty without a phone or before it answers; u32 track length ms, u32 position ms at this reply (clamped to the length), each 0xFFFFFFFF unknown"},
        {"cmd": 88, "name": "BT_AAC_STATUS", "id": 3416, "get": true, "set": false, "addr": "NONE", "get_len": 48, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "defined(DSPI_RADIO) && defined(DSPI_BT_AAC)", "doc": "u8 flags (1 AAC endpoint offered, 2 setting write queued, 4 decoder tables loaded, 8 AAC holds the codec decoder memory), configured codec (0 SBC, 1 AAC, 255 none); u8[6] AAC configuration (A2DP codec element, zero unless the stream is AAC); u32 payload bit/s, mean of the last second (0 after 2 s without AAC media); u32 elements started, element headers refused (malformed, another configuration, over 1,600 B), packets dropped as the rest of a lost element, marker bits on an unfinished element. From 28, zero unless Bluetooth is the input and the stream is AAC: u32 discontinuities decoded across, elements dropped for want of ring; u16 ring bytes, ring bytes in use, stage samples, samples of the current frame still to stage, table bytes loaded, table bytes"},
        {"cmd": 89, "name": "BT_AAC_CONFIG", "id": 3417, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 1, "set_max": 1, "flags": ["SET_USB_ONLY", "DEFERRED", "FLASH"], "arg": "0", "build": "defined(DSPI_RADIO) && defined(DSPI_BT_AAC)", "doc": "GET u8 stored enable (1 the AAC endpoint is offered, the default; 0 hidden, SBC only), flags (1 write queued), queued enable, 0. SET u8 0 or 1: stored, then applied once written; a stream already configured keeps its codec until the next configuration"}
-     ],
-     "reserved": [
-       {"cmd": 67, "note": "retired: AIRPLAY_CONFIG, use WL_SOURCES"},
-       {"cmd": 85, "note": "retired: BT_CONFIG, use WL_SOURCES"}
      ]},
     {"page": 240, "mnemonic": "DIAG", "revision": 1, "doc": "Bench and diagnostic commands with no stability promise",
      "commands": [
@@ -380,8 +362,8 @@
        {"cmd": 133, "name": "VBAN_PROBE_LOG", "id": 61573, "get": true, "set": false, "addr": "INDEX", "get_len": 256, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_VBAN_PROBE", "doc": "GET arrival records from the one whose index has low 16 bits wValue: u32 records written, index of the first returned, u16 count, log capacity; then count x (u32 VBAN frame counter, u32 arrival time_us_32)"},
        {"cmd": 134, "name": "RADIO_KNOB", "id": 61574, "get": true, "set": true, "addr": "INDEX", "get_len": 256, "set_min": 32, "set_max": 64, "flags": [], "arg": "0", "build": "DSPI_VBAN_PROBE", "doc": "One radio ioctl from the wireless tail pass. SET u8 op (1 ioctl GET, 2 ioctl SET, 3 iovar GET, 4 iovar SET, 5 iovar GET with a buffer of up to 2,000 B, past the packet buffer, the value sent after the name), u8 value bytes (up to 32), u16 response bytes, u32 ioctl number, char name[24] NUL padded, then the value (a GET's input); refused while one runs. GET: u8 state (0 none, 1 asked, 2 out, 3 done), op; u16 response bytes; i32 result, CDC status; u32 ioctl; then 240 response bytes from offset wValue x 240"},
        {"cmd": 135, "name": "VBAN_PROBE_RADIO_LOG", "id": 61575, "get": true, "set": false, "addr": "INDEX", "get_len": 256, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_VBAN_PROBE", "doc": "GET radio witness records from the one whose index has low 16 bits wValue: u32 records written, index of the first returned, u16 count, log capacity; then count x (u32 time_us_32, u16 kind (1 chip event, 2 ioctl, 3 transmit, 4 receive drop, 5 SDPCM sequence gap, 6 flow control, 7 knob), u16 a, u32 b); layouts in vban_probe.c"},
-       {"cmd": 136, "name": "AP_PROF", "id": 61576, "get": true, "set": true, "addr": "INDEX", "get_len": 64, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_AP_PROF", "doc": "GET wValue 0 to 8, a unit bucket (Rice, predictor, frame begin, output, silence, take, give up, decryption, intake): u32 units that were not the first of their step, units that were; u64 cycles of each; u32 worst cycles of each. wValue 0x80: u32 clk_sys Hz, us since the clear; u8 buckets, step bins, unit bins, 0; u64 cycles inside the AES cipher; u32 AES blocks; u64 cycles in ap_recv_step, cycles in the job step around it; u32 job steps, steps that ran RSA or a reply, worst step cycles, steps past 100 us, steps past 300 us. wValue 0x81: u32[8] steps by length (under 20, 40, 60, 100, 150, 200, 300 us, longer), u32[6] unit steps by units run (0, 1, 2, 3, 4 to 7, 8 and more). A zero-length SET clears"}
-     ],
-     "reserved": []}
+       {"cmd": 136, "name": "AP_PROF", "id": 61576, "get": true, "set": true, "addr": "INDEX", "get_len": 64, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": "DSPI_AP_PROF", "doc": "GET wValue 0 to 8, a unit bucket (Rice, predictor, frame begin, output, silence, take, give up, decryption, intake): u32 units that were not the first of their step, units that were; u64 cycles of each; u32 worst cycles of each. wValue 0x80: u32 clk_sys Hz, us since the clear; u8 buckets, step bins, unit bins, 0; u64 cycles inside the AES cipher; u32 AES blocks; u64 cycles in ap_recv_step, cycles in the job step around it; u32 job steps, steps that ran RSA or a reply, worst step cycles, steps past 100 us, steps past 300 us. wValue 0x81: u32[8] steps by length (under 20, 40, 60, 100, 150, 200, 300 us, longer), u32[6] unit steps by units run (0, 1, 2, 3, 4 to 7, 8 and more). A zero-length SET clears"},
+       {"cmd": 137, "name": "RADIO_COUNTRY", "id": 61577, "get": true, "set": true, "addr": "NONE", "get_len": 256, "set_min": 8, "set_max": 32, "flags": [], "arg": "0", "build": "DSPI_RADIO_BENCH", "doc": "SET u8 op (1 restart the radio on this code, held until the next try or reset; 2 read again without a restart), char[2] code (0, 0: the firmware's fixed code), u8 0, i32 revision, optional char[24] iovar name read as extra (NUL padded). Either op arms the readout, taken once the radio is UP. GET: u8 state (0 never armed, 1 waiting for the radio, 2 reading, 3 done), step; u8 country flags (1 refused: XX in use), i8 the radio's refusal status; char[2] asked, char[2] in use; i32 revision asked; u8[12] country iovar answer (abbreviation, i32 revision, code); u8 valid channel count, 0, 0, 0; u8[32] valid channels (WLC_GET_VALID_CHANNELS); u32[6] per_chan_info for channels 1, 6, 11, 12, 13, 14 (WL_CHAN_* bits: 1 valid in hardware, 2 valid in the domain, 8 radar, 16 inactive, 64 passive, 128 restricted); u32 qtxpower (quarter dBm, bit 31 override); u8 extra bytes, 0, 0, 0; u8[64] extra answer; i32[10] step results (country, valid channels, the six channels, qtxpower, extra: 0, the radio's status (BCME_*), or a driver result RADIO_ERR_* minus 1000); u8 radio state, Wi-Fi state, joined channel; i8 RSSI"}
+     ]}
   ]
 }
