@@ -435,6 +435,74 @@ if (DSPI_AAC_BENCH)
     target_compile_definitions(DSPi PRIVATE DSPI_AAC_BENCH=1)
 endif()
 
+# DSPI_APTX_BENCH (bench instrumentation, RP2350): radio/aptx_dec.c timed through aptx_dec_stream() in every build
+# APTX_BENCH_VARS lists (aptx_bench_var.c) on embedded aptX HD and aptX vectors, plus the aptx_micro.S timing
+# probes, read through DIAG.APTX_BENCH* and DIAG.APTX_MICRO. Needs no radio. Builds without it are byte-identical.
+option(DSPI_APTX_BENCH "Build the aptX decode bench (DIAG.APTX_BENCH*); RP2350" OFF)
+if (DSPI_APTX_BENCH)
+    if (PICO_PLATFORM STREQUAL "rp2040")
+        message(FATAL_ERROR "DSPI_APTX_BENCH is RP2350 only")
+    endif()
+    set(APTX_BENCH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test)
+    set(APTX_BENCH_VECTORS ${APTX_BENCH_DIR}/vectors/bench_music48.aptx_hd ${APTX_BENCH_DIR}/vectors/bench_music48.aptx)
+    set(APTX_BENCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/aptx_bench_frames.h)
+    add_custom_command(
+        OUTPUT ${APTX_BENCH_HEADER}
+        COMMAND python3 -I ${APTX_BENCH_DIR}/gen_bench_frames.py ${APTX_BENCH_HEADER} ${APTX_BENCH_VECTORS}
+        DEPENDS ${APTX_BENCH_VECTORS} ${APTX_BENCH_DIR}/vectors/bench_music48.aptx_hd.sum
+                ${APTX_BENCH_DIR}/vectors/bench_music48.aptx.sum ${APTX_BENCH_DIR}/gen_bench_frames.py
+        COMMENT "Embedding aptX bench vectors"
+        VERBATIM)
+    # name|kind|C flags|kernel defines: kind 0 C flash, 1 C RAM, 2 assembly from flash, 3 assembly copied to RAM, 4 assembly
+    # from flash with its tables copied to RAM.
+    # Kernel defines are space-separated NAME=VALUE pairs for aptx_dec_m33.S. At most 16 variants.
+    if (NOT DEFINED APTX_BENCH_VARS)
+        set(APTX_BENCH_VARS "cflash|0|-O2|" "cram|1|-O2|" "aflash|2|-O2|" "base|3|-O2|")
+    endif()
+    set(APTX_VAR_SOURCES "")
+    set(APTX_ASM_SOURCES "")
+    set(APTX_VAR_LIST "")
+    set(v 0)
+    set(alt_data 1)
+    foreach(spec ${APTX_BENCH_VARS})
+        string(REPLACE "|" ";" f "${spec}")
+        list(GET f 0 name)
+        list(GET f 1 kind)
+        list(GET f 2 cflags)
+        list(GET f 3 defs)
+        if (kind EQUAL 1)
+            set(alt_data 0)   # C RAM copies need the room the second table and state buffers would take
+        endif()
+        set(src ${CMAKE_CURRENT_BINARY_DIR}/aptx_bench_v${v}.c)
+        file(GENERATE OUTPUT ${src} CONTENT
+             "#define APTX_VAR ${v}\n#define APTX_VAR_KIND ${kind}\n#define APTX_VAR_NAME \"${name}\"\n#include \"aptx_bench_var.c\"\n")
+        separate_arguments(cflags_l UNIX_COMMAND "${cflags}")
+        set_source_files_properties(${src} PROPERTIES GENERATED TRUE COMPILE_OPTIONS "${cflags_l}")
+        list(APPEND APTX_VAR_SOURCES ${src})
+        if (kind GREATER 1)
+            set(pre "")
+            separate_arguments(defs_l UNIX_COMMAND "${defs}")
+            foreach(d ${defs_l})
+                string(REPLACE "=" " " d "${d}")
+                string(APPEND pre "#define ${d}\n")
+            endforeach()
+            set(asm ${CMAKE_CURRENT_BINARY_DIR}/aptx_bench_m33_v${v}.S)
+            file(GENERATE OUTPUT ${asm} CONTENT
+                 "${pre}#define APTX_M33_NAME aptx_dec_block_m33_v${v}\n#define APTX_M33_SECTION .text.aptx_m33_v${v}\n#include \"radio/aptx_dec_m33.S\"\n")
+            set_source_files_properties(${asm} PROPERTIES GENERATED TRUE)
+            list(APPEND APTX_ASM_SOURCES ${asm})
+        endif()
+        string(APPEND APTX_VAR_LIST " X(${v})")
+        math(EXPR v "${v} + 1")
+    endforeach()
+    file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/aptx_bench_vars.h CONTENT
+         "#define APTX_BENCH_VARIANTS ${v}\n#define APTX_BENCH_VAR_LIST(X)${APTX_VAR_LIST}\n#define APTX_BENCH_ALT_DATA ${alt_data}\n")
+    target_sources(DSPi PRIVATE aptx_bench.c aptx_bench.h aptx_micro.S ${APTX_VAR_SOURCES} ${APTX_ASM_SOURCES}
+                   ${APTX_BENCH_HEADER})
+    target_compile_definitions(DSPi PRIVATE DSPI_APTX_BENCH=1)
+    target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 # DSPI_BT_AAC: AAC-LC as a second Bluetooth codec (current_architecture.md "Bluetooth AAC stream").
 # Default ON for RP2350 radio builds since 2026-12-15, OFF elsewhere; OFF gives an SBC-only image.
 if (DSPI_RADIO AND NOT PICO_PLATFORM STREQUAL "rp2040")
@@ -453,6 +521,31 @@ if (DSPI_BT_AAC)
         set_source_files_properties(radio/aac_dec.c radio/aac_latm.c PROPERTIES COMPILE_FLAGS "${DSPI_AAC_OPT} -ffp-contract=off")
     endif()
     target_compile_definitions(DSPi PRIVATE DSPI_BT_AAC=1)
+endif()
+# DSPI_BT_APTX: aptX HD as a third Bluetooth codec (current_architecture.md "Bluetooth aptX HD stream"). Default
+# ON wherever DSPI_BT_AAC is, whose span layout and codec_dec owner it shares; OFF gives the AAC-only image.
+option(DSPI_BT_APTX "Build the Bluetooth aptX HD sink endpoint and playout; RP2350 radio builds" ${DSPI_BT_AAC})
+if (DSPI_BT_APTX)
+    if (NOT DSPI_BT_AAC)
+        message(FATAL_ERROR "DSPI_BT_APTX needs DSPI_BT_AAC")
+    endif()
+    # The kernel and the hot pull and step link in flash: each stream copies them to the arena's tail.
+    target_sources(DSPi PRIVATE radio/aptx_dec.c radio/aptx_dec_m33.S radio/bt_aptx_m33.S)
+    set_source_files_properties(radio/aptx_dec.c PROPERTIES COMPILE_OPTIONS "-O2")
+    set_source_files_properties(radio/aptx_dec_m33.S PROPERTIES COMPILE_DEFINITIONS "APTX_M33_SECTION=.text.aptx_m33")
+    target_compile_definitions(DSPi PRIVATE DSPI_BT_APTX=1)
+    if (DSPI_RADIO_BENCH)   # DIAG.BT_APTX_INJECT's vector
+        set(APTX_INJ_VECTOR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/vectors/bench_music48.aptx_hd)
+        set(APTX_INJ_HEADER ${CMAKE_CURRENT_BINARY_DIR}/aptx_inj_frames.h)
+        add_custom_command(
+            OUTPUT ${APTX_INJ_HEADER}
+            COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/gen_bench_frames.py ${APTX_INJ_HEADER} ${APTX_INJ_VECTOR}
+            DEPENDS ${APTX_INJ_VECTOR} ${APTX_INJ_VECTOR}.sum ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/gen_bench_frames.py
+            COMMENT "Embedding the aptX HD injector vector"
+            VERBATIM)
+        target_sources(DSPi PRIVATE ${APTX_INJ_HEADER})
+        target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
 endif()
 # codec_dec's owner tag (codec_owner.h): any build where AAC or the AirPlay ring may borrow the AC-3 and DTS state.
 if (DSPI_AAC_BENCH OR DSPI_BT_AAC OR (DSPI_AIRPLAY AND DSPI_RADIO AND NOT PICO_PLATFORM STREQUAL "rp2040"))

@@ -1604,6 +1604,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.BT_NOW_PLAYING` | 0x0D | 0x57 | none | 172 | `DSPI_RADIO` |  |
 | `RADIO.BT_AAC_STATUS` | 0x0D | 0x58 | none | 48 | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |  |
 | `RADIO.BT_AAC_CONFIG` | 0x0D | 0x59 | none | 4 | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |  |
+| `RADIO.BT_APTX_CONFIG` | 0x0D | 0x5A | none | 4 | `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` |  |
+| `RADIO.BT_APTX_STATUS` | 0x0D | 0x5B | none | 32 | `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` |  |
 | `DIAG.CLOCK_DIAG` | 0xF0 | 0x10 | none | var | `DSPI_CLOCK_DIAG` | `ClockDiagPacket`. 226 on RP2040, 248 on RP2350 |
 | `DIAG.LOOPBACK_STATS` | 0xF0 | 0x20 | none | 8 | `DSPI_LOOPBACK` |  |
 | `DIAG.LOOP_PROF_SECTION` | 0xF0 | 0x30 | index | 4 | `DSPI_LOOP_PROF` |  |
@@ -1621,6 +1623,10 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.AAC_BENCH` | 0xF0 | 0x66 | none | 152 | `DSPI_AAC_BENCH` |  |
 | `DIAG.AAC_BENCH_STAGE` | 0xF0 | 0x67 | index | 16 | `DSPI_AAC_BENCH` |  |
 | `DIAG.AAC_BENCH_FRAMES` | 0xF0 | 0x68 | index | 256 | `DSPI_AAC_BENCH` |  |
+| `DIAG.APTX_BENCH` | 0xF0 | 0x69 | none | 76 | `DSPI_APTX_BENCH` |  |
+| `DIAG.APTX_BENCH_RUN` | 0xF0 | 0x6A | index | 56 | `DSPI_APTX_BENCH` |  |
+| `DIAG.APTX_MICRO` | 0xF0 | 0x6B | index | 16 | `DSPI_APTX_BENCH` |  |
+| `DIAG.APTX_BENCH_HIST` | 0xF0 | 0x6C | index | 256 | `DSPI_APTX_BENCH` |  |
 | `DIAG.RADIO_BUS_PAUSE` | 0xF0 | 0x70 | none | 28 | `DSPI_RADIO_BENCH` |  |
 | `DIAG.RADIO_UPLOAD_VERIFY` | 0xF0 | 0x71 | none | 20 | `DSPI_RADIO_BENCH`, USB only |  |
 | `DIAG.BT_SNOOP_READ` | 0xF0 | 0x72 | byte offset | var | `DSPI_RADIO_BENCH` | 4 + min(192, bytes logged - offset). Radio bench builds only |
@@ -1644,6 +1650,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DIAG.VBAN_PROBE_RADIO_LOG` | 0xF0 | 0x87 | index | 256 | `DSPI_VBAN_PROBE` |  |
 | `DIAG.AP_PROF` | 0xF0 | 0x88 | index | 64 | `DSPI_AP_PROF` |  |
 | `DIAG.RADIO_COUNTRY` | 0xF0 | 0x89 | none | 256 | `DSPI_RADIO_BENCH` |  |
+| `DIAG.BT_APTX_INJECT` | 0xF0 | 0x8A | index | 256 | `defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_APTX)` |  |
 
 <!-- VC:END GET_LENGTHS -->
 

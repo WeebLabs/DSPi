@@ -38,13 +38,13 @@ static void test_layout(void) {
           offsetof(RadioStoreRec, airplay) == 342 && offsetof(RadioStoreRec, bt_cfg) == 343 &&
           offsetof(RadioStoreRec, bt_aac_off) == 344 && offsetof(RadioStoreRec, wl_auto) == 345 &&
           offsetof(RadioStoreRec, vban) == 346 && offsetof(RadioStoreRec, vban_name) == 347 &&
-          offsetof(RadioStoreRec, reserved) == 363,
+          offsetof(RadioStoreRec, bt_aptx_off) == 363 && offsetof(RadioStoreRec, reserved) == 364,
           "v1 field offsets");
     RadioStoreRec r;
     radio_store_defaults(&r);
     CHECK(r.magic == RADIO_STORE_MAGIC && r.version == 1 && r.size == 384 &&
           !(r.reserved0[0] | r.reserved0[1] | r.reserved0[2] | r.reserved0[3]) && r.wifi_enable == 1 && r.ctrl_enable == RADIO_CTRL_OPEN && r.wifi.ssid_len == 0 && r.wl_auto == 0 &&
-          r.vban == 0 && r.vban_name[0] == 0, "defaults (VBAN off, no stream name: what records saved before it read)");
+          r.vban == 0 && r.vban_name[0] == 0 && r.bt_aptx_off == 0, "defaults (VBAN off, no stream name: what records saved before it read)");
     put(&r);
     CHECK(radio_store_view(sector, sizeof sector) == (const RadioStoreRec *)sector, "defaults read back");
     CHECK(radio_store_view(sector, 100) == NULL, "short view refused");

@@ -25,7 +25,9 @@ static const uint8_t k_other[6] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
 #define SCRIPT_OPS 0x0C01, 0x0C56, 0x080F, 0x0C24, 0x0C13, 0x0C52, 0x0C47, 0x0C43, 0x0C18, 0x0C6D, 0x2001, 0x2024
 #define T_BT 5u   // the Bluetooth input as the return tests number it
 // media_aac and aac_off (the AAC cases set their own), then the BLE control callbacks, off here, and start_ok.
-#ifdef DSPI_BT_AAC
+#if defined(DSPI_BT_APTX)
+#define AAC_OPS , NULL, false, NULL, false, NULL, NULL, NULL, false, NULL
+#elif defined(DSPI_BT_AAC)
 #define AAC_OPS , NULL, false, NULL, NULL, NULL, false, NULL
 #else
 #define AAC_OPS , NULL, NULL, NULL, false, NULL
@@ -592,7 +594,9 @@ static void resume_tests(uint16_t sig, uint16_t med, const uint8_t *seid) {
 #ifdef DSPI_BT_AAC
 static void bt_aac_tests(uint16_t sig);
 #endif
-#ifdef DSPI_BT_AAC
+#if defined(DSPI_BT_APTX)
+#define DISCOVER_LEN 8u   // the AAC and aptX HD endpoints follow SEID 1
+#elif defined(DSPI_BT_AAC)
 #define DISCOVER_LEN 6u   // the AAC endpoint follows SEID 1
 #else
 #define DISCOVER_LEN 4u
@@ -1004,8 +1008,176 @@ static void release_med(uint16_t med) {
     CHECK(host_pdu() && g_pdu[0] == 0x07 && !g_h.av.media, "AAC: media channel released");
 }
 
+#ifdef DSPI_BT_APTX
+// ---- aptX HD sink (DSPI_BT_APTX): the vendor endpoint and its packets (AOSP's layout) ----
+static uint32_t g_ax_bytes, g_ax_pkts, g_ax_lost, g_ax_unsure, g_ax_hash = 2166136261u, g_ax_want = 2166136261u;
+static void t_media_aptx(void *ctx, const uint8_t *d, uint16_t n, uint16_t lost) {
+    (void)ctx;
+    if (!d) {
+        g_ax_lost += lost & ~BT_LOST_UNSURE;
+        g_ax_unsure += (lost & BT_LOST_UNSURE) != 0;
+        return;
+    }
+    g_ax_pkts++;
+    g_ax_bytes += n;
+    for (uint16_t i = 0; i < n; i++) g_ax_hash = (g_ax_hash ^ d[i]) * 16777619u;
+}
+
+static uint8_t av_cfg_aptx(uint16_t sig, uint8_t losc, uint32_t vendor, uint16_t codec, uint8_t cfg, bool dr) {
+    uint8_t c[19] = { 3 << 2, 1 << 2, 0x01, 0, 0x07, losc, 0x00, 0xFF, (uint8_t)vendor, (uint8_t)(vendor >> 8),
+                      (uint8_t)(vendor >> 16), (uint8_t)(vendor >> 24), (uint8_t)codec, (uint8_t)(codec >> 8), cfg, 0, 0, 0, 0 };
+    uint8_t m[21];
+    memcpy(m, c, 19);
+    m[19] = 0x08;   // delay reporting
+    m[20] = 0;
+    return dr ? av(sig, 0x03, m, 21) : av(sig, 0x03, c, (uint16_t)(6u + losc));
+}
+
+// One packet: the RTP header and blocks whole blocks of 6 B, time 4 samples a block; drop loses it.
+static void aptx_pkt(uint16_t med, unsigned blocks, int k, bool drop, bool r48) {
+    uint8_t p[12 + 6 * 120];
+    p[0] = 0x80;
+    p[1] = 96;
+    p[2] = (uint8_t)(g_seq >> 8); p[3] = (uint8_t)g_seq;
+    p[4] = (uint8_t)(g_ts >> 24); p[5] = (uint8_t)(g_ts >> 16); p[6] = (uint8_t)(g_ts >> 8); p[7] = (uint8_t)g_ts;
+    memset(p + 8, 0x5A, 4);
+    for (unsigned i = 0; i < 6u * blocks; i++) p[12 + i] = (uint8_t)(k * 31 + i * 3);
+    if (!drop) {
+        for (unsigned i = 0; i < 6u * blocks; i++) g_ax_want = (g_ax_want ^ p[12 + i]) * 16777619u;
+        phone_pdu(med, p, (uint16_t)(12u + 6u * blocks), 895);
+    }
+    g_seq++;
+    g_ts += 4u * blocks;
+    g_now += blocks * 4u * 1000000u / (r48 ? 48000u : 44100u);
+}
+
+static void bt_aptx_tests(uint16_t sig) {
+    const uint8_t s1[1] = { 1 << 2 }, s3[1] = { 3 << 2 };
+    static const uint8_t caps[17] = { 0x01, 0, 0x07, 13, 0x00, 0xFF, 0xD7, 0, 0, 0, 0x24, 0x00, 0x32, 0, 0, 0, 0 };
+    BtMediaStats *m = &g_h.ms;
+    uint16_t (*dg)(void *) = g_h.ops.delay_get;
+    g_h.ops.media_aptx = t_media_aptx;
+    g_h.ops.delay_get = t_delay;
+    CHECK(g_h.av.state == BT_AV_IDLE, "aptX HD: idle after the AAC stream");
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 8 && g_pdu[2] == (1 << 2) && g_pdu[4] == (2 << 2) && g_pdu[6] == (3 << 2) &&
+          g_pdu[7] == 0x08, "aptX HD: discover lists SEIDs 1, 2 and 3 as free audio sinks");
+    CHECK(av(sig, 0x02, s3, 1) == 2 && g_pdu_n == 19 && !memcmp(g_pdu + 2, caps, 17),
+          "aptX HD: SEID 3 offers vendor 0x000000D7 codec 0x0024, 44.1/48 kHz stereo, reserved bytes zero (AOSP layout)");
+    CHECK(av(sig, 0x0C, s3, 1) == 2 && g_pdu_n == 21 && !memcmp(g_pdu + 2, caps, 17) && g_pdu[19] == 0x08,
+          "aptX HD: Get All Capabilities adds delay reporting");
+
+    g_h.ops.aptx_off = true;
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 6 && g_pdu[4] == (2 << 2), "aptX HD off: discover lists SEIDs 1 and 2");
+    CHECK(av(sig, 0x02, s3, 1) == 3 && g_pdu[2] == 0x12, "aptX HD off: SEID 3 capabilities refused (bad SEID)");
+    CHECK(av_cfg_aptx(sig, 13, 0xD7, 0x24, 0x22, false) == 3 && g_pdu[3] == 0x12 && g_h.av.state == BT_AV_IDLE,
+          "aptX HD off: configuration of SEID 3 refused (bad SEID)");
+    g_h.ops.aac_off = true;
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 4, "both off: discover lists SEID 1 only");
+    g_h.ops.aac_off = false;
+    g_h.ops.aptx_off = false;
+
+    static const struct { uint8_t losc; uint32_t vendor; uint16_t codec; uint8_t cfg; const char *what; } bad[] = {
+        { 13, 0xD7, 0x24, 0x32, "two rates" },   { 13, 0xD7, 0x24, 0x02, "no rate" },  { 13, 0xD7, 0x24, 0x21, "mono" },
+        { 13, 0xD7, 0x24, 0x20, "no channel mode" }, { 13, 0xD7, 0x24, 0x42, "32 kHz" }, { 13, 0xD7, 0x24, 0x23, "mono and stereo" },
+        { 13, 0x4F, 0x01, 0x22, "aptX (not HD)" }, { 9, 0x4F, 0x01, 0x22, "aptX (not HD), its 7-byte element" },
+        { 13, 0xD7, 0x01, 0x22, "codec 1 of vendor 0xD7" }, { 13, 0x12D, 0x24, 0x22, "codec 0x24 of another vendor" },
+        { 9, 0xD7, 0x24, 0x22, "aptX HD without the reserved bytes" },
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(av_cfg_aptx(sig, bad[i].losc, bad[i].vendor, bad[i].codec, bad[i].cfg, false) == 3 && g_pdu[3] == 0x29 &&
+              g_h.av.state == BT_AV_IDLE, "aptX HD: %s rejected (unsupported configuration)", bad[i].what);
+    uint8_t sbc_on3[12] = { 3 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53 };
+    CHECK(av(sig, 0x03, sbc_on3, 12) == 3 && g_h.av.state == BT_AV_IDLE, "aptX HD: SBC on SEID 3 rejected");
+
+    CHECK(av_cfg_aptx(sig, 13, 0xD7, 0x24, 0x12, true) == 2 && g_h.av.codec == BT_CODEC_APTX_HD && g_h.av.aptx == 0x12 &&
+          (g_h.av.dr & BT_DR_ON) && g_h.av.sbc[0] == 0, "aptX HD: 48 kHz stereo with delay reporting accepted");
+    g_delay_calls = 0;
+    bt_av_kick(&g_h, g_now);
+    CHECK(host_pdu() && g_pdu[1] == 0x0D && g_pdu[2] == (1 << 2) && g_pdu[3] == g_delay >> 8 && g_pdu[4] == (g_delay & 0xFF),
+          "aptX HD: the first delay report goes to the phone's endpoint");
+    uint8_t dra[2] = { (uint8_t)(g_pdu[0] & 0xF0u) | 2u, 0x0D };
+    phone_pdu(sig, dra, 2, 1021);
+    CHECK(av(sig, 0x01, NULL, 0) == 2 && g_pdu_n == 8 && (g_pdu[2] & 2) && (g_pdu[4] & 2) && (g_pdu[6] & 2),
+          "aptX HD: one configured endpoint puts all three in use");
+    uint8_t sbc_cfg[12] = { 1 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0, 0, 0x21, 0x15, 2, 53 };
+    CHECK(av(sig, 0x03, sbc_cfg, 12) == 3 && g_pdu[3] == 0x13, "aptX HD: SEID 1 then refused, in use");
+    CHECK(av_cfg_aptx(sig, 13, 0xD7, 0x24, 0x22, false) == 3 && g_pdu[3] == 0x13, "aptX HD: SEID 3 again refused, in use");
+    CHECK(av(sig, 0x02, s3, 1) == 2 && g_pdu_n == 19, "aptX HD: capabilities answered while configured");
+    CHECK(av(sig, 0x04, s3, 1) == 2 && g_pdu_n == 21 && !memcmp(g_pdu + 2, caps, 12) && g_pdu[14] == 0x12 && g_pdu[19] == 0x08,
+          "aptX HD: get configuration answers the element with the configured rate, and delay reporting");
+    CHECK(av(sig, 0x0A, s3, 1) == 2 && g_h.av.state == BT_AV_IDLE, "aptX HD: abort");
+    CHECK(av_cfg_aptx(sig, 13, 0xD7, 0x24, 0x22, false) == 2 && g_h.av.aptx == 0x22, "aptX HD: 44.1 kHz configured");
+    uint8_t rc[2 + 15] = { 3 << 2, 0x07, 13, 0x00, 0xFF, 0xD7, 0, 0, 0, 0x24, 0x00, 0x12, 0, 0, 0, 0 };
+    CHECK(av(sig, 0x05, rc, 16) == 3 && g_pdu[2] == 0x07 && g_pdu[3] == 0x29 && g_h.av.aptx == 0x22,
+          "aptX HD: reconfigure refused as for every endpoint, the configuration kept");
+    CHECK(av(sig, 0x06, s3, 1) == 2 && g_h.av.state == BT_AV_OPEN, "aptX HD: open");
+    uint16_t med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, s3, 1) == 2 && g_h.av.state == BT_AV_STREAMING, "aptX HD: streaming");
+    memset(m, 0, sizeof *m);
+    int sbc0 = g_media_pkts;
+    g_ax_bytes = g_ax_pkts = g_ax_lost = g_ax_unsure = 0;
+    g_ax_hash = g_ax_want = 2166136261u;
+    // AOSP's 44.1 kHz pattern: 108 blocks, then 99 with three of 102 in each 80.
+    for (int k = 0; k < 160; k++) aptx_pkt(med, !(k % 80) ? 108u : k % 20 ? 99u : 102u, k, false, false);
+    CHECK(g_ax_pkts == 160 && g_ax_hash == g_ax_want && m->frames == 2u * (108u + 3u * 102u + 76u * 99u) && !g_ax_lost,
+          "aptX HD: 160 packets handed on intact, blocks counted (%u)", m->frames);
+    CHECK(g_media_pkts == sbc0, "aptX HD: nothing reaches the SBC path");
+    // A lost packet: its blocks reported, from RTP time over the learned step, before the next packet.
+    uint32_t lost0 = g_ax_lost;
+    aptx_pkt(med, 99, 500, false, false);
+    aptx_pkt(med, 99, 501, true, false);
+    aptx_pkt(med, 99, 502, false, false);
+    CHECK(g_ax_lost == lost0 + 99 && !g_ax_unsure && m->lost == g_ax_lost, "aptX HD: one lost packet: 99 blocks reported (%u)",
+          g_ax_lost - lost0);
+    aptx_pkt(med, 99, 503, true, false);
+    aptx_pkt(med, 102, 504, true, false);
+    aptx_pkt(med, 99, 505, false, false);
+    CHECK(g_ax_lost == lost0 + 99 + 201 && !g_ax_unsure, "aptX HD: two lost of mixed sizes: 201 blocks from RTP time (%u)",
+          g_ax_lost - lost0 - 99);
+    // Not whole blocks: refused, counted, its time reported with the next packet's loss count.
+    uint32_t fe0 = m->frame_errs, p0 = g_ax_pkts;
+    uint8_t odd[12 + 7] = { 0x80, 96 };
+    odd[2] = (uint8_t)(g_seq >> 8); odd[3] = (uint8_t)g_seq;
+    odd[4] = (uint8_t)(g_ts >> 24); odd[5] = (uint8_t)(g_ts >> 16); odd[6] = (uint8_t)(g_ts >> 8); odd[7] = (uint8_t)g_ts;
+    phone_pdu(med, odd, sizeof odd, 895);
+    g_seq++;
+    g_ts += 4u * 99u;
+    aptx_pkt(med, 99, 506, false, false);
+    CHECK(m->frame_errs == fe0 + 1 && g_ax_pkts == p0 + 1 && g_ax_lost == lost0 + 300 + 99,
+          "aptX HD: a 7-byte payload refused and its time counted as lost (%u)", g_ax_lost - lost0 - 300);
+
+    // aptX HD to SBC and back: each stream takes its own path.
+    CHECK(av(sig, 0x09, s3, 1) == 2 && av(sig, 0x08, s3, 1) == 2 && g_h.av.state == BT_AV_IDLE, "aptX HD: suspend and close");
+    release_med(med);
+    CHECK(av(sig, 0x03, sbc_cfg, 12) == 2 && g_h.av.codec == BT_CODEC_SBC && av(sig, 0x06, s1, 1) == 2, "aptX HD to SBC: open");
+    med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, s1, 1) == 2, "aptX HD to SBC: start");
+    p0 = g_ax_pkts;
+    for (int i = 0; i < 5; i++) {
+        g_now += 20317u;
+        media_packet(med, 7, 679);
+    }
+    CHECK(g_media_pkts == sbc0 + 5 && g_ax_pkts == p0, "aptX HD to SBC: SBC packets to the SBC path only");
+    CHECK(av(sig, 0x09, s1, 1) == 2 && av(sig, 0x08, s1, 1) == 2, "SBC: suspend and close");
+    release_med(med);
+    CHECK(av_cfg_aptx(sig, 13, 0xD7, 0x24, 0x12, false) == 2 && av(sig, 0x06, s3, 1) == 2, "SBC to aptX HD: open");
+    med = open_chan(BT_PSM_AVDTP, 0x0081, 895);
+    CHECK(av(sig, 0x07, s3, 1) == 2, "SBC to aptX HD: start");
+    for (int k = 0; k < 5; k++) aptx_pkt(med, 108, 600 + k, false, true);
+    CHECK(g_ax_pkts == p0 + 5 && g_ax_hash == g_ax_want && g_media_pkts == sbc0 + 5, "SBC to aptX HD: aptX packets only");
+    CHECK(av(sig, 0x09, s3, 1) == 2 && av(sig, 0x08, s3, 1) == 2, "aptX HD: suspend and close");
+    release_med(med);
+    CHECK(av(sig, 0x0A, s3, 1) == 2, "aptX HD: abort accepted");
+    g_h.ops.media_aptx = NULL;
+    g_h.ops.delay_get = dg;
+}
+#endif
+
 static void bt_aac_tests(uint16_t sig) {
     const uint8_t s1[1] = { 1 << 2 }, s2[1] = { 2 << 2 };
+#ifdef DSPI_BT_APTX
+    g_h.ops.aptx_off = true;   // the AAC cases as the AAC build runs them; bt_aptx_tests() follows
+#endif
     static const uint8_t caps[12] = { 0x01, 0, 0x07, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00 };
     BtMediaStats *m = &g_h.ms;
     g_h.ops.media_aac = t_media_aac;
@@ -1240,6 +1412,10 @@ static void bt_aac_tests(uint16_t sig) {
     release_med(med);
     CHECK(av(sig, 0x0A, s2, 1) == 2, "AAC: abort accepted");
     g_h.ops.media_aac = NULL;
+#ifdef DSPI_BT_APTX
+    g_h.ops.aptx_off = false;
+    bt_aptx_tests(sig);
+#endif
 }
 
 #endif
@@ -1717,6 +1893,9 @@ static uint16_t rc_to_discover(unsigned bond) {
 static const uint8_t k_aac_caps[12] = { 0x01, 0, 0x07, 8, 0x00, 0x02, 0xC0, 0x01, 0x8C, 0x83, 0xE8, 0x00 };
 static void rc_aac_tests(const BtHostOps *ops0) {
     BtHostOps ops = *ops0;
+#ifdef DSPI_BT_APTX
+    ops.aptx_off = true;   // the AAC build's cases; rc_aptx_tests() covers the aptX HD pass
+#endif
     static const uint8_t seps[4] = { 3 << 2, 0x00, 5 << 2, 0x00 };   // 3 an SBC source, 5 an AAC one
     static const uint8_t want_aac[14] = { 5 << 2, 2 << 2, 0x01, 0, 0x07, 8, 0x00, 0x02, 0x80, 0x01, 0x04, 0x83, 0xE8, 0x00 };
     static const uint8_t want_sbc[12] = { 3 << 2, 1 << 2, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53 };
@@ -1776,6 +1955,60 @@ static void rc_aac_tests(const BtHostOps *ops0) {
     EXPECT_AV(BT_INI_SETCONF, 0x03);
     CHECK(g_pdu[2] == 6 << 2 && g_pdu[3] == 1 << 2 && g_h.av.codec == BT_CODEC_SBC, "AAC refused first: SBC on SEID 6");
     disconnect();
+}
+#endif
+
+#ifdef DSPI_BT_APTX
+// Initiator with aptX HD: one Capabilities round over every source, then aptX HD, else the AAC source seen, else SBC.
+static void rc_aptx_tests(const BtHostOps *ops0) {
+    BtHostOps ops = *ops0;
+    static const uint8_t seps[6] = { 3 << 2, 0x00, 5 << 2, 0x00, 7 << 2, 0x00 };   // SBC, AAC, aptX HD sources
+    static const uint8_t k_ax[17] = { 0x01, 0, 0x07, 13, 0x00, 0xFF, 0xD7, 0, 0, 0, 0x24, 0x00, 0x32, 0, 0, 0, 0 };
+    static const uint8_t want_ax[19] = { 7 << 2, 3 << 2, 0x01, 0, 0x07, 13, 0x00, 0xFF, 0xD7, 0, 0, 0, 0x24, 0x00, 0x22, 0, 0, 0, 0 };
+    static const uint8_t want_aac[6] = { 5 << 2, 2 << 2, 0x01, 0, 0x07, 8 };
+    static const uint8_t want_sbc[4] = { 3 << 2, 1 << 2, 0x01, 0 };
+    // 0 aptX HD taken, 1 aptX HD refused (AAC taken), 2 aptX HD off, 3 both off, 4 aptX HD refused with AAC off.
+    for (int c = 0; c < 5; c++) {
+        ops.aptx_off = c == 2 || c == 3;
+        ops.aac_off = c == 3 || c == 4;
+        rc_ready(&ops);
+        uint16_t sig = rc_to_discover(0);
+        phone_av_rsp(sig, BT_INI_DISCOVER, 0x01, 2, seps, 6);
+        if (!ops.aptx_off) {
+            static const uint8_t *answer[3] = { k_phone_sbc, k_aac_caps, k_ax };
+            static const uint16_t len[3] = { 10, 12, 17 };
+            for (int s = 0; s < 3; s++) {
+                EXPECT_AV(BT_INI_CAPS, 0x02);
+                CHECK(g_pdu[2] == (3 + 2 * s) << 2, "aptX initiator %d: SEID %d asked in the first round", c, 3 + 2 * s);
+                phone_av_rsp(sig, BT_INI_CAPS, 0x02, 2, answer[s], len[s]);
+            }
+            EXPECT_AV(BT_INI_SETCONF, 0x03);
+            CHECK(g_pdu_n == 2u + 19u && !memcmp(g_pdu + 2, want_ax, 19) && g_h.av.codec == BT_CODEC_APTX_HD,
+                  "aptX initiator %d: Set Configuration aptX HD 44.1 kHz stereo on SEID 7", c);
+            if (c == 0) {
+                phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 2, NULL, 0);
+                EXPECT_AV(BT_INI_OPEN, 0x06);
+                CHECK(g_pdu[2] == 7 << 2 && g_h.av.codec == BT_CODEC_APTX_HD && g_h.av.aptx == 0x22, "aptX initiator: open SEID 7");
+                disconnect();
+                continue;
+            }
+            uint8_t er[2] = { 0x07, 0x29 };
+            phone_av_rsp(sig, BT_INI_SETCONF, 0x03, 3, er, 2);
+            EXPECT_AV(BT_INI_SETCONF, 0x03);
+            if (c == 1) {
+                CHECK(!memcmp(g_pdu + 2, want_aac, 6) && g_h.av.codec == BT_CODEC_AAC,
+                      "aptX initiator 1: refused, the AAC source seen in the same round configured, no new Discover");
+            } else {
+                CHECK(!memcmp(g_pdu + 2, want_sbc, 4) && g_h.av.codec == BT_CODEC_SBC,
+                      "aptX initiator 4: refused with AAC off, the SBC source seen configured");
+            }
+            disconnect();
+            continue;
+        }
+        EXPECT_AV(BT_INI_CAPS, 0x02);   // aptX HD off: exactly the AAC build's initiator
+        CHECK(g_pdu[2] == 3 << 2, "aptX initiator %d: setting off, SEID 3 asked first as without aptX", c);
+        disconnect();
+    }
 }
 #endif
 
@@ -2166,6 +2399,9 @@ static void reconnect_tests(void) {
 
 #ifdef DSPI_BT_AAC
     rc_aac_tests(&ops);
+#endif
+#ifdef DSPI_BT_APTX
+    rc_aptx_tests(&ops);
 #endif
     // 10. Back-pressure: a full command queue holds the next page until it drains.
     rc_ready(&ops);

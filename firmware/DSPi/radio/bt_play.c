@@ -19,6 +19,53 @@
 
 static uint32_t ms_to_smp(const BtPlay *p, uint32_t ms) { return (uint32_t)((uint64_t)ms * p->rate / 1000u); }
 
+#ifdef DSPI_BT_APTX
+#define NOT_APTX(p) (!(p)->apt)
+#define APT_FRESH(p) ((p)->apt->fresh = true, (p)->apt->bi = (p)->apt->sil = 0)   // the oldest record goes too
+#define APT_PART(p) ((p)->apt && (p)->apt->bi ? BT_PLAY_APTX_SPF : 0u)   // stage past swr a part-done record needs
+// Stage sample i scaled by g / d, or zeroed, at either width: an aptX HD stage holds 24-bit samples.
+static void stg_scale(BtPlay *p, uint16_t i, int32_t g, int32_t d) {
+    if (p->apt) {
+        int32_t *s = BT_STG32(p, i);
+        s[0] = s[0] * g / d;
+        s[1] = s[1] * g / d;
+        return;
+    }
+    int16_t *s = BT_STG(p, i);
+    s[0] = (int16_t)(s[0] * g / d);
+    s[1] = (int16_t)(s[1] * g / d);
+}
+static void stg_zero(BtPlay *p, uint16_t i) {
+    if (p->apt) {
+        int32_t *s = BT_STG32(p, i);
+        s[0] = s[1] = 0;
+        return;
+    }
+    int16_t *s = BT_STG(p, i);
+    s[0] = s[1] = 0;
+}
+#define STG_SCALE(p, i, g, d) stg_scale(p, i, g, d)
+// aptX records are 24 samples: two of them would cut on every early packet, so it gets SBC's room in time.
+#define TOP_ROOM_SMP(p) ((p)->apt ? BT_PLAY_APTX_ROOM : BT_PLAY_TOP_ROOM * (p)->spf)
+#define STG_ZERO(p, i) stg_zero(p, i)
+#else
+#define NOT_APTX(p) true
+#define APT_PART(p) 0u
+#define APT_FRESH(p) ((void)0)
+#define TOP_ROOM_SMP(p) (BT_PLAY_TOP_ROOM * (p)->spf)
+#define STG_SCALE(p, i, g, d)                     \
+    do {                                          \
+        int16_t *s_ = BT_STG(p, i);               \
+        s_[0] = (int16_t)(s_[0] * (g) / (d));     \
+        s_[1] = (int16_t)(s_[1] * (g) / (d));     \
+    } while (0)
+#define STG_ZERO(p, i)                            \
+    do {                                          \
+        int16_t *s_ = BT_STG(p, i);               \
+        s_[0] = s_[1] = 0;                        \
+    } while (0)
+#endif
+
 #ifdef DSPI_RADIO_BENCH
 BtHeadroom bt_headroom;
 #define HR(...) __VA_ARGS__
@@ -118,7 +165,12 @@ bool bt_play_init(BtPlay *p, uint8_t *ring, uint32_t len) {
 static void aac_ring_gone(BtPlay *p);
 static void aac_frame_drop(BtPlay *p);
 
-static void ring_clear(BtPlay *p) {
+#ifdef DSPI_BT_APTX   // aptX's callers would otherwise pull it out of the RAM decode step
+#define CLEAR_INLINE inline __attribute__((always_inline))
+#else
+#define CLEAR_INLINE
+#endif
+static CLEAR_INLINE void ring_clear(BtPlay *p) {
     if (p->frames) PCM_LOST(p);
     p->head = p->tail = p->used = p->frames = 0;
     if (p->aac) aac_ring_gone(p);
@@ -133,9 +185,11 @@ static void stage_clear(BtPlay *p) {
     p->fade_pos = 0;
     if (p->aac) {
         aac_frame_drop(p);
-    } else {
+    } else if (NOT_APTX(p)) {
         p->cur_busy = false;
         sbc_dec_reset(&p->dec);
+    } else {
+        APT_FRESH(p);   // every caller drops or restarts what is queued: the next record is no sequel
     }
 }
 #else
@@ -264,6 +318,9 @@ static RING_INLINE void ring_pop(BtPlay *p, uint16_t n) {
 // AAC: a frame still in its steps is the oldest audio, and its record cannot leave from under the decoder.
 static void drop_oldest(BtPlay *p) {
     PCM_LOST(p);
+#ifdef DSPI_BT_APTX
+    if (p->apt) APT_FRESH(p);
+#endif
 #ifdef DSPI_BT_AAC
     if (p->aac && p->aac->phase == BT_AAC_PH_STEP) {
         aac_frame_drop(p);
@@ -349,12 +406,7 @@ static RADIO_COLD void do_cut(BtPlay *p) {
     HR(uint32_t hr_q = queued_smp(p);)
     uint16_t m = bt_play_stage_count(p);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
-    for (uint16_t i = 0; i < m; i++) {
-        int16_t *s = BT_STG(p, p->srd + i);
-        int32_t g = (int32_t)(m - i - 1u);
-        s[0] = (int16_t)(s[0] * g / (int32_t)m);
-        s[1] = (int16_t)(s[1] * g / (int32_t)m);
-    }
+    for (uint16_t i = 0; i < m; i++) STG_SCALE(p, p->srd + i, (int32_t)(m - i - 1u), (int32_t)m);
     p->swr = (uint16_t)(p->srd + m);
     // Pulls leave srd anywhere. Silence after the faded tail puts swr back on a block boundary, or
     // every later block takes the slow flash path (decode_block_fast() needs whole blocks).
@@ -365,17 +417,20 @@ static RADIO_COLD void do_cut(BtPlay *p) {
 #ifdef DSPI_BT_AAC
     p->skip = 0;
     if (p->aac) aac_frame_drop(p);
-    else {
+    else if (NOT_APTX(p)) {
         p->cur_busy = false;
         sbc_dec_reset(&p->dec);
     }
     // AAC drops whole frames down to within one of top, then decodes and discards the rest.
     uint32_t keep = p->aac ? p->top + p->spf - 1u : p->top;
+#ifdef DSPI_BT_APTX
+    if (p->apt) keep = UINT32_MAX;   // a dropped record restarts the ADPCM state: aptX decodes and discards it all
+#endif
     while (p->frames && bt_play_fill_samples(p) > keep) {
         drop_oldest(p);
         p->st.trimmed++;
     }
-    if (p->aac && bt_play_fill_samples(p) > p->top) p->skip = bt_play_fill_samples(p) - p->top;
+    if ((p->aac || !NOT_APTX(p)) && bt_play_fill_samples(p) > p->top) p->skip = bt_play_fill_samples(p) - p->top;
 #else
     p->cur_busy = false;
     p->skip = 0;
@@ -464,7 +519,7 @@ void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint3
 static void pushed(BtPlay *p) {
     pay_debt(p);
     uint32_t fill = bt_play_fill_samples(p);
-    if (p->state == BT_PLAY_RUN && fill > p->top + BT_PLAY_TOP_ROOM * p->spf) p->cut = true;
+    if (p->state == BT_PLAY_RUN && fill > p->top + TOP_ROOM_SMP(p)) p->cut = true;
     if (p->state == BT_PLAY_FILL && p->frames > 1u && fill - p->spf >= p->top) {   // keep the newest top's worth
         stage_clear(p);
         fill = bt_play_fill_samples(p);
@@ -488,11 +543,7 @@ static void pushed(BtPlay *p) {
 static void stage_fade_in(BtPlay *p, uint16_t k) {
     uint16_t m = (uint16_t)(bt_play_stage_count(p) - k);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
-    for (uint16_t i = 0; i < m; i++) {
-        int16_t *s = BT_STG(p, p->srd + k + i);
-        s[0] = (int16_t)(s[0] * (int32_t)(i + 1u) / (int32_t)BT_PLAY_FADE);
-        s[1] = (int16_t)(s[1] * (int32_t)(i + 1u) / (int32_t)BT_PLAY_FADE);
-    }
+    for (uint16_t i = 0; i < m; i++) STG_SCALE(p, p->srd + k + i, (int32_t)(i + 1u), (int32_t)BT_PLAY_FADE);
     p->fade_pos = m;
     p->fade_in = (uint16_t)(BT_PLAY_FADE - m);
 }
@@ -510,12 +561,9 @@ void bt_play_pause(BtPlay *p, int32_t d) {
     if (p->state == BT_PLAY_UNDER) {   // already owing: the pause is more of the same time
         p->debt += d;
         pay_debt(p);
-    } else if (d < 0 && (uint32_t)-d <= BT_STG_N(p) - st) {   // silence ahead of the stage
+    } else if (d < 0 && (uint32_t)-d + APT_PART(p) <= BT_STG_N(p) - st) {   // silence ahead of the stage
         p->srd = (uint16_t)(p->srd + (uint16_t)d);
-        for (uint16_t i = 0; i < (uint16_t)-d; i++) {
-            int16_t *s = BT_STG(p, p->srd + i);
-            s[0] = s[1] = 0;
-        }
+        for (uint16_t i = 0; i < (uint16_t)-d; i++) STG_ZERO(p, p->srd + i);
         stage_fade_in(p, (uint16_t)-d);
     } else if (d < 0) {   // more silence than the stage has room for: owed, as after an underrun
         stage_clear(p);
@@ -589,12 +637,7 @@ static RADIO_COLD void try_resume(BtPlay *p) {
 static void fade_tail(BtPlay *p) {
     uint16_t m = bt_play_stage_count(p);
     if (m > BT_PLAY_FADE) m = BT_PLAY_FADE;
-    for (uint16_t i = 0; i < m; i++) {
-        int16_t *s = BT_STG(p, p->swr - m + i);
-        int32_t g = (int32_t)(m - i - 1u);
-        s[0] = (int16_t)(s[0] * g / (int32_t)m);
-        s[1] = (int16_t)(s[1] * g / (int32_t)m);
-    }
+    for (uint16_t i = 0; i < m; i++) STG_SCALE(p, p->swr - m + i, (int32_t)(m - i - 1u), (int32_t)m);
 }
 
 // SBC: a lost frame's record begins as a frame with no data (sbc_conceal()), so the decoder refuses each
@@ -709,6 +752,9 @@ void bt_aac_setup(BtAac *a, AacDec *d, int16_t (*stg)[2], AacTables *dst, const 
 
 void bt_play_codec(BtPlay *p, BtAac *a, uint8_t *ring, uint32_t len) {
     p->aac = a;
+#ifdef DSPI_BT_APTX
+    p->apt = NULL;
+#endif
     p->ring = ring;
     p->cap = (uint16_t)(len > 0xFFF0u ? 0xFFF0u : len);
     p->head = p->tail = p->used = p->frames = 0;
@@ -1032,6 +1078,427 @@ RADIO_COLD void bt_play_lost(BtPlay *p, uint16_t v) {
     pushed(p);
 }
 
+#ifdef DSPI_BT_APTX
+// ---- aptX HD: six-block records, one decoded a step (current_architecture.md "Bluetooth aptX HD stream") ----
+
+#define APT_GAP 0x40u   // record flag beside the lost-block mask (bits 0 to 5)
+#define APT_RAMP_G0 1073742u      // -60 dB in Q30
+#define APT_RAMP_K  1074514721u   // 2^30 x 10^(3 / BT_PLAY_APTX_RAMP): -60 dB to 0 dB over the ramp
+_Static_assert(BT_PLAY_APTX_RAMP == 9600u, "APT_RAMP_K is computed for this ramp length");
+
+// The hot pull and step (bt_aptx_m33.S) run from a copy on Cortex-M33 builds; other builds keep the C.
+#if defined(__ARM_ARCH_8M_MAIN__) && defined(__ARM_FP) && !defined(BT_APTX_C_ONLY)
+#define APT_HOT 1
+extern const uint8_t bt_aptx_m33[], bt_aptx_m33_pull[], bt_aptx_m33_step[], bt_aptx_m33_end[];
+_Static_assert(offsetof(BtPlay, state) == 0 && offsetof(BtPlay, cut) == 2 && offsetof(BtPlay, spf) == 8 &&
+               offsetof(BtPlay, ring) == 28 && offsetof(BtPlay, cap) == 32 && offsetof(BtPlay, head) == 34 &&
+               offsetof(BtPlay, used) == 38 && offsetof(BtPlay, frames) == 40 && offsetof(BtPlay, cur_busy) == 42 &&
+               offsetof(BtPlay, srd) == 44 && offsetof(BtPlay, swr) == 46 && offsetof(BtPlay, skip) == 52 &&
+               offsetof(BtPlay, fade_in) == 56 && offsetof(BtPlay, st.played) == 92 &&
+               offsetof(BtPlay, st.fill_min) == 124 && offsetof(BtPlay, smask) == 140 && offsetof(BtPlay, apt) == 148 &&
+               offsetof(BtAptx, dec) == 0 && offsetof(BtAptx, stg) == 4 && offsetof(BtAptx, slow) == 48 &&
+               offsetof(BtAptx, pull_slow) == 52 && offsetof(BtAptx, dl) == 56 && offsetof(BtAptx, dr) == 60 &&
+               offsetof(BtAptx, g) == 64 && offsetof(BtAptx, fresh) == 68 && offsetof(BtAptx, hunt) == 69 &&
+               offsetof(BtAptx, kept) == 70 && offsetof(BtAptx, hn) == 71 && offsetof(BtAptx, mute) == 72 &&
+               offsetof(BtAptx, ramp) == 74 && offsetof(AptxDec, kern) == 3296 && BT_PLAY_RUN == 2 &&
+               BT_PLAY_APTX_HOLD == 64u && BT_PLAY_FADE == 64u && BT_PLAY_APTX_REC == 37u && BT_PLAY_APTX_BLOCKS == 6u,
+               "bt_aptx_m33.S layout");
+#else
+#define APT_HOT 0
+#endif
+
+uint16_t bt_aptx_hot_size(uint16_t *pull_off, uint16_t *step_off) {
+#if APT_HOT
+    *pull_off = (uint16_t)(bt_aptx_m33_pull - bt_aptx_m33);
+    *step_off = (uint16_t)(bt_aptx_m33_step - bt_aptx_m33);
+    return (uint16_t)(bt_aptx_m33_end - bt_aptx_m33);
+#else
+    *pull_off = *step_off = 0;
+    return 0;
+#endif
+}
+
+const void *bt_aptx_hot_src(void) {
+#if APT_HOT
+    return bt_aptx_m33;
+#else
+    return NULL;
+#endif
+}
+
+static bool apt_step_entry(void *p);
+static bool apt_step_k(void *p, int32_t k);
+
+void bt_aptx_pull_to(BtAptx *a, int32_t (*pull)(void *p, uint32_t n, int32_t pk, uint32_t t0), float *dl, float *dr,
+                     const volatile float *g) {
+    a->pull = a->pull_slow = pull;
+    a->dl = dl;
+    a->dr = dr;
+    a->g = g;
+}
+
+void bt_aptx_setup(BtAptx *a, AptxDec *d, int32_t (*stg)[2], void *code, void *tab, const void *code_src,
+                   const void *tab_src, void *hot, const void *hot_src, uint16_t hot_len) {
+    unsigned nc, nt;
+    memset(a, 0, sizeof *a);
+    a->dec = d;
+    a->stg = stg;
+    aptx_dec_init(d, true);
+    aptx_dec_place_sizes(true, &nc, &nt);
+    a->src[0] = code_src;
+    a->src[1] = tab_src;
+    a->src[2] = hot_src;
+    a->dst[0] = code;
+    a->dst[1] = tab;
+    a->dst[2] = hot;
+    a->len[0] = (uint16_t)nc;
+    a->len[1] = (uint16_t)nt;
+    a->len[2] = hot_src ? hot_len : 0u;
+    a->step = apt_step_entry;
+    a->slow = apt_step_k;
+    a->fresh = true;   // the phone's encoder state is unknown at a start: it converges muted, as after a loss
+}
+
+// One chunk of the kernel, the tables, then the hot code; false once all are in place. Packets and decode
+// steps both run it, so the copy is mostly done while the stream fills.
+static bool apt_copy(BtAptx *a) {
+    uint32_t t = (uint32_t)a->len[0] + a->len[1] + a->len[2];
+    if (a->done >= t) return false;
+    unsigned i = 0;
+    uint32_t off = a->done;
+    while (off >= a->len[i]) off -= a->len[i++];
+    uint32_t k = a->len[i] - off;
+    if (k > BT_PLAY_APTX_CHUNK) k = BT_PLAY_APTX_CHUNK;
+    memcpy(a->dst[i] + off, a->src[i] + off, k);
+    a->done = (uint16_t)(a->done + k);
+    if (a->done == t) {
+        aptx_dec_place_use(a->dec, a->dst[0], a->dst[1]);   // its barrier covers the hot code too
+        if (a->len[2]) {   // the pull only once its flash fallback and destination are known
+            uint16_t po, so;
+            bt_aptx_hot_size(&po, &so);
+            if (a->pull_slow) a->pull = (int32_t (*)(void *, uint32_t, int32_t, uint32_t))((uintptr_t)a->dst[2] + po + 1u);
+            a->step = (bool (*)(void *))((uintptr_t)a->dst[2] + so + 1u);
+        }
+    }
+    return true;
+}
+
+void bt_play_codec_aptx(BtPlay *p, BtAptx *a, uint8_t *ring, uint32_t len) {
+    bt_play_codec(p, NULL, ring, len);
+    p->apt = a;
+    p->sp = NULL;
+    p->smask = BT_PLAY_APTX_STG - 1u;
+}
+
+// The gathered record goes in; whole records go for room, oldest first, as bt_play_push() frames do.
+static void apt_put(BtPlay *p) {
+    BtAptx *a = p->apt;
+    a->cn = 0;
+    p->st.pushed++;
+    while (!ring_put(p, a->rec, BT_PLAY_APTX_REC)) {
+        if (!p->frames) return;   // unreachable: the ring holds hundreds
+        if (p->state != BT_PLAY_RUN) stage_clear(p);
+        drop_oldest(p);
+        p->st.overflow++;
+        p->win_bad = true;
+        if (p->state == BT_PLAY_RUN) p->cut = true;
+    }
+}
+
+static void apt_begin(BtAptx *a) {
+    if (a->cn) return;
+    a->rec[0] = a->gap ? APT_GAP : 0u;
+    a->gap = false;
+}
+
+// k blocks lost (v as bt_play_lost()): the record being gathered ends in silence, whole records follow as
+// lost ones, and the next record begins with the rest. A count of 0 is unknown: only the gap is marked.
+static RADIO_COLD void apt_lost(BtPlay *p, uint16_t v) {
+    BtAptx *a = p->apt;
+    uint16_t k = (uint16_t)(v & ~BT_PLAY_LOST_UNSURE);
+    bool unknown = !k;
+    // Only a sure count keeps the decoder: bt_play_lost() adds no records outside RUN and UNDER.
+    a->gap = unknown || (v & BT_PLAY_LOST_UNSURE) || (p->state != BT_PLAY_RUN && p->state != BT_PLAY_UNDER);
+    if (a->cn) {   // unknown: the record ends masked anyway, its length is what is known
+        uint16_t m = k ? k : (uint16_t)(BT_PLAY_APTX_BLOCKS - a->cn);
+        for (; m && a->cn < BT_PLAY_APTX_BLOCKS; m--, k = k ? (uint16_t)(k - 1u) : 0u) a->rec[0] |= (uint8_t)(1u << a->cn++);
+        if (a->cn == BT_PLAY_APTX_BLOCKS) apt_put(p);
+    }
+    uint16_t w = (uint16_t)(k / BT_PLAY_APTX_BLOCKS);
+    if (w || unknown) bt_play_lost(p, (uint16_t)(w | (v & BT_PLAY_LOST_UNSURE)));
+    else if (v & BT_PLAY_LOST_UNSURE) rebase(p);
+    for (k = (uint16_t)(k - w * BT_PLAY_APTX_BLOCKS); k; k--) {
+        apt_begin(a);
+        a->rec[0] |= (uint8_t)(1u << a->cn++);
+    }
+    pushed(p);
+}
+
+void bt_play_push_aptx(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t lost, uint32_t now_us) {
+    (void)now_us;
+    BtAptx *a = p->apt;
+    if (!a) return;
+    if (p->state == BT_PLAY_IDLE || p->ending) {
+        a->cn = 0;
+        a->gap = true;
+        return;
+    }
+    if (!d) {
+        apt_lost(p, lost);
+        return;
+    }
+    apt_copy(a);
+    uint32_t blocks = n / APTX_HD_BLOCK;
+    if (!blocks) return;
+    uint32_t cnt = (blocks + BT_PLAY_APTX_BLOCKS - 1u) / BT_PLAY_APTX_BLOCKS;
+    if (cnt > 255u) cnt = 255u;
+    if (!p->flen || cnt * p->spf > p->pkt) set_levels(p, BT_PLAY_APTX_REC, (uint8_t)cnt);
+    while (blocks) {
+        apt_begin(a);
+        uint32_t k = BT_PLAY_APTX_BLOCKS - a->cn;
+        if (k > blocks) k = blocks;
+        memcpy(a->rec + 1u + a->cn * APTX_HD_BLOCK, d, k * APTX_HD_BLOCK);
+        d += k * APTX_HD_BLOCK;
+        blocks -= k;
+        a->cn = (uint8_t)(a->cn + k);
+        if (a->cn == BT_PLAY_APTX_BLOCKS) apt_put(p);
+    }
+    pushed(p);
+}
+
+// The ramp after a reset (exponential, a fixed Q30 step a pair), then the start fade, on one pair.
+static inline void apt_gain(BtPlay *p, int32_t *l, int32_t *r) {
+    BtAptx *a = p->apt;
+    if (a->ramp) {
+        *l = (int32_t)(((int64_t)*l * a->rg) >> 30);
+        *r = (int32_t)(((int64_t)*r * a->rg) >> 30);
+        a->rg = (uint32_t)(((uint64_t)a->rg * APT_RAMP_K) >> 30);
+        a->ramp--;
+    }
+    if (p->fade_in) {
+        int32_t g = (int32_t)p->fade_pos + 1;
+        *l = *l * g / (int32_t)BT_PLAY_FADE;
+        *r = *r * g / (int32_t)BT_PLAY_FADE;
+        p->fade_pos++;
+        p->fade_in--;
+    }
+}
+
+// A sample pair into the stage; the start fade and the ramp after a reset apply. A skip owed drops the oldest
+// staged pair instead, so swr stays block aligned: a misaligned swr sends every record at the stage wrap to flash.
+static void apt_out(BtPlay *p, int32_t l, int32_t r) {
+    apt_gain(p, &l, &r);
+    int32_t *o = BT_STG32(p, p->swr++);
+    o[0] = l;
+    o[1] = r;
+    if (p->skip) {
+        p->skip--;
+        p->srd++;
+    }
+}
+
+static void apt_silence(BtPlay *p, uint32_t n) {
+    while (n--) apt_out(p, 0, 0);
+}
+
+static void apt_ramp(BtAptx *a) {
+    a->ramp = BT_PLAY_APTX_RAMP;
+    a->rg = APT_RAMP_G0;
+}
+
+// The decoder starts over (a gap, an unsure count, a parity failure): the staged tail fades, the next 16
+// blocks find the sync index, and the output stays muted, then ramps, while the restarted ADPCM converges.
+// Always a decode step of its own: no block is decoded in the step that resets.
+static RADIO_COLD void apt_restart(BtPlay *p) {
+    BtAptx *a = p->apt;
+    if (!a->faded) fade_tail(p);
+    aptx_dec_reset(a->dec);
+    a->fresh = a->faded = false;
+    a->hunt = true;
+    a->hn = 0;
+    a->hbits = 0;
+    a->mute = BT_PLAY_APTX_MUTE;
+    a->ramp = 0;
+    a->kept = false;
+    a->resets += a->resets < 0xFFFFu;
+}
+
+// The silence owed to the record so far goes in, before anything else touches the stage.
+static void apt_flush(BtPlay *p) {
+    BtAptx *a = p->apt;
+    apt_silence(p, (uint32_t)a->sil * APTX_PAIRS);
+    a->sil = 0;
+}
+
+// A block failed parity: the tail before it fades now, it and the left blocks of the record play as
+// silence, and the restart is the next step.
+static RADIO_COLD void apt_fail(BtPlay *p, uint32_t left) {
+    BtAptx *a = p->apt;
+    a->parity++;
+    apt_flush(p);
+    fade_tail(p);
+    apt_silence(p, left * APTX_PAIRS);
+    a->fresh = a->faded = true;
+}
+
+// One block the slow way: the hunt, the mute and the ramp. 1: staged, 0: silence owed (sil), -1: parity failed.
+static RADIO_COLD int apt_block(BtPlay *p, const uint8_t *b) {
+    BtAptx *a = p->apt;
+    int32_t lr[2u * APTX_PAIRS];
+    bool ok = aptx_dec_run(a->dec, b, lr, 1u) == 1u;
+    if (a->hunt) {
+        a->hbits = (uint16_t)(a->hbits >> 1 | (unsigned)(((b[0] ^ b[3]) >> 3) & 1u) << 15);
+        if (a->hn < APTX_HUNT_BLOCKS) a->hn++;
+        for (unsigned r = 0; a->hn == APTX_HUNT_BLOCKS && r < 8u; r++) {
+            if (a->hbits != (uint16_t)(0x0101u << r)) continue;
+            a->dec->sync = (uint8_t)((7u - r) & 7u);   // the marker is index 7; this block was (6 - r)
+            a->hunt = false;
+            a->relocks += a->relocks < 0xFFFFu;
+        }
+    } else if (!ok) {
+        return -1;
+    }
+    if (a->hunt) {   // muted until the index is found, however long that takes
+        a->sil++;
+        return 0;
+    }
+    if (a->mute) {
+        if (!--a->mute) apt_ramp(a);
+        a->sil++;
+        return 0;
+    }
+    if (a->kept) {
+        a->kept = false;
+        apt_ramp(a);
+    }
+    apt_flush(p);
+    for (unsigned i = 0; i < APTX_PAIRS; i++) apt_out(p, lr[2u * i], lr[2u * i + 1u]);
+    return 1;
+}
+
+#define APT_QUIET_BLOCKS 2u   // blocks a step decodes while hunting or muted: the first after a restart runs cold in flash
+
+// A record with anything to handle: lost blocks or the decoder not in its plain run. False: it stopped part-way,
+// with nothing of it staged, before a restart, after APT_QUIET_BLOCKS muted blocks or where the mute ended; bi says where.
+static RADIO_COLD bool apt_record_slow(BtPlay *p, const uint8_t *f, uint16_t n, bool lost) {
+    BtAptx *a = p->apt;
+    uint8_t m = lost || n != BT_PLAY_APTX_REC ? 0x3Fu : f[0];
+    unsigned did = 0;
+    bool staged = false;   // once any of the record is staged it ends in this step: fill counts it whole till then
+    for (unsigned i = a->bi; i < BT_PLAY_APTX_BLOCKS; i++) {
+        if (m & (1u << i)) {   // counted: the state and index carry over the silence (parity checks the count)
+            if (!a->fresh && !a->kept && !a->hunt && !a->mute) {   // muted output has no tail to fade
+                staged = staged || a->sil;
+                apt_flush(p);
+                fade_tail(p);
+            }
+            if (a->fresh || a->hunt) {
+                a->fresh = true;
+            } else {
+                a->kept = !a->mute;
+                a->dec->sync = (uint8_t)((a->dec->sync + 1u) & 7u);
+            }
+            a->lost_blocks++;
+            a->sil++;
+            continue;
+        }
+        if (!staged && (a->fresh || (did >= APT_QUIET_BLOCKS && (a->hunt || a->mute)))) {
+            a->bi = (uint8_t)i;
+            return false;
+        }
+        did++;
+        if (a->fresh) apt_restart(p);   // unreachable: fresh arises mid-record only while hunting, with nothing staged
+        int r = apt_block(p, f + 1u + i * APTX_HD_BLOCK);
+        if (r < 0) {
+            apt_fail(p, BT_PLAY_APTX_BLOCKS - i);
+            break;
+        }
+        if (!r && !staged && !a->mute && !a->hunt && i + 1u < BT_PLAY_APTX_BLOCKS) {   // the mute ended: apt_step() goes on
+            a->bi = (uint8_t)(i + 1u);
+            return false;
+        }
+        staged = staged || r;
+    }
+    apt_flush(p);
+    a->bi = 0;
+    return true;
+}
+
+#define APT_HALF 3u   // blocks in the first step of a ramp record
+
+// Blocks i to j of a record into the stage from swr + 4 i, split where the stage wraps: the blocks that passed.
+static uint32_t apt_run(BtPlay *p, const uint8_t *f, uint32_t i, uint32_t j) {
+    BtAptx *a = p->apt;
+    uint32_t w = (p->swr + i * APTX_PAIRS) & p->smask, m = (BT_STG_N(p) - w) / APTX_PAIRS;
+    if (m > j - i) m = j - i;
+    uint32_t k = aptx_dec_run(a->dec, f + 1u + i * APTX_HD_BLOCK, a->stg[w], m);
+    if (k == m && i + m < j) k += aptx_dec_run(a->dec, f + 1u + (i + m) * APTX_HD_BLOCK, a->stg[0], j - i - m);
+    return k;
+}
+
+// One step: a restart, a muted part of a record, or a record. A plain or ramp-only record runs the kernel straight
+// into the stage, split where the stage wraps. k >= 0: the RAM step (bt_aptx_m33.S) ran the plain case and k blocks passed.
+static RADIO_COLD bool apt_step(BtPlay *p, int32_t k) {
+    BtAptx *a = p->apt;
+    if (k < 0) {
+        if (apt_copy(a)) return true;
+        if (BT_STG_N(p) - bt_play_stage_count(p) < BT_PLAY_APTX_SPF) return false;
+        uint16_t n;
+        const uint8_t *f = ring_peek(p, &n);
+        if (!f) return false;
+        bool lost = p->ring[p->head + 1u] & (REC_LOST >> 8);
+        if (!lost && n == BT_PLAY_APTX_REC && (f[0] & APT_GAP)) {   // cleared, so the record is not a gap again
+            fade_tail(p);
+            a->fresh = true;
+            *(uint8_t *)(uintptr_t)f &= (uint8_t)~APT_GAP;
+        }
+        if (a->fresh) {
+            apt_restart(p);
+            return true;
+        }
+        if (!a->bi) p->st.played += !lost;
+        uint32_t w = p->swr & p->smask, m = (BT_STG_N(p) - w) / APTX_PAIRS;
+        bool half = a->bi && !a->hunt && !a->mute;   // its first blocks are decoded past swr, or owed as silence
+        if (lost || f[0] || a->hunt || a->mute || (a->bi && !half) || (!half && (p->skip || p->fade_in)) ||
+            (m < BT_PLAY_APTX_BLOCKS && (w & (APTX_PAIRS - 1u)))) {
+            if (apt_record_slow(p, f, n, lost)) ring_pop(p, n);
+            return true;
+        }
+        // A ramp record costs a plain one and more, and the first is cold: two steps, the first half held past swr
+        // till the second. The RAM step refuses the second (the ramp runs); bt_play_pause() keeps silence off it.
+        uint32_t i = a->bi, j = !i && (a->kept || a->ramp) ? APT_HALF : BT_PLAY_APTX_BLOCKS;
+        uint32_t q = (i - a->sil) * APTX_PAIRS;   // silence still owed (the mute ended part-way) goes first
+        for (uint32_t z = q; z < i * APTX_PAIRS; z++) BT_STG32(p, p->swr + z)[0] = BT_STG32(p, p->swr + z)[1] = 0;
+        a->sil = 0;
+        k = (int32_t)(i + apt_run(p, f, i, j));
+        if (k > (int32_t)i && a->kept) {   // the first block decoded after a loss starts the ramp, as apt_block() would
+            a->kept = false;
+            apt_ramp(a);
+        }
+        for (; q < (uint32_t)k * APTX_PAIRS && (a->ramp || p->fade_in); q++) {
+            int32_t *o = BT_STG32(p, p->swr + q);
+            apt_gain(p, &o[0], &o[1]);
+        }
+        if (k == (int32_t)j && j < BT_PLAY_APTX_BLOCKS) {
+            a->bi = (uint8_t)j;
+            return true;
+        }
+        a->bi = 0;
+        uint32_t d = (uint32_t)k * APTX_PAIRS;
+        p->swr = (uint16_t)(p->swr + d);
+        if (d > p->skip) d = p->skip;   // a skip owed drops the oldest staged pairs, as apt_out() does
+        p->skip -= d;
+        p->srd = (uint16_t)(p->srd + d);
+        ring_pop(p, n);
+    }
+    if (k < (int32_t)BT_PLAY_APTX_BLOCKS) apt_fail(p, BT_PLAY_APTX_BLOCKS - (uint32_t)k);
+    return true;
+}
+
+static bool apt_step_entry(void *p) { return apt_step(p, -1); }
+static bool apt_step_k(void *p, int32_t k) { return apt_step(p, k); }
+#endif
+
 // The frame begin and the plain block run from RAM: each decode slice would start cold in flash.
 bool RADIO_HOT_RAM(bt_play_decode_step)(BtPlay *p) {
     if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) try_resume(p);
@@ -1040,6 +1507,9 @@ bool RADIO_HOT_RAM(bt_play_decode_step)(BtPlay *p) {
     if (!bt_play_wants_decode(p)) return false;
 #ifdef DSPI_BT_AAC
     if (p->aac) return aac_decode_step(p);
+#endif
+#ifdef DSPI_BT_APTX
+    if (p->apt) return p->apt->step(p);
 #endif
     if (!p->cur_busy) {   // the header, CRC and allocation are a step of their own
         uint16_t n;
@@ -1100,6 +1570,9 @@ uint32_t RADIO_HOT_RAM(bt_play_pullable)(const BtPlay *p, uint32_t n) {
     if (p->state != BT_PLAY_RUN && p->state != BT_PLAY_FILL) return pullable_cold(p, n);
     if (queued_smp(p) < n + BT_PLAY_FADE) return n;   // an underrun: the little left plays out faded
     uint32_t st = bt_play_stage_count(p);
+#ifdef DSPI_BT_APTX
+    if (p->apt) st = st > BT_PLAY_APTX_HOLD ? st - BT_PLAY_APTX_HOLD : 0u;
+#endif
     return st < n ? st : n;
 }
 
@@ -1158,6 +1631,9 @@ void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us
 
 // RAM: bt_play_pull()'s plain case when no decode step is needed, which is what a delivery copies.
 int32_t RADIO_HOT_RAM(bt_play_take)(BtPlay *p, uint32_t n) {
+#ifdef DSPI_BT_APTX
+    if (p->apt) return BT_PLAY_TAKE_APTX;
+#endif
     if (p->state != BT_PLAY_RUN || p->cut || bt_play_stage_count(p) < n) return -1;
     uint32_t f = fill_smp(p);
     if ((f > p->skip ? f - p->skip : 0u) < n + BT_PLAY_FADE) return -1;   // queued_smp() below the pull and a fade
@@ -1166,6 +1642,98 @@ int32_t RADIO_HOT_RAM(bt_play_take)(BtPlay *p, uint32_t n) {
     note_fill_at(p, f - n);   // the stage gave up n, nothing else moved
     return rd;
 }
+
+#ifdef DSPI_BT_APTX
+// bt_play_pull() over the 24-bit stage: the same states, cut and underrun rules. *held: it stopped at the hold
+// with records still queued, its decode steps spent.
+static uint32_t play32(BtPlay *p, int32_t *l, int32_t *r, uint32_t take, uint32_t fade_from, uint32_t *steps, bool *held) {
+    uint32_t out = 0;
+    while (out < take) {
+        if (bt_play_stage_count(p) <= BT_PLAY_APTX_HOLD) {
+            if (*steps && bt_play_decode_step(p)) {
+                --*steps;
+                continue;
+            }
+            if (!*steps && p->frames) {
+                *held = true;
+                break;
+            }
+        }
+        if (!bt_play_stage_count(p)) break;   // the held samples go once nothing follows them
+        int32_t *s = BT_STG32(p, p->srd++);
+        int32_t a = s[0], b = s[1];
+        if (out >= fade_from) {
+            int32_t g = (int32_t)(take - out - 1u), d = (int32_t)(take - fade_from);
+            a = a * g / d;
+            b = b * g / d;
+        }
+        l[out] = a;
+        r[out] = b;
+        out++;
+    }
+    return out;
+}
+
+int32_t bt_play_take32(BtPlay *p, uint32_t n) {
+    if (p->state != BT_PLAY_RUN || p->cut || bt_play_stage_count(p) < n + BT_PLAY_APTX_HOLD) return -1;
+    uint32_t f = fill_smp(p);
+    if ((f > p->skip ? f - p->skip : 0u) < n + BT_PLAY_FADE) return -1;
+    uint16_t rd = p->srd;
+    p->srd = (uint16_t)(rd + n);
+    note_fill_at(p, f - n);
+    return rd;
+}
+
+void bt_play_pull32(BtPlay *p, int32_t *l, int32_t *r, uint32_t n, uint32_t now_us, uint32_t *steps) {
+    uint32_t out = 0;
+    bool under = false, held = false;
+    if (p->state == BT_PLAY_FILL) {
+        p->state = BT_PLAY_RUN;
+        p->win_t = now_us;
+        p->win_max = 0;
+        p->win_any = false;
+    }
+    if (p->state == BT_PLAY_UNDER || p->state == BT_PLAY_REFILL) {
+        if (p->ending) bt_play_stop(p);
+        else try_resume(p);
+    }
+    if (p->state == BT_PLAY_RUN && p->cut) do_cut(p);
+    if (p->state == BT_PLAY_RUN) {
+        uint32_t avail = queued_smp(p);
+        uint32_t take = n, fade_from = UINT32_MAX;
+        bool starved = avail < n + BT_PLAY_FADE;
+        if (starved) {
+            take = avail < n ? avail : n;
+            fade_from = take > BT_PLAY_FADE ? take - BT_PLAY_FADE : 0u;
+        }
+        out = play32(p, l, r, take, fade_from, steps, &held);
+        note_fill_at(p, fill_smp(p));
+        under = starved || (out < n && !held);
+    }
+    pull_end(p, NULL, NULL, out, out, under);   // the underrun's bookkeeping; its silence follows at this width
+    uint32_t sil = n - out;
+    if (sil) {
+        memset(l + out, 0, sil * sizeof *l);
+        memset(r + out, 0, sil * sizeof *r);
+        if (p->state == BT_PLAY_UNDER) p->debt += (int32_t)sil;
+        if (held) p->skip += sil;   // played late: as many samples go later, so the timeline and fill hold
+        else if (p->state != BT_PLAY_IDLE) p->st.under_samples += sil;
+        p->st.silence_samples += sil;
+    }
+}
+
+int32_t bt_play_copy32_f32(const BtPlay *p, int32_t rd, uint32_t n, float *dl, float *dr, float gl, float gr, int32_t pk) {
+    for (uint32_t i = 0, j = (uint32_t)rd & p->smask; i < n; i++, j = (j + 1u) & p->smask) {
+        int32_t a = p->apt->stg[j][0], b = p->apt->stg[j][1];
+        int32_t pa = (a < 0 ? -(a + 1) : a) >> 8, pb = (b < 0 ? -(b + 1) : b) >> 8;
+        if (pa > pk) pk = pa;
+        if (pb > pk) pk = pb;
+        dl[i] = (float)a * (1.0f / 8388608.0f) * gl;
+        dr[i] = (float)b * (1.0f / 8388608.0f) * gr;
+    }
+    return pk;
+}
+#endif
 
 // ---- clock estimate ----
 

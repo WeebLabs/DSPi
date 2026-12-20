@@ -15,6 +15,9 @@
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
 #endif
+#ifdef DSPI_BT_APTX
+#include "aptx_dec.h"
+#endif
 
 #define BT_PLAY_FRAME_MAX 224u   // dual channel, 8 subbands, 16 blocks, bitpool 53 (our caps)
 #define BT_PLAY_STG       128u   // PCM stage, stereo frames; a power of two
@@ -52,6 +55,56 @@ typedef struct {
     uint16_t restarts;               // unknown losses that refilled from an underrun (saturates)
     uint32_t gaps, open_drops;       // discontinuities decoded across; elements dropped for want of ring
 } BtAac;
+#endif
+
+#ifdef DSPI_BT_APTX
+// aptX HD streams (current_architecture.md "Bluetooth aptX HD stream"): ring records of six blocks, each
+// decoded whole in one step into a 24-bit stage; the decoder state and tables live in codec_dec.
+#define BT_PLAY_APTX_BLOCKS 6u      // blocks a record and a decode step hold (about 60 us)
+#define BT_PLAY_APTX_SPF    (BT_PLAY_APTX_BLOCKS * APTX_PAIRS)
+#define BT_PLAY_APTX_REC    (1u + BT_PLAY_APTX_BLOCKS * APTX_HD_BLOCK)   // lost mask and gap flag, then blocks
+#define BT_PLAY_APTX_STG    256u    // stereo int32 samples; a power of two
+#define BT_PLAY_APTX_ROOM   256u    // samples above top before a trim: SBC's two 128-sample frames
+#define BT_PLAY_APTX_MUTE   384u    // blocks muted after a reset's hunt; then, as after a counted loss, a -60 to
+#define BT_PLAY_APTX_RAMP   9600u   // 0 dB ramp over this many samples while the ADPCM state converges (measured, see the doc)
+#define BT_PLAY_APTX_CHUNK  1024u   // kernel and table bytes copied a step
+#ifndef BT_PLAY_APTX_HOLD
+#define BT_PLAY_APTX_HOLD   64u     // newest staged samples no reader takes while blocks still follow: a parity
+#endif                              // failure in those blocks fades them (current_architecture.md, aptX HD)
+typedef struct {
+    AptxDec *dec;
+    int32_t (*stg)[2];               // BT_PLAY_APTX_STG stereo samples
+    const uint8_t *src[3];           // kernel code, tables, then the hot pull and step: copied in steps before
+    uint8_t *dst[3];                 // the first block (the third is empty in C builds)
+    uint16_t len[3];
+    uint16_t done;                   // bytes of all three copied so far
+    // A delivery's pull and a decode step: the RAM copies of bt_aptx_m33.S once in place, else the flash
+    // ones, which the copies also hand anything but the plain case (slow: k blocks passed, or -1 for all of it).
+    // The pull takes n pairs to dl and dr at gains g and returns the peak, as bt_audio.c's pull_slow().
+    int32_t (*pull)(void *p, uint32_t n, int32_t pk, uint32_t t0);
+    bool (*step)(void *p);
+    bool (*slow)(void *p, int32_t k);
+    int32_t (*pull_slow)(void *p, uint32_t n, int32_t pk, uint32_t t0);
+    float *dl, *dr;
+    const volatile float *g;
+    // fresh, hunt and kept, then mute and ramp: two words the RAM step tests whole (hn is outside the test)
+    bool     fresh;                  // the next block decoded starts the decoder afresh
+    bool     hunt;                   // the sync index is being found from the blocks' sync bits
+    bool     kept;                   // blocks were lost with the decoder state kept: the next decoded block ramps up
+    uint8_t  hn;                     // blocks the hunt has seen, at most 16
+    uint16_t mute;                   // blocks still muted after a reset
+    uint16_t ramp;                   // samples of the ramp up still to go
+    uint8_t  rec[BT_PLAY_APTX_REC];  // the record being gathered from packets
+    uint8_t  cn;                     // blocks in it
+    bool     gap;                    // the next record begun follows a discontinuity
+    uint8_t  bi;                     // blocks of the oldest record decoded so far (muted, or ramped, in steps)
+    uint16_t hbits;                  // the hunt's sync bits, newest at bit 15
+    uint8_t  sil;                    // blocks of silence owed to it: none of a part-done record is staged yet
+    bool     faded;                  // the restart owed by fresh finds the tail already faded (a parity failure)
+    uint32_t rg;                     // the ramp's gain, Q30
+    uint16_t resets, relocks;        // decoder restarts, sync indexes found (saturate)
+    uint32_t lost_blocks, parity;    // blocks played as silence for loss; parity failures while locked
+} BtAptx;
 #endif
 
 // Playout states. Values reach hosts (RADIO.BT_AUDIO_STATUS): append only.
@@ -106,6 +159,9 @@ typedef struct {
     int16_t  (*sp)[2];                // the stage: stg, or the AAC stream's
     uint16_t smask;                   // its length less one
     BtAac    *aac;                    // NULL: SBC
+#ifdef DSPI_BT_APTX
+    BtAptx   *apt;                    // NULL: SBC or AAC
+#endif
     // SBC state last, so an AAC stream overlays it (bt_audio.c arena layout).
     uint8_t  cur[BT_PLAY_FRAME_MAX];
     SbcDec   dec;
@@ -124,6 +180,9 @@ _Static_assert(offsetof(BtPlay, dec) - offsetof(BtPlay, cur) == offsetof(BtPlayS
 #define BT_STG_N(p)      ((uint32_t)(p)->smask + 1u)
 #define BT_STG_ROW(p, j) ((p)->sp[j])
 #define BT_STG(p, i)     ((p)->sp[(uint16_t)(i) & (p)->smask])
+#ifdef DSPI_BT_APTX
+#define BT_STG32(p, i)   ((p)->apt->stg[(uint16_t)(i) & (p)->smask])
+#endif
 #else
 #define BT_STG_N(p)      BT_PLAY_STG
 #define BT_STG_ROW(p, j) ((p)->stg[j])
@@ -194,6 +253,29 @@ void bt_play_codec(BtPlay *p, BtAac *a, uint8_t *ring, uint32_t len);
 // LOST (no data): need is a bt_play_lost() count of elements.
 void bt_play_push_aac(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags, uint32_t now_us);
 #endif
+#ifdef DSPI_BT_APTX
+// An aptX HD stream's state over the caller's memory: decoder, stage, and the kernel code and tables copied
+// in steps from code_src and tab_src (aptx_dec_place_src(), or an alias) to code and tab before the first block.
+void bt_aptx_setup(BtAptx *a, AptxDec *d, int32_t (*stg)[2], void *code, void *tab, const void *code_src,
+                   const void *tab_src, void *hot, const void *hot_src, uint16_t hot_len);
+// A delivery's pull for an aptX HD stream (the caller's pull_slow()), and where it puts n pairs at gains g.
+void bt_aptx_pull_to(BtAptx *a, int32_t (*pull)(void *p, uint32_t n, int32_t pk, uint32_t t0), float *dl, float *dr,
+                     const volatile float *g);
+// The hot pull and step code (bt_aptx_m33.S): its bytes, and the offsets of the two entries; 0 in C builds.
+uint16_t bt_aptx_hot_size(uint16_t *pull_off, uint16_t *step_off);
+const void *bt_aptx_hot_src(void);
+// The next bt_play_start() plays aptX HD on its own ring of len bytes (bt_play_codec() switches back).
+void bt_play_codec_aptx(BtPlay *p, BtAptx *a, uint8_t *ring, uint32_t len);
+// One packet's n bytes of whole blocks; d NULL: lost is a count of blocks lost before the next (BT_PLAY_LOST_UNSURE).
+void bt_play_push_aptx(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t lost, uint32_t now_us);
+// bt_play_take() refuses an aptX HD stream (its copy is not the RAM one); this is it for one, in flash.
+int32_t bt_play_take32(BtPlay *p, uint32_t n);
+// bt_play_pull() for an aptX HD stream: 24-bit samples. At most *steps decode steps run inside it (each takes one);
+// past them, what the stage cannot give beyond the hold is silence, skipped later so the timeline holds.
+void bt_play_pull32(BtPlay *p, int32_t *l, int32_t *r, uint32_t n, uint32_t now_us, uint32_t *steps);
+// bt_play_copy_f32() for an aptX HD stream's 24-bit stage; the peak is the PCM16 one of its top 16 bits.
+int32_t bt_play_copy32_f32(const BtPlay *p, int32_t rd, uint32_t n, float *dl, float *dr, float gl, float gr, int32_t pk);
+#endif
 // One decode step: a frame's header and allocation, or one block into the stage. False when there
 // is nothing to decode or no room; a step that resumes after an underrun does that first.
 bool bt_play_decode_step(BtPlay *p);
@@ -222,6 +304,8 @@ void bt_play_pull(BtPlay *p, int16_t *l, int16_t *r, uint32_t n, uint32_t now_us
 uint32_t bt_play_pullable(const BtPlay *p, uint32_t n);
 // The plain running pull when the stage already holds all n samples: the read count moves past them and
 // the stage index of the first is returned, or -1 when bt_play_pull() must run. Same samples and state.
+// An aptX HD stream returns BT_PLAY_TAKE_APTX: its own pull (BtAptx) takes and copies.
+#define BT_PLAY_TAKE_APTX (-2)
 int32_t bt_play_take(BtPlay *p, uint32_t n);
 // Once a pass: closes an estimator window when one is due. Returns true when the trim changed.
 bool bt_play_tick(BtPlay *p, uint32_t now_us);

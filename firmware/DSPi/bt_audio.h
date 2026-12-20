@@ -97,6 +97,12 @@ bool bt_audio_aac_on(void);
 #define BT_AAC_STATUS_LEN 48u
 void bt_audio_aac_status(uint8_t out[BT_AAC_STATUS_LEN]);   // RADIO.BT_AAC_STATUS, layout in pages/radio.def
 #endif
+#ifdef DSPI_BT_APTX
+// RADIO.BT_APTX_CONFIG as stored (radio record bt_aptx_off), at init and after each settings write.
+void bt_audio_aptx_config(bool on);
+#define BT_APTX_STATUS_LEN 32u
+void bt_audio_aptx_status(uint8_t out[BT_APTX_STATUS_LEN]);   // RADIO.BT_APTX_STATUS, layout in pages/radio.def
+#endif
 
 #ifdef DSPI_RADIO_BENCH
 // DIAG.BT_INJECT: stored tone frames played as a phone would send them.
@@ -120,6 +126,10 @@ void bt_audio_bench_poll(void);
 #define BT_AAC_INJ_PAGES   2u
 int bt_audio_aac_inject_set(const uint8_t *in, uint16_t len);
 void bt_audio_aac_inject_get(uint8_t out[BT_AAC_INJ_LEN], uint16_t page);
+#endif
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_APTX)
+// DIAG.BT_APTX_INJECT: the same, sending aptX HD packets at AOSP's sizes; GET is DIAG.BT_AAC_INJECT's.
+int bt_audio_aptx_inject_set(const uint8_t *in, uint16_t len);
 #endif
 
 #ifdef DSPI_BT_PROF

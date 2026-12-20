@@ -41,7 +41,8 @@ typedef struct {
     uint8_t   wl_auto;       // RADIO_WL_AUTO_*; older records read 0 (off). Not in `airplay`, which older firmware reads as nonzero = on
     uint8_t   vban;          // 1: the VBAN input is on; older records read 0 (off)
     uint8_t   vban_name[16]; // VBAN stream name the auto switch takes, NUL padded; older records read empty (none)
-    uint8_t   reserved[21];
+    uint8_t   bt_aptx_off;   // 1: the Bluetooth aptX HD endpoint is hidden (RADIO.BT_APTX_CONFIG); older records read 0 (on)
+    uint8_t   reserved[20];
 } RadioStoreRec;
 
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");

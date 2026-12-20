@@ -81,6 +81,11 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_ENABLE = 0x1
 #define OP_VBAN    0u
 #define OP_VB_NAME 0u
 #endif
+#ifdef DSPI_BT_APTX
+#define OP_BT_APTX 0x8000u
+#else
+#define OP_BT_APTX 0u
+#endif
 // Stage session: settings collected at the transient region head between host SETs.
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
@@ -135,6 +140,9 @@ static uint8_t   s_op_vb_name[16];
 static uint8_t   s_op_bt;
 #ifdef DSPI_BT_AAC
 static bool      s_op_bt_aac;
+#endif
+#ifdef DSPI_BT_APTX
+static bool      s_op_bt_aptx;
 #endif
 static uint8_t   s_name_gen;          // device_name_generation() the radio names last followed
 #ifdef DSPI_RADIO_BENCH
@@ -499,6 +507,9 @@ void wireless_init(void) {
     bt_audio_init(&s_radio);
 #ifdef DSPI_BT_AAC
     bt_audio_aac_config(!(r && r->bt_aac_off));
+#endif
+#ifdef DSPI_BT_APTX
+    bt_audio_aptx_config(!(r && r->bt_aptx_off));
 #endif
     bt_audio_le_config(r && (r->ctrl_enable & RADIO_CTRL_BLE));
     radio_boot_restart(&s_radio, false);   // the sink enable is already set by wireless_boot_config()
@@ -1006,7 +1017,7 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
         s_ops &= (uint16_t)~(OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
-                             OP_AP_AUTO | OP_VBAN | OP_VB_NAME);
+                             OP_AP_AUTO | OP_VBAN | OP_VB_NAME | OP_BT_APTX);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
 
@@ -1070,6 +1081,9 @@ void wireless_store_write(void) {
 #ifdef DSPI_BT_AAC
     if (ops & OP_BT_AAC) n->bt_aac_off = s_op_bt_aac ? 0u : 1u;
 #endif
+#ifdef DSPI_BT_APTX
+    if (ops & OP_BT_APTX) n->bt_aptx_off = s_op_bt_aptx ? 0u : 1u;
+#endif
     // A bond queued before the write, even one paired after the forget, goes with the rest.
     if (ops & OP_FORGET_BT) radio_store_forget_bonds(n);
     else if (ops & OP_BOND) bt_audio_bond_apply(n);
@@ -1099,6 +1113,9 @@ void wireless_store_write(void) {
     if (ops & OP_FORGET_BT) bt_audio_unpair();
 #ifdef DSPI_BT_AAC
     bt_audio_aac_config(!(r && r->bt_aac_off));
+#endif
+#ifdef DSPI_BT_APTX
+    bt_audio_aptx_config(!(r && r->bt_aptx_off));
 #endif
     bt_audio_le_config(r && (r->ctrl_enable & RADIO_CTRL_BLE));
     bt_audio_config(r ? r->bt_cfg : 0);
@@ -1217,6 +1234,15 @@ uint8_t wireless_bt_aac_set(bool on) {
 }
 
 uint16_t wireless_bt_aac_pending(void) { return (uint16_t)((s_ops & OP_BT_AAC) ? 0x100u | s_op_bt_aac : 0u); }
+#endif
+
+#ifdef DSPI_BT_APTX
+uint8_t wireless_bt_aptx_set(bool on) {
+    s_op_bt_aptx = on;
+    return queue_op(OP_BT_APTX);
+}
+
+uint16_t wireless_bt_aptx_pending(void) { return (uint16_t)((s_ops & OP_BT_APTX) ? 0x100u | s_op_bt_aptx : 0u); }
 #endif
 
 // A bond from pairing: bt_audio.c keeps it in its lease until the write takes it.

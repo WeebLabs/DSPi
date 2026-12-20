@@ -47,7 +47,7 @@ enum { BT_HE_NONE = 0, BT_HE_CMD, BT_HE_KEY_SIZE, BT_HE_SECURITY, BT_HE_PAIRING,
 enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
 #ifdef DSPI_BT_AAC
 // AAC endpoint, SEID 2 (current_architecture.md "Bluetooth AAC stream"). Codec values reach hosts: append only.
-enum { BT_CODEC_SBC = 0, BT_CODEC_AAC = 1 };
+enum { BT_CODEC_SBC = 0, BT_CODEC_AAC = 1, BT_CODEC_APTX_HD = 2 };
 enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   // BtHostOps.media_aac flags
 // BT_AAC_LOST, sent before the next element begins: need is a loss report (BT_LOST_UNSURE above).
 #define BT_AAC_UNSURE       BT_LOST_UNSURE
@@ -55,6 +55,10 @@ enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   
 #define BT_AAC_HDR          24u      // element header bytes gathered before its size is known
 #define BT_AAC_ELEM_MAX     1600u    // larger elements are refused (Apple VBR peaks at 1,386 B)
 #define BT_AAC_MAX_BITRATE  256000u
+#endif
+#ifdef DSPI_BT_APTX
+// aptX HD endpoint, SEID 3 (current_architecture.md "Bluetooth aptX HD stream"): whole 6-byte blocks after the RTP header.
+#define BT_APTX_BLOCK       6u
 #endif
 #define BT_RSSI_NONE        (-128)
 #define BT_RSSI_EVERY       2u       // 2^20 us ticks between raw RSSI asks (2.1 s)
@@ -86,6 +90,12 @@ typedef struct {
     // Each piece of an AAC stream's LATM elements, in order: BT_AAC_BEGIN starts one of need bytes.
     void (*media_aac)(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags);
     bool aac_off;                     // the AAC endpoint is hidden (RADIO.BT_AAC_CONFIG)
+#endif
+#ifdef DSPI_BT_APTX
+    // Each in-order aptX HD packet's blocks (n bytes, whole blocks). d NULL, before the packet that revealed
+    // it: lost is a count of lost blocks (BT_LOST_UNSURE above).
+    void (*media_aptx)(void *ctx, const uint8_t *d, uint16_t n, uint16_t lost);
+    bool aptx_off;                    // the aptX HD endpoint is hidden (RADIO.BT_APTX_CONFIG)
 #endif
     // BLE control (bt_le.h). le_addr: the stored random static address, false while there is none.
     // le_msg: a whole control request sits in msg; a reply goes back through bt_le_msg_buf/_send.
@@ -216,7 +226,7 @@ typedef struct {
 #ifdef DSPI_BT_AAC
     uint8_t  codec;          // BT_CODEC_* once configured
     uint8_t  aac[6];         // configured AAC information element
-    uint8_t  pass;           // initiator: 0 looks for an AAC source, 1 for SBC
+    uint8_t  pass;           // initiator: 2 looks for an aptX HD source, 0 for AAC, 1 for SBC
     uint8_t  srcs[8];        // initiator pass 0: the sources the Discover listed, bit n = SEID n
     uint8_t  sbc_at;         // initiator pass 0: first source whose SBC suits us (| 0x80: it offered delay reporting), 0 none
     // AAC element reassembly: the size comes from the LATM header, never from markers or RTP time.
@@ -237,6 +247,11 @@ typedef struct {
     bool     aborted;        // the last element begun was aborted
     bool     frag;           // an element of this stream spanned packets
     AacLatm  latm;           // the stream's in-band StreamMuxConfig, as last parsed
+#endif
+#ifdef DSPI_BT_APTX
+    uint8_t  aptx;           // configured aptX HD rate and channel byte (0x22 44.1 kHz, 0x12 48 kHz, stereo)
+    uint8_t  bpp_lo, bpp_hi; // aptX HD: fewest and most blocks a packet this stream; 0 before the first
+    uint8_t  aac_at;         // initiator pass 2: first source whose AAC suits us, as sbc_at
 #endif
 } BtAvdtp;
 

@@ -79,6 +79,18 @@ VC_CMD(0x68, AAC_BENCH_FRAMES, diag_aac_bench_frames_get, VC_NONE,
        INDEX, 256, 0, 0, 0, 0, "Fewest cycles of each frame across passes, 64 frames from frame 64 x wValue (vectors in order, 0xFFFFFFFF never decoded)")
 #endif
 
+// aptX and aptX HD decode bench (aptx_bench.h): the decoder builds CMake lists, timed through aptx_dec_stream() a unit at a time with interrupts off.
+#ifdef DSPI_APTX_BENCH
+VC_CMD(0x69, APTX_BENCH, diag_aptx_bench_get, diag_aptx_bench_set,
+       NONE, 76, 1, 10, 0, 0, "SET u8 passes (0 means 1), u8 blocks per timed call (0 means 2, at most 110), u8 kernel code, state and table offsets past a 32-byte boundary (even, multiple of 4, multiple of 4; below 32), u8 flags (1, 4, 8: kernel copies, tables, state in the second buffers in SRAM0 to 3; 2 read a flash kernel through XIP before each call), u32 variant mask (0 means all); missing trailing bytes are 0. Starts the run. GET AptxBenchResult (76 B): u8 state (0 idle, 1 running, 2 done), every digest matched and every copy fitted, passes, passes done; u8 variants, vectors, HD vector mask, blocks per call; u32 clk_sys Hz, wall us, job steps, worst step us, empty timed region cycles, decoder state bytes; u32[2] blocks per vector, u32[2] expected digests, u32[2] table bytes per vector; u8 code, state and table offsets, flags; u32 variant mask; u32 kernel, state and table addresses")
+VC_CMD(0x6A, APTX_BENCH_RUN, diag_aptx_bench_run_get, VC_NONE,
+       INDEX, 56, 0, 0, 0, 0, "Run wValue = variant x 2 + vector (vectors: HD, plain): u64 cycles, u32 blocks, fastest and slowest unit in cycles per block, first block of the slowest unit, digest, parity failures, XIP accesses, XIP misses; u32 kernel bytes of the variant; 12 B variant name")
+VC_CMD(0x6B, APTX_MICRO, diag_aptx_micro_get, VC_NONE,
+       INDEX, 16, 0, 0, 0, 0, "Cortex-M33 timing probe wValue (aptx_micro.S), run from RAM with interrupts off, fewest of 5: u32 cycles, bodies run, instructions per body, probe count")
+VC_CMD(0x6C, APTX_BENCH_HIST, diag_aptx_bench_hist_get, VC_NONE,
+       INDEX, 256, 0, 0, 0, 0, "Block-time histogram of run wValue: u32[64] block counts in 64-cycle bins of each unit's cycles per block, the last holding every longer one")
+#endif
+
 // Radio bus bench (DSPI_RADIO_BENCH). Results accumulate since boot; the host differences two reads.
 #ifdef DSPI_RADIO_BENCH
 VC_CMD(0x70, RADIO_BUS_PAUSE, diag_radio_pause_get, diag_radio_pause_set,
@@ -183,4 +195,10 @@ VC_CMD(0x88, AP_PROF, diag_ap_prof_get, diag_ap_prof_set,
 // Wi-Fi country readout (radio/cc_probe.c, current_architecture.md "Wi-Fi country"); tools/radio/radio_status.py --country.
 VC_CMD(0x89, RADIO_COUNTRY, diag_radio_country_get, diag_radio_country_set,
        NONE, 256, 8, 32, 0, 0, "SET u8 op (1 restart the radio on this code, held until the next try or reset; 2 read again without a restart), char[2] code (0, 0: the firmware's fixed code), u8 0, i32 revision, optional char[24] iovar name read as extra (NUL padded). Either op arms the readout, taken once the radio is UP. GET: u8 state (0 never armed, 1 waiting for the radio, 2 reading, 3 done), step; u8 country flags (1 refused: XX in use), i8 the radio's refusal status; char[2] asked, char[2] in use; i32 revision asked; u8[12] country iovar answer (abbreviation, i32 revision, code); u8 valid channel count, 0, 0, 0; u8[32] valid channels (WLC_GET_VALID_CHANNELS); u32[6] per_chan_info for channels 1, 6, 11, 12, 13, 14 (WL_CHAN_* bits: 1 valid in hardware, 2 valid in the domain, 8 radar, 16 inactive, 64 passive, 128 restricted); u32 qtxpower (quarter dBm, bit 31 override); u8 extra bytes, 0, 0, 0; u8[64] extra answer; i32[10] step results (country, valid channels, the six channels, qtxpower, extra: 0, the radio's status (BCME_*), or a driver result RADIO_ERR_* minus 1000); u8 radio state, Wi-Fi state, joined channel; i8 RSSI")
+#endif
+
+#if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_APTX)
+// Bluetooth aptX HD stream with no radio (current_architecture.md "Bluetooth aptX HD stream").
+VC_CMD(0x8A, BT_APTX_INJECT, diag_bt_aac_inject_get, diag_bt_aptx_inject_set,
+       INDEX, 256, 10, 11, 0, 0, "SET as BT_AAC_INJECT with byte 1 the rate instead of the vector: u8 run (0 stop: the queue plays out; 1 start, clearing every figure), u8 rate (0 44.1 kHz, 1 48 kHz), i16 sender clock ppm, u8 jitter ms, u8 flags (2 the phone pattern: 1 packet in 16 held 30 to 90 ms, then sent with those behind it; other bits ignored), u16 drop (every Nth packet lost, 0 none), u16 stall ms, optional u8 burst. Packets carry AOSP's block counts (108 at 48 kHz; 99, 102 and 108 at 44.1 kHz) of tools/aptx_test bench_music48.aptx_hd, looping, RTP time in samples. Needs Bluetooth as the input and no radio fitted; wValue 0. GET: BT_AAC_INJECT's pages, byte 0 set while either injector runs; elements are packets, byte 11 flag 16 aptX HD playout, page 1 bytes 8 and 10 blocks played as silence for loss and decoder restarts")
 #endif

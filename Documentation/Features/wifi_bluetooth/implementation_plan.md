@@ -639,6 +639,13 @@ Changes from the plan above:
 
 **Exit criteria.** Tests pass on RP2040 for each codec that passes the CPU gate. Failed gates are recorded and the codec becomes RP2350-only.
 
+**Result (2026-12-19, aptX HD wired into the sink; host-tested only).** Details: `current_architecture.md` "Bluetooth aptX HD stream".
+- Scope: aptX HD only, RP2350 radio builds (`DSPI_BT_APTX`, default ON with `DSPI_BT_AAC`). Plain aptX and RP2040 are not built. SEID 3 offers 44.1 and 48 kHz stereo. The initiator prefers aptX HD, then AAC, then SBC. `RADIO.BT_APTX_CONFIG` (0x0D5A) switches the endpoint off and `RADIO.BT_APTX_STATUS` (0x0D5B) reports it.
+- Memory: no new buffer. Kernel 4,536 B in the arena tail, tables 10,256 B and state 3,300 B in `codec_dec`, a 25,480 B record ring (326 ms at 48 kHz, from the layout) and a 2,048 B int32 stage in the Bluetooth span. `.data` +48 B, `.bss` +12 B. Shipping RP2040 and aptX-off RP2350 images byte-identical.
+- Loss: lost blocks counted from RTP time and played as silence, then a decoder restart with a 768-block mute and a 1,024-block ramp, lengths from host convergence measurements [M]. Misalignment is caught by sync parity within 8 blocks.
+- Host: `bt_host_test` (aptX build, 109,026 checks), `bt_aptx_test` (24-bit pull bit-exact after the start ramp at both rates, loss, misalignment), `bt_play_test` identical lines, `tools/aptx_test/run.sh` ALL PASS.
+- Not done: no hardware run (the injector needs a board with no radio, the bench unit has one), no Android phone or Linux source. CPU about 12 % of core 0 at 48 kHz [E].
+
 ### Phase 10: Setup network (provisioning with no computer)
 
 **Goal.** A phone joins the device's own network, a captive page appears, credentials are entered, and the device joins the home network.

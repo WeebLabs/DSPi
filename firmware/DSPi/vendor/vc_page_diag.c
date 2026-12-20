@@ -40,6 +40,9 @@
 #ifdef DSPI_AAC_BENCH
 #include "aac_bench.h"
 #endif
+#ifdef DSPI_APTX_BENCH
+#include "aptx_bench.h"
+#endif
 #ifdef DSPI_AP_PROF
 #include "airplay.h"
 #endif
@@ -209,6 +212,30 @@ static VcResult diag_aac_bench_stage_get(VcCtx *c) {
 
 static VcResult diag_aac_bench_frames_get(VcCtx *c) {
     return aac_bench_frames(c->addr, c->out) ? VC_OK : VC_ERR_ADDRESS;
+}
+#endif
+
+#ifdef DSPI_APTX_BENCH
+static VcResult diag_aptx_bench_get(VcCtx *c) {
+    memcpy(c->out, aptx_bench_result(), sizeof(AptxBenchResult));
+    return VC_OK;
+}
+
+static VcResult diag_aptx_bench_set(VcCtx *c) {
+    int r = aptx_bench_start(c->in, c->in_len);
+    return r == APTX_BENCH_BUSY ? VC_ERR_BUSY : r == APTX_BENCH_BAD_ARG ? VC_ERR_VALUE : VC_OK;
+}
+
+static VcResult diag_aptx_bench_run_get(VcCtx *c) {
+    return aptx_bench_run(c->addr, c->out) ? VC_OK : VC_ERR_ADDRESS;
+}
+
+static VcResult diag_aptx_bench_hist_get(VcCtx *c) {
+    return aptx_bench_hist(c->addr, c->out) ? VC_OK : VC_ERR_ADDRESS;
+}
+
+static VcResult diag_aptx_micro_get(VcCtx *c) {
+    return aptx_bench_micro(c->addr, c->out) ? VC_OK : VC_ERR_ADDRESS;
 }
 #endif
 
@@ -554,6 +581,13 @@ static VcResult diag_bt_aac_inject_set(VcCtx *c) {
     return bt_audio_aac_inject_set(c->in, c->in_len) == 0 ? VC_OK : VC_ERR_STATE;
 }
 _Static_assert(BT_AAC_INJ_LEN <= VC_REPLY_MAX, "DIAG.BT_AAC_INJECT exceeds the reply buffer");
+#endif
+
+#ifdef DSPI_BT_APTX
+static VcResult diag_bt_aptx_inject_set(VcCtx *c) {
+    if (c->addr || c->in[0] > 1 || c->in[1] > 1) return VC_ERR_VALUE;
+    return bt_audio_aptx_inject_set(c->in, c->in_len) == 0 ? VC_OK : VC_ERR_STATE;
+}
 #endif
 
 static VcResult diag_bt_headroom_get(VcCtx *c) {

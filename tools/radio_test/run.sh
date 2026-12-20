@@ -39,9 +39,10 @@ for d in "" -DDSPI_RADIO_BENCH; do   # the AirPlay build: the Wi-Fi stream hold 
         cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_RADIO_AIRPLAY -c "$RADIO/$f" -o "$WORK/${f%.c}.airplay.o"
     done
 done
-for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350)
+for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350), and with aptX HD (DSPI_BT_APTX)
     for f in bt_avdtp.c bt_host.c bt_l2cap.c bt_play.c bt_le.c; do
         cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_BT_AAC -c "$RADIO/$f" -o "$WORK/${f%.c}.btaac.o"
+        cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_BT_AAC -DDSPI_BT_APTX -c "$RADIO/$f" -o "$WORK/${f%.c}.btaptx.o"
     done
 done
 printf '#include "bt_auto.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
@@ -88,6 +89,11 @@ echo "== bt_host_test, AAC sink build (DSPI_BT_AAC: the whole suite, then negoti
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_host_test_btaac" "$HERE/bt_host_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" \
     "$RADIO/aac_dec.c" "$HERE/fake_radio.c"
 "$WORK/bt_host_test_btaac" 20000 || status=1
+
+echo "== bt_host_test, aptX HD build (DSPI_BT_APTX: the whole suite, AAC with aptX off, then the aptX HD endpoint and packets)"
+cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -o "$WORK/bt_host_test_btaptx" "$HERE/bt_host_test.c" "${SRCS[@]}" \
+    "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$RADIO/aptx_dec.c" "$HERE/fake_radio.c"
+"$WORK/bt_host_test_btaptx" 20000 || status=1
 
 echo "== wl_share_test (AirPlay and Bluetooth side by side: both polls in either order; fuzz: 200000 passes)"
 cc "${CFLAGS[@]}" -o "$WORK/wl_share_test" "$HERE/wl_share_test.c"
@@ -137,14 +143,39 @@ cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DBTP_SIZE="$size" -o "$WORK/b
 if cmp -s "$WORK/bt_play_test.log" "$WORK/bt_play_test_btaac.log"; then echo "identical ($(wc -l < "$WORK/bt_play_test.log") lines)"
 else echo "FAIL: SBC playout differs in the AAC build"; diff "$WORK/bt_play_test.log" "$WORK/bt_play_test_btaac.log" | head; status=1; fi
 
+echo "== bt_play_test, aptX HD build: SBC playout must print exactly the same, line for line"
+cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -DBTP_SIZE="$size" -o "$WORK/bt_play_test_btaptx" \
+    "$HERE/bt_play_test.c" "$RADIO/sbc_dec.c" "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" "$RADIO/aptx_dec.c" -lm
+"$WORK/bt_play_test_btaptx" 200000 > "$WORK/bt_play_test_btaptx.log" || status=1
+if cmp -s "$WORK/bt_play_test.log" "$WORK/bt_play_test_btaptx.log"; then echo "identical ($(wc -l < "$WORK/bt_play_test.log") lines)"
+else echo "FAIL: SBC playout differs in the aptX HD build"; diff "$WORK/bt_play_test.log" "$WORK/bt_play_test_btaptx.log" | head; status=1; fi
+
 echo "== bt_play_aac_test (AAC playout with the decoder on Apple's vectors, checked against their .sum)"
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_play_aac_test" "$HERE/bt_play_aac_test.c" "$RADIO/sbc_dec.c" \
     "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
 "$WORK/bt_play_aac_test" "$ROOT/tools/aac_test/vectors" || status=1
+echo "== bt_play_aac_test, aptX HD build (the AAC playout with the aptX HD path compiled in)"
+cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -o "$WORK/bt_play_aac_test_btaptx" "$HERE/bt_play_aac_test.c" \
+    "$RADIO/sbc_dec.c" "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" "$RADIO/aptx_dec.c" -lm
+"$WORK/bt_play_aac_test_btaptx" "$ROOT/tools/aac_test/vectors" || status=1
 echo "== bt_aac_loss_test (lost AAC packets through AVDTP into the playout: media time held, stall recovery)"
 cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_aac_loss_test" "$HERE/bt_aac_loss_test.c" "${SRCS[@]}" \
     "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$HERE/fake_radio.c" -lm
 "$WORK/bt_aac_loss_test" "$ROOT/tools/aac_test/vectors" || status=1
+
+echo "== bt_aac_loss_test, aptX HD build (the AAC playout with the aptX HD path compiled in)"
+cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -o "$WORK/bt_aac_loss_test_btaptx" "$HERE/bt_aac_loss_test.c" \
+    "${SRCS[@]}" "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$RADIO/aptx_dec.c" "$HERE/fake_radio.c" -lm
+"$WORK/bt_aac_loss_test_btaptx" "$ROOT/tools/aac_test/vectors" || status=1
+echo "== bt_aptx_test (aptX HD through AVDTP into the playout: 24-bit pull bit-exact, loss, misalignment, restarts)"
+cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -I"$ROOT/firmware/DSPi" -o "$WORK/bt_aptx_test" \
+    "$HERE/bt_aptx_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$RADIO/aptx_dec.c" "$HERE/fake_radio.c" -lm
+"$WORK/bt_aptx_test" "$ROOT/tools/aptx_test/vectors/bench_music48.aptx_hd" || status=1
+echo "== bt_aptx_test with no hold (BT_PLAY_APTX_HOLD=0): slipped blocks must reach the output, or the test is blind"
+cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -DBT_PLAY_APTX_HOLD=0 -I"$ROOT/firmware/DSPi" \
+    -o "$WORK/bt_aptx_test_nohold" "$HERE/bt_aptx_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$RADIO/aptx_dec.c" \
+    "$HERE/fake_radio.c" -lm
+"$WORK/bt_aptx_test_nohold" "$ROOT/tools/aptx_test/vectors/bench_music48.aptx_hd" || status=1
 
 echo "== bt_sbc_loss_test (lost SBC packets through AVDTP into the playout, 180 s runs: media time held, stall recovery)"
 cc "${CFLAGS[@]}" -O2 -I"$ROOT/tools/sbc_test" -o "$WORK/bt_sbc_loss_test" "$HERE/bt_sbc_loss_test.c" "${SRCS[@]}" \
