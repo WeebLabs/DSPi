@@ -22,6 +22,7 @@
 #define RX_POLL_US        500u        // ring check cadence while a command or credit is owed
 #define RX_SAFETY_US      5000u       // link mode, connected: bounds a missed ring interrupt
 #define RX_BACKSTOP_US    10000u      // ring check cadence otherwise, IRQ or not
+#define RX_STREAM_US      20000u      // AVDTP streaming, records announced: bounds a missed ring interrupt
 #define LEASE_TIMEOUT_US  2000u       // a leased read is one DMA run of about 36 us; past this it hung
 
 enum { U_MORE = 0, U_WAIT };
@@ -59,7 +60,7 @@ void bt_ctl_start(BtCtl *c, uint32_t now) {
     c->boots++;
     c->state = BT_STATE_BOOTING;
     c->t0_us = now;
-    c->rx_pending = false;
+    c->rx_pending = c->rx_announced = false;
     c->rehci = false;   // a full bring-up resets the controller anyway
     BT_DIAG(c->patch_ms = c->start_ms = c->fw_ready_ms = c->hci_ms = 0;)
     bt_hci_start(&c->hci, (const uint8_t[6]){ 0 });   // no stale controller facts while booting
@@ -233,20 +234,20 @@ static uint32_t round4(uint32_t n) { return (n + 3u) & ~3u; }
 
 static int RADIO_HOT_RAM(ack_irq)(BtCtl *c, RadioSvc *svc) {
     if (!svc->bt_irq) return 0;
-    uint32_t v = 0;
     svc->bt_irq = false;
     (void)c;
     BT_DIAG(c->irq_wakes++;)
-    int r = radio_bp_read32(svc->bus, BT_REG_SDIO_INT, &v);
-    if (r >= 0 && (v & BT_SDIO_INT_FC)) r = radio_bp_write32(svc->bus, BT_REG_SDIO_INT, BT_SDIO_INT_FC);
-    BTP(if (v & BT_SDIO_INT_FC) bt_prof.b[BTP_RX_IRQ].calls++;)
+    // No read first: bit 5 is write-1-to-clear and the other bits ignore the write (measured on the chip).
+    int r = radio_bp_write32(svc->bus, BT_REG_SDIO_INT, BT_SDIO_INT_FC);
+    BTP(bt_prof.b[BTP_RX_IRQ].calls++;)
     return r < 0 ? r : 1;
 }
 
 // Link mode ring check interval without an interrupt (current_architecture.md "Bluetooth ring
 // interrupt gate"): short while the controller owes a reply, else the missed-interrupt bound.
-static inline uint32_t rx_gap(const BtHost *h) {
+static inline uint32_t rx_gap(const BtCtl *c, const BtHost *h) {
     if (h->waiting || !h->cmd_credits || (h->aclq_len && !h->acl_credits)) return RX_POLL_US;
+    if (c->rx_announced && h->av.state == BT_AV_STREAMING) return RX_STREAM_US;
     return h->connected || h->le_conn ? RX_SAFETY_US : RX_BACKSTOP_US;
 }
 
@@ -325,6 +326,32 @@ static RADIO_COLD void link_dispatch(BtCtl *c, BtLink *l, uint32_t now) {
     snoop(c, 1, l->rx_type, l->rx + BT_RING_REC_HDR, n, now);
 }
 
+// The whole record is in: release it next. The first read can bring a short record whole.
+static inline __attribute__((always_inline)) bool rx_done(BtLink *l) {
+    if (l->rx_got < BT_RING_REC_HDR + round4(l->rx_len)) return false;
+    l->rx_stage = LINK_RX_SKIP;
+    l->chunks += (round4(l->rx_len) + BT_LINK_CHUNK - 1u) / BT_LINK_CHUNK;   // as many as 128 B steps once moved
+    return true;
+}
+
+#define LINK_READ_ON 2   // link_head(): the record continues past the first read
+
+// The header came with the first read: checked against what is published, then the record is read on or
+// released. Once a record, so flash, as dispatch.
+static RADIO_COLD int link_head(BtCtl *c, BtLink *l, RadioBus *b) {
+    uint32_t len = (uint32_t)l->rx[0] | ((uint32_t)l->rx[1] << 8) | ((uint32_t)l->rx[2] << 16);
+    l->rx_stage = LINK_RX_READ;
+    int r = bt_ring_rx_head(&c->ring, b, len);
+    if (r != 1) return r;
+    if (BT_RING_REC_HDR + round4(len) > BT_LINK_REC || len == 0) {
+        l->rx_drops++;
+        return bt_ring_rx_skip(&c->ring, b, len);
+    }
+    l->rx_type = l->rx[3];
+    l->rx_len = len;
+    return rx_done(l) ? 1 : LINK_READ_ON;
+}
+
 // At most one chunk of bus work per call: a write, a read, or a look at the receive ring. The
 // receive steps run from RAM; restart, send and dispatch are flash helpers.
 static int RADIO_HOT_RAM(link_unit)(BtCtl *c, RadioSvc *svc, uint32_t now) {
@@ -348,7 +375,7 @@ static int RADIO_HOT_RAM(link_unit)(BtCtl *c, RadioSvc *svc, uint32_t now) {
         link_dispatch(c, l, now);
         return 1;
     }
-    if (!l->rx_len) {
+    if (!l->rx_len && l->rx_stage != LINK_RX_HEAD) {
         r = ack_irq(c, svc);
         if (r < 0) return r;
         if (!r && !c->rx_pending && (int32_t)(now - c->next_check_us) < 0) return 0;
@@ -356,25 +383,25 @@ static int RADIO_HOT_RAM(link_unit)(BtCtl *c, RadioSvc *svc, uint32_t now) {
             c->rx_pending = true;
             return 1;
         }
-        BTP(bool btp_safe = !c->rx_pending; uint32_t btp_t = time_us_32();)
-        r = bt_ring_rx_peek(&c->ring, b, l->rx);
-        BTP(if (btp_safe) btp_add(BTP_RX_SAFE, time_us_32() - btp_t);)
-        BTP(if (btp_safe && r == 1) bt_prof.b[BTP_RX_SAFE_HIT].calls++;)
+        bool owed = c->rx_pending;
+        BTP(uint32_t btp_t = time_us_32(); uint32_t btp_gap = rx_gap(c, l->host);)
+        r = bt_ring_rx_avail(&c->ring, b);
+        BTP(if (!owed) btp_add(BTP_RX_SAFE, time_us_32() - btp_t);)
+        BTP(if (!owed && r == 1) bt_prof.b[BTP_RX_SAFE_HIT].calls++;)
+        BTP(if (owed && r == 0) btp_add(BTP_RX_IRQ_EMPTY, now - c->next_check_us + btp_gap);)
+        // A record the safety check found first drops the stream interval until an interrupt announces one.
+        if (r == 1) c->rx_announced = owed;
         c->rx_pending = r == 1;
-        c->next_check_us = now + rx_gap(l->host);
+        c->next_check_us = now + rx_gap(c, l->host);
         if (r != 1) return r;
-        uint32_t len = (uint32_t)l->rx[0] | ((uint32_t)l->rx[1] << 8) | ((uint32_t)l->rx[2] << 16);
-        if (BT_RING_REC_HDR + round4(len) > BT_LINK_REC || len == 0) {
-            l->rx_drops++;
-            return bt_ring_rx_skip(&c->ring, b, len);
-        }
-        l->rx_type = l->rx[3];
-        l->rx_len = len;
         l->rx_got = 0;
-        l->rx_stage = LINK_RX_READ;
-        return 1;
+        l->rx_stage = LINK_RX_HEAD;
+    } else if (!l->rx_len && l->rx_got) {
+        r = link_head(c, l, b);
+        if (r != LINK_READ_ON) return r;
     }
-    r = bt_ring_rx_part_start(&c->ring, b, l->rx_got, c->xfer, round4(l->rx_len) - l->rx_got);
+    uint32_t end = l->rx_len ? BT_RING_REC_HDR + round4(l->rx_len) : bt_ring_used(c->ring.b2h_in, c->ring.b2h_out);
+    r = bt_ring_rx_part_start(&c->ring, b, l->rx_got, c->xfer, end - l->rx_got);
     if (r < 0) return r;
     BTP(bt_prof.b[BTP_XFER_START].calls++;)
     c->xfer_n = (uint32_t)r;
@@ -393,14 +420,10 @@ void RADIO_HOT_RAM(bt_ctl_collect)(BtCtl *c, RadioBus *b) {
     }
     uint32_t n = c->xfer_n / 4u, got = l->rx_got;
     const uint32_t *src = c->xfer + RADIO_F1_PAD_BYTES / 4u;
-    uint32_t *dst = (uint32_t *)(void *)(l->rx + BT_RING_REC_HDR + got);
+    uint32_t *dst = (uint32_t *)(void *)(l->rx + got);
     for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
-    got += 4u * n;
-    l->rx_got = got;
-    if (got == round4(l->rx_len)) {
-        l->rx_stage = LINK_RX_SKIP;
-        l->chunks += (got + BT_LINK_CHUNK - 1u) / BT_LINK_CHUNK;   // as many as 128 B steps once moved
-    }
+    l->rx_got = got + 4u * n;
+    if (l->rx_len) rx_done(l);
 }
 
 void bt_ctl_attach(BtCtl *c, BtLink *l) {

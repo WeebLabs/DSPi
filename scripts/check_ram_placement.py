@@ -241,7 +241,7 @@ RADIO_EXTRA = [
     ("ctrl_radio_ble_step", False),
     ("bt_ctl_poll", False),
     ("link_unit", True),
-    ("bt_ring_rx_peek", False),
+    ("bt_ring_rx_avail", False),
     ("bt_ring_rx_part_start", False),
     ("bt_ctl_collect", False),
     ("radio_bus_lease_read", False),

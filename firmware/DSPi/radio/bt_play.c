@@ -262,27 +262,40 @@ void bt_play_forget_trim(BtPlay *p) { p->integ = p->ppm = 0.0f; }
 // The flash callers (AAC, loss concealment) would otherwise pull them out of the RAM decode step.
 #define RING_INLINE inline __attribute__((always_inline))
 
-static bool ring_put(BtPlay *p, const uint8_t *f, uint16_t n) {
+// Room for an n-byte record at the tail: where its bytes go, length written, or NULL. The reader keys on
+// frames, so the record stays unseen until ring_commit().
+static uint8_t *ring_room(BtPlay *p, uint16_t n) {
     uint16_t need = (uint16_t)(n + 2u);
     if (!p->used) p->head = p->tail = 0;
     if (!p->used || p->tail > p->head) {
         if ((uint32_t)p->cap - p->tail < need) {
             uint16_t waste = (uint16_t)(p->cap - p->tail);
-            if (p->head < need) return false;
+            if (p->head < need) return NULL;
             if (waste >= 2u) p->ring[p->tail] = p->ring[p->tail + 1u] = 0;
             p->used = (uint16_t)(p->used + waste);
             p->tail = 0;
         }
     } else if ((uint32_t)p->head - p->tail < need) {
-        return false;
+        return NULL;
     }
     p->ring[p->tail] = (uint8_t)n;
     p->ring[p->tail + 1u] = (uint8_t)(n >> 8);
-    memcpy(p->ring + p->tail + 2u, f, n);
+    return p->ring + p->tail + 2u;
+}
+
+static void ring_commit(BtPlay *p, uint16_t n) {
+    uint16_t need = (uint16_t)(n + 2u);
     p->tail = (uint16_t)(p->tail + need);
     if (p->tail == p->cap) p->tail = 0;
     p->used = (uint16_t)(p->used + need);
     p->frames++;
+}
+
+static bool ring_put(BtPlay *p, const uint8_t *f, uint16_t n) {
+    uint8_t *q = ring_room(p, n);
+    if (!q) return false;
+    memcpy(q, f, n);
+    ring_commit(p, n);
     return true;
 }
 
@@ -1190,19 +1203,29 @@ void bt_play_codec_aptx(BtPlay *p, BtAptx *a, uint8_t *ring, uint32_t len) {
     p->smask = BT_PLAY_APTX_STG - 1u;
 }
 
-// The gathered record goes in; whole records go for room, oldest first, as bt_play_push() frames do.
-static void apt_put(BtPlay *p) {
-    BtAptx *a = p->apt;
-    a->cn = 0;
+// Room for one record; whole records go for room, oldest first, as bt_play_push() frames do.
+static uint8_t *apt_room(BtPlay *p) {
+    uint8_t *q;
     p->st.pushed++;
-    while (!ring_put(p, a->rec, BT_PLAY_APTX_REC)) {
-        if (!p->frames) return;   // unreachable: the ring holds hundreds
+    while (!(q = ring_room(p, BT_PLAY_APTX_REC))) {
+        if (!p->frames) return NULL;   // unreachable: the ring holds hundreds
         if (p->state != BT_PLAY_RUN) stage_clear(p);
         drop_oldest(p);
         p->st.overflow++;
         p->win_bad = true;
         if (p->state == BT_PLAY_RUN) p->cut = true;
     }
+    return q;
+}
+
+// The gathered record goes in.
+static void apt_put(BtPlay *p) {
+    BtAptx *a = p->apt;
+    a->cn = 0;
+    uint8_t *q = apt_room(p);
+    if (!q) return;
+    memcpy(q, a->rec, BT_PLAY_APTX_REC);
+    ring_commit(p, BT_PLAY_APTX_REC);
 }
 
 static void apt_begin(BtAptx *a) {
@@ -1257,11 +1280,20 @@ void bt_play_push_aptx(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t lost, u
         apt_begin(a);
         uint32_t k = BT_PLAY_APTX_BLOCKS - a->cn;
         if (k > blocks) k = blocks;
-        memcpy(a->rec + 1u + a->cn * APTX_HD_BLOCK, d, k * APTX_HD_BLOCK);
+        if (k == BT_PLAY_APTX_BLOCKS) {   // a whole record in the packet goes straight to the ring
+            uint8_t *q = apt_room(p);
+            if (q) {
+                q[0] = a->rec[0];
+                memcpy(q + 1u, d, BT_PLAY_APTX_REC - 1u);
+                ring_commit(p, BT_PLAY_APTX_REC);
+            }
+        } else {
+            memcpy(a->rec + 1u + a->cn * APTX_HD_BLOCK, d, k * APTX_HD_BLOCK);
+            a->cn = (uint8_t)(a->cn + k);
+            if (a->cn == BT_PLAY_APTX_BLOCKS) apt_put(p);
+        }
         d += k * APTX_HD_BLOCK;
         blocks -= k;
-        a->cn = (uint8_t)(a->cn + k);
-        if (a->cn == BT_PLAY_APTX_BLOCKS) apt_put(p);
     }
     pushed(p);
 }

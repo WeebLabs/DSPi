@@ -259,40 +259,50 @@ static void test_contract(void) {
     CHECK(F.violations == 1, "write into the B2H ring flagged");
 }
 
-// Chunked I/O (bt_ctl.c link mode): a 1,021 B ACL record read in leased reads, written 128 B at a time.
+// Chunked I/O (bt_ctl.c link mode): a 1,021 B ACL record read in leased reads, header with the first,
+// written 128 B at a time.
 static void test_chunked(void) {
     fresh();
     static uint8_t pkt[1100], got[1100], rec[1100];
-    uint8_t hdr[4];
-    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 0, "chunked: empty");
+    CHECK(bt_ring_rx_avail(&R, &B) == 0, "chunked: empty");
     preset(0, 3500);   // the record wraps
     fill(pkt, 1021, 9);
     fake_bt_queue(&F, BT_PKT_ACL, pkt, 1021);
-    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 1 && hdr[3] == BT_PKT_ACL && (hdr[0] | hdr[1] << 8) == 1021, "peek");
-    uint32_t want = 1024, off = 0, xfer[(RADIO_F1_PAD_BYTES + RADIO_F1_MAX + 4u) / 4u], ends = 0;
+    CHECK(bt_ring_rx_avail(&R, &B) == 1, "a record published");
+    uint32_t want = 4 + 1024, off = 0, xfer[(RADIO_F1_PAD_BYTES + RADIO_F1_MAX + 4u) / 4u], ends = 0;
     while (off < want) {
         int k = bt_ring_rx_part_start(&R, &B, off, xfer, want - off);
         CHECK(k > 0 && k <= 64, "part at %u started (%d bytes)", off, k);
         if (k <= 0) break;
-        if ((3500 + 4 + off + (uint32_t)k) % 4096 == 0) ends++;
+        if ((3500 + off + (uint32_t)k) % 4096 == 0) ends++;
         while (radio_bus_lease_collect(&B, RADIO_LEASE_BT, 2000) == RADIO_PENDING) fake_advance(&F, 10);
         memcpy(got + off, (uint8_t *)xfer + RADIO_F1_PAD_BYTES, (uint32_t)k);
         CHECK(R.b2h_out == 3500, "read index unmoved until the skip");
         off += (uint32_t)k;
+        if (off == (uint32_t)k)
+            CHECK(got[3] == BT_PKT_ACL && (got[0] | got[1] << 8) == 1021 && bt_ring_rx_head(&R, &B, 1021) == 1,
+                  "header with the first read");
     }
-    CHECK(memcmp(got, pkt, 1021) == 0 && ends == 1, "payload intact across the wrap, one read stopped at the ring end");
+    CHECK(memcmp(got + 4, pkt, 1021) == 0 && ends == 1, "payload intact across the wrap, one read stopped at the ring end");
     CHECK(bt_ring_rx_skip(&R, &B, 1021) == RADIO_OK && R.b2h_out == (3500 + 4 + 1024) % 4096 &&
           ram32(0x200C) == R.b2h_out, "skip publishes the read index");
-    CHECK(R.b2h_in == R.b2h_out, "the peek's write index shows nothing queued behind the record");
-    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 0, "empty again");
-    // Two records behind one peek: the write index it read still shows the second after the skip.
+    CHECK(R.b2h_in == R.b2h_out, "the index read shows nothing queued behind the record");
+    CHECK(bt_ring_rx_avail(&R, &B) == 0, "empty again");
+    // Two records behind one index read: the write index it read still shows the second after the skip.
     fake_bt_queue(&F, BT_PKT_ACL, pkt, 100);
     fake_bt_queue(&F, BT_PKT_ACL, pkt, 100);
     fake_advance(&F, 1.0);
-    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 1 && bt_ring_rx_skip(&R, &B, 100) == RADIO_OK && R.b2h_in != R.b2h_out,
+    CHECK(bt_ring_rx_avail(&R, &B) == 1 && bt_ring_rx_head(&R, &B, 100) == 1 &&
+          bt_ring_rx_skip(&R, &B, 100) == RADIO_OK && R.b2h_in != R.b2h_out,
           "second record known queued without another index read");
-    CHECK(bt_ring_rx_peek(&R, &B, hdr) == 1 && bt_ring_rx_skip(&R, &B, 100) == RADIO_OK && R.b2h_in == R.b2h_out,
+    CHECK(bt_ring_rx_avail(&R, &B) == 1 && bt_ring_rx_skip(&R, &B, 100) == RADIO_OK && R.b2h_in == R.b2h_out,
           "both taken");
+    // A header longer than what is published resynchronises on the write index.
+    fake_bt_queue(&F, BT_PKT_ACL, pkt, 100);
+    fake_advance(&F, 1.0);
+    uint32_t faults = R.faults;
+    CHECK(bt_ring_rx_avail(&R, &B) == 1 && bt_ring_rx_head(&R, &B, 200) == RADIO_ERR_FRAME &&
+          R.faults == faults + 1 && R.b2h_out == R.b2h_in, "an overlong header resynchronises");
     // Transmit: header and 1,021 B staged, written in parts, then published.
     preset(3800, 0);
     rec[0] = (uint8_t)(1021 & 0xFF);

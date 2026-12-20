@@ -563,11 +563,16 @@ static void led_heartbeat(uint32_t now, bool busy) {
         return;
     }
     // The blink waits while credit is down to the control reserve, which the link queries need.
-    if ((int32_t)(now - s_led_next_us) < 0 || !radio_ioctl_idle(s) || radio_svc_pause_running(s) ||
-        !radio_svc_spare_credit(s))
+    if ((int32_t)(now - s_led_next_us) < 0) return;
+    if (!radio_ioctl_idle(s) || radio_svc_pause_running(s) || !radio_svc_spare_credit(s)) {
+        BTP(bt_prof.b[BTP_LED_HELD].calls++;)
         return;
+    }
     // A blink waits for a pass with nothing else in it, unless that has not come for LED_DEFER_MAX_US.
-    if (busy && now - s_led_next_us < LED_DEFER_MAX_US) return;
+    if (busy && now - s_led_next_us < LED_DEFER_MAX_US) {
+        BTP(bt_prof.b[BTP_LED_DEFER].calls++;)
+        return;
+    }
     uint8_t mode = status_led_mode();
     bool want = mode == STATUS_LED_SOLID ? true : mode == STATUS_LED_OFF ? false : !s_led_on;
     if (want != s_led_on) {
@@ -707,9 +712,11 @@ static bool RADIO_HOT_RAM(pre_due)(uint32_t t0) {
            (uint16_t)(((w->state << 8) | w->reason) + 1u) != s_note;
 }
 
-static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
+// busy: this pass already moved bus data or ran LED_AFTER_US, so a due blink would defer (led_heartbeat()).
+static bool RADIO_HOT_RAM(tail_due)(uint32_t now, bool busy) {
     const RadioSvc *s = &s_radio.svc;
-    if (s_led_pending || (int32_t)(now - s_led_next_us) >= 0 || s->ioctl_state != RADIO_IOCTL_IDLE ||
+    int32_t led = (int32_t)(now - s_led_next_us);
+    if (s_led_pending || (led >= 0 && (!busy || (uint32_t)led >= LED_DEFER_MAX_US)) || s->ioctl_state != RADIO_IOCTL_IDLE ||
         (s_coex & COEX_OWED))
         return true;
 #ifdef DSPI_RADIO_BENCH
@@ -725,6 +732,36 @@ static bool RADIO_HOT_RAM(tail_due)(uint32_t now) {
 #endif
     return ctrl_radio_due(&s_radio, now) || bt_audio_poll_due(now) || net_mdns_due(&s_mdns, &s_radio.net, now);
 }
+
+#ifdef DSPI_BT_PROF
+// Bench: counts every reason a full pass holds (several can), mirroring tail_due() term by term.
+static RADIO_COLD void full_why(uint32_t now, bool hk, bool follow, bool ap, bool busy) {
+    const RadioSvc *s = &s_radio.svc;
+    BtProfBucket *b = bt_prof.b;
+    b[BTP_FULL_HK].calls += hk;
+    b[BTP_FULL_FOLLOW].calls += follow;
+    b[BTP_FULL_AP].calls += ap;
+    int32_t led = (int32_t)(now - s_led_next_us);
+    b[BTP_FULL_LED].calls += s_led_pending || (led >= 0 && (!busy || (uint32_t)led >= LED_DEFER_MAX_US));
+    b[BTP_LED_PEND].calls += s_led_pending;
+    b[BTP_LED_QUIET].calls += led >= 0 && !busy;
+    b[BTP_LED_LATE].calls += led >= 0 && (uint32_t)led >= LED_DEFER_MAX_US;
+    b[BTP_FULL_IOCTL].calls += s->ioctl_state != RADIO_IOCTL_IDLE;
+    b[BTP_FULL_COEX].calls += (s_coex & COEX_OWED) != 0;
+#ifdef DSPI_RADIO_BENCH
+    uint8_t pm = net_big_prof.pm_state;
+    b[BTP_FULL_BENCH].calls += pm == 1 || pm == 4 || pm == 5 || pm == 6 ||
+                               (s_big.on && s_radio.net.link && !s->big_buf) || (!s_big.on && s->big_buf == s_big_buf) ||
+                               cc_probe_due(&s_cc);
+#endif
+    b[BTP_FULL_CTRL].calls += ctrl_radio_due(&s_radio, now);
+    b[BTP_FULL_MDNS].calls += net_mdns_due(&s_mdns, &s_radio.net, now);
+    if (bt_audio_poll_due(now)) {
+        b[BTP_FULL_BTA].calls++;
+        bt_audio_poll_why(now);
+    }
+}
+#endif
 
 // Returns true when it built a TCP segment, which ends the pass.
 static RADIO_COLD bool pre_pass(uint32_t t0) {
@@ -932,7 +969,9 @@ static void RADIO_HOT_RAM(poll_body)(void) {
     bool follow = s_rx_follow;
     s_rx_follow = radio_boot_up_pass(&s_radio, hk || follow);
     uint32_t now = time_us_32(), ap = ap_next(now);
-    if (hk || follow || (int32_t)(ap - now) <= 0 || tail_due(now)) {
+    bool busy = s_radio.bus.transfers != xfers || now - t0 >= LED_AFTER_US;
+    if (hk || follow || (int32_t)(ap - now) <= 0 || tail_due(now, busy)) {
+        BTP(full_why(now, hk, follow, (int32_t)(ap - now) <= 0, busy);)
         tail_pass(t0, xfers, PASS_SNAP);
         if (s_rx_follow) wireless_due_us = t0;
         return;

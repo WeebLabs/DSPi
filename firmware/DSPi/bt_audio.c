@@ -641,7 +641,9 @@ static void media_aac(void *ctx, const uint8_t *d, uint16_t n, uint16_t need, ui
     sync_stream(s);
     uint32_t now = time_us_32();
     if ((flags & BT_AAC_BEGIN) && now - s->pull_us >= s->gap_us) pull_gap(s, now, true);
+    BTP(uint32_t btp_t = time_us_32();)
     bt_play_push_aac(&s->play, d, n, need, flags, now);
+    BTP(btp_add(BTP_STORE, time_us_32() - btp_t);)
     refresh_live();
 }
 #endif
@@ -658,7 +660,9 @@ static void media_aptx(void *ctx, const uint8_t *d, uint16_t n, uint16_t lost) {
     sync_stream(s);
     uint32_t now = time_us_32();
     if (d && now - s->pull_us >= s->gap_us) pull_gap(s, now, true);
+    BTP(uint32_t btp_t = time_us_32();)
     bt_play_push_aptx(&s->play, d, n, lost, now);
+    BTP(btp_add(BTP_STORE, time_us_32() - btp_t);)
     refresh_live();
 }
 #endif
@@ -1222,6 +1226,26 @@ bool RADIO_HOT_RAM(bt_audio_poll_due)(uint32_t now) {
     if (l) return l->host.ms.starts != s_auto_seen || reach_due(l, now);
     return true;   // the lease to take
 }
+
+#ifdef DSPI_BT_PROF
+// Counts which bt_audio_poll_due() terms hold, for the full-pass reason buckets (bench).
+void bt_audio_poll_why(uint32_t now) {
+    const BtSel *s = s_sel;
+    if (s) {
+        const BtPlay *p = &s->play;
+        if (bt_play_tick_due(p, now)) bt_prof.b[BTP_BTA_TICK].calls++;
+        if (now - s->win_us >= 1000000u) bt_prof.b[BTP_BTA_WIN].calls++;
+        const BtHost *h = s_bt ? &s_bt->host : NULL;
+        if (!injecting(s) && (h && h->av.state == BT_AV_STREAMING ? h->ms.starts != s_starts
+                                                                    : p->state != BT_PLAY_IDLE && !p->ending))
+            bt_prof.b[BTP_BTA_START].calls++;
+        bool live = bt_play_ready(p);
+        if (live != bt_audio_live || (!live && bt_audio_cpu_q8)) bt_prof.b[BTP_BTA_LIVE].calls++;
+    }
+    const BtLease *l = s_bt;
+    if (!l || l->host.ms.starts != s_auto_seen || reach_due(l, now)) bt_prof.b[BTP_BTA_REACH].calls++;
+}
+#endif
 
 void bt_audio_poll(bool busy) {
     (void)busy;
@@ -2061,7 +2085,7 @@ void bt_prof_read(uint8_t out[BT_PROF_LEN], uint16_t first) {
         memcpy(e + 8, &w, 2);
     }
 }
-_Static_assert(16 + 10 * BTP_PAGE <= BT_PROF_LEN && BTP_COUNT <= 2 * BTP_PAGE, "two DIAG.BT_PROF reads hold every bucket");
+_Static_assert(16 + 10 * BTP_PAGE <= BT_PROF_LEN && BTP_COUNT <= 3 * BTP_PAGE, "three DIAG.BT_PROF reads hold every bucket");
 #endif
 
 void bt_audio_bond_apply(RadioStoreRec *n) {

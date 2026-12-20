@@ -72,7 +72,7 @@ _Static_assert(BT_LINK_TX >= 4u + BT_ACL_HDR + BT_ACLQ_BYTES / 2u && BT_LINK_TX 
 // A received record is read, then released to the controller, then handed to the host, each in a
 // pass of its own; a send is checked for room, written, then published the same way. Received payload
 // moves in leased 64 B reads, each started in one pass and collected in a later one (bt_ctl_collect()).
-enum { LINK_RX_READ = 0, LINK_RX_SKIP, LINK_RX_DISPATCH };
+enum { LINK_RX_READ = 0, LINK_RX_SKIP, LINK_RX_DISPATCH, LINK_RX_HEAD };   // HEAD: the first read brings the header
 enum { LINK_TX_ROOM = 0, LINK_TX_WRITE, LINK_TX_PUBLISH };
 
 typedef struct {
@@ -80,7 +80,7 @@ typedef struct {
     uint8_t  scan;            // Write_Scan_Enable value the host runs with
     uint8_t  rx_type;
     uint16_t readies;         // BtCtl readies the host was started for
-    uint32_t rx_len, rx_got;  // payload of the record being read (0: none)
+    uint32_t rx_len, rx_got;  // payload length of the record being read (0: none), record bytes read
     uint32_t tx_total, tx_done;   // record bytes staged in tx and written so far
     uint8_t  rx_stage, tx_stage;  // LINK_RX_*, LINK_TX_*: one bus step per pass
     uint32_t rx_recs, tx_recs, rx_drops, chunks;
@@ -101,6 +101,7 @@ typedef struct {
     uint16_t patch_off;       // next patch record
     uint8_t  rec_done;        // bytes of that record already written
     bool     rx_pending;      // the ring may hold more than one record
+    bool     rx_announced;    // the last record found was owed by an interrupt or the ring index
     uint16_t upper;           // address bits 31..16 from the last type 4 record
 #ifdef DSPI_RADIO_BENCH
     uint16_t patch_ms, start_ms, start_ms_worst;

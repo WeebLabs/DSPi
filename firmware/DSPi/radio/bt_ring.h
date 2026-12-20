@@ -66,11 +66,14 @@ int bt_ring_recv(BtRing *r, RadioBus *b, uint8_t *buf, uint16_t cap, uint8_t *ty
 // Chunked record I/O for records too long for one pass (bt_ctl.c link mode). The read index
 // moves only in bt_ring_rx_skip() and the write index only in bt_ring_tx_publish(), so a record
 // abandoned half way is simply read again, or overwritten, by whoever comes next.
-// Header of the record at the read index into hdr: 1 when one is there, 0 when empty.
-int bt_ring_rx_peek(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]);
-// Payload bytes from offset off of that record (multiples of 4), started under the Bluetooth bus lease
-// and left running, never past the ring end, into buf as radio_bus_lease_read() lays it out.
-// Returns the bytes started (at most 64) or an error.
+// Reads the write index only: 1 when a record header's worth is published, 0 when empty.
+int bt_ring_rx_avail(BtRing *r, RadioBus *b);
+// Checks the payload length from the header read with the record against what is published: 1 when it
+// fits, else the ring is resynchronised on the write index and RADIO_ERR_FRAME returned.
+int bt_ring_rx_head(BtRing *r, RadioBus *b, uint32_t len);
+// Record bytes from offset off of that record, header included (multiples of 4), started under the
+// Bluetooth bus lease and left running, never past the ring end, into buf as radio_bus_lease_read() lays
+// it out. Returns the bytes started (at most 64) or an error.
 int bt_ring_rx_part_start(BtRing *r, RadioBus *b, uint32_t off, uint32_t *buf, uint32_t n);
 int bt_ring_rx_skip(BtRing *r, RadioBus *b, uint32_t len);   // len: the payload length
 // 1 when total record bytes fit the host-to-Bluetooth ring now, else 0.

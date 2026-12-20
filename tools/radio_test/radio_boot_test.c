@@ -869,10 +869,39 @@ static void test_bt_link_gate(void) {
     CHECK(!g_lh.waiting && F.now - t0 < 500.0 + 500.0 + 1000.0, "link gate: reply in %.0f us with no interrupt",
           F.now - t0);
     F.bt_no_fc = false;
+
+    // Streaming with records announced: the safety read waits RX_STREAM_US. A record it finds first
+    // (a missed interrupt) brings the 5 ms bound back until an interrupt announces one again.
+    g_lh.av.state = BT_AV_STREAMING;
+    recs = g_link.rx_recs;
+    link_queue_acl();
+    link_wait_recs(recs + 1u, 20000.0);
+    r0 = F.bt_b2h_in_reads;
+    s0 = F.now;
+    passes(12500);
+    double srate = (F.bt_b2h_in_reads - r0) / ((F.now - s0) / 1e6);
+    CHECK(RB.bt.rx_announced && srate > 35.0 && srate < 65.0, "link gate: streaming ring reads %.0f/s", srate);
+    F.bt_no_fc = true;
+    double sworst = 0;
+    for (int k = 0; k < 2; k++) {
+        recs = g_link.rx_recs;
+        link_queue_acl();
+        dt = link_wait_recs(recs + 1u, 50000.0);
+        CHECK(g_link.rx_recs == recs + 1u && !RB.bt.rx_announced, "link gate: streaming missed interrupt %d received", k);
+        if (k == 0) sworst = dt;
+        else CHECK(dt < 5000.0 + 2500.0, "link gate: the next missed one in %.0f us", dt);
+    }
+    CHECK(sworst < 20000.0 + 2500.0, "link gate: worst receive %.0f us streaming with no interrupt", sworst);
+    F.bt_no_fc = false;
+    recs = g_link.rx_recs;
+    link_queue_acl();
+    link_wait_recs(recs + 1u, 20000.0);
+    CHECK(RB.bt.rx_announced, "link gate: an announced record restores the stream interval");
+    g_lh.av.state = BT_AV_IDLE;
     CHECK(RB.bt.bus_errors == 0 && RB.bt.ring.faults == 0 && g_link.rx_drops == 0, "link gate: no ring errors");
     CHECK(F.violations == 0, "link gate: no violations (%s)", F.first_violation);
-    printf("link gate: idle %.0f ring reads/s, %.1f per packet, worst %.0f us without the interrupt\n", rate, per,
-           worst);
+    printf("link gate: idle %.0f ring reads/s, %.1f per packet, worst %.0f us without the interrupt; streaming %.0f/s, "
+           "worst %.0f us\n", rate, per, worst, srate, sworst);
     bt_ctl_detach(&RB.bt, &RB.bus);
 }
 

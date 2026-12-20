@@ -113,8 +113,15 @@ int bt_ring_recv(BtRing *r, RadioBus *b, uint8_t *buf, uint16_t cap, uint8_t *ty
     return 1;
 }
 
-int RADIO_HOT_RAM(bt_ring_rx_peek)(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_REC_HDR]) {
-    uint32_t in = 0, out = r->b2h_out;
+// The record does not fit what the radio published: resynchronise on its index.
+static RADIO_COLD int resync(BtRing *r, RadioBus *b) {
+    r->faults++;
+    int e = consume(r, b, r->b2h_in);
+    return e < 0 ? e : RADIO_ERR_FRAME;
+}
+
+int RADIO_HOT_RAM(bt_ring_rx_avail)(BtRing *r, RadioBus *b) {
+    uint32_t in = 0;
     int e = radio_bp_read32(b, r->base + BT_RING_B2H_IN, &in);
     if (e < 0) return e;
     if (bad_index(in)) {
@@ -122,21 +129,17 @@ int RADIO_HOT_RAM(bt_ring_rx_peek)(BtRing *r, RadioBus *b, uint8_t hdr[BT_RING_R
         return RADIO_ERR_FRAME;
     }
     r->b2h_in = (uint16_t)in;
-    uint32_t used = bt_ring_used(in, out);
+    uint32_t used = bt_ring_used(in, r->b2h_out);
     if (used == 0) return 0;
-    if (used >= BT_RING_REC_HDR) e = radio_bp_read(b, r->base + BT_RING_B2H + out, hdr, BT_RING_REC_HDR);
-    if (e < 0) return e;
-    uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16);
-    if (used < BT_RING_REC_HDR || BT_RING_REC_HDR + round4(len) > used) {
-        r->faults++;
-        e = consume(r, b, in);
-        return e < 0 ? e : RADIO_ERR_FRAME;
-    }
-    return 1;
+    return used < BT_RING_REC_HDR ? resync(r, b) : 1;
+}
+
+int bt_ring_rx_head(BtRing *r, RadioBus *b, uint32_t len) {
+    return BT_RING_REC_HDR + round4(len) > bt_ring_used(r->b2h_in, r->b2h_out) ? resync(r, b) : 1;
 }
 
 int RADIO_HOT_RAM(bt_ring_rx_part_start)(BtRing *r, RadioBus *b, uint32_t off, uint32_t *buf, uint32_t n) {
-    uint32_t o = (r->b2h_out + BT_RING_REC_HDR + off) & MASK, a = r->base + BT_RING_B2H + o;
+    uint32_t o = (r->b2h_out + off) & MASK, a = r->base + BT_RING_B2H + o;
     if (n > BT_RING_SIZE - o) n = BT_RING_SIZE - o;
     int e = radio_bp_set_window(b, a);
     return e < 0 ? e : radio_bus_lease_read(b, RADIO_LEASE_BT, a, buf, n);

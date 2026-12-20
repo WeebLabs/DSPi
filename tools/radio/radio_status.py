@@ -1479,18 +1479,43 @@ BT_PROF_BUCKETS = (
     ("IDLE_CTL", "POLL", "link step inside polls with no bus transaction"),
     ("POLL_LIGHT", "POLL", "light polls: housekeeping not due, skipped"),
     ("DLV_RAM", "DELIVER", "deliveries that never left RAM (no pull)"),
-    ("RX_IRQ", "CTL", "ring interrupts acknowledged, ring bit set"),
+    ("RX_IRQ", "CTL", "ring interrupts acknowledged"),
     ("RX_SAFE", "CTL", "safety ring checks (no interrupt pending)"),
     ("RX_SAFE_HIT", "CTL", "safety checks that found a record"),
     ("XFER_START", "CTL", "payload reads started without waiting (count)"),
     ("XFER_CHECK", "P_WIFI", "payload read completion checks"),
     ("POLL_TIMER", "POLL", "polls woken by the deadline alone (no lease, line low)"),
     ("SVC_SKIP", "P_WIFI", "radio service calls skipped, nothing due (count)"),
+    ("AV_RX", "HOST_RX", "AVDTP receive: media parse, statistics and the push"),
+    ("FULL_HK", "POLL", "full polls: pre_due() or TCP due (count)"),
+    ("FULL_FOLLOW", "POLL", "full polls: a Wi-Fi frame handed up last pass (count)"),
+    ("FULL_AP", "POLL", "full polls: AirPlay timer (count)"),
+    ("FULL_LED", "POLL", "full polls: LED heartbeat due or pending (count)"),
+    ("FULL_IOCTL", "POLL", "full polls: an ioctl in flight (count)"),
+    ("FULL_COEX", "POLL", "full polls: coexistence write owed (count)"),
+    ("FULL_BENCH", "POLL", "full polls: bench-only terms (count)"),
+    ("FULL_CTRL", "POLL", "full polls: UDP or BLE control due (count)"),
+    ("FULL_MDNS", "POLL", "full polls: mDNS due (count)"),
+    ("FULL_BTA", "POLL", "full polls: bt_audio_poll_due() (count)"),
+    ("BTA_TICK", "POLL", "  of those: playout window tick (count)"),
+    ("BTA_WIN", "POLL", "  of those: 1 s CPU window (count)"),
+    ("BTA_START", "POLL", "  of those: stream start or playout not idle (count)"),
+    ("BTA_LIVE", "POLL", "  of those: live flag to refresh (count)"),
+    ("BTA_REACH", "POLL", "  of those: lease, auto-switch or reachability (count)"),
+    ("RX_IRQ_EMPTY", "CTL", "ring checks owed by an interrupt or a skip that found nothing (us: since the last check)"),
+    ("LED_PEND", "POLL", "  LED: its ioctl in flight (count)"),
+    ("LED_QUIET", "POLL", "  LED: due, pass not busy at the gate (count)"),
+    ("LED_LATE", "POLL", "  LED: due past the 100 ms defer (count)"),
+    ("LED_HELD", "POLL", "LED blink held: ioctl busy, bus paused or no credit (count)"),
+    ("LED_DEFER", "POLL", "LED blink deferred: busy pass (count)"),
     ("METER", None, "core 0 meter shares at read time (not a bucket)"),
 )
 # The P_LED to P_MDNS regions run only in full polls (housekeeping due); light polls file the gate in P_TAIL.
 BT_PROF_NOTES = ("POLL_IDLE", "POLL_DEC", "IDLE_CTL", "POLL_LIGHT", "BUS_OTHER", "DLV_RAM", "RX_IRQ", "RX_SAFE",
-                 "RX_SAFE_HIT", "XFER_START", "POLL_TIMER", "SVC_SKIP")
+                 "RX_SAFE_HIT", "XFER_START", "POLL_TIMER", "SVC_SKIP", "FULL_HK", "FULL_FOLLOW", "FULL_AP",
+                 "FULL_LED", "FULL_IOCTL", "FULL_COEX", "FULL_BENCH", "FULL_CTRL", "FULL_MDNS", "FULL_BTA", "BTA_TICK",
+                 "BTA_WIN", "BTA_START", "BTA_LIVE", "BTA_REACH", "RX_IRQ_EMPTY",
+                 "LED_PEND", "LED_QUIET", "LED_LATE", "LED_HELD", "LED_DEFER")
 BT_PROF_REGIONS = tuple(n for n, _, _ in BT_PROF_BUCKETS if n.startswith("P_"))
 BT_PROF_META = ("METER",)   # filled at read time: radio share, Bluetooth share (Q8 percent), cpu0_load
 BT_PROF_PAGE = 24           # buckets per DIAG.BT_PROF reply
@@ -1700,7 +1725,7 @@ def fmt_bt_prof(pages):
                    f"worst {dr[2]} us); the rest pulled or ran the injector")
     ri, rs, rh, hrx = b["RX_IRQ"][0], b["RX_SAFE"][0], b["RX_SAFE_HIT"][0], b["HOST_RX"][0]
     if ri or rs:
-        out.append(f"ring gate  {ri} interrupts with the ring bit for {hrx} records received; {rs} safety checks "
+        out.append(f"ring gate  {ri} interrupts acknowledged for {hrx} records received; {rs} safety checks "
                    f"({rs * 1e6 / win:.0f}/s, avg {b['RX_SAFE'][1] / rs if rs else 0.0:.1f} us), {rh} of them found a "
                    "record the interrupt had not announced yet")
     xs, xc = b["XFER_START"][0], b["XFER_CHECK"]

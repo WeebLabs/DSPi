@@ -5,6 +5,7 @@
  * Protocol: Core Vol 3 Part A; research_bluetooth.md 3.
  */
 #include "bt_host.h"
+#include "bt_prof.h"
 
 #include <string.h>
 
@@ -366,7 +367,11 @@ static void pdu(BtHost *h, const uint8_t *p, uint16_t n) {
     uint8_t idx = (uint8_t)(c - h->ch);
     if (c->role == BT_ROLE_SDP) bt_sdp_rx(h, idx, p + BT_L2_HDR, len);
     else if (c->role == BT_ROLE_AVCTP) bt_rc_rx(h, idx, p + BT_L2_HDR, len);
-    else bt_av_rx(h, idx, p + BT_L2_HDR, len);
+    else {
+        BTP(uint32_t btp_t = time_us_32();)
+        bt_av_rx(h, idx, p + BT_L2_HDR, len);
+        BTP(btp_add(BTP_AV_RX, time_us_32() - btp_t);)
+    }
 }
 
 // One whole ACL packet, header included.

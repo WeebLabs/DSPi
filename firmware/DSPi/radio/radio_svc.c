@@ -771,7 +771,8 @@ static void irq_check(RadioSvc *s, uint32_t now) {
     if (radio_reg_read(b, RADIO_FN_BUS, RADIO_F0_INT_STATUS, 2, &v) < 0) return;
     s->stats.irq_polls++;
     if (v & RADIO_F0_INT_F1) s->bt_irq = true;
-    if (v) radio_reg_write(b, RADIO_FN_BUS, RADIO_F0_INT_STATUS, 2, v);
+    // Bit 13 follows the SDIO core's bit 5 and a write here cannot clear it, so it alone needs no write.
+    if (v & ~RADIO_F0_INT_F1) radio_reg_write(b, RADIO_FN_BUS, RADIO_F0_INT_STATUS, 2, v);
 }
 
 void radio_svc_poll(RadioSvc *s) {
