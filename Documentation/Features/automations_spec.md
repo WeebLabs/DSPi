@@ -1,17 +1,19 @@
 # Automations
 
-*Spec version 1 (draft, not implemented). Proposed for caps v27, directory V30.
-Companion to `control_surfaces_groups_macros_spec.md`, which stays
-authoritative for macro steps, the sequencer and groups.*
+*Spec version 2 (draft, not implemented). Proposed for caps v28, directory V31.
+Companion to `control_surfaces_macros_spec.md`, which stays authoritative for
+macro steps, channel masks and the sequencer.*
 
-*Last updated: 2026-12-16*
+*Last updated: 2026-12-21 (revised against caps v27: channel masks in terms,
+free wire numbers, release delay, dropout handling, own-change rule, boot
+window, new breaker, triggers kept out of the directory cache)*
 
 An automation is "when something happens, and only if certain things are true,
 do these steps". The steps are an existing macro. This spec adds the "when"
 and the "only if", so a macro can run by itself as well as from a button.
 
-Example: when AC-3 or DTS is detected on the input, and only if the input is
-S/PDIF 1, load preset 3.
+Example: when DTS is detected on the input, and only if the input is S/PDIF 1,
+load preset 3.
 
 Nothing here adds a path to the audio pipeline. An automation ends in a macro
 fire, and every macro step still dispatches through `vc_set()` with
@@ -25,8 +27,8 @@ construction.
 
 | Part | Meaning | Stored in |
 |---|---|---|
-| When | Up to 3 events. Any one of them starts the automation | New trigger block |
-| Only if | Up to 3 conditions. All must hold, each may be inverted | New trigger block |
+| When | Up to 3 events. Any one of them starts the automation, or all together with a flag | New trigger block |
+| Only if | Up to 3 conditions. All must hold when the run starts | New trigger block |
 | Do | Up to 8 steps | Existing `CsMacro` |
 
 There are 8 automations, one per macro slot. Automation *n* is macro *n* plus
@@ -39,90 +41,123 @@ names `CS.MACRO*` and `CS_NOUN_MACRO` do not change.
 
 ### 1.2 Events and conditions are both noun comparisons
 
-A term is `{noun, op, target, index, value}`. It reads a Control Surfaces noun
-through `cs_noun_get()`, the same read an indicator LED uses, and compares it
-with `value`.
+A term compares a Control Surfaces noun with a value. It reads the noun
+through `cs_noun_get()`, the same read an indicator LED uses.
 
 - A **condition** is a term that is true or false right now.
-- An **event** is the moment a term goes from false to true and stays true for
-  the hold-off time.
+- An **event** is the moment a term becomes true, after filtering.
+
+An event term has two delays, the same idea as an LED's `on_delay` and
+`off_delay`. It counts as true once it has been true for `hold_off`, and as
+false again only once it has been false for `release`. The release delay is what
+stops a short dropout or a quiet passage from firing the automation again.
 
 So "DTS detected" is the event `SPDIF_FORMAT == DTS`, and "input is not
 Bluetooth" is the condition `INPUT_SOURCE != 7`. No second event vocabulary is
 needed, and every readable noun added later becomes usable in automations with
 no further work.
 
-The three forms the user asked for map as follows.
-
 | User intent | Encoding |
 |---|---|
-| X or Y | two events |
-| X and Y | event X, condition Y |
-| X but not Y | event X, condition Y with `!=` |
+| X or Y | Two events |
+| When X happens, if Y is already true | Event X, condition Y |
+| When X happens, unless Y | Event X, condition Y with `!=` |
+| Once X and Y are both true, in either order | Two events with `CS_AUTO_FLAG_ALL_EVENTS` |
+
+The second and fourth rows differ. A condition is only checked when an event
+fires, so a condition that becomes true later starts nothing. Console should
+word the two choices so that the difference is visible.
 
 Nested expressions such as "(X and Y) or (Z and not W)" are out of scope. Two
 automations with the same steps cover them.
 
-### 1.3 Manual triggers are unchanged
+### 1.3 Manual triggers
 
 A button gesture, an IR command and `CS.MACRO_FIRE` still fire the macro
 directly. By default they ignore the conditions. Setting
-`CS_AUTO_FLAG_GATE_MANUAL` makes a manual fire obey the conditions too. A fire
-refused this way reports `CS_STATUS_CONDITION_FALSE`.
+`CS_AUTO_FLAG_GATE_MANUAL` makes a manual fire obey the conditions too.
+
+A refused `CS.MACRO_FIRE` STALLs with `VC_ERR_STATE` and posts
+`CS_STATUS_CONDITION_FALSE`. A refused button or IR command does nothing and is
+reported by the notification in section 3.
+
+### 1.4 Worked example: a preset for DTS, and back again
+
+| | Automation 1 | Automation 2 |
+|---|---|---|
+| When | `SPDIF_FORMAT == DTS` | `SPDIF_FORMAT != DTS` |
+| Only if | `INPUT_SOURCE == 1` | `PRESET == 2` (shown to the user as preset 3) |
+| Do | SET `PRESET` 2 | TRIGGER `PRESET_PREVIOUS` |
+
+The condition on automation 2 matters. Without it, a user who picks another
+preset while DTS plays would be moved off it when DTS ends.
+
+Loading the preset stops and restarts the S/PDIF receiver, which clears the
+detected format until DTS is found again. Neither automation may react to that.
+Section 4.2 is the rule that prevents it.
 
 ## 2. Wire reference
 
 All structures are packed, little-endian, and identical on the wire and in
 flash.
 
-### 2.1 `CsAutoTerm` (6 bytes)
+### 2.1 `CsAutoTerm` (8 bytes)
 
-| Offset | Field | Notes |
+The field order matches the first 8 bytes of `CsMacroStep`.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 1 | `noun` | `CsNoun`, see section 6 for the ones allowed |
+| 1 | 1 | `op` | `CsAutoOp`. 0 = empty term |
+| 2 | 1 | `flags` | `CS_FLAG_REQUIRE_ALL` (0x80) or 0 |
+| 3 | 1 | `index` | band for `DSP_BAND` nouns, else 0 |
+| 4 | 2 | `targets` | channel mask, as `CsBinding.targets` |
+| 6 | 2 | `value` | int16, as `CsBinding.value` |
+
+| `CsAutoOp` | Name | True when |
 |---|---|---|
-| 0 | `noun` | `CsNoun`. Must be readable and of kind bool, enum or continuous |
-| 1 | `op` | `CsAutoOp`. 0 = empty term |
-| 2 | `target` | channel index for targeted nouns, else 0 |
-| 3 | `index` | filter band for `CS_TARGET_DSP_BAND` nouns, else 0 |
-| 4 | `value` | int16, same units as `CsBinding.value` |
-
-`CsAutoOp` values are below.
-
-| Value | Name | True when |
-|---|---|---|
-| 0 | `CS_AUTO_OP_NONE` | never (empty slot) |
+| 0 | `CS_AUTO_OP_NONE` | never (empty term) |
 | 1 | `CS_AUTO_OP_EQ` | noun == value |
 | 2 | `CS_AUTO_OP_NE` | noun != value |
-| 3 | `CS_AUTO_OP_GE` | noun >= value (continuous and enum nouns) |
-| 4 | `CS_AUTO_OP_LT` | noun < value (continuous and enum nouns) |
+| 3 | `CS_AUTO_OP_GE` | noun >= value |
+| 4 | `CS_AUTO_OP_LT` | noun < value |
 
-Groups are not allowed in terms. Text nouns and trigger nouns are rejected.
+`EQ` and `NE` are for bool and enum nouns. `GE` and `LT` are for continuous
+nouns. A term with several channels is compared per channel and is true when
+any channel matches, or when all of them do with `CS_FLAG_REQUIRE_ALL`, as for
+indicators.
 
-### 2.2 `CsAutoTrigger` (40 bytes)
+### 2.2 `CsAutoTrigger` (54 bytes)
 
-| Offset | Field | Notes |
-|---|---|---|
-| 0 | `flags` | `CS_AUTO_FLAG_*` |
-| 1 | `reserved` | write 0 |
-| 2 | `hold_off` | uint16, 10 ms units. Time an event must stay true before it fires |
-| 4 | `events[3]` | `CsAutoTerm`. Any one fires |
-| 22 | `conditions[3]` | `CsAutoTerm`. All non-empty ones must be true |
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 1 | `flags` | `CS_AUTO_FLAG_*` |
+| 1 | 1 | `reserved` | write 0 |
+| 2 | 2 | `hold_off` | 10 ms units. 0 = no delay |
+| 4 | 2 | `release` | 10 ms units. 0 = the default of 2 s |
+| 6 | 24 | `events[3]` | `CsAutoTerm` |
+| 30 | 24 | `conditions[3]` | `CsAutoTerm`. All non-empty ones must be true |
 
-Flags are below.
+Both delays reach 655 s. `release` treats 0 as the default because a missing
+release delay is the usual cause of an automation that repeats.
 
-| Bit | Name | Meaning |
+| Flag | Name | Meaning |
 |---|---|---|
 | 0x01 | `CS_AUTO_FLAG_ENABLED` | Events are watched. Clear = manual only |
 | 0x02 | `CS_AUTO_FLAG_GATE_MANUAL` | Manual fires obey the conditions |
-| 0x04 | `CS_AUTO_FLAG_FIRE_AT_BOOT` | An event already true at boot fires once |
+| 0x04 | `CS_AUTO_FLAG_FIRE_AT_BOOT` | Events already true at power-on count (section 4.4) |
+| 0x08 | `CS_AUTO_FLAG_ALL_EVENTS` | Fires when all non-empty events become true together, instead of on any one |
 
-All-zero means "no trigger". Console should default `hold_off` to 50 (500 ms)
-for a new automation.
+All-zero means "no trigger". The record fits the 64-byte vendor SET buffer.
 
-### 2.3 `CsAutoConfig` (324 bytes, flash)
+For a new automation Console should set `ENABLED`, `FIRE_AT_BOOT` and a
+`hold_off` of 50 (500 ms).
 
-`{version = 1, flags, reserved[2], triggers[8]}`. Bit 0 of `flags` is the
-global arm switch (section 4.6). All-zero means no automations, so a migrated
-directory needs no seeding.
+### 2.3 `CsAutoConfig` (436 bytes, flash)
+
+`{version = 1, flags, reserved[2], triggers[8]}`. Bit 0 of `flags` is
+`CS_AUTO_CFG_DISARMED`. It is stored inverted so that an all-zero block is
+armed and empty, and a migrated directory needs no seeding.
 
 ### 2.4 `CsAutoStatusPacket` (24 bytes)
 
@@ -130,33 +165,29 @@ directory needs no seeding.
 |---|---|---|
 | 0 | `max_events` | 3 |
 | 1 | `max_conditions` | 3 |
-| 2 | `armed` | global arm switch |
-| 3 | `pending_mask` | automations queued to run |
-| 4 | `tripped_mask` | automations stopped by the breaker (section 4.5) |
-| 5 | `last_fired` | index of the last automatic fire, 0xFF = none since boot |
-| 6 | `last_event` | event term (0-2) that caused it |
-| 7 | `reserved` | 0 |
+| 2 | `state` | bit 0 armed, bit 1 boot window still open |
+| 3 | `running` | automation whose automatic run is active, 0xFF = none |
+| 4 | `pending_mask` | automations waiting to run |
+| 5 | `tripped_mask` | automations stopped by the breaker (section 4.6) |
+| 6 | `last_fired` | last automatic run started, 0xFF = none since boot |
+| 7 | `last_event` | event term (0-2) that caused it |
 | 8 | `status[8]` | stored-record validity per automation, `CS_STATUS_*` |
-| 16 | `fire_count[8]` | automatic fires since boot, saturating |
+| 16 | `fire_count[8]` | automatic runs since boot, saturating |
 
-### 2.5 New nouns (caps v27)
+### 2.5 New nouns (caps v28)
 
-| Noun | Kind | Notes |
-|---|---|---|
-| `CS_NOUN_SPDIF_FORMAT` | enum, read-only | 0 PCM, 1 AC-3, 2 DTS, 3 other (`IEC61937_FORMAT_*`) of the active S/PDIF input. 0 when another input is selected |
-| `CS_NOUN_BT_CONNECTED` | bool, read-only | a phone is connected (radio builds) |
-| `CS_NOUN_PRESET_PREVIOUS` | trigger | load the preset that was active before the most recent load |
-| `CS_NOUN_AUTOMATION_ARM` | bool | the global arm switch, so a button or LED can use it |
+| Value | Noun | Kind | Notes |
+|---|---|---|---|
+| 107 | `CS_NOUN_SPDIF_FORMAT` | enum, read-only | 0 PCM, 1 AC-3, 2 DTS, 3 other (`IEC61937_FORMAT_*`) of the active S/PDIF input. 0 when another input is selected |
+| 108 | `CS_NOUN_BT_CONNECTED` | bool, read-only | A phone is connected (radio builds) |
+| 109 | `CS_NOUN_PRESET_PREVIOUS` | trigger | Loads the last preset that differs from the active one |
+| 110 | `CS_NOUN_AUTOMATION_ARM` | bool | The global arm switch, so a button or LED can use it |
 
-`CS_NOUN_PRESET_PREVIOUS` is what makes "go back when DTS ends" a one-step
-automation. It keeps one preset index in RAM and has nothing to restore until
-a load has happened.
+`CS_NOUN_PRESET_PREVIOUS` loads through the same deferred path as
+`CS_NOUN_PRESET`. Loading the active preset again does not change what
+"previous" means. It does nothing until a preset change has happened.
 
-Existing nouns already usable as terms include `PRESET`, `INPUT_SOURCE`,
-`SPDIF_LOCK`, `SAMPLE_RATE`, `USB_STREAMING`, `BT_PLAYING`, `WIFI_CONNECTED`,
-`LG_PRESENT`, `LG_MUTED`, `CLIP`, `USER_MUTE` and the level meters.
-
-`caps_version` = 27 and `noun_count` grows by four. `CsCapsHeader` and
+`caps_version` = 28 and `noun_count` grows by four. `CsCapsHeader` and
 `CsExtStatusPacket` do not change size.
 
 ## 3. Commands (`CS` page 0x0A)
@@ -168,18 +199,25 @@ persists and `CS.REVERT` restores. The `cs_last_slot` tag for a trigger SET is
 
 | Command | Cmd | Dir | Address | Size | Notes |
 |---|---|---|---|---|---|
-| `CS.AUTO_TRIGGER` | 0x53 | GET, SET | automation 0-7 | 40 | `CsAutoTrigger`. All-zero clears |
-| `CS.AUTO_STATUS` | 0x54 | GET | none (0) | 24 | `CsAutoStatusPacket` |
-| `CS.AUTO_ARM` | 0x5A | GET, SET | none (0) | 1 | Global arm switch. A SET of 1 also clears `tripped_mask` |
+| `CS.AUTO_TRIGGER` | 0x5A | GET, SET | automation 0-7 | 54 | `CsAutoTrigger`. All-zero clears |
+| `CS.AUTO_STATUS` | 0x5B | GET | none (0) | 24 | `CsAutoStatusPacket` |
+| `CS.AUTO_ARM` | 0x5C | GET, SET | none (0) | 1 | 0 disarm, 1 arm, 2 arm and clear `tripped_mask`. GET returns 0 or 1 |
 
-New status codes are `CS_STATUS_INVALID_TRIGGER` 0x22 (bad term, flag or
-reserved byte) and `CS_STATUS_CONDITION_FALSE` 0x23 (gated manual fire
+New status codes are `CS_STATUS_INVALID_TRIGGER` 0x27 (bad term, flag or
+reserved byte) and `CS_STATUS_CONDITION_FALSE` 0x28 (gated manual fire
 refused).
 
-New notification `NOTIFY_EVT_CS_AUTOMATION` 0x16, 8 bytes:
-`[ver=2, evt=0x16, flags=0, seq, automation, reason, event_term, 0]`. Reason is
-1 fired, 2 tripped, 3 dropped (conditions false or event no longer true). It
-needs both the push and its `notify_peek_next_for` case.
+New notification `NOTIFY_EVT_CS_AUTOMATION` 0x17, 8 bytes:
+`[ver=2, evt=0x17, flags=0, seq, automation, reason, event_term, 0]`. It needs
+both the push and its `notify_peek_next_for` case.
+
+| Reason | Meaning |
+|---|---|
+| 1 | Run started |
+| 2 | Tripped by the breaker |
+| 3 | Dropped, a condition is false |
+| 4 | Dropped, the event is no longer true |
+| 5 | Gated manual fire refused (`event_term` 0xFF) |
 
 No existing GET changes length or meaning, so the ESP32 front panel client is
 unaffected.
@@ -193,128 +231,259 @@ automation per tick, so every term is sampled every 8 ms. There are no hooks
 at the places that change state. A change that lasts under 8 ms is not seen,
 which is intended.
 
-Sampling pauses while `preset_load_pending`, `factory_reset_pending` or
-`bulk_params_pending` is set, so half-applied state is never compared. It
-resumes after the replace lands, and any term that changed as a result is then
-seen as a normal edge.
+`control_surfaces_tick()` returns early today when no binding is active and no
+macro is running. An enabled trigger or a pending run must also keep it alive,
+or automations would never run on a device with no controls fitted.
 
-### 4.2 Events, hold-off and arming
+Some nouns report a placeholder when they have nothing to read. A term on one
+of those is false for every `op`, `NE` and `LT` included.
 
-Each event term keeps one bit of last state and one hold-off timer. When the
-term goes false to true the timer starts. If the term is still true when
-`hold_off` has elapsed, the event fires. If it goes false first, the timer is
-dropped and nothing fires. The event cannot fire again until the term has been
-false.
+| Noun | No reading when |
+|---|---|
+| `SAMPLE_RATE`, `DISPLAY_PAGE` | the value is 255 |
+| `WIFI_RSSI`, `BT_SIGNAL` | the value is at its -100 floor |
 
-At boot, after a trigger edit, and after `CS.REVERT`, every event term is
-sampled once without firing. With `CS_AUTO_FLAG_FIRE_AT_BOOT`, the boot sample
-is treated as false instead, so a term already true fires once after its
-hold-off. That gives a "run at power-on" automation with no special event.
+The meters behind `LEVEL` freeze at their last value when audio stops. A term on
+`LEVEL` therefore reads -60 dB while `pipeline_producer_is_streaming()` is
+false, as `INPUT_LEVEL_MAX` already does.
+
+### 4.2 Dropouts the device causes itself
+
+State the device is in the middle of replacing must never look like an event.
+Two rules cover this. In both, a paused term keeps its state and its timers do
+not advance.
+
+1. **All terms pause** while `preset_load_pending`, `factory_reset_pending`,
+   `bulk_params_pending` or `input_source_change_pending` is set.
+2. **S/PDIF terms pause** (`SPDIF_LOCK`, `SPDIF_FORMAT`, `LG_PRESENT`,
+   `LG_MUTED`) from `spdif_input_suspend()` until the receiver has been locked
+   for 200 ms. The pause ends early if the input source changes, and after 3 s
+   if the receiver does not lock.
+
+Rule 2 is needed because preset loads and most flash writes suspend the
+receiver, and suspending it resets the format detector to PCM. Without the
+rule, the example in section 1.4 would reload its preset until the breaker
+stopped it, and a `CS.SAVE` from Console would fire DTS automations. The 200 ms
+covers two of the longest legal gaps between DTS bursts, 4096 frames, which is
+93 ms at 44.1 kHz.
+
+A dropout caused by the source, such as a TV changing channel, is not paused.
+The `release` and `hold_off` delays filter it.
 
 ### 4.3 Firing and the queue
 
-A fired event sets the automation's bit in `pending_mask`. When the sequencer
-is idle, the lowest pending automation is taken and checked.
+An event fires when its filtered state goes from false to true. With
+`CS_AUTO_FLAG_ALL_EVENTS` the automation fires when the last of its events
+becomes true. It cannot fire again until a filtered state has gone false.
 
-1. The event term that fired it must still be true.
+A fired event sets the automation's bit in `pending_mask`. When the sequencer
+is idle and no revert is running, the lowest pending automation is taken and
+checked.
+
+1. The events that fired it must still be true.
 2. Every non-empty condition must be true.
 
 If either fails the run is dropped and reported. Otherwise the macro starts
 exactly as `control_surfaces_macro_fire()` starts it today.
 
-Automatic fires never cancel a running macro. They wait their turn. A manual
+Automatic runs never cancel a running macro. They wait their turn. A manual
 fire keeps today's behaviour and cancels whatever is running, whether a person
-or an automation started it. Pending automatic fires survive that and run
+or an automation started it. Pending automatic runs survive that and run
 afterwards.
 
-### 4.4 Direct effects do not retrigger
+Manual and automatic runs share one sequencer by design, so a macro with a long
+`pre_delay` holds back every automation. One step can wait almost 11 minutes.
+Console should warn when a macro's delays add up to more than 10 s, and
+`pending_mask` shows what is waiting.
 
-When a run started by an automation finishes, every event term on a
-**settable** noun is resampled without firing. So an automation that loads
-preset 3 does not set off "when preset is 3".
+### 4.4 Boot, edits and re-arming
 
-Terms on **read-only** nouns are not resampled. If an automation switches to
+After a trigger edit, a `CS.REVERT` or re-arming, every event term takes its
+current value as its state without firing. Pending runs of an edited automation
+are cleared, and `CS.REVERT` clears all of them.
+
+At boot, sources take time to appear. An S/PDIF input may lock 300 ms after
+power-on and Wi-Fi may join several seconds later. A 10 s **boot window**
+therefore opens when Control Surfaces start.
+
+- With `CS_AUTO_FLAG_FIRE_AT_BOOT`, every event starts false and is watched
+  from the first sample. Anything already true, or becoming true in the window,
+  fires once after its hold-off.
+- Without the flag, event terms follow their live value during the window and
+  never fire. Watching starts when the window closes.
+
+The flag's effect then does not depend on how fast a source locks. It also
+gives a "run at power-on" automation with no special event.
+
+### 4.5 An automation's own changes do not trigger events
+
+A step dispatched by an automatic run marks the event terms it can affect, on
+every automation. A marked term follows its live value without firing.
+
+| Step | Terms marked |
+|---|---|
+| `PRESET`, `PRESET_RELOAD`, `PRESET_PREVIOUS` | every term on a settable noun |
+| Any other | terms on the same noun and `index` with an overlapping channel |
+
+A noun is settable if it accepts any action other than the indicator ones.
+
+The marks clear 500 ms after the change has landed. It has landed when the step
+has no BUSY work left and none of the flags in rule 1 of section 4.2 is set.
+Another dispatch restarts the 500 ms. The marks belong to the change and not to
+the run, so they behave the same when a button cancels the run halfway.
+
+So an automation that loads preset 3 does not set off "when preset is 3", and
+an automation that switches the input does not set off "when input is S/PDIF 1",
+although the switch lands after the macro has finished. A change the user makes
+to an unmarked noun during a run still counts.
+
+Terms on **read-only** nouns are never marked. If an automation switches to
 S/PDIF and the input then locks, "when S/PDIF locks" fires as normal. That is
 a real consequence in the outside world and the user should be able to chain
 on it.
 
-Runs started by hand never suppress anything. A button that loads preset 3
-does fire "when preset is 3".
+Runs started by hand never mark anything. A button that loads preset 3 does
+fire "when preset is 3".
 
-### 4.5 Breaker
+### 4.6 Breaker
 
-Indirect chains can still loop, for example one automation switching to
-S/PDIF on some condition and another switching away when DTS appears. An
-automation that fires automatically more than 4 times in 10 seconds is
-tripped. Its bit is set in `tripped_mask`, it stops watching events, and
-`NOTIFY_EVT_CS_AUTOMATION` reports it. Manual fires still work. It re-arms on
-the next edit of its trigger, on `CS.AUTO_ARM` = 1, or at boot.
+Chains through read-only nouns can still loop. Each automation has a budget of
+8 automatic runs, and gets one back every 3 minutes up to that maximum. An
+automation that fires with no budget left is tripped. Its bit is set in
+`tripped_mask`, it stops watching events, and the notification reports it.
+Manual fires still work.
 
-### 4.6 Global arm switch
+One budget catches both kinds of loop. A fast loop trips after 8 runs. A slow
+one trips once it has averaged more than 20 runs an hour for long enough, which
+a rate limit over a few seconds would never notice. That matters because a load
+of a different preset writes the directory sector each time. A loop slower than
+one run every 3 minutes is not caught, which caps the wear from one automation
+at 480 directory writes a day with one preset load per run.
+
+A tripped automation re-arms with a full budget at boot, on an edit of its
+trigger, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1
+only, so a macro cannot clear its own trip.
+
+### 4.7 Global arm switch
 
 When disarmed, no event fires and `pending_mask` is cleared. A running macro
-finishes. Manual fires and manual gating still work. Re-arming resamples every
-event term without firing. The switch is stored with `CS.SAVE`.
+finishes. Manual fires and manual gating still work.
 
-### 4.7 Flash writes
+The switch is part of the live CS config. Changing it marks the config dirty,
+`CS.SAVE` stores it, and an unsaved change is lost at reboot or `CS.REVERT`.
 
-A macro step that saves waits for the write as it does today. Sampling simply
-misses the 45 ms blackout, which is shorter than any sensible hold-off.
+### 4.8 Flash writes
 
-## 5. Persistence (directory V30)
+A macro step that saves waits for the write as it does today. Sampling misses
+the 45 ms blackout. The receiver restart that follows the write is covered by
+rule 2 of section 4.2.
 
-`PresetDirectory` gains `cs_auto` (324 B) appended after the status LED block.
-The directory grows from 3459 to 3783 bytes of the 4096-byte sector, leaving
-313 bytes. `DIR_VERSION_CURRENT` = 30. The V29 layout is the V30 prefix, so
-the migration is a prefix copy with the new block zeroed, with a frozen V29
-snapshot and static asserts as in earlier bumps.
+## 5. Persistence (directory V31)
 
-`dir_sanitize_cs_auto()` checks the blob version, flags and reserved bytes on
-load and zeroes an implausible trigger. Term nouns and targets depend on the
+The triggers are stored in the directory sector but kept out of the RAM
+directory cache. The engine holds the only RAM copy, its live one.
+
+| Addition | Bytes | Where | In the RAM cache |
+|---|---|---|---|
+| `previous_slot`, `reserved[3]` | 4 | end of `PresetDirectory`. Slot number + 1, 0 = none | yes |
+| `cs_auto` | 436 | `CsAutoConfig`, right after `PresetDirectory` in the sector | no |
+| `cs_auto_crc` | 4 | after `cs_auto` | no |
+
+The sector use grows from 3455 to 3899 of 4096 bytes, leaving 197 bytes.
+`DIR_VERSION_CURRENT` = 31. The V30 layout is the V31 prefix, so the migration
+is a prefix copy with the additions zeroed, with a frozen V30 snapshot and
+static asserts as in earlier bumps.
+
+The block has its own CRC, and the directory CRC covers only
+`PresetDirectory`. A damaged block then loses the automations and nothing else.
+`preset_stored_cs_auto()` returns the block in flash, or an all-zero one when
+the stored directory is older than V31 or the CRC does not match. Boot and
+`CS.REVERT` load the live copy through it.
+
+**Every directory write must carry the block.** The write erases the whole
+sector, and most directory writes have nothing to do with automations.
+`dir_flush()` therefore builds the sector in the flash stage from the RAM cache
+and one of two sources.
+
+- `CS.SAVE` writes the live triggers.
+- Every other write copies the stored block from flash before the erase. An
+  unsaved trigger edit must not be saved by a preset load.
+
+A failed write can leave the sector without a valid block while the live copy
+is still good. The write then reports the error as today, and the next
+`CS.SAVE` restores the block.
+
+`previous_slot` is updated wherever `last_active_slot` changes to a different
+slot through a preset load or save. That code already writes the directory, so
+it costs no extra flash write and "previous" survives a reboot. The boot load
+does not touch it. Deleting the preset it names clears it, and so does a boot
+load that makes it equal to the active slot.
+
+Loading the live copy checks the blob version, flags and reserved bytes and
+zeroes an implausible trigger. Nouns and channels depend on the
 platform and build, so they validate at apply time.
 
-Boot order is groups, macros, automations, then bindings. Automations are
-device-global, like all CS config. Factory reset and preset load or save do
-not touch them.
+Boot order is macros, bindings, then automations. Terms may name an aux output,
+which lives in a binding slot. Automations are device-global, like all CS
+config. Factory reset and preset load or save do not touch them.
 
-`dir_drop_removed_output()` and any later noun removal must clear terms that
-reference a removed noun or channel, as they already do for macro steps.
+Any later removal of a noun or channel must clear the terms that name it, as
+the V30 conversion does for macro steps.
 
 ## 6. Validation summary
 
 Trigger SET:
-- flags within the defined bits, reserved bytes 0
-- each non-empty term has a valid `op`
-- the noun exists in this build, is readable, and is bool, enum or continuous
-- `GE` and `LT` only on continuous or enum nouns
-- `target` and `index` valid for the noun, same rules as a binding
-- `value` in range per `cs_validate_values`
+- `flags` within the defined bits, `reserved` 0
+- `CS_AUTO_FLAG_ENABLED` needs at least one non-empty event
+- each empty term is all zero, and each other term has a valid `op`
+- the noun exists in this build, is bool, enum or continuous, and accepts an
+  indicator action. Text nouns, triggers with no live value and `PAGE_VALUE`
+  fail this
+- the noun is not `CS_NOUN_MACRO`, whose only changes are the sequencer's own
+- `EQ` and `NE` only on bool and enum nouns, `GE` and `LT` only on continuous
+- `targets` and `index` pass `cs_noun_validate_targets()`
+- `CS_FLAG_REQUIRE_ALL` needs two or more channels
+- `value` in range for the noun
 
 A trigger whose terms later stop validating is not deleted. Its status shows
 the failure, it stops watching events, and it revives when an edit makes it
-valid again. This matches how bindings on an edited group behave.
+valid again.
 
 Security: off USB, a `CS.AUTO_TRIGGER` SET with `CS_AUTO_FLAG_ENABLED` is
-refused when the macro holds a step on a `cs_noun_usb_only()` noun. A macro
-step SET that would add such a step to an automation with an enabled trigger
-is refused the same way. Without this a front panel could make the device
-switch Bluetooth or AirPlay on by itself.
+refused with `VC_ERR_BLOCKED` when any of the macro's 8 stored steps is on a
+`cs_noun_usb_only()` noun. All 8 are checked, not only the first `step_count`,
+because a later header SET could extend the macro over a hidden step. Macro step
+SETs on those nouns are already refused off USB. Without this a front panel
+could make the device switch Bluetooth or AirPlay on by itself.
 
 ## 7. RAM, CPU and platform notes
 
 | Item | Bytes |
 |---|---|
-| Live `CsAutoConfig` | 324 |
-| Event state and hold-off timers (24 terms) | about 60 |
-| Breaker counters, queue, previous preset | about 30 |
+| Live `CsAutoConfig` | 436 |
+| Directory cache growth (`previous_slot`) | 4 |
+| SET handoff | about 56 |
+| Event timers and state bits (24 terms) | about 60 |
+| Breaker, queue, counters | about 25 |
 
-About 420 B of BSS on both platforms. Flash staging is unaffected because the
-directory still fits one sector.
+About 580 bytes of BSS on both platforms. The code runs from flash. Nothing here
+is in the audio path, so none of it needs to be RAM-resident.
 
-CPU cost is at most 6 noun reads per millisecond. Automations with no enabled
-trigger are skipped, so a device with none configured pays one branch per
-tick. The level-meter nouns are the only expensive reads and are no worse than
-an indicator LED on the same noun.
+On RP2040 the flash stage grows from 3584 to 4096 bytes, because the directory
+is the largest record it holds. The shared transient region is already 6144
+bytes there, so this adds no RAM. The stage then ends exactly where the
+spectrum analyser's capture buffer begins (`TRANSIENT_RTA_OFFSET`, 4096), so
+flash writes still leave the analyser running but there is no margin left.
+RP2350 stages a larger preset slot and does not change.
+
+Automations with no enabled trigger are skipped, so a device with none
+configured pays one branch per tick. One tick evaluates at most 6 terms. A
+term over many channels reads each of them, and most reads are a single load.
+
+The exception is `LEVEL`, whose read is a `log10f` per channel. It would be
+costly on RP2040 with 6 terms over many channels. `LEVEL` and `INPUT_LEVEL_MAX`
+terms therefore compare the raw peak with a threshold converted from dB once,
+when the trigger is applied.
 
 Both platforms get the full feature. Radio nouns validate only in radio
 builds.
@@ -326,12 +495,32 @@ builds.
   one subsystem that bindings and IR happen to call. Wire commands and flash
   layout are not affected by the move.
 - `control_surfaces_macro_fire()` gains an internal variant that records
-  whether the run was automatic, for section 4.4.
-- The previous-preset index is recorded where a preset load lands, not where
-  it is requested.
-- Host tests should cover hold-off, the queue order, direct-effect
-  suppression, the breaker, boot arming and the manual gate. All of it runs
-  without hardware against a stubbed `cs_noun_get()`.
+  whether the run was automatic, for section 4.5.
+- Rule 2 of section 4.2 needs a small query in `spdif_input.c`, true from
+  `spdif_input_suspend()` until the rule's end conditions. `spdif_trim_held`
+  cannot serve because `spdif_input_start()` clears it before the lock.
+- `CS_NOUN_SPDIF_FORMAT` reads the format last reported by
+  `NOTIFY_EVT_SPDIF_FORMAT`, so host and automations agree.
+
+Host tests run against a stubbed `cs_noun_get()` and cover:
+- hold-off, release and the all-events flag
+- queue order and both drop reasons
+- a format dropout during a receiver restart
+- own-change marks, including an input switch that lands after the run ends
+  and a run cancelled by a button
+- the breaker with a fast loop and a slow loop
+- the boot window with and without the flag
+- the manual gate
+- a preset load with unsaved trigger edits, which must keep the stored triggers
+  in flash and the edited ones live
+- `PRESET_PREVIOUS` after a repeated load of the same preset
+
+Bench checks:
+- The section 1.4 pair with a real DTS source on RP2350 and RP2040. Each
+  transition must start exactly one run.
+- `CS.SAVE` and a preset save while DTS plays start no run.
+- The time from `spdif_input_suspend()` to lock at every supported rate, which
+  must be well inside the 3 s limit.
 
 ## 9. Follow-ups outside this repo
 
@@ -341,10 +530,12 @@ builds.
 
 ## 10. Open questions
 
-1. Is one hold-off per automation enough, or does each event need its own?
-2. Should `CS_NOUN_INPUT_PREVIOUS` exist alongside `CS_NOUN_PRESET_PREVIOUS`?
-3. Are 3 events and 3 conditions the right limits? Going to 4 and 4 costs
-   96 B of the 313 B left in the directory sector.
-4. Signal-present triggers work today through the level nouns with `GE`. A
-   dedicated "audio present" noun with its own silence timer would be easier
-   to use and may be worth adding later.
+1. Is one pair of delays per automation enough, or does each event need its
+   own?
+2. Are 8 runs and one back every 3 minutes the right breaker numbers? A lower
+   rate protects the flash better, and a higher one tolerates busier sources.
+3. Are 3 events and 3 conditions the right limits? One more of either makes the
+   trigger 62 bytes, which still fits a SET, and leaves 133 bytes in the
+   directory sector. Four of each would need a split SET.
+4. Would a dedicated "audio present" noun with its own silence timer be easier
+   to use? `INPUT_LEVEL_MAX` with a long `release` covers it for now.
