@@ -28,6 +28,7 @@ enum { CODEC_NONE = 0, CODEC_AC3, CODEC_DTS, CODEC_COUNT };
 #ifdef DSPI_CODEC_OWNER
 #include "codec_owner.h"
 #include "radio/aac_tables.h"
+#include "radio/codec_ovl.h"
 #endif
 
 // AC-3 and DTS never decode at the same time, so their states overlay.
@@ -42,6 +43,14 @@ typedef union {
 #ifdef DSPI_CODEC_OWNER
 _Static_assert(sizeof(AacTables) <= sizeof(Ac3Decoder) || sizeof(AacTables) <= sizeof(DtsDecoder),
                "AAC tables must not grow codec_dec (bluetooth_aac_plan.md 4.4)");
+// The AAC tables' place: behind the AAC code overlay where there is one (radio/codec_ovl.h).
+#if DSPI_CODEC_OVL
+#define CODEC_DEC_AAC_TABLES(cd) ((AacTables *)(void *)((uint8_t *)(cd) + CODEC_OVL_AAC_TAB))
+_Static_assert(CODEC_OVL_AAC_TAB + sizeof(AacTables) <= sizeof(CodecDecoder) && !(CODEC_OVL_AAC_TAB & 31u),
+               "AAC tables behind the AAC code overlay, at codec_dec's own alignment mod 32");
+#else
+#define CODEC_DEC_AAC_TABLES(cd) (&(cd)->aac)
+#endif
 // spdif_input.c holds the owner tag. A claim codec_owner_may_claim() refuses panics.
 CodecDecoder *codec_dec_claim(uint8_t owner);
 CodecDecoder *codec_dec_try_claim(uint8_t owner);   // NULL where codec_dec_claim() would panic

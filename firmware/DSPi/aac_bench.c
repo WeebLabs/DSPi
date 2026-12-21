@@ -10,6 +10,7 @@
 #include "input_capture_arena.h"
 #include "radio/aac_dec.h"
 #include "radio/aac_prof.h"
+#include "radio/codec_ovl.h"
 #include "aac_bench_frames.h"
 #include "hardware/clocks.h"
 #include "hardware/structs/xip.h"
@@ -89,7 +90,7 @@ static void call_out(unsigned kind) {
 }
 
 static void vec_start(void) {
-    aac_dec_init(&s_dec, &s_cd->aac, 4, 2);   // 44.1 kHz stereo: gen_bench_frames.py refuses others
+    aac_dec_init(&s_dec, CODEC_DEC_AAC_TABLES(s_cd), 4, 2);   // 44.1 kHz stereo: gen_bench_frames.py refuses others
     aac_latm_init(&s_latm, 4, 2);
     s_frame = 0;
     s_sub = 0;
@@ -157,14 +158,16 @@ static void frame_end(bool good) {
     if (s_res.passes_done < s_res.passes) vec_start();
 }
 
-// One unit: a table chunk, a frame's LATM parse and begin, one decoder step or one output run.
+// One unit: a code overlay or table chunk, a frame's LATM parse and begin, one decoder step or one output run.
 static bool unit(void) {
     uint32_t t0 = time_us_32();
-    if (s_res.state == AAC_BENCH_LOADING) {
+    if (s_res.state == AAC_BENCH_LOADING && !codec_ovl_ready(CODEC_OVL_AAC)) {
+        codec_ovl_fetch(CODEC_OVL_AAC);   // the stream start's order: code, then tables
+    } else if (s_res.state == AAC_BENCH_LOADING) {
         uint32_t n = sizeof(AacTables) - s_load_off;
         if (n > TABLE_CHUNK) n = TABLE_CHUNK;
         uint32_t c0 = aac_prof_now();
-        memcpy((uint8_t *)&s_cd->aac + s_load_off, (const uint8_t *)&aac_tables_rom + s_load_off, n);
+        memcpy((uint8_t *)CODEC_DEC_AAC_TABLES(s_cd) + s_load_off, (const uint8_t *)&aac_tables_rom + s_load_off, n);
         uint32_t c = aac_prof_now() - c0;
         s_res.table_cycles += c;
         if (c > s_res.table_chunk_worst) s_res.table_chunk_worst = c;
@@ -211,10 +214,19 @@ static bool unit(void) {
     return s_res.passes_done >= s_res.passes;
 }
 
+// With the code overlay, its room (the arena tail) is free only while USB holds the arena.
+static bool room_lost(void) {
+#if DSPI_CODEC_OVL
+    return input_arena_get_owner() != INPUT_ARENA_USB;
+#else
+    return input_arena_get_owner() == INPUT_ARENA_SPDIF;
+#endif
+}
+
 static bool step(void *ctx, uint32_t deadline_us) {
     (void)ctx;
     // A S/PDIF receiver may decode AC-3 or DTS into codec_dec next: give it back first.
-    if (input_arena_get_owner() == INPUT_ARENA_SPDIF) {
+    if (room_lost()) {
         finish(AAC_BENCH_ABORTED);
         return true;
     }
@@ -232,9 +244,9 @@ static bool step(void *ctx, uint32_t deadline_us) {
 
 int aac_bench_start(uint8_t passes) {
     if (bg_job_active(&s_job)) return AAC_BENCH_BUSY;
-    if (codec_dec_owner() != CODEC_OWNER_NONE || input_arena_get_owner() == INPUT_ARENA_SPDIF)
-        return AAC_BENCH_REFUSED;
+    if (codec_dec_owner() != CODEC_OWNER_NONE || room_lost()) return AAC_BENCH_REFUSED;
     s_cd = codec_dec_claim(CODEC_OWNER_AAC);
+    codec_ovl_drop();   // another input or owner may have written over the code
     s_job.id = BG_JOB_AAC_BENCH;
     s_job.step = step;
     bg_job_register(&s_job);

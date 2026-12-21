@@ -9,7 +9,11 @@
 // Separate VMUL and VADD only, in the C order: VFMA holds the M33 FPU longer and rounds differently.
 // Where C multiplies by a twiddle of exactly 0 or 1 a kernel may skip it, which changes only the
 // sign of a zero. Budgeted in scripts/check_ram_placement.py RADIO_DATA_EXTRA.
+#if DSPI_CODEC_OVL
+#define HOT(name) .section .ovl_aac.name, "ax", %progbits   // radio/codec_ovl.h
+#else
 #define HOT(name) .section .time_critical.name, "ax", %progbits
+#endif
 
 .macro FUNC name
     .global \name

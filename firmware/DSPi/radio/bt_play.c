@@ -6,6 +6,7 @@
 #include "play_pi.h"
 #include "bt_prof.h"
 #include "radio_ram.h"
+#include "codec_ovl.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -506,6 +507,10 @@ static void pushed(BtPlay *p);
 void bt_play_push(BtPlay *p, const uint8_t *f, uint16_t flen, uint8_t cnt, uint32_t now_us) {
     (void)now_us;
     if (p->state == BT_PLAY_IDLE || p->ending || !flen || flen > BT_PLAY_FRAME_MAX || !cnt) return;
+#ifdef DSPI_BT_AAC
+    // SBC's code overlay loads a chunk a packet, so it is in place before the fill ends.
+    if (!p->aac && NOT_APTX(p) && !codec_ovl_ready(CODEC_OVL_SBC)) codec_ovl_fetch(CODEC_OVL_SBC);
+#endif
     if (!p->flen || (uint32_t)cnt * p->spf > p->pkt) set_levels(p, flen, cnt);
     HR(bool hr_run_now = p->state == BT_PLAY_RUN;
        if (hr_run_now && bt_headroom.settled) hr_lo(p);)
@@ -929,16 +934,20 @@ static bool aac_out(BtPlay *p) {
     return true;
 }
 
-// One unit: a table chunk, a frame's LATM parse and begin, one decoder step, or one output run.
+// One chunk of the stream start's copy: the code overlay, then the tables (bt_aac_setup() clears tdone).
+static RADIO_COLD bool aac_copy(BtAac *a) {
+    if (!codec_ovl_ready(CODEC_OVL_AAC)) return codec_ovl_fetch(CODEC_OVL_AAC);
+    uint32_t n = a->tlen - a->tdone < AAC_TABLE_CHUNK ? a->tlen - a->tdone : AAC_TABLE_CHUNK;
+    memcpy(a->tdst + a->tdone, a->tsrc + a->tdone, n);
+    a->tdone += n;
+    return true;
+}
+
+// One unit: a copy chunk, a frame's LATM parse and begin, one decoder step, or one output run.
 // In RAM: from flash it starts each slice cold, +1 % of core 0 and steps past 60 us (bench, 2026-12-11).
 static bool RADIO_HOT_RAM(aac_decode_step)(BtPlay *p) {
     BtAac *a = p->aac;
-    if (a->tdone < a->tlen) {
-        uint32_t n = a->tlen - a->tdone < AAC_TABLE_CHUNK ? a->tlen - a->tdone : AAC_TABLE_CHUNK;
-        memcpy(a->tdst + a->tdone, a->tsrc + a->tdone, n);
-        a->tdone += n;
-        return true;
-    }
+    if (a->tdone < a->tlen) return aac_copy(a);
     if (!p->cur_busy) return aac_begin(p);
     if (a->phase == BT_AAC_PH_STEP) {
         int r = aac_dec_step(a->dec);
@@ -1548,6 +1557,8 @@ bool RADIO_HOT_RAM(bt_play_decode_step)(BtPlay *p) {
         const uint8_t *f = ring_peek(p, &n);
         if (!f) return false;
         if (p->ring[p->head + 1u] & (REC_LOST >> 8)) return sbc_conceal(p, n);
+        // Blocks only follow a begin, and the playout's codec changes only with cur_busy cleared.
+        if (!codec_ovl_ready(CODEC_OVL_SBC)) return codec_ovl_fetch(CODEC_OVL_SBC);
         memcpy(p->cur, f, n);
         ring_pop(p, n);
         if (BTP_DEC_BEGIN(sbc_dec_begin(&p->dec, p->cur, n)) < 0) {

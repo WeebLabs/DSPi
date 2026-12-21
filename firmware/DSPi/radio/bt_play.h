@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include "play_pi.h"
 #include "sbc_dec.h"
+#include "codec_ovl.h"
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
 #endif

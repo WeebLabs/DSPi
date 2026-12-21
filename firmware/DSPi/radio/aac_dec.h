@@ -21,8 +21,13 @@ enum { AAC_E_SHORT = -1, AAC_E_SYNTAX = -2, AAC_E_UNSUPPORTED = -3, AAC_E_CONFIG
 
 // Device builds run the decoder steps whose worst call would pass 60 us on cold XIP code from RAM.
 // Budgeted with the M33 kernels in scripts/check_ram_placement.py RADIO_DATA_EXTRA.
+// With DSPI_CODEC_OVL they form the AAC code overlay instead (radio/codec_ovl.h).
 #if defined(__ARM_ARCH_8M_MAIN__) && defined(__ARM_FP) && !defined(AAC_DEC_TEST_HOOK) && !defined(AAC_NO_ASM)
+#if DSPI_CODEC_OVL
+#define AAC_RAM(name) __attribute__((noinline, section(".ovl_aac." #name)))
+#else
 #define AAC_RAM(name) __attribute__((noinline, section(".time_critical.aac_" #name)))
+#endif
 #else
 #define AAC_RAM(name)
 #endif

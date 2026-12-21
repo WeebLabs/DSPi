@@ -7,9 +7,14 @@
 
 // Radio builds only. Same section scheme as __not_in_flash_func; plain builds stay byte-identical.
 // RADIO_HOT_RAM: the per-poll gate, link step and decode slice set ("Radio hot path in RAM").
+// RADIO_SBC_RAM: the SBC decoder's set, in the SBC code overlay where there is one (radio/codec_ovl.h).
 #if DSPI_RADIO
 #define RADIO_UDP_RAM(fn) __attribute__((section(".time_critical." #fn))) fn
+#if DSPI_CODEC_OVL
+#define RADIO_SBC_RAM(name) __attribute__((section(".ovl_sbc." #name))) name
+#else
 #define RADIO_SBC_RAM(name) __attribute__((section(".time_critical." #name))) name
+#endif
 #define RADIO_HOT_RAM(fn) __attribute__((section(".time_critical." #fn))) fn
 #else
 #define RADIO_UDP_RAM(fn) fn

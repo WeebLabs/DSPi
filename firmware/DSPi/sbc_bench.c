@@ -6,6 +6,9 @@
 
 #include <string.h>
 #include "bg_job.h"
+#include "bt_audio.h"
+#include "input_capture_arena.h"
+#include "radio/codec_ovl.h"
 #include "radio/sbc_dec.h"
 #include "radio/sbc_bench_frames.h"
 #include "radio/sbc_prof.h"
@@ -95,9 +98,27 @@ static void put16(uint16_t *w, uint32_t us) {
     if (us > *w) *w = us > 0xFFFFu ? 0xFFFFu : (uint16_t)us;
 }
 
-// One unit: a frame's header and allocation, or one block of it.
+#if DSPI_CODEC_OVL
+_Static_assert(sizeof(((InputCaptureArena *)0)->usb_slots) <= sizeof(InputCaptureArena) - CODEC_OVL_TAIL,
+               "USB's packet slots end before the code overlays' room");
+#endif
+
+// The SBC code overlay's room is free while USB holds the arena, or Bluetooth is the input on SBC.
+static bool ovl_room(void) {
+    return input_arena_get_owner() == INPUT_ARENA_USB || bt_audio_sbc_ovl_ok();
+}
+
+// One unit: the SBC code's load, a frame's header and allocation, or one block of it.
 static bool unit(void) {
     int32_t o0[SBC_MAX_SB], o1[SBC_MAX_SB];
+    if (!ovl_room()) {   // another input or codec took the room: the run ends
+        s_res.ok = 0;
+        return true;
+    }
+    if (!codec_ovl_ready(CODEC_OVL_SBC)) {
+        codec_ovl_fetch(CODEC_OVL_SBC);
+        return false;
+    }
     uint32_t t0 = time_us_32();
     bool more = true;
     if (!s_in_frame) {
@@ -159,7 +180,8 @@ static bool step(void *ctx, uint32_t deadline_us) {
 }
 
 int sbc_bench_start(uint8_t passes) {
-    if (bg_job_active(&s_job)) return -1;
+    if (bg_job_active(&s_job) || !ovl_room()) return -1;
+    if (input_arena_get_owner() == INPUT_ARENA_USB) codec_ovl_drop();   // another input may have written the room
     s_job.id = BG_JOB_SBC_BENCH;
     s_job.step = step;
     bg_job_register(&s_job);

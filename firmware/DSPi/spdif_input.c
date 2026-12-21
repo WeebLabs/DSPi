@@ -114,7 +114,12 @@ static bool bs_reported_decoding = false;
 // S/PDIF member (codec_stream.h).  Resets and the heavy decoder init run in
 // the flash service, so the RAM-resident poll only raises a flag.
 volatile bool spdif_decode_active = false;
+#if DSPI_CODEC_OVL
+// Right behind the capture arena (memmap .bss.codec_ovl_host): the AAC code overlay runs on into its head.
+static CodecDecoder codec_dec __attribute__((section(".bss.codec_ovl_host")));
+#else
 static CodecDecoder codec_dec;
+#endif
 static CodecStream codec_stream;
 static bool codec_reset_pending = false;
 static bool codec_was_decoding = false;

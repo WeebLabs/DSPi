@@ -15,7 +15,8 @@ typedef struct {
     uint32_t sum;                               // checksum of the last pass's PCM
 } SbcBenchResult;
 
-int sbc_bench_start(uint8_t passes);   // 0, or -1 while a run is going
+// 0, or -1 while a run is going or, in codec overlay builds, while the overlay's room is taken (sbc_bench.c).
+int sbc_bench_start(uint8_t passes);
 const SbcBenchResult *sbc_bench_result(void);
 
 #endif // SBC_BENCH_H

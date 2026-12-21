@@ -26,6 +26,7 @@
 #include "radio/ctrl_radio.h"
 #include "radio/bt_play.h"
 #include "radio/bt_prof.h"
+#include "radio/codec_ovl.h"
 #include "radio/radio_boot.h"
 #include "radio/radio_ram.h"
 #include "radio/sbc_dec.h"
@@ -143,6 +144,9 @@ typedef struct {
 _Static_assert(BT_SEL_RING_OFF == ((sizeof(BtPlay) + 32u + 7u) & ~7u), "BtSel grew past its padding");
 _Static_assert(BT_SEL_RING_OFF + 16u * (BT_PLAY_FRAME_MAX + 2u) <= BT_SEL_END && !(BT_SEL_END & 7u),
                "Bluetooth playout fits the arena");
+#if DSPI_CODEC_OVL
+_Static_assert(BT_SEL_END == sizeof(InputCaptureArena) - CODEC_OVL_TAIL, "the code overlays link at the span's end");
+#endif
 _Static_assert(BT_PLAY_LOST_UNSURE == BT_LOST_UNSURE, "loss reports pass straight through");
 
 #ifdef DSPI_BT_AAC
@@ -469,6 +473,8 @@ static void aptx_setup(BtSel *s) {
 
 static void codec_setup(BtSel *s, const BtHost *h) {
     uint8_t *m = (uint8_t *)s;
+    // Each stream start copies its code again: aptX, or codec_dec's next owner, may have written over it.
+    codec_ovl_drop();
 #ifdef DSPI_BT_APTX
     if (h->av.codec == BT_CODEC_APTX_HD) {
         aptx_setup(s);
@@ -483,7 +489,7 @@ static void codec_setup(BtSel *s, const BtHost *h) {
         uint32_t br = (uint32_t)(c[3] & 0x7Fu) << 16 | (uint32_t)c[4] << 8 | c[5];
         // Read through the uncached alias: 16.9 KB through the 16 KB XIP cache would leave the first frame cold.
         const AacTables *rom = (const AacTables *)((uintptr_t)&aac_tables_rom - XIP_BASE + XIP_NOCACHE_NOALLOC_BASE);
-        bt_aac_setup(a, (AacDec *)(void *)(m + BT_AAC_DEC), (int16_t(*)[2])(void *)(m + BT_AAC_STG), &cd->aac, rom,
+        bt_aac_setup(a, (AacDec *)(void *)(m + BT_AAC_DEC), (int16_t(*)[2])(void *)(m + BT_AAC_STG), CODEC_DEC_AAC_TABLES(cd), rom,
                      (c[2] & 0x80u) ? 3u : 4u, (c[2] & 0x04u) ? 2u : 1u, br);
         bt_play_codec(&s->play, a, m + BT_AAC_RING, BT_SEL_END - BT_AAC_RING);
     } else {
@@ -1409,6 +1415,7 @@ bool bt_audio_selectable(void) {
 void bt_audio_select(void) {
     if (s_sel) return;
     input_arena_claim(INPUT_ARENA_WIRELESS);
+    codec_ovl_drop();   // a bench may have loaded the tail under USB before another input wrote it
     BtSel *s = sel_mem();
     memset(s, 0, sizeof *s);
 #ifdef DSPI_RADIO_BENCH
@@ -1435,6 +1442,7 @@ void bt_audio_select(void) {
 void bt_audio_deselect(void) {
     if (!s_sel) return;
     s_sel = NULL;
+    codec_ovl_drop();   // the arena's tail and codec_dec go to the next input
 #ifdef DSPI_BT_AAC
     codec_dec_release(CODEC_OWNER_AAC);   // the tables go with the arena
 #endif
@@ -1707,6 +1715,16 @@ void bt_audio_servo(void) {
 }
 
 #ifdef DSPI_RADIO_BENCH
+bool bt_audio_sbc_ovl_ok(void) {
+#if DSPI_CODEC_OVL && defined(DSPI_BT_APTX)
+    return s_sel && !s_sel->play.aac && !s_sel->play.apt;
+#elif DSPI_CODEC_OVL
+    return s_sel && !s_sel->play.aac;
+#else
+    return true;
+#endif
+}
+
 int bt_audio_inject_set(uint8_t mode, int16_t ppm, uint8_t jitter_ms, uint16_t stall_ms) {
     BtSel *s = s_sel;
     if (!s || mode > 4) return -1;

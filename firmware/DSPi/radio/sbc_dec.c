@@ -64,7 +64,7 @@ static const uint32_t RADIO_SBC_RAM(k_recip)[4] = { RECIP(13), RECIP(14), RECIP(
 // Synthesis window D = -M x the spec prototype (tables 12.23 and 12.24) in Q17, by output j and
 // block age c (doubled, so a run of 10 from 10 - head never wraps), with the sign of the history
 // value folded in. History keeps only the M distinct matrixing results; k_phys says where.
-static const int32_t RADIO_SBC_RAM(k_win8)[8][20] = {
+static const int32_t RADIO_HOT_RAM(k_win8)[8][20] = {   // outside the SBC overlay, which it would overfill
     { 0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110,
       0, 2110, -5934, 13566, -71302, 154094, 71302, 13566, 5934, 2110 },
     { -164, -2206, -8419, -9288, -87016, -152452, 55771, -16063, 3667, -1870,

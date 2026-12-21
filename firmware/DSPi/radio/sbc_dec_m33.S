@@ -7,7 +7,11 @@
 
 // RAM-resident like RADIO_SBC_RAM (radio_ram.h): from flash the worst decode slice triples ("SBC decoder speed
 // and RAM placement"). Budgeted in scripts/check_ram_placement.py RADIO_DATA_EXTRA.
+#if DSPI_CODEC_OVL
+#define HOT(name) .section .ovl_sbc.name, "ax", %progbits
+#else
 #define HOT(name) .section .time_critical.name, "ax", %progbits
+#endif
 
 // mul16(a, c) = (a c + 2^15) >> 16 is SMMULR by c << 16 for c < 2^15, else SMMLAR by (c - 2^16) << 16 plus a.
 #define K(c) (((c) << 16) & 0xFFFFFFFF)

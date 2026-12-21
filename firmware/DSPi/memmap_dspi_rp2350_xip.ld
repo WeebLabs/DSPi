@@ -252,6 +252,15 @@ SECTIONS
        audio_input.c zeroes it from a constructor. */
     .bss_aligned (NOLOAD) : {
         __bss_aligned_start__ = .;
+        /* DSPi: the capture arena, then codec_dec just behind it where the codec code overlays (end of
+           SECTIONS) run on from the arena's tail into it, at 0x30 mod 256 as its decoders were measured. */
+        KEEP(*(.bss.aligned.input_capture_arena))
+        __codec_ovl_tail_end__ = .;
+        . = DEFINED(codec_ovl_fetch) ? ALIGN(256) + 0x30 : .;
+        __codec_ovl_host__ = .;
+        KEEP(*(.bss.codec_ovl_host))
+        __codec_ovl_host_end__ = .;
+        KEEP(*(.bss.codec_ovl_state))   /* in the padding before the next aligned buffer */
         KEEP(*(SORT_BY_ALIGNMENT(.bss.aligned.*)))
         . = ALIGN(4);
         __bss_aligned_end__ = .;
@@ -391,6 +400,31 @@ SECTIONS
     } > SCRATCH_Y AT > FLASH
     __scratch_y_source__ = LOADADDR(.scratch_y);
 
+    /* DSPi: codec code overlays (DSPI_CODEC_OVL, radio/codec_ovl.c). Both link at the capture arena's
+       last 4960 B (codec_ovl.h CODEC_OVL_TAIL), AAC running on into codec_dec up to its tables at
+       2080 (CODEC_OVL_AAC_TAB), and load from flash while their stream plays. Empty in other builds.
+       See current_architecture.md "Codec code overlays". */
+    .ovl_sbc (__codec_ovl_tail_end__ - 4960) : {
+        __ovl_sbc_start__ = .;
+        *(.ovl_sbc.*)
+        . = ALIGN(4);
+        __ovl_sbc_end__ = .;
+    } AT> FLASH
+    __ovl_sbc_lma__ = LOADADDR(.ovl_sbc);
+    .ovl_aac (__codec_ovl_tail_end__ - 4960) : {
+        __ovl_aac_start__ = .;
+        *(.ovl_aac.*)
+        . = ALIGN(4);
+        __ovl_aac_end__ = .;
+    } AT> FLASH
+    __ovl_aac_lma__ = LOADADDR(.ovl_aac);
+    ASSERT(__ovl_sbc_end__ - __ovl_sbc_start__ <= 4960, "DSPi: SBC code overlay outgrew the arena's tail")
+    ASSERT(__ovl_aac_end__ - __ovl_aac_start__ <= 4960 ||
+           __ovl_aac_end__ <= __codec_ovl_host__ + 2080 && __codec_ovl_host_end__ >= __codec_ovl_host__ + 2080,
+        "DSPi: AAC code overlay outgrew the arena's tail and codec_dec's head")
+    /* Two sections at one VMA turn off ld's VMA overlap check for the whole image, so guard the rings here. */
+    ASSERT(__end__ <= ADDR(.slot_rings), "DSPi: .bss runs into the slot rings")
+
     /* .stack*_dummy section doesn't contains any symbols. It is only
      * used for linker to calculate size of stack sections, and assign
      * values to stack symbols later
@@ -443,3 +477,6 @@ SECTIONS
 
     /* todo assert on extra code */
 }
+
+/* DSPi: the codec code overlays share their addresses, so neither may reference the other. */
+NOCROSSREFS(.ovl_sbc .ovl_aac)

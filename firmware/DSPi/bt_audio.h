@@ -119,6 +119,8 @@ void bt_audio_headroom_clear(void);
 // Each main-loop pass with no radio fitted: the playout's share of bt_audio_poll(), under the same gate.
 // With no radio, Bluetooth is selectable for the injector only ("Bluetooth injector without a radio").
 void bt_audio_bench_poll(void);
+// DIAG.RADIO_SBC_BENCH may load the SBC code overlay: Bluetooth is the input and its playout is SBC's.
+bool bt_audio_sbc_ovl_ok(void);
 #endif
 
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)

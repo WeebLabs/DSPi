@@ -153,7 +153,28 @@ else echo "FAIL: SBC playout differs in the aptX HD build"; diff "$WORK/bt_play_
 echo "== bt_play_aac_test (AAC playout with the decoder on Apple's vectors, checked against their .sum)"
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -o "$WORK/bt_play_aac_test" "$HERE/bt_play_aac_test.c" "$RADIO/sbc_dec.c" \
     "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
-"$WORK/bt_play_aac_test" "$ROOT/tools/aac_test/vectors" || status=1
+"$WORK/bt_play_aac_test" "$ROOT/tools/aac_test/vectors" > "$WORK/bt_play_aac_test.log" || status=1
+cat "$WORK/bt_play_aac_test.log"
+# The code overlay build (DSPI_CODEC_OVL): a load takes 1 or 5 calls. SBC playout must print the same; AAC
+# the same but one decode step per load call more at the first stream start (the fake loader keeps the code).
+for n in 1 5; do
+    echo "== bt_play_test and bt_play_aac_test, code overlay build, a load in $n call(s): line for line"
+    cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -DDSPI_CODEC_OVL=1 -DCODEC_OVL_FAKE_CHUNKS=$n \
+        -DBTP_SIZE="$size" -o "$WORK/bt_play_test_ovl$n" "$HERE/bt_play_test.c" "$HERE/codec_ovl_fake.c" "$RADIO/sbc_dec.c" \
+        "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" "$RADIO/aptx_dec.c" -lm
+    "$WORK/bt_play_test_ovl$n" 200000 > "$WORK/bt_play_test_ovl$n.log" || status=1
+    cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DDSPI_CODEC_OVL=1 -DCODEC_OVL_FAKE_CHUNKS=$n \
+        -o "$WORK/bt_play_aac_test_ovl$n" "$HERE/bt_play_aac_test.c" "$HERE/codec_ovl_fake.c" "$RADIO/sbc_dec.c" \
+        "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" -lm
+    "$WORK/bt_play_aac_test_ovl$n" "$ROOT/tools/aac_test/vectors" > "$WORK/bt_play_aac_test_ovl$n.log" || status=1
+    if cmp -s "$WORK/bt_play_test.log" "$WORK/bt_play_test_ovl$n.log"; then echo "bt_play_test identical ($(wc -l < "$WORK/bt_play_test.log") lines)"
+    else echo "FAIL: bt_play_test differs with the code overlay"; diff "$WORK/bt_play_test.log" "$WORK/bt_play_test_ovl$n.log" | head || true; status=1; fi
+    awk -v n=$n '{ if (!d && match($0, /[0-9]+ steps,/)) { d = 1; k = substr($0, RSTART, RLENGTH - 7); sub(/[0-9]+ steps,/, (k - n) " steps,") } print }' \
+        "$WORK/bt_play_aac_test_ovl$n.log" > "$WORK/bt_play_aac_test_ovl$n.norm"
+    if cmp -s "$WORK/bt_play_aac_test.log" "$WORK/bt_play_aac_test_ovl$n.norm"; then
+        echo "bt_play_aac_test identical with $n step(s) fewer at the first stream ($(wc -l < "$WORK/bt_play_aac_test.log") lines)"
+    else echo "FAIL: bt_play_aac_test differs with the code overlay"; diff "$WORK/bt_play_aac_test.log" "$WORK/bt_play_aac_test_ovl$n.norm" | head || true; status=1; fi
+done
 echo "== bt_play_aac_test, aptX HD build (the AAC playout with the aptX HD path compiled in)"
 cc "${CFLAGS[@]}" -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -o "$WORK/bt_play_aac_test_btaptx" "$HERE/bt_play_aac_test.c" \
     "$RADIO/sbc_dec.c" "$RADIO/aac_dec.c" "$RADIO/aac_latm.c" "$RADIO/aptx_dec.c" -lm

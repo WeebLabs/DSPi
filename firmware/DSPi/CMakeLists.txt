@@ -520,7 +520,9 @@ if (DSPI_BT_AAC)
         target_sources(DSPi PRIVATE radio/aac_dec.c radio/aac_latm.c radio/aac_dec_m33.S)
         set_source_files_properties(radio/aac_dec.c radio/aac_latm.c PROPERTIES COMPILE_FLAGS "${DSPI_AAC_OPT} -ffp-contract=off")
     endif()
-    target_compile_definitions(DSPi PRIVATE DSPI_BT_AAC=1)
+    # The SBC and AAC RAM code as overlays on the arena's tail (current_architecture.md "Codec code overlays").
+    target_sources(DSPi PRIVATE radio/codec_ovl.c)
+    target_compile_definitions(DSPi PRIVATE DSPI_BT_AAC=1 DSPI_CODEC_OVL=1)
 endif()
 # DSPI_BT_APTX: aptX HD as a third Bluetooth codec (current_architecture.md "Bluetooth aptX HD stream"). Default
 # ON wherever DSPI_BT_AAC is, whose span layout and codec_dec owner it shares; OFF gives the AAC-only image.

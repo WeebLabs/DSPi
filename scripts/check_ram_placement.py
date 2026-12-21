@@ -398,6 +398,9 @@ def nearest_symbol(sorted_addrs, addr):
 # ---------------------------------------------------------------------------
 
 LABEL_RE = re.compile(r"^([0-9a-fA-F]+) <(.+)>:$")
+SECTION_RE = re.compile(r"^Disassembly of section (\S+):$")
+# Code overlays (.ovl_*) share one VMA range, so each gets its own key space: key = (index << 32) | address.
+OVL_SHIFT = 32
 INSN_RE = re.compile(r"^([0-9a-fA-F]+):\t(\S+)\t?(.*)$")
 TARGET_RE = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>")
 
@@ -411,13 +414,23 @@ def parse_disasm(elf):
     out = run(["arm-none-eabi-objdump", "-d", "--no-show-raw-insn", elf])
     funcs = {}
     cur = None
+    space, overlays, section = 0, [], None
     for line in out.splitlines():
+        m = SECTION_RE.match(line)
+        if m:
+            section = m.group(1)
+            if section.startswith(".ovl_"):
+                overlays.append(m.group(1))
+                space = len(overlays) << OVL_SHIFT
+            else:
+                space = 0
+            continue
         m = LABEL_RE.match(line)
         if m:
             start = int(m.group(1), 16)
-            cur = {"name": m.group(2), "start": start, "end": start,
-                   "insns": [], "words": []}
-            funcs[start] = cur
+            cur = {"name": m.group(2), "start": start, "end": start, "space": space,
+                   "section": section, "insns": [], "words": []}
+            funcs[space | start] = cur
             continue
         m = INSN_RE.match(line)
         if not m or cur is None:
@@ -431,20 +444,29 @@ def parse_disasm(elf):
         elif mnem in BRANCH_MNEMONICS:
             cur["insns"].append((addr, mnem, operand))
     starts = sorted(funcs)
-    # Refine each function's end to the next function start (exclusive range).
-    for i, s in enumerate(starts):
-        funcs[s]["end"] = starts[i + 1] if i + 1 < len(starts) else s + funcs[s]["end"]
+    # Refine each function's end to the next function start in its own section (exclusive range).
+    for i, k in enumerate(starts):
+        nxt = starts[i + 1] if i + 1 < len(starts) else None
+        if nxt is not None and funcs[nxt]["section"] == funcs[k]["section"]:
+            funcs[k]["end"] = nxt & 0xFFFFFFFF
     return funcs, starts
 
-def enclosing_func(starts, funcs, addr):
-    """Function-start address whose [start, end) range contains addr, or None."""
-    i = bisect.bisect_right(starts, addr) - 1
-    if i < 0:
-        return None
-    s = starts[i]
-    if funcs[s]["start"] <= addr < funcs[s]["end"]:
-        return s
+def enclosing_func(starts, funcs, addr, space=0):
+    """Key of the function whose [start, end) range holds addr in key space `space`, or None."""
+    i = bisect.bisect_right(starts, space | addr) - 1
+    if i >= 0 and starts[i] >> OVL_SHIFT == space >> OVL_SHIFT and \
+            funcs[starts[i]]["start"] <= addr < funcs[starts[i]]["end"]:
+        return starts[i]
     return None
+
+def resolve_funcs(starts, funcs, addr, space=0):
+    """Keys that addr may run in: the caller's own overlay first, then the base space, then every
+    overlay holding addr (objdump cannot tell overlays apart, so all of them are followed)."""
+    for sp in ((space,) if space else ()) + (0,):
+        k = enclosing_func(starts, funcs, addr, sp)
+        if k is not None:
+            return [k]
+    return [k for k in starts if k >> OVL_SHIFT and funcs[k]["start"] <= addr < funcs[k]["end"]]
 
 def parse_target(operand):
     """Return (kind, addr, name). kind is 'addr' | 'indirect' | 'none'."""
@@ -529,9 +551,7 @@ def check_elf(elf, baseline):
     sorted_addrs = sorted((s["addr"], s["name"]) for s in syms)
     root_starts = []
     for s in ram_roots:
-        fs = enclosing_func(starts, funcs, s["addr"])
-        if fs is not None:
-            root_starts.append(fs)
+        root_starts += resolve_funcs(starts, funcs, s["addr"])
 
     def bfs(seed_starts):
         """BFS over RAM function closure; returns (visited, violations,
@@ -565,10 +585,10 @@ def check_elf(elf, baseline):
                     else:
                         violations.append((f["name"], addr, tname, tgt))
                 elif in_ram(tgt):
-                    ts = enclosing_func(starts, funcs, tgt)
-                    if ts is not None and ts not in visited:
-                        visited.add(ts)
-                        queue.append(ts)
+                    for ts in resolve_funcs(starts, funcs, tgt, f["space"]):
+                        if ts not in visited:
+                            visited.add(ts)
+                            queue.append(ts)
                 # peripheral / other ranges: ignore
             # Linker long-call veneers jump via a literal-pool word, which the
             # branch scan cannot see; resolve the literal to find the real
@@ -602,9 +622,7 @@ def check_elf(elf, baseline):
     for name in CORE1_ROOTS:
         for s in match_symbols(syms, name):
             if in_ram(s["addr"]):
-                fs = enclosing_func(starts, funcs, s["addr"])
-                if fs is not None:
-                    c1_seed.append(fs)
+                c1_seed += resolve_funcs(starts, funcs, s["addr"])
     b2_fail = 0
     # Flash-window roots: same scan, but a root that is missing or not in RAM
     # is itself a failure — the handler must run with XIP unavailable.
@@ -618,9 +636,7 @@ def check_elf(elf, baseline):
             b2_fail += 1
             continue
         for s in ram_matches:
-            fs = enclosing_func(starts, funcs, s["addr"])
-            if fs is not None:
-                c1_seed.append(fs)
+            c1_seed += resolve_funcs(starts, funcs, s["addr"])
     c1_visited, _, _, _ = bfs(c1_seed)
     for fs in sorted(c1_visited):
         f = funcs[fs]
@@ -658,6 +674,10 @@ def check_elf(elf, baseline):
     lines.append("  heap_free (__HeapLimit - end, before runtime allocation)=%d" % heap_free)
     lines.append("  flash_code (.text+.rodata%s)=%d" %
                  ("+.boot2" if ".boot2" in sec else "", flash_code))
+    ovl = sorted((k, v) for k, v in sec.items() if k.startswith(".ovl_"))
+    if ovl:
+        lines.append("  code overlays (borrowed RAM, not in ram_used): %s" %
+                     "  ".join("%s=%d" % kv for kv in ovl))
 
     if loopback or radio:
         lines.append("  baseline comparison skipped (%s variant)" % variant)
