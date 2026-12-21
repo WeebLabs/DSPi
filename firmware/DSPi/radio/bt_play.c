@@ -1122,7 +1122,8 @@ _Static_assert(offsetof(BtPlay, state) == 0 && offsetof(BtPlay, cut) == 2 && off
                offsetof(BtAptx, pull_slow) == 52 && offsetof(BtAptx, dl) == 56 && offsetof(BtAptx, dr) == 60 &&
                offsetof(BtAptx, g) == 64 && offsetof(BtAptx, fresh) == 68 && offsetof(BtAptx, hunt) == 69 &&
                offsetof(BtAptx, kept) == 70 && offsetof(BtAptx, hn) == 71 && offsetof(BtAptx, mute) == 72 &&
-               offsetof(BtAptx, ramp) == 74 && offsetof(AptxDec, kern) == 3296 && BT_PLAY_RUN == 2 &&
+               offsetof(BtAptx, ramp) == 74 && offsetof(AptxDec, kern) == 3296 && offsetof(AptxDec, bs) == 3165 &&
+               BT_PLAY_RUN == 2 &&
                BT_PLAY_APTX_HOLD == 64u && BT_PLAY_FADE == 64u && BT_PLAY_APTX_REC == 37u && BT_PLAY_APTX_BLOCKS == 6u,
                "bt_aptx_m33.S layout");
 #else
@@ -1159,14 +1160,14 @@ void bt_aptx_pull_to(BtAptx *a, int32_t (*pull)(void *p, uint32_t n, int32_t pk,
     a->g = g;
 }
 
-void bt_aptx_setup(BtAptx *a, AptxDec *d, int32_t (*stg)[2], void *code, void *tab, const void *code_src,
+void bt_aptx_setup(BtAptx *a, AptxDec *d, bool hd, int32_t (*stg)[2], void *code, void *tab, const void *code_src,
                    const void *tab_src, void *hot, const void *hot_src, uint16_t hot_len) {
     unsigned nc, nt;
     memset(a, 0, sizeof *a);
     a->dec = d;
     a->stg = stg;
-    aptx_dec_init(d, true);
-    aptx_dec_place_sizes(true, &nc, &nt);
+    aptx_dec_init(d, hd);
+    aptx_dec_place_sizes(hd, &nc, &nt);
     a->src[0] = code_src;
     a->src[1] = tab_src;
     a->src[2] = hot_src;
@@ -1280,7 +1281,7 @@ void bt_play_push_aptx(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t lost, u
         return;
     }
     apt_copy(a);
-    uint32_t blocks = n / APTX_HD_BLOCK;
+    uint32_t bs = a->dec->bs, blocks = n / bs;
     if (!blocks) return;
     uint32_t cnt = (blocks + BT_PLAY_APTX_BLOCKS - 1u) / BT_PLAY_APTX_BLOCKS;
     if (cnt > 255u) cnt = 255u;
@@ -1293,15 +1294,15 @@ void bt_play_push_aptx(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t lost, u
             uint8_t *q = apt_room(p);
             if (q) {
                 q[0] = a->rec[0];
-                memcpy(q + 1u, d, BT_PLAY_APTX_REC - 1u);
+                memcpy(q + 1u, d, BT_PLAY_APTX_BLOCKS * bs);
                 ring_commit(p, BT_PLAY_APTX_REC);
             }
         } else {
-            memcpy(a->rec + 1u + a->cn * APTX_HD_BLOCK, d, k * APTX_HD_BLOCK);
+            memcpy(a->rec + 1u + a->cn * bs, d, k * bs);
             a->cn = (uint8_t)(a->cn + k);
             if (a->cn == BT_PLAY_APTX_BLOCKS) apt_put(p);
         }
-        d += k * APTX_HD_BLOCK;
+        d += k * bs;
         blocks -= k;
     }
     pushed(p);
@@ -1388,7 +1389,8 @@ static RADIO_COLD int apt_block(BtPlay *p, const uint8_t *b) {
     int32_t lr[2u * APTX_PAIRS];
     bool ok = aptx_dec_run(a->dec, b, lr, 1u) == 1u;
     if (a->hunt) {
-        a->hbits = (uint16_t)(a->hbits >> 1 | (unsigned)(((b[0] ^ b[3]) >> 3) & 1u) << 15);
+        unsigned h = a->dec->bs >> 1, sh = a->dec->hd ? 3u : 5u;   // each channel's HF LSB (aptx_dec.c sync_bit())
+        a->hbits = (uint16_t)(a->hbits >> 1 | (unsigned)(((b[0] ^ b[h]) >> sh) & 1u) << 15);
         if (a->hn < APTX_HUNT_BLOCKS) a->hn++;
         for (unsigned r = 0; a->hn == APTX_HUNT_BLOCKS && r < 8u; r++) {
             if (a->hbits != (uint16_t)(0x0101u << r)) continue;
@@ -1449,7 +1451,7 @@ static RADIO_COLD bool apt_record_slow(BtPlay *p, const uint8_t *f, uint16_t n, 
         }
         did++;
         if (a->fresh) apt_restart(p);   // unreachable: fresh arises mid-record only while hunting, with nothing staged
-        int r = apt_block(p, f + 1u + i * APTX_HD_BLOCK);
+        int r = apt_block(p, f + 1u + i * a->dec->bs);
         if (r < 0) {
             apt_fail(p, BT_PLAY_APTX_BLOCKS - i);
             break;
@@ -1472,8 +1474,8 @@ static uint32_t apt_run(BtPlay *p, const uint8_t *f, uint32_t i, uint32_t j) {
     BtAptx *a = p->apt;
     uint32_t w = (p->swr + i * APTX_PAIRS) & p->smask, m = (BT_STG_N(p) - w) / APTX_PAIRS;
     if (m > j - i) m = j - i;
-    uint32_t k = aptx_dec_run(a->dec, f + 1u + i * APTX_HD_BLOCK, a->stg[w], m);
-    if (k == m && i + m < j) k += aptx_dec_run(a->dec, f + 1u + (i + m) * APTX_HD_BLOCK, a->stg[0], j - i - m);
+    uint32_t bs = a->dec->bs, k = aptx_dec_run(a->dec, f + 1u + i * bs, a->stg[w], m);
+    if (k == m && i + m < j) k += aptx_dec_run(a->dec, f + 1u + (i + m) * bs, a->stg[0], j - i - m);
     return k;
 }
 

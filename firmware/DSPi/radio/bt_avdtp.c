@@ -1,5 +1,5 @@
 /*
- * bt_avdtp.c: AVDTP of the Bluetooth host (see bt_host.h): the sink endpoints (SBC, AAC, aptX HD), stream signalling
+ * bt_avdtp.c: AVDTP of the Bluetooth host (see bt_host.h): the sink endpoints (SBC, AAC, aptX HD, aptX), stream signalling
  * as acceptor and, after a reconnect page, as initiator; delay reports; media packet statistics, and the
  * frames handed to playout (bt_play.c).
  * Protocol: AVDTP 1.3 and A2DP 1.3; research_bluetooth.md 5 and 6.
@@ -41,14 +41,19 @@ static const uint8_t k_caps_aac[] = { CAT_TRANSPORT, 0, CAT_CODEC, 8, 0x00, 0x02
 // aptX HD (vendor 0x000000D7, codec 0x0024), 44.1 and 48 kHz, stereo, four reserved bytes zero (AOSP a2dp_vendor_aptx_hd).
 static const uint8_t k_caps_aptx[] = { CAT_TRANSPORT, 0, CAT_CODEC, 13, 0x00, 0xFF, 0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x32,
                                        0, 0, 0, 0, CAT_DELAY, 0 };
+#define SEID_APTX_LO  4u
+// Plain aptX (vendor 0x0000004F, codec 0x0001), same rate and channel byte, nothing after it (AOSP a2dp_vendor_aptx).
+static const uint8_t k_caps_aptx_lo[] = { CAT_TRANSPORT, 0, CAT_CODEC, 9, 0x00, 0xFF, 0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32,
+                                          CAT_DELAY, 0 };
 #endif
 
 // Every endpoint while idle (SEID 2 and 3 unless switched off); once configured, only the one the stream is on.
 static bool seid_ours(const BtHost *h, uint8_t s) {
 #ifdef DSPI_BT_APTX
     if (h->av.state == BT_AV_IDLE)
-        return s == SEID || (s == SEID_AAC && !h->ops.aac_off) || (s == SEID_APTX && !h->ops.aptx_off);
-    return s == (h->av.codec == BT_CODEC_AAC ? SEID_AAC : h->av.codec == BT_CODEC_APTX_HD ? SEID_APTX : SEID);
+        return s == SEID || (s == SEID_AAC && !h->ops.aac_off) || ((s == SEID_APTX || s == SEID_APTX_LO) && !h->ops.aptx_off);
+    return s == (h->av.codec == BT_CODEC_AAC ? SEID_AAC : h->av.codec == BT_CODEC_APTX_HD ? SEID_APTX
+                 : h->av.codec == BT_CODEC_APTX ? SEID_APTX_LO : SEID);
 #else
     if (h->av.state == BT_AV_IDLE) return s == SEID || (s == SEID_AAC && !h->ops.aac_off);
     return s == (h->av.codec == BT_CODEC_AAC ? SEID_AAC : SEID);
@@ -144,18 +149,21 @@ static uint8_t set_config_aac(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *
 #ifdef DSPI_BT_APTX
 static bool aptx_cfg_ok(uint8_t c) { return ((c & 0xF0u) == 0x20u || (c & 0xF0u) == 0x10u) && (c & 0x0Fu) == 0x02u; }
 
-// The vendor element from its codec type byte: aptX HD's vendor and codec IDs, then the rate and channel byte.
-static bool aptx_is(const uint8_t *c) { return c[0] == 0xFFu && !memcmp(c + 1, k_caps_aptx + 6, 6); }
+// The vendor element from its codec type byte: aptX HD's (or plain aptX's) vendor and codec IDs, then the rate byte.
+static bool aptx_is(const uint8_t *c, bool hd) {
+    return c[0] == 0xFFu && !memcmp(c + 1, (hd ? k_caps_aptx : k_caps_aptx_lo) + 6, 6);
+}
 
-// One rate (44.1 or 48 kHz) and stereo; the reserved bytes are not checked.
-static uint8_t set_config_aptx(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat) {
+// One rate (44.1 or 48 kHz) and stereo; aptX HD's reserved bytes are not checked.
+static uint8_t set_config_aptx(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat, bool hd) {
     if (h->av.state != BT_AV_IDLE) return E_SEP_IN_USE;
     uint8_t cfg = 0, dr = 0;
     for (uint16_t o = 2; o + 2u <= n; o = (uint16_t)(o + 2u + d[o + 1])) {
         if (o + 2u + d[o + 1] > n) return E_UNSUPPORTED_CONFIG;
         if (d[o] == CAT_CODEC) {
             *cat = CAT_CODEC;
-            if (d[o + 1] != 13 || d[o + 2] != 0x00 || !aptx_is(d + o + 3) || !aptx_cfg_ok(d[o + 10])) return E_UNSUPPORTED_CONFIG;
+            if (d[o + 1] != (hd ? 13 : 9) || d[o + 2] != 0x00 || !aptx_is(d + o + 3, hd) || !aptx_cfg_ok(d[o + 10]))
+                return E_UNSUPPORTED_CONFIG;
             cfg = d[o + 10];
         } else if (d[o] == CAT_DELAY && !d[o + 1] && h->ops.delay_get) {
             dr = BT_DR_ON;
@@ -166,7 +174,7 @@ static uint8_t set_config_aptx(BtHost *h, const uint8_t *d, uint16_t n, uint8_t 
     }
     if (!cfg) return E_UNSUPPORTED_CONFIG;
     h->av.int_seid = (uint8_t)(d[1] >> 2);
-    h->av.codec = BT_CODEC_APTX_HD;
+    h->av.codec = hd ? BT_CODEC_APTX_HD : BT_CODEC_APTX;
     h->av.aptx = cfg;
     memset(h->av.sbc, 0, sizeof h->av.sbc);
     h->av.state = BT_AV_CONFIGURED;
@@ -179,7 +187,8 @@ static uint8_t set_config_aptx(BtHost *h, const uint8_t *d, uint16_t n, uint8_t 
 static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat) {
     *cat = 0;
 #ifdef DSPI_BT_APTX
-    if (n >= 2 && (d[0] >> 2) == SEID_APTX && !h->ops.aptx_off) return set_config_aptx(h, d, n, cat);
+    if (n >= 2 && ((d[0] >> 2) == SEID_APTX || (d[0] >> 2) == SEID_APTX_LO) && !h->ops.aptx_off)
+        return set_config_aptx(h, d, n, cat, (d[0] >> 2) == SEID_APTX);
 #endif
 #ifdef DSPI_BT_AAC
     if (n >= 2 && (d[0] >> 2) == SEID_AAC && !h->ops.aac_off) return set_config_aac(h, d, n, cat);
@@ -275,6 +284,11 @@ bool bt_av_send(BtHost *h) {
                                 a->aptx, 0, 0, 0, 0, CAT_DELAY, 0 };
         memcpy(d + 1, c, sizeof c);
         n = (h->ini & 1u) ? 21 : 19;
+    } else if (ph == BT_INI_SETCONF && a->pass == 3u) {
+        const uint8_t c[16] = { SEID_APTX_LO << 2, CAT_TRANSPORT, 0, CAT_CODEC, 9, 0x00, 0xFF, 0x4F, 0x00, 0x00, 0x00, 0x01, 0x00,
+                                a->aptx, CAT_DELAY, 0 };
+        memcpy(d + 1, c, sizeof c);
+        n = (h->ini & 1u) ? 17 : 15;
     } else
 #endif
 #ifdef DSPI_BT_AAC
@@ -296,7 +310,8 @@ bool bt_av_send(BtHost *h) {
     if (!put(h, ph, ini_sig(h->ini), MSG_CMD, d, n)) return false;
     if (ph == BT_INI_SETCONF) a->state = BT_AV_CONFIGURED;   // ours from here: a phone's Set Configuration finds it in use
 #ifdef DSPI_BT_APTX
-    if (ph == BT_INI_SETCONF) a->codec = a->pass == 2u ? BT_CODEC_APTX_HD : a->pass ? BT_CODEC_SBC : BT_CODEC_AAC;
+    if (ph == BT_INI_SETCONF)
+        a->codec = a->pass == 2u ? BT_CODEC_APTX_HD : a->pass == 3u ? BT_CODEC_APTX : a->pass ? BT_CODEC_SBC : BT_CODEC_AAC;
 #elif defined(DSPI_BT_AAC)
     if (ph == BT_INI_SETCONF) a->codec = a->pass ? BT_CODEC_SBC : BT_CODEC_AAC;   // sbc kept until AAC is accepted
 #endif
@@ -344,10 +359,10 @@ static const uint8_t *aac_caps(const uint8_t *d, uint16_t n) {
 }
 #endif
 #ifdef DSPI_BT_APTX
-// The phone's aptX HD rate and channel byte, 0 when this source is not aptX HD.
-static uint8_t aptx_caps(const uint8_t *d, uint16_t n) {
+// The phone's aptX HD (or plain aptX) rate and channel byte, 0 when this source does not offer it.
+static uint8_t aptx_caps(const uint8_t *d, uint16_t n, bool hd) {
     const uint8_t *c = cap_find(d, n, CAT_CODEC);
-    return c && c[1] >= 9 && (c[2] >> 4) == 0 && aptx_is(c + 3) ? c[10] : 0u;
+    return c && c[1] >= 9 && (c[2] >> 4) == 0 && aptx_is(c + 3, hd) ? c[10] : 0u;
 }
 #endif
 
@@ -371,10 +386,17 @@ static void sbc_fallback(BtHost *h) {
 }
 #endif
 #ifdef DSPI_BT_APTX
-// No aptX HD source, or ours was refused: the AAC source pass 2 saw, else (a refusal stopped it early) the
-// AAC search from the first listed source, else SBC.
+// No aptX HD source, or ours was refused: the plain aptX source pass 2 saw, else the AAC one, else (a refusal
+// stopped it early) the AAC search from the first listed source, else SBC.
 static void aptx_fallback(BtHost *h, bool all_seen) {
     BtAvdtp *a = &h->av;
+    if (a->pass == 2u && a->lo_at) {
+        a->pass = 3;
+        a->aptx = a->lo_cfg;
+        a->int_seid = (uint8_t)(a->lo_at & 0x3Fu);
+        bt_host_ini(h, BT_INI(BT_INI_SETCONF, a->lo_at >> 7));
+        return;
+    }
     a->pass = 0;
     if (!h->ops.aac_off && a->aac_at) {
         a->int_seid = (uint8_t)(a->aac_at & 0x3Fu);
@@ -400,7 +422,7 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
 #ifdef DSPI_BT_APTX
         if (ok && a->pass != 1u) {   // passes 2 and 0 ask every listed source in turn without discovering again
             memset(a->srcs, 0, sizeof a->srcs);
-            a->sbc_at = a->aac_at = 0;
+            a->sbc_at = a->aac_at = a->lo_at = 0;
             for (uint8_t s = next_source(d, n, 0); s; s = next_source(d, n, s)) a->srcs[s >> 3] |= (uint8_t)(1u << (s & 7u));
             a->int_seid = 0;
         }
@@ -420,10 +442,10 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
         break;
     case BT_INI_CAPS:   // not SBC, or nothing in common: the next endpoint, found by discovering again
 #ifdef DSPI_BT_APTX
-        if (a->pass == 2u) {   // aptX HD first, across every source; AAC and SBC remembered for the fallback
+        if (a->pass == 2u) {   // aptX HD first, across every source; aptX, AAC and SBC remembered for the fallback
             bool dr = all && h->ops.delay_get && cap_find(d, n, CAT_DELAY);
             uint8_t nx;
-            if (ok && (a->aptx = aptx_pick(aptx_caps(d, n))) != 0) {
+            if (ok && (a->aptx = aptx_pick(aptx_caps(d, n, true))) != 0) {
                 bt_host_ini(h, BT_INI(BT_INI_SETCONF, dr ? 1 : 0));
                 break;
             }
@@ -435,6 +457,8 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
                 a->sbc_at = (uint8_t)(a->int_seid | (dr ? 0x80u : 0u));
             if (!a->aac_at && ok && (c = aac_caps(d, n)) != NULL && aac_pick(c, a->aac))
                 a->aac_at = (uint8_t)(a->int_seid | (dr ? 0x80u : 0u));
+            if (!a->lo_at && ok && (a->lo_cfg = aptx_pick(aptx_caps(d, n, false))) != 0)
+                a->lo_at = (uint8_t)(a->int_seid | (dr ? 0x80u : 0u));
             if ((nx = next_src(a, a->int_seid)) != 0) {
                 a->int_seid = nx;
                 bt_host_ini(h, BT_INI(BT_INI_CAPS, h->ops.delay_get ? 0 : 1));
@@ -490,6 +514,12 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
                 aptx_fallback(h, false);
                 break;
             }
+            if (a->pass == 3u) {   // plain aptX refused
+                a->pass = 2u;
+                a->lo_at = 0;
+                aptx_fallback(h, false);
+                break;
+            }
 #endif
 #ifdef DSPI_BT_AAC
             if (!a->pass) {   // AAC refused
@@ -539,13 +569,15 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     case SIG_DISCOVER: {
 #ifdef DSPI_BT_APTX
         uint8_t use = st != BT_AV_IDLE ? 2u : 0u, k = 2;   // one decoder: a configured stream takes every endpoint
-        uint8_t info[6] = { (uint8_t)(SEID << 2 | use), 0x08 };
+        uint8_t info[8] = { (uint8_t)(SEID << 2 | use), 0x08 };
         if (!h->ops.aac_off) {
             info[k++] = (uint8_t)(SEID_AAC << 2 | use);
             info[k++] = 0x08;
         }
         if (!h->ops.aptx_off) {
             info[k++] = (uint8_t)(SEID_APTX << 2 | use);
+            info[k++] = 0x08;
+            info[k++] = (uint8_t)(SEID_APTX_LO << 2 | use);
             info[k++] = 0x08;
         }
         rsp(h, label, sig, MSG_ACCEPT, info, k);
@@ -564,6 +596,11 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
 #ifdef DSPI_BT_APTX
         if (dn >= 1 && (d[0] >> 2) == SEID_APTX && !h->ops.aptx_off) {
             rsp(h, label, sig, MSG_ACCEPT, k_caps_aptx, sig == SIG_GET_ALL_CAPS && h->ops.delay_get ? sizeof k_caps_aptx : sizeof k_caps_aptx - 2u);
+            break;
+        }
+        if (dn >= 1 && (d[0] >> 2) == SEID_APTX_LO && !h->ops.aptx_off) {
+            rsp(h, label, sig, MSG_ACCEPT, k_caps_aptx_lo,
+                sig == SIG_GET_ALL_CAPS && h->ops.delay_get ? sizeof k_caps_aptx_lo : sizeof k_caps_aptx_lo - 2u);
             break;
         }
 #endif
@@ -589,6 +626,13 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
             memcpy(c, k_caps_aptx, sizeof c);
             c[12] = h->av.aptx;
             rsp(h, label, sig, MSG_ACCEPT, c, (h->av.dr & BT_DR_ON) ? 19u : 17u);
+            break;
+        }
+        if (seid_ok && st != BT_AV_IDLE && h->av.codec == BT_CODEC_APTX) {
+            uint8_t c[15];
+            memcpy(c, k_caps_aptx_lo, sizeof c);
+            c[12] = h->av.aptx;
+            rsp(h, label, sig, MSG_ACCEPT, c, (h->av.dr & BT_DR_ON) ? 15u : 13u);
             break;
         }
 #endif
@@ -941,6 +985,41 @@ static void aptx_media(BtHost *h, const uint8_t *p, uint16_t hl, uint16_t n, uin
 }
 #endif
 
+#ifdef DSPI_BT_APTX
+// One media packet of a plain aptX stream: codewords only, no RTP header (AOSP A2DP_VendorUsesRtpHeaderAptx),
+// so no loss can be counted. A packet that is not whole blocks, or one after BT_APTX_GAP_US, restarts the decoder.
+static void aptx_lo_media(BtHost *h, const uint8_t *p, uint16_t n) {
+    BtAvdtp *a = &h->av;
+    BtMediaStats *m = &h->ms;
+    uint32_t now = h->now_us;
+    bool streaming = a->state == BT_AV_STREAMING, unknown = n % BT_APTX_LO_BLOCK != 0u;
+    rate_win_add(&m->aac_rate, now, n);
+    if (!n || unknown) m->frame_errs++;
+    else m->frames += n / BT_APTX_LO_BLOCK;
+    if (!streaming || !n) return;
+    if (a->last_us && now - a->last_us >= BT_APTX_GAP_US) {   // after a stall: the arrival line starts afresh
+        unknown = true;
+        a->timed = false;
+    }
+    if (unknown) {
+        m->lost_unsure++;
+        if (h->ops.media_aptx) h->ops.media_aptx(h->ops.ctx, NULL, 0, BT_LOST_UNSURE);
+        if (n % BT_APTX_LO_BLOCK) {
+            a->last_us = now ? now : 1u;
+            return;
+        }
+    }
+    timing(h, 0, (uint16_t)(n / BT_APTX_LO_BLOCK * 4u), 0, (a->aptx & 0x10u) ? 48000u : 44100u);
+    if (h->ops.media_aptx) h->ops.media_aptx(h->ops.ctx, p, n, 0);
+}
+
+void bt_av_media_drop(BtHost *h) {
+    if (h->av.state != BT_AV_STREAMING || h->av.codec != BT_CODEC_APTX) return;
+    h->ms.lost_unsure++;
+    if (h->ops.media_aptx) h->ops.media_aptx(h->ops.ctx, NULL, 0, BT_LOST_UNSURE);
+}
+#endif
+
 // RTP time per SBC frame (Q12: a frame can be under a tick), from consecutive packets: the first delta over
 // the frames before it, then a rounded 1/16 average that ignores deltas more than 25 % off (a jump).
 static void sbc_step_learn(BtAvdtp *a, uint32_t ts, uint16_t spf) {
@@ -995,6 +1074,12 @@ static void media(BtHost *h, const uint8_t *p, uint16_t n) {
     m->bytes += n;
     if (!m->smallest || n < m->smallest) m->smallest = n;
     if (n > m->largest) m->largest = n;
+#ifdef DSPI_BT_APTX
+    if (a->codec == BT_CODEC_APTX) {
+        aptx_lo_media(h, p, n);
+        return;
+    }
+#endif
     uint16_t hl = (uint16_t)(12u + 4u * (p[0] & 0x0Fu));
     if (n < 13 || (p[0] & 0xC0u) != 0x80u || n < hl + 1u) {
         m->frame_errs++;

@@ -52,7 +52,7 @@
 #include "aac_bench_frames.h"
 #endif
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_APTX)
-#include "aptx_inj_frames.h"   // tools/aptx_test bench_music48.aptx_hd, the aptX HD injector's vector
+#include "aptx_inj_frames.h"   // tools/aptx_test bench_music48.aptx_hd and .aptx, the aptX injector's vectors
 #endif
 
 typedef struct {
@@ -94,10 +94,11 @@ static struct {
 
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)
 #define BT_INJ_AAC 5u        // s_inj.mode while the AAC injector runs (DIAG.BT_AAC_INJECT)
-#define BT_INJ_APTX 6u       // ...and while the aptX HD injector runs (DIAG.BT_APTX_INJECT)
+#define BT_INJ_APTX 6u       // ...and while the aptX injector runs (DIAG.BT_APTX_INJECT)
 #define AINJ_RTP   12u
 #define AINJ_MTU   1000u     // our L2CAP media MTU: a longer element takes two packets, as a phone must send it
-enum { AINJ_FRAG = 1, AINJ_PHONE = 2, AINJ_PCM = 4, AINJ_NOIRQ = 8, AINJ_RUN = 16, AINJ_TSMP = 32, AINJ_SBC = 64 };   // 8, 16: A/B options
+enum { AINJ_FRAG = 1, AINJ_PHONE = 2, AINJ_PCM = 4, AINJ_NOIRQ = 8, AINJ_RUN = 16, AINJ_TSMP = 32, AINJ_SBC = 64,
+       AINJ_APTX_LO = 128 };   // 8, 16: A/B options; 128: the aptX injector sends plain aptX
 #define AINJ_REC_US  1000000u   // an underrun's recovery is judged against this; the lowest fill is then
 #define AINJ_POST_US 5000000u   // watched for this long, from AINJ_REC_US after the recovery
 typedef struct {
@@ -166,7 +167,7 @@ _Static_assert(BT_PLAY_AAC_BEGIN == BT_AAC_BEGIN && BT_PLAY_AAC_GAP == BT_AAC_GA
 #endif
 
 #ifdef DSPI_BT_APTX
-// An aptX HD stream's span: stage, state and ring over the same SBC tail; its kernel copy in the arena's
+// An aptX or aptX HD stream's span: stage, state and ring over the same SBC tail; its kernel copy in the arena's
 // tail past BT_SEL_END, its decoder and tables in codec_dec. Layout: current_architecture.md "Memory Layout".
 #define BT_APTX_STG   BT_AAC_DEC
 #define BT_APTX_STATE (BT_APTX_STG + BT_PLAY_APTX_STG * 8u)
@@ -418,7 +419,7 @@ static uint16_t spf_of(const uint8_t sbc[4]) {
 #ifdef DSPI_BT_AAC
 static uint32_t stream_rate(const BtHost *h) {
 #ifdef DSPI_BT_APTX
-    if (h->av.codec == BT_CODEC_APTX_HD) return (h->av.aptx & 0x10u) ? 48000u : 44100u;
+    if (BT_CODEC_IS_APTX(h->av.codec)) return (h->av.aptx & 0x10u) ? 48000u : 44100u;
 #endif
     return h->av.codec == BT_CODEC_AAC ? ((h->av.aac[2] & 0x80u) ? 48000u : 44100u) : rate_of(h->av.sbc);
 }
@@ -427,7 +428,7 @@ static uint32_t stream_rate(const BtHost *h) {
 // SBC gives codec_dec back and plays on the ring it always had.
 #ifdef DSPI_BT_APTX
 static uint16_t stream_spf(const BtHost *h) {
-    return h->av.codec == BT_CODEC_AAC ? AAC_FRAME : h->av.codec == BT_CODEC_APTX_HD ? BT_PLAY_APTX_SPF : spf_of(h->av.sbc);
+    return h->av.codec == BT_CODEC_AAC ? AAC_FRAME : BT_CODEC_IS_APTX(h->av.codec) ? BT_PLAY_APTX_SPF : spf_of(h->av.sbc);
 }
 
 // The decoder state goes just past the tables, at 8 mod 16 from the kernel: 23 cycles a block faster (measured).
@@ -439,15 +440,15 @@ static AptxDec *aptx_dec_at(CodecDecoder *cd, unsigned tables, const uint8_t *ke
 
 static int32_t pull_apt_play(void *p, uint32_t n, int32_t pk, uint32_t t0);
 
-// aptX HD takes codec_dec for its decoder and tables and the arena tail for its kernel, copied in steps.
+// aptX (HD or plain) takes codec_dec for its decoder and tables and the arena tail for its kernel, copied in steps.
 // Refused (unreachable while Bluetooth is the input): SBC's playout, which never sees an aptX packet, so silence.
-static void aptx_setup(BtSel *s) {
+static void aptx_setup(BtSel *s, bool hd) {
     uint8_t *m = (uint8_t *)s, *kern = m + BT_SEL_END;
     unsigned nc, nt;
     const void *sc, *st;
     codec_dec_release(CODEC_OWNER_AAC);
-    aptx_dec_place_sizes(true, &nc, &nt);
-    aptx_dec_place_src(true, &sc, &st);
+    aptx_dec_place_sizes(hd, &nc, &nt);
+    aptx_dec_place_src(hd, &sc, &st);
     CodecDecoder *cd = nc <= sizeof(InputCaptureArena) - BT_SEL_END ? codec_dec_try_claim(CODEC_OWNER_APTX) : NULL;
     AptxDec *d = cd ? aptx_dec_at(cd, nt, kern) : NULL;
     if (!d) {
@@ -462,7 +463,7 @@ static void aptx_setup(BtSel *s) {
     const void *hs = bt_aptx_hot_src();
     uint32_t ho = (nc + 3u) & ~3u;   // the hot pull and step go just past the kernel, in what the tail has left
     if (ho + hn > sizeof(InputCaptureArena) - BT_SEL_END) hs = NULL;
-    bt_aptx_setup(a, d, (int32_t(*)[2])(void *)(m + BT_APTX_STG), kern, cd,
+    bt_aptx_setup(a, d, hd, (int32_t(*)[2])(void *)(m + BT_APTX_STG), kern, cd,
                   sc ? (const void *)((uintptr_t)sc - XIP_BASE + XIP_NOCACHE_NOALLOC_BASE) : NULL,
                   (const void *)((uintptr_t)st - XIP_BASE + XIP_NOCACHE_NOALLOC_BASE), kern + ho,
                   hs ? (const void *)((uintptr_t)hs - XIP_BASE + XIP_NOCACHE_NOALLOC_BASE) : NULL, hn);
@@ -476,8 +477,8 @@ static void codec_setup(BtSel *s, const BtHost *h) {
     // Each stream start copies its code again: aptX, or codec_dec's next owner, may have written over it.
     codec_ovl_drop();
 #ifdef DSPI_BT_APTX
-    if (h->av.codec == BT_CODEC_APTX_HD) {
-        aptx_setup(s);
+    if (BT_CODEC_IS_APTX(h->av.codec)) {
+        aptx_setup(s, h->av.codec == BT_CODEC_APTX_HD);
         return;
     }
     codec_dec_release(CODEC_OWNER_APTX);
@@ -559,7 +560,7 @@ static uint32_t ring_cover_us(void) {
 
 // Sink delay for AVDTP delay reporting, 0.1 ms: playout queue (depth plus half a packet, the average
 // fill), SBC synthesis (5 x subbands samples), output ring cover and the limiter's lookahead when engaged.
-// AAC: half a one-frame packet, and one frame for the codec. aptX HD: half a 108-block packet, and BT_APTX_SYN.
+// AAC: half a one-frame packet, and one frame for the codec. aptX HD: half a 108-block packet (aptX 168), and BT_APTX_SYN.
 static uint16_t delay_get(void *ctx) {
     (void)ctx;
     const BtHost *h = s_bt ? &s_bt->host : NULL;
@@ -571,8 +572,8 @@ static uint16_t delay_get(void *ctx) {
         s_dr_play = (uint16_t)((p->depth + p->pkt / 2u) * 10000u / p->rate);
     uint32_t half = aac ? AAC_FRAME / 2u : h ? 4u * spf_of(h->av.sbc) : 512u;
 #ifdef DSPI_BT_APTX
-    bool apt = h && h->av.codec == BT_CODEC_APTX_HD;
-    if (apt) half = 54u * APTX_PAIRS;   // half of AOSP's 108-block packet
+    bool apt = h && BT_CODEC_IS_APTX(h->av.codec);
+    if (apt) half = (h->av.codec == BT_CODEC_APTX ? 84u : 54u) * APTX_PAIRS;   // half of AOSP's packet
 #endif
     uint32_t us = s_dr_play ? s_dr_play * 100u : BT_PLAY_DEPTH_MS * 1000u + half * 1000000u / rate;
     uint32_t codec = aac ? AAC_FRAME : 5u * (h && (h->av.sbc[1] & 0x08u) ? 4u : 8u);
@@ -997,6 +998,13 @@ static void ainj_send(BtHost *h, uint16_t n, uint32_t now) {
         a->lost++;
         return;
     }
+#ifdef DSPI_BT_APTX
+    if (s_inj.mode == BT_INJ_APTX && (a->flags & AINJ_APTX_LO)) {   // plain aptX: codewords only, no RTP header
+        h->now_us = now;
+        bt_av_rx(h, 0, a->pkt + AINJ_RTP, n);
+        return;
+    }
+#endif
     uint8_t *q = a->pkt;
     q[0] = 0x80;   // RTP version 2; payload type 96 and the marker never set, as the iPhone sends
     q[1] = 0x60;
@@ -1052,24 +1060,29 @@ static void ainj_element(uint32_t now) {
 }
 
 #ifdef DSPI_BT_APTX
-// One packet of the vector, looping, at AOSP's sizes: 108 blocks at 48 kHz; at 44.1 kHz 99, with 108 and three
-// of 102 in each 80 (a2dp_vendor_aptx_hd_encoder.cc). RTP time in samples.
+// One packet of the vector, looping, at AOSP's sizes. aptX HD: 108 blocks at 48 kHz; at 44.1 kHz 99, with 108 and
+// three of 102 in each 80 (a2dp_vendor_aptx_hd_encoder.cc). aptX: 168 at 48 kHz; at 44.1 kHz 165, with 168 one in 8.
 static void ainj_aptx(uint32_t now) {
     BtAacInj *a = &s_ainj;
-    uint32_t i = a->elems % 80u, blocks = a->vec || !i ? 108u : i % 20u ? 99u : 102u;
+    bool lo = a->flags & AINJ_APTX_LO;
+    uint32_t i = a->elems % 80u, blocks = a->vec || !i ? 108u : i % 20u ? 99u : 102u, bs = lo ? APTX_BLOCK : APTX_HD_BLOCK;
+    const uint8_t *v = lo ? aptx_bench_vec1 : aptx_bench_vec0;
+    uint32_t vn = lo ? sizeof aptx_bench_vec1 : sizeof aptx_bench_vec0;
+    if (lo) blocks = a->vec || a->elems % 8u == 7u ? 168u : 165u;
     uint8_t *q = a->pkt + AINJ_RTP;
-    for (uint32_t b = 0; b < blocks; b++, q += APTX_HD_BLOCK) {
-        memcpy(q, aptx_bench_vec0 + a->off, APTX_HD_BLOCK);
-        a->off += APTX_HD_BLOCK;
-        if (a->off >= sizeof aptx_bench_vec0) a->off = 0;
+    for (uint32_t b = 0; b < blocks; b++, q += bs) {
+        memcpy(q, v + a->off, bs);
+        a->off += bs;
+        if (a->off >= vn) a->off = 0;
     }
-    ainj_send(&s_lease.host, (uint16_t)(blocks * APTX_HD_BLOCK), now);
+    ainj_send(&s_lease.host, (uint16_t)(blocks * bs), now);
     a->elems++;
-    a->bytes += blocks * APTX_HD_BLOCK;
+    a->bytes += blocks * bs;
     a->ts += blocks * APTX_PAIRS;
     s_inj.dur_ns = (uint32_t)((double)blocks * APTX_PAIRS * 1e9 / ((a->vec ? 48000.0 : 44100.0) * (1.0 + s_inj.ppm * 1e-6)));
 }
-_Static_assert(AINJ_RTP + 108u * APTX_HD_BLOCK <= AINJ_MTU, "an aptX HD packet fits the injector's buffer");
+_Static_assert(AINJ_RTP + 108u * APTX_HD_BLOCK <= AINJ_MTU && AINJ_RTP + 168u * APTX_BLOCK <= AINJ_MTU,
+               "an aptX packet fits the injector's buffer");
 #endif
 
 // One element per 1,024 samples at the sender's clock, with jitter and stalls, or in the phone pattern.
@@ -1300,8 +1313,8 @@ void bt_audio_stream_facts(CsStream *o) {
     }
 #endif
 #ifdef DSPI_BT_APTX
-    if (h->av.codec == BT_CODEC_APTX_HD) {
-        o->codec = "aptX HD";
+    if (BT_CODEC_IS_APTX(h->av.codec)) {
+        o->codec = h->av.codec == BT_CODEC_APTX_HD ? "aptX HD" : "aptX";
         o->hz = stream_rate(h);
         o->bps = rate_win_bps(&h->ms.aac_rate, time_us_32());   // the payload window aptX shares with AAC
         return;
@@ -1874,7 +1887,7 @@ int bt_audio_aptx_inject_set(const uint8_t *in, uint16_t len) {
     a->vec = in[1];
     j->ppm = (int16_t)(in[2] | in[3] << 8);
     j->jitter_ms = in[4];
-    a->flags = (uint8_t)(in[5] & AINJ_PHONE);
+    a->flags = (uint8_t)(in[5] & (AINJ_PHONE | AINJ_APTX_LO));
     a->drop = (uint16_t)(in[6] | in[7] << 8);
     j->stall_ms = (uint16_t)(in[8] | in[9] << 8);
     if (j->stall_ms > 5000u) j->stall_ms = 5000u;
@@ -1886,13 +1899,13 @@ int bt_audio_aptx_inject_set(const uint8_t *in, uint16_t len) {
     j->rng = 0x9E3779B9u;
     j->t0_us = j->release_us = time_us_64();
     a->t0_us = (uint32_t)j->t0_us;
-    BtHost *h = &s_lease.host;   // in the state Set Configuration and Start leave on SEID 3
+    BtHost *h = &s_lease.host;   // in the state Set Configuration and Start leave on SEID 3 (aptX: 4)
     memset(h, 0, sizeof *h);
     h->ops.media_aptx = media_aptx;
     h->ops.ctx = &s_inj;
     h->av.state = BT_AV_STREAMING;
     h->av.media = 1;
-    h->av.codec = BT_CODEC_APTX_HD;
+    h->av.codec = (a->flags & AINJ_APTX_LO) ? BT_CODEC_APTX : BT_CODEC_APTX_HD;
     h->av.aptx = a->vec ? 0x12u : 0x22u;
     memset(&bt_aac_pcm, 0, sizeof bt_aac_pcm);
     bt_headroom_clear();
@@ -2145,7 +2158,7 @@ void bt_audio_aac_status(uint8_t out[BT_AAC_STATUS_LEN]) {
         const BtMediaStats *m = &h->ms;
         if (h->av.state != BT_AV_IDLE && h->av.codec == BT_CODEC_AAC) memcpy(out + 2, h->av.aac, 6);
 #ifdef DSPI_BT_APTX
-        if (h->av.state == BT_AV_IDLE || h->av.codec != BT_CODEC_APTX_HD)   // aptX's payload: BT_APTX_STATUS
+        if (h->av.state == BT_AV_IDLE || !BT_CODEC_IS_APTX(h->av.codec))   // aptX's payload: BT_APTX_STATUS
             put32(out + 8, rate_win_bps(&m->aac_rate, time_us_32()));
 #else
         put32(out + 8, rate_win_bps(&m->aac_rate, time_us_32()));
@@ -2181,7 +2194,7 @@ void bt_audio_aptx_status(uint8_t out[BT_APTX_STATUS_LEN]) {
     const BtHost *h = s_bt ? &s_bt->host : NULL;
     const BtPlay *p = s_sel ? &s_sel->play : NULL;
     const BtAptx *a = p ? p->apt : NULL;
-    bool apt = h && h->av.state != BT_AV_IDLE && h->av.codec == BT_CODEC_APTX_HD;
+    bool apt = h && h->av.state != BT_AV_IDLE && BT_CODEC_IS_APTX(h->av.codec);
     bool loaded = a && a->done == a->len[0] + a->len[1];
     out[0] = (uint8_t)((s_aptx_on ? 1u : 0u) | ((wireless_bt_aptx_pending() & 0x100u) ? 2u : 0u) | (loaded ? 4u : 0u) |
                        (codec_dec_owner() == CODEC_OWNER_APTX ? 8u : 0u) | (a && a->hunt ? 16u : 0u) |

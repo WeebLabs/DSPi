@@ -1,4 +1,4 @@
-// bt_aptx_m33.S: an aptX HD stream's per-delivery pull and per-record step for Cortex-M33, run from a copy
+// bt_aptx_m33.S: an aptX HD or aptX stream's per-delivery pull and per-record step for Cortex-M33, run from a copy
 // beside the kernel in the arena tail. Position independent: no literal pools, no calls but the kernel through
 // d->kern. Each is bit-exact with the C it stands in for (tools/aptx_test/m33_play_check.sh).
 .syntax unified
@@ -33,6 +33,7 @@
 #define A_G 64
 #define A_FLAGS 68              // fresh, hunt, kept, then hn in the top byte
 #define A_MUTE_RAMP 72          // mute, ramp
+#define D_BS 3165
 #define D_KERN 3296
 #define RUN 2                   // BT_PLAY_RUN
 #define HOLD 64                 // BT_PLAY_APTX_HOLD, also BT_PLAY_FADE
@@ -190,7 +191,7 @@ bt_aptx_m33_step:
     mov     r6, r0                  // the rest from the stage's start
     ldr     r0, [r5, #A_DEC]
     ldr     r12, [r0, #D_KERN]
-    movs    r1, #6
+    ldrb    r1, [r0, #D_BS]         // block bytes: 6 aptX HD, 4 aptX
     muls    r1, r6, r1
     adds    r1, r1, r7
     adds    r1, #3

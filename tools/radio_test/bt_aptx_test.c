@@ -1,7 +1,8 @@
 /*
  * bt_aptx_test.c: aptX HD from AOSP-sized RTP packets through bt_av_rx() into the playout, decoder laid out as
  * bt_audio.c lays it, pulled at 24 bits: bit-exact pull, loss, misalignment caught by parity, the codec_dec owner
- * rule. See current_architecture.md "Bluetooth aptX HD stream".
+ * rule. Given a plain .aptx vector it runs the plain aptX cases instead (no RTP header, so no counted loss).
+ * See current_architecture.md "Bluetooth aptX HD stream" and "Plain aptX stream".
  */
 #include <stdlib.h>
 #include <math.h>
@@ -21,6 +22,8 @@
 
 static uint8_t *g_vec;
 static uint32_t g_vblocks;
+static bool g_hd = true;     // the vector's variant: aptX HD (6-byte blocks, RTP) or plain aptX (4-byte, no RTP)
+static unsigned g_bs = APTX_HD_BLOCK;
 static int32_t *g_ref;   // straight decode of the vector looped LAPS times: 4 pairs a block
 #define LAPS 45u
 
@@ -30,12 +33,15 @@ static bool load(const char *path) {
     g_vec = malloc(200000);
     size_t n = fread(g_vec, 1, 200000, f);
     fclose(f);
-    g_vblocks = (uint32_t)(n / APTX_HD_BLOCK);
+    size_t pl = strlen(path);
+    g_hd = pl < 3 || strcmp(path + pl - 3, "_hd") == 0;
+    g_bs = g_hd ? APTX_HD_BLOCK : APTX_BLOCK;
+    g_vblocks = (uint32_t)(n / g_bs);
     static AptxDec d;
-    aptx_dec_init(&d, true);
+    aptx_dec_init(&d, g_hd);
     g_ref = malloc((size_t)g_vblocks * LAPS * 8u * sizeof(int32_t));
     for (uint32_t b = 0; b < g_vblocks * LAPS; b++)
-        aptx_dec_block(&d, g_vec + (b % g_vblocks) * APTX_HD_BLOCK, g_ref + (size_t)b * 8u);
+        aptx_dec_block(&d, g_vec + (b % g_vblocks) * g_bs, g_ref + (size_t)b * 8u);
     return g_vblocks > 1000;
 }
 
@@ -97,14 +103,14 @@ static bool step_probe(void *p) {
 static void start(bool r48) {
     unsigned nc, nt;
     const void *sc, *st;
-    aptx_dec_place_sizes(true, &nc, &nt);
-    aptx_dec_place_src(true, &sc, &st);
+    aptx_dec_place_sizes(g_hd, &nc, &nt);
+    aptx_dec_place_src(g_hd, &sc, &st);
     AptxDec *d = (AptxDec *)(void *)(g_cd + ((nt + 7u) & ~7u) + 8u);   // 8 mod 16 from the kernel, as bt_audio.c
     CHECK(((nt + 7u) & ~7u) + 8u + sizeof(AptxDec) <= sizeof g_cd && nc <= sizeof g_kern, "decoder state, tables and "
           "kernel fit codec_dec and the arena tail (%u + %zu, %u)", nt, sizeof(AptxDec), nc);
     memset(&g_p, 0, sizeof g_p);
     bt_play_init(&g_p, g_span, sizeof g_span);
-    bt_aptx_setup(&g_a, d, g_stg, g_kern, g_cd, sc, st, NULL, NULL, 0);
+    bt_aptx_setup(&g_a, d, g_hd, g_stg, g_kern, g_cd, sc, st, NULL, NULL, 0);
     g_step0 = g_a.step;
     g_a.step = step_probe;
     g_kern0 = (AptxKern)d->kern;
@@ -115,7 +121,7 @@ static void start(bool r48) {
     g_h.ops.media_aptx = on_media_aptx;
     g_h.av.state = BT_AV_STREAMING;
     g_h.av.media = 1;
-    g_h.av.codec = BT_CODEC_APTX_HD;
+    g_h.av.codec = g_hd ? BT_CODEC_APTX_HD : BT_CODEC_APTX;
     g_h.av.aptx = r48 ? 0x12 : 0x22;
     g_lost_rep = g_unsure_rep = 0;
 }
@@ -128,11 +134,14 @@ typedef struct {
     unsigned burst;          // every 10 s from 10 s on, this many packets in a row lost
     unsigned cut_at;         // packet whose payload loses one block silently (misalignment), 0 none
     unsigned flip_at;        // packet whose blocks 40 to 50 are inverted (corruption the parity sees), 0 none
+    unsigned stall_at, stall_n;   // plain: from packet stall_at, stall_n packets flushed by the source (a long gap)
+    unsigned odd_at;         // plain: packet sent two bytes short (not whole blocks), 0 none
+    unsigned l2drop_at;      // plain: before this packet, L2CAP reports a partial media PDU given up, 0 none
 } Case;
 
 typedef struct {
     int32_t *out;            // left channel as pulled, INT32_MIN where the pull stood in silence
-    uint32_t n_out, cap, under, lost_pkts, exact_from, garbage;
+    uint32_t n_out, cap, under, lost_pkts, exact_from, garbage, lost_odd;   // lost_odd: lost blocks not a multiple of 8
     double ppm_max;
 } Res;
 
@@ -141,6 +150,11 @@ static void packet(const uint8_t *d, uint16_t n, uint32_t ts, uint32_t now, bool
     static uint8_t q[12 + 6 * 120];
     uint16_t seq = g_seq++;
     if (lose) return;
+    if (!g_hd) {   // plain aptX: the codewords are the whole media packet
+        g_h.now_us = now;
+        bt_av_rx(&g_h, 0, d, n);
+        return;
+    }
     q[0] = 0x80;
     q[1] = 0x60;
     q[2] = (uint8_t)(seq >> 8);
@@ -197,18 +211,27 @@ static Res run(const Case *c) {
     bool running = false, prefilled = false;
     unsigned burst_left = 0, burst_per = 0;
     static uint8_t pay[6 * 120];
+    const unsigned bs = g_bs;
     for (uint64_t t = 0; t < (uint64_t)(c->dur_s * 1e6); t += STEP_US) {
-        while (ideal_us <= (double)t) {   // the phone: AOSP's packet sizes, one each 9 ms tick of audio made
-            unsigned i = k % 80u, blocks = c->r48 || !i ? 108u : i % 20u ? 99u : 102u, n = blocks;
+        while (ideal_us <= (double)t) {   // the phone: AOSP's packet sizes (aptX HD 9 ms, aptX 14 or 15 ms of audio)
+            unsigned i = k % 80u, blocks = c->r48 || !i ? 108u : i % 20u ? 99u : 102u, n;
+            if (!g_hd) blocks = c->r48 || k % 8u == 7u ? 168u : 165u;
+            n = blocks;
             for (unsigned b = 0; b < blocks; b++)
-                memcpy(pay + 6u * b, g_vec + ((blk + b) % g_vblocks) * APTX_HD_BLOCK, APTX_HD_BLOCK);
+                memcpy(pay + bs * b, g_vec + ((blk + b) % g_vblocks) * bs, bs);
             if (c->cut_at && k == c->cut_at) {   // a block gone from the middle; RTP time still says all were sent
-                memmove(pay + 6u * 50u, pay + 6u * 51u, 6u * (blocks - 51u));
+                memmove(pay + bs * 50u, pay + bs * 51u, bs * (blocks - 51u));
                 n--;
             }
             if (c->flip_at && k == c->flip_at)
-                for (unsigned b = 40; b < 50; b++) pay[6u * b] ^= 0x08, pay[6u * b + 1] ^= 0x5A;
+                for (unsigned b = 40; b < 50; b++) pay[bs * b] ^= 0x08, pay[bs * b + 1] ^= 0x5A;
             bool lose = c->drop && (k + 1u) % c->drop == 0;
+            lose = lose || (c->stall_n && k >= c->stall_at && k < c->stall_at + c->stall_n);
+            if (c->l2drop_at && k == c->l2drop_at) {
+                g_h.now_us = (uint32_t)t;
+                bt_av_media_drop(&g_h);
+            }
+            unsigned nb = bs * n - (c->odd_at && k == c->odd_at ? 2u : 0u);
             unsigned p10 = (unsigned)(ideal_us / 10e6);
             if (c->burst && p10 && p10 != burst_per) {
                 burst_per = p10;
@@ -219,7 +242,8 @@ static Res run(const Case *c) {
                 lose = true;
             }
             r.lost_pkts += lose;
-            packet(pay, (uint16_t)(6u * n), ts, (uint32_t)t, lose);
+            r.lost_odd += lose && blocks % 8u;
+            packet(pay, (uint16_t)nb, ts, (uint32_t)t, lose);
             blk += blocks;
             ts += 4u * blocks;
             ideal_us += blocks * 4.0 * 1e6 / rate;
@@ -385,6 +409,94 @@ static void held_tests(void) {
     free(out);
 }
 
+// A lost 48 kHz plain aptX packet (168 blocks, a multiple of 8) nothing at the sink can see: the decoder runs on
+// across it. Measured on the decoder alone: how loud the error gets and how long until it is below -96 dBFS.
+static void blind_loss(void) {
+    enum { L = 20000, GONE = 168, M = 48000 };
+    static AptxDec d;
+    aptx_dec_init(&d, false);
+    int32_t o[8];
+    for (uint32_t b = 0; b < L; b++) aptx_dec_block(&d, g_vec + (b % g_vblocks) * g_bs, o);
+    int32_t worst = 0;
+    uint32_t last_big = 0;
+    for (uint32_t b = L + GONE; b < L + GONE + M; b++) {
+        aptx_dec_block(&d, g_vec + (b % g_vblocks) * g_bs, o);
+        for (unsigned i = 0; i < 8; i++) {
+            int32_t e = abs(o[i] - g_ref[(size_t)b * 8u + i]);
+            worst = e > worst ? e : worst;
+            if (e > 128) last_big = b - L - GONE + 1u;
+        }
+    }
+    printf("  blind loss of one 168-block packet: worst error %.1f dBFS, above -96 dBFS for %u blocks (%.0f ms at 48 kHz)\n",
+           worst ? 20.0 * log10(worst / 8388608.0) : -999.0, last_big, last_big * 4.0 / 48.0);
+}
+
+// Plain aptX: no RTP header, so nothing is ever counted lost. What the sink still knows restarts the decoder muted:
+// parity (a loss that is not a multiple of 8 blocks), a packet not whole blocks, an arrival gap, an L2CAP drop.
+static int plain_main(void) {
+    for (int r48 = 0; r48 < 2; r48++) {
+        Case c = { .name = r48 ? "plain clean 48 kHz" : "plain clean 44.1 kHz", .dur_s = 30, .r48 = r48 != 0 };
+        g_copied = g_pulled = 0;
+        Res r = run(&c);
+        int64_t off = offset_of(&r, r.n_out);
+        uint32_t ex = exact_run(&r, off);
+        uint32_t first = 0;
+        while (first < r.n_out && (r.out[first] == INT32_MIN || r.out[first] == 0)) first++;
+        int64_t muted = off >= 0 ? (int64_t)first - off : -1;
+        printf("  %-22s under %u, trim max %.2f ppm, offset %lld, exact for the last %u pairs, start muted %lld pairs, "
+               "copied %u pulled %u, resets %u relocks %u parity %u\n", c.name, r.under, r.ppm_max, (long long)off, ex,
+               (long long)muted, g_copied, g_pulled, g_a.resets, g_a.relocks, g_a.parity);
+        uint32_t settle = (16u + BT_PLAY_APTX_MUTE) * 4u + BT_PLAY_APTX_RAMP;
+        CHECK(off >= 0 && ex + settle + 64u >= r.n_out - (uint32_t)off, "%s: bit-exact once the start's hunt, mute and ramp "
+              "are over (%u of %u pairs)", c.name, ex, r.n_out - (uint32_t)off);
+        CHECK(muted >= (int64_t)BT_PLAY_APTX_MUTE * 4 - 8, "%s: the start stays muted while the decoder converges", c.name);
+        CHECK(r.under == 0 && g_a.resets == 1 && g_a.relocks == 1 && g_a.parity == 0 && r.ppm_max < 1.0 && !g_unsure_rep &&
+              !g_lost_rep, "%s: one start, sync found once, no parity failure, no loss report, no underrun", c.name);
+        CHECK(g_copied > g_pulled, "%s: deliveries mostly copy from the stage (%u copied, %u pulled)", c.name, g_copied, g_pulled);
+        free(r.out);
+    }
+
+    // 44.1 kHz: most packets are 165 blocks, so a lost one moves the sync index and parity restarts the decoder.
+    Case d44 = { .name = "plain 1 in 201, 44.1 kHz", .dur_s = 40, .r48 = false, .drop = 201 };
+    Res r = run(&d44);
+    printf("  %-26s lost %u packets (%u not a multiple of 8 blocks), parity %u, resets %u, relocks %u, under %u, "
+           "reports %u\n", d44.name, r.lost_pkts, r.lost_odd, g_a.parity, g_a.resets, g_a.relocks, r.under, g_unsure_rep);
+    CHECK(r.lost_odd > 0 && g_a.parity == r.lost_odd && g_a.resets == 1u + g_a.parity && g_a.relocks == g_a.resets &&
+          !g_lost_rep && !g_unsure_rep, "%s: each loss parity can see restarts the decoder once, nothing counted lost", d44.name);
+    free(r.out);
+
+    // 48 kHz: every packet is 168 blocks, so a loss leaves the index right and the decoder runs on across it.
+    Case d48 = { .name = "plain 1 in 200, 48 kHz", .dur_s = 40, .r48 = true, .drop = 200 };
+    r = run(&d48);
+    printf("  %-26s lost %u packets, parity %u, resets %u, under %u (loss unseen: the fill drops 14 ms each)\n", d48.name,
+           r.lost_pkts, g_a.parity, g_a.resets, r.under);
+    CHECK(r.lost_pkts > 0 && r.lost_odd == 0 && g_a.parity == 0 && g_a.resets == 1 && !g_unsure_rep,
+          "%s: a whole-packet loss is invisible to the sink (no parity failure, no restart)", d48.name);
+    free(r.out);
+    blind_loss();
+
+    // What the sink can see without RTP: each restarts the decoder once, muted, and the stream runs on.
+    Case seen[] = {
+        { .name = "350 ms source flush, 48 kHz", .dur_s = 20, .r48 = true, .stall_at = 700, .stall_n = 25 },
+        { .name = "a packet 2 bytes short", .dur_s = 20, .r48 = true, .odd_at = 700 },
+        { .name = "an L2CAP media PDU dropped", .dur_s = 20, .r48 = true, .l2drop_at = 700 },
+    };
+    for (unsigned i = 0; i < sizeof seen / sizeof seen[0]; i++) {
+        uint32_t fe = 0;
+        r = run(&seen[i]);
+        fe = g_h.ms.frame_errs;
+        printf("  %-30s reports %u, parity %u, resets %u, relocks %u, under %u, payload errors %u\n", seen[i].name,
+               g_unsure_rep, g_a.parity, g_a.resets, g_a.relocks, r.under, fe);
+        CHECK(g_unsure_rep == 1 && !g_lost_rep && g_a.parity == 0 && g_a.resets == 2 && g_a.relocks == 2 &&
+              fe == (seen[i].odd_at ? 1u : 0u), "%s: one unknown loss, one muted restart, the index found again", seen[i].name);
+        CHECK(seen[i].stall_n || r.under == 0, "%s: no underrun", seen[i].name);
+        free(r.out);
+    }
+    CHECK(g_misaligned == 0 && g_reset_decode == 0, "plain: the stage write stays block aligned and no step both resets "
+          "and decodes (%u, %u)", g_misaligned, g_reset_decode);
+    return test_summary("bt_aptx_test (plain aptX)");
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "tools/aptx_test/vectors/bench_music48.aptx_hd";
     if (!load(path)) {
@@ -398,6 +510,7 @@ int main(int argc, char **argv) {
           !codec_owner_may_claim(CODEC_OWNER_AC3, CODEC_OWNER_APTX) && !codec_owner_may_claim(CODEC_OWNER_APTX, CODEC_OWNER_AAC) &&
           !codec_owner_may_claim(CODEC_OWNER_APTX, CODEC_OWNER_DTS) && !codec_owner_may_claim(CODEC_OWNER_NONE, CODEC_OWNER_APTX + 1),
           "codec_dec: aptX claims only a free block, and nothing takes it from aptX");
+    if (!g_hd) return plain_main();
 
     // Clean, both rates: once past the start's mute and ramp the pull equals a straight decode exactly.
     for (int r48 = 0; r48 < 2; r48++) {

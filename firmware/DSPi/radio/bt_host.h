@@ -47,7 +47,8 @@ enum { BT_HE_NONE = 0, BT_HE_CMD, BT_HE_KEY_SIZE, BT_HE_SECURITY, BT_HE_PAIRING,
 enum { BT_AV_IDLE = 0, BT_AV_CONFIGURED, BT_AV_OPEN, BT_AV_STREAMING };
 #ifdef DSPI_BT_AAC
 // AAC endpoint, SEID 2 (current_architecture.md "Bluetooth AAC stream"). Codec values reach hosts: append only.
-enum { BT_CODEC_SBC = 0, BT_CODEC_AAC = 1, BT_CODEC_APTX_HD = 2 };
+enum { BT_CODEC_SBC = 0, BT_CODEC_AAC = 1, BT_CODEC_APTX_HD = 2, BT_CODEC_APTX = 3 };
+#define BT_CODEC_IS_APTX(c) ((c) >= BT_CODEC_APTX_HD)   // aptX HD or plain aptX
 enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   // BtHostOps.media_aac flags
 // BT_AAC_LOST, sent before the next element begins: need is a loss report (BT_LOST_UNSURE above).
 #define BT_AAC_UNSURE       BT_LOST_UNSURE
@@ -58,7 +59,10 @@ enum { BT_AAC_BEGIN = 1, BT_AAC_GAP = 2, BT_AAC_ABORT = 4, BT_AAC_LOST = 8 };   
 #endif
 #ifdef DSPI_BT_APTX
 // aptX HD endpoint, SEID 3 (current_architecture.md "Bluetooth aptX HD stream"): whole 6-byte blocks after the RTP header.
+// Plain aptX, SEID 4: whole 4-byte blocks and no RTP header at all ("Plain aptX stream").
 #define BT_APTX_BLOCK       6u
+#define BT_APTX_LO_BLOCK    4u
+#define BT_APTX_GAP_US      250000u  // plain aptX: an arrival gap this long may hide a source queue flush
 #endif
 #define BT_RSSI_NONE        (-128)
 #define BT_RSSI_EVERY       2u       // 2^20 us ticks between raw RSSI asks (2.1 s)
@@ -92,10 +96,10 @@ typedef struct {
     bool aac_off;                     // the AAC endpoint is hidden (RADIO.BT_AAC_CONFIG)
 #endif
 #ifdef DSPI_BT_APTX
-    // Each in-order aptX HD packet's blocks (n bytes, whole blocks). d NULL, before the packet that revealed
-    // it: lost is a count of lost blocks (BT_LOST_UNSURE above).
+    // Each in-order aptX HD or aptX packet's blocks (n bytes, whole blocks). d NULL, before the packet that
+    // revealed it: lost is a count of lost blocks (BT_LOST_UNSURE above); plain aptX only ever sends unknown.
     void (*media_aptx)(void *ctx, const uint8_t *d, uint16_t n, uint16_t lost);
-    bool aptx_off;                    // the aptX HD endpoint is hidden (RADIO.BT_APTX_CONFIG)
+    bool aptx_off;                    // both aptX endpoints are hidden (RADIO.BT_APTX_CONFIG)
 #endif
     // BLE control (bt_le.h). le_addr: the stored random static address, false while there is none.
     // le_msg: a whole control request sits in msg; a reply goes back through bt_le_msg_buf/_send.
@@ -226,7 +230,7 @@ typedef struct {
 #ifdef DSPI_BT_AAC
     uint8_t  codec;          // BT_CODEC_* once configured
     uint8_t  aac[6];         // configured AAC information element
-    uint8_t  pass;           // initiator: 2 looks for an aptX HD source, 0 for AAC, 1 for SBC
+    uint8_t  pass;           // initiator: 2 looks for an aptX HD source, 3 configures plain aptX, 0 AAC, 1 SBC
     uint8_t  srcs[8];        // initiator pass 0: the sources the Discover listed, bit n = SEID n
     uint8_t  sbc_at;         // initiator pass 0: first source whose SBC suits us (| 0x80: it offered delay reporting), 0 none
     // AAC element reassembly: the size comes from the LATM header, never from markers or RTP time.
@@ -249,8 +253,11 @@ typedef struct {
     AacLatm  latm;           // the stream's in-band StreamMuxConfig, as last parsed
 #endif
 #ifdef DSPI_BT_APTX
-    uint8_t  aptx;           // configured aptX HD rate and channel byte (0x22 44.1 kHz, 0x12 48 kHz, stereo)
-    uint8_t  bpp_lo, bpp_hi; // aptX HD: fewest and most blocks a packet this stream; 0 before the first
+    uint8_t  aptx;           // configured aptX or aptX HD rate and channel byte (0x22 44.1 kHz, 0x12 48 kHz, stereo)
+    union {
+        struct { uint8_t bpp_lo, bpp_hi; };   // aptX HD: fewest and most blocks a packet this stream; 0 before the first
+        struct { uint8_t lo_at, lo_cfg; };    // initiator pass 2: first plain aptX source (as sbc_at) and our pick
+    };
     uint8_t  aac_at;         // initiator pass 2: first source whose AAC suits us, as sbc_at
 #endif
 } BtAvdtp;
@@ -420,6 +427,9 @@ void bt_sdp_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
 void bt_av_open(BtHost *h, uint8_t idx);
 void bt_av_closed(BtHost *h, uint8_t idx);
 void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n);
+#ifdef DSPI_BT_APTX
+void bt_av_media_drop(BtHost *h);   // L2CAP gave up a partial media PDU: a plain aptX stream lost bytes
+#endif
 void bt_av_reset(BtHost *h);
 bool bt_av_send(BtHost *h);   // the AVDTP command of the reconnect phase; false when no room yet
 void bt_av_kick(BtHost *h, uint32_t now_us);   // a delay report owed, or one the delay has moved away from

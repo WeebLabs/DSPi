@@ -536,14 +536,17 @@ if (DSPI_BT_APTX)
     set_source_files_properties(radio/aptx_dec.c PROPERTIES COMPILE_OPTIONS "-O2")
     set_source_files_properties(radio/aptx_dec_m33.S PROPERTIES COMPILE_DEFINITIONS "APTX_M33_SECTION=.text.aptx_m33")
     target_compile_definitions(DSPi PRIVATE DSPI_BT_APTX=1)
-    if (DSPI_RADIO_BENCH)   # DIAG.BT_APTX_INJECT's vector
-        set(APTX_INJ_VECTOR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/vectors/bench_music48.aptx_hd)
+    if (DSPI_RADIO_BENCH)   # DIAG.BT_APTX_INJECT's vectors: aptX HD, then plain aptX
+        set(APTX_INJ_VECTOR ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/vectors/bench_music48.aptx_hd
+                            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/vectors/bench_music48.aptx)
         set(APTX_INJ_HEADER ${CMAKE_CURRENT_BINARY_DIR}/aptx_inj_frames.h)
         add_custom_command(
             OUTPUT ${APTX_INJ_HEADER}
             COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/gen_bench_frames.py ${APTX_INJ_HEADER} ${APTX_INJ_VECTOR}
-            DEPENDS ${APTX_INJ_VECTOR} ${APTX_INJ_VECTOR}.sum ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/gen_bench_frames.py
-            COMMENT "Embedding the aptX HD injector vector"
+            DEPENDS ${APTX_INJ_VECTOR} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/vectors/bench_music48.aptx_hd.sum
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/vectors/bench_music48.aptx.sum
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/aptx_test/gen_bench_frames.py
+            COMMENT "Embedding the aptX injector vectors"
             VERBATIM)
         target_sources(DSPi PRIVATE ${APTX_INJ_HEADER})
         target_include_directories(DSPi PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

@@ -59,8 +59,9 @@ typedef struct {
 #endif
 
 #ifdef DSPI_BT_APTX
-// aptX HD streams (current_architecture.md "Bluetooth aptX HD stream"): ring records of six blocks, each
-// decoded whole in one step into a 24-bit stage; the decoder state and tables live in codec_dec.
+// aptX HD and plain aptX streams (current_architecture.md "Bluetooth aptX HD stream"): ring records of six blocks,
+// each decoded whole in one step into a 24-bit stage; the decoder state and tables live in codec_dec.
+// A plain aptX record is sized as an HD one and holds its 4-byte blocks at a 4-byte stride (dec->bs).
 #define BT_PLAY_APTX_BLOCKS 6u      // blocks a record and a decode step hold (about 60 us)
 #define BT_PLAY_APTX_SPF    (BT_PLAY_APTX_BLOCKS * APTX_PAIRS)
 #define BT_PLAY_APTX_REC    (1u + BT_PLAY_APTX_BLOCKS * APTX_HD_BLOCK)   // lost mask and gap flag, then blocks
@@ -255,9 +256,9 @@ void bt_play_codec(BtPlay *p, BtAac *a, uint8_t *ring, uint32_t len);
 void bt_play_push_aac(BtPlay *p, const uint8_t *d, uint16_t n, uint16_t need, uint8_t flags, uint32_t now_us);
 #endif
 #ifdef DSPI_BT_APTX
-// An aptX HD stream's state over the caller's memory: decoder, stage, and the kernel code and tables copied
-// in steps from code_src and tab_src (aptx_dec_place_src(), or an alias) to code and tab before the first block.
-void bt_aptx_setup(BtAptx *a, AptxDec *d, int32_t (*stg)[2], void *code, void *tab, const void *code_src,
+// An aptX HD (hd) or aptX stream's state over the caller's memory: decoder, stage, and the kernel code and tables
+// copied in steps from code_src and tab_src (aptx_dec_place_src(), or an alias) to code and tab before the first block.
+void bt_aptx_setup(BtAptx *a, AptxDec *d, bool hd, int32_t (*stg)[2], void *code, void *tab, const void *code_src,
                    const void *tab_src, void *hot, const void *hot_src, uint16_t hot_len);
 // A delivery's pull for an aptX HD stream (the caller's pull_slow()), and where it puts n pairs at gains g.
 void bt_aptx_pull_to(BtAptx *a, int32_t (*pull)(void *p, uint32_t n, int32_t pk, uint32_t t0), float *dl, float *dr,

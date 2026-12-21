@@ -1,10 +1,15 @@
-// Target side of m33_play_check.sh under QEMU (mps2-an505): two aptX HD playouts fed the same packets, one on the
-// C take, copy and step, one on bt_aptx_m33.S's RAM copies. Every pull, step and state must match bit for bit.
+// Target side of m33_play_check.sh under QEMU (mps2-an505): two aptX HD (APTX_HD 1) or aptX playouts fed the same
+// packets, one on the C take, copy and step, one on bt_aptx_m33.S's RAM copies. Every pull, step and state must match.
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "bt_play.h"
+
+#ifndef APTX_HD
+#define APTX_HD 1
+#endif
+#define BS (APTX_HD ? APTX_HD_BLOCK : APTX_BLOCK)
 
 static int sh(int op, void *arg) {
     register int r0 __asm__("r0") = op;
@@ -85,13 +90,13 @@ static void setup(Inst *s, int i) {
     unsigned nc, nt;
     const void *sc, *st;
     uint16_t po, so, hn = bt_aptx_hot_size(&po, &so);
-    aptx_dec_place_sizes(true, &nc, &nt);
-    aptx_dec_place_src(true, &sc, &st);
+    aptx_dec_place_sizes(APTX_HD, &nc, &nt);
+    aptx_dec_place_src(APTX_HD, &sc, &st);
     if (!hn || ((nc + 3u) & ~3u) + hn > sizeof s->kern) fail("hot code missing or past the tail", 0);
     AptxDec *d = (AptxDec *)(void *)(s->cd + ((nt + 7u) & ~7u) + 8u);
     memset(s, 0, sizeof *s);
     bt_play_init(&s->p, s->span, sizeof s->span);
-    bt_aptx_setup(&s->a, d, s->stg, s->kern, s->cd, sc, st, s->kern + ((nc + 3u) & ~3u), i ? bt_aptx_hot_src() : NULL, hn);
+    bt_aptx_setup(&s->a, d, APTX_HD, s->stg, s->kern, s->cd, sc, st, s->kern + ((nc + 3u) & ~3u), i ? bt_aptx_hot_src() : NULL, hn);
     bt_aptx_pull_to(&s->a, i ? pull_count : pull_c, g_out[i][0], g_out[i][1], g_gain[i]);
     bt_play_codec_aptx(&s->p, &s->a, s->ring, RING);
     bt_play_start(&s->p, 48000, BT_PLAY_APTX_SPF, 0);
@@ -133,7 +138,7 @@ static void same(uint32_t it) {
         fail("aptX state differs", it);
 }
 
-static uint8_t g_vec[72000];
+static uint8_t g_vec[APTX_HD ? 72000 : 48000];
 static uint8_t g_pay[6 * 120];
 
 int main(void) {
@@ -143,7 +148,7 @@ int main(void) {
     if (fi < 0) fail("vector missing", 0);
     uintptr_t rq[3] = { (uintptr_t)fi, (uintptr_t)g_vec, sizeof g_vec };
     if (sh(6, rq) != 0) fail("vector short", 0);
-    const uint32_t vb = sizeof g_vec / 6u;
+    const uint32_t vb = sizeof g_vec / BS;
     setup(&g_i[0], 0);
     setup(&g_i[1], 1);
     static const float gains[3][2] = { { 1.0f, 1.0f }, { 0.70710677f, 1.2589254f }, { 0.031622775f, 0.5f } };
@@ -154,15 +159,15 @@ int main(void) {
         if (op < 18 && g_i[0].p.frames < (rnd(4) ? 120u : 640u)) {   // a packet, now and then lost or slipped
             uint32_t nb = 1u + rnd(108);
             uint32_t kind = rnd(200);
-            for (uint32_t b = 0; b < nb; b++) memcpy(g_pay + 6u * b, g_vec + ((blk + b) % vb) * 6u, 6u);
+            for (uint32_t b = 0; b < nb; b++) memcpy(g_pay + BS * b, g_vec + ((blk + b) % vb) * BS, BS);
             if (kind == 0) {   // half a block gone: garbage the parity must catch
-                memmove(g_pay, g_pay + 3, 6u * nb - 3u);
+                memmove(g_pay, g_pay + BS / 2u, BS * nb - BS / 2u);
                 slips++;
             }
             for (int i = 0; i < 2; i++) {
                 if (kind == 1) bt_play_push_aptx(&g_i[i].p, NULL, 0, (uint16_t)nb, 0);
                 else if (kind == 2) bt_play_push_aptx(&g_i[i].p, NULL, 0, (uint16_t)(nb | BT_PLAY_LOST_UNSURE), 0);
-                else bt_play_push_aptx(&g_i[i].p, g_pay, (uint16_t)(6u * nb), 0, 0);
+                else bt_play_push_aptx(&g_i[i].p, g_pay, (uint16_t)(BS * nb), 0, 0);
             }
             losses += kind == 1 || kind == 2;
             blk += nb;
@@ -203,7 +208,8 @@ int main(void) {
         same(it);
     }
     char b[240], *q = b;
-    static const char *const lab[] = { "m33_play_check: C and RAM copies identical over 400000 steps (pulls in RAM ",
+    static const char *const lab[] = { APTX_HD ? "m33_play_check: C and RAM copies identical over 400000 steps, aptX HD (pulls in RAM "
+                                               : "m33_play_check: C and RAM copies identical over 400000 steps, aptX (pulls in RAM ",
                                        " of ", ", steps in RAM ", " of ", " (", " split at the stage wrap), parity failures ",
                                        ", losses ", ", slips " };
     uint32_t pulls = g_hot_total, steps_ram = g_steps - g_slow_all;

@@ -192,6 +192,8 @@ echo "== bt_aptx_test (aptX HD through AVDTP into the playout: 24-bit pull bit-e
 cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -I"$ROOT/firmware/DSPi" -o "$WORK/bt_aptx_test" \
     "$HERE/bt_aptx_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$RADIO/aptx_dec.c" "$HERE/fake_radio.c" -lm
 "$WORK/bt_aptx_test" "$ROOT/tools/aptx_test/vectors/bench_music48.aptx_hd" || status=1
+echo "== bt_aptx_test, plain aptX (no RTP header: bit-exact, parity restarts, the losses no sink can see)"
+"$WORK/bt_aptx_test" "$ROOT/tools/aptx_test/vectors/bench_music48.aptx" || status=1
 echo "== bt_aptx_test with no hold (BT_PLAY_APTX_HOLD=0): slipped blocks must reach the output, or the test is blind"
 cc "${CFLAGS[@]}" -O2 -ffp-contract=off -DDSPI_BT_AAC -DDSPI_BT_APTX -DBT_PLAY_APTX_HOLD=0 -I"$ROOT/firmware/DSPi" \
     -o "$WORK/bt_aptx_test_nohold" "$HERE/bt_aptx_test.c" "${SRCS[@]}" "$RADIO/aac_latm.c" "$RADIO/aac_dec.c" "$RADIO/aptx_dec.c" \

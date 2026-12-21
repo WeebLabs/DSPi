@@ -374,13 +374,26 @@ static void pdu(BtHost *h, const uint8_t *p, uint16_t n) {
     }
 }
 
+#ifdef DSPI_BT_APTX
+static void reasm_drop(BtHost *h) {
+    BtL2Chan *c = by_lcid(h, rd16(h->reasm + 2));
+    if (c && c->role == BT_ROLE_AV_MEDIA) bt_av_media_drop(h);
+}
+#define REASM_DROP(h) reasm_drop(h)
+#else
+#define REASM_DROP(h) ((void)0)
+#endif
+
 // One whole ACL packet, header included.
 void bt_l2_acl(BtHost *h, const uint8_t *p, uint16_t n) {
     uint8_t pb = (uint8_t)((p[1] >> 4) & 3u);
     const uint8_t *d = p + BT_ACL_HDR;
     uint16_t dn = (uint16_t)(n - BT_ACL_HDR);
     if (pb != 1u) {   // a first fragment (flushable or not)
-        if (h->reasm_want) h->n[BT_N_REASM_DROPS]++;
+        if (h->reasm_want) {
+            h->n[BT_N_REASM_DROPS]++;
+            REASM_DROP(h);
+        }
         h->reasm_want = h->reasm_len = 0;
         if (dn < BT_L2_HDR) {
             h->n[BT_N_REASM_DROPS]++;
@@ -399,7 +412,10 @@ void bt_l2_acl(BtHost *h, const uint8_t *p, uint16_t n) {
         return;
     }
     if (!h->reasm_want || h->reasm_len + dn > h->reasm_want) {
-        if (h->reasm_want) h->n[BT_N_REASM_DROPS]++;
+        if (h->reasm_want) {
+            h->n[BT_N_REASM_DROPS]++;
+            REASM_DROP(h);
+        }
         h->reasm_want = h->reasm_len = 0;
         return;
     }
