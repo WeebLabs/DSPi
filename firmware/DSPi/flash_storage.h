@@ -163,16 +163,14 @@ const CsFlashConfig *preset_stored_cs_config(void);
 
 // Control Surfaces IR command table (board-level, directory-stored, V11+),
 // read in place like the bindings.  preset_set_cs_all persists bindings,
-// IR commands, slot names, groups, macros, the display blob and the aux output
-// table together in one directory-sector write (the CS.SAVE path);
-// synchronous and main-loop only, caller has validated all seven.  Returns
+// IR commands, slot names, macros and the display blob together in one
+// directory-sector write (the CS.SAVE path); synchronous and main-loop only,
+// caller has validated all five.  Returns
 // PRESET_OK or PRESET_ERR_*.
 const CsIrConfig *preset_stored_cs_ir_config(void);
 
-// Control Surfaces target groups and macros (board-level, directory-stored,
-// V18+).  Getters copy out of the RAM cache; both persist only through
-// preset_set_cs_all below.
-void preset_get_cs_groups(CsGroupConfig *out);
+// Control Surfaces macros (board-level, directory-stored, V18+).  Getter copies
+// out of the RAM cache; persists only through preset_set_cs_all below.
 void preset_get_cs_macros(CsMacroConfig *out);
 
 // Control Surfaces display config and page table (board-level, directory-
@@ -182,7 +180,7 @@ void preset_get_cs_display(CsDisplayFlash *out);
 
 uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
                           const char (*names)[CS_NAME_LEN],
-                          const CsGroupConfig *groups, const CsMacroConfig *macros,
+                          const CsMacroConfig *macros,
                           const CsDisplayFlash *display);
 
 // Control Surfaces slot names (board-level, directory-stored, V10+).  User

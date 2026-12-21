@@ -1,6 +1,6 @@
 # DSPi Host Migration Guide: Firmware 1.1.6 to 1.1.7
 
-*Last updated: 2026-11-22*
+*Last updated: 2026-12-21*
 
 This guide is for the maintainers of every program that talks to a DSPi over its control protocol. That includes DSPi Console on every platform, DSPi Link and its bridges, DSPi Terminal, test scripts and third-party controllers such as an ESP32 front panel on UART. It tells you, for every 1.1.6 opcode, what to send to firmware 1.1.7 instead and exactly what comes back. You can port a host from this guide alone, without reading firmware source.
 
@@ -182,12 +182,11 @@ Firmware 1.1.6 ignores `wIndex`. If a 1.1.7 host sends a paged request to it, th
 
 | 1.1.7 GET | On 1.1.6 it runs | Effect on a 1.1.6 device |
 |---|---|---|
-| `ROUTE.MASTER_VOLUME_SAVED` (`0x0553`) | `0x53` `FACTORY_RESET` | Resets the live state to factory defaults |
+| `ROUTE.MASTER_VOLUME_SAVED` (`0x0553`), `CS.MACRO` (`0x0A53`) | `0x53` `FACTORY_RESET` | Resets the live state to factory defaults |
 | `FX.UPMIX_SURROUND_MODE` (`0x0892`) | `0x92` `PRESET_DELETE`, slot 0 | Erases preset 0 |
 | `FX.UPMIX_CENTER_MODE` (`0x0891`) | `0x91` `PRESET_LOAD`, slot 0 | Replaces the live state with preset 0 |
 | `FX.UPMIX_ENABLE` (`0x0890`) | `0x90` `PRESET_SAVE`, slot 0 | Overwrites preset 0 |
 | `ROUTE.MASTER_VOLUME_MODE` (`0x0551`), `INPUT.LG_SOUND_SYNC_STATUS` (`0x0351`), `CS.MACRO_HEADER` (`0x0A51`) | `0x51` `SAVE_PARAMS` | Saves the live state over the active preset (flash write) |
-| `CS.MACRO_STEP` (`0x0A52`) | `0x52` `SAVE_OUTPUT_CONFIG` | Saves the live output and pin configuration (flash write) |
 | `FX.UPMIX_PRESENCE` (`0x089D`) | `0x9D` `CS_SAVE` | Saves the Control Surfaces configuration (flash write) |
 | `FX.SUBHARM_MASK` (`0x0825`), `DYN.LEVELLER_GATE` (`0x0725`), `MEAS.RTA_STATUS` (`0x0925`) | `0x25` `CS_MACRO_FIRE`, macro 0 | Runs Control Surfaces macro 0 |
 | `FX.TUBE_RECTIFIER` (`0x0868`) | `0x68` `SET_ADAT_INPUT_ENABLE` | Disables the ADAT input (RP2350) |
@@ -488,7 +487,7 @@ Every SET payload length and every GET reply length is listed per command in the
 | Command | Cause | What to do |
 |---|---|---|
 | `FILTER.BAND`, `FILTER.BAND_BYPASS` | An earlier band write has not been applied yet. There is one pending slot for both commands | Wait 1 to 2 ms and resend. Nothing was lost. 1.1.6 overwrote the pending write silently |
-| `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.GROUP`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`, `CS.SAVE`, `CS.REVERT` | A request of the same kind is still queued | Poll `CS.STATUS` until byte 0 leaves `0x16` (pending), then resend |
+| `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`, `CS.SAVE`, `CS.REVERT` | A request of the same kind is still queued | Poll `CS.STATUS` until byte 0 leaves `0x16` (pending), then resend |
 | `CS.MACRO_FIRE`, `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.AUX_STATE` and `CS.AUX_LEVEL` SETs | A Control Surfaces revert is running | Wait for the revert to finish (`CS.STATUS`) |
 | `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK`, `MEAS.RTA_BANDS_ALL` | Another transport holds the bulk buffer, or a bulk apply is pending. This is `VC_ERR_BUSY` on USB only. Over UART and I2C the same condition is transport status `0x04` (11.5), and the other two commands are USB only | Retry after a short wait |
 
@@ -510,7 +509,7 @@ The tables in this section are generated from `Documentation/protocol/legacy_map
 | Old name | Its `REQ_` name without the prefix. A link leads to the subsection that explains it |
 | Old dir | How a 1.1.6 host issued it. `W` an OUT transfer (`0x41`), `R` an IN transfer (`0xC1`), `W-as-R` an IN transfer that changed state. `0x03` and `0x81` had both directions and have one row for each |
 | Old wValue | Which old requests the row covers. `any` covers every `wValue`. A split opcode has one row per selector value, where `old & 0xFF = 2` means "old requests whose `wValue` low byte was 2", and `any other` covers the remaining values |
-| Change | `same`: only the number changed. `folded`: a SET and GET pair became one command. `action`: a write-as-read became a SET. `split`: one opcode became several commands, chosen by the old selector. `custom`: the reply or payload was reshaped or combined, and the linked recipe explains it. `retired`: no new command (6.7) |
+| Change | `same`: only the number changed. `folded`: a SET and GET pair became one command. `action`: a write-as-read became a SET. `reshaped`: the record or reply has a new layout, so rebuild the bytes (8.14). `split`: one opcode became several commands, chosen by the old selector. `custom`: the reply or payload was reshaped or combined, and the linked recipe explains it. `retired`: no new command (6.7) |
 | New command | What to send now, with its availability when it is platform- or build-dependent |
 | ID | The 16-bit ID `(page << 8) \| command`. Send the high byte as the `wIndex` high byte and the low byte as `bRequest` |
 | New dir | `G` a GET (`0xC1`), `S` a SET with payload (`0x41`), `S0` a SET with no payload |
@@ -563,18 +562,18 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x1D | `SET_SUBHARM_SELECT` | W | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | S | `0` | unchanged | 1 |
 | 0x1E | `GET_SUBHARM_SELECT` | R | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | G | `0` | - | 1 |
 | 0x1F | `GET_SUBHARM_METER` | R | any | same | `FX.SUBHARM_METER` | `0x082F` | G | `0` | - | var |
-| 0x20 | `SET_CS_GROUP` | W | any | folded | `CS.GROUP` | `0x0A40` | S | `old` | unchanged | 36 |
-| 0x21 | `GET_CS_GROUP` | R | any | folded | `CS.GROUP` | `0x0A40` | G | `old` | - | 36 |
+| 0x20 | `SET_CS_GROUP` | W | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0x21 | `GET_CS_GROUP` | R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
 | 0x22 | `SET_CS_MACRO` | W | any | same | `CS.MACRO_HEADER` | `0x0A51` | S | `old` | unchanged | 36 |
-| 0x23 | `GET_CS_MACRO` | R | any | same | `CS.MACRO` | `0x0A50` | G | `old` | - | 132 |
-| 0x24 | `SET_CS_MACRO_STEP` | W | any | same | `CS.MACRO_STEP` | `0x0A52` | S | `old` | unchanged | 12 |
+| 0x23 | `GET_CS_MACRO` | R | any | reshaped | `CS.MACRO` | `0x0A53` | G | `old` | new layout | 132 |
+| 0x24 | `SET_CS_MACRO_STEP` | W | any | reshaped | `CS.MACRO_STEP` | `0x0A54` | S | `old` | new layout | 12 |
 | 0x25 | [`CS_MACRO_FIRE`](#cs_macro_fire-0x25) | W-as-R | 0xFFFF | split | `CS.MACRO_CANCEL` | `0x0A59` | S0 | `0` | none | 0 |
 | 0x25 | [`CS_MACRO_FIRE`](#cs_macro_fire-0x25) | W-as-R | any other | split | `CS.MACRO_FIRE` | `0x0A58` | S0 | `old` | none | 0 |
-| 0x26 | `GET_CS_EXT_STATUS` | R | any | same | `CS.EXT_STATUS` | `0x0A13` | G | `0` | - | 24 |
+| 0x26 | `GET_CS_EXT_STATUS` | R | any | reshaped | `CS.EXT_STATUS` | `0x0A13` | G | `0` | new layout | 12 |
 | 0x27 | `SET_CS_DISPLAY_CFG` | W | any | same | `CS.DISPLAY_CONFIG` | `0x0A70` | S | `0` | unchanged | 12 |
 | 0x28 | [`GET_CS_DISPLAY_CFG`](#get_cs_display_cfg-0x28) | R | any | custom | `CS.DISPLAY_CAPS` G, `CS.DISPLAY_CONFIG` G | `0x0A71`, `0x0A70` | - | see recipe | [see recipe](#get_cs_display_cfg-0x28) | see recipe |
-| 0x29 | `SET_CS_DISPLAY_PAGE` | W | any | folded | `CS.DISPLAY_PAGE` | `0x0A72` | S | `old` | unchanged | 4 |
-| 0x2A | `GET_CS_DISPLAY_PAGE` | R | any | folded | `CS.DISPLAY_PAGE` | `0x0A72` | G | `old` | - | 4 |
+| 0x29 | `SET_CS_DISPLAY_PAGE` | W | any | reshaped | `CS.DISPLAY_PAGE` | `0x0A74` | S | `old` | new layout | 24 |
+| 0x2A | `GET_CS_DISPLAY_PAGE` | R | any | reshaped | `CS.DISPLAY_PAGE` | `0x0A74` | G | `old` | new layout | 24 |
 | 0x2B | `GET_CS_DISPLAY_STATUS` | R | any | same | `CS.DISPLAY_STATUS` | `0x0A73` | G | `0` | - | 8 |
 | 0x2C | `SET_SUBHARM_SOLO` | W | any | folded | `FX.SUBHARM_SOLO` | `0x082B` | S | `0` | unchanged | 1 |
 | 0x2D | `GET_SUBHARM_SOLO` | R | any | folded | `FX.SUBHARM_SOLO` | `0x082B` | G | `0` | - | 1 |
@@ -727,9 +726,9 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x81 | [`LIMITER`](#limiter-0x81) | R | any other | split | none | - | - | - | 1.1.6 STALLed it | - |
 | 0x82 | `GET_CLOCK_DIAG` | R | any | same | `DIAG.CLOCK_DIAG` (DSPI_CLOCK_DIAG) | `0xF010` | G | `0` | - | var |
 | 0x83 | [`CLEAR_CLIPS`](#clear_clips-0x83) | W-as-R | any | custom | `MEAS.CLIP_FLAGS` G, `MEAS.CLIP_CLEAR` S | `0x0911`, `0x0912` | - | see recipe | [see recipe](#clear_clips-0x83) | see recipe |
-| 0x84 | `SET_CS_BINDING` | W | any | folded | `CS.BINDING` | `0x0A20` | S | `old` | unchanged | 24 |
-| 0x85 | `GET_CS_BINDING` | R | any | folded | `CS.BINDING` | `0x0A20` | G | `old` | - | 24 |
-| 0x86 | [`GET_CS_CAPS`](#get_cs_caps-0x86) | R | 0xFFFF | split | `CS.CAPS` | `0x0A10` | G | `0` | - | 52 |
+| 0x84 | `SET_CS_BINDING` | W | any | reshaped | `CS.BINDING` | `0x0A23` | S | `old` | new layout | 24 |
+| 0x85 | `GET_CS_BINDING` | R | any | reshaped | `CS.BINDING` | `0x0A23` | G | `old` | new layout | 24 |
+| 0x86 | [`GET_CS_CAPS`](#get_cs_caps-0x86) | R | 0xFFFF | split | `CS.CAPS` | `0x0A10` | G | `0` | new layout | 51 |
 | 0x86 | [`GET_CS_CAPS`](#get_cs_caps-0x86) | R | any other | split | `CS.NOUN_DESC` | `0x0A11` | G | `old` | - | 12 |
 | 0x87 | `GET_CS_STATUS` | R | any | same | `CS.STATUS` | `0x0A12` | G | `0` | - | 41 |
 | 0x88 | `SET_I2S_CLOCK_MODE` | W | any | folded | `CLOCK.I2S_CLOCK_MODE` | `0x0C12` | S | `0` | unchanged | 1 |
@@ -737,8 +736,8 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x8A | `GET_I2S_SLAVE_STATUS` | R | any | same | `CLOCK.I2S_SLAVE_STATUS` | `0x0C13` | G | `0` | - | 16 |
 | 0x8B | `SET_CS_NAME` | W | any | folded | `CS.SLOT_NAME` | `0x0A21` | S | `old` | first 32 bytes | 1-32 |
 | 0x8C | `GET_CS_NAME` | R | any | folded | `CS.SLOT_NAME` | `0x0A21` | G | `old & 0xFF` | - | 32 |
-| 0x8D | `SET_CS_IR_CMD` | W | any | folded | `CS.IR_CMD` | `0x0A30` | S | `old` | unchanged | 16 |
-| 0x8E | `GET_CS_IR_CMD` | R | any | folded | `CS.IR_CMD` | `0x0A30` | G | `old` | - | 16 |
+| 0x8D | `SET_CS_IR_CMD` | W | any | reshaped | `CS.IR_CMD` | `0x0A34` | S | `old` | new layout | 16 |
+| 0x8E | `GET_CS_IR_CMD` | R | any | reshaped | `CS.IR_CMD` | `0x0A34` | G | `old` | new layout | 16 |
 | 0x8F | [`CS_IR_LEARN`](#cs_ir_learn-0x8f) | W-as-R | 0 | split | `CS.IR_LEARN_CANCEL` | `0x0A33` | S0 | `0` | none | 0 |
 | 0x8F | [`CS_IR_LEARN`](#cs_ir_learn-0x8f) | W-as-R | 1 | split | `CS.IR_LEARN_ARM` | `0x0A32` | S0 | `0` | none | 0 |
 | 0x8F | [`CS_IR_LEARN`](#cs_ir_learn-0x8f) | W-as-R | 2 | split | `CS.IR_LEARN_STATUS` | `0x0A31` | G | `0` | - | 8 |
@@ -1052,7 +1051,7 @@ A chunk past the table is `VC_ERR_ADDRESS`.
 
 | Old `wValue` | New command | New `wValue` | Reply |
 |---|---|---|---|
-| `0xFFFF` | `CS.CAPS` (`0x0A10`) | 0 | 52 bytes at capability version 22, unchanged |
+| `0xFFFF` | `CS.CAPS` (`0x0A10`) | 0 | 51 bytes at capability version 27. The byte that held the group count after the type table is gone (8.14) |
 | A noun number | `CS.NOUN_DESC` (`0x0A11`) | The noun | 12 bytes, unchanged |
 
 #### `SIGGEN_GET_CAPS` (0xA8)
@@ -1318,6 +1317,8 @@ These 1.1.6 requests have no command in 1.1.7. Each row gives the replacement.
 
 | Old | Old name | Old dir | Replacement |
 |---|---|---|---|
+| 0x20 | `SET_CS_GROUP` | W | None. Set the channels in the `targets` field of each `CS.BINDING` (`0x0A23`), `CS.IR_CMD` (`0x0A34`), `CS.MACRO_STEP` (`0x0A54`) and `CS.DISPLAY_PAGE` (`0x0A74`) |
+| 0x21 | `GET_CS_GROUP` | R | None. Each record holds its own channels |
 | 0x44 | `SET_PREAMP` | W | Write `ROUTE.PREAMP` (`0x0540`) once per input channel, `wValue` = input channel (0 to 1 on RP2040, 0 to 7 on RP2350), payload f32 dB |
 | 0x45 | `GET_PREAMP` | R | Read `ROUTE.PREAMP` (`0x0540`) with `wValue` 0. 1.1.6 returned input channel 0 |
 | 0x50 | `GET_STATUS` `wValue` 0 | R | `MEAS.LEVELS`, u16 at offsets 0 and 2 |
@@ -1542,26 +1543,25 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `MEAS.SIGGEN_STATUS` | 0x09 | 0x41 | none | 16 |  |  |
 | `MEAS.SIGGEN_CAPS` | 0x09 | 0x42 | none | 8 |  |  |
 | `MEAS.SIGGEN_TYPE_DESC` | 0x09 | 0x43 | index | 62 |  |  |
-| `CS.CAPS` | 0x0A | 0x10 | none | 52 |  |  |
+| `CS.CAPS` | 0x0A | 0x10 | none | 51 |  |  |
 | `CS.NOUN_DESC` | 0x0A | 0x11 | CS noun | 12 |  |  |
 | `CS.STATUS` | 0x0A | 0x12 | none | 41 |  |  |
-| `CS.EXT_STATUS` | 0x0A | 0x13 | none | 24 |  |  |
-| `CS.BINDING` | 0x0A | 0x20 | CS slot | 24 |  |  |
+| `CS.EXT_STATUS` | 0x0A | 0x13 | none | 12 |  |  |
 | `CS.SLOT_NAME` | 0x0A | 0x21 | CS slot | 32 |  |  |
 | `CS.BINDING_PIN_AVAIL` | 0x0A | 0x22 | `(CS type << 8) \| slot` | 80 |  |  |
-| `CS.IR_CMD` | 0x0A | 0x30 | CS sub-slot | 16 |  |  |
+| `CS.BINDING` | 0x0A | 0x23 | CS slot | 24 |  |  |
 | `CS.IR_LEARN_STATUS` | 0x0A | 0x31 | none | 8 |  |  |
-| `CS.GROUP` | 0x0A | 0x40 | CS group | 36 |  |  |
-| `CS.MACRO` | 0x0A | 0x50 | CS macro | 132 |  |  |
+| `CS.IR_CMD` | 0x0A | 0x34 | CS sub-slot | 16 |  |  |
 | `CS.MACRO_HEADER` | 0x0A | 0x51 | CS macro | 36 |  |  |
-| `CS.MACRO_STEP` | 0x0A | 0x52 | CS macro step | 12 |  |  |
+| `CS.MACRO` | 0x0A | 0x53 | CS macro | 132 |  |  |
+| `CS.MACRO_STEP` | 0x0A | 0x54 | CS macro step | 12 |  |  |
 | `CS.AUX_STATE` | 0x0A | 0x60 | CS slot | 1 |  |  |
 | `CS.AUX_LEVEL` | 0x0A | 0x61 | CS slot | 2 |  |  |
 | `CS.AUX_ALL` | 0x0A | 0x62 | none | 48 |  |  |
 | `CS.DISPLAY_CONFIG` | 0x0A | 0x70 | none | 12 |  |  |
 | `CS.DISPLAY_CAPS` | 0x0A | 0x71 | none | 4 |  |  |
-| `CS.DISPLAY_PAGE` | 0x0A | 0x72 | CS page | 4 |  |  |
 | `CS.DISPLAY_STATUS` | 0x0A | 0x73 | none | 8 |  |  |
+| `CS.DISPLAY_PAGE` | 0x0A | 0x74 | CS page | 24 |  |  |
 | `XPORT.UART_CONFIG` | 0x0B | 0x10 | none | 8 |  |  |
 | `XPORT.I2C_CONFIG` | 0x0B | 0x11 | none | 8 |  |  |
 | `XPORT.STATUS` | 0x0B | 0x12 | none | 8 |  |  |
@@ -1723,16 +1723,15 @@ The new and changed replies not already written out above.
 | 32 | u8 | Step count, 0 to 8 |
 | 33 | u8[3] | Reserved, 0 |
 
-`CS.MACRO_STEP` (`0x0A52`, 12 bytes, GET and SET, `wValue` = `(step << 8) | macro`). The GET is new.
+`CS.MACRO_STEP` (`0x0A54`, 12 bytes, GET and SET, `wValue` = `(step << 8) | macro`). The GET is new, and the record has a new layout.
 
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u8 | Noun |
 | 1 | u8 | Action |
 | 2 | u8 | Flags |
-| 3 | u8 | Target |
-| 4 | u8 | Index |
-| 5 | u8 | Reserved |
+| 3 | u8 | Index |
+| 4 | u16 | Channel mask (8.14) |
 | 6 | i16 | Value |
 | 8 | i16 | Step |
 | 10 | u16 | Delay before the step, 10 ms units |
@@ -1773,8 +1772,8 @@ These are the 1.1.7 values. The channel, output and pin output counts each dropp
 | Preset slots | 10 (0 to 9) | 10 |
 | Output latency options | 7 (IDs 1 to 7, default 5) | 7 |
 | Control Surfaces binding slots, IR sub-slots | 16, 16 | 16, 16 |
-| Groups, macros, steps per macro, display pages, display models | 8, 8, 8, 16, 9 | same |
-| `CS.CAPS` capability version, type count, noun count | 22, 11, 81 | same |
+| Macros, steps per macro, display pages, display models | 8, 8, 16, 9 | same |
+| `CS.CAPS` capability version, type count, noun count | 27, 11, 107 | same |
 | Spectrum analyser version, bands, bass bands | 3, 37, 14 | same |
 | Signal generator version, signal types | 1, 15 | same |
 | `WireBulkParams` format version, length | 38, 5920 | 38, 5920 |
@@ -1785,7 +1784,7 @@ These are the 1.1.7 values. The channel, output and pin output counts each dropp
 | `DIAG.CLOCK_DIAG` slot type byte | 0 S/PDIF, 1 I2S, 2 PWM | same |
 | `XPORT.STATUS` byte 4, transport framing version | 1 | 1 |
 
-New constants. The protocol major is 1 and the minor 0. A release build implements 12 pages, every page at revision 1. The largest SET payload is 64 bytes and the largest non-bulk reply 256 bytes.
+New constants. The protocol major is 1 and the minor 0. A release build implements 12 pages. `CS` is at revision 2, and `SYS.PAGE_LIST` reports each page's current revision. The largest SET payload is 64 bytes and the largest non-bulk reply 256 bytes.
 
 ---
 
@@ -1945,7 +1944,7 @@ The preview, Save and Revert model of Control Surfaces is unchanged. Preview SET
 
 | Old | New | Difference |
 |---|---|---|
-| `0x84`, `0x8B`, `0x8D`, `0x20`, `0x22`, `0x24`, `0x27`, `0x29` | `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.GROUP`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE` SET | A bad index is `VC_ERR_ADDRESS` and a wrong length is `VC_ERR_LENGTH`. Neither touches the status packet any more. 1.1.6 ACKed them and posted INVALID_SLOT or INVALID_VALUE. A SET while one of the same kind is still pending is `VC_ERR_BUSY` and still posts BUSY (`0x1B`) |
+| `0x84`, `0x8B`, `0x8D`, `0x22`, `0x24`, `0x27`, `0x29` | `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE` SET | A bad index is `VC_ERR_ADDRESS` and a wrong length is `VC_ERR_LENGTH`. Neither touches the status packet any more. 1.1.6 ACKed them and posted INVALID_SLOT or INVALID_VALUE. A SET while one of the same kind is still pending is `VC_ERR_BUSY` and still posts BUSY (`0x1B`) |
 | `0x8B` | `CS.SLOT_NAME` SET | 1 to 32 bytes. 1.1.6 accepted up to 64. A single NUL still clears the name |
 | `0x04`, `0x06` | `CS.AUX_STATE`, `CS.AUX_LEVEL` SET | A slot that is not an aux output is `VC_ERR_STATE` and posts INVALID_AUX. A bad slot is `VC_ERR_ADDRESS`. During a revert it is `VC_ERR_BUSY` (it was ignored) |
 | `0x05`, `0x07` | `CS.AUX_STATE`, `CS.AUX_LEVEL` GET | A slot that is not an active aux output is `VC_ERR_STATE` (it was a STALL) |
@@ -1957,6 +1956,19 @@ The preview, Save and Revert model of Control Surfaces is unchanged. Preview SET
 | `0x28` | `CS.DISPLAY_CONFIG` GET, `CS.DISPLAY_CAPS` | The old 16-byte reply is split into 4 limit bytes in `CS.DISPLAY_CAPS` and 12 configuration bytes in `CS.DISPLAY_CONFIG` |
 | `0x86` | `CS.CAPS`, `CS.NOUN_DESC` | Old `wValue` `0xFFFF` is `CS.CAPS`. A noun number is `CS.NOUN_DESC` |
 | `0x87`, `0x26`, `0x2B` | `CS.STATUS`, `CS.EXT_STATUS`, `CS.DISPLAY_STATUS` | `wValue` must be 0. 1.1.6 ignored it |
+| `0x20`, `0x21` | None | Retired. Target groups are gone, and every record holds its own channels |
+| `0x26` | `CS.EXT_STATUS` | 12 bytes. u8 macros, u8 steps per macro, u8 running macro (`0xFF` idle), u8 current step, u8[8] macro status |
+
+**Channel masks.** Four records hold a u16 channel mask in place of the old u8 target and the group flag `0x20`. Bit n is the channel the old target n named, so a single target n becomes `1 << n`, and a group becomes its member mask. A noun without a target takes 0. Every bit must be valid for the noun, a noun that needs channels refuses 0, and an aux noun takes exactly one bit. The other fields keep their meaning and move as follows.
+
+| Command | Bytes | New layout |
+|---|---|---|
+| `CS.BINDING` (`0x0A23`) | 24 | u8 type, noun, action, flags, gpio[2]; u16 channels; u8 event, index, brightness ceiling, extras; i16 value, step, range minimum, range maximum; u16 on delay, off delay |
+| `CS.IR_CMD` (`0x0A34`) | 16 | u8 noun, action, flags, index; u16 channels; i16 value, step; u8 protocol, reserved; u32 code |
+| `CS.MACRO_STEP` (`0x0A54`) | 12 | u8 noun, action, flags, index; u16 channels; i16 value, step; u16 delay |
+| `CS.DISPLAY_PAGE` (`0x0A74`) | 24 | u8 noun, index; u16 channels; u8 flags; char[19] label |
+
+Flag `0x40` (match channels exactly) and flag `0x80` (require every channel) need two or more channels. Flag `0x20`, and display page flag `0x02`, are refused. The device converts settings stored by older firmware by itself.
 
 ### 8.15 DIAG
 
@@ -3225,7 +3237,7 @@ OUT    type bypass qp(u16) freq(f32) Q(f32) gain(f32)
 | `fetchPresetStartup` (dead) | `count >= 3`, last active slot at byte 2 | `STORE.STARTUP`, 2 bytes | Delete. The last active slot is byte 4 of `STORE.DIRECTORY` (7 bytes) |
 | `SpectrumAnalyser.fetchCaps` centre loop | stops on a short chunk or a STALL | `MEAS.RTA_BAND_CENTRES`, 0-based index | A chunk past the table is `VC_ERR_ADDRESS`, which the loop already treats as the end |
 
-These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE_NAME` (`USBHubDevice.readInfo`, `fetchDeviceName`) and `INPUT.SOURCE_NAME`, `MEAS.LEVELS` at `2N + 7` (19 on RP2040, 39 on RP2350), byte 0 equal to 3 in the analyser's config, status and bin frames, `CS.STATUS` at 41, `CS.CAPS` at 52 (the Console asks for 64 and parses by type count), `SYS.BUFFER_STATS` at 44, `OUTPUT.LATENCY_STATUS` at 12 and `INPUT.SPDIF_RX_CONFIG` at 6. `MEAS.RTA_BINS` answers at most 256 bytes per request, which `readBinFrame` already handles by reading on from the returned offset. The `STORE.ALL_PARAMS` check of `count >= 6136` with byte 0 equal to 32 must change. The blob is now 5920 bytes with byte 0 equal to 38 (section 9.1).
+These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE_NAME` (`USBHubDevice.readInfo`, `fetchDeviceName`) and `INPUT.SOURCE_NAME`, `MEAS.LEVELS` at `2N + 7` (19 on RP2040, 39 on RP2350), byte 0 equal to 3 in the analyser's config, status and bin frames, `CS.STATUS` at 41, `SYS.BUFFER_STATS` at 44, `OUTPUT.LATENCY_STATUS` at 12 and `INPUT.SPDIF_RX_CONFIG` at 6. `MEAS.RTA_BINS` answers at most 256 bytes per request, which `readBinFrame` already handles by reading on from the returned offset. The `STORE.ALL_PARAMS` check of `count >= 6136` with byte 0 equal to 32 must change. The blob is now 5920 bytes with byte 0 equal to 38 (section 9.1).
 
 **Status polling moves to the struct commands.** The view model reads selector 9 every 60 ms while connected, and selector 15 every 16th tick (about 1 s). Once the System Statistics window has been opened, `StatsViewModel` keeps polling for the rest of the session, with the rows below every 2 s and `SYS.BUFFER_STATS` every 60 ms.
 
@@ -3474,7 +3486,7 @@ The bridge's shape rule in `matches()` (a GET answer may not exceed `wLength`) s
 
 #### 13.3.8 Host-specific hazards
 
-**Carrying the old table over by number escalates privileges.** If the 8-bit table is kept and indexed with the new command byte, each paged command inherits the class of whichever 1.1.6 opcode had its number. For 15 SETs that class is `control` where `config` is due, so any `control` session on the hub can run them. A Link client writes raw frames, so the session does not need an updated client to do it. The full list follows. It was computed over all 339 paged (command, direction) pairs against the 1.1.6 `config.h` (`fb9a254`).
+**Carrying the old table over by number escalates privileges.** If the 8-bit table is kept and indexed with the new command byte, each paged command inherits the class of whichever 1.1.6 opcode had its number. For 17 SETs that class is `control` where `config` is due, so any `control` session on the hub can run them. A Link client writes raw frames, so the session does not need an updated client to do it. The full list follows. It was computed over all 339 paged (command, direction) pairs against the 1.1.6 `config.h` (`fb9a254`), and the `CS` rows were updated for `CS` revision 2.
 
 | SET | ID | Old opcode with that number (class `control`) | Due class, from the opcode it replaces |
 |---|---|---|---|
@@ -3487,9 +3499,11 @@ The bridge's shape rule in `matches()` (a GET answer may not exceed `wLength`) s
 | `OUTPUT.TYPE` | `0x0410` | 0x10 `SET_SUBHARM` | `config` (0xC0 `SET_OUTPUT_TYPE`) |
 | `OUTPUT.ADAT_TX_ENABLE` | `0x0430` | 0x30 `SET_PSYBASS` | `config` (0xCA `SET_ADAT_ENABLE`) |
 | `CS.SAVE` | `0x0A18` | 0x18 `SET_SUBHARM_MASK` | `config` (0x9D `CS_SAVE`) |
-| `CS.IR_CMD` | `0x0A30` | 0x30 `SET_PSYBASS` | `config` (0x8D `SET_CS_IR_CMD`) |
+| `CS.IR_CMD` | `0x0A34` | 0x34 `SET_PSYBASS_HARMONICS` | `config` (0x8D `SET_CS_IR_CMD`) |
 | `CS.IR_LEARN_ARM` | `0x0A32` | 0x32 `SET_PSYBASS_CUTOFF` | `config` (0x8F `CS_IR_LEARN`) |
+| `CS.MACRO_STEP` | `0x0A54` | 0x54 `SET_INPUT_SOURCE_NAME` | `config` (0x24 `SET_CS_MACRO_STEP`) |
 | `CS.DISPLAY_CONFIG` | `0x0A70` | 0x70 `SET_MATRIX_ROUTE` | `config` (0x27 `SET_CS_DISPLAY_CFG`) |
+| `CS.DISPLAY_PAGE` | `0x0A74` | 0x74 `SET_OUTPUT_GAIN` | `config` (0x29 `SET_CS_DISPLAY_PAGE`) |
 | `XPORT.UART_CONFIG` | `0x0B10` | 0x10 `SET_SUBHARM` | `config` (0xF5 `SET_UART_CONFIG`). Refused on UART anyway |
 | `CLOCK.I2S_BCK_PIN` | `0x0C10` | 0x10 `SET_SUBHARM` | `config` (0xC2 `SET_I2S_BCK_PIN`) |
 | `CLOCK.I2S_CLOCK_MODE` | `0x0C12` | 0x12 `SET_SUBHARM_LOW` | `config` (0x88 `SET_I2S_CLOCK_MODE`) |
@@ -3677,12 +3691,12 @@ These are the non-mechanical items, exhaustively.
 | `status_word` in `crates/dspi-tui/src/actions.rs`, `read_sample_rate` in `crates/dspi-tui/src/settings/mod.rs` | One 4-byte u32 per `GET_STATUS` selector | `SYS.SYSTEM_STATUS` (16), `SYS.SPDIF_TX_STATS` (24), `SYS.USB_AUDIO_STATUS` (16) at the offsets in 6.3. Core voltage is a u16 at offset 8 and temperature an i16 at offset 10, so sign-extend it instead of casting a u32 `as i32` |
 | `in.rate` readback | First u32 of the 8-byte reply, the current rate | `INPUT.I2S_RX_RATE` answers 4 bytes, the selected rate |
 | `in.spdif.enable` readback | 1 byte of the 6-byte S/PDIF config, which is the input count | `INPUT.SPDIF_RX_ENABLE` answers 1 byte for the addressed input |
-| `cs.macro.step` readback, readout `Exact(132)` at `wValue` = macro | Whole macro | Unchanged on `CS.MACRO` (132). If you move it to `CS.MACRO_STEP`, ask for 12 bytes at `(step << 8) \| macro` and change `read_wvalue_for` to match |
+| `cs.macro.step` readback, readout `Exact(132)` at `wValue` = macro | Whole macro | `CS.MACRO` is still 132 bytes, with the new step layout of 8.14. If you move it to `CS.MACRO_STEP`, ask for 12 bytes at `(step << 8) \| macro` and change `read_wvalue_for` to match |
 | `RtaCaps::centre_chunks` (`crates/dspi-proto/src/packets.rs`), `RtaEngine::connect` (`crates/dspi-session/src/rta.rs`) | Chunks at `wValue` 1, 2, ... | `MEAS.RTA_BAND_CENTRES` at `wValue` n - 1. With 37 bands the replies are 64 and 10 bytes |
 | Bin frame loop in `crates/dspi-session/src/rta.rs` | Up to the whole frame per read | `MEAS.RTA_BINS` returns at most 256 bytes per read. The loop already advances by what arrives |
 | Every write-as-read (`Session::write`, `load_preset`, `crates/dspi-session/src/surfaces.rs`, `raw_war`) | A 1-byte status reply | No reply. Success is the ACK |
 
-These stay strict and correct. `SYS.PLATFORM` is 7 bytes in the same layout, and `MEAS.LEVELS` is `2 x channels + 7` bytes (41 on RP2350, 21 on RP2040) with identical bytes. `CS.STATUS` is 41, `CS.CAPS` 52, `CS.AUX_ALL` 48, `SYS.SERIAL` 16, `SYS.BUILD_INFO` 64 and `SYS.BUFFER_STATS` 44. `FX.SUBHARM_METER` and `DYN.LIMITER_METERS` are one u16 per output (18 or 10 bytes).
+These stay strict and correct. `SYS.PLATFORM` is 7 bytes in the same layout, and `MEAS.LEVELS` is `2 x channels + 7` bytes (41 on RP2350, 21 on RP2040) with identical bytes. `CS.STATUS` is 41, `CS.AUX_ALL` 48, `SYS.SERIAL` 16, `SYS.BUILD_INFO` 64 and `SYS.BUFFER_STATS` 44. `FX.SUBHARM_METER` and `DYN.LIMITER_METERS` are one u16 per output (18 or 10 bytes).
 
 The blob checks in `read_bulk_from` and `crates/dspi-proto/src/wire.rs` (byte 0 equal to 32, 6136 bytes) must change to byte 0 equal to 38 and 5920 bytes (9.1).
 

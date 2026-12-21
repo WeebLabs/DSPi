@@ -5,8 +5,8 @@
  * font-rendered graphic OLED as the device front panel: an event overlay
  * pops the parameter that just changed, and home content follows the
  * configured mode (fixed page / cycle selected / cycle all).  A page is
- * {noun, target} from the ordinary noun catalog, rendered generically by
- * kind and unit; groups render with their user-assigned names.
+ * {noun, targets} from the ordinary noun catalog, rendered generically by
+ * kind and unit under the page's own label or an automatic one.
  *
  * Main-loop only, on the shared 1 kHz tick, and never blocking: all bus
  * traffic goes through a word ring drained into the I2C TX FIFO a few
@@ -752,27 +752,11 @@ static bool disp_item_readonly(const CsNounDesc *nd) {
     return (nd->actions & writers) == 0;
 }
 
-// Live value of an item; grouped items read their anchor (lowest applicable
-// member).  A group edited under the page so no member applies reads as
-// unavailable, matching bindings.
+// Live value of an item: its lowest channel.  A targeted noun with no channels
+// (a migrated page) reads as unavailable.
 static float disp_item_get(const CsDisplayPage *p, bool *ok) {
-    *ok = true;
-    uint8_t target = p->target;
-    if (p->flags & CS_DPAGE_GROUP) {
-        CsBinding v;
-        memset(&v, 0, sizeof(v));
-        v.noun = p->noun;
-        v.flags = CS_FLAG_GROUP;
-        v.target = p->target;
-        v.index = p->index;
-        uint32_t m = cs_group_resolve(p->noun, p->index, p->target);
-        if (cs_validate_grouped_target(&v) != PIN_CONFIG_SUCCESS || m == 0) {
-            *ok = false;
-            return 0.0f;
-        }
-        target = (uint8_t)__builtin_ctz(m);
-    }
-    return cs_noun_get(p->noun, target, p->index);
+    *ok = p->targets != 0 || cs_noun_table[p->noun].target_kind == CS_TARGET_NONE;
+    return *ok ? cs_noun_get(p->noun, cs_first_target(p->targets), p->index) : 0.0f;
 }
 
 #ifdef DSPI_RADIO
@@ -884,52 +868,68 @@ static void disp_format_value(const CsDisplayPage *p, char *out, size_t n,
     }
 }
 
-// `tight` picks the one-letter channel prefixes (O1/I2/C3/C3B4) used when the
-// label shares its row with the value on a 2-row bar page.
-static void disp_format_label_ex(const CsDisplayPage *p, char *out, size_t n,
-                                 bool tight) {
-    const CsNounDesc *nd = &cs_noun_table[p->noun];
-    const char *base = s_noun_label[p->noun] ? s_noun_label[p->noun] : "?";
-    if (p->flags & CS_DPAGE_GROUP) {
-        const CsGroupConfig *gc = control_surfaces_group_config();
-        const char *gn = (p->target < CS_MAX_GROUPS &&
-                          gc->groups[p->target].name[0])
-                       ? gc->groups[p->target].name : "Group";
-        snprintf(out, n, "%s %s", gn, base);
-        return;
-    }
-    switch (nd->target_kind) {
-        case CS_TARGET_INPUT_CH:
-            snprintf(out, n, tight ? "I%d %s" : "In%d %s", p->target + 1, base);
-            break;
-        case CS_TARGET_OUTPUT_CH:
-            snprintf(out, n, tight ? "O%d %s" : "Out%d %s", p->target + 1, base);
-            break;
-        case CS_TARGET_DSP_CH:
-            snprintf(out, n, tight ? "C%d %s" : "Ch%d %s", p->target + 1, base);
-            break;
-        case CS_TARGET_DSP_BAND:
-            snprintf(out, n, tight ? "C%dB%d %s" : "Ch%d B%d %s",
-                     p->target + 1, p->index + 1, base);
-            break;
-        case CS_TARGET_AUX: {
-            // The aux slot's own name replaces "Aux N" (N = slot + 1); the
-            // level page keeps a suffix so both pages stay distinguishable.
-            const char *nm = control_surfaces_get_name(p->target);
-            const char *sfx = (p->noun == CS_NOUN_AUX_LEVEL)
-                            ? (tight ? " Lvl" : " Level") : "";
-            if (nm && nm[0]) snprintf(out, n, "%s%s", nm, sfx);
-            else snprintf(out, n, "%s %d%s", base, p->target + 1, sfx);
-            break;
-        }
-        default:
-            snprintf(out, n, "%s", base);
-            break;
-    }
+const char *cs_display_noun_label(uint8_t noun) {
+    return (noun < CS_NOUN_COUNT && s_noun_label[noun]) ? s_noun_label[noun] : "?";
 }
 
-static void disp_format_label(const CsDisplayPage *p, char *out, size_t n) {
-    disp_format_label_ex(p, out, n, false);
+// Text nouns that fill the label line with their own text, so a page label never shows.
+static bool disp_own_title(uint8_t noun) {
+    return noun == CS_NOUN_BT_NOW_PLAYING || noun == CS_NOUN_BT_TRACK || noun == CS_NOUN_WIFI_STATUS;
+}
+
+// Channel part of an automatic title: "Out3", "Out1-4" for a run, "In1,2" for a
+// list, "All Out" for every channel.  False when it does not fit `n`.
+static bool disp_channel_text(const CsNounDesc *nd, uint16_t targets, bool tight,
+                              char *out, size_t n) {
+    const char *pre = nd->target_kind == CS_TARGET_INPUT_CH  ? (tight ? "I" : "In")
+                    : nd->target_kind == CS_TARGET_OUTPUT_CH ? (tight ? "O" : "Out")
+                                                             : (tight ? "C" : "Ch");
+    unsigned lo = cs_first_target(targets), run = (unsigned)targets >> lo;
+    unsigned count = (unsigned)__builtin_popcount(targets);
+    if (count > 1 && count == nd->target_count)
+        return (size_t)snprintf(out, n, "All %s", pre) < n;
+    if (count >= 3 && (run & (run + 1u)) == 0)
+        return (size_t)snprintf(out, n, "%s%u-%u", pre, lo + 1u, lo + count) < n;
+    size_t len = (size_t)snprintf(out, n, "%s%u", pre, lo + 1u);
+    for (unsigned m = targets & (targets - 1u); m && len < n; m &= m - 1u)
+        len += (size_t)snprintf(out + len, n - len, ",%u", (unsigned)__builtin_ctz(m) + 1u);
+    return len < n;
+}
+
+// A page's title: its own label, else channels and function.  `tight` picks the
+// one-letter channel prefixes (O1/I2/C3/C3B4) for a title that shares its row
+// with the value; a channel list too long for `cols` becomes a count.
+static void disp_format_label(const CsDisplayPage *p, char *out, size_t n,
+                              bool tight, uint8_t cols) {
+    const CsNounDesc *nd = &cs_noun_table[p->noun];
+    const char *base = cs_display_noun_label(p->noun);
+    if (p->label[0] && !disp_own_title(p->noun)) {
+        snprintf(out, n, "%.*s", CS_PAGE_LABEL_LEN - 1, p->label);
+        return;
+    }
+    if (nd->target_kind == CS_TARGET_NONE || p->targets == 0) {
+        snprintf(out, n, "%s", base);
+        return;
+    }
+    if (nd->target_kind == CS_TARGET_AUX) {
+        // The aux slot's own name replaces "Aux N" (N = slot + 1); the
+        // level page keeps a suffix so both pages stay distinguishable.
+        uint8_t slot = cs_first_target(p->targets);
+        const char *nm = control_surfaces_get_name(slot);
+        const char *sfx = (p->noun == CS_NOUN_AUX_LEVEL)
+                        ? (tight ? " Lvl" : " Level") : "";
+        if (nm && nm[0]) snprintf(out, n, "%s%s", nm, sfx);
+        else snprintf(out, n, "%s %d%s", base, slot + 1, sfx);
+        return;
+    }
+    char ch[DISP_MAX_COLS + 1], band[8] = "";
+    if (nd->target_kind == CS_TARGET_DSP_BAND)
+        snprintf(band, sizeof(band), tight ? "B%u" : " B%u", p->index + 1u);
+    bool fits = disp_channel_text(nd, p->targets, tight, ch, sizeof(ch)) &&
+                strlen(ch) + strlen(band) + 1u + strlen(base) <= cols;
+    if (!fits && cs_targets_multi(p->targets))
+        snprintf(ch, sizeof(ch), tight ? "%dch" : "%d ch", __builtin_popcount(p->targets));
+    snprintf(out, n, "%s%s %s", ch, band, base);
 }
 
 // Strip the space before a unit suffix ("-12.5 dB" -> "-12.5dB"); buys a
@@ -957,7 +957,7 @@ static bool disp_value_large(void) { return s_view_large; }
 static bool disp_current_item(CsDisplayPage *out) {
     if (s_ov_active) { *out = s_ov_item; return true; }
     if (s_disp.cfg.mode == CS_DMODE_CYCLE_ALL) {
-        CsDisplayPage p = {s_cycle_noun, 0, 0, CS_DPAGE_ACTIVE};
+        CsDisplayPage p = {.noun = s_cycle_noun, .flags = CS_DPAGE_ACTIVE};
         *out = p;
         return true;
     }
@@ -1242,13 +1242,15 @@ static void disp_render(void) {
             cs_text_progress(pos, len, value, w, merged);
         }
 #endif
-        disp_format_label_ex(&it, label, sizeof(label), merged);
+        // A merged row is judged with the 8 columns a "-12.5dB" value takes, so the
+        // automatic title does not change shape as the value's width does.
+        disp_format_label(&it, label, sizeof(label), merged,
+                          merged ? (uint8_t)(m->cols - 8u) : m->cols);
 #ifdef DSPI_RADIO
         // A text noun has no value: its text replaces the one formatted above. 92, 93 and 94 use the label line
         // too (the track, or the network name), merged only for 92, the one text page with a bar.
         if (cs_noun_table[it.noun].kind == CS_KIND_TEXT) {
-            bool two = it.noun == CS_NOUN_BT_NOW_PLAYING || it.noun == CS_NOUN_BT_TRACK ||
-                       it.noun == CS_NOUN_WIFI_STATUS;
+            bool two = disp_own_title(it.noun);
             uint8_t lw = !two ? 0u : merged ? disp_merged_room(m->cols, (uint8_t)strlen(value), marker) : m->cols;
             disp_text_lines(it.noun, label, lw, value, it.noun == CS_NOUN_BT_NOW_PLAYING ? 0u : vroom);
         }
@@ -1347,13 +1349,11 @@ static bool disp_ov_may_end(void) {
 }
 
 // Find a configured page matching an adjusted item.
-static int disp_find_page(uint8_t noun, uint8_t target, uint8_t index, bool grouped) {
+static int disp_find_page(uint8_t noun, uint16_t targets, uint8_t index) {
     for (uint8_t i = 0; i < CS_MAX_DISPLAY_PAGES; i++) {
         const CsDisplayPage *p = &s_disp.pages[i];
         if (!(p->flags & CS_DPAGE_ACTIVE)) continue;
-        if (p->noun != noun || p->target != target || p->index != index) continue;
-        if (((p->flags & CS_DPAGE_GROUP) != 0) != grouped) continue;
-        return i;
+        if (p->noun == noun && p->targets == targets && p->index == index) return i;
     }
     return -1;
 }
@@ -1372,8 +1372,8 @@ static void disp_np_poll(bool seed) {
     s_np_hash = h;
     if (seed || !moved || !t[0] || s_edit) return;
     int pg = -1;
-    for (uint8_t i = 0; i < sizeof(k_pages) && pg < 0; i++) pg = disp_find_page(k_pages[i], 0, 0, false);
-    CsDisplayPage it = {CS_NOUN_BT_NOW_PLAYING, 0, 0, CS_DPAGE_ACTIVE};
+    for (uint8_t i = 0; i < sizeof(k_pages) && pg < 0; i++) pg = disp_find_page(k_pages[i], 0, 0);
+    CsDisplayPage it = {.noun = CS_NOUN_BT_NOW_PLAYING, .flags = CS_DPAGE_ACTIVE};
     if (pg >= 0) it = s_disp.pages[pg];
     else if (!(s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY)) return;
     disp_pop(&it);
@@ -1388,17 +1388,16 @@ static void disp_np_poll(bool seed) {
 // ---------------------------------------------------------------------------
 
 // The configured page for an item, else the item itself under OVERLAY_ANY.
-static void disp_pop_item(uint8_t noun, uint8_t target, uint8_t index, bool grouped) {
-    int pg = disp_find_page(noun, target, index, grouped);
+static void disp_pop_item(uint8_t noun, uint16_t targets, uint8_t index) {
+    int pg = disp_find_page(noun, targets, index);
     if (pg < 0 && !(s_disp.cfg.flags & CS_DCFG_OVERLAY_ANY)) return;
-    CsDisplayPage it = {noun, target, index,
-                        (uint8_t)(CS_DPAGE_ACTIVE | (grouped ? CS_DPAGE_GROUP : 0))};
+    CsDisplayPage it = {.noun = noun, .index = index, .targets = targets,
+                        .flags = CS_DPAGE_ACTIVE};
     if (pg >= 0) it = s_disp.pages[pg];
     disp_pop(&it);
 }
 
-void cs_display_note_adjust(uint8_t noun, uint8_t target, uint8_t index,
-                            bool grouped) {
+void cs_display_note_adjust(uint8_t noun, uint16_t targets, uint8_t index) {
     if (!s_attached || s_state != DSTATE_LIVE) return;
     if (noun == CS_NOUN_MACRO || noun == CS_NOUN_DISPLAY_PAGE ||
         noun == CS_NOUN_DISPLAY_EDIT || noun == CS_NOUN_PAGE_VALUE)
@@ -1406,12 +1405,12 @@ void cs_display_note_adjust(uint8_t noun, uint8_t target, uint8_t index,
     // Any adjustment counts as edit activity, even one that will not pop.
     if (s_edit && s_disp.cfg.edit_timeout)
         s_edit_until = s_ms + (uint32_t)s_disp.cfg.edit_timeout * 100u;
-    disp_pop_item(noun, target, index, grouped);
+    disp_pop_item(noun, targets, index);
 }
 
-void cs_display_note_remote(uint8_t noun, uint8_t target, uint8_t index) {
+void cs_display_note_remote(uint8_t noun, uint16_t targets, uint8_t index) {
     if (!s_attached || s_state != DSTATE_LIVE || s_edit) return;
-    disp_pop_item(noun, target, index, false);
+    disp_pop_item(noun, targets, index);
 }
 
 uint8_t cs_display_current_page(void) {
@@ -1461,8 +1460,7 @@ static uint8_t disp_validate_page(const CsDisplayPage *p) {
             if (b[i] != 0) return CS_STATUS_INVALID_PAGE;
         return PIN_CONFIG_SUCCESS;
     }
-    if (p->flags & (uint8_t)~(CS_DPAGE_ACTIVE | CS_DPAGE_GROUP |
-                              CS_DPAGE_LARGE | CS_DPAGE_BAR))
+    if (p->flags & (uint8_t)~(CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR))
         return CS_STATUS_INVALID_PAGE;
     if (p->noun >= CS_NOUN_COUNT) return CS_STATUS_INVALID_NOUN;
     // A bar plots a position within a range; bools and enums have none.
@@ -1477,19 +1475,7 @@ static uint8_t disp_validate_page(const CsDisplayPage *p) {
     if (nd->actions == 0 && !(nd->dflags & CS_NDF_DISPLAY))
         return CS_STATUS_INVALID_NOUN;   // platform-unavailable
     if (disp_trigger_only(nd)) return CS_STATUS_INVALID_PAGE;
-    if (p->flags & CS_DPAGE_GROUP) {
-        CsBinding v;
-        memset(&v, 0, sizeof(v));
-        v.noun = p->noun;
-        v.flags = CS_FLAG_GROUP;
-        v.target = p->target;
-        v.index = p->index;
-        return cs_validate_grouped_target(&v);
-    }
-    if (nd->target_kind == CS_TARGET_NONE)
-        return (p->target || p->index) ? CS_STATUS_INVALID_TARGET
-                                       : PIN_CONFIG_SUCCESS;
-    return cs_noun_validate_target_ch(p->noun, p->target, p->index);
+    return cs_noun_validate_targets(p->noun, p->targets, p->index);
 }
 
 uint8_t control_surfaces_apply_display_cfg(const CsDisplayCfg *c) {
@@ -1526,6 +1512,9 @@ uint8_t control_surfaces_apply_display_page(uint8_t idx, const CsDisplayPage *p)
     uint8_t st = disp_validate_page(p);
     if (st != PIN_CONFIG_SUCCESS) return st;
     s_disp.pages[idx] = *p;
+    // Bytes past the terminator are cleared so equal labels read back equal.
+    strncpy(s_disp.pages[idx].label, p->label, CS_PAGE_LABEL_LEN - 1);
+    s_disp.pages[idx].label[CS_PAGE_LABEL_LEN - 1] = '\0';
     bool ok;
     s_poll_cache[idx] = (p->flags & CS_DPAGE_ACTIVE) ? disp_item_get(p, &ok) : 0.0f;
     s_render_now = true;
@@ -1593,7 +1582,12 @@ void cs_display_load_stored(void) {
     uint16_t dropped = 0;
     for (uint8_t i = 0; i < CS_MAX_DISPLAY_PAGES; i++) {
         if (!(s_disp.pages[i].flags & CS_DPAGE_ACTIVE)) continue;
-        if (disp_validate_page(&s_disp.pages[i]) != PIN_CONFIG_SUCCESS) {
+        uint8_t st = disp_validate_page(&s_disp.pages[i]);
+        // A migrated page waiting for its channels stays, idle, for the user to fix.
+        if (st == CS_STATUS_INVALID_TARGET && s_disp.pages[i].targets == 0 &&
+            cs_noun_table[s_disp.pages[i].noun].target_kind != CS_TARGET_NONE)
+            continue;
+        if (st != PIN_CONFIG_SUCCESS) {
             memset(&s_disp.pages[i], 0, sizeof(s_disp.pages[i]));
             dropped |= (uint16_t)(1u << i);
         }
@@ -1613,10 +1607,10 @@ void cs_display_load_stored(void) {
 static void disp_seed_pages(void) {
     if (cs_display_page_mask() != 0) return;
     static const CsDisplayPage seed[4] = {
-        {CS_NOUN_USER_VOLUME,  0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE},
-        {CS_NOUN_PRESET,       0, 0, CS_DPAGE_ACTIVE},
-        {CS_NOUN_INPUT_SOURCE, 0, 0, CS_DPAGE_ACTIVE},
-        {CS_NOUN_SAMPLE_RATE,  0, 0, CS_DPAGE_ACTIVE},
+        {.noun = CS_NOUN_USER_VOLUME,  .flags = CS_DPAGE_ACTIVE | CS_DPAGE_LARGE},
+        {.noun = CS_NOUN_PRESET,       .flags = CS_DPAGE_ACTIVE},
+        {.noun = CS_NOUN_INPUT_SOURCE, .flags = CS_DPAGE_ACTIVE},
+        {.noun = CS_NOUN_SAMPLE_RATE,  .flags = CS_DPAGE_ACTIVE},
     };
     for (uint8_t i = 0; i < 4; i++) s_disp.pages[i] = seed[i];
     if (s_disp.cfg.overlay_hold == 0) s_disp.cfg.overlay_hold = 20;  // 2 s

@@ -3075,25 +3075,6 @@ int main(void) {
                     }
                 }
 
-                // Control Surfaces group SET (deferred).  Live-only preview like
-                // the binding SET; the apply re-validates dependent bindings and
-                // may take some down.  Groups report as 0x40 | idx.
-                if (cs_set_group_pending) {
-                    CsGroup g;
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&g, (const void *)&cs_set_group_val, sizeof(g));
-                    slot = cs_set_group_slot;
-                    cs_set_group_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_group(slot, &g);
-                    cs_last_status = status;
-                    cs_last_slot = 0x40 | slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
                 // Control Surfaces macro header SET (deferred).  Name and step
                 // count only; the steps come through their own handoff below.
                 // Macros report as 0x60 | idx.
@@ -3169,8 +3150,8 @@ int main(void) {
                 }
 
                 // Control Surfaces SAVE (deferred).  Persist the whole live config
-                // (bindings + IR commands + slot names + groups + macros + display
-                // config and pages) in one directory flash write, then clear the
+                // (bindings + IR commands + slot names + macros + display config
+                // and pages) in one directory flash write, then clear the
                 // dirty preview flag on success.
                 if (cs_save_pending && transient_region_flash_acquire()) {
                     uint32_t f = save_and_disable_interrupts();
@@ -3183,7 +3164,6 @@ int main(void) {
                     uint8_t rc = preset_set_cs_all(control_surfaces_config(),
                                                    control_surfaces_ir_config(),
                                                    control_surfaces_names(),
-                                                   control_surfaces_group_config(),
                                                    control_surfaces_macro_config(),
                                                    control_surfaces_display_flash());
                     transient_region_flash_release();

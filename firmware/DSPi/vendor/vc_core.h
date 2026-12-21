@@ -27,12 +27,13 @@
 #define VC_NUM_SOURCES   (CTRL_SOURCE_GPIO + 1)
 #endif
 
-// The numeric values reach hosts through SYS.COMMAND_INFO: append only.
+// The numeric values reach hosts through SYS.COMMAND_INFO: never renumber, append
+// new kinds at the end (16 is unassigned).
 typedef enum {
     VC_A_NONE = 0, VC_A_CHANNEL, VC_A_INPUT, VC_A_OUTPUT, VC_A_OUTPUT_ALL,
     VC_A_SLOT, VC_A_PIN_OUTPUT, VC_A_PRESET, VC_A_CH_BAND, VC_A_IN_OUT,
     VC_A_SOURCE, VC_A_SPDIF_RX, VC_A_I2S_PAIR, VC_A_ROLE, VC_A_CS_SLOT,
-    VC_A_CS_SUB, VC_A_CS_GROUP, VC_A_CS_MACRO, VC_A_CS_MACRO_STEP, VC_A_CS_PAGE,
+    VC_A_CS_SUB, VC_A_CS_MACRO = 17, VC_A_CS_MACRO_STEP, VC_A_CS_PAGE,
     VC_A_CS_NOUN, VC_A_PAGE, VC_A_PAGE_CMD, VC_A_OFFSET, VC_A_INDEX,
     VC_A_CS_SLOT_TYPE,
     VC_A_COUNT

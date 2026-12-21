@@ -65,10 +65,10 @@ def second_counters(dev):
     return c, p["input_delivery_worst_gap_us"], p["min_prewrite"], u["worst_packet_gap_us"]
 
 
-def binding(kind, noun, action, gpio, target=0):
+def binding(kind, noun, action, gpio, targets=0):
     """24-byte CsBinding (firmware/DSPi/control_surfaces.h)."""
-    return struct.pack("<BBBBBBBBBBhhhhHHBB", kind, noun, action, 0, gpio, 0xFF, 0, target, 0, 0,
-                       0, 0, 0, 0, 0, 0, 0, 0)
+    return struct.pack("<BBBBBBHBBBBhhhhHH", kind, noun, action, 0, gpio, 0xFF, targets, 0, 0, 0, 0,
+                       0, 0, 0, 0, 0, 0)
 
 
 class Soak:
@@ -142,7 +142,7 @@ class Soak:
         slot = free[-1]
         if self.rng.random() < 0.6:
             b = binding(CS_TYPE_POT, CS_NOUN_OUTPUT_GAIN, CS_ACT_ADJUST, self.rng.choice((26, 27, 28)),
-                        self.rng.randrange(self.prof.num_output_channels))
+                        1 << self.rng.randrange(self.prof.num_output_channels))
         else:
             b = binding(CS_TYPE_BUTTON, CS_NOUN_LOUDNESS, CS_ACT_TOGGLE, self.rng.choice((14, 15, 16)))
         self.dev.pset("CS.BINDING", b, addr=slot)

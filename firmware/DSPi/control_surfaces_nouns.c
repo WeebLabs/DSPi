@@ -1025,8 +1025,7 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
 // Target validation
 // ---------------------------------------------------------------------------
 
-// One resolved channel (+ band for DSP_BAND nouns); the per-member check
-// behind grouped bindings and the core of the single-target check below.
+// One channel (+ band for DSP_BAND nouns) of the mask check below.
 uint8_t cs_noun_validate_target_ch(uint8_t noun, uint8_t ch, uint8_t index) {
     const CsNounDesc *nd = &cs_noun_table[noun];
     switch (nd->target_kind) {
@@ -1066,13 +1065,18 @@ uint8_t cs_noun_validate_target_ch(uint8_t noun, uint8_t ch, uint8_t index) {
     }
 }
 
-uint8_t cs_noun_validate_target(const CsBinding *b) {
-    const CsNounDesc *nd = &cs_noun_table[b->noun];
-    if (nd->target_kind == CS_TARGET_NONE) {
+uint8_t cs_noun_validate_targets(uint8_t noun, uint16_t targets, uint8_t index) {
+    uint8_t kind = cs_noun_table[noun].target_kind;
+    if (kind == CS_TARGET_NONE) {
         // Strict: untargeted nouns must carry zeros so a host bug is
         // caught at bind time, not silently ignored.
-        if (b->target != 0 || b->index != 0) return CS_STATUS_INVALID_TARGET;
-        return PIN_CONFIG_SUCCESS;
+        return (targets == 0 && index == 0) ? PIN_CONFIG_SUCCESS : CS_STATUS_INVALID_TARGET;
     }
-    return cs_noun_validate_target_ch(b->noun, b->target, b->index);
+    if (targets == 0) return CS_STATUS_INVALID_TARGET;
+    if (kind == CS_TARGET_AUX && cs_targets_multi(targets)) return CS_STATUS_INVALID_TARGET;
+    for (uint32_t m = targets; m; m &= m - 1) {
+        uint8_t st = cs_noun_validate_target_ch(noun, (uint8_t)__builtin_ctz(m), index);
+        if (st != PIN_CONFIG_SUCCESS) return st;
+    }
+    return PIN_CONFIG_SUCCESS;
 }

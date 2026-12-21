@@ -767,7 +767,7 @@ class FakePagedFirmware:
         for n in ("RTA_START", "RTA_STOP", "RTA_RESET"):
             self._act("MEAS." + n)
         self._act("CS.SAVE", check=lambda a, d: _VC["VC_ERR_BUSY"] if self.cs_busy else 0)
-        self._ro("CS.CAPS", bytes(range(52)))
+        self._ro("CS.CAPS", bytes(range(51)))
         self._ro("CS.NOUN_DESC", bytes(12), range(81))
         self._ro("CS.DISPLAY_CAPS", bytes([16, 9, 0, 0]))
         self._rw("CS.DISPLAY_CONFIG", 12)

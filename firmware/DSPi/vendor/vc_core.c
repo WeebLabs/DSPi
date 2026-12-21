@@ -101,7 +101,6 @@ static bool vc_addr_ok(uint8_t kind, uint16_t a, bool is_get) {
         case VC_A_ROLE:          return a <= 1;
         case VC_A_CS_SLOT:       return a < CS_MAX_BINDINGS;
         case VC_A_CS_SUB:        return a < CS_MAX_IR_COMMANDS;
-        case VC_A_CS_GROUP:      return a < CS_MAX_GROUPS;
         case VC_A_CS_MACRO:      return a < CS_MAX_MACROS;
         case VC_A_CS_MACRO_STEP: return hi < CS_MAX_MACRO_STEPS && lo < CS_MAX_MACROS;
         case VC_A_CS_PAGE:       return a < CS_MAX_DISPLAY_PAGES;

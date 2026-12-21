@@ -713,7 +713,7 @@ In-depth specs for each subsystem are kept under [`Documentation/Features/`](Doc
 | Core 1 Modes | [`core1_modes_spec.md`](Documentation/Features/core1_modes_spec.md) |
 | Control Surfaces | [`control_surfaces_spec.md`](Documentation/Features/control_surfaces_spec.md) |
 | Control Surface Displays | [`control_surfaces_display_spec.md`](Documentation/Features/control_surfaces_display_spec.md) |
-| Control Surface Groups and Macros | [`control_surfaces_groups_macros_spec.md`](Documentation/Features/control_surfaces_groups_macros_spec.md) |
+| Control Surface Channel Selection and Macros | [`control_surfaces_macros_spec.md`](Documentation/Features/control_surfaces_macros_spec.md) |
 | Control Surface Aux Outputs | [`control_surfaces_aux_spec.md`](Documentation/Features/control_surfaces_aux_spec.md) |
 | UART / I2C Control | [`control_interfaces_spec.md`](Documentation/Features/control_interfaces_spec.md) |
 | Notifications | [`notification_protocol_v2_spec.md`](Documentation/Features/notification_protocol_v2_spec.md) |

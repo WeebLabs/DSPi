@@ -65,10 +65,15 @@ uint8_t cs_radio_text_seq(uint8_t noun) {
 #define Q8(x)  ((int16_t)((x) * 256 + ((x) >= 0 ? 0.5f : -0.5f)))
 const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 #include "cs_noun_rows.inc"
+    // The one targeted row: page labels and channel lists.
+    [CS_NOUN_OUTPUT_GAIN] = {CS_KIND_CONTINUOUS, 0, CS_ACT_BIT(CS_ACT_ADJUST) | CS_CONT_RO, Q8(-60), Q8(12),
+                             CS_UNIT_DB, CS_TARGET_OUTPUT_CH, NUM_OUTPUT_CHANNELS, 0},
 };
+static float g_gain[NUM_OUTPUT_CHANNELS];
 
 float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
-    (void)target, (void)index;
+    (void)index;
+    if (noun == CS_NOUN_OUTPUT_GAIN) return g_gain[target];
     if (noun == CS_NOUN_WIFI_RSSI) return g_rssi;
     if (noun == CS_NOUN_BT_SIGNAL) return g_bt_signal;
     if (noun == CS_NOUN_BT_BITRATE || noun == CS_NOUN_AIRPLAY_BITRATE) return g_kbps;
@@ -84,13 +89,13 @@ bool cs_noun_span(uint8_t noun, float *lo, float *hi) {   // the percent and dB 
     return *hi > *lo;
 }
 bool cs_unit_is_log(uint8_t unit) { (void)unit; return false; }
-uint8_t cs_noun_validate_target_ch(uint8_t n, uint8_t c, uint8_t i) { (void)n, (void)c, (void)i; return 0; }
-uint8_t cs_validate_grouped_target(const CsBinding *b) { (void)b; return 1; }
-uint32_t cs_group_resolve(uint8_t n, uint8_t i, uint8_t g) { (void)n, (void)i, (void)g; return 0; }
+uint8_t cs_noun_validate_targets(uint8_t n, uint16_t t, uint8_t i) {
+    (void)i;
+    return (cs_noun_table[n].target_kind == CS_TARGET_NONE) == (t == 0) ? 0 : CS_STATUS_INVALID_TARGET;
+}
 bool control_surfaces_busy(void) { return false; }
 const CsMacro *control_surfaces_get_macro(uint8_t i) { (void)i; return NULL; }
 const char *control_surfaces_get_name(uint8_t i) { (void)i; return ""; }
-const CsGroupConfig *control_surfaces_group_config(void) { static CsGroupConfig g; return &g; }
 static CsDisplayFlash g_stored;   // the blob in flash, all zero unless a check stores one
 void preset_get_cs_display(CsDisplayFlash *d) { *d = g_stored; }
 uint8_t preset_get_name(uint8_t s, char *n) { (void)s, (void)n; return 1; }
@@ -265,7 +270,7 @@ static void setup(uint8_t model, uint8_t noun, uint8_t pflags, uint8_t cflags) {
     memset(g_fb, 0, sizeof g_fb);
     memset(g_cg, 0, sizeof g_cg);
     g_mode8 = true, g_half = false, g_prev = 0, g_ox_state = 0;
-    CsDisplayPage p = {noun, 0, 0, (uint8_t)(CS_DPAGE_ACTIVE | pflags)};
+    CsDisplayPage p = {noun, 0, 0, (uint8_t)(CS_DPAGE_ACTIVE | pflags), ""};
     uint8_t st = control_surfaces_apply_display_page(0, &p);
     if (st) { printf("page %u flags 0x%02x refused: status %u\n", noun, pflags, st); exit(1); }
     CsBinding b;
@@ -372,7 +377,7 @@ static void samples(void) {
     page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_TITLE, 0, 0, QUEEN, 0, 248000);
     frames("== 87 BT Title, 16x2 (unchanged)", (const uint32_t[]){0, 2000, 8400}, 3);
     page(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_PLAYING, 0, 0, QUEEN, 0, 248000);
-    CsDisplayPage q = {CS_NOUN_BT_TRACK, 0, 0, CS_DPAGE_ACTIVE};
+    CsDisplayPage q = {CS_NOUN_BT_TRACK, 0, 0, CS_DPAGE_ACTIVE, ""};
     control_surfaces_apply_display_page(1, &q);
     track("Don't Stop Me Now", "Queen", "Jazz", 0, 209000);
     frames("== a new track pops the 93 page over the BT Playing page (2 s hold)", (const uint32_t[]){50, 300, 2500}, 3);
@@ -475,7 +480,7 @@ static void trigger_checks(void) {
                                       CS_NOUN_BT_PAUSE, CS_NOUN_BT_STOP, CS_NOUN_BT_NEXT, CS_NOUN_BT_PREV,
                                       CS_NOUN_BT_PLAY_PAUSE};
     for (unsigned i = 0; i < sizeof refused; i++) {
-        CsDisplayPage p = {refused[i], 0, 0, CS_DPAGE_ACTIVE};
+        CsDisplayPage p = {refused[i], 0, 0, CS_DPAGE_ACTIVE, ""};
         check(cs_noun_table[refused[i]].actions == CS_ACT_BIT(CS_ACT_TRIGGER) &&
                   control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE,
               "trigger-only noun %u refused as a page", refused[i]);
@@ -483,7 +488,7 @@ static void trigger_checks(void) {
     int only = 0;
     for (uint8_t n = 0; n < CS_NOUN_COUNT; n++) only += cs_noun_table[n].actions == CS_ACT_BIT(CS_ACT_TRIGGER);
     check(only == (int)sizeof refused, "%d trigger-only nouns in the table, %u listed", only, (unsigned)sizeof refused);
-    CsDisplayPage clip = {CS_NOUN_CLIP, 0, 0, CS_DPAGE_ACTIVE};
+    CsDisplayPage clip = {CS_NOUN_CLIP, 0, 0, CS_DPAGE_ACTIVE, ""};
     check(control_surfaces_apply_display_page(1, &clip) == 0, "CLIP (trigger and a state) taken as a page");
 
     // CYCLE_ALL never lands on a trigger-only noun.
@@ -504,10 +509,10 @@ static void trigger_checks(void) {
     memset(&g_stored, 0, sizeof g_stored);
     g_stored.version = CS_DISPLAY_CONFIG_VERSION;
     g_stored.cfg = (CsDisplayCfg){CS_DMODE_FIXED, 1, 30, 20, 77, 0, 100, 60, 0};
-    g_stored.pages[0] = (CsDisplayPage){CS_NOUN_PRESET_SAVE, 0, 0, CS_DPAGE_ACTIVE};
-    g_stored.pages[1] = (CsDisplayPage){CS_NOUN_BT_NEXT, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE};
-    g_stored.pages[2] = (CsDisplayPage){CS_NOUN_CLIP, 0, 0, CS_DPAGE_ACTIVE};
-    g_stored.pages[3] = (CsDisplayPage){CS_NOUN_BT_TITLE, 0, 0, CS_DPAGE_ACTIVE};
+    g_stored.pages[0] = (CsDisplayPage){CS_NOUN_PRESET_SAVE, 0, 0, CS_DPAGE_ACTIVE, ""};
+    g_stored.pages[1] = (CsDisplayPage){CS_NOUN_BT_NEXT, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE, ""};
+    g_stored.pages[2] = (CsDisplayPage){CS_NOUN_CLIP, 0, 0, CS_DPAGE_ACTIVE, ""};
+    g_stored.pages[3] = (CsDisplayPage){CS_NOUN_BT_TITLE, 0, 0, CS_DPAGE_ACTIVE, ""};
     cs_display_detach();
     cs_display_reset();
     cs_display_load_stored();
@@ -533,7 +538,7 @@ static void trigger_checks(void) {
     check(s_cur_page == 3 && s_disp.cfg.home_page == 3, "a surviving home page is kept (page %u)", s_cur_page);
     // Every stored page dropped: home goes to 0, where attach seeds the default pages.
     memset(g_stored.pages, 0, sizeof g_stored.pages);
-    g_stored.pages[5] = (CsDisplayPage){CS_NOUN_PRESET_RELOAD, 0, 0, CS_DPAGE_ACTIVE};
+    g_stored.pages[5] = (CsDisplayPage){CS_NOUN_PRESET_RELOAD, 0, 0, CS_DPAGE_ACTIVE, ""};
     g_stored.cfg.home_page = 5;
     cs_display_detach();
     cs_display_load_stored();
@@ -613,7 +618,7 @@ static void wifi_checks(void) {
     g_rssi = -61.4f;
     run_to(600);
     check(row_is(1, "###oo -61 dBm"), "96: a reading shows whole dBm beside its blocks");
-    CsDisplayPage p = {CS_NOUN_WIFI_RSSI, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    CsDisplayPage p = {CS_NOUN_WIFI_RSSI, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR, ""};
     check(control_surfaces_apply_display_page(1, &p) == 0, "96 with a bar: taken");
     p.noun = CS_NOUN_WIFI_STATUS;
     check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "94 with a bar: refused");
@@ -643,7 +648,7 @@ static void stream_checks(void) {
     g_stream = "ALAC 905k 44.1k";
     run_to(600);
     check(row_is(1, "ALAC 905k 44.1k"), "105: a new bitrate reaches the glass without a seq change");
-    CsDisplayPage p = {CS_NOUN_BT_STREAM, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    CsDisplayPage p = {CS_NOUN_BT_STREAM, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR, ""};
     check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "101 with a bar: refused");
     g_bt_signal = -100.0f;
     setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_SIGNAL, 0, 0);
@@ -655,7 +660,7 @@ static void stream_checks(void) {
     g_bt_signal = -99.0f;
     run_to(900);
     check(row_is(1, "#oooo -99 dBm"), "103: a reading held just above the floor is still a reading");
-    p = (CsDisplayPage){CS_NOUN_BT_SIGNAL, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    p = (CsDisplayPage){CS_NOUN_BT_SIGNAL, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR, ""};
     check(control_surfaces_apply_display_page(1, &p) == 0, "103 with a bar: taken");
     g_kbps = 0.0f;
     setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_BITRATE, 0, 0);
@@ -844,6 +849,60 @@ static void signal_samples(void) {
     }
 }
 
+// Page labels and channel lists, on the glass.
+static void label_checks(void) {
+    setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_BITRATE, 0, 0);
+    g_gain[0] = -3.0f, g_gain[1] = -12.5f, g_gain[2] = -20.0f;
+    CsDisplayPage p = {CS_NOUN_OUTPUT_GAIN, 0, 0x6, CS_DPAGE_ACTIVE, ""};
+    check(control_surfaces_apply_display_page(0, &p) == 0, "two channels: taken");
+    run_to(300);
+    check(row_is(0, "Out2,3 Gain") && row_is(1, "-12.5 dB"), "no label: channels and function, lowest channel's value");
+    memset(p.label, 'x', sizeof p.label);   // no terminator
+    strcpy(p.label, "Couch bass");
+    p.label[CS_PAGE_LABEL_LEN - 1] = 'x';
+    check(control_surfaces_apply_display_page(0, &p) == 0, "a label with bytes past its end: taken");
+    const CsDisplayPage *q = control_surfaces_get_display_page(0);
+    bool clean = true;
+    for (size_t i = strlen("Couch bass"); i < CS_PAGE_LABEL_LEN; i++) clean &= q->label[i] == 0;
+    check(clean, "and read back clean");
+    run_to(g_t + 300);
+    check(row_is(0, "Couch bass") && row_is(1, "-12.5 dB"), "the label replaces the automatic title");
+    p.flags |= CS_DPAGE_BAR;
+    control_surfaces_apply_display_page(0, &p);
+    run_to(g_t + 300);
+    check(row_is(0, "Couch ba -12.5dB"), "16x2 with a bar: the label shares the row, cut before the value");
+    memset(p.label, 0, sizeof p.label);
+    control_surfaces_apply_display_page(0, &p);
+    run_to(g_t + 300);
+    check(row_is(0, "2ch Gain -12.5dB"), "16x2 with a bar, no label: a count when the list does not fit");
+    memset(p.label, 'y', sizeof p.label);
+    control_surfaces_apply_display_page(0, &p);
+    check(strlen(control_surfaces_get_display_page(0)->label) == CS_PAGE_LABEL_LEN - 1, "an unterminated label ends");
+
+    // Pop-ups match on function, channels and band; the label plays no part.
+    cs_display_note_adjust(CS_NOUN_OUTPUT_GAIN, 0x2, 0);
+    check(!s_ov_active, "another channel list: no pop-up");
+    cs_display_note_adjust(CS_NOUN_OUTPUT_GAIN, 0x6, 0);
+    check(s_ov_active && s_ov_item.label[0] == 'y', "the same item pops the labelled page");
+
+    // No channels: refused from a host, kept and idle from flash.
+    p = (CsDisplayPage){CS_NOUN_OUTPUT_GAIN, 0, 0, CS_DPAGE_ACTIVE, "Waiting"};
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_TARGET, "no channels: refused");
+    p.targets = 0x6, p.flags = CS_DPAGE_ACTIVE | 0x02;
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "page flag 0x02: refused");
+    p = (CsDisplayPage){.label = "x"};
+    check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "an empty page must be all zero");
+    memset(&g_stored, 0, sizeof g_stored);
+    g_stored.version = CS_DISPLAY_CONFIG_VERSION;
+    g_stored.pages[0] = (CsDisplayPage){CS_NOUN_OUTPUT_GAIN, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR, "Waiting"};
+    cs_display_load_stored();
+    s_render_now = true;
+    s_ov_active = false;
+    run_to(g_t + 300);
+    check(row_is(0, "Waiting") && row_is(1, "--"), "a stored page with no channels shows -- under its label");
+    memset(&g_stored, 0, sizeof g_stored);
+}
+
 static void checks(void) {
     const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
     const char *al = "A Night at the Opera (2011 Remaster) longer";
@@ -853,7 +912,7 @@ static void checks(void) {
     check_run(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR, t, a, al);
     check_run(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_BT_NOW_PLAYING, CS_DPAGE_BAR | CS_DPAGE_LARGE, t, a, al);
     // A bar on a text page without one is refused; the now playing page takes it.
-    CsDisplayPage p = {CS_NOUN_BT_TRACK, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR};
+    CsDisplayPage p = {CS_NOUN_BT_TRACK, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_BAR, ""};
     check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "93 with a bar: refused");
     p.noun = CS_NOUN_BT_TITLE;
     check(control_surfaces_apply_display_page(1, &p) == CS_STATUS_INVALID_PAGE, "87 with a bar: refused");
@@ -868,7 +927,7 @@ static void checks(void) {
     for (unsigned i = 0; i < sizeof pops / sizeof pops[0]; i++) {
         setup(CS_DISP_MODEL_LCD1602, CS_NOUN_BT_PLAYING, 0, 0);
         for (uint8_t k = 0; k < 3; k++) {
-            CsDisplayPage q = {pops[i].pages[k], 0, 0, CS_DPAGE_ACTIVE};
+            CsDisplayPage q = {pops[i].pages[k], 0, 0, CS_DPAGE_ACTIVE, ""};
             control_surfaces_apply_display_page((uint8_t)(k + 1), &q);
         }
         static const char *const titles[] = {"Song A", "Song B", "Song C"};
@@ -885,6 +944,7 @@ static void checks(void) {
     wifi_checks();
     stream_checks();
     signal_checks();
+    label_checks();
 }
 
 int main(int argc, char **argv) {

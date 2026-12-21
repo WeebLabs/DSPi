@@ -9,7 +9,7 @@ import struct
 from ..framework import Skip, test
 from ..helpers import (expect_result, expect_stall, has_command, require_page, set_retry_busy,
                        wait_for)
-from ._cs import CS, PENDING, cs_limits, cs_snapshot, cs_status, restore_preview
+from ._cs import CS, PENDING, binding, cs_limits, cs_snapshot, cs_status, restore_preview
 
 CS_TYPE_POT = 3
 CS_NOUN_OUTPUT_GAIN = 17
@@ -20,14 +20,8 @@ PACE = "DIAG.LOOP_PROF_BG_PACE"   # DSPI_LOOP_PROF builds only
 BG_PACE = 50                      # one background unit per 50 passes: a revert spans tens of ms
 
 
-def _binding(kind, noun, action, gpio, target=0):
-    """24-byte CS.BINDING record (commands.md section 15.3)."""
-    return struct.pack("<BBBBBBBBBBhhhhHHBB", kind, noun, action, 0, gpio, 0xFF, 0, target, 0, 0,
-                       0, 0, 0, 0, 0, 0, 0, 0)
-
-
 def _pot(gpio):
-    return _binding(CS_TYPE_POT, CS_NOUN_OUTPUT_GAIN, CS_ACT_ADJUST, gpio)
+    return binding(CS_TYPE_POT, CS_NOUN_OUTPUT_GAIN, CS_ACT_ADJUST, gpio=(gpio, 0xFF), targets=0x01)
 
 
 def _per_slot(st):

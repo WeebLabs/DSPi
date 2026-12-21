@@ -3,6 +3,7 @@ Control Surfaces support for paged_cs, paged_cs_nouns and control_surfaces: limi
 snapshots and the preview restore. Defines no tests.
 """
 
+import struct
 import time
 
 from ..device import Stall
@@ -15,8 +16,8 @@ AUX_TYPES = (9, 10)      # aux output binding types (CS_TYPE_AUX_OUT, CS_TYPE_AU
 def cs_limits(dev):
     caps = dev.pget("CS.CAPS")
     t = 4 + 4 * caps[2]
-    return {"slots": caps[1], "nouns": caps[3], "ir": caps[t], "groups": caps[t + 1],
-            "macros": caps[t + 2], "steps": caps[t + 3], "pages": dev.pget("CS.DISPLAY_CAPS")[0]}
+    return {"slots": caps[1], "nouns": caps[3], "ir": caps[t],
+            "macros": caps[t + 1], "steps": caps[t + 2], "pages": dev.pget("CS.DISPLAY_CAPS")[0]}
 
 
 def cs_status(dev):
@@ -43,9 +44,31 @@ def cs_snapshot(dev, lim):
     def rng(cmd, n, addr=lambda i: i):
         return [dev.pget(cmd, addr=addr(i)) for i in range(n)]
     return {"binding": rng("CS.BINDING", lim["slots"]), "name": rng("CS.SLOT_NAME", lim["slots"]),
-            "ir": rng("CS.IR_CMD", lim["ir"]), "group": rng("CS.GROUP", lim["groups"]),
+            "ir": rng("CS.IR_CMD", lim["ir"]),
             "macro": rng("CS.MACRO", lim["macros"]), "page": rng("CS.DISPLAY_PAGE", lim["pages"]),
             "display": dev.pget("CS.DISPLAY_CONFIG")}
+
+
+def binding(kind=0, noun=0, action=0, flags=0, gpio=(0xFF, 0xFF), targets=0, event=0, index=0, base_bright=0,
+            extras=0, value=0, step=0, lo=0, hi=0, on_delay=0, off_delay=0):
+    """24-byte CS.BINDING record; targets is the noun's own channel mask."""
+    return struct.pack("<BBBBBBHBBBBhhhhHH", kind, noun, action, flags, gpio[0], gpio[1], targets, event, index,
+                       base_bright, extras, value, step, lo, hi, on_delay, off_delay)
+
+
+def ir_cmd(noun, action, targets=0, value=0, step=0, index=0, flags=0, protocol=1, code=0):
+    """16-byte CS.IR_CMD record."""
+    return struct.pack("<BBBBHhhBBI", noun, action, flags, index, targets, value, step, protocol, 0, code)
+
+
+def macro_step(noun, action, targets=0, value=0, step=0, index=0, flags=0, pre_delay=0):
+    """12-byte CS.MACRO_STEP record."""
+    return struct.pack("<BBBBHhhH", noun, action, flags, index, targets, value, step, pre_delay)
+
+
+def display_page(noun, targets=0, index=0, flags=0x01, label=b""):
+    """24-byte CS.DISPLAY_PAGE record."""
+    return struct.pack("<BBHB19s", noun, index, targets, flags, label)
 
 
 def _name_payload(raw32):
@@ -90,8 +113,6 @@ def restore_preview(dev, lim, snap):
         fix("CS.SLOT_NAME", dev.pget("CS.SLOT_NAME", addr=i), snap["name"][i], i, i, _name_payload(snap["name"][i]))
     for i in range(lim["ir"]):
         fix("CS.IR_CMD", dev.pget("CS.IR_CMD", addr=i), snap["ir"][i], i, 0x80 | i)
-    for g in range(lim["groups"]):
-        fix("CS.GROUP", dev.pget("CS.GROUP", addr=g), snap["group"][g], g, 0x40 | g)
     for m in range(lim["macros"]):
         if dev.pget("CS.MACRO", addr=m) == snap["macro"][m]:
             continue

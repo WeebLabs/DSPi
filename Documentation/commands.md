@@ -330,7 +330,7 @@ The bulk structure stores 12 EQ bands per channel (`max_bands` in its header), s
 
 ### 4.5 Address kinds
 
-Every command has one address kind. It fixes what `wValue` means and which values pass check 5 of section 1.3. `SYS.COMMAND_INFO` byte 6 carries the number.
+Every command has one address kind. It fixes what `wValue` means and which values pass check 5 of section 1.3. `SYS.COMMAND_INFO` byte 6 carries the number. Number 16 is unassigned.
 
 | # | Kind | `wValue` | Valid range RP2040 | Valid range RP2350 |
 |---|---|---|---|---|
@@ -350,7 +350,6 @@ Every command has one address kind. It fixes what `wValue` means and which value
 | 13 | `ROLE` | I2S clock pair role | 0-1 | 0-1 |
 | 14 | `CS_SLOT` | Control Surfaces binding slot | 0-15 | 0-15 |
 | 15 | `CS_SUB` | IR command sub-slot | 0-15 | 0-15 |
-| 16 | `CS_GROUP` | Target group | 0-7 | 0-7 |
 | 17 | `CS_MACRO` | Macro | 0-7 | 0-7 |
 | 18 | `CS_MACRO_STEP` | `(step << 8) \| macro` | step 0-7, macro 0-7 | step 0-7, macro 0-7 |
 | 19 | `CS_PAGE` | Display page | 0-15 | 0-15 |
@@ -446,7 +445,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x07 | `DYN` | 2 | 18 | Limiter, leveller, loudness |
 | 0x08 | `FX` | 3 | 74 | Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer |
 | 0x09 | `MEAS` | 1 | 20 | Level meters, clip flags, spectrum analyser, signal generator |
-| 0x0A | `CS` | 1 | 26 | Control Surfaces |
+| 0x0A | `CS` | 2 | 25 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 4 | 35 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
@@ -1647,23 +1646,22 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
-| 0x10 | `CAPS` | G | none | 52 | - |  | Capability header and component type table |
+| 0x10 | `CAPS` | G | none | 51 | - |  | Capability header and component type table |
 | 0x11 | `NOUN_DESC` | G | CS noun | 12 | - |  | Descriptor of one noun |
 | 0x12 | `STATUS` | G | none | 41 | - |  | Last deferred result, dirty flag, per-slot and IR status |
-| 0x13 | `EXT_STATUS` | G | none | 24 | - |  | Group and macro limits, validity and the running macro |
+| 0x13 | `EXT_STATUS` | G | none | 12 | - |  | Macro limits, validity and the running macro |
 | 0x18 | `SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the whole live configuration |
 | 0x19 | `REVERT` | S0 | none | - | 0 | DEFERRED | Discard the live preview and re-apply the stored configuration |
-| 0x20 | `BINDING` | G, S | CS slot | 24 | 24 | DEFERRED | One binding, live preview |
 | 0x21 | `SLOT_NAME` | G, S | CS slot | 32 | 1-32 | DEFERRED | Slot name, NUL padded; a single NUL clears it |
 | 0x22 | `BINDING_PIN_AVAIL` | G | `(CS type << 8) \| slot` | 80 | - |  | Pins a binding of one type in one slot could take: status, flags, generation, masks, shareable |
-| 0x30 | `IR_CMD` | G, S | CS sub-slot | 16 | 16 | DEFERRED | One IR command, live preview |
+| 0x23 | `BINDING` | G, S | CS slot | 24 | 24 | DEFERRED | One binding, live preview |
 | 0x31 | `IR_LEARN_STATUS` | G | none | 8 | - |  | Learn state, protocol and the last learned code |
 | 0x32 | `IR_LEARN_ARM` | S0 | none | - | 0 |  | Arm IR learn on the live receiver |
 | 0x33 | `IR_LEARN_CANCEL` | S0 | none | - | 0 |  | Cancel IR learn |
-| 0x40 | `GROUP` | G, S | CS group | 36 | 36 | DEFERRED | One target group, live preview |
-| 0x50 | `MACRO` | G | CS macro | 132 | - |  | Whole macro: header and every step |
+| 0x34 | `IR_CMD` | G, S | CS sub-slot | 16 | 16 | DEFERRED | One IR command, live preview |
 | 0x51 | `MACRO_HEADER` | G, S | CS macro | 36 | 36 | DEFERRED | Macro name and step count |
-| 0x52 | `MACRO_STEP` | G, S | CS macro step | 12 | 12 | DEFERRED | One macro step, address (step << 8) \| macro |
+| 0x53 | `MACRO` | G | CS macro | 132 | - |  | Whole macro: header and every step |
+| 0x54 | `MACRO_STEP` | G, S | CS macro step | 12 | 12 | DEFERRED | One macro step, address (step << 8) \| macro |
 | 0x58 | `MACRO_FIRE` | S0 | CS macro | - | 0 | DEFERRED | Run a macro; an empty macro is a no-op |
 | 0x59 | `MACRO_CANCEL` | S0 | none | - | 0 |  | Stop the running macro |
 | 0x60 | `AUX_STATE` | G, S | CS slot | 1 | 1 |  | Aux output on or off |
@@ -1671,14 +1669,14 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 | 0x62 | `AUX_ALL` | G | none | 48 | - |  | 16 state bytes then 16 levels; non-aux slots read zero |
 | 0x70 | `DISPLAY_CONFIG` | G, S | none | 12 | 12 | DEFERRED | Display mode, timing, brightness, flags and text scroll step |
 | 0x71 | `DISPLAY_CAPS` | G | none | 4 | - |  | Display page count and model count |
-| 0x72 | `DISPLAY_PAGE` | G, S | CS page | 4 | 4 | DEFERRED | One display page; all zero is empty |
 | 0x73 | `DISPLAY_STATUS` | G | none | 8 | - |  | Link state, shown page, live model and I2C NAK count |
+| 0x74 | `DISPLAY_PAGE` | G, S | CS page | 24 | 24 | DEFERRED | One display page with its label; all zero is empty |
 
 <!-- VC:END CS -->
 
 ### 15.1 Preview, status, Save and Revert
 
-The edit SETs (`CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.GROUP`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`) are live previews.
+The edit SETs (`CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`) are live previews.
 
 1. The dispatcher checks the address and the length. A bad one is refused (`VC_ERR_ADDRESS`, `VC_ERR_LENGTH`) and leaves the status packet alone.
 2. The handler copies the record into that kind's single pending slot and sets `CS.STATUS` byte 0 to `0x16` (PENDING). If the slot is still occupied by an earlier SET of the same kind, the request is `VC_ERR_BUSY` and the status becomes `0x1B` (BUSY). The earlier one is kept.
@@ -1689,14 +1687,13 @@ So `VC_OK` on an edit SET means queued. Poll `CS.STATUS` until byte 0 is no long
 | `last_slot` (byte 1) | Source |
 |---|---|
 | `0x00` to `0x0F` | `CS.BINDING` or `CS.SLOT_NAME` of that slot, or a refused aux SET |
-| `0x40` to `0x47` | `CS.GROUP`, `0x40 \| group` |
 | `0x50` | `CS.DISPLAY_CONFIG` (and `CS.DISPLAY_PAGE` of page 0) |
 | `0x50` to `0x5F` | `CS.DISPLAY_PAGE`, `0x50 \| page` |
 | `0x60` to `0x67` | `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `0x60 \| macro` |
 | `0x80` to `0x8F` | `CS.IR_CMD`, `0x80 \| sub-slot` |
 | `0xFF` | `CS.SAVE`, `CS.REVERT`, or `CS.IR_LEARN_ARM` refused for want of an IR receiver |
 
-`CS.SAVE` stores the whole live configuration (16 bindings, 16 IR commands, 16 slot names, 8 groups, 8 macros, the display configuration and pages) in one directory flash write. The result is `0x00` or `0x1C` (flash error), and the dirty flag clears on success. `CS.REVERT` discards the preview and re-applies the stored configuration as a background job, releasing and reclaiming pins, PWM slices, the IR receiver and the display as at boot. Both report PENDING, then the result. A Save or Revert while one is already queued is `VC_ERR_BUSY` (status BUSY). A reboot discards an unsaved preview.
+`CS.SAVE` stores the whole live configuration (16 bindings, 16 IR commands, 16 slot names, 8 macros, the display configuration and pages) in one directory flash write. The result is `0x00` or `0x1C` (flash error), and the dirty flag clears on success. `CS.REVERT` discards the preview and re-applies the stored configuration as a background job, releasing and reclaiming pins, PWM slices, the IR receiver and the display as at boot. Both report PENDING, then the result. A Save or Revert while one is already queued is `VC_ERR_BUSY` (status BUSY). A reboot discards an unsaved preview.
 
 While a revert runs, queued edit SETs wait. `CS.MACRO_FIRE`, `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.AUX_STATE` and `CS.AUX_LEVEL` SETs are `VC_ERR_BUSY` and leave the status alone. `CS.BINDING` and `CS.IR_CMD` GETs return the stored records, and `CS.STATUS` returns the per-slot fields as they were when the revert began.
 
@@ -1709,34 +1706,33 @@ Status codes. `0x00` to `0x02` are shared with the pin results.
 | `0x02` | PIN_IN_USE | `0x1C` | FLASH_ERROR |
 | `0x10` | INVALID_SLOT | `0x1D` | IR_IN_USE |
 | `0x11` | INVALID_TYPE | `0x1E` | NO_IR |
-| `0x12` | INVALID_NOUN | `0x1F` | INVALID_GROUP |
-| `0x13` | INVALID_ACTION | `0x20` | INVALID_MACRO |
-| `0x14` | INVALID_VALUE | `0x21` | INVALID_STEP |
-| `0x15` | PIN_NOT_ADC | `0x22` | DISPLAY_IN_USE |
-| `0x16` | PENDING | `0x23` | PIN_NOT_I2C |
-| `0x17` | INVALID_TARGET | `0x24` | I2C_IN_USE |
-| `0x18` | INVALID_EVENT | `0x25` | INVALID_PAGE |
-| `0x19` | PWM_CONFLICT | `0x26` | INVALID_AUX |
+| `0x12` | INVALID_NOUN | `0x20` | INVALID_MACRO |
+| `0x13` | INVALID_ACTION | `0x21` | INVALID_STEP |
+| `0x14` | INVALID_VALUE | `0x22` | DISPLAY_IN_USE |
+| `0x15` | PIN_NOT_ADC | `0x23` | PIN_NOT_I2C |
+| `0x16` | PENDING | `0x24` | I2C_IN_USE |
+| `0x17` | INVALID_TARGET | `0x25` | INVALID_PAGE |
+| `0x18` | INVALID_EVENT | `0x26` | INVALID_AUX |
+| `0x19` | PWM_CONFLICT | | |
 
 Spec: `Features/control_surfaces_spec.md`.
 
 ### 15.2 Capabilities and status
 
-`CS.CAPS` (52 bytes at capability version 22).
+`CS.CAPS` (51 bytes at capability version 27).
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | Capability version (22) |
+| 0 | u8 | Capability version (27) |
 | 1 | u8 | Binding slots (16) |
 | 2 | u8 | Component type count (11) |
-| 3 | u8 | Noun count (81) |
+| 3 | u8 | Noun count (107) |
 | 4 | 4 bytes per type | Per type: u16 allowed actions mask, u8 pin count, u8 pin class (0 any, 1 ADC) |
 | 4 + 4 x types | u8 | IR command slots (16) |
-| +1 | u8 | Groups (8) |
-| +2 | u8 | Macros (8) |
-| +3 | u8 | Steps per macro (8) |
+| +1 | u8 | Macros (8) |
+| +2 | u8 | Steps per macro (8) |
 
-The type table grows when types are added, so find the last four bytes at `4 + 4 x type_count`.
+The type table grows when types are added, so find the last three bytes at `4 + 4 x type_count`.
 
 `CS.NOUN_DESC` with `wValue` = noun returns 12 bytes. Enumerate nouns 0 to `noun_count - 1` at connect instead of hard-coding the list.
 
@@ -1748,8 +1744,8 @@ The type table grows when types are added, so find the last four bytes at `4 + 4
 | 4 | i16 | Minimum, unit-encoded |
 | 6 | i16 | Maximum, unit-encoded |
 | 8 | u8 | Unit |
-| 9 | u8 | Target kind |
-| 10 | u8 | Target count |
+| 9 | u8 | Target kind: 0 none, 1 input channel, 2 output channel, 3 channel, 4 channel and band, 5 aux slot |
+| 10 | u8 | Target count: valid bits of a record's channel mask |
 | 11 | u8 | Flags: bit 0 deferred apply |
 
 `CS.STATUS` (41 bytes).
@@ -1766,7 +1762,7 @@ The type table grows when types are added, so find the last four bytes at `4 + 4
 | 24 | u8 | IR learn state: 0 idle, 1 armed, 2 done, 3 timeout |
 | 25 | u8[16] | Apply status per IR sub-slot |
 
-`CS.EXT_STATUS` (24 bytes) is the group count (8), macro count (8), steps per macro (8), the running macro (`0xFF` idle), its current step (0 when idle), 3 reserved bytes, then 8 group status bytes and 8 macro status bytes (the worst step validity of each macro).
+`CS.EXT_STATUS` (12 bytes) is the macro count (8), steps per macro (8), the running macro (`0xFF` idle), its current step (0 when idle), then 8 macro status bytes (the worst step validity of each macro).
 
 ### 15.3 Bindings and slot names
 
@@ -1777,21 +1773,22 @@ The type table grows when types are added, so find the last four bytes at `4 + 4
 | 0 | u8 | Type: 0 none, 1 button, 2 switch, 3 pot, 4 encoder, 5 LED, 6 PWM LED, 7 IR receiver, 8 display, 9 aux output, 10 aux PWM output |
 | 1 | u8 | Noun |
 | 2 | u8 | Action |
-| 3 | u8 | Flags: `0x01` invert, `0x02` reverse, `0x04` wrap, `0x08` accelerate, `0x10` repeat, `0x20` group target, `0x40` absolute link, `0x80` whole group |
+| 3 | u8 | Flags: `0x01` invert, `0x02` reverse, `0x04` wrap, `0x08` accelerate, `0x10` repeat, `0x40` match channels exactly, `0x80` require every channel. The last two need two or more channels. `0x20` is refused |
 | 4 | u8 | GPIO 0 |
 | 5 | u8 | GPIO 1, `0xFF` unless the type uses two pins (encoder, display) |
-| 6 | u8 | Event, buttons only: 0 press, 1 long press, 2 double press |
-| 7 | u8 | Target: a channel, or a group with the group flag |
-| 8 | u8 | Index: a filter band for band nouns, else 0 |
-| 9 | u8 | PWM brightness ceiling, 1 to 100 percent, 0 full |
-| 10 | i16 | Value |
-| 12 | i16 | Step, 0 for the unit default |
-| 14 | i16 | Range minimum |
-| 16 | i16 | Range maximum. Both 0 selects the noun's full range |
-| 18 | u16 | On delay, 0.1 s |
-| 20 | u16 | Off delay, 0.1 s |
-| 22 | u8 | Extras (aux slots), else 0 |
-| 23 | u8 | Reserved, write 0 |
+| 6 | u16 | Channel mask, see below |
+| 8 | u8 | Event, buttons only: 0 press, 1 long press, 2 double press |
+| 9 | u8 | Index: a filter band for band nouns, else 0 |
+| 10 | u8 | PWM brightness ceiling, 1 to 100 percent, 0 full |
+| 11 | u8 | Extras (aux slots), else 0 |
+| 12 | i16 | Value |
+| 14 | i16 | Step, 0 for the unit default |
+| 16 | i16 | Range minimum |
+| 18 | i16 | Range maximum. Both 0 selects the noun's full range |
+| 20 | u16 | On delay, 0.1 s |
+| 22 | u16 | Off delay, 0.1 s |
+
+**Channel mask.** Bindings, IR commands, macro steps and display pages all carry one. Bit n is channel n in the space the noun's target kind names, so bit 0 is output 1 for an output noun and input 1 for a channel or band noun. Channel and band nouns take one or more bits, and one control then acts on all of them. An aux noun takes exactly one bit, the aux slot. A noun without a target takes 0. One bit that is not valid for the noun and band refuses the whole record with INVALID_TARGET, and so does a mask of 0 on a noun that needs channels.
 
 Value, step and range are encoded in the noun's unit. IR, display and aux slots are containers with their own rules. See `Features/control_surfaces_spec.md`, `Features/control_surfaces_display_spec.md` and `Features/control_surfaces_aux_spec.md`.
 
@@ -1805,20 +1802,18 @@ The IR receiver is a binding of type 7. Its commands live in 16 sub-slots. `CS.I
 |---|---|---|
 | 0 | u8 | Noun |
 | 1 | u8 | Action, the button subset |
-| 2 | u8 | Flags: wrap, repeat, group |
-| 3 | u8 | Target |
-| 4 | u8 | Index |
-| 5 | u8 | Protocol: 0 none, 1 NEC, 2 RC5, 3 RC6, 4 hash |
+| 2 | u8 | Flags: wrap, repeat |
+| 3 | u8 | Index |
+| 4 | u16 | Channel mask (15.3) |
 | 6 | i16 | Value |
 | 8 | i16 | Step |
-| 10 | u8[2] | Reserved, write 0 |
+| 10 | u8 | Protocol: 0 none, 1 NEC, 2 RC5, 3 RC6, 4 hash |
+| 11 | u8 | Reserved, write 0 |
 | 12 | u32 | Code |
 
 To learn a code, send `CS.IR_LEARN_ARM`. The receiver listens for 10 s and captures the first decoded press. Completion or timeout sends notification `CS_IR_LEARN` (`0x0A`), and removing the receiver while armed counts as a timeout. A host without notifications polls `CS.IR_LEARN_STATUS` (8 bytes: state as in `CS.STATUS` byte 24, protocol, 2 zero bytes, u32 code, valid only in state 2). Arm with no live receiver is `VC_ERR_STATE` and sets the status to NO_IR. `CS.IR_LEARN_CANCEL` returns to idle and sends no event.
 
-### 15.5 Groups and macros
-
-A group names a set of channels that one control drives together. `CS.GROUP` is 40 bytes, address = group 0 to 7. It holds u8 target kind (0 empty, 1 input channels, 2 output channels, 3 channels by channel index), 3 reserved bytes, u32 member mask (bit n = channel n, non-zero, within the platform's channel count), 32-byte name. An empty group must be all zero. Applying a group re-validates every binding and IR command that uses it.
+### 15.5 Macros
 
 A macro is up to 8 steps that run in order, each after its own delay. `CS.MACRO_STEP` (12 bytes, address = `(step << 8) | macro`).
 
@@ -1826,17 +1821,16 @@ A macro is up to 8 steps that run in order, each after its own delay. `CS.MACRO_
 |---|---|---|
 | 0 | u8 | Noun (not the macro noun itself) |
 | 1 | u8 | Action: set, toggle, increment, decrement or trigger |
-| 2 | u8 | Flags: wrap, group |
-| 3 | u8 | Target |
-| 4 | u8 | Index |
-| 5 | u8 | Reserved |
+| 2 | u8 | Flags: wrap |
+| 3 | u8 | Index |
+| 4 | u16 | Channel mask (15.3) |
 | 6 | i16 | Value |
 | 8 | i16 | Step |
 | 10 | u16 | Delay before the step, 10 ms units |
 
 `CS.MACRO_HEADER` (36 bytes) is a 32-byte name, u8 step count (0 to 8) and 3 reserved bytes that must be 0. `CS.MACRO` (132 bytes) is the header followed by the 8 steps, read in one transfer. Write the steps first and the header, with the final step count, last. The header and a step have separate pending slots, so both can be queued at once.
 
-`CS.MACRO_FIRE` starts a macro at once. A macro already running is cancelled at its next step boundary. An empty macro is a successful no-op. `CS.MACRO_CANCEL` stops the running macro and always succeeds, even during a revert. Spec: `Features/control_surfaces_groups_macros_spec.md`.
+`CS.MACRO_FIRE` starts a macro at once. A macro already running is cancelled at its next step boundary. An empty macro is a successful no-op. `CS.MACRO_CANCEL` stops the running macro and always succeeds, even during a revert. Spec: `Features/control_surfaces_macros_spec.md`.
 
 ### 15.6 Aux outputs
 
@@ -1866,7 +1860,19 @@ The display is a binding of type 8. Its GPIO 0 is SDA, GPIO 1 is SCL and the ind
 | 10 | u8 | Text scroll step, 10 ms a column: 0 is the default 350 ms, else 10 to 250 (0.1 to 2.5 s). Other values are refused |
 | 11 | u8 | Reserved, write 0 |
 
-`CS.DISPLAY_CAPS` (4 bytes) is the page count (16), the model count (9) and 2 reserved bytes. `CS.DISPLAY_PAGE` (4 bytes, address = page 0 to 15) is noun, target, index and flags (`0x01` active, `0x02` group, `0x04` large, `0x08` bar). All zero is an empty page. A noun whose only action is trigger (it fires a command and has no value) is refused as a page.
+`CS.DISPLAY_CAPS` (4 bytes) is the page count (16), the model count (9) and 2 reserved bytes.
+
+`CS.DISPLAY_PAGE` (24 bytes, address = page 0 to 15). All zero is an empty page.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Noun |
+| 1 | u8 | Index |
+| 2 | u16 | Channel mask (15.3). The page shows the lowest channel |
+| 4 | u8 | Flags: `0x01` active, `0x04` large, `0x08` bar. Others are refused |
+| 5 | char[19] | Label, up to 18 characters and a NUL. It replaces the whole title. All zero gives the automatic title |
+
+A noun whose only action is trigger (it fires a command and has no value) is refused as a page.
 
 `CS.DISPLAY_STATUS` (8 bytes).
 
@@ -2491,7 +2497,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | AUX_STATE | [`CS.AUX_STATE`](#15-cs-0x0a) | `0x0A60` |  |
 | BAND | [`FILTER.BAND`](#11-filter-0x06) | `0x0610` |  |
 | BAND_BYPASS | [`FILTER.BAND_BYPASS`](#11-filter-0x06) | `0x0611` |  |
-| BINDING | [`CS.BINDING`](#15-cs-0x0a) | `0x0A20` |  |
+| BINDING | [`CS.BINDING`](#15-cs-0x0a) | `0x0A23` |  |
 | BINDING_PIN_AVAIL | [`CS.BINDING_PIN_AVAIL`](#15-cs-0x0a) | `0x0A22` |  |
 | BLE_STATUS | [`RADIO.BLE_STATUS`](#17a-radio-0x0d) | `0x0D48` | `DSPI_RADIO` |
 | BT_AAC_CONFIG | [`RADIO.BT_AAC_CONFIG`](#17a-radio-0x0d) | `0x0D59` | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |
@@ -2537,7 +2543,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | DIRECTORY | [`STORE.DIRECTORY`](#7-store-0x02) | `0x0215` |  |
 | DISPLAY_CAPS | [`CS.DISPLAY_CAPS`](#15-cs-0x0a) | `0x0A71` |  |
 | DISPLAY_CONFIG | [`CS.DISPLAY_CONFIG`](#15-cs-0x0a) | `0x0A70` |  |
-| DISPLAY_PAGE | [`CS.DISPLAY_PAGE`](#15-cs-0x0a) | `0x0A72` |  |
+| DISPLAY_PAGE | [`CS.DISPLAY_PAGE`](#15-cs-0x0a) | `0x0A74` |  |
 | DISPLAY_STATUS | [`CS.DISPLAY_STATUS`](#15-cs-0x0a) | `0x0A73` |  |
 | DTS_PROF | [`DIAG.DTS_PROF`](#18-diag-0xf0) | `0xF062` | `DSPI_AC3_BENCH` |
 | DTS_PROF_INFO | [`DIAG.DTS_PROF_INFO`](#18-diag-0xf0) | `0xF063` | `DSPI_AC3_BENCH` |
@@ -2550,7 +2556,6 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | EXT_STATUS | [`CS.EXT_STATUS`](#15-cs-0x0a) | `0x0A13` |  |
 | FACTORY_RESET | [`STORE.FACTORY_RESET`](#7-store-0x02) | `0x0230` |  |
 | FW_VERSION | [`RADIO.FW_VERSION`](#17a-radio-0x0d) | `0x0D11` | `DSPI_RADIO` |
-| GROUP | [`CS.GROUP`](#15-cs-0x0a) | `0x0A40` |  |
 | I2C_CONFIG | [`XPORT.I2C_CONFIG`](#16-xport-0x0b) | `0x0B11` |  |
 | I2C_PIN_AVAIL | [`XPORT.I2C_PIN_AVAIL`](#16-xport-0x0b) | `0x0B14` |  |
 | I2S_BCK_PIN | [`CLOCK.I2S_BCK_PIN`](#17-clock-0x0c) | `0x0C10` |  |
@@ -2563,7 +2568,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | I2S_RX_PIN_AVAIL | [`INPUT.I2S_RX_PIN_AVAIL`](#8-input-0x03) | `0x0333` |  |
 | I2S_RX_RATE | [`INPUT.I2S_RX_RATE`](#8-input-0x03) | `0x0332` |  |
 | I2S_SLAVE_STATUS | [`CLOCK.I2S_SLAVE_STATUS`](#17-clock-0x0c) | `0x0C13` |  |
-| IR_CMD | [`CS.IR_CMD`](#15-cs-0x0a) | `0x0A30` |  |
+| IR_CMD | [`CS.IR_CMD`](#15-cs-0x0a) | `0x0A34` |  |
 | IR_LEARN_ARM | [`CS.IR_LEARN_ARM`](#15-cs-0x0a) | `0x0A32` |  |
 | IR_LEARN_CANCEL | [`CS.IR_LEARN_CANCEL`](#15-cs-0x0a) | `0x0A33` |  |
 | IR_LEARN_STATUS | [`CS.IR_LEARN_STATUS`](#15-cs-0x0a) | `0x0A31` |  |
@@ -2599,11 +2604,11 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | LOUDNESS_MASK | [`DYN.LOUDNESS_MASK`](#12-dyn-0x07) | `0x0733` |  |
 | LOUDNESS_REF | [`DYN.LOUDNESS_REF`](#12-dyn-0x07) | `0x0731` |  |
 | LOUDNESS_TREBLE | [`DYN.LOUDNESS_TREBLE`](#12-dyn-0x07) | `0x0734` |  |
-| MACRO | [`CS.MACRO`](#15-cs-0x0a) | `0x0A50` |  |
+| MACRO | [`CS.MACRO`](#15-cs-0x0a) | `0x0A53` |  |
 | MACRO_CANCEL | [`CS.MACRO_CANCEL`](#15-cs-0x0a) | `0x0A59` |  |
 | MACRO_FIRE | [`CS.MACRO_FIRE`](#15-cs-0x0a) | `0x0A58` |  |
 | MACRO_HEADER | [`CS.MACRO_HEADER`](#15-cs-0x0a) | `0x0A51` |  |
-| MACRO_STEP | [`CS.MACRO_STEP`](#15-cs-0x0a) | `0x0A52` |  |
+| MACRO_STEP | [`CS.MACRO_STEP`](#15-cs-0x0a) | `0x0A54` |  |
 | MASTER_VOLUME | [`ROUTE.MASTER_VOLUME`](#10-route-0x05) | `0x0550` |  |
 | MASTER_VOLUME_MODE | [`ROUTE.MASTER_VOLUME_MODE`](#10-route-0x05) | `0x0551` |  |
 | MASTER_VOLUME_SAVE | [`ROUTE.MASTER_VOLUME_SAVE`](#10-route-0x05) | `0x0552` |  |

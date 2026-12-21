@@ -17,7 +17,7 @@
  * The engine is unit- and noun-agnostic: value semantics (dB vs Hz vs Q,
  * linear vs logarithmic stepping, live reads, dispatch mapping, target
  * validation) live in control_surfaces_nouns.c behind cs_noun_get /
- * cs_noun_dispatch / cs_noun_validate_target and the cs_noun_table.
+ * cs_noun_dispatch / cs_noun_validate_targets and the cs_noun_table.
  *
  * No PIO resources are used; polling at 1 kHz comfortably tracks
  * hand-operated detented encoders (a fast spin is ~250 quarter-steps per
@@ -122,10 +122,7 @@ volatile bool    cs_set_disp_page_pending = false;
 uint8_t          cs_set_disp_page_slot = 0;
 CsDisplayPage    cs_set_disp_page_val;
 
-// Deferred group / macro SET handoffs (caps v9)
-volatile bool    cs_set_group_pending = false;
-uint8_t          cs_set_group_slot = 0;
-CsGroup          cs_set_group_val;
+// Deferred macro SET handoffs (caps v9)
 volatile bool    cs_set_macro_hdr_pending = false;
 uint8_t          cs_set_macro_hdr_slot = 0;
 CsMacroHeaderWire cs_set_macro_hdr_val;
@@ -172,7 +169,6 @@ static const CsCapsHeader s_caps = {
         [CS_TYPE_AUX_PWM] = { 0, 1, CS_PINCLASS_ANY },
     },
     .max_ir_commands = CS_MAX_IR_COMMANDS,
-    .max_groups      = CS_MAX_GROUPS,
     .max_macros      = CS_MAX_MACROS,
     .max_macro_steps = CS_MAX_MACRO_STEPS,
 };
@@ -283,32 +279,32 @@ static uint16_t      s_ir_fire_gap = 0;
 static void cs_ir_release_momentary(uint8_t sub);
 
 // ---------------------------------------------------------------------------
-// Group / macro state (caps v9)
+// Multi-channel / macro state
 // ---------------------------------------------------------------------------
 
-// One in-flight grouped operation.  base[] is indexed by member channel and
+// One in-flight multi-channel operation.  base[] is indexed by member channel and
 // double-duties as the gesture-session capture (REL/ADJ, log units stored in
 // log2 domain) and the momentary restore set (natural units).
 typedef struct {
-    uint8_t  mode;          // CS_GOP_*
+    uint8_t  mode;          // CS_MOP_*
     uint32_t member_mask;   // members resolved at op/session start
     uint32_t pend_mask;     // members whose dispatch is still owed (BUSY)
     uint16_t age;           // ticks since the last event (session expiry)
     float    delta;         // REL/ADJ accumulated offset (octaves for log units)
     float    abs_value;     // ABS/engage target; ADJ stores the capture mean
     float    base[NUM_CHANNELS];
-} CsGroupOp;
+} CsMultiOp;
 
-#define CS_GOP_IDLE         0
-#define CS_GOP_REL          1   // step session: target = base + delta
-#define CS_GOP_ADJ          2   // pot offset law: same math, delta = pot - mean
-#define CS_GOP_ABS          3   // one value for every member
-#define CS_GOP_MOM_ENGAGE   4   // momentary held: abs_value out, base[] captured
-#define CS_GOP_MOM_RESTORE  5   // momentary released: base[] back out
+#define CS_MOP_IDLE         0
+#define CS_MOP_REL          1   // step session: target = base + delta
+#define CS_MOP_ADJ          2   // pot offset law: same math, delta = pot - mean
+#define CS_MOP_ABS          3   // one value for every member
+#define CS_MOP_MOM_ENGAGE   4   // momentary held: abs_value out, base[] captured
+#define CS_MOP_MOM_RESTORE  5   // momentary released: base[] back out
 
-#define CS_GROUP_SESSION_TICKS  500   // idle gap that ends a gesture session
+#define CS_MULTI_SESSION_TICKS  500   // idle gap that ends a gesture session
 
-static CsGroupConfig s_groups;                   // live group table
+_Static_assert(NUM_CHANNELS <= 16 && CS_MAX_BINDINGS <= 16, "targets has one bit per channel or slot");
 
 // Aux output value carry (caps v18).  A same-type re-apply of an aux slot and
 // CS.REVERT stash the live on/off flag and level here so the pin never
@@ -316,30 +312,28 @@ static CsGroupConfig s_groups;                   // live group table
 typedef struct { uint8_t type; uint8_t on; uint16_t level; } CsAuxCarry;
 static CsAuxCarry s_aux_carry[CS_MAX_BINDINGS];
 static CsMacroConfig s_macros;                   // live macro table
-static uint8_t       s_group_status[CS_MAX_GROUPS];
 static uint8_t       s_macro_status[CS_MAX_MACROS];
-static CsGroupOp     s_gop[CS_MAX_BINDINGS];
+static CsMultiOp     s_mop[CS_MAX_BINDINGS];
 
 // Macro sequencer: one macro at a time; a new fire cancels the old one at
 // its current step boundary.
-// Grouped IR ops share a 2-deep context pool: a receiver delivers one key
-// at a time, so per-command contexts would buy nothing; two covers a held
-// grouped momentary plus one interleaved grouped press.  Pool exhaustion
-// drops the new press.
+// Multi-channel IR ops share a 2-deep context pool: a receiver delivers one key
+// at a time, so two covers a held momentary plus one interleaved press.  Pool
+// exhaustion drops the new press.
 typedef struct {
     bool      used;
     uint8_t   sub;
-    CsGroupOp gop;
-} CsIrGop;
-#define CS_IR_GOP_POOL  2
-static CsIrGop s_ir_gop[CS_IR_GOP_POOL];
+    CsMultiOp mop;
+} CsIrMop;
+#define CS_IR_MOP_POOL  2
+static CsIrMop s_ir_mop[CS_IR_MOP_POOL];
 
 static uint8_t   s_macro_run = 0xFF;             // running macro (0xFF idle)
 static uint8_t   s_macro_step = 0;
 static uint32_t  s_macro_delay = 0;              // ticks left before the step runs
 static bool      s_macro_fired = false;          // step dispatched, draining BUSY
 static CsOpState s_macro_op;                     // single-target step dispatches
-static CsGroupOp s_macro_gop;                    // grouped step dispatches
+static CsMultiOp s_macro_mop;                    // multi-channel step dispatches
 // Snapshot of the step taken at fire time.  BUSY retries dispatch from this,
 // never the live table, so a host editing the draining step cannot retarget
 // an in-flight value.
@@ -447,14 +441,14 @@ static bool cs_shadow_confirmed(const CsNounDesc *nd, float live,
 static void cs_queue_op(const CsBinding *b, CsOpState *op, float value) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     // Overlay hook: a control adjusted this item (retries do not re-note).
-    cs_display_note_adjust(b->noun, b->target, b->index, false);
+    cs_display_note_adjust(b->noun, b->targets, b->index);
     if (nd->dflags & CS_NDF_DEFERRED) {
         op->shadow_active = true;
         op->shadow = value;
         op->shadow_q = cs_quantize(nd, value);
         op->shadow_age = 0;
     }
-    if (cs_noun_dispatch(b->noun, b->target, b->index, value)) {
+    if (cs_noun_dispatch(b->noun, cs_first_target(b->targets), b->index, value)) {
         op->pending = false;
     } else {
         op->pending = true;
@@ -469,12 +463,12 @@ static void cs_queue_op(const CsBinding *b, CsOpState *op, float value) {
 static float cs_base_value(const CsBinding *b, const CsOpState *op) {
     if (op->pending) return op->value;
     if (op->shadow_active) return op->shadow;
-    return cs_noun_get(b->noun, b->target, b->index);
+    return cs_noun_get(b->noun, cs_first_target(b->targets), b->index);
 }
 
 // ---------------------------------------------------------------------------
-// Group fan-out engine.  A grouped op resolves every member's absolute
-// target up front, then dispatches member by member; BUSY members stay in
+// Multi-channel fan-out engine.  An op resolves every channel's absolute
+// value up front, then dispatches member by member; BUSY members stay in
 // pend_mask and retry each tick.  Sessions replace the single-target shadow:
 // bases are captured once per gesture, so detents never coalesce against a
 // stale live value of a deferred-apply noun.  See the feature spec, s4.
@@ -483,71 +477,39 @@ static float cs_base_value(const CsBinding *b, const CsOpState *op) {
 // Defined in the Actions section below; the anchor rule needs it here.
 static int cs_enum_step(const CsBinding *b, const CsOpState *op, int dir);
 
-static bool cs_binding_grouped(const CsBinding *b) {
-    return (b->flags & CS_FLAG_GROUP) != 0;
-}
-
-// The one place a group's DSP-channel mask becomes a noun's targets: input
-// nouns take the input bits, output nouns the output bits re-based to 0, and
-// band nouns drop members without the band.  Every grouped path goes here.
-uint32_t cs_group_resolve(uint8_t noun, uint8_t index, uint8_t grp) {
-    if (noun >= CS_NOUN_COUNT || grp >= CS_MAX_GROUPS) return 0;
-    if (s_group_status[grp] != PIN_CONFIG_SUCCESS) return 0;
-    const CsNounDesc *nd = &cs_noun_table[noun];
-    uint32_t m = s_groups.groups[grp].member_mask;
-    switch (nd->target_kind) {
-        case CS_TARGET_INPUT_CH:  m &= (1u << NUM_INPUT_CHANNELS) - 1u; break;
-        case CS_TARGET_OUTPUT_CH: m >>= NUM_INPUT_CHANNELS;             break;
-        case CS_TARGET_DSP_CH:
-        case CS_TARGET_DSP_BAND:  break;
-        default: return 0;   // untargeted and aux nouns are never grouped
-    }
-    if (nd->target_count < 32) m &= (1u << nd->target_count) - 1u;
-    for (uint32_t r = m; r; r &= r - 1) {
-        uint8_t ch = (uint8_t)__builtin_ctz(r);
-        if (cs_noun_validate_target_ch(noun, ch, index) != PIN_CONFIG_SUCCESS)
-            m &= ~(1u << ch);
-    }
-    return m;
-}
-
-static uint32_t cs_group_members(const CsBinding *b) {
-    return cs_group_resolve(b->noun, b->index, b->target);
-}
-
-static uint8_t cs_mask_lowest(uint32_t m) {
-    return (uint8_t)__builtin_ctz(m);
+static bool cs_binding_multi(const CsBinding *b) {
+    return cs_targets_multi(b->targets);
 }
 
 // Capture the session bases (log units in log2 domain so delta is octaves).
-static void cs_gop_capture(const CsBinding *b, CsGroupOp *gop, uint32_t members) {
+static void cs_mop_capture(const CsBinding *b, CsMultiOp *mop, uint32_t members) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     bool logu = cs_unit_is_log(nd->unit);
-    gop->member_mask = members;
+    mop->member_mask = members;
     for (uint32_t m = members; m; m &= m - 1) {
-        uint8_t ch = cs_mask_lowest(m);
+        uint8_t ch = (uint8_t)__builtin_ctz(m);
         float v = cs_noun_get(b->noun, ch, b->index);
         if (logu) v = (v > 0.0f) ? log2f(v) : 0.0f;
-        gop->base[ch] = v;
+        mop->base[ch] = v;
     }
 }
 
 // Member target for the current op, clamped to the noun's range.
-static float cs_gop_target(const CsBinding *b, const CsGroupOp *gop, uint8_t ch) {
+static float cs_mop_target(const CsBinding *b, const CsMultiOp *mop, uint8_t ch) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
-    switch (gop->mode) {
-        case CS_GOP_REL:
-        case CS_GOP_ADJ: {
-            float v = gop->base[ch] + gop->delta;
+    switch (mop->mode) {
+        case CS_MOP_REL:
+        case CS_MOP_ADJ: {
+            float v = mop->base[ch] + mop->delta;
             if (cs_unit_is_log(nd->unit)) v = exp2f(v);
             float lo = cs_decode(nd->unit, nd->min_q);
             float hi = cs_decode(nd->unit, nd->max_q);
             return cs_clampf(v, lo, hi);
         }
-        case CS_GOP_MOM_RESTORE:
-            return gop->base[ch];
+        case CS_MOP_MOM_RESTORE:
+            return mop->base[ch];
         default:  // ABS / MOM_ENGAGE
-            return gop->abs_value;
+            return mop->abs_value;
     }
 }
 
@@ -555,128 +517,121 @@ static float cs_gop_target(const CsBinding *b, const CsGroupOp *gop, uint8_t ch)
 // finished momentary restore idles here; REL/ADJ/ABS stay up as the live
 // gesture session (the tick ages them out) so rapid events on deferred
 // nouns fold against the session instead of a stale live read.
-static void cs_gop_pump(const CsBinding *b, CsGroupOp *gop) {
-    for (uint32_t m = gop->pend_mask; m; m &= m - 1) {
-        uint8_t ch = cs_mask_lowest(m);
-        if (cs_noun_dispatch(b->noun, ch, b->index, cs_gop_target(b, gop, ch)))
-            gop->pend_mask &= ~(1u << ch);
+static void cs_mop_pump(const CsBinding *b, CsMultiOp *mop) {
+    for (uint32_t m = mop->pend_mask; m; m &= m - 1) {
+        uint8_t ch = (uint8_t)__builtin_ctz(m);
+        if (cs_noun_dispatch(b->noun, ch, b->index, cs_mop_target(b, mop, ch)))
+            mop->pend_mask &= ~(1u << ch);
     }
-    if (gop->pend_mask == 0 && gop->mode == CS_GOP_MOM_RESTORE)
-        gop->mode = CS_GOP_IDLE;
+    if (mop->pend_mask == 0 && mop->mode == CS_MOP_MOM_RESTORE)
+        mop->mode = CS_MOP_IDLE;
 }
 
-// One value to every member (SET / FOLLOW / anchor results / pot LINK_ABS).
-static void cs_group_abs(const CsBinding *b, CsGroupOp *gop, float value) {
-    uint32_t members = cs_group_members(b);
-    if (!members) return;
-    cs_display_note_adjust(b->noun, b->target, b->index, true);
-    gop->mode = CS_GOP_ABS;
-    gop->member_mask = members;
-    gop->abs_value = value;
-    gop->pend_mask = members;
-    gop->age = 0;
-    cs_gop_pump(b, gop);
+// One value to every member (SET / FOLLOW / anchor results / pot MATCH_ABS).
+static void cs_multi_abs(const CsBinding *b, CsMultiOp *mop, float value) {
+    const uint32_t members = b->targets;
+    cs_display_note_adjust(b->noun, b->targets, b->index);
+    mop->mode = CS_MOP_ABS;
+    mop->member_mask = members;
+    mop->abs_value = value;
+    mop->pend_mask = members;
+    mop->age = 0;
+    cs_mop_pump(b, mop);
 }
 
 // Relative step, offset-preserving: each member walks from its own value
 // captured at session start.  Re-queues every member on each detent so a
 // BUSY straggler never applies a stale target.
-static void cs_group_step(const CsBinding *b, CsGroupOp *gop, int dir, int steps) {
+static void cs_multi_step(const CsBinding *b, CsMultiOp *mop, int dir, int steps) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     if (nd->kind == CS_KIND_CONTINUOUS) {
-        uint32_t members = cs_group_members(b);
-        if (!members) return;
-        cs_display_note_adjust(b->noun, b->target, b->index, true);
-        if (gop->mode != CS_GOP_REL || gop->age >= CS_GROUP_SESSION_TICKS ||
-            gop->member_mask != members) {
-            gop->mode = CS_GOP_REL;
-            gop->delta = 0.0f;
-            cs_gop_capture(b, gop, members);
+        const uint32_t members = b->targets;
+        cs_display_note_adjust(b->noun, b->targets, b->index);
+        if (mop->mode != CS_MOP_REL || mop->age >= CS_MULTI_SESSION_TICKS ||
+            mop->member_mask != members) {
+            mop->mode = CS_MOP_REL;
+            mop->delta = 0.0f;
+            cs_mop_capture(b, mop, members);
         }
-        gop->delta += (float)(dir * steps) * cs_step_size(b, nd->unit);
-        gop->age = 0;
-        gop->pend_mask = members;
-        cs_gop_pump(b, gop);
+        mop->delta += (float)(dir * steps) * cs_step_size(b, nd->unit);
+        mop->age = 0;
+        mop->pend_mask = members;
+        cs_mop_pump(b, mop);
     } else {
         // Anchor rule: compute the step against the lowest member, then
-        // drive the whole group to the anchor's new value so a mixed group
+        // drive every channel to the anchor's new value so a mixed set
         // becomes coherent on the first event.  A live ABS session stands
         // in for the anchor's value the way the single-target shadow does,
         // so detents on a deferred noun are not coalesced away.
-        uint32_t members = cs_group_members(b);
-        if (!members) return;
+        const uint32_t members = b->targets;
         CsBinding av = *b;
-        av.flags &= (uint8_t)~CS_FLAG_GROUP;
-        av.target = cs_mask_lowest(members);
+        av.targets = (uint16_t)(members & (0u - members));   // lowest bit only
         CsOpState tmp;
         memset(&tmp, 0, sizeof(tmp));
-        if (gop->mode == CS_GOP_ABS && gop->member_mask == members) {
+        if (mop->mode == CS_MOP_ABS && mop->member_mask == members) {
             tmp.shadow_active = true;
-            tmp.shadow = gop->abs_value;
+            tmp.shadow = mop->abs_value;
         }
         int t = cs_enum_step(&av, &tmp, dir);
-        if (t >= 0) cs_group_abs(b, gop, (float)t);
+        if (t >= 0) cs_multi_abs(b, mop, (float)t);
     }
 }
 
-// Momentary on a group: capture per-member restores at the press, drive all
+// Momentary on several channels: capture per-member restores at the press, drive all
 // members to `value`, restore each member on release.
-static void cs_group_momentary_engage(const CsBinding *b, CsGroupOp *gop) {
-    uint32_t members = cs_group_members(b);
-    if (!members) return;
-    cs_display_note_adjust(b->noun, b->target, b->index, true);
-    cs_gop_capture(b, gop, members);
-    gop->mode = CS_GOP_MOM_ENGAGE;
-    gop->abs_value = (float)b->value;
-    gop->pend_mask = members;
-    gop->age = 0;
-    cs_gop_pump(b, gop);
+static void cs_multi_momentary_engage(const CsBinding *b, CsMultiOp *mop) {
+    const uint32_t members = b->targets;
+    cs_display_note_adjust(b->noun, b->targets, b->index);
+    cs_mop_capture(b, mop, members);
+    mop->mode = CS_MOP_MOM_ENGAGE;
+    mop->abs_value = (float)b->value;
+    mop->pend_mask = members;
+    mop->age = 0;
+    cs_mop_pump(b, mop);
 }
 
-static void cs_group_momentary_release(const CsBinding *b, CsGroupOp *gop) {
-    if (gop->mode != CS_GOP_MOM_ENGAGE) return;
-    gop->mode = CS_GOP_MOM_RESTORE;
-    gop->pend_mask = gop->member_mask;
-    cs_gop_pump(b, gop);
+static void cs_multi_momentary_release(const CsBinding *b, CsMultiOp *mop) {
+    if (mop->mode != CS_MOP_MOM_ENGAGE) return;
+    mop->mode = CS_MOP_MOM_RESTORE;
+    mop->pend_mask = mop->member_mask;
+    cs_mop_pump(b, mop);
 }
 
-// Grouped button press dispatch (the grouped half of cs_button_press).
-static void cs_group_press(const CsBinding *b, CsGroupOp *gop) {
+// Multi-channel button press dispatch (the counterpart of cs_button_press).
+static void cs_multi_press(const CsBinding *b, CsMultiOp *mop) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     switch (b->action) {
-        case CS_ACT_INC: cs_group_step(b, gop, +1, 1); break;
-        case CS_ACT_DEC: cs_group_step(b, gop, -1, 1); break;
+        case CS_ACT_INC: cs_multi_step(b, mop, +1, 1); break;
+        case CS_ACT_DEC: cs_multi_step(b, mop, -1, 1); break;
         case CS_ACT_TOGGLE: {
-            uint32_t members = cs_group_members(b);
-            if (!members) return;
+            const uint32_t members = b->targets;
             // The live ABS session is the anchor's effective value (shadow
             // rule); without it a double-tap on a deferred bool re-reads the
             // stale live value and the second press is lost.
-            float anchor = (gop->mode == CS_GOP_ABS && gop->member_mask == members)
-                         ? gop->abs_value
-                         : cs_noun_get(b->noun, cs_mask_lowest(members), b->index);
-            cs_group_abs(b, gop, anchor >= 0.5f ? 0.0f : 1.0f);
+            float anchor = (mop->mode == CS_MOP_ABS && mop->member_mask == members)
+                         ? mop->abs_value
+                         : cs_noun_get(b->noun, (uint8_t)__builtin_ctz(members), b->index);
+            cs_multi_abs(b, mop, anchor >= 0.5f ? 0.0f : 1.0f);
             break;
         }
         case CS_ACT_SET: {
             float v = (nd->kind == CS_KIND_CONTINUOUS)
                     ? cs_decode(nd->unit, b->value) : (float)b->value;
-            cs_group_abs(b, gop, v);
+            cs_multi_abs(b, mop, v);
             break;
         }
-        default: break;   // TRIGGER is never grouped (validation)
+        default: break;   // TRIGGER nouns are untargeted
     }
 }
 
 // Combined indicator condition over the members: ANY by default, ALL with
-// CS_FLAG_GROUP_ALL.  An empty/invalid group reads as condition off.
-static uint8_t cs_group_ind_cond(const CsBinding *b, bool above) {
+// CS_FLAG_REQUIRE_ALL.
+static uint8_t cs_multi_ind_cond(const CsBinding *b, bool above) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
-    uint32_t members = cs_group_members(b);
-    if (!members) return 0;
-    bool all = (b->flags & CS_FLAG_GROUP_ALL) != 0;
+    const uint32_t members = b->targets;
+    bool all = (b->flags & CS_FLAG_REQUIRE_ALL) != 0;
     for (uint32_t m = members; m; m &= m - 1) {
-        uint8_t ch = cs_mask_lowest(m);
+        uint8_t ch = (uint8_t)__builtin_ctz(m);
         float v = cs_noun_get(b->noun, ch, b->index);
         uint8_t c = above ? (v >= cs_decode(nd->unit, b->value) ? 1 : 0)
                           : ((int)v == (int)b->value ? 1 : 0);
@@ -686,46 +641,44 @@ static uint8_t cs_group_ind_cond(const CsBinding *b, bool above) {
     return all ? 1 : 0;
 }
 
-// Pot ADJUST on a group.  LINK_ABS drives every member to the pot value;
-// the default offset law moves the group mean to the pot value while each
+// Pot ADJUST on several channels.  MATCH_ABS drives every member to the pot
+// value; the default offset law moves their mean to the pot value while each
 // member keeps its offset from the mean captured at the session start
 // (log units work in log2 domain so offsets are ratios).
-static void cs_group_adjust(const CsBinding *b, CsGroupOp *gop, float value) {
-    if (b->flags & CS_FLAG_LINK_ABS) {
-        cs_group_abs(b, gop, value);
+static void cs_multi_adjust(const CsBinding *b, CsMultiOp *mop, float value) {
+    if (b->flags & CS_FLAG_MATCH_ABS) {
+        cs_multi_abs(b, mop, value);
         return;
     }
     const CsNounDesc *nd = &cs_noun_table[b->noun];
-    uint32_t members = cs_group_members(b);
-    if (!members) return;
-    cs_display_note_adjust(b->noun, b->target, b->index, true);
-    if (gop->mode != CS_GOP_ADJ || gop->age >= CS_GROUP_SESSION_TICKS ||
-        gop->member_mask != members) {
-        gop->mode = CS_GOP_ADJ;
-        cs_gop_capture(b, gop, members);
+    const uint32_t members = b->targets;
+    cs_display_note_adjust(b->noun, b->targets, b->index);
+    if (mop->mode != CS_MOP_ADJ || mop->age >= CS_MULTI_SESSION_TICKS ||
+        mop->member_mask != members) {
+        mop->mode = CS_MOP_ADJ;
+        cs_mop_capture(b, mop, members);
         float sum = 0.0f;
         int n = 0;
         for (uint32_t m = members; m; m &= m - 1) {
-            sum += gop->base[cs_mask_lowest(m)];
+            sum += mop->base[(uint8_t)__builtin_ctz(m)];
             n++;
         }
-        gop->abs_value = sum / (float)n;   // capture mean
+        mop->abs_value = sum / (float)n;   // capture mean
     }
     float v = cs_unit_is_log(nd->unit) ? ((value > 0.0f) ? log2f(value) : 0.0f)
                                        : value;
-    gop->delta = v - gop->abs_value;
-    gop->age = 0;
-    gop->pend_mask = members;
-    cs_gop_pump(b, gop);
+    mop->delta = v - mop->abs_value;
+    mop->age = 0;
+    mop->pend_mask = members;
+    cs_mop_pump(b, mop);
 }
 
-// IND_LEVEL over a group follows the loudest member.
-static float cs_group_ind_level(const CsBinding *b) {
-    uint32_t members = cs_group_members(b);
-    if (!members) return -INFINITY;
+// IND_LEVEL over several channels follows the loudest member.
+static float cs_multi_ind_level(const CsBinding *b) {
+    const uint32_t members = b->targets;
     float best = -INFINITY;
     for (uint32_t m = members; m; m &= m - 1) {
-        float v = cs_noun_get(b->noun, cs_mask_lowest(m), b->index);
+        float v = cs_noun_get(b->noun, (uint8_t)__builtin_ctz(m), b->index);
         if (v > best) best = v;
     }
     return best;
@@ -737,10 +690,9 @@ static float cs_group_ind_level(const CsBinding *b) {
 // resolved item is unchanged (keyed reset, like the macro sequencer).
 // ---------------------------------------------------------------------------
 
-// Forward decls from the Actions and validation sections.
+// Forward decls from the Actions section.
 static void cs_apply_step(const CsBinding *b, CsOpState *op, int dir, int steps);
 static void cs_button_press(const CsBinding *b, CsOpState *op);
-static uint8_t cs_validate_group_ref(const CsBinding *b);
 
 // Navigate to the next/previous active page (always wraps).  From the
 // "no page shown" state the first step lands on the edge page, not past it.
@@ -758,7 +710,7 @@ static void cs_display_page_nav(int dir) {
 }
 
 // dir/steps for STEP/INC/DEC; action CS_ACT_TOGGLE for a toggle press.
-static void cs_pagevalue_apply(const CsBinding *pv, CsOpState *op, CsGroupOp *gop,
+static void cs_pagevalue_apply(const CsBinding *pv, CsOpState *op, CsMultiOp *mop,
                                uint32_t *key, int dir, int steps, uint8_t action) {
     CsDisplayPage pg;
     if (!cs_display_resolve_current(&pg)) return;
@@ -773,27 +725,27 @@ static void cs_pagevalue_apply(const CsBinding *pv, CsOpState *op, CsGroupOp *go
     const uint16_t writers = CS_ACT_BIT(CS_ACT_STEP) | CS_ACT_BIT(CS_ACT_INC) |
         CS_ACT_BIT(CS_ACT_DEC) | CS_ACT_BIT(CS_ACT_SET) | CS_ACT_BIT(CS_ACT_TOGGLE);
     if ((nd->actions & writers) == 0) return;   // read-only page: no-op
+    // A migrated page may be stored without channels; it shows "--" and edits nothing.
+    if (cs_noun_validate_targets(pg.noun, pg.targets, pg.index) != PIN_CONFIG_SUCCESS) return;
 
     CsBinding v;
     memset(&v, 0, sizeof(v));
     v.type   = CS_TYPE_ENCODER;   // ignored by the op helpers
-    v.noun   = pg.noun;
-    v.target = pg.target;
-    v.index  = pg.index;
-    v.flags  = (uint8_t)(((pg.flags & CS_DPAGE_GROUP) ? CS_FLAG_GROUP : 0) |
-                         (pv->flags & CS_FLAG_WRAP));
+    v.noun    = pg.noun;
+    v.targets = pg.targets;
+    v.index   = pg.index;
+    v.flags   = pv->flags & CS_FLAG_WRAP;
 
-    uint32_t k = ((uint32_t)pg.noun << 16) | ((uint32_t)pg.target << 8) |
-                 pg.index | ((pg.flags & CS_DPAGE_GROUP) ? 0x01000000u : 0);
+    uint32_t k = ((uint32_t)pg.noun << 24) | ((uint32_t)pg.targets << 8) | pg.index;
     if (*key != k) {
         memset(op, 0, sizeof(*op));
-        memset(gop, 0, sizeof(*gop));
+        memset(mop, 0, sizeof(*mop));
         *key = k;
     }
     if (action == CS_ACT_TOGGLE) {
         if (nd->kind != CS_KIND_BOOL) return;
         v.action = CS_ACT_TOGGLE;
-        if (cs_binding_grouped(&v)) cs_group_press(&v, gop);
+        if (cs_binding_multi(&v)) cs_multi_press(&v, mop);
         else                        cs_button_press(&v, op);
         return;
     }
@@ -801,18 +753,12 @@ static void cs_pagevalue_apply(const CsBinding *pv, CsOpState *op, CsGroupOp *go
         // Detents on a bool page: up = on, down = off.
         v.action = CS_ACT_SET;
         v.value = (dir > 0) ? 1 : 0;
-        if (cs_binding_grouped(&v)) cs_group_press(&v, gop);
+        if (cs_binding_multi(&v)) cs_multi_press(&v, mop);
         else                        cs_button_press(&v, op);
         return;
     }
-    if (cs_binding_grouped(&v)) cs_group_step(&v, gop, dir, steps);
+    if (cs_binding_multi(&v)) cs_multi_step(&v, mop, dir, steps);
     else                        cs_apply_step(&v, op, dir, steps);
-}
-
-// Exported wrapper for the display module's page validation (the group
-// table and statuses are engine-owned statics).
-uint8_t cs_validate_grouped_target(const CsBinding *b) {
-    return cs_validate_group_ref(b);
 }
 
 // Retry/pump view for a PAGE_VALUE op: the parked work belongs to the
@@ -823,11 +769,10 @@ static CsBinding cs_pv_effective(const CsBinding *b, uint32_t key) {
     CsBinding v;
     memset(&v, 0, sizeof(v));
     v.type   = CS_TYPE_ENCODER;
-    v.noun   = (uint8_t)(key >> 16);
-    v.target = (uint8_t)(key >> 8);
-    v.index  = (uint8_t)key;
-    v.flags  = (uint8_t)(((key & 0x01000000u) ? CS_FLAG_GROUP : 0) |
-                         (b->flags & CS_FLAG_WRAP));
+    v.noun    = (uint8_t)(key >> 24);
+    v.targets = (uint16_t)(key >> 8);
+    v.index   = (uint8_t)key;
+    v.flags   = b->flags & CS_FLAG_WRAP;
     return v;
 }
 
@@ -1003,11 +948,11 @@ static void cs_group_fire(const CsBtnGroup *g, uint8_t event, bool is_repeat) {
         if (b->noun == CS_NOUN_PAGE_VALUE) {
             int dir = (b->action == CS_ACT_DEC) ? -1
                     : (b->action == CS_ACT_INC) ? +1 : 0;
-            cs_pagevalue_apply(b, &s_rt[s].op, &s_gop[s], &s_rt[s].pv_key,
+            cs_pagevalue_apply(b, &s_rt[s].op, &s_mop[s], &s_rt[s].pv_key,
                                dir, 1, b->action == CS_ACT_TOGGLE
                                        ? CS_ACT_TOGGLE : CS_ACT_STEP);
-        } else if (cs_binding_grouped(b)) {
-            cs_group_press(b, &s_gop[s]);
+        } else if (cs_binding_multi(b)) {
+            cs_multi_press(b, &s_mop[s]);
         } else {
             cs_button_press(b, &s_rt[s].op);
         }
@@ -1020,9 +965,9 @@ static void cs_group_momentary(const CsBtnGroup *g, bool engage) {
         const CsBinding *b = &s_cfg.bindings[s];
         if (b->type != CS_TYPE_BUTTON || b->gpio[0] != g->pin) continue;
         if (b->action != CS_ACT_MOMENTARY) continue;
-        if (cs_binding_grouped(b)) {
-            if (engage) cs_group_momentary_engage(b, &s_gop[s]);
-            else        cs_group_momentary_release(b, &s_gop[s]);
+        if (cs_binding_multi(b)) {
+            if (engage) cs_multi_momentary_engage(b, &s_mop[s]);
+            else        cs_multi_momentary_release(b, &s_mop[s]);
         } else {
             if (engage) cs_momentary_engage(b, &s_rt[s].op);
             else        cs_momentary_release(b, &s_rt[s].op);
@@ -1140,7 +1085,7 @@ static void cs_tick_switch(uint8_t slot) {
     rt->sw_stable = rt->sw_candidate;
     // A switch is authoritative, including at claim/boot (matches the
     // pot's immediate-takeover semantics).
-    if (cs_binding_grouped(b)) cs_group_abs(b, &s_gop[slot], (float)rt->sw_stable);
+    if (cs_binding_multi(b)) cs_multi_abs(b, &s_mop[slot], (float)rt->sw_stable);
     else                       cs_queue_op(b, &rt->op, (float)rt->sw_stable);
 }
 
@@ -1169,9 +1114,9 @@ static void cs_tick_encoder(uint8_t slot) {
     }
     rt->enc_gap = 0;
     if (b->noun == CS_NOUN_PAGE_VALUE)
-        cs_pagevalue_apply(b, &rt->op, &s_gop[slot], &rt->pv_key,
+        cs_pagevalue_apply(b, &rt->op, &s_mop[slot], &rt->pv_key,
                            dir, steps, CS_ACT_STEP);
-    else if (cs_binding_grouped(b)) cs_group_step(b, &s_gop[slot], dir, steps);
+    else if (cs_binding_multi(b)) cs_multi_step(b, &s_mop[slot], dir, steps);
     else                            cs_apply_step(b, &rt->op, dir, steps);
 }
 
@@ -1202,13 +1147,13 @@ static void cs_tick_pot(uint8_t slot) {
 
     if (rt->pot_settle) {
         // Immediate-takeover boot sync: once the EMA settles, the knob's
-        // physical position becomes the value (the group mean for a grouped
+        // physical position becomes the value (the mean of a multi-channel
         // pot under the offset law).
         if (--rt->pot_settle == 0) {
             rt->pot_sent_q = cs_pot_map(b, nd, rt->pot_filt);
             rt->pot_sent_raw = rt->pot_filt;
             float v = cs_unquantize(nd, rt->pot_sent_q);
-            if (cs_binding_grouped(b)) cs_group_adjust(b, &s_gop[slot], v);
+            if (cs_binding_multi(b)) cs_multi_adjust(b, &s_mop[slot], v);
             else                       cs_queue_op(b, &rt->op, v);
         }
         return;
@@ -1222,7 +1167,7 @@ static void cs_tick_pot(uint8_t slot) {
         rt->pot_sent_q = q;
         rt->pot_sent_raw = rt->pot_filt;
         float v = cs_unquantize(nd, q);
-        if (cs_binding_grouped(b)) cs_group_adjust(b, &s_gop[slot], v);
+        if (cs_binding_multi(b)) cs_multi_adjust(b, &s_mop[slot], v);
         else                       cs_queue_op(b, &rt->op, v);
     }
 }
@@ -1250,10 +1195,10 @@ static void cs_tick_led(uint8_t slot) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     CsRuntime *rt = &s_rt[slot];
     uint8_t raw;
-    if (cs_binding_grouped(b)) {
-        raw = cs_group_ind_cond(b, b->action == CS_ACT_IND_ABOVE);
+    if (cs_binding_multi(b)) {
+        raw = cs_multi_ind_cond(b, b->action == CS_ACT_IND_ABOVE);
     } else {
-        float v = cs_noun_get(b->noun, b->target, b->index);
+        float v = cs_noun_get(b->noun, cs_first_target(b->targets), b->index);
         if (b->action == CS_ACT_IND_ABOVE)
             raw = (v >= cs_decode(nd->unit, b->value)) ? 1 : 0;
         else
@@ -1269,11 +1214,11 @@ static void cs_tick_led_pwm(uint8_t slot) {
     const CsBinding *b = &s_cfg.bindings[slot];
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     CsRuntime *rt = &s_rt[slot];
-    bool grouped = cs_binding_grouped(b);
+    bool multi = cs_binding_multi(b);
     uint16_t level;
     if (b->action == CS_ACT_IND_LEVEL) {
-        float v = grouped ? cs_group_ind_level(b)
-                          : cs_noun_get(b->noun, b->target, b->index);
+        float v = multi ? cs_multi_ind_level(b)
+                        : cs_noun_get(b->noun, cs_first_target(b->targets), b->index);
         float lo, hi;
         cs_span(b, nd, &lo, &hi);
         float norm = cs_unit_is_log(nd->unit)
@@ -1287,10 +1232,10 @@ static void cs_tick_led_pwm(uint8_t slot) {
         level = (uint16_t)(norm * norm * (float)CS_PWM_WRAP);
     } else {
         uint8_t raw;
-        if (grouped) {
-            raw = cs_group_ind_cond(b, b->action == CS_ACT_IND_ABOVE);
+        if (multi) {
+            raw = cs_multi_ind_cond(b, b->action == CS_ACT_IND_ABOVE);
         } else {
-            float v = cs_noun_get(b->noun, b->target, b->index);
+            float v = cs_noun_get(b->noun, cs_first_target(b->targets), b->index);
             raw = (b->action == CS_ACT_IND_ABOVE)
                 ? (v >= cs_decode(nd->unit, b->value) ? 1 : 0)
                 : ((int)v == (int)b->value ? 1 : 0);
@@ -1469,7 +1414,7 @@ static void cs_release_pins(uint8_t slot, const CsBinding *b) {
         for (uint8_t sub = 0; sub < CS_MAX_IR_COMMANDS; sub++)
             cs_ir_release_momentary(sub);
         memset(s_ir_op, 0, sizeof(s_ir_op));
-        memset(s_ir_gop, 0, sizeof(s_ir_gop));
+        memset(s_ir_mop, 0, sizeof(s_ir_mop));
         // Detach aborts a learn in progress; tell the waiting host now,
         // since the tick no longer runs IR work without a component.
         if (cs_ir_learn_take_change())
@@ -1541,7 +1486,7 @@ static void cs_seed_runtime(uint8_t slot) {
             s_ir_slot = slot;
             s_ir_hold = false;
             memset(s_ir_op, 0, sizeof(s_ir_op));
-            memset(s_ir_gop, 0, sizeof(s_ir_gop));
+            memset(s_ir_mop, 0, sizeof(s_ir_mop));
             break;
         default:   // buttons keep their state in the pin group
             break;
@@ -1555,31 +1500,17 @@ static void cs_recount_active(void) {
         if (s_rt[i].active) { s_any_active = true; break; }
 }
 
-// Grouped-binding reference check: valid when at least one member applies
-// (cs_group_resolve); the others are skipped at run time.  A non-band noun
-// still needs index 0, as a single target does.
-static uint8_t cs_validate_group_ref(const CsBinding *b) {
-    const CsNounDesc *nd = &cs_noun_table[b->noun];
-    if (nd->target_kind != CS_TARGET_DSP_BAND && b->index != 0)
-        return CS_STATUS_INVALID_TARGET;
-    return cs_group_resolve(b->noun, b->index, b->target) ? PIN_CONFIG_SUCCESS
-                                                          : CS_STATUS_INVALID_GROUP;
-}
-
-// Group-flag context rules shared by bindings and macro steps: modifiers
-// need GROUP, LINK_ABS is only meaningful on a grouped pot, GROUP_ALL only
-// on a grouped boolean indicator condition.
-static uint8_t cs_validate_group_flags(uint8_t flags, uint8_t action,
+// Flag rules that depend on the channel count: both modifiers need two or more
+// channels, MATCH_ABS a continuous ADJUST and REQUIRE_ALL an indicator condition.
+static uint8_t cs_validate_multi_flags(uint8_t flags, uint8_t action, uint16_t targets,
                                        const CsNounDesc *nd) {
-    if (!(flags & CS_FLAG_GROUP)) {
-        if (flags & (CS_FLAG_LINK_ABS | CS_FLAG_GROUP_ALL))
-            return CS_STATUS_INVALID_VALUE;
-        return PIN_CONFIG_SUCCESS;
-    }
-    if ((flags & CS_FLAG_LINK_ABS) &&
+    if (flags & (uint8_t)~CS_FLAG_MASK) return CS_STATUS_INVALID_VALUE;
+    if ((flags & (CS_FLAG_MATCH_ABS | CS_FLAG_REQUIRE_ALL)) && !cs_targets_multi(targets))
+        return CS_STATUS_INVALID_VALUE;
+    if ((flags & CS_FLAG_MATCH_ABS) &&
         (action != CS_ACT_ADJUST || nd->kind != CS_KIND_CONTINUOUS))
         return CS_STATUS_INVALID_VALUE;
-    if ((flags & CS_FLAG_GROUP_ALL) &&
+    if ((flags & CS_FLAG_REQUIRE_ALL) &&
         action != CS_ACT_IND_EQUALS && action != CS_ACT_IND_ABOVE)
         return CS_STATUS_INVALID_VALUE;
     return PIN_CONFIG_SUCCESS;
@@ -1696,7 +1627,7 @@ static uint8_t cs_pin_status(uint8_t type, uint8_t role, uint8_t pin, uint8_t sl
 // the only payload; nouns/actions belong to the commands.
 static uint8_t cs_validate_ir_container(const CsBinding *b, uint8_t slot) {
     if (b->noun != 0 || b->action != 0 || b->event != 0 ||
-        b->target != 0 || b->index != 0 ||
+        b->targets != 0 || b->index != 0 ||
         b->value != 0 || b->step != 0 ||
         b->range_min != 0 || b->range_max != 0)
         return CS_STATUS_INVALID_VALUE;
@@ -1716,7 +1647,7 @@ static uint8_t cs_validate_ir_container(const CsBinding *b, uint8_t slot) {
 // instance must not carry the I2C target control interface.
 static uint8_t cs_validate_display_container(const CsBinding *b, uint8_t slot) {
     if (b->noun != 0 || b->action != 0 || b->event != 0 ||
-        b->target != 0 || b->step != 0 ||
+        b->targets != 0 || b->step != 0 ||
         b->range_min != 0 || b->range_max != 0 || b->flags != 0)
         return CS_STATUS_INVALID_VALUE;
     if (b->index == CS_DISP_MODEL_NONE || b->index >= CS_DISP_MODEL_COUNT)
@@ -1743,7 +1674,7 @@ static uint8_t cs_validate_display_container(const CsBinding *b, uint8_t slot) {
 // and extras are the only payload; controls address the slot by noun.
 static uint8_t cs_validate_aux_container(const CsBinding *b) {
     if (b->noun != 0 || b->action != 0 || b->event != 0 ||
-        b->target != 0 || b->index != 0 ||
+        b->targets != 0 || b->index != 0 ||
         b->step != 0 || b->range_min != 0 || b->range_max != 0)
         return CS_STATUS_INVALID_VALUE;
     if (b->flags & (uint8_t)~CS_FLAG_INVERT) return CS_STATUS_INVALID_VALUE;
@@ -1765,10 +1696,9 @@ static uint8_t cs_validate(const CsBinding *b, uint8_t slot) {
     if (b->noun >= CS_NOUN_COUNT) return CS_STATUS_INVALID_NOUN;
     if (b->action >= CS_ACT_COUNT) return CS_STATUS_INVALID_ACTION;
 
-    uint8_t gst = cs_validate_group_flags(b->flags, b->action,
+    uint8_t fst = cs_validate_multi_flags(b->flags, b->action, b->targets,
                                           &cs_noun_table[b->noun]);
-    if (gst != PIN_CONFIG_SUCCESS) return gst;
-    if (b->reserved2 != 0) return CS_STATUS_INVALID_VALUE;
+    if (fst != PIN_CONFIG_SUCCESS) return fst;
     // The extras byte belongs to the aux containers; every other type
     // writes 0, so a pre-v18 config stays valid unchanged.
     if (b->extras != 0 && !cs_type_is_aux(b->type)) return CS_STATUS_INVALID_VALUE;
@@ -1824,12 +1754,11 @@ static uint8_t cs_validate(const CsBinding *b, uint8_t slot) {
         if ((b->flags & CS_FLAG_ACCEL) && b->type != CS_TYPE_ENCODER)
             return CS_STATUS_INVALID_VALUE;
 
-        uint8_t tst = cs_binding_grouped(b) ? cs_validate_group_ref(b)
-                                            : cs_noun_validate_target(b);
+        uint8_t tst = cs_noun_validate_targets(b->noun, b->targets, b->index);
         if (tst != PIN_CONFIG_SUCCESS) return tst;
         // A control cannot target the slot it is about to occupy: the aux
         // it sees there is the binding this one replaces.
-        if (nd->target_kind == CS_TARGET_AUX && !cs_binding_grouped(b) && b->target == slot)
+        if (nd->target_kind == CS_TARGET_AUX && b->targets == (1u << slot))
             return CS_STATUS_INVALID_TARGET;
 
         uint8_t vst = cs_validate_values(b, nd);
@@ -1864,14 +1793,14 @@ static uint8_t cs_validate(const CsBinding *b, uint8_t slot) {
 static CsBinding cs_ir_view(const IrCommand *c) {
     CsBinding b;
     memset(&b, 0, sizeof(b));
-    b.type   = CS_TYPE_IR;    // ignored by the op helpers
-    b.noun   = c->noun;
-    b.action = c->action;
-    b.flags  = c->flags;
-    b.target = c->target;
-    b.index  = c->index;
-    b.value  = c->value;
-    b.step   = c->step;
+    b.type    = CS_TYPE_IR;    // ignored by the op helpers
+    b.noun    = c->noun;
+    b.action  = c->action;
+    b.flags   = c->flags;
+    b.targets = c->targets;
+    b.index   = c->index;
+    b.value   = c->value;
+    b.step    = c->step;
     return b;
 }
 
@@ -1887,10 +1816,8 @@ static uint8_t cs_validate_ir_cmd(const IrCommand *c) {
     if (c->action >= CS_ACT_COUNT) return CS_STATUS_INVALID_ACTION;
     if (c->protocol >= CS_IR_PROTO_COUNT) return CS_STATUS_INVALID_VALUE;
     if (c->code == 0) return CS_STATUS_INVALID_VALUE;   // 0 = never learned
-    if (c->reserved[0] != 0 || c->reserved[1] != 0) return CS_STATUS_INVALID_VALUE;
-    // GROUP accepted since caps v10; a grouped remote key composes with
-    // hold-to-repeat exactly like a grouped button.
-    if (c->flags & (uint8_t)~(CS_FLAG_WRAP | CS_FLAG_REPEAT | CS_FLAG_GROUP))
+    if (c->reserved != 0) return CS_STATUS_INVALID_VALUE;
+    if (c->flags & (uint8_t)~(CS_FLAG_WRAP | CS_FLAG_REPEAT))
         return CS_STATUS_INVALID_VALUE;
     if ((c->flags & CS_FLAG_REPEAT) &&
         c->action != CS_ACT_INC && c->action != CS_ACT_DEC)
@@ -1903,32 +1830,31 @@ static uint8_t cs_validate_ir_cmd(const IrCommand *c) {
     if (!(s_caps.types[CS_TYPE_IR].actions & bit) || !(nd->actions & bit))
         return CS_STATUS_INVALID_ACTION;
 
-    CsBinding v = cs_ir_view(c);
-    uint8_t tst = (c->flags & CS_FLAG_GROUP) ? cs_validate_group_ref(&v)
-                                             : cs_noun_validate_target(&v);
+    uint8_t tst = cs_noun_validate_targets(c->noun, c->targets, c->index);
     if (tst != PIN_CONFIG_SUCCESS) return tst;
+    CsBinding v = cs_ir_view(c);
     return cs_validate_values(&v, nd);
 }
 
-// Grouped IR context pool management.  Acquire finds the command's live
+// Multi-channel IR context pool management.  Acquire finds the command's live
 // context or claims a free one; NULL when exhausted (the press is dropped).
-static CsGroupOp *cs_ir_gop_acquire(uint8_t sub) {
-    for (int i = 0; i < CS_IR_GOP_POOL; i++)
-        if (s_ir_gop[i].used && s_ir_gop[i].sub == sub) return &s_ir_gop[i].gop;
-    for (int i = 0; i < CS_IR_GOP_POOL; i++) {
-        if (!s_ir_gop[i].used) {
-            s_ir_gop[i].used = true;
-            s_ir_gop[i].sub = sub;
-            memset(&s_ir_gop[i].gop, 0, sizeof(s_ir_gop[i].gop));
-            return &s_ir_gop[i].gop;
+static CsMultiOp *cs_ir_mop_acquire(uint8_t sub) {
+    for (int i = 0; i < CS_IR_MOP_POOL; i++)
+        if (s_ir_mop[i].used && s_ir_mop[i].sub == sub) return &s_ir_mop[i].mop;
+    for (int i = 0; i < CS_IR_MOP_POOL; i++) {
+        if (!s_ir_mop[i].used) {
+            s_ir_mop[i].used = true;
+            s_ir_mop[i].sub = sub;
+            memset(&s_ir_mop[i].mop, 0, sizeof(s_ir_mop[i].mop));
+            return &s_ir_mop[i].mop;
         }
     }
     return NULL;
 }
 
-static CsGroupOp *cs_ir_gop_find(uint8_t sub) {
-    for (int i = 0; i < CS_IR_GOP_POOL; i++)
-        if (s_ir_gop[i].used && s_ir_gop[i].sub == sub) return &s_ir_gop[i].gop;
+static CsMultiOp *cs_ir_mop_find(uint8_t sub) {
+    for (int i = 0; i < CS_IR_MOP_POOL; i++)
+        if (s_ir_mop[i].used && s_ir_mop[i].sub == sub) return &s_ir_mop[i].mop;
     return NULL;
 }
 
@@ -1937,8 +1863,8 @@ static CsGroupOp *cs_ir_gop_find(uint8_t sub) {
 // with the state; acceptable on a teardown path.
 static void cs_ir_release_momentary(uint8_t sub) {
     CsBinding v = cs_ir_view(&s_ir.cmds[sub]);
-    CsGroupOp *gop = cs_ir_gop_find(sub);
-    if (gop) cs_group_momentary_release(&v, gop);
+    CsMultiOp *mop = cs_ir_mop_find(sub);
+    if (mop) cs_multi_momentary_release(&v, mop);
     CsOpState *op = &s_ir_op[sub];
     if (!op->mom_engaged) return;
     cs_momentary_release(&v, op);
@@ -1958,12 +1884,12 @@ uint8_t control_surfaces_apply_ir_cmd(uint8_t sub, const IrCommand *c) {
         if (st != PIN_CONFIG_SUCCESS) return st;   // old command kept intact
     }
     cs_ir_release_momentary(sub);   // editing a held command restores first
-    // Drop the sub-slot's group context with its op state: a BUSY leftover
+    // Drop the sub-slot's multi-channel context with its op state: a BUSY leftover
     // would otherwise re-dispatch through the NEW command's noun.
-    for (int i = 0; i < CS_IR_GOP_POOL; i++) {
-        if (s_ir_gop[i].used && s_ir_gop[i].sub == sub) {
-            s_ir_gop[i].used = false;
-            memset(&s_ir_gop[i].gop, 0, sizeof(s_ir_gop[i].gop));
+    for (int i = 0; i < CS_IR_MOP_POOL; i++) {
+        if (s_ir_mop[i].used && s_ir_mop[i].sub == sub) {
+            s_ir_mop[i].used = false;
+            memset(&s_ir_mop[i].mop, 0, sizeof(s_ir_mop[i].mop));
         }
     }
     s_ir.cmds[sub] = *c;
@@ -1985,32 +1911,32 @@ static void cs_ir_fire(uint8_t protocol, uint32_t code, uint8_t evkind) {
                     (evkind == CS_IR_EVT_REPEAT && (c->flags & CS_FLAG_REPEAT));
         if (c->noun == CS_NOUN_PAGE_VALUE) {
             if (!fire) continue;
-            CsGroupOp *gop = cs_ir_gop_acquire(sub);
-            if (!gop) continue;
+            CsMultiOp *mop = cs_ir_mop_acquire(sub);
+            if (!mop) continue;
             int dir = (c->action == CS_ACT_DEC) ? -1
                     : (c->action == CS_ACT_INC) ? +1 : 0;
-            cs_pagevalue_apply(&v, op, gop, &s_ir_pv_key[sub], dir, 1,
+            cs_pagevalue_apply(&v, op, mop, &s_ir_pv_key[sub], dir, 1,
                                c->action == CS_ACT_TOGGLE ? CS_ACT_TOGGLE
                                                           : CS_ACT_STEP);
             continue;
         }
-        if (c->flags & CS_FLAG_GROUP) {
-            CsGroupOp *gop = (evkind == CS_IR_EVT_RELEASE)
-                           ? cs_ir_gop_find(sub) : cs_ir_gop_acquire(sub);
-            if (!gop) continue;
+        if (cs_binding_multi(&v)) {
+            CsMultiOp *mop = (evkind == CS_IR_EVT_RELEASE)
+                           ? cs_ir_mop_find(sub) : cs_ir_mop_acquire(sub);
+            if (!mop) continue;
             switch (evkind) {
                 case CS_IR_EVT_PRESS:
                     if (c->action == CS_ACT_MOMENTARY)
-                        cs_group_momentary_engage(&v, gop);
+                        cs_multi_momentary_engage(&v, mop);
                     else
-                        cs_group_press(&v, gop);
+                        cs_multi_press(&v, mop);
                     break;
                 case CS_IR_EVT_REPEAT:
-                    if (c->flags & CS_FLAG_REPEAT) cs_group_press(&v, gop);
+                    if (c->flags & CS_FLAG_REPEAT) cs_multi_press(&v, mop);
                     break;
                 case CS_IR_EVT_RELEASE:
                     if (c->action == CS_ACT_MOMENTARY)
-                        cs_group_momentary_release(&v, gop);
+                        cs_multi_momentary_release(&v, mop);
                     break;
                 default: break;
             }
@@ -2076,22 +2002,22 @@ static void cs_tick_ir(void) {
 
 // ---------------------------------------------------------------------------
 // Macros.  One sequencer; steps are button-shaped bindings executed on the
-// tick after their pre_delay, re-validated at fire time so a torn edit or a
-// since-emptied group skips the step instead of faulting.
+// tick after their pre_delay, re-validated at fire time so a torn edit skips
+// the step instead of faulting.
 // ---------------------------------------------------------------------------
 
 // A step viewed as a binding, for the shared op / validation helpers.
 static CsBinding cs_macro_step_view(const CsMacroStep *s) {
     CsBinding b;
     memset(&b, 0, sizeof(b));
-    b.type   = CS_TYPE_BUTTON;   // ignored by the op helpers
-    b.noun   = s->noun;
-    b.action = s->action;
-    b.flags  = s->flags;
-    b.target = s->target;
-    b.index  = s->index;
-    b.value  = s->value;
-    b.step   = s->step;
+    b.type    = CS_TYPE_BUTTON;   // ignored by the op helpers
+    b.noun    = s->noun;
+    b.action  = s->action;
+    b.flags   = s->flags;
+    b.targets = s->targets;
+    b.index   = s->index;
+    b.value   = s->value;
+    b.step    = s->step;
     return b;
 }
 
@@ -2117,15 +2043,12 @@ static uint8_t cs_validate_macro_step(const CsMacroStep *s) {
     if (s->action >= CS_ACT_COUNT ||
         !(CS_MACRO_STEP_ACTS & CS_ACT_BIT(s->action)))
         return CS_STATUS_INVALID_STEP;
-    if (s->flags & (uint8_t)~(CS_FLAG_WRAP | CS_FLAG_GROUP))
-        return CS_STATUS_INVALID_STEP;
-    if (s->reserved != 0) return CS_STATUS_INVALID_STEP;
+    if (s->flags & (uint8_t)~CS_FLAG_WRAP) return CS_STATUS_INVALID_STEP;
     const CsNounDesc *nd = &cs_noun_table[s->noun];
     if (!(nd->actions & CS_ACT_BIT(s->action))) return CS_STATUS_INVALID_ACTION;
-    CsBinding v = cs_macro_step_view(s);
-    uint8_t tst = cs_binding_grouped(&v) ? cs_validate_group_ref(&v)
-                                         : cs_noun_validate_target(&v);
+    uint8_t tst = cs_noun_validate_targets(s->noun, s->targets, s->index);
     if (tst != PIN_CONFIG_SUCCESS) return tst;
+    CsBinding v = cs_macro_step_view(s);
     return cs_validate_values(&v, nd);
 }
 
@@ -2159,7 +2082,7 @@ uint8_t control_surfaces_macro_fire(uint8_t idx) {
     // Cancel-at-step-boundary: anything already dispatched stands, the old
     // macro's undelivered work is dropped with its op contexts.
     memset(&s_macro_op, 0, sizeof(s_macro_op));
-    memset(&s_macro_gop, 0, sizeof(s_macro_gop));
+    memset(&s_macro_mop, 0, sizeof(s_macro_mop));
     uint8_t n = s_macros.macros[idx].step_count;
     if (n == 0 || n > CS_MAX_MACRO_STEPS) {
         s_macro_run = 0xFF;              // empty macro: a successful no-op
@@ -2175,7 +2098,7 @@ uint8_t control_surfaces_macro_fire(uint8_t idx) {
 void control_surfaces_macro_cancel(void) {
     s_macro_run = 0xFF;
     memset(&s_macro_op, 0, sizeof(s_macro_op));
-    memset(&s_macro_gop, 0, sizeof(s_macro_gop));
+    memset(&s_macro_mop, 0, sizeof(s_macro_mop));
 }
 
 // Advance to `step` (or finish), loading its pre-delay.
@@ -2203,7 +2126,7 @@ static void cs_tick_macro(void) {
     if (s_macro_fired) {
         // Drain the step's BUSY-pending and deferred work before the next
         // step's delay starts, so the delay counts from a landed preset load.
-        if (s_macro_op.pending || s_macro_gop.pend_mask) return;
+        if (s_macro_op.pending || s_macro_mop.pend_mask) return;
         // A queued save snapshots live state when it lands; later steps wait.
         if (cs_state_replace_pending() || preset_save_pending) return;
         cs_macro_advance((uint8_t)(s_macro_step + 1));
@@ -2227,114 +2150,26 @@ static void cs_tick_macro(void) {
     }
     CsBinding v = cs_macro_step_view(s);
     // Op state carries over only between consecutive steps addressing the
-    // same noun/target (so a repeated INC accumulates against its shadow);
+    // same noun and channels (so a repeated INC accumulates against its shadow);
     // otherwise a stale session/shadow would pollute the new step.
-    static uint8_t prev_key[4];   // zero-init keeps this out of .data
+    static uint32_t prev_key;     // zero-init keeps this out of .data
     static bool prev_key_valid;
-    uint8_t key[4] = {s->noun, s->target, s->index,
-                      (uint8_t)(s->flags & CS_FLAG_GROUP)};
-    if (!prev_key_valid || memcmp(key, prev_key, sizeof(key)) != 0) {
+    uint32_t key = ((uint32_t)s->noun << 24) | ((uint32_t)s->targets << 8) | s->index;
+    if (!prev_key_valid || key != prev_key) {
         memset(&s_macro_op, 0, sizeof(s_macro_op));
-        memset(&s_macro_gop, 0, sizeof(s_macro_gop));
-        memcpy(prev_key, key, sizeof(prev_key));
+        memset(&s_macro_mop, 0, sizeof(s_macro_mop));
+        prev_key = key;
         prev_key_valid = true;
     }
     s_macro_cur = *s;
-    if (cs_binding_grouped(&v)) cs_group_press(&v, &s_macro_gop);
+    if (cs_binding_multi(&v)) cs_multi_press(&v, &s_macro_mop);
     else                        cs_button_press(&v, &s_macro_op);
     s_macro_fired = true;
 }
 
 // ---------------------------------------------------------------------------
-// Group / macro apply (deferred SET consumers) and dependent re-validation
+// Macro apply (deferred SET consumers)
 // ---------------------------------------------------------------------------
-
-_Static_assert(NUM_CHANNELS < 32, "group member_mask holds every DSP channel");
-
-static uint8_t cs_validate_group(const CsGroup *g) {
-    if (g->member_mask == 0) {
-        // Clearing: the record must be all-zero (strict, like bindings).
-        const uint8_t *p = (const uint8_t *)g;
-        for (size_t i = 0; i < sizeof(*g); i++)
-            if (p[i] != 0) return CS_STATUS_INVALID_VALUE;
-        return PIN_CONFIG_SUCCESS;
-    }
-    if (g->member_mask & ~((1u << NUM_CHANNELS) - 1u))
-        return CS_STATUS_INVALID_GROUP;
-    return PIN_CONFIG_SUCCESS;
-}
-
-// Re-validate one grouped binding after its group was edited: down it
-// (releasing pins) when it no longer validates, bring it back up when it
-// does again.  Mirrors the boot rule; there is no in-use refusal.  A still-
-// valid active binding keeps its runtime (no pot re-seed, no LED glitch);
-// only its group context resets, since the member set may have changed.
-static void cs_revalidate_grouped_slot(uint8_t slot) {
-    const CsBinding *b = &s_cfg.bindings[slot];
-    if (s_rt[slot].active) {
-        // A group edit cannot change pin validity, so an active binding
-        // only needs the group-dependent half re-checked.
-        uint8_t st = cs_validate_group_ref(b);
-        if (st == PIN_CONFIG_SUCCESS) {
-            cs_group_momentary_release(b, &s_gop[slot]);
-            memset(&s_gop[slot], 0, sizeof(s_gop[slot]));
-            s_slot_status[slot] = PIN_CONFIG_SUCCESS;
-            return;
-        }
-        cs_group_momentary_release(b, &s_gop[slot]);
-        s_rt[slot].active = false;
-        cs_release_pins(slot, b);
-        memset(&s_gop[slot], 0, sizeof(s_gop[slot]));
-        s_slot_status[slot] = st;
-        return;
-    }
-    // Previously-down slot: full check (its pins were released), reclaim on
-    // success so a repaired group resurrects its bindings.
-    memset(&s_gop[slot], 0, sizeof(s_gop[slot]));
-    uint8_t st = cs_validate(b, slot);
-    if (st == PIN_CONFIG_SUCCESS) {
-        cs_claim_pins(slot);
-        cs_seed_runtime(slot);
-    }
-    s_slot_status[slot] = st;
-}
-
-uint8_t control_surfaces_apply_group(uint8_t idx, const CsGroup *g) {
-    if (control_surfaces_busy()) return CS_STATUS_BUSY;
-    if (idx >= CS_MAX_GROUPS || !g) return CS_STATUS_INVALID_SLOT;
-    uint8_t st = cs_validate_group(g);
-    if (st != PIN_CONFIG_SUCCESS) return st;   // stored group kept intact
-    s_groups.groups[idx] = *g;
-    s_groups.groups[idx].name[CS_NAME_LEN - 1] = '\0';
-    s_group_status[idx] = PIN_CONFIG_SUCCESS;
-    // Only bindings referencing THIS group can change validity.
-    for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++) {
-        const CsBinding *b = &s_cfg.bindings[s];
-        if (b->type == CS_TYPE_NONE || b->type == CS_TYPE_IR) continue;
-        if (!cs_binding_grouped(b) || b->target != idx) continue;
-        cs_revalidate_grouped_slot(s);
-    }
-    // Grouped IR commands referencing this group revalidate too, so one whose
-    // members no longer apply stops dispatching.
-    for (uint8_t sub = 0; sub < CS_MAX_IR_COMMANDS; sub++) {
-        const IrCommand *c = &s_ir.cmds[sub];
-        if (c->protocol == CS_IR_PROTO_NONE ||
-            !(c->flags & CS_FLAG_GROUP) || c->target != idx)
-            continue;
-        cs_ir_release_momentary(sub);
-        for (int i = 0; i < CS_IR_GOP_POOL; i++) {
-            if (s_ir_gop[i].used && s_ir_gop[i].sub == sub) {
-                s_ir_gop[i].used = false;
-                memset(&s_ir_gop[i].gop, 0, sizeof(s_ir_gop[i].gop));
-            }
-        }
-        s_ir_cmd_status[sub] = cs_validate_ir_cmd(c);
-    }
-    cs_recount_active();
-    cs_rebuild_groups();
-    cs_macro_recount_status();
-    return PIN_CONFIG_SUCCESS;
-}
 
 uint8_t control_surfaces_apply_macro_header(uint8_t idx, const CsMacroHeaderWire *h) {
     if (control_surfaces_busy()) return CS_STATUS_BUSY;
@@ -2449,7 +2284,8 @@ void control_surfaces_pin_avail(uint8_t slot, uint8_t type, PinAvail *a) {
 
 // Re-check everything addressing aux slot `slot` after its type changed:
 // the on/off noun needs an aux output there, the level noun a PWM one.
-// Same down / resurrect rule as a group edit.
+// A control that no longer validates goes down with its status set, and comes
+// back up once the slot suits it again.
 static void cs_revalidate_aux_dependents(uint8_t slot) {
     for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++) {
         const CsBinding *b = &s_cfg.bindings[s];
@@ -2458,11 +2294,11 @@ static void cs_revalidate_aux_dependents(uint8_t slot) {
             b->type == CS_TYPE_DISPLAY || cs_type_is_aux(b->type))
             continue;
         if ((b->noun != CS_NOUN_AUX && b->noun != CS_NOUN_AUX_LEVEL) ||
-            cs_binding_grouped(b) || b->target != slot)
+            b->targets != (1u << slot))
             continue;
         if (s_rt[s].active) {
             // Its pins cannot have changed validity; only the target has.
-            uint8_t st = cs_noun_validate_target(b);
+            uint8_t st = cs_noun_validate_targets(b->noun, b->targets, b->index);
             if (st == PIN_CONFIG_SUCCESS) continue;
             cs_momentary_release(b, &s_rt[s].op);
             s_rt[s].active = false;
@@ -2481,7 +2317,7 @@ static void cs_revalidate_aux_dependents(uint8_t slot) {
         const IrCommand *c = &s_ir.cmds[sub];
         if (c->protocol == CS_IR_PROTO_NONE) continue;
         if ((c->noun != CS_NOUN_AUX && c->noun != CS_NOUN_AUX_LEVEL) ||
-            (c->flags & CS_FLAG_GROUP) || c->target != slot)
+            c->targets != (1u << slot))
             continue;
         cs_ir_release_momentary(sub);
         s_ir_cmd_status[sub] = cs_validate_ir_cmd(c);
@@ -2515,12 +2351,12 @@ static uint8_t cs_apply_binding_slot(uint8_t slot, const CsBinding *nb) {
         s_aux_carry[slot] = (CsAuxCarry){ old.type, s_rt[slot].aux_on,
                                           s_rt[slot].aux_level };
     if (was_active) {
-        if (cs_binding_grouped(&old)) cs_group_momentary_release(&old, &s_gop[slot]);
+        if (cs_binding_multi(&old)) cs_multi_momentary_release(&old, &s_mop[slot]);
         else                          cs_momentary_release(&old, &s_rt[slot].op);
         s_rt[slot].active = false;
         cs_release_pins(slot, &old);
     }
-    memset(&s_gop[slot], 0, sizeof(s_gop[slot]));
+    memset(&s_mop[slot], 0, sizeof(s_mop[slot]));
 
     if (nb->type != CS_TYPE_NONE) {
         uint8_t st = cs_validate(nb, slot);
@@ -2584,21 +2420,9 @@ static void cs_load_stored_ir(void) {
     }
 }
 
-// Groups and macros load BEFORE bindings: grouped bindings validate against
-// the live group table.  A stored record that fails validation is kept
-// (round-trips through save) but marked, so refs treat it as absent.
-// Copies straight into the live tables; a stack snapshot of the 1060-byte
+// Copies straight into the live table; a stack snapshot of the 1060-byte
 // macro blob would not fit the 2 KB main stack beside the binding frames.
-static void cs_load_stored_groups_macros(void) {
-    preset_get_cs_groups(&s_groups);
-    if (s_groups.version > CS_GROUP_CONFIG_VERSION) {
-        memset(&s_groups, 0, sizeof(s_groups));   // future format stays idle
-        s_groups.version = CS_GROUP_CONFIG_VERSION;
-    }
-    for (uint8_t i = 0; i < CS_MAX_GROUPS; i++) {
-        s_groups.groups[i].name[CS_NAME_LEN - 1] = '\0';
-        s_group_status[i] = cs_validate_group(&s_groups.groups[i]);
-    }
+static void cs_load_stored_macros(void) {
     preset_get_cs_macros(&s_macros);
     if (s_macros.version > CS_MACRO_CONFIG_VERSION) {
         memset(&s_macros, 0, sizeof(s_macros));
@@ -2612,17 +2436,14 @@ static void cs_load_stored_groups_macros(void) {
     cs_macro_recount_status();
 }
 
-// Group/macro state reset for the reload: sequencer idle, group contexts
-// cleared, live tables zeroed.
-static void cs_reset_groups_macros(void) {
-    memset(&s_groups, 0, sizeof(s_groups));
-    s_groups.version = CS_GROUP_CONFIG_VERSION;
+// Macro state reset for the reload: sequencer idle, multi-channel contexts
+// cleared, live table zeroed.
+static void cs_reset_macros(void) {
     memset(&s_macros, 0, sizeof(s_macros));
     s_macros.version = CS_MACRO_CONFIG_VERSION;
-    memset(s_group_status, 0, sizeof(s_group_status));
     memset(s_macro_status, 0, sizeof(s_macro_status));
-    memset(s_gop, 0, sizeof(s_gop));
-    memset(s_ir_gop, 0, sizeof(s_ir_gop));
+    memset(s_mop, 0, sizeof(s_mop));
+    memset(s_ir_mop, 0, sizeof(s_ir_mop));
     memset(s_ir_pv_key, 0, sizeof(s_ir_pv_key));
     control_surfaces_macro_cancel();
 }
@@ -2634,7 +2455,7 @@ static void cs_reset_groups_macros(void) {
 enum {
     CS_RL_STASH,       // live aux values, handed back to slots that reload as the same type
     CS_RL_TEARDOWN,    // per slot: release pins, PWM slices, the IR receiver
-    CS_RL_RESET,       // buttons and IR table cleared; groups and macros reset and reloaded
+    CS_RL_RESET,       // buttons and IR table cleared; macros reset and reloaded
     CS_RL_AUX_SLOTS,   // per slot: stored aux outputs
     CS_RL_DISPLAY,     // display tables reset and reloaded, before the display binding attaches
     CS_RL_SLOTS,       // per slot: every other stored binding
@@ -2675,8 +2496,8 @@ static bool cs_reload_unit(void) {
         s_ir.version = CS_IR_CONFIG_VERSION;
         memset(s_ir_op, 0, sizeof(s_ir_op));
         memset(s_ir_cmd_status, 0, sizeof(s_ir_cmd_status));
-        cs_reset_groups_macros();
-        cs_load_stored_groups_macros();
+        cs_reset_macros();
+        cs_load_stored_macros();
         break;
     case CS_RL_AUX_SLOTS:
         cs_load_stored_slot(s, true);
@@ -2724,7 +2545,7 @@ static uint16_t *cs_reload_estimate(void) {
 
 static bool cs_requests_queued(void) {
     return cs_set_binding_pending || cs_set_name_pending || cs_set_ir_cmd_pending ||
-           cs_set_group_pending || cs_set_macro_hdr_pending || cs_set_macro_step_pending ||
+           cs_set_macro_hdr_pending || cs_set_macro_step_pending ||
            cs_set_disp_cfg_pending || cs_set_disp_page_pending || cs_save_pending ||
            cs_revert_pending;
 }
@@ -2801,7 +2622,7 @@ void control_surfaces_tick(void) {
         const CsBinding *b = &eb;
         CsOpState *op = &rt->op;
         if (op->pending &&
-            cs_noun_dispatch(b->noun, b->target, b->index, op->value))
+            cs_noun_dispatch(b->noun, cs_first_target(b->targets), b->index, op->value))
             op->pending = false;
         // Confirm checks are slot-staggered to every 4th tick: the live read
         // plus quantize is the engine's costliest recurring float work on the
@@ -2811,24 +2632,24 @@ void control_surfaces_tick(void) {
                 op->shadow_active = false;
             else if (((s_tick_ct + s) & 3u) == 0 &&
                      cs_shadow_confirmed(&cs_noun_table[b->noun],
-                                         cs_noun_get(b->noun, b->target, b->index),
+                                         cs_noun_get(b->noun, cs_first_target(b->targets), b->index),
                                          op))
                 op->shadow_active = false;
         }
     }
 
-    // Grouped ops: retry BUSY members and age out gesture sessions (REL /
+    // Multi-channel ops: retry BUSY members and age out gesture sessions (REL /
     // ADJ / ABS; momentary holds never age).
     for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++) {
-        CsGroupOp *gop = &s_gop[s];
-        if (!s_rt[s].active || gop->mode == CS_GOP_IDLE) continue;
+        CsMultiOp *mop = &s_mop[s];
+        if (!s_rt[s].active || mop->mode == CS_MOP_IDLE) continue;
         CsBinding eb = cs_pv_effective(&s_cfg.bindings[s], s_rt[s].pv_key);
         const CsBinding *b = &eb;
-        if (gop->pend_mask) cs_gop_pump(b, gop);
-        if (gop->mode != CS_GOP_MOM_ENGAGE && gop->mode != CS_GOP_MOM_RESTORE &&
-            gop->age < 0xFFFF && ++gop->age >= CS_GROUP_SESSION_TICKS &&
-            gop->pend_mask == 0)
-            gop->mode = CS_GOP_IDLE;
+        if (mop->pend_mask) cs_mop_pump(b, mop);
+        if (mop->mode != CS_MOP_MOM_ENGAGE && mop->mode != CS_MOP_MOM_RESTORE &&
+            mop->age < 0xFFFF && ++mop->age >= CS_MULTI_SESSION_TICKS &&
+            mop->pend_mask == 0)
+            mop->mode = CS_MOP_IDLE;
     }
 
     // Macro sequencer: retry its op contexts (with the same session aging),
@@ -2837,39 +2658,39 @@ void control_surfaces_tick(void) {
     if (s_macro_run != 0xFF) {
         CsBinding v = cs_macro_step_view(&s_macro_cur);
         if (s_macro_op.pending &&
-            cs_noun_dispatch(v.noun, v.target, v.index, s_macro_op.value))
+            cs_noun_dispatch(v.noun, cs_first_target(v.targets), v.index, s_macro_op.value))
             s_macro_op.pending = false;
         if (s_macro_op.shadow_active &&
             ++s_macro_op.shadow_age >= CS_SHADOW_TIMEOUT_TICKS)
             s_macro_op.shadow_active = false;
-        if (s_macro_gop.pend_mask) cs_gop_pump(&v, &s_macro_gop);
-        if (s_macro_gop.mode != CS_GOP_IDLE &&
-            s_macro_gop.age < 0xFFFF &&
-            ++s_macro_gop.age >= CS_GROUP_SESSION_TICKS &&
-            s_macro_gop.pend_mask == 0)
-            s_macro_gop.mode = CS_GOP_IDLE;
+        if (s_macro_mop.pend_mask) cs_mop_pump(&v, &s_macro_mop);
+        if (s_macro_mop.mode != CS_MOP_IDLE &&
+            s_macro_mop.age < 0xFFFF &&
+            ++s_macro_mop.age >= CS_MULTI_SESSION_TICKS &&
+            s_macro_mop.pend_mask == 0)
+            s_macro_mop.mode = CS_MOP_IDLE;
         cs_tick_macro();
     }
 
-    // Grouped IR contexts: pump BUSY members, age sessions, free idle
+    // Multi-channel IR contexts: pump BUSY members, age sessions, free idle
     // entries back to the pool (an engaged momentary pins its entry).
-    for (int i = 0; i < CS_IR_GOP_POOL; i++) {
-        CsIrGop *e = &s_ir_gop[i];
+    for (int i = 0; i < CS_IR_MOP_POOL; i++) {
+        CsIrMop *e = &s_ir_mop[i];
         if (!e->used) continue;
         if (!cs_ir_cmd_live(e->sub)) {
             e->used = false;
-            memset(&e->gop, 0, sizeof(e->gop));
+            memset(&e->mop, 0, sizeof(e->mop));
             continue;
         }
         CsBinding iv = cs_ir_view(&s_ir.cmds[e->sub]);
         CsBinding v = cs_pv_effective(&iv, s_ir_pv_key[e->sub]);
-        if (e->gop.pend_mask) cs_gop_pump(&v, &e->gop);
-        if (e->gop.mode != CS_GOP_MOM_ENGAGE && e->gop.mode != CS_GOP_MOM_RESTORE &&
-            e->gop.mode != CS_GOP_IDLE &&
-            e->gop.age < 0xFFFF && ++e->gop.age >= CS_GROUP_SESSION_TICKS &&
-            e->gop.pend_mask == 0)
-            e->gop.mode = CS_GOP_IDLE;
-        if (e->gop.mode == CS_GOP_IDLE && e->gop.pend_mask == 0)
+        if (e->mop.pend_mask) cs_mop_pump(&v, &e->mop);
+        if (e->mop.mode != CS_MOP_MOM_ENGAGE && e->mop.mode != CS_MOP_MOM_RESTORE &&
+            e->mop.mode != CS_MOP_IDLE &&
+            e->mop.age < 0xFFFF && ++e->mop.age >= CS_MULTI_SESSION_TICKS &&
+            e->mop.pend_mask == 0)
+            e->mop.mode = CS_MOP_IDLE;
+        if (e->mop.mode == CS_MOP_IDLE && e->mop.pend_mask == 0)
             e->used = false;
     }
 
@@ -2882,14 +2703,14 @@ void control_surfaces_tick(void) {
         CsBinding ev = cs_pv_effective(&iv, s_ir_pv_key[sub]);
         const CsBinding *c = &ev;
         if (op->pending &&
-            cs_noun_dispatch(c->noun, c->target, c->index, op->value))
+            cs_noun_dispatch(c->noun, cs_first_target(c->targets), c->index, op->value))
             op->pending = false;
         if (op->shadow_active) {
             if (++op->shadow_age >= CS_SHADOW_TIMEOUT_TICKS)
                 op->shadow_active = false;
             else if (((s_tick_ct + sub) & 3u) == 0 &&
                      cs_shadow_confirmed(&cs_noun_table[c->noun],
-                                         cs_noun_get(c->noun, c->target, c->index),
+                                         cs_noun_get(c->noun, cs_first_target(c->targets), c->index),
                                          op))
                 op->shadow_active = false;
         }
@@ -2973,13 +2794,7 @@ const IrCommand *control_surfaces_get_ir_cmd(uint8_t sub) {
     return &s_ir.cmds[sub];
 }
 
-const CsGroupConfig *control_surfaces_group_config(void) { return &s_groups; }
-
 const CsMacroConfig *control_surfaces_macro_config(void) { return &s_macros; }
-
-const CsGroup *control_surfaces_get_group(uint8_t idx) {
-    return (idx < CS_MAX_GROUPS) ? &s_groups.groups[idx] : NULL;
-}
 
 const CsMacro *control_surfaces_get_macro(uint8_t idx) {
     return (idx < CS_MAX_MACROS) ? &s_macros.macros[idx] : NULL;
@@ -2988,12 +2803,10 @@ const CsMacro *control_surfaces_get_macro(uint8_t idx) {
 void control_surfaces_get_ext_status(CsExtStatusPacket *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->max_groups = CS_MAX_GROUPS;
     out->max_macros = CS_MAX_MACROS;
     out->max_macro_steps = CS_MAX_MACRO_STEPS;
     out->macro_running = s_macro_run;
     out->macro_step = (s_macro_run != 0xFF) ? s_macro_step : 0;
-    memcpy(out->group_status, s_group_status, sizeof(out->group_status));
     memcpy(out->macro_status, s_macro_status, sizeof(out->macro_status));
 }
 

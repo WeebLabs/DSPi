@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -11,8 +11,8 @@ potentiometers, quadrature rotary encoders, indicator LEDs, PWM-dimmed
 LEDs, and an IR remote receiver on spare GPIOs, configured over the vendor
 commands of the `CS` page (0x0A): bindings, capabilities and status,
 per-slot names, IR remote commands and learn, and save / revert (section 3).
-The caps v9 target-group and macro commands are specified in the companion
-document `control_surfaces_groups_macros_spec.md`. It is
+Controls that act on several channels, and the macro commands, are specified in
+the companion document `control_surfaces_macros_spec.md`. This document is
 written for a host-app developer (e.g. DSPi Console) or an LLM adding Control
 Surfaces support to an app, or extending the firmware feature itself. No DSPi
 source is required to implement a host client.
@@ -53,14 +53,11 @@ dB, the loudest channel of the active input), for signal-presence sensing
 such as amplifier trigger outputs. Pre-v8 configs carry zeros in the new
 fields, which means no delay; nothing else changes.
 
-Caps v9 adds target groups (8 named channel sets a binding addresses as a unit
-via `CS_FLAG_GROUP`) and macros (8 sequences of up to 8 steps, fired through
-the appended noun 52, `CS_NOUN_MACRO`), commands `0x20`-`0x26`, and directory
-V18. `CsBinding`, `IrCommand` and `CsStatusPacket` are byte-identical to v8;
-the caps header's three bytes after `max_ir_commands` become
-`max_groups`/`max_macros`/`max_macro_steps`. The authority for all of it,
-including every new struct and status code, is
-`control_surfaces_groups_macros_spec.md`.
+Caps v9 adds macros (8 sequences of up to 8 steps, fired through the appended
+noun 52, `CS_NOUN_MACRO`) and directory V18. Caps v27 lets one binding, IR
+command, macro step or display page select several channels through its own
+`targets` mask. The authority for both, including the macro structs and status
+codes, is `control_surfaces_macros_spec.md`.
 
 Caps v10 and v11 are the I2C display bundle and its line alignment; both are
 specified in `control_surfaces_display_spec.md`. Neither changes `CsBinding`.
@@ -177,7 +174,7 @@ one operation, on one or two GPIOs. The user thinks in five parts:
 | **Verb** | What the user does (turn, press, flip, slide) | "turn" |
 | **Type** | The component wired up (`CsType`) | rotary encoder |
 | **Noun** | The firmware parameter driven or shown (`CsNoun`) | master volume |
-| **Parameter** | The operation applied (`CsAction`) plus its event/value/step/range/target | +1 dB per detent |
+| **Parameter** | The operation applied (`CsAction`) plus its event/value/step/range/targets | +1 dB per detent |
 | **GPIO** | The pin(s) the component occupies | GPIO 27/28 |
 
 The **Verb is not carried on the wire**; it is derived from the **Type**. A
@@ -185,7 +182,7 @@ potentiometer can only "adjust", an encoder can only "step", a switch can only
 "follow", and so on. Encoding the verb separately would let a host send an
 impossible combination (a pot that "toggles"); deriving it from the type makes
 those states unrepresentable. The wire therefore carries Type, Noun, Action,
-flags, event, target/index, pins, and numeric operands; the host builds its
+flags, event, targets/index, pins, and numeric operands; the host builds its
 verb-oriented UI from the capability tables (section 4).
 
 v2 adds four orthogonal concepts to this model:
@@ -196,7 +193,7 @@ v2 adds four orthogonal concepts to this model:
 - **Targets**: nouns that address a channel (per-input preamp, per-output
   gain/mute/enable, per-channel clip/level) or a channel plus a filter band
   (per-filter frequency/gain/Q/type/bypass) carry the address in the binding's
-  `target` / `index` bytes. Section 4.4.
+  `targets` mask and `index` byte. Section 4.4.
 - **Units**: continuous nouns declare a unit (dB, Hz, Q, percent, ms, log ms).
   Frequency, Q and log ms step and map logarithmically. dB, percent and ms step
   linearly. Section 2.1.
@@ -333,18 +330,17 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
 | 5 | 1 | `gpio[1]` | second GPIO (encoders); `0xFF` (`CS_GPIO_UNUSED`) otherwise |
-| 6 | 1 | `event` | `CsEvent` (buttons: 0 = press, 1 = long, 2 = double); MUST be 0 for other types |
-| 7 | 1 | `target` | channel address for targeted nouns (section 4.4); 0 otherwise |
-| 8 | 1 | `index` | filter band for `CS_TARGET_DSP_BAND` nouns; 0 otherwise |
-| 9 | 1 | `base_bright` | caps v12: brightness ceiling, percent 1-100; `0` = unset = full. PWM types (`CS_TYPE_LED_PWM`, `CS_TYPE_AUX_PWM`) only, rejected non-zero elsewhere |
-| 10 | 2 | `value` (int16) | `SET`/`MOMENTARY` target, `IND_EQUALS`/`IND_ABOVE` comparand; unit-encoded (2.1) |
-| 12 | 2 | `step` (int16) | `STEP`/`INC`/`DEC` size; `0` = the unit default (2.1) |
-| 14 | 2 | `range_min` (int16) | pot / `IND_LEVEL` span low end; both range fields `0` = the noun's full range |
-| 16 | 2 | `range_max` (int16) | pot / `IND_LEVEL` span high end |
-| 18 | 2 | `on_delay` (uint16) | caps v8: raw condition must hold true this long before the LED turns on; 0.1 s units, 0 = immediate. LED types with `IND_EQUALS`/`IND_ABOVE` and the aux output types only; rejected non-zero elsewhere |
-| 20 | 2 | `off_delay` (uint16) | caps v8: raw condition must hold false this long before the LED turns off; same rules |
-| 22 | 1 | `extras` | caps v18: type-extras flags. `CS_AUX_X_*` on `CS_TYPE_AUX_OUT`/`CS_TYPE_AUX_PWM` slots (boot state, boot-saved, linear duty; `control_surfaces_aux_spec.md`); write 0 on every other type, rejected non-zero |
-| 23 | 1 | `reserved2` | write 0 (rejected non-zero) |
+| 6 | 2 | `targets` (uint16) | channel mask for targeted nouns, one bit per channel (section 4.4); 0 otherwise |
+| 8 | 1 | `event` | `CsEvent` (buttons: 0 = press, 1 = long, 2 = double); MUST be 0 for other types |
+| 9 | 1 | `index` | filter band for `CS_TARGET_DSP_BAND` nouns; 0 otherwise |
+| 10 | 1 | `base_bright` | caps v12: brightness ceiling, percent 1-100; `0` = unset = full. PWM types (`CS_TYPE_LED_PWM`, `CS_TYPE_AUX_PWM`) only, rejected non-zero elsewhere |
+| 11 | 1 | `extras` | caps v18: type-extras flags. `CS_AUX_X_*` on `CS_TYPE_AUX_OUT`/`CS_TYPE_AUX_PWM` slots (boot state, boot-saved, linear duty; `control_surfaces_aux_spec.md`); write 0 on every other type, rejected non-zero |
+| 12 | 2 | `value` (int16) | `SET`/`MOMENTARY` target, `IND_EQUALS`/`IND_ABOVE` comparand; unit-encoded (2.1) |
+| 14 | 2 | `step` (int16) | `STEP`/`INC`/`DEC` size; `0` = the unit default (2.1) |
+| 16 | 2 | `range_min` (int16) | pot / `IND_LEVEL` span low end; both range fields `0` = the noun's full range |
+| 18 | 2 | `range_max` (int16) | pot / `IND_LEVEL` span high end |
+| 20 | 2 | `on_delay` (uint16) | caps v8: raw condition must hold true this long before the LED turns on; 0.1 s units, 0 = immediate. LED types with `IND_EQUALS`/`IND_ABOVE` and the aux output types only; rejected non-zero elsewhere |
+| 22 | 2 | `off_delay` (uint16) | caps v8: raw condition must hold false this long before the LED turns off; same rules |
 
 #### 2.2.1 Flags
 
@@ -356,9 +352,12 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | `0x04` | `CS_FLAG_WRAP` | enum STEP/INC/DEC | wrap around the ends (INC + WRAP = a "cycle" button) |
 | `0x08` | `CS_FLAG_ACCEL` | encoder only | fast rotation multiplies the step (section 6.3) |
 | `0x10` | `CS_FLAG_REPEAT` | button INC/DEC, press event only | auto-repeat while held (section 6.1) |
+| `0x40` | `CS_FLAG_MATCH_ABS` | pot `ADJUST`, two or more channels | drive every channel to one value instead of keeping their offsets |
+| `0x80` | `CS_FLAG_REQUIRE_ALL` | `IND_EQUALS` / `IND_ABOVE`, two or more channels | light only when every channel matches, not any one |
 
 `CS_FLAG_ACCEL` on a non-encoder and `CS_FLAG_REPEAT` on anything but a
-button INC/DEC are rejected with `CS_STATUS_INVALID_VALUE`.
+button INC/DEC are rejected with `CS_STATUS_INVALID_VALUE`. So are the two
+multi-channel flags with fewer than two channels, and the unassigned bit `0x20`.
 
 ### 2.3 `CsFlashConfig` (388 bytes)
 
@@ -367,11 +366,11 @@ the firmware stores and what `STORE.ALL_PARAMS` does **not** contain.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `version` | `CS_CONFIG_VERSION` (2) |
+| 0 | 1 | `version` | `CS_CONFIG_VERSION` (3) |
 | 1 | 3 | `reserved[3]` | 0 |
 | 4 | 384 | `bindings[16]` | sixteen 24-byte `CsBinding` records |
 
-### 2.4 `CsTypeDesc` (4 bytes) and `CsCapsHeader` (52 bytes)
+### 2.4 `CsTypeDesc` (4 bytes) and `CsCapsHeader` (51 bytes)
 
 `CsTypeDesc`:
 
@@ -385,17 +384,16 @@ the firmware stores and what `STORE.ALL_PARAMS` does **not** contain.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `caps_version` | capability format version (21) |
+| 0 | 1 | `caps_version` | capability format version (27) |
 | 1 | 1 | `max_bindings` | `CS_MAX_BINDINGS` (16) |
 | 2 | 1 | `type_count` | `CS_TYPE_COUNT` (11); the type table has this many entries, indexed by `CsType` |
-| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (74) |
+| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (107) |
 | 4 | 44 | `types[11]` | eleven `CsTypeDesc`, one per `CsType` including index 0 (`NONE`, all-zero) |
 | 48 | 1 | `max_ir_commands` | `CS_MAX_IR_COMMANDS` (16) |
-| 49 | 1 | `max_groups` | `CS_MAX_GROUPS` (8) |
-| 50 | 1 | `max_macros` | `CS_MAX_MACROS` (8) |
-| 51 | 1 | `max_macro_steps` | `CS_MAX_MACRO_STEPS` (8) |
+| 49 | 1 | `max_macros` | `CS_MAX_MACROS` (8) |
+| 50 | 1 | `max_macro_steps` | `CS_MAX_MACRO_STEPS` (8) |
 
-Total `4 + 4*11 + 4 = 52` bytes. The v3 tail fields sit **after** the
+Total `4 + 4*11 + 3 = 51` bytes. The v3 tail fields sit **after** the
 variable-length type table; a host locates them at offset
 `4 + 4*type_count`, so a type-table growth does not move them relative to the
 table end. Caps v18 is exactly such a growth, from 9 entries to 11.
@@ -446,7 +444,7 @@ Returned by `CS.STATUS`.
 
 One learned remote-button command; identical on the wire (the
 `CS.IR_CMD` payload) and in flash. Semantically a button-shaped
-binding: the noun / action / target / value / step fields follow exactly the
+binding: the noun / action / targets / value / step fields follow exactly the
 `CsBinding` rules of the same names (sections 2.1, 2.2, 4), fired by the
 learned `code` instead of a GPIO edge.
 
@@ -455,12 +453,12 @@ learned `code` instead of a GPIO edge.
 | 0 | 1 | `noun` | `CsNoun` (0-48) |
 | 1 | 1 | `action` | `CsAction`; button subset only: `INC`, `DEC`, `TOGGLE`, `SET`, `TRIGGER`, `MOMENTARY` |
 | 2 | 1 | `flags` | `CS_FLAG_WRAP` and `CS_FLAG_REPEAT` only (REPEAT: INC/DEC only); any other bit is `CS_STATUS_INVALID_VALUE` |
-| 3 | 1 | `target` | channel address for targeted nouns (section 4.4); 0 otherwise |
-| 4 | 1 | `index` | filter band for `CS_TARGET_DSP_BAND` nouns; 0 otherwise |
-| 5 | 1 | `protocol` | `CS_IR_PROTO_*` (see below); `0` (`NONE`) = empty sub-slot |
+| 3 | 1 | `index` | filter band for `CS_TARGET_DSP_BAND` nouns; 0 otherwise |
+| 4 | 2 | `targets` (uint16) | channel mask for targeted nouns, one bit per channel (section 4.4); 0 otherwise |
 | 6 | 2 | `value` (int16) | `SET`/`MOMENTARY` target; unit-encoded (2.1) |
 | 8 | 2 | `step` (int16) | `INC`/`DEC` size; `0` = the unit default (2.1) |
-| 10 | 2 | `reserved[2]` | write 0 (rejected non-zero) |
+| 10 | 1 | `protocol` | `CS_IR_PROTO_*` (see below); `0` (`NONE`) = empty sub-slot |
+| 11 | 1 | `reserved` | write 0 (rejected non-zero) |
 | 12 | 4 | `code` (uint32) | the learned code, little-endian; `0` = never learned (rejected for an occupied sub-slot; no decoder can produce 0) |
 
 An **empty** sub-slot is protocol `CS_IR_PROTO_NONE` with every other byte 0
@@ -502,8 +500,8 @@ and is not part of `WireBulkParams`.
 
 ## 3. Command reference (`CS` page 0x0A)
 
-The caps v9 group and macro commands follow the same conventions
-but are documented in `control_surfaces_groups_macros_spec.md`; `CS.SAVE`
+The macro commands follow the same conventions
+but are documented in `control_surfaces_macros_spec.md`; `CS.SAVE`
 and `CS.REVERT` below cover their config too. The caps v18 auxiliary
 output runtime commands (`CS.AUX_STATE`, `CS.AUX_LEVEL`, `CS.AUX_ALL`) are
 specified in `control_surfaces_aux_spec.md`. An auxiliary output's
@@ -513,12 +511,12 @@ and level are runtime values, never dirty, and are carried across a revert.
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
 |---|---|---|---|---|---|---|
-| `CS.BINDING` | 0x0A | 0x20 | GET, SET | slot 0-15 | GET 24, SET 24 | `CsBinding`. GET reads the live binding. SET is deferred (poll `CS.STATUS`) |
-| `CS.CAPS` | 0x0A | 0x10 | GET | none (0) | GET 52 | `CsCapsHeader` with the type table |
+| `CS.BINDING` | 0x0A | 0x23 | GET, SET | slot 0-15 | GET 24, SET 24 | `CsBinding`. GET reads the live binding. SET is deferred (poll `CS.STATUS`) |
+| `CS.CAPS` | 0x0A | 0x10 | GET | none (0) | GET 51 | `CsCapsHeader` with the type table |
 | `CS.NOUN_DESC` | 0x0A | 0x11 | GET | noun 0 to `noun_count`-1 | GET 12 | `CsNounDesc` |
 | `CS.STATUS` | 0x0A | 0x12 | GET | none (0) | GET 41 | `CsStatusPacket` |
 | `CS.SLOT_NAME` | 0x0A | 0x21 | GET, SET | slot 0-15 | GET 32, SET 1-32 | NUL-terminated name. GET reads the live name. SET is deferred (poll `CS.STATUS`) |
-| `CS.IR_CMD` | 0x0A | 0x30 | GET, SET | sub-slot 0-15 | GET 16, SET 16 | `IrCommand`. GET reads the live record. SET is deferred (poll `CS.STATUS`) |
+| `CS.IR_CMD` | 0x0A | 0x34 | GET, SET | sub-slot 0-15 | GET 16, SET 16 | `IrCommand`. GET reads the live record. SET is deferred (poll `CS.STATUS`) |
 | `CS.IR_LEARN_STATUS` | 0x0A | 0x31 | GET | none (0) | GET 8 | Learn result (3.6.1) |
 | `CS.IR_LEARN_ARM` | 0x0A | 0x32 | SET (zero-length) | none (0) | SET 0 | Arm learn (3.6.1) |
 | `CS.IR_LEARN_CANCEL` | 0x0A | 0x33 | SET (zero-length) | none (0) | SET 0 | Cancel learn |
@@ -595,7 +593,7 @@ Surfaces extends it from `0x10`.
 | `0x14` | `CS_STATUS_INVALID_VALUE` | `value` / `step` / `range` out of bounds, unknown `flags` bits, misused ACCEL/REPEAT flag, non-zero reserved bytes, or INVERT mismatch on a shared button pin |
 | `0x15` | `CS_STATUS_PIN_NOT_ADC` | a pot was assigned a non-ADC GPIO (not 26-28) |
 | `0x16` | `CS_STATUS_PENDING` | SET accepted; the main-loop apply has not run yet (poll again) |
-| `0x17` | `CS_STATUS_INVALID_TARGET` | `target`/`index` out of range for the noun (or non-zero on an untargeted noun) |
+| `0x17` | `CS_STATUS_INVALID_TARGET` | a `targets` bit or `index` not valid for the noun, a targeted noun with no channels, or a non-zero field on an untargeted noun |
 | `0x18` | `CS_STATUS_INVALID_EVENT` | bad `event` value, an event on a non-button, or MOMENTARY/REPEAT bound to a non-press event |
 | `0x19` | `CS_STATUS_PWM_CONFLICT` | PWM LED collides with another PWM LED on the same PWM slice+channel |
 | `0x1A` | `CS_STATUS_EVENT_IN_USE` | another button binding already has this GPIO+event pair |
@@ -713,10 +711,10 @@ since it can never complete without a receiver.
 
 A binding is valid iff its `action` bit is set in **both** the type's action mask
 and the noun's action mask, its `event` obeys the button rules, its
-`target`/`index` address an existing channel/band, its numeric operands are in
+`targets`/`index` address existing channels/bands, its numeric operands are in
 range for the noun's kind and unit, and its pins pass the conflict checks.
 Validation order: type -> noun -> action-in-range -> flags/reserved ->
-action-allowed-by-type-AND-noun -> event -> target/index -> value/step/range ->
+action-allowed-by-type-AND-noun -> event -> targets/index -> value/step/range ->
 pins -> PWM slice.
 
 > **Hosts MUST build their UI from `CS.CAPS` and `CS.NOUN_DESC` at runtime, not from
@@ -729,9 +727,9 @@ pins -> PWM slice.
 
 ### 4.1 Reading the caps responses
 
-- `CS.CAPS` -> 52-byte `CsCapsHeader`: version, limits,
+- `CS.CAPS` -> 51-byte `CsCapsHeader`: version, limits,
   the type table (indexed by `CsType`, `type_count` entries), and the v3 tail
-  (`max_ir_commands`, `max_groups`, `max_macros`, `max_macro_steps`).
+  (`max_ir_commands`, `max_macros`, `max_macro_steps`).
 - `CS.NOUN_DESC`, `wValue = 0..noun_count-1` (a noun index) -> 12-byte
   `CsNounDesc` for that noun. An out-of-range noun is refused with
   `VC_ERR_ADDRESS` (a STALL on USB, the code in the status byte on UART/I2C).
@@ -768,7 +766,7 @@ Action bit positions (`CS_ACT_BIT(a) = 1 << a`): `ADJUST`=0, `STEP`=1, `INC`=2,
 `MOMENTARY`=9, `IND_ABOVE`=10, `IND_LEVEL`=11.
 
 The `CS_TYPE_IR` container binding itself is validated differently from every
-other type: `noun`, `action`, `event`, `target`, `index`, `value`, `step`,
+other type: `noun`, `action`, `event`, `targets`, `index`, `value`, `step`,
 and both range fields must all be 0 (`CS_STATUS_INVALID_VALUE` otherwise),
 `CS_FLAG_INVERT` is the only legal flag, and a second live IR binding is
 `CS_STATUS_IR_IN_USE`. Its action mask exists for the host UI and for
@@ -892,13 +890,15 @@ its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
 
 ### 4.4 Targets
 
-`CsNounDesc.target_kind` says what the binding's `target` byte addresses;
-`target_count` gives the valid range (it reflects the platform: RP2350 has 8
-input channels and 9 outputs, RP2040 has 2 and 5).
+`targets` is a bit mask. `CsNounDesc.target_kind` says what a bit addresses and
+`target_count` gives the number of valid bits (it reflects the platform: RP2350
+has 8 input channels and 8 outputs, RP2040 has 2 and 4). A channel or band noun
+takes one or more bits, and an aux noun exactly one. Several bits make one
+control act on all of those channels (`control_surfaces_macros_spec.md`).
 
-| `target_kind` | Value | `target` means | `index` means |
+| `target_kind` | Value | Bit N of `targets` means | `index` means |
 |---------------|-------|----------------|----------------|
-| `CS_TARGET_NONE` | 0 | (must be 0) | (must be 0) |
+| `CS_TARGET_NONE` | 0 | (`targets` must be 0) | (must be 0) |
 | `CS_TARGET_INPUT_CH` | 1 | input channel 0..N-1 | (must be 0) |
 | `CS_TARGET_OUTPUT_CH` | 2 | output channel 0..N-1 | (must be 0) |
 | `CS_TARGET_DSP_CH` | 3 | DSP channel (inputs first, then outputs) | (must be 0) |
@@ -909,7 +909,8 @@ Valid bands for `CS_TARGET_DSP_BAND`: PEQ bands `0..channel_band_counts-1`
 (currently 10 per channel), plus, for `FILTER_FREQ` and `FILTER_BYPASS` only,
 the crossover bands `20..23` **on output channels only** (matching the EQ
 handler's addressing; see crossover_filters_spec.md). `FILTER_GAIN`, `FILTER_Q`
-and `FILTER_TYPE` are PEQ-only. Anything else is `CS_STATUS_INVALID_TARGET`.
+and `FILTER_TYPE` are PEQ-only. The band must exist on every selected channel.
+Anything else is `CS_STATUS_INVALID_TARGET`.
 
 ---
 
@@ -1339,13 +1340,13 @@ makes push the normal `PARAM_CHANGED` with `source = PARAM_SRC_GPIO`.
 ## 8. App integration patterns
 
 All multi-byte fields little-endian. `slot` is 0-15. Field offsets per 2.2:
-`type,noun,action,flags @0-3`, `gpio @4-5`, `event,target,index @6-8`,
-`base_bright @9`, `value @10`, `step @12`, `range_min @14`, `range_max @16`,
-`on_delay @18`, `off_delay @20`, `extras @22`, `reserved2 @23`.
+`type,noun,action,flags @0-3`, `gpio @4-5`, `targets @6`, `event,index @8-9`,
+`base_bright,extras @10-11`, `value @12`, `step @14`, `range_min @16`,
+`range_max @18`, `on_delay @20`, `off_delay @22`.
 
 ### 8.1 Enumerate capabilities (do this at connect)
 
-1. GET `CS.CAPS` -> 52-byte `CsCapsHeader`. Read `type_count`,
+1. GET `CS.CAPS` -> 51-byte `CsCapsHeader`. Read `type_count`,
    `noun_count`, `max_bindings`, and the `type_count` `CsTypeDesc` entries.
    Locate the tail fields at offset `4 + 4*type_count`; never assume a fixed
    header length.
@@ -1355,8 +1356,8 @@ All multi-byte fields little-endian. `slot` is 0-15. Field offsets per 2.2:
    except in the display page picker, which also offers `CS_NDF_DISPLAY` nouns.
 3. Build the picker UI: for each type, offer the nouns whose action mask
    intersects the type's action mask; offer only the intersecting actions.
-   For targeted nouns, offer a channel (and band) picker sized by
-   `target_count` (and the device's band layout).
+   For targeted nouns, offer a multi-select channel picker (and a band picker)
+   sized by `target_count` (and the device's band layout).
 
 ### 8.2a Rotary encoder on GPIO 27/28, master volume, 1 dB/detent, accelerated
 
@@ -1364,7 +1365,7 @@ All multi-byte fields little-endian. `slot` is 0-15. Field offsets per 2.2:
 `flags=CS_FLAG_ACCEL(0x08)`, `gpio={27,28}`, `step=256`.
 
 ```
-04 01 01 08 1B 1C 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00
+04 01 01 08 1B 1C 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00
 ```
 
 Send SET `CS.BINDING`, `wValue=<slot>`, payload=<24 bytes>, then poll GET `CS.STATUS` until
@@ -1376,7 +1377,7 @@ Send SET `CS.BINDING`, `wValue=<slot>`, payload=<24 bytes>, then poll GET `CS.ST
 `value=1`.
 
 ```
-05 03 08 00 14 FF 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00
+05 03 08 00 14 FF 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 ### 8.2c One button, three functions (GPIO 16): mute / next preset / input cycle
@@ -1390,32 +1391,32 @@ Slot A, short press toggles user mute (`event=PRESS`):
 Slot B, long press steps to the next occupied preset with wrap
 (`event=LONG(1)`, `action=INC(2)`, `flags=WRAP(0x04)`):
 ```
-01 06 02 04 10 FF 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+01 06 02 04 10 FF 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 ```
 Slot C, double press cycles the input source
 (`event=DOUBLE(2)`, `action=INC(2)`, `flags=WRAP(0x04)`, `noun=INPUT_SOURCE(7)`):
 ```
-01 07 02 04 10 FF 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+01 07 02 04 10 FF 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 ### 8.2d Sub-crossover frequency pot on GPIO 26, 40..200 Hz
 
 RP2350 example: sub output is DSP channel 12 (8 inputs + output index 4),
 crossover band 20. `type=POT(3)`, `noun=FILTER_FREQ(20=0x14)`,
-`action=ADJUST(0)`, `target=12(0x0C)`, `index=20(0x14)`,
+`action=ADJUST(0)`, `targets=1<<12(0x1000)`, `index=20(0x14)`,
 `range_min=40(0x0028)`, `range_max=200(0x00C8)`.
 
 ```
-03 14 00 00 1A FF 00 0C 14 00 00 00 00 00 28 00 C8 00 00 00 00 00 00 00
+03 14 00 00 1A FF 00 10 00 14 00 00 00 00 00 00 28 00 C8 00 00 00 00 00
 ```
 
 ### 8.2e PWM meter LED on GPIO 21 following output 1's level
 
 RP2350 example: output 1 is DSP channel 8. `type=LED_PWM(6)`,
-`noun=LEVEL(28=0x1C)`, `action=IND_LEVEL(11=0x0B)`, `target=8`.
+`noun=LEVEL(28=0x1C)`, `action=IND_LEVEL(11=0x0B)`, `targets=1<<8(0x0100)`.
 
 ```
-06 1C 0B 00 15 FF 00 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+06 1C 0B 00 15 FF 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 ### 8.2f Hold-to-test: momentary siggen button on GPIO 17
@@ -1423,7 +1424,7 @@ RP2350 example: output 1 is DSP channel 8. `type=LED_PWM(6)`,
 `type=BUTTON(1)`, `noun=SIGGEN(25=0x19)`, `action=MOMENTARY(9)`, `value=1`.
 
 ```
-01 19 09 00 11 FF 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00
+01 19 09 00 11 FF 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 Configure the signal first (`MEAS.SIGGEN_CONFIG`); the button starts and
@@ -1439,7 +1440,7 @@ of the active input crosses -50 dB and drops only after 10 unbroken minutes
 below it.
 
 ```
-05 33 0A 00 16 FF 00 00 00 00 00 CE 00 00 00 00 00 00 00 00 70 17 00 00
+05 33 0A 00 16 FF 00 00 00 00 00 00 00 CE 00 00 00 00 00 00 00 00 70 17
 ```
 
 Two integration cautions. Keep the threshold above -60 dB: the meter floor
@@ -1526,7 +1527,7 @@ does not break existing hosts.
    pending slot with other commands (like `FILTER.BAND`), the handler answers
    `VC_ERR_BUSY` while that slot is owed and `cs_noun_dispatch()` returns
    `false` so the engine retries.
-4. If the noun is targeted, extend `cs_noun_validate_target()` if the generic
+4. If the noun is targeted, extend `cs_noun_validate_target_ch()` if the generic
    kinds do not cover it.
 5. Document it in section 5 here.
 
@@ -1621,8 +1622,8 @@ are flash-persistent) and try the decoder before the hash fallback.
 ## 11. Compatibility
 
 Caps v9 and later carry their compatibility notes in the companion specs.
-Groups and macros (caps v9, directory V18) are in
-`control_surfaces_groups_macros_spec.md`, the I2C display bundle (caps
+Macros (caps v9, directory V18) and channel selection (caps v27, directory V30)
+are in `control_surfaces_macros_spec.md`, the I2C display bundle (caps
 v10-v13, directory V19) in `control_surfaces_display_spec.md`, and auxiliary
 outputs (caps v18, directory V21) in `control_surfaces_aux_spec.md`. Caps
 v14-v16 appended subharmonic synthesizer nouns and widened three of their
@@ -1652,6 +1653,21 @@ every other GET keeps its length, so external clients doing exact-length
 readback are unaffected until they opt in. The directory becomes V21, which is
 byte-identical to V19; the V20 aux table is dropped, so any aux output
 configured on a V20 build is lost and must be recreated as a binding slot.
+
+### 11.0 v26 -> v27 (directory V30)
+
+- **`CsBinding` and `IrCommand` keep their size and change their layout.** The
+  one-byte `target` becomes the 16-bit mask `targets`, and the other fields move
+  so that every 16-bit field stays aligned (2.2, 2.7). Macro steps and display
+  pages change the same way.
+- **The reshaped records have new command numbers.** `CS.BINDING` is 0x23,
+  `CS.IR_CMD` 0x34, `CS.MACRO` 0x53, `CS.MACRO_STEP` 0x54 and `CS.DISPLAY_PAGE`
+  0x74. The old numbers are unknown commands, so a host built for v26 is refused
+  rather than misread.
+- Target groups are gone, with `CS_FLAG_GROUP`, `CS.GROUP` and status `0x1F`.
+  `CS.CAPS` is 51 bytes and `CS.EXT_STATUS` 12.
+- Stored settings convert on first boot. The rules are in
+  `control_surfaces_macros_spec.md` section 5.
 
 ### 11.1 v7 -> v8 (caps version 8, directory unchanged)
 

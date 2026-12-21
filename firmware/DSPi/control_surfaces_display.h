@@ -33,13 +33,15 @@ void cs_display_reset(void);
 void cs_display_load_stored(void);
 
 // Event hook from the engine's op initiators: the item a control just
-// adjusted (grouped = target is a group index).  Drives the overlay.
-void cs_display_note_adjust(uint8_t noun, uint8_t target, uint8_t index,
-                            bool grouped);
+// adjusted.  Drives the overlay.
+void cs_display_note_adjust(uint8_t noun, uint16_t targets, uint8_t index);
 
 // A change made from off the device (a phone's volume): pops like an adjustment but leaves an armed
 // edit alone and does not extend its timeout.
-void cs_display_note_remote(uint8_t noun, uint8_t target, uint8_t index);
+void cs_display_note_remote(uint8_t noun, uint16_t targets, uint8_t index);
+
+// The function half of an automatic page title ("Gain"); "?" for an unknown noun.
+const char *cs_display_noun_label(uint8_t noun);
 
 // Page / edit state for the DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE
 // nouns.  All are no-ops / idle reads without a live component.

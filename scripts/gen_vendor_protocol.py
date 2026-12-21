@@ -25,7 +25,7 @@ DEFAULT_LEGACY_MAP = os.path.join(REPO, "Documentation", "protocol", "legacy_map
 ADDR_KINDS = (
     "NONE", "CHANNEL", "INPUT", "OUTPUT", "OUTPUT_ALL", "SLOT", "PIN_OUTPUT",
     "PRESET", "CH_BAND", "IN_OUT", "SOURCE", "SPDIF_RX", "I2S_PAIR", "ROLE",
-    "CS_SLOT", "CS_SUB", "CS_GROUP", "CS_MACRO", "CS_MACRO_STEP", "CS_PAGE",
+    "CS_SLOT", "CS_SUB", "CS_MACRO", "CS_MACRO_STEP", "CS_PAGE",
     "CS_NOUN", "PAGE", "PAGE_CMD", "OFFSET", "INDEX", "CS_SLOT_TYPE",
 )
 # Canonical order; JSON lists flags in this order whatever the source order was.
@@ -48,7 +48,6 @@ ADDR_DOC = {
     "ROLE": "role 0-1",
     "CS_SLOT": "CS slot",
     "CS_SUB": "CS sub-slot",
-    "CS_GROUP": "CS group",
     "CS_MACRO": "CS macro",
     "CS_MACRO_STEP": "CS macro step",
     "CS_PAGE": "CS page",
@@ -626,6 +625,9 @@ STATUS_SELECTORS = {
 
 # The documented replacement of every retired opcode (legacy_map.json marks them "retired").
 RETIRED_TEXT = {
+    "SET_CS_GROUP": "None. Set the channels in the `targets` field of each `CS.BINDING` (`0x0A23`), `CS.IR_CMD` "
+                    "(`0x0A34`), `CS.MACRO_STEP` (`0x0A54`) and `CS.DISPLAY_PAGE` (`0x0A74`)",
+    "GET_CS_GROUP": "None. Each record holds its own channels",
     "SET_PREAMP": "Write `ROUTE.PREAMP` (`0x0540`) once per input channel, `wValue` = input channel "
                   "(0 to 1 on RP2040, 0 to 7 on RP2350), payload f32 dB",
     "GET_PREAMP": "Read `ROUTE.PREAMP` (`0x0540`) with `wValue` 0. 1.1.6 returned input channel 0",
@@ -780,6 +782,8 @@ def _cases(node):
 def _kind(g, op, usb_dir, node):
     if node.get("retired"):
         return "retired"
+    if node.get("reshaped"):
+        return "reshaped"
     k = node["kind"]
     if k in ("act_value", "act_addr", "act_packed"):
         return "action"
@@ -819,7 +823,9 @@ def _map_row(g, code, op, old_dir, sel, usb_dir, node, kind):
     is_get = k == "direct" and usb_dir == "in"
     if k == "direct":
         addr = _field_text(node.get("addr"), "old")
-        if is_get:
+        if node.get("reshaped"):
+            payload = "new layout"
+        elif is_get:
             payload = "-"
         elif node.get("trunc"):
             payload = "first %d bytes" % node["trunc"]

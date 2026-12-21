@@ -8,18 +8,19 @@ import struct
 
 from ..framework import Skip, test
 from ..helpers import expect_stall, registry, require_page
-from ._cs import AUX_TYPES, CS, PENDING, cs_limits, cs_snapshot, cs_status, put_record, restore_preview
+from ._cs import (AUX_TYPES, CS, PENDING, binding, cs_limits, cs_settle, cs_snapshot, cs_status, display_page, ir_cmd, macro_step,
+                  put_record, restore_preview)
 
+INVALID_VALUE, INVALID_TARGET = 0x14, 0x17
 INVALID_AUX = 0x26
 NO_IR = 0x1E
 TYPE_IR = 7
 
-# Known-valid records from the golden script (tools/dspi_test/golden/script.py).
-IR_REC = struct.pack("<BBBBBBhhBBI", 3, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0x00FF12ED)
-GROUP_REC = struct.pack("<I32s", 0x05, b"PagedGrp")
-STEP0 = struct.pack("<BBBBBBhhH", 3, 5, 0, 0, 0, 0, 1, 0, 0)
-STEP1 = struct.pack("<BBBBBBhhH", 9, 4, 0, 0, 0, 0, 0, 0, 10)
-PAGE_REC = bytes([17, 1, 0, 0x09])
+# Known-valid records of the golden scripts (tools/dspi_test/golden/script_*.json).
+IR_REC = ir_cmd(3, 4, code=0x00FF12ED)
+STEP0 = macro_step(3, 5, value=1)
+STEP1 = macro_step(9, 4, pre_delay=10)
+PAGE_REC = display_page(17, targets=0x02, flags=0x09, label=b"GoldPage")
 
 
 @test("paged_cs")
@@ -47,7 +48,7 @@ def pcs_reads_shape(dev, profile, chk):
     """Every CS GET has its table size; MACRO agrees with MACRO_HEADER + MACRO_STEP, AUX_ALL with AUX_STATE/LEVEL."""
     require_page(dev, CS)
     lim = cs_limits(dev)
-    chk.eq(len(dev.pget("CS.CAPS")), 52, "CAPS length")
+    chk.eq(len(dev.pget("CS.CAPS")), 51, "CAPS length")
     for n in range(lim["nouns"]):
         d = dev.pget("CS.NOUN_DESC", addr=n)
         if chk.eq(len(d), 12, f"NOUN_DESC {n} length"):
@@ -56,7 +57,8 @@ def pcs_reads_shape(dev, profile, chk):
     st = dev.pget("CS.STATUS")
     chk.eq(len(st), 41, "STATUS length")
     chk.member(st[3], (0, 1), "STATUS dirty flag")
-    chk.eq(len(dev.pget("CS.EXT_STATUS")), 24, "EXT_STATUS length")
+    chk.eq(dev.pget("CS.EXT_STATUS")[:2], bytes([lim["macros"], lim["steps"]]), "EXT_STATUS limits")
+    chk.eq(len(dev.pget("CS.EXT_STATUS")), 12, "EXT_STATUS length")
     chk.ok(len(dev.pget("CS.IR_LEARN_STATUS")) > 0, "IR_LEARN_STATUS answers")
     aux_all = dev.pget("CS.AUX_ALL")
     chk.eq(len(aux_all), 48, "AUX_ALL length")
@@ -73,8 +75,6 @@ def pcs_reads_shape(dev, profile, chk):
             expect_stall(chk, lambda: dev.pget("CS.AUX_LEVEL", addr=s), "VC_ERR_STATE", f"AUX_LEVEL {s}, not an aux")
     for i in range(lim["ir"]):
         chk.eq(len(dev.pget("CS.IR_CMD", addr=i)), 16, f"IR_CMD {i} length")
-    for g in range(lim["groups"]):
-        chk.eq(len(dev.pget("CS.GROUP", addr=g)), 36, f"GROUP {g} length")
     for m in range(lim["macros"]):
         mac = dev.pget("CS.MACRO", addr=m)
         chk.eq(len(mac), 132, f"MACRO {m} length")
@@ -91,7 +91,9 @@ def pcs_reads_shape(dev, profile, chk):
     chk.ok(cfg[10] == 0 or 10 <= cfg[10] <= 250, f"DISPLAY_CONFIG scroll step {cfg[10]} is 0 or 10-250")
     chk.eq(cfg[11], 0, "DISPLAY_CONFIG reserved")
     for p in range(lim["pages"]):
-        chk.eq(len(dev.pget("CS.DISPLAY_PAGE", addr=p)), 4, f"DISPLAY_PAGE {p} length")
+        pg = dev.pget("CS.DISPLAY_PAGE", addr=p)
+        chk.eq(len(pg), 24, f"DISPLAY_PAGE {p} length")
+        chk.eq(pg[23:], b"\0", f"DISPLAY_PAGE {p} label ends in NUL")
     ds = dev.pget("CS.DISPLAY_STATUS")
     chk.eq(len(ds), 8, "DISPLAY_STATUS length")
     chk.in_range(ds[0], 0, 3, "display init state")
@@ -107,7 +109,7 @@ def pcs_address_errors(dev, profile, chk):
     lim = cs_limits(dev)
     before = cs_status(dev)["raw"]
     bad_get = [("CS.NOUN_DESC", lim["nouns"]), ("CS.BINDING", lim["slots"]), ("CS.SLOT_NAME", lim["slots"]),
-               ("CS.SLOT_NAME", 0x0100), ("CS.IR_CMD", lim["ir"]), ("CS.GROUP", lim["groups"]),
+               ("CS.SLOT_NAME", 0x0100), ("CS.IR_CMD", lim["ir"]),
                ("CS.MACRO", lim["macros"]), ("CS.MACRO_HEADER", lim["macros"]),
                ("CS.MACRO_STEP", lim["steps"] << 8), ("CS.MACRO_STEP", lim["macros"]),
                ("CS.AUX_STATE", lim["slots"]), ("CS.AUX_LEVEL", lim["slots"]), ("CS.DISPLAY_PAGE", lim["pages"])]
@@ -116,10 +118,10 @@ def pcs_address_errors(dev, profile, chk):
     for name, a in bad_get:
         expect_stall(chk, lambda: dev.pget(name, addr=a), "VC_ERR_ADDRESS", f"GET {name} @0x{a:04X}")
     bad_set = [("CS.BINDING", lim["slots"], 24), ("CS.SLOT_NAME", lim["slots"], 4), ("CS.IR_CMD", lim["ir"], 16),
-               ("CS.GROUP", lim["groups"], 36), ("CS.MACRO_HEADER", lim["macros"], 36),
+               ("CS.MACRO_HEADER", lim["macros"], 36),
                ("CS.MACRO_STEP", lim["steps"] << 8, 12), ("CS.MACRO_FIRE", lim["macros"], 0),
                ("CS.AUX_STATE", lim["slots"], 1), ("CS.AUX_LEVEL", lim["slots"], 2),
-               ("CS.DISPLAY_PAGE", lim["pages"], 4), ("CS.DISPLAY_CONFIG", 1, 12),
+               ("CS.DISPLAY_PAGE", lim["pages"], 24), ("CS.DISPLAY_CONFIG", 1, 12),
                ("CS.MACRO_CANCEL", 1, 0), ("CS.IR_LEARN_CANCEL", 1, 0)]
     for name, a, n in bad_set:
         expect_stall(chk, lambda: dev.pset(name, bytes(n), addr=a), "VC_ERR_ADDRESS", f"SET {name} @0x{a:04X}")
@@ -132,10 +134,10 @@ def pcs_length_and_direction(dev, profile, chk):
     require_page(dev, CS)
     before = cs_status(dev)["raw"]
     bad_len = [("CS.BINDING", 23), ("CS.BINDING", 25), ("CS.SLOT_NAME", 0), ("CS.SLOT_NAME", 33),
-               ("CS.IR_CMD", 15), ("CS.IR_CMD", 17), ("CS.GROUP", 35), ("CS.GROUP", 37), ("CS.MACRO_HEADER", 35),
+               ("CS.IR_CMD", 15), ("CS.IR_CMD", 17), ("CS.MACRO_HEADER", 35),
                ("CS.MACRO_STEP", 11), ("CS.MACRO_STEP", 13), ("CS.AUX_STATE", 0), ("CS.AUX_STATE", 2),
                ("CS.AUX_LEVEL", 1), ("CS.DISPLAY_CONFIG", 11), ("CS.DISPLAY_CONFIG", 13),
-               ("CS.DISPLAY_PAGE", 3), ("CS.SAVE", 1), ("CS.REVERT", 1), ("CS.MACRO_FIRE", 1),
+               ("CS.DISPLAY_PAGE", 23), ("CS.DISPLAY_PAGE", 25), ("CS.SAVE", 1), ("CS.REVERT", 1), ("CS.MACRO_FIRE", 1),
                ("CS.MACRO_CANCEL", 1), ("CS.IR_LEARN_ARM", 1), ("CS.IR_LEARN_CANCEL", 1)]
     for name, n in bad_len:
         expect_stall(chk, lambda: dev.pset(name, bytes(n)), "VC_ERR_LENGTH", f"{n}-byte SET {name}")
@@ -156,7 +158,7 @@ def pcs_ir_learn_and_macro_actions(dev, profile, chk):
     if dev.pget("CS.IR_LEARN_STATUS")[0] != 0:
         raise Skip("IR learn is not idle")
     ext = dev.pget("CS.EXT_STATUS")
-    if ext[3] != 0xFF:
+    if ext[2] != 0xFF:
         raise Skip("a macro is running")
     empty = [m for m in range(lim["macros"]) if dev.pget("CS.MACRO", addr=m)[32] == 0]
     if not empty:
@@ -167,7 +169,7 @@ def pcs_ir_learn_and_macro_actions(dev, profile, chk):
         chk.eq(dev.pget("CS.IR_LEARN_STATUS")[0], 0, f"learn still idle ({k})")
     m = empty[-1]
     chk.eq(dev.pset("CS.MACRO_FIRE", addr=m), 0, f"MACRO_FIRE of empty macro {m}")
-    chk.eq(dev.pget("CS.EXT_STATUS")[3], 0xFF, "an empty macro never runs")
+    chk.eq(dev.pget("CS.EXT_STATUS")[2], 0xFF, "an empty macro never runs")
     chk.eq(dev.pset("CS.MACRO_CANCEL"), 0, "MACRO_CANCEL while idle")
     chk.eq(dev.pset("CS.MACRO_FIRE", addr=m), 0, f"MACRO_FIRE of empty macro {m} again")
     chk.eq(dev.pset("CS.MACRO_CANCEL"), 0, "MACRO_CANCEL again")
@@ -228,15 +230,14 @@ def pcs_preview_roundtrip_and_save(dev, profile, chk):
             raise Skip("no empty record of every kind")
         return idx[-1]
     slot = last_free(snap["binding"], 24)
-    sub, grp, mac, page = (last_free(snap["ir"], 16), last_free(snap["group"], 40),
-                           last_free(snap["macro"], 132), last_free(snap["page"], 4))
+    sub, mac, page = last_free(snap["ir"], 16), last_free(snap["macro"], 132), last_free(snap["page"], 24)
 
     def put(name, payload, addr, tag):
         err = put_record(dev, name, payload, addr, tag)
         chk.ok(err is None, err or "")
 
     try:
-        rec = bytes([0, 17, 0, 0, 0, 0, 0, 1]) + bytes(16)   # CS_TYPE_NONE: stored, never claims a pin
+        rec = binding(noun=17, gpio=(0, 0), targets=0x02)   # CS_TYPE_NONE: stored, never claims a pin
         put("CS.BINDING", rec, slot, slot)
         chk.eq(dev.pget("CS.BINDING", addr=slot), rec, "BINDING round trip")
         rec2 = bytes([0, 18]) + rec[2:]
@@ -253,12 +254,6 @@ def pcs_preview_roundtrip_and_save(dev, profile, chk):
         put("CS.IR_CMD", IR_REC, sub, 0x80 | sub)
         chk.eq(dev.pget("CS.IR_CMD", addr=sub), IR_REC, "IR_CMD round trip")
 
-        put("CS.GROUP", GROUP_REC, grp, 0x40 | grp)
-        chk.eq(dev.pget("CS.GROUP", addr=grp), GROUP_REC, "GROUP round trip")
-        grp2 = GROUP_REC[:4] + b"OtherGrp".ljust(32, b"\0")
-        put("CS.GROUP", grp2, grp, 0x40 | grp)
-        chk.eq(dev.pget("CS.GROUP", addr=grp), grp2, "a second GROUP write replaces the record")
-
         put("CS.MACRO_STEP", STEP0, mac, 0x60 | mac)
         chk.eq(dev.pget("CS.MACRO_STEP", addr=mac), STEP0, "MACRO_STEP 0 round trip")
         put("CS.MACRO_STEP", STEP1, (1 << 8) | mac, 0x60 | mac)
@@ -272,6 +267,24 @@ def pcs_preview_roundtrip_and_save(dev, profile, chk):
 
         put("CS.DISPLAY_PAGE", PAGE_REC, page, 0x50 | page)
         chk.eq(dev.pget("CS.DISPLAY_PAGE", addr=page), PAGE_REC, "DISPLAY_PAGE round trip")
+        full = display_page(17, targets=0x03, label=b"L" * 19)
+        put("CS.DISPLAY_PAGE", full, page, 0x50 | page)
+        chk.eq(dev.pget("CS.DISPLAY_PAGE", addr=page), full[:23] + b"\0", "a 19-byte label keeps a NUL terminator")
+
+        # Refused records leave the stored one alone and post their reason.
+        for name, a, tag, payload, why, what in (
+                ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17), INVALID_TARGET, "no channels"),
+                ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17, targets=0x8001), INVALID_TARGET,
+                 "one unknown channel"),
+                ("CS.IR_CMD", sub, 0x80 | sub, ir_cmd(3, 4, targets=0x01, code=1), INVALID_TARGET,
+                 "channels on an untargeted noun"),
+                ("CS.IR_CMD", sub, 0x80 | sub, ir_cmd(18, 4, targets=0x03, flags=0x20, code=1), INVALID_VALUE,
+                 "flag 0x20")):
+            was = dev.pget(name, addr=a)
+            dev.pset(name, payload, addr=a)
+            st = cs_settle(dev)
+            chk.eq(st and (st["last"], st["slot"]), (why, tag), f"{name} with {what} is refused")
+            chk.eq(dev.pget(name, addr=a), was, f"{name} with {what} changes nothing")
 
         cfg = bytearray(snap["display"])
         cfg[6] ^= 1                                   # brightness, one step

@@ -1,6 +1,6 @@
 # DSPi Client Update Guide: Firmware 1.1.7
 
-*Last updated: 2026-11-22*
+*Last updated: 2026-12-21*
 
 This is the short version of the host migration guide. It covers only what a client must change to work with firmware 1.1.7. The full guide, [`vendor_protocol_migration_guide.md`](vendor_protocol_migration_guide.md), adds worked examples, every reply layout, transport detail and appendices for the ESP32 front panel, DSPi Console for macOS, DSPi Link and DSPi Terminal. Links in the tables below lead to it when this file has no matching section.
 
@@ -110,7 +110,7 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 
 - **Old dir.** `W` was an OUT transfer, `R` an IN transfer, and `W-as-R` an IN transfer that changed state.
 - **Old wValue.** Which old requests the row covers. `old & 0xFF = 2` means "old requests whose `wValue` low byte was 2".
-- **Change.** `same` and `folded` mean only the number changed. `action` means a write-as-read became a SET. `split` means one opcode became several commands. `custom` means the payload or reply changed shape, and section 6 explains it. `retired` means there is no new command.
+- **Change.** `same` and `folded` mean only the number changed. `action` means a write-as-read became a SET. `reshaped` means the record or reply has a new layout, given in `../commands.md` section 15. `split` means one opcode became several commands. `custom` means the payload or reply changed shape, and section 6 explains it. `retired` means there is no new command.
 - **ID.** The 16-bit ID. Send the high byte as the `wIndex` high byte and the low byte as `bRequest`.
 - **New dir.** `G` a GET, `S` a SET with payload, `S0` a SET with no payload.
 - **New wValue.** An expression of the old `wValue`, called `old`. `0` means the constant 0.
@@ -158,18 +158,18 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x1D | `SET_SUBHARM_SELECT` | W | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | S | `0` | unchanged | 1 |
 | 0x1E | `GET_SUBHARM_SELECT` | R | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | G | `0` | - | 1 |
 | 0x1F | `GET_SUBHARM_METER` | R | any | same | `FX.SUBHARM_METER` | `0x082F` | G | `0` | - | var |
-| 0x20 | `SET_CS_GROUP` | W | any | folded | `CS.GROUP` | `0x0A40` | S | `old` | unchanged | 36 |
-| 0x21 | `GET_CS_GROUP` | R | any | folded | `CS.GROUP` | `0x0A40` | G | `old` | - | 36 |
+| 0x20 | `SET_CS_GROUP` | W | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0x21 | `GET_CS_GROUP` | R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
 | 0x22 | `SET_CS_MACRO` | W | any | same | `CS.MACRO_HEADER` | `0x0A51` | S | `old` | unchanged | 36 |
-| 0x23 | `GET_CS_MACRO` | R | any | same | `CS.MACRO` | `0x0A50` | G | `old` | - | 132 |
-| 0x24 | `SET_CS_MACRO_STEP` | W | any | same | `CS.MACRO_STEP` | `0x0A52` | S | `old` | unchanged | 12 |
+| 0x23 | `GET_CS_MACRO` | R | any | reshaped | `CS.MACRO` | `0x0A53` | G | `old` | new layout | 132 |
+| 0x24 | `SET_CS_MACRO_STEP` | W | any | reshaped | `CS.MACRO_STEP` | `0x0A54` | S | `old` | new layout | 12 |
 | 0x25 | [`CS_MACRO_FIRE`](vendor_protocol_migration_guide.md#cs_macro_fire-0x25) | W-as-R | 0xFFFF | split | `CS.MACRO_CANCEL` | `0x0A59` | S0 | `0` | none | 0 |
 | 0x25 | [`CS_MACRO_FIRE`](vendor_protocol_migration_guide.md#cs_macro_fire-0x25) | W-as-R | any other | split | `CS.MACRO_FIRE` | `0x0A58` | S0 | `old` | none | 0 |
-| 0x26 | `GET_CS_EXT_STATUS` | R | any | same | `CS.EXT_STATUS` | `0x0A13` | G | `0` | - | 24 |
+| 0x26 | `GET_CS_EXT_STATUS` | R | any | reshaped | `CS.EXT_STATUS` | `0x0A13` | G | `0` | new layout | 12 |
 | 0x27 | `SET_CS_DISPLAY_CFG` | W | any | same | `CS.DISPLAY_CONFIG` | `0x0A70` | S | `0` | unchanged | 12 |
 | 0x28 | [`GET_CS_DISPLAY_CFG`](#get_cs_display_cfg-0x28) | R | any | custom | `CS.DISPLAY_CAPS` G, `CS.DISPLAY_CONFIG` G | `0x0A71`, `0x0A70` | - | see recipe | [see recipe](#get_cs_display_cfg-0x28) | see recipe |
-| 0x29 | `SET_CS_DISPLAY_PAGE` | W | any | folded | `CS.DISPLAY_PAGE` | `0x0A72` | S | `old` | unchanged | 4 |
-| 0x2A | `GET_CS_DISPLAY_PAGE` | R | any | folded | `CS.DISPLAY_PAGE` | `0x0A72` | G | `old` | - | 4 |
+| 0x29 | `SET_CS_DISPLAY_PAGE` | W | any | reshaped | `CS.DISPLAY_PAGE` | `0x0A74` | S | `old` | new layout | 24 |
+| 0x2A | `GET_CS_DISPLAY_PAGE` | R | any | reshaped | `CS.DISPLAY_PAGE` | `0x0A74` | G | `old` | new layout | 24 |
 | 0x2B | `GET_CS_DISPLAY_STATUS` | R | any | same | `CS.DISPLAY_STATUS` | `0x0A73` | G | `0` | - | 8 |
 | 0x2C | `SET_SUBHARM_SOLO` | W | any | folded | `FX.SUBHARM_SOLO` | `0x082B` | S | `0` | unchanged | 1 |
 | 0x2D | `GET_SUBHARM_SOLO` | R | any | folded | `FX.SUBHARM_SOLO` | `0x082B` | G | `0` | - | 1 |
@@ -322,9 +322,9 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x81 | [`LIMITER`](vendor_protocol_migration_guide.md#limiter-0x81) | R | any other | split | none | - | - | - | 1.1.6 STALLed it | - |
 | 0x82 | `GET_CLOCK_DIAG` | R | any | same | `DIAG.CLOCK_DIAG` (DSPI_CLOCK_DIAG) | `0xF010` | G | `0` | - | var |
 | 0x83 | [`CLEAR_CLIPS`](#clear_clips-0x83) | W-as-R | any | custom | `MEAS.CLIP_FLAGS` G, `MEAS.CLIP_CLEAR` S | `0x0911`, `0x0912` | - | see recipe | [see recipe](#clear_clips-0x83) | see recipe |
-| 0x84 | `SET_CS_BINDING` | W | any | folded | `CS.BINDING` | `0x0A20` | S | `old` | unchanged | 24 |
-| 0x85 | `GET_CS_BINDING` | R | any | folded | `CS.BINDING` | `0x0A20` | G | `old` | - | 24 |
-| 0x86 | [`GET_CS_CAPS`](vendor_protocol_migration_guide.md#get_cs_caps-0x86) | R | 0xFFFF | split | `CS.CAPS` | `0x0A10` | G | `0` | - | 52 |
+| 0x84 | `SET_CS_BINDING` | W | any | reshaped | `CS.BINDING` | `0x0A23` | S | `old` | new layout | 24 |
+| 0x85 | `GET_CS_BINDING` | R | any | reshaped | `CS.BINDING` | `0x0A23` | G | `old` | new layout | 24 |
+| 0x86 | [`GET_CS_CAPS`](vendor_protocol_migration_guide.md#get_cs_caps-0x86) | R | 0xFFFF | split | `CS.CAPS` | `0x0A10` | G | `0` | new layout | 51 |
 | 0x86 | [`GET_CS_CAPS`](vendor_protocol_migration_guide.md#get_cs_caps-0x86) | R | any other | split | `CS.NOUN_DESC` | `0x0A11` | G | `old` | - | 12 |
 | 0x87 | `GET_CS_STATUS` | R | any | same | `CS.STATUS` | `0x0A12` | G | `0` | - | 41 |
 | 0x88 | `SET_I2S_CLOCK_MODE` | W | any | folded | `CLOCK.I2S_CLOCK_MODE` | `0x0C12` | S | `0` | unchanged | 1 |
@@ -332,8 +332,8 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x8A | `GET_I2S_SLAVE_STATUS` | R | any | same | `CLOCK.I2S_SLAVE_STATUS` | `0x0C13` | G | `0` | - | 16 |
 | 0x8B | `SET_CS_NAME` | W | any | folded | `CS.SLOT_NAME` | `0x0A21` | S | `old` | first 32 bytes | 1-32 |
 | 0x8C | `GET_CS_NAME` | R | any | folded | `CS.SLOT_NAME` | `0x0A21` | G | `old & 0xFF` | - | 32 |
-| 0x8D | `SET_CS_IR_CMD` | W | any | folded | `CS.IR_CMD` | `0x0A30` | S | `old` | unchanged | 16 |
-| 0x8E | `GET_CS_IR_CMD` | R | any | folded | `CS.IR_CMD` | `0x0A30` | G | `old` | - | 16 |
+| 0x8D | `SET_CS_IR_CMD` | W | any | reshaped | `CS.IR_CMD` | `0x0A34` | S | `old` | new layout | 16 |
+| 0x8E | `GET_CS_IR_CMD` | R | any | reshaped | `CS.IR_CMD` | `0x0A34` | G | `old` | new layout | 16 |
 | 0x8F | [`CS_IR_LEARN`](vendor_protocol_migration_guide.md#cs_ir_learn-0x8f) | W-as-R | 0 | split | `CS.IR_LEARN_CANCEL` | `0x0A33` | S0 | `0` | none | 0 |
 | 0x8F | [`CS_IR_LEARN`](vendor_protocol_migration_guide.md#cs_ir_learn-0x8f) | W-as-R | 1 | split | `CS.IR_LEARN_ARM` | `0x0A32` | S0 | `0` | none | 0 |
 | 0x8F | [`CS_IR_LEARN`](vendor_protocol_migration_guide.md#cs_ir_learn-0x8f) | W-as-R | 2 | split | `CS.IR_LEARN_STATUS` | `0x0A31` | G | `0` | - | 8 |
@@ -562,6 +562,8 @@ These 1.1.6 requests have no command in 1.1.7.
 
 | Old | Old name | Old dir | Replacement |
 |---|---|---|---|
+| 0x20 | `SET_CS_GROUP` | W | None. Set the channels in the `targets` field of each `CS.BINDING` (`0x0A23`), `CS.IR_CMD` (`0x0A34`), `CS.MACRO_STEP` (`0x0A54`) and `CS.DISPLAY_PAGE` (`0x0A74`) |
+| 0x21 | `GET_CS_GROUP` | R | None. Each record holds its own channels |
 | 0x44 | `SET_PREAMP` | W | Write `ROUTE.PREAMP` (`0x0540`) once per input channel, `wValue` = input channel (0 to 1 on RP2040, 0 to 7 on RP2350), payload f32 dB |
 | 0x45 | `GET_PREAMP` | R | Read `ROUTE.PREAMP` (`0x0540`) with `wValue` 0. 1.1.6 returned input channel 0 |
 | 0x50 | `GET_STATUS` `wValue` 0 | R | `MEAS.LEVELS`, u16 at offsets 0 and 2 |

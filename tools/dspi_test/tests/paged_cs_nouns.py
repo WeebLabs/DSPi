@@ -10,7 +10,7 @@ import time
 from ..device import PagedStall, Stall
 from ..framework import Skip, test
 from ..helpers import BAND_FMT, band_addr, require_page, set_retry_busy
-from ._cs import AUX_TYPES, CS, PENDING, cs_limits, cs_settle, cs_snapshot, cs_status, restore_preview
+from ._cs import AUX_TYPES, CS, PENDING, cs_limits, cs_settle, cs_snapshot, cs_status, macro_step, restore_preview
 
 # CsNoun numbers (control_surfaces.h).
 MASTER_VOLUME, USER_MUTE, PRESET, CLIP, LEVELLER_SPEED = 1, 2, 6, 8, 14
@@ -22,7 +22,8 @@ SUBHARM_LOW, SUBHARM_BOOST, SUBHARM_TOP, SUBHARM_SELECT = 58, 60, 61, 62
 TUBE_DRIVE, LIMITER_THRESHOLD, LIMITER_RELEASE = 71, 75, 76
 
 INC, DEC, SET, TRIGGER = 2, 3, 5, 7
-FLAG_GROUP = 0x20
+TARGETED = {PREAMP, OUTPUT_GAIN, OUTPUT_MUTE, FILTER_FREQ, FILTER_GAIN, FILTER_Q, FILTER_TYPE, FILTER_BYPASS,
+            LIMITER_THRESHOLD, LIMITER_RELEASE}
 PEAKING, LOWSHELF, LT = 1, 2, 11
 FLAT_WHEN_ZERO_GAIN = (PEAKING, LOWSHELF, 3, 9, 10)
 QP = 777                      # marker Qp: survives only if every RMW carries the stored value
@@ -36,8 +37,11 @@ def _f32(b):
     return struct.unpack("<f", b)[0]
 
 
-def _step(noun, action, value=0, target=0, index=0, flags=0, step=0):
-    return struct.pack("<BBBBBBhhH", noun, action, flags, target, index, 0, value, step, 0)
+def _step(noun, action, value=0, target=0, index=0, step=0, targets=None):
+    """One macro step on channel `target`, or on every channel of the `targets` mask."""
+    if targets is None:
+        targets = 1 << target if noun in TARGETED else 0
+    return macro_step(noun, action, targets, value, step, index)
 
 
 def _poll(read, done, timeout_s=2.0):
@@ -58,9 +62,9 @@ def _poll(read, done, timeout_s=2.0):
 
 
 class _Ctx:
-    def __init__(self, dev, chk, profile, lim, mac, grp):
+    def __init__(self, dev, chk, profile, lim, mac):
         self.dev, self.chk, self.profile, self.lim = dev, chk, profile, lim
-        self.mac, self.grp = mac, grp
+        self.mac = mac
         self.seen = []
 
     def put(self, name, payload, addr, tag):
@@ -79,7 +83,7 @@ class _Ctx:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             try:
-                if self.dev.pget("CS.EXT_STATUS")[3] == 0xFF:
+                if self.dev.pget("CS.EXT_STATUS")[2] == 0xFF:
                     return
             except (Stall, OSError):
                 self.dev.wait_ready()
@@ -296,18 +300,16 @@ def _case_eq(c):
         _band_case(c, "FILTER_BYPASS SET 1 (flat band)", [_step(FILTER_BYPASS, SET, 1, a, band)],
                    a, band, lambda v: v == (PEAKING, 1, QP, 1000.0, v[4], 0.0) and abs(v[4] - 0.707) < 1e-6)
 
-        # Two members in one pump: the second always meets the first's pending apply (BUSY, retried).
+        # Two channels in one pump: the second always meets the first's pending apply (BUSY, retried).
         flat = (PEAKING, 1, QP, 1000.0, 0.707, 0.0)
         _band_put(c, a, band, flat)
         _band_put(c, b, band, flat)
-        grp_rec = struct.pack("<I32s", (1 << a) | (1 << b), b"NounGroup")
-        c.put("CS.GROUP", grp_rec, c.grp, 0x40 | c.grp)
-        c.run([_step(FILTER_FREQ, SET, 3000, c.grp, band, flags=FLAG_GROUP)])
+        c.run([_step(FILTER_FREQ, SET, 3000, index=band, targets=(1 << a) | (1 << b))])
         for ch in (a, b):
             v = _poll(lambda: struct.unpack(BAND_FMT, _band(c.dev, ch, band)), lambda v: near(v[3], 3000.0))
             c.chk.ok(near(v[3], 3000.0) and v[:3] == (PEAKING, 1, QP),
-                     f"group FILTER_FREQ SET 3000 Hz reaches channel {ch} through the BUSY retry: {v}")
-            c.record(f"group FILTER_FREQ ch {ch}", round(v[3], 2))
+                     f"two-channel FILTER_FREQ SET 3000 Hz reaches channel {ch} through the BUSY retry: {v}")
+            c.record(f"two-channel FILTER_FREQ ch {ch}", round(v[3], 2))
     finally:
         for ch, rec in ((a, orig[0]), (b, orig[1])):
             set_retry_busy(c.dev, "FILTER.BAND", rec, band_addr(ch, band))
@@ -366,16 +368,15 @@ def pcsn_macro_noun_dispatch(dev, profile, chk):
         raise Skip("Control Surfaces has an unsaved preview")
     if st0["last"] == PENDING:
         raise Skip("a deferred CS request is still pending")
-    if dev.pget("CS.EXT_STATUS")[3] != 0xFF:
+    if dev.pget("CS.EXT_STATUS")[2] != 0xFF:
         raise Skip("a macro is running")
     snap = cs_snapshot(dev, lim)
     if any(b[0] in AUX_TYPES for b in snap["binding"]):
         raise Skip("an aux binding exists: SAVE would fold its live value")
     empty_mac = [m for m, r in enumerate(snap["macro"]) if r == bytes(132)]
-    empty_grp = [g for g, r in enumerate(snap["group"]) if r == bytes(40)]
-    if not empty_mac or not empty_grp:
-        raise Skip("no empty macro or group record")
-    c = _Ctx(dev, chk, profile, lim, empty_mac[-1], empty_grp[-1])
+    if not empty_mac:
+        raise Skip("no empty macro")
+    c = _Ctx(dev, chk, profile, lim, empty_mac[-1])
 
     try:
         for case in (_case_volume_and_mute, _case_per_channel, _case_limiter, _case_effects, _case_eq, _case_clip):

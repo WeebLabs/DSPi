@@ -11,24 +11,22 @@
 #include "notify.h"
 #include "hardware/sync.h"
 
-_Static_assert(sizeof(CsCapsHeader) == 52, "CS.CAPS size");
+_Static_assert(sizeof(CsCapsHeader) == 51, "CS.CAPS size");
 _Static_assert(sizeof(CsNounDesc) == 12, "CS.NOUN_DESC size");
 _Static_assert(sizeof(CsStatusPacket) == 41, "CS.STATUS size");
-_Static_assert(sizeof(CsExtStatusPacket) == 24, "CS.EXT_STATUS size");
+_Static_assert(sizeof(CsExtStatusPacket) == 12, "CS.EXT_STATUS size");
 _Static_assert(sizeof(CsBinding) == 24, "CS.BINDING size");
 _Static_assert(sizeof(IrCommand) == 16, "CS.IR_CMD size");
-_Static_assert(sizeof(CsGroup) == 36, "CS.GROUP size");
 _Static_assert(sizeof(CsMacro) == 132, "CS.MACRO size");
 _Static_assert(sizeof(CsMacroHeaderWire) == 36, "CS.MACRO_HEADER size");
 _Static_assert(sizeof(CsMacroStep) == 12, "CS.MACRO_STEP size");
 _Static_assert(sizeof(CsDisplayCfg) == 12, "CS.DISPLAY_CONFIG size");
-_Static_assert(sizeof(CsDisplayPage) == 4, "CS.DISPLAY_PAGE size");
+_Static_assert(sizeof(CsDisplayPage) == 24, "CS.DISPLAY_PAGE size");
 _Static_assert(sizeof(CsDisplayStatus) == 8, "CS.DISPLAY_STATUS size");
 _Static_assert(3 * CS_MAX_BINDINGS == 48, "CS.AUX_ALL size");
 
 // cs_last_slot tags keep the result channel's slot spaces apart (control_surfaces.h).
 #define CS_TAG_IR     0x80u
-#define CS_TAG_GROUP  0x40u
 #define CS_TAG_MACRO  0x60u
 #define CS_TAG_DISP   0x50u
 #define CS_TAG_GLOBAL 0xFFu
@@ -191,29 +189,6 @@ static VcResult cs_ir_learn_set(VcCtx *c) {
         cs_report(CS_STATUS_NO_IR, CS_TAG_GLOBAL);
         return VC_ERR_STATE;
     }
-    return VC_OK;
-}
-
-// ---- Groups ----
-
-static VcResult cs_group_get(VcCtx *c) {
-    const CsGroup *g = control_surfaces_get_group((uint8_t)c->addr);
-    if (g == NULL) return VC_ERR_ADDRESS;
-    memcpy(c->out, g, sizeof(CsGroup));
-    return VC_OK;
-}
-
-static VcResult cs_group_set(VcCtx *c) {
-    uint8_t idx = (uint8_t)c->addr;
-    if (cs_set_group_pending) {
-        cs_report(CS_STATUS_BUSY, (uint8_t)(CS_TAG_GROUP | idx));
-        return VC_ERR_BUSY;
-    }
-    memcpy((void *)&cs_set_group_val, c->in, sizeof(CsGroup));
-    cs_set_group_slot = idx;
-    cs_report(CS_STATUS_PENDING, (uint8_t)(CS_TAG_GROUP | idx));
-    __dmb();
-    cs_set_group_pending = true;
     return VC_OK;
 }
 

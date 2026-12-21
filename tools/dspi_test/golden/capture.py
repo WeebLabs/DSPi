@@ -264,7 +264,6 @@ class Golden:
         cs("CS.SLOT_NAME", name_payload(b("CS.SLOT_NAME@0x000E")), 14)
         cs("CS.SLOT_NAME", name_payload(b("CS.SLOT_NAME@0x000F")), 15)
         cs("CS.IR_CMD", b("CS.IR_CMD@0x0003"), 3)
-        cs("CS.GROUP", b("CS.GROUP@0x0002"), 2)
         macro = b("CS.MACRO@0x0005")
         for step in (0, 1):
             cs("CS.MACRO_STEP", macro[36 + 12 * step:48 + 12 * step], (step << 8) | 5)

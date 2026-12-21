@@ -21,7 +21,7 @@ FLAG_BITS = {"USB_ONLY": 0x01, "SET_USB_ONLY": 0x02, "BULK": 0x04, "DEFERRED": 0
              "RESTART": 0x20, "KEEPALIVE": 0x40,
              "WIRED_ONLY": 0x80}
 ADDR_KINDS = ("NONE", "CHANNEL", "INPUT", "OUTPUT", "OUTPUT_ALL", "SLOT", "PIN_OUTPUT", "PRESET", "CH_BAND",
-              "IN_OUT", "SOURCE", "SPDIF_RX", "I2S_PAIR", "ROLE", "CS_SLOT", "CS_SUB", "CS_GROUP", "CS_MACRO",
+              "IN_OUT", "SOURCE", "SPDIF_RX", "I2S_PAIR", "ROLE", "CS_SLOT", "CS_SUB", None, "CS_MACRO",
               "CS_MACRO_STEP", "CS_PAGE", "CS_NOUN", "PAGE", "PAGE_CMD", "OFFSET", "INDEX")
 CMD_CHECKED = {"PAGE_CMD", "OFFSET", "INDEX"}     # the dispatcher passes any wValue; the command checks it
 MAX_SET = 64
@@ -43,7 +43,7 @@ NEVER_VALID = frozenset({
     "ROUTE.OUTPUT_ENABLE", "ROUTE.MASTER_VOLUME_MODE", "ROUTE.MASTER_VOLUME_SAVE",
     "MEAS.RTA_CONFIG", "MEAS.RTA_START", "MEAS.SIGGEN_CONFIG", "MEAS.SIGGEN_START",
     "CS.SAVE", "CS.REVERT", "CS.BINDING", "CS.IR_CMD", "CS.IR_LEARN_ARM", "CS.MACRO_FIRE", "CS.AUX_STATE",
-    "CS.AUX_LEVEL", "CS.DISPLAY_CONFIG", "CS.DISPLAY_PAGE", "CS.GROUP", "CS.MACRO_HEADER", "CS.MACRO_STEP",
+    "CS.AUX_LEVEL", "CS.DISPLAY_CONFIG", "CS.DISPLAY_PAGE", "CS.MACRO_HEADER", "CS.MACRO_STEP",
     "XPORT.UART_CONFIG", "XPORT.I2C_CONFIG",
     "CLOCK.I2S_BCK_PIN", "CLOCK.I2S_CLOCK_PIN_MODE", "CLOCK.I2S_CLOCK_MODE", "CLOCK.MCK_ENABLE",
     "CLOCK.MCK_PIN", "CLOCK.MCK_MULTIPLIER",
@@ -93,7 +93,7 @@ def command_info(dev, cid):
 
 
 def noun_count(dev):
-    return dev.pget("CS.CAPS", length=52)[3]
+    return dev.pget("CS.CAPS", length=51)[3]
 
 
 def addr_ranges(profile, nouns):
@@ -102,7 +102,7 @@ def addr_ranges(profile, nouns):
     simple = {"CHANNEL": nc, "INPUT": ni, "OUTPUT": no, "OUTPUT_ALL": no, "SLOT": profile.num_spdif,
               "PIN_OUTPUT": profile.num_pin_outputs, "PRESET": 10, "SOURCE": 7, "SPDIF_RX": 4,
               "I2S_PAIR": 4 if profile.platform_id == 1 else 1, "ROLE": 2, "CS_SLOT": 16, "CS_SUB": 16,
-              "CS_GROUP": 8, "CS_MACRO": 8, "CS_PAGE": 16, "CS_NOUN": nouns}
+              "CS_MACRO": 8, "CS_PAGE": 16, "CS_NOUN": nouns}
     out = {k: (n - 1, [n, 0x0100]) for k, n in simple.items()}
     out["NONE"] = (0, [1, 0xFFFF])
     out["CH_BAND"] = ((nc - 1) << 8, [nc << 8, 0xFF00])

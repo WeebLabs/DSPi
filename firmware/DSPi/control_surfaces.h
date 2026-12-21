@@ -18,13 +18,13 @@
  * declares the actions it can drive (plus pin count and pin class) and each
  * noun declares the actions it accepts, its value unit, and whether it is
  * addressed by a channel/band target.  A binding is valid iff its action is
- * in both masks, its target/index address an existing channel/band, and its
+ * in both masks, its targets/index address existing channels/bands, and its
  * pins pass the shared conflict checks.  Hosts read the same tables via
  * CS.CAPS and CS.NOUN_DESC, so new types/nouns/actions appear in the UI without
  * host-side hardcoding.
  *
  * Format v2 (config version 2, caps version 2): bindings are 24 bytes and
- * gain explicit event / target / index fields; 16 slots.  Buttons support
+ * gain explicit event / targets / index fields; 16 slots.  Buttons support
  * press / long-press / double-press events (several bindings may share one
  * GPIO with distinct events), hold-to-repeat, and momentary (hold-to-engage)
  * actions; encoders support acceleration; nouns carry a unit so frequency
@@ -58,16 +58,12 @@
  * INPUT_LEVEL_MAX noun (loudest channel of the active input).  Struct sizes
  * are unchanged; pre-v8 configs carry zeros there, meaning no delay.
  *
- * Caps v9 adds target groups (8 named channel sets a binding or macro step
- * addresses as a unit via CS_FLAG_GROUP) and macros (8 step sequences fired
- * through the CS_NOUN_MACRO noun), CS.GROUP and CS.MACRO_*, directory V18.
- * CsBinding/IrCommand/CsStatusPacket are unchanged; the caps header's three
- * reserved bytes become max_groups/max_macros/max_macro_steps.
- * See Documentation/Features/control_surfaces_groups_macros_spec.md.
+ * Caps v9 adds macros (8 step sequences fired through the CS_NOUN_MACRO noun),
+ * CS.MACRO and CS.MACRO_*, directory V18.
+ * See Documentation/Features/control_surfaces_macros_spec.md.
  *
  * Caps v10 adds the I2C display component (CS_TYPE_DISPLAY container,
- * CS.DISPLAY_*, directory V19), IR command group support
- * (IrCommand.flags accepts CS_FLAG_GROUP), and nouns 53-56 (CPU_LOAD,
+ * CS.DISPLAY_*, directory V19) and nouns 53-56 (CPU_LOAD,
  * DISPLAY_PAGE, DISPLAY_EDIT, PAGE_VALUE).  The caps type table grows by
  * one row (the documented self-describing mechanism); every fixed-offset
  * structure is unchanged.
@@ -135,11 +131,11 @@
  * text pages, bitrates, the Bluetooth link signal and playout buffer, and the
  * CS_UNIT_KBPS unit.  Radio builds only.  No structure sizes change.
  *
- * Caps v27 drops the group kind: CsGroup shrinks to 36 bytes (mask + name),
- * the mask uses DSP channel numbering, and a grouped reference acts on the
- * members its noun can address.  Directory V30 migrates stored groups.
- *
- * See Documentation/Features/control_surfaces_spec.md.
+ * Caps v27 stores the channels a record acts on in the record itself:
+ * `targets` is a bit mask in the noun's own target space on bindings, IR
+ * commands, macro steps and display pages, and pages gain a custom label.
+ * CS.CAPS is 51 bytes, CS.EXT_STATUS 12, and the resized or reordered records
+ * have their own command numbers.  Directory V30 converts stored settings.
  */
 
 #ifndef CONTROL_SURFACES_H
@@ -335,7 +331,7 @@ static inline bool cs_noun_usb_only(uint8_t noun) {
                              // octaves); spans past 8.8's 127 ms (caps v20+)
 #define CS_UNIT_KBPS     7   // plain integer kbit/s; linear stepping (caps v26+)
 
-// Target kinds (CsNounDesc.target_kind); what CsBinding.target addresses.
+// Target kinds (CsNounDesc.target_kind); what a CsBinding.targets bit addresses.
 #define CS_TARGET_NONE      0   // target/index ignored
 #define CS_TARGET_INPUT_CH  1   // target = input channel (0..target_count-1)
 #define CS_TARGET_OUTPUT_CH 2   // target = output channel (0..target_count-1)
@@ -387,12 +383,12 @@ typedef enum {
 #define CS_FLAG_WRAP     0x04  // enum STEP/INC/DEC wraps around the ends
 #define CS_FLAG_ACCEL    0x08  // encoder: fast rotation multiplies the step
 #define CS_FLAG_REPEAT   0x10  // button INC/DEC: auto-repeat while held
-// Group flags (caps v9).  GROUP re-reads `target` as a group index; the two
-// modifiers require it (LINK_ABS: ADJUST drives members identical instead of
-// offset-preserving; GROUP_ALL: indicator needs every member, not any).
-#define CS_FLAG_GROUP    0x20
-#define CS_FLAG_LINK_ABS 0x40
-#define CS_FLAG_GROUP_ALL 0x80
+// Multi-channel modifiers, valid only with two or more bits in `targets`.
+// MATCH_ABS: ADJUST drives every channel to one value instead of keeping their
+// offsets.  REQUIRE_ALL: an indicator needs every channel, not any one.
+#define CS_FLAG_MATCH_ABS   0x40
+#define CS_FLAG_REQUIRE_ALL 0x80
+#define CS_FLAG_MASK        0xDF    // every assigned bit; the rest are refused
 
 // Pin classes (CsTypeDesc.pin_class)
 #define CS_PINCLASS_ANY  0
@@ -401,9 +397,8 @@ typedef enum {
 #define CS_MAX_BINDINGS  16
 #define CS_GPIO_UNUSED   0xFF
 
-// Target groups and macros (caps v9).  Sizes are frozen into the flash
-// blobs below; growing them later is a config-format bump.
-#define CS_MAX_GROUPS       8
+// Macros (caps v9).  Sizes are frozen into the flash blob below; growing them
+// later is a config-format bump.
 #define CS_MAX_MACROS       8
 #define CS_MAX_MACRO_STEPS  8
 
@@ -450,7 +445,6 @@ typedef enum {
 
 // CsDisplayPage.flags
 #define CS_DPAGE_ACTIVE  0x01       // slot in use (all-zero record = empty)
-#define CS_DPAGE_GROUP   0x02       // target is a group index
 #define CS_DPAGE_LARGE   0x04       // big font on graphic OLEDs (2x scaled)
 #define CS_DPAGE_BAR     0x08       // level bar for the value (continuous nouns
                                     // only); character rows draw it in CGRAM
@@ -490,6 +484,9 @@ typedef enum {
 // persists and CS.REVERT restores the stored names.
 #define CS_NAME_LEN      32
 
+// Display page label field: 18 characters and a NUL.
+#define CS_PAGE_LABEL_LEN 19
+
 // ---------------------------------------------------------------------------
 // Wire / flash structures
 // ---------------------------------------------------------------------------
@@ -498,7 +495,7 @@ typedef enum {
 // is a container like the IR slot: gpio[0] is the pin, INVERT the sense,
 // on/off_delay the TON/TOF filter on the on/off flag, base_bright the PWM
 // ceiling, value the boot level (8.8 percent, AUX_PWM only) and `extras`
-// the flags below.  noun / action / event / target / index / step / range
+// the flags below.  noun / action / event / targets / index / step / range
 // must be 0.  The live on/off flag and level are runtime values in RAM.
 #define CS_AUX_X_BOOT_ON    0x01  // boot with the output on (else off)
 #define CS_AUX_X_BOOT_SAVED 0x02  // CS.SAVE folds the live on/off flag and
@@ -520,13 +517,15 @@ typedef struct __attribute__((packed)) {
     uint8_t action;        // CsAction
     uint8_t flags;         // CS_FLAG_*
     uint8_t gpio[2];       // gpio[1] = CS_GPIO_UNUSED unless type needs two
+    uint16_t targets;      // channel mask in the noun's target space (0 if untargeted)
     uint8_t event;         // CsEvent (buttons; 0 otherwise)
-    uint8_t target;        // channel index for targeted nouns (else 0)
     uint8_t index;         // filter band for CS_TARGET_DSP_BAND nouns (else 0)
     // Per-LED brightness ceiling (caps v12): scales the final PWM duty, so a
     // meter keeps its full sweep and only its top end moves.  Percent 1-100,
     // 0 = unset = full; LED_PWM only, every other type writes 0.
     uint8_t base_bright;
+    uint8_t extras;        // type-extras flags: CS_AUX_X_* on aux slots; every
+                           // other type writes 0 (room for a future LED byte)
     int16_t value;         // SET/MOMENTARY target, IND_EQUALS/IND_ABOVE comparand,
                            // AUX_PWM boot level (8.8 percent)
     int16_t step;          // STEP/INC/DEC size; 0 = per-unit default
@@ -537,14 +536,11 @@ typedef struct __attribute__((packed)) {
     // (PLC TON/TOF).  0.1 s units, 0 = immediate; LED types only.
     uint16_t on_delay;
     uint16_t off_delay;
-    uint8_t extras;        // type-extras flags: CS_AUX_X_* on aux slots; every
-                           // other type writes 0 (room for a future LED byte)
-    uint8_t reserved2;     // write 0
 } CsBinding;
 
 // One IR remote command; 16 bytes, identical on the wire (CS.IR_CMD
 // payload) and in flash.  Semantically a button-shaped binding: the same noun /
-// action / target / value / step rules apply (actions INC/DEC/TOGGLE/SET/
+// action / targets / value / step rules apply (actions INC/DEC/TOGGLE/SET/
 // TRIGGER/MOMENTARY; flags WRAP and REPEAT), fired by the learned code instead
 // of a GPIO edge.  protocol == CS_IR_PROTO_NONE marks the sub-slot empty (all
 // other fields must then be 0).
@@ -552,18 +548,18 @@ typedef struct __attribute__((packed)) {
     uint8_t  noun;         // CsNoun
     uint8_t  action;       // CsAction (button subset)
     uint8_t  flags;        // CS_FLAG_WRAP | CS_FLAG_REPEAT
-    uint8_t  target;       // channel index for targeted nouns (else 0)
     uint8_t  index;        // filter band for CS_TARGET_DSP_BAND nouns (else 0)
-    uint8_t  protocol;     // CS_IR_PROTO_*
+    uint16_t targets;      // as CsBinding.targets
     int16_t  value;        // SET/MOMENTARY target
     int16_t  step;         // INC/DEC size; 0 = per-unit default
-    uint8_t  reserved[2];  // write 0
+    uint8_t  protocol;     // CS_IR_PROTO_*
+    uint8_t  reserved;     // write 0
     uint32_t code;         // learned code (encoding per protocol; see spec)
 } IrCommand;
 
 // Directory-persisted blob (device-global, V9+).  All-zero = every slot
 // CS_TYPE_NONE = feature idle; a fresh directory needs no special seeding.
-#define CS_CONFIG_VERSION  2
+#define CS_CONFIG_VERSION  3
 typedef struct __attribute__((packed)) {
     uint8_t   version;     // CS_CONFIG_VERSION
     uint8_t   reserved[3];
@@ -572,43 +568,24 @@ typedef struct __attribute__((packed)) {
 
 // IR command table, directory-persisted (device-global, V11+) beside
 // cs_config.  All-zero = every sub-slot empty; a fresh directory needs no
-// seeding (protocol 0 = CS_IR_PROTO_NONE).  Format v2 grew the sub-slot count
-// from 8 to 16; the frozen v1 geometry lives in flash_storage.c.
-#define CS_IR_CONFIG_VERSION  2
+// seeding (protocol 0 = CS_IR_PROTO_NONE).  Older formats live in flash_storage.c.
+#define CS_IR_CONFIG_VERSION  3
 typedef struct __attribute__((packed)) {
     uint8_t   version;     // CS_IR_CONFIG_VERSION
     uint8_t   reserved[3];
     IrCommand cmds[CS_MAX_IR_COMMANDS];
 } CsIrConfig;              // 260 bytes
 
-// One target group; 36 bytes, identical on the wire (CS.GROUP payload) and in
-// flash.  member_mask bit N = DSP channel N (inputs first, then outputs); each
-// noun acts on the members it can address (cs_group_resolve).  All-zero = empty.
-typedef struct __attribute__((packed)) {
-    uint32_t member_mask;
-    char     name[CS_NAME_LEN];
-} CsGroup;                 // 36 bytes
-
-// Group table, directory-persisted (device-global, V18+).  All-zero = no
-// groups.  Format v2 dropped the per-group kind; v1 lives in flash_storage.c.
-#define CS_GROUP_CONFIG_VERSION  2
-typedef struct __attribute__((packed)) {
-    uint8_t  version;      // CS_GROUP_CONFIG_VERSION
-    uint8_t  reserved[3];
-    CsGroup  groups[CS_MAX_GROUPS];
-} CsGroupConfig;           // 292 bytes
-
 // One macro step; 12 bytes, identical on the wire (CS.MACRO_STEP
 // payload) and in flash.  A stripped button-shaped binding: actions SET /
-// TOGGLE / INC / DEC / TRIGGER, flags WRAP | GROUP, fired by the sequencer
+// TOGGLE / INC / DEC / TRIGGER, flag WRAP, fired by the sequencer
 // after pre_delay (10 ms units).  All-zero = empty step (skipped).
 typedef struct __attribute__((packed)) {
     uint8_t  noun;         // CsNoun (not CS_NOUN_MACRO; no nesting)
     uint8_t  action;       // CsAction (step subset)
-    uint8_t  flags;        // CS_FLAG_WRAP | CS_FLAG_GROUP
-    uint8_t  target;       // channel index, or group index with CS_FLAG_GROUP
+    uint8_t  flags;        // CS_FLAG_WRAP
     uint8_t  index;        // filter band for CS_TARGET_DSP_BAND nouns (else 0)
-    uint8_t  reserved;     // write 0
+    uint16_t targets;      // as CsBinding.targets
     int16_t  value;        // as CsBinding.value
     int16_t  step;         // INC/DEC size; 0 = per-unit default
     uint16_t pre_delay;    // delay before this step runs, 10 ms units
@@ -623,7 +600,7 @@ typedef struct __attribute__((packed)) {
 
 // Macro table, directory-persisted (device-global, V18+).  All-zero = no
 // macros.
-#define CS_MACRO_CONFIG_VERSION  1
+#define CS_MACRO_CONFIG_VERSION  2
 typedef struct __attribute__((packed)) {
     uint8_t  version;      // CS_MACRO_CONFIG_VERSION
     uint8_t  reserved[3];
@@ -654,24 +631,25 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved;      // write 0
 } CsDisplayCfg;             // 12 bytes
 
-// One display page; 4 bytes, wire (CS.DISPLAY_PAGE) and flash.
+// One display page; 24 bytes, wire (CS.DISPLAY_PAGE) and flash.
 // All-zero = empty slot.  Rendering is generic from the noun's kind/unit.
 typedef struct __attribute__((packed)) {
-    uint8_t noun;           // CsNoun to show
-    uint8_t target;         // channel, or group index with CS_DPAGE_GROUP
-    uint8_t index;          // filter band for CS_TARGET_DSP_BAND nouns (else 0)
-    uint8_t flags;          // CS_DPAGE_*
-} CsDisplayPage;            // 4 bytes
+    uint8_t  noun;          // CsNoun to show
+    uint8_t  index;         // filter band for CS_TARGET_DSP_BAND nouns (else 0)
+    uint16_t targets;       // as CsBinding.targets; the lowest channel is shown
+    uint8_t  flags;         // CS_DPAGE_*
+    char     label[CS_PAGE_LABEL_LEN];   // replaces the title; all zero = automatic
+} CsDisplayPage;            // 24 bytes
 
 // Display blob, directory-persisted (device-global, V19+).  All-zero =
 // feature idle; pages seed on first display apply, not at migration.
-#define CS_DISPLAY_CONFIG_VERSION  1
+#define CS_DISPLAY_CONFIG_VERSION  2
 typedef struct __attribute__((packed)) {
     uint8_t       version;  // CS_DISPLAY_CONFIG_VERSION
     uint8_t       reserved[3];
     CsDisplayCfg  cfg;
     CsDisplayPage pages[CS_MAX_DISPLAY_PAGES];
-} CsDisplayFlash;           // 80 bytes
+} CsDisplayFlash;           // 400 bytes
 
 // CS.DISPLAY_STATUS reply.
 typedef struct __attribute__((packed)) {
@@ -683,18 +661,15 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved[2];
 } CsDisplayStatus;          // 8 bytes
 
-// CS.EXT_STATUS reply.  Group/macro validity mirrors slot_status
-// semantics; macro_running is 0xFF when the sequencer is idle.
+// CS.EXT_STATUS reply.  Macro validity mirrors slot_status semantics;
+// macro_running is 0xFF when the sequencer is idle.
 typedef struct __attribute__((packed)) {
-    uint8_t max_groups;        // CS_MAX_GROUPS
     uint8_t max_macros;        // CS_MAX_MACROS
     uint8_t max_macro_steps;   // CS_MAX_MACRO_STEPS
     uint8_t macro_running;     // running macro index; 0xFF = idle
     uint8_t macro_step;        // current step index while running (else 0)
-    uint8_t reserved[3];
-    uint8_t group_status[CS_MAX_GROUPS];   // stored-record validity
     uint8_t macro_status[CS_MAX_MACROS];   // worst step validity
-} CsExtStatusPacket;       // 24 bytes
+} CsExtStatusPacket;       // 12 bytes
 
 // Capability descriptors.  CS.CAPS returns the header + type table;
 // CS.NOUN_DESC returns one noun's descriptor.
@@ -715,11 +690,9 @@ typedef struct __attribute__((packed)) {
     // CS_TYPE_IR type descriptor's action mask describes what its COMMANDS
     // may do; the container binding itself carries noun/action 0.
     uint8_t  max_ir_commands;  // CS_MAX_IR_COMMANDS
-    // v9: carved from the former reserved[3]; pre-v9 hosts read zeros.
-    uint8_t  max_groups;       // CS_MAX_GROUPS
     uint8_t  max_macros;       // CS_MAX_MACROS
     uint8_t  max_macro_steps;  // CS_MAX_MACRO_STEPS
-} CsCapsHeader;            // 4 + 4*CS_TYPE_COUNT + 4 = 52 bytes at v18
+} CsCapsHeader;            // 4 + 4*CS_TYPE_COUNT + 3 = 51 bytes at v27
 
 typedef struct __attribute__((packed)) {
     uint8_t  kind;         // CS_KIND_*
@@ -731,7 +704,7 @@ typedef struct __attribute__((packed)) {
     int16_t  max_q;
     uint8_t  unit;         // CS_UNIT_*
     uint8_t  target_kind;  // CS_TARGET_*
-    uint8_t  target_count; // valid targets 0..target_count-1 (0 if untargeted)
+    uint8_t  target_count; // valid target bits 0..target_count-1 (0 if untargeted)
     uint8_t  dflags;       // CS_NDF_*
 } CsNounDesc;              // 12 bytes
 
@@ -760,7 +733,8 @@ typedef struct __attribute__((packed)) {
 #define CS_STATUS_INVALID_VALUE   0x14  // value/step/range out of bounds
 #define CS_STATUS_PIN_NOT_ADC     0x15  // pot on a non-ADC GPIO
 #define CS_STATUS_PENDING         0x16  // SET accepted, apply not yet run
-#define CS_STATUS_INVALID_TARGET  0x17  // target/index out of range for the noun
+#define CS_STATUS_INVALID_TARGET  0x17  // targets/index not valid for the noun,
+                                        // or a targeted noun with no channels
 #define CS_STATUS_INVALID_EVENT   0x18  // bad event, or event on a non-button
 #define CS_STATUS_PWM_CONFLICT    0x19  // PWM LED collides with another on the
                                         // same PWM slice+channel
@@ -773,8 +747,6 @@ typedef struct __attribute__((packed)) {
                                         // component (one receiver per device)
 #define CS_STATUS_NO_IR           0x1E  // IR command/learn needs a live
                                         // CS_TYPE_IR binding first
-#define CS_STATUS_INVALID_GROUP   0x1F  // group reference empty, out of range,
-                                        // or no member the noun can address
 #define CS_STATUS_INVALID_MACRO   0x20  // bad macro index or step_count
 #define CS_STATUS_INVALID_STEP    0x21  // macro step record invalid
 #define CS_STATUS_DISPLAY_IN_USE  0x22  // another slot already holds the display
@@ -841,13 +813,6 @@ const CsNounDesc *control_surfaces_noun_desc(uint8_t noun);   // NULL if bad nou
 // when it comes up.  Returns PIN_CONFIG_* / CS_STATUS_*.
 uint8_t control_surfaces_apply_ir_cmd(uint8_t sub, const IrCommand *c);
 
-// Validate and apply one group (all-zero record clears the slot).  Live-only
-// preview like apply_binding; the caller marks the config dirty.  Re-validates
-// every active grouped binding: dependents that no longer validate go down
-// with the failure in slot_status (no in-use refusal), and reactivate when a
-// later group SET makes them valid again.  Returns PIN_CONFIG_* / CS_STATUS_*.
-uint8_t control_surfaces_apply_group(uint8_t idx, const CsGroup *g);
-
 // Validate and apply a macro header (name + step_count) or one step (all-zero
 // clears it).  Live-only previews; the caller marks the config dirty.  Steps
 // are also re-validated at fire time, so a torn edit skips, never faults.
@@ -876,9 +841,7 @@ void control_surfaces_get_display_status(CsDisplayStatus *out);
 
 // Live tables (persistence sources for CS.SAVE) and read-only accessors
 // for the vendor GET handlers.
-const CsGroupConfig *control_surfaces_group_config(void);
 const CsMacroConfig *control_surfaces_macro_config(void);
-const CsGroup *control_surfaces_get_group(uint8_t idx);   // NULL if bad index
 const CsMacro *control_surfaces_get_macro(uint8_t idx);   // NULL if bad index
 void control_surfaces_get_ext_status(CsExtStatusPacket *out);
 
@@ -940,13 +903,9 @@ extern volatile bool    cs_set_ir_cmd_pending;
 extern uint8_t          cs_set_ir_cmd_slot;
 extern IrCommand        cs_set_ir_cmd_val;
 
-// Deferred group / macro SETs (CS.GROUP / CS.MACRO_HEADER /
-// _CS_MACRO_STEP); same single-deep handoff shape as the binding SET.
-// Results land in cs_last_status with cs_last_slot = 0x40 | group or
-// 0x60 | macro.
-extern volatile bool    cs_set_group_pending;
-extern uint8_t          cs_set_group_slot;
-extern CsGroup          cs_set_group_val;
+// Deferred macro SETs (CS.MACRO_HEADER / CS.MACRO_STEP); same single-deep
+// handoff shape as the binding SET.  Results land in cs_last_status with
+// cs_last_slot = 0x60 | macro.
 extern volatile bool    cs_set_macro_hdr_pending;
 extern uint8_t          cs_set_macro_hdr_slot;
 extern CsMacroHeaderWire cs_set_macro_hdr_val;
@@ -965,8 +924,8 @@ extern uint8_t          cs_set_disp_page_slot;
 extern CsDisplayPage    cs_set_disp_page_val;
 
 // Deferred save / revert (CS.SAVE / CS.REVERT).  Save persists the
-// whole live CS config (bindings + IR commands + slot names + groups +
-// macros + display) in one directory write; revert re-applies the
+// whole live CS config (bindings + IR commands + slot names + macros +
+// display) in one directory write; revert re-applies the
 // stored config.  Results land in cs_last_status (cs_last_slot = 0xFF).
 extern volatile bool    cs_save_pending;
 extern volatile bool    cs_revert_pending;
@@ -995,20 +954,21 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index);
 // VC_OK and every other error count as done.
 bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value);
 
-// Validate a binding's target/index against the noun's addressing kind and
-// the platform's live channel/band layout.  Returns PIN_CONFIG_SUCCESS or
-// CS_STATUS_INVALID_TARGET.  Single-target form; grouped bindings validate
-// each resolved member through cs_noun_validate_target_ch.
-uint8_t cs_noun_validate_target(const CsBinding *b);
+// Validate a record's channel mask and index against the noun's addressing kind
+// and the live channel/band layout: PIN_CONFIG_SUCCESS, CS_STATUS_INVALID_TARGET
+// or CS_STATUS_INVALID_AUX.  A targeted noun needs at least one channel.
+uint8_t cs_noun_validate_targets(uint8_t noun, uint16_t targets, uint8_t index);
 uint8_t cs_noun_validate_target_ch(uint8_t noun, uint8_t ch, uint8_t index);
 
-// Grouped-reference check against the live group table (engine-owned);
-// exported for the display module's page validation.
-uint8_t cs_validate_grouped_target(const CsBinding *b);
+// Channel index to read for a validated mask: its lowest bit, 0 when empty.
+static inline uint8_t cs_first_target(uint16_t targets) {
+    return targets ? (uint8_t)__builtin_ctz(targets) : 0u;
+}
 
-// Members of group `grp` that noun+index can address, as a mask in the noun's
-// own target space (0 = none, or the group is empty/invalid).
-uint32_t cs_group_resolve(uint8_t noun, uint8_t index, uint8_t grp);
+// Two or more channels: the record takes the multi-channel path.
+static inline bool cs_targets_multi(uint16_t targets) {
+    return (targets & (targets - 1u)) != 0;
+}
 
 // True for units that step and map in octaves (Hz, Q, log ms); shared by
 // the engine and the display bar so the two never disagree.

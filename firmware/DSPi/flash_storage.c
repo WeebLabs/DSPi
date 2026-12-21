@@ -58,6 +58,7 @@
 #include "output_latency.h"  // option IDs for the V23 latency block sanitize
 #include "status_led.h"      // mode range for the V29 status LED block sanitize
 #include "input_source_names.h"
+#include "control_surfaces_display.h"  // cs_display_noun_label: migrated page labels
 #include "transient_region.h"  // flash_stage is the head of the shared region
 #include "pico/audio_pwm_multi.h"  // PWM FIFO hold across the flash window
 
@@ -397,9 +398,7 @@ typedef struct __attribute__((packed)) {
 
 // Frozen pre-V9 Control Surfaces layout (config format v1); read only by the
 // V8→V9 directory migration (and the V7→V9 path, whose V7 flash also carries
-// this old blob).  The live CsBinding / CsFlashConfig in control_surfaces.h
-// have since grown (24-byte bindings with event/target/index, 16 slots), so
-// these frozen copies keep the old on-flash geometry stable for the migration.
+// this old blob).
 typedef struct __attribute__((packed)) {
     uint8_t type;
     uint8_t noun;
@@ -419,14 +418,121 @@ typedef struct __attribute__((packed)) {
     CsBinding_v1  bindings[8];
 } CsFlashConfig_v1;                 // 132 bytes
 
-// Frozen pre-V17 IR command table (config format v1, 8 sub-slots); read by
-// every directory migration that predates V17.  IrCommand itself is unchanged,
-// so only the sub-slot count differs from the live CsIrConfig.
+// Frozen Control Surfaces records of directories V9..V29, whose entries named one
+// channel, or one of the groups below when their GROUP flag was set.  Only the
+// pre-V30 migrations read them; cs_targets_from_v1() turns a reference into channels.
+#define CS_V1_MAX_GROUPS   8
+#define CS_V1_FLAG_GROUP   0x20      // binding, IR command and macro step flags
+#define CS_V1_DPAGE_GROUP  0x02      // display page flags
+
 typedef struct __attribute__((packed)) {
-    uint8_t   version;              // == 1
-    uint8_t   reserved[3];
-    IrCommand cmds[8];
-} CsIrConfig_v1;                    // 132 bytes
+    uint8_t  type;
+    uint8_t  noun;
+    uint8_t  action;
+    uint8_t  flags;
+    uint8_t  gpio[2];
+    uint8_t  event;
+    uint8_t  target;                 // channel, aux slot, or group index
+    uint8_t  index;
+    uint8_t  base_bright;
+    int16_t  value;
+    int16_t  step;
+    int16_t  range_min;
+    int16_t  range_max;
+    uint16_t on_delay;
+    uint16_t off_delay;
+    uint8_t  extras;
+    uint8_t  reserved2;
+} CsBinding_v2;                      // 24 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t      version;            // <= 2
+    uint8_t      reserved[3];
+    CsBinding_v2 bindings[16];
+} CsFlashConfig_v2;                  // 388 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t  noun;
+    uint8_t  action;
+    uint8_t  flags;
+    uint8_t  target;
+    uint8_t  index;
+    uint8_t  protocol;
+    int16_t  value;
+    int16_t  step;
+    uint8_t  reserved[2];
+    uint32_t code;
+} IrCommand_v1;                      // 16 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t      version;            // 1: directories V11..V16
+    uint8_t      reserved[3];
+    IrCommand_v1 cmds[8];
+} CsIrConfig_v1;                     // 132 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t      version;            // <= 2: directories V17..V29
+    uint8_t      reserved[3];
+    IrCommand_v1 cmds[16];
+} CsIrConfig_v2;                     // 260 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t  target_kind;            // CS_TARGET_INPUT_CH / _OUTPUT_CH / _DSP_CH; 0 = empty
+    uint8_t  reserved[3];
+    uint32_t member_mask;            // counted in the kind's own channel space
+    char     name[CS_NAME_LEN];
+} CsGroup_v1;                        // 40 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t    version;              // <= 1
+    uint8_t    reserved[3];
+    CsGroup_v1 groups[CS_V1_MAX_GROUPS];
+} CsGroupConfig_v1;                  // 324 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t  noun;
+    uint8_t  action;
+    uint8_t  flags;
+    uint8_t  target;
+    uint8_t  index;
+    uint8_t  reserved;
+    int16_t  value;
+    int16_t  step;
+    uint16_t pre_delay;
+} CsMacroStep_v1;                    // 12 bytes
+
+typedef struct __attribute__((packed)) {
+    char           name[CS_NAME_LEN];
+    uint8_t        step_count;
+    uint8_t        reserved[3];
+    CsMacroStep_v1 steps[8];
+} CsMacro_v1;                        // 132 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t    version;              // <= 1
+    uint8_t    reserved[3];
+    CsMacro_v1 macros[8];
+} CsMacroConfig_v1;                  // 1060 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t noun;
+    uint8_t target;
+    uint8_t index;
+    uint8_t flags;
+} CsDisplayPage_v1;                  // 4 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t          version;        // <= 1
+    uint8_t          reserved[3];
+    CsDisplayCfg     cfg;
+    CsDisplayPage_v1 pages[16];
+} CsDisplayFlash_v1;                 // 80 bytes
+
+_Static_assert(sizeof(CsFlashConfig_v1) == 132 && sizeof(CsFlashConfig_v2) == 388 &&
+               sizeof(CsIrConfig_v1) == 132 && sizeof(CsIrConfig_v2) == 260 &&
+               sizeof(CsGroupConfig_v1) == 324 && sizeof(CsMacroConfig_v1) == 1060 &&
+               sizeof(CsDisplayFlash_v1) == 80,
+               "pre-V30 Control Surfaces geometry is frozen");
 
 // Historical 29-byte device-global IO config (directory V13), before the I2S
 // clock-pin mode fields were appended.  A strict prefix of the live
@@ -669,9 +775,10 @@ typedef struct __attribute__((packed)) {
 // V28 keeps the V27 layout.  The outputs lost their last entry (the sub), so
 // every older directory passes dir_drop_removed_output() before it is persisted.
 //
-// V30 drops the per-group kind: cs_groups shrinks from 324 to 292 bytes and
-// every later member moves down 32 bytes.  V18..V29 directories hold the
-// PresetDirectory_v29 layout and migrate through dir_copy_v29_layout().
+// V30 stores channels in each Control Surfaces record and has no group table:
+// cs_groups is gone and cs_display grows from 80 to 400 bytes (page labels).
+// V18..V29 directories hold the PresetDirectory_v29 layout and migrate through
+// dir_copy_v29_layout().
 
 // Device-global output limiter settings, used when output_config_mode is
 // INDEPENDENT.  Fixed at 9 records so the layout is the same on both platforms;
@@ -759,8 +866,7 @@ typedef struct __attribute__((packed)) {
     I2cCtrlConfig  i2c_ctrl;                 // 8 bytes; enabled=0 by default
 
     // V7 addition: Control Surfaces bindings (board-level).  All-zero =
-    // every slot CS_TYPE_NONE = feature idle.  V9 grew this from 132 to 388
-    // bytes (config format v2: 24-byte bindings, 16 slots).
+    // every slot CS_TYPE_NONE = feature idle.
     CsFlashConfig cs_config;                 // 388 bytes
 
     // V10 addition: per-slot Control Surfaces names (user labels, NUL-
@@ -769,19 +875,16 @@ typedef struct __attribute__((packed)) {
 
     // V11 addition: Control Surfaces IR command table (learned remote-button
     // commands for the CS_TYPE_IR component).  Board-level / device-global like
-    // cs_config; all-zero = every sub-slot empty (feature idle).  V17 grew this
-    // from 132 to 260 bytes (config format v2: 16 sub-slots).
+    // cs_config; all-zero = every sub-slot empty (feature idle).
     CsIrConfig cs_ir;                        // 260 bytes
 
-    // V18 addition: Control Surfaces target groups and macros.  Board-level /
-    // device-global like cs_config; all-zero = no groups, no macros.  V30
-    // shrank the group table from 324 to 292 bytes (group format v2).
-    CsGroupConfig cs_groups;                 // 292 bytes
+    // V18 addition: Control Surfaces macros.  Board-level / device-global like
+    // cs_config; all-zero = no macros.
     CsMacroConfig cs_macros;                 // 1060 bytes
 
     // V19 addition: Control Surfaces display config and page table.  Board-level
     // like cs_config; all-zero = feature idle, no pages configured.
-    CsDisplayFlash cs_display;               // 80 bytes
+    CsDisplayFlash cs_display;               // 400 bytes
 
     // V22 addition: output limiter settings for INDEPENDENT mode (see
     // apply_output_config_from_mode()).  version 0 = never saved.
@@ -949,7 +1052,7 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v11 output_config;     // 25 bytes (frozen pre-multi-SPDIF layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
 } PresetDirectory_v9;
 
 // Historical directory layout at V10, before the IR command table was appended.
@@ -973,7 +1076,7 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v11 output_config;     // 25 bytes (frozen pre-multi-SPDIF layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
 } PresetDirectory_v10;
 
@@ -999,7 +1102,7 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v11 output_config;     // 25 bytes (frozen pre-multi-SPDIF layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig_v1 cs_ir;                     // 132 bytes (frozen format v1)
 } PresetDirectory_v11;
@@ -1026,7 +1129,7 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v12 output_config;     // 28 bytes (frozen pre-clock-mode layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig_v1 cs_ir;                     // 132 bytes (frozen format v1)
 } PresetDirectory_v12;
@@ -1054,7 +1157,7 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v13 output_config;     // 29 bytes (frozen pre-clock-pin-mode layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig_v1 cs_ir;                     // 132 bytes (frozen format v1)
 } PresetDirectory_v13;
@@ -1081,7 +1184,7 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v14 output_config;     // 31 bytes (frozen pre-ADAT-input layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig_v1 cs_ir;                     // 132 bytes (frozen format v1)
 } PresetDirectory_v14;
@@ -1108,14 +1211,13 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig_v15 output_config;     // 34 bytes (frozen pre-SPDIF-4 layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig_v1 cs_ir;                     // 132 bytes (frozen format v1)
 } PresetDirectory_v15;
 
 // --- Preset Directory v16 (kept only for upgrade migration) ---
-// Identical to the live layout except cs_ir is the frozen 132-byte
-// CsIrConfig_v1 (8 IR sub-slots) rather than the 260-byte v2.  output_config is
+// The V17 layout except cs_ir is the 132-byte CsIrConfig_v1.  output_config is
 // still the live type only because nothing has grown it since V16; the size
 // assert below pins that, and growing it means snapshotting a
 // FlashOutputConfig_v16 here first.
@@ -1138,16 +1240,13 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig output_config;         // 35 bytes (current layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig_v1 cs_ir;                     // 132 bytes (frozen format v1)
 } PresetDirectory_v16;
 
 // --- Preset Directory v17 (kept only for upgrade migration) ---
-// Identical to the live layout except it lacks the trailing cs_groups /
-// cs_macros blocks.  The embedded types are still the live ones only because
-// nothing has grown them since V17; the size assert below pins that, and
-// growing any of them means snapshotting a _v17 variant here first.
+// The V18 layout without its trailing cs_groups / cs_macros blocks.
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint16_t version;                        // == 17
@@ -1167,33 +1266,13 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig output_config;         // 35 bytes (current layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
-    CsIrConfig cs_ir;                        // 260 bytes (current format v2)
+    CsIrConfig_v2 cs_ir;                     // 260 bytes (frozen format v2)
 } PresetDirectory_v17;
 
-// --- Control Surfaces group table format v1 (directories V18..V29) ---
-// Every mask counted in its kind's own channel space; cs_groups_from_v1()
-// converts it to the v2 DSP-channel mask.
-typedef struct __attribute__((packed)) {
-    uint8_t  target_kind;                    // CS_TARGET_INPUT_CH / _OUTPUT_CH / _DSP_CH; 0 = empty
-    uint8_t  reserved[3];
-    uint32_t member_mask;
-    char     name[CS_NAME_LEN];
-} CsGroup_v1;                                // 40 bytes
-
-typedef struct __attribute__((packed)) {
-    uint8_t    version;                      // 1
-    uint8_t    reserved[3];
-    CsGroup_v1 groups[CS_MAX_GROUPS];
-} CsGroupConfig_v1;                          // 324 bytes
-_Static_assert(sizeof(CsGroupConfig_v1) == 324, "group table v1 geometry is frozen");
-
 // --- Preset Directory v18 (kept only for upgrade migration) ---
-// Identical to the live layout except it lacks the trailing cs_display block.
-// The embedded types are still the live ones only because nothing has grown
-// them since V18; the size assert below pins that, and growing any of them
-// means snapshotting a _v18 variant here first.
+// The V19 layout without its trailing cs_display block.
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint16_t version;                        // == 18
@@ -1213,17 +1292,16 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig output_config;         // 35 bytes (current layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
-    CsIrConfig cs_ir;                        // 260 bytes (current format v2)
+    CsIrConfig_v2 cs_ir;                     // 260 bytes (frozen format v2)
     CsGroupConfig_v1 cs_groups;              // 324 bytes
-    CsMacroConfig cs_macros;                 // 1060 bytes
+    CsMacroConfig_v1 cs_macros;              // 1060 bytes
 } PresetDirectory_v18;
 
 // --- Preset Directory v19 (kept only for upgrade migration) ---
-// Identical to the live V21 layout.  The embedded types are still the live ones
-// only because nothing has grown them since V19; the size assert below pins
-// that, and growing any of them means snapshotting a _v19 variant here first.
+// Shared by V21.  Any live type still embedded here has not grown since V19: the
+// size assert below pins that, and growing one means snapshotting it first.
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint16_t version;                        // == 19
@@ -1243,12 +1321,12 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig output_config;         // 35 bytes (current layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
-    CsIrConfig cs_ir;                        // 260 bytes (current format v2)
+    CsIrConfig_v2 cs_ir;                     // 260 bytes (frozen format v2)
     CsGroupConfig_v1 cs_groups;              // 324 bytes
-    CsMacroConfig cs_macros;                 // 1060 bytes
-    CsDisplayFlash cs_display;               // 80 bytes
+    CsMacroConfig_v1 cs_macros;              // 1060 bytes
+    CsDisplayFlash_v1 cs_display;            // 80 bytes
 } PresetDirectory_v19;
 
 // --- Preset Directory v20 (kept only for upgrade migration) ---
@@ -1274,17 +1352,17 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig output_config;         // 35 bytes (current layout)
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes (current format v2)
+    CsFlashConfig_v2 cs_config;              // 388 bytes (frozen format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
-    CsIrConfig cs_ir;                        // 260 bytes (current format v2)
+    CsIrConfig_v2 cs_ir;                     // 260 bytes (frozen format v2)
     CsGroupConfig_v1 cs_groups;              // 324 bytes
-    CsMacroConfig cs_macros;                 // 1060 bytes
-    CsDisplayFlash cs_display;               // 80 bytes
+    CsMacroConfig_v1 cs_macros;              // 1060 bytes
+    CsDisplayFlash_v1 cs_display;            // 80 bytes
     uint8_t cs_aux[292];                     // dropped by V21
 } PresetDirectory_v20;
 
 // --- Preset Directory v29 (kept only for upgrade migration) ---
-// The last layout with the v1 group table.  V18..V29 are all prefixes of it
+// The last layout with a group table.  V17..V29 are all prefixes of it
 // (V20 aside, which dir_copy_v29_layout() reads only up to its aux table).
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -1305,12 +1383,12 @@ typedef struct __attribute__((packed)) {
     FlashOutputConfig output_config;         // 35 bytes
     UartCtrlConfig uart_ctrl;
     I2cCtrlConfig  i2c_ctrl;
-    CsFlashConfig cs_config;                 // 388 bytes
+    CsFlashConfig_v2 cs_config;              // 388 bytes
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
-    CsIrConfig cs_ir;                        // 260 bytes
+    CsIrConfig_v2 cs_ir;                     // 260 bytes
     CsGroupConfig_v1 cs_groups;              // 324 bytes
-    CsMacroConfig cs_macros;                 // 1060 bytes
-    CsDisplayFlash cs_display;               // 80 bytes
+    CsMacroConfig_v1 cs_macros;              // 1060 bytes
+    CsDisplayFlash_v1 cs_display;            // 80 bytes
     FlashLimiterConfig limiter;              // 112 bytes
     FlashOutputLatencyConfig output_latency; // 4 bytes
     char input_source_names[INPUT_SOURCE_NAME_SLOTS][INPUT_SOURCE_NAME_LEN];  // 256 bytes
@@ -1321,17 +1399,16 @@ typedef struct __attribute__((packed)) {
     uint8_t status_led_reserved[3];
 } PresetDirectory_v29;
 
-// The V16->V17 migration copies everything ahead of cs_ir with one memcpy, so
+// The V16 migration copies everything ahead of cs_config with one memcpy, so
 // the two layouts must agree byte-for-byte up to that point.
-_Static_assert(offsetof(PresetDirectory_v16, cs_ir) == offsetof(PresetDirectory, cs_ir),
-               "V16 and V17 directories must share a byte-identical pre-cs_ir prefix");
+_Static_assert(offsetof(PresetDirectory_v16, cs_config) == offsetof(PresetDirectory, cs_config),
+               "V16 and V30 directories must share a byte-identical pre-cs_config prefix");
 // Pins the on-flash V16 geometry, which the offset check above cannot: it would
 // still pass if a shared embedded struct grew on both sides at once.
 _Static_assert(sizeof(PresetDirectory_v16) == 1443,
                "V16 directory geometry is frozen; snapshot any struct that grew");
 
-// V18 only appends, so the V17->V18 migration copies the whole V17 data block
-// as one prefix; cs_ir must therefore still start at the same offset.
+// V17 is a prefix of the V29 layout and migrates as one.
 _Static_assert(offsetof(PresetDirectory_v17, cs_ir) == offsetof(PresetDirectory_v29, cs_ir),
                "V17 and V18 directories must share a byte-identical pre-cs_ir prefix");
 // Pins the on-flash V17 geometry, which the offset check above cannot.
@@ -1402,19 +1479,16 @@ _Static_assert(offsetof(PresetDirectory_v29, status_led_mode) == PRESET_DIRECTOR
 _Static_assert(sizeof(PresetDirectory_v29) == PRESET_DIRECTORY_V29_SIZE,
                "V29 directory ends with the status LED block");
 
-// V30 converts the group table in place and moves everything after it down by
-// the shrink; ahead of the table, and after it, the two layouts agree byte for byte.
-#define DIR_V30_GROUP_SHRINK (sizeof(CsGroupConfig_v1) - sizeof(CsGroupConfig))
-_Static_assert(DIR_V30_GROUP_SHRINK == 32, "V30 group table shrinks by 4 bytes a group");
-_Static_assert(offsetof(PresetDirectory, cs_groups) == offsetof(PresetDirectory_v29, cs_groups),
-               "V30 keeps every member ahead of the group table in place");
-_Static_assert(offsetof(PresetDirectory, cs_macros) ==
-               offsetof(PresetDirectory_v29, cs_macros) - DIR_V30_GROUP_SHRINK,
-               "V30 cs_macros moves down by the group shrink");
-_Static_assert(offsetof(PresetDirectory, status_led_mode) ==
-               offsetof(PresetDirectory_v29, status_led_mode) - DIR_V30_GROUP_SHRINK &&
-               sizeof(PresetDirectory) == sizeof(PresetDirectory_v29) - DIR_V30_GROUP_SHRINK,
-               "V30 members after the group table keep the V29 order and sizes");
+// V30 rebuilds the Control Surfaces tables record by record.  Ahead of cs_config,
+// and from the limiter on, the two layouts agree byte for byte.
+_Static_assert(offsetof(PresetDirectory, cs_config) == offsetof(PresetDirectory_v29, cs_config),
+               "V30 keeps every member ahead of cs_config in place");
+_Static_assert(offsetof(PresetDirectory, status_led_mode) - offsetof(PresetDirectory, limiter) ==
+               offsetof(PresetDirectory_v29, status_led_mode) - offsetof(PresetDirectory_v29, limiter) &&
+               sizeof(PresetDirectory) - offsetof(PresetDirectory, limiter) ==
+               sizeof(PresetDirectory_v29) - offsetof(PresetDirectory_v29, limiter),
+               "V30 members from the limiter on keep the V29 order and sizes");
+_Static_assert(sizeof(PresetDirectory) == 3455, "V30 directory geometry");
 
 // V20 only differs by the trailing aux table, so the V20->V21 migration is a
 // prefix copy that stops at cs_aux; everything ahead of it must match V21.
@@ -1944,7 +2018,6 @@ static void ctrl_iface_defaults(UartCtrlConfig *u, I2cCtrlConfig *i);  // define
 static void dir_sanitize_ctrl_iface(void);                            // defined below
 static void dir_sanitize_cs_config(void);                             // defined below
 static void dir_sanitize_cs_ir(void);                                 // defined below
-static void dir_sanitize_cs_groups(void);                             // defined below
 static void dir_sanitize_cs_macros(void);                             // defined below
 static void dir_sanitize_cs_display(void);                            // defined below
 static void dir_sanitize_limiter(void);                               // defined below
@@ -1953,8 +2026,6 @@ static void dir_sanitize_ac3(void);                                   // defined
 static void dir_sanitize_input_source_names(void);                    // defined below
 static void dir_sanitize_status_led(void);                            // defined below
 static void dir_sanitize_pwm_output(void);                            // defined below
-static void cs_config_from_v1(CsFlashConfig *dst, const CsFlashConfig_v1 *src);  // defined below
-static void cs_ir_from_v1(CsIrConfig *dst, const CsIrConfig_v1 *src);            // defined below
 // Forward declaration — defined alongside validate_slot() in the SLOT
 // VALIDATION section.  collect_live_state() and migrate_legacy() use it
 // to compute the CRC byte range that matches whatever version they're
@@ -2271,48 +2342,203 @@ static int dir_flush(void);  // forward decl — migration calls it
 static int dir_flush_migrated(void);   // every older-version migration persists through it
 static void dir_flush_or_defer(void);  // restores: preset_load, preset_delete
 
-// Group table v1 to v2.  Input and DSP-channel masks keep their bits; output
-// masks move up past the inputs.  A record its kind could not hold empties, but
-// out-of-range output bits stay so dir_drop_removed_output() sees the sub.
-static void cs_groups_from_v1(CsGroupConfig *dst, const CsGroupConfig_v1 *src) {
+// ---- Control Surfaces records of directories before V30 ----
+// Each converter rebuilds one dir_cache table straight from the old directory in
+// XIP flash, so no copy of a table sits on the 2 KB main stack.
+
+// The channels an old reference named, as a V30 mask.  Outputs and DSP channels may
+// still name the output V28 removed, one past the last: its bit is dropped, and
+// *removed says it was the only one.  An unusable reference gives no channels.
+static uint16_t cs_targets_from_v1(uint8_t noun, uint8_t target, bool grouped,
+                                   const CsGroupConfig_v1 *groups, bool *removed) {
+    *removed = false;
+    const CsNounDesc *nd = control_surfaces_noun_desc(noun);
+    if (!nd || nd->target_kind == CS_TARGET_NONE) return 0;
+    uint8_t kind = (nd->target_kind == CS_TARGET_DSP_BAND) ? CS_TARGET_DSP_CH : nd->target_kind;
+    uint32_t count = (kind == CS_TARGET_INPUT_CH)  ? NUM_INPUT_CHANNELS
+                   : (kind == CS_TARGET_OUTPUT_CH) ? NUM_OUTPUT_CHANNELS
+                   : (kind == CS_TARGET_DSP_CH)    ? NUM_CHANNELS : CS_MAX_BINDINGS;
+    uint32_t gone = (kind == CS_TARGET_OUTPUT_CH || kind == CS_TARGET_DSP_CH) ? 1u << count : 0;
+    uint32_t known = ((1u << count) - 1u) | gone;
+    uint32_t m = 0;
+    if (!grouped) {
+        if (target < 32) m = (1u << target) & known;
+    } else if (groups && target < CS_V1_MAX_GROUPS && kind != CS_TARGET_AUX) {
+        const CsGroup_v1 *g = &groups->groups[target];
+        if (g->target_kind == kind && (g->member_mask & ~known) == 0 &&
+            !g->reserved[0] && !g->reserved[1] && !g->reserved[2])
+            m = g->member_mask;
+    }
+    *removed = (m != 0 && m == gone);
+    return (uint16_t)(m & ~gone);
+}
+
+// MATCH_ABS and REQUIRE_ALL kept their bits but now need two or more channels; on
+// one they changed nothing, so a one-channel group sheds them with its GROUP bit.
+static uint8_t cs_flags_from_v1(uint8_t flags, uint16_t targets) {
+    flags &= (uint8_t)~CS_V1_FLAG_GROUP;
+    if (!cs_targets_multi(targets)) flags &= (uint8_t)~(CS_FLAG_MATCH_ABS | CS_FLAG_REQUIRE_ALL);
+    return flags;
+}
+
+// One binding into a zeroed slot.  The IR, display and aux containers carry noun 0,
+// so their reused fields (index, value, extras, base_bright, delays) copy as they are.
+static void cs_binding_from_v2(CsBinding *n, const CsBinding_v2 *o, const CsGroupConfig_v1 *groups) {
+    if (o->type == CS_TYPE_NONE) return;
+    bool removed;
+    uint16_t targets = cs_targets_from_v1(o->noun, o->target, (o->flags & CS_V1_FLAG_GROUP) != 0,
+                                          groups, &removed);
+    if (removed) return;
+    n->type        = o->type;
+    n->noun        = o->noun;
+    n->action      = o->action;
+    n->flags       = cs_flags_from_v1(o->flags, targets);
+    n->gpio[0]     = o->gpio[0];
+    n->gpio[1]     = o->gpio[1];
+    n->targets     = targets;
+    n->event       = o->event;
+    n->index       = o->index;
+    n->base_bright = o->base_bright;
+    n->extras      = o->extras;
+    n->value       = o->value;
+    n->step        = o->step;
+    n->range_min   = o->range_min;
+    n->range_max   = o->range_max;
+    n->on_delay    = o->on_delay;
+    n->off_delay   = o->off_delay;
+}
+
+static void cs_config_from_v2(const CsFlashConfig_v2 *src, const CsGroupConfig_v1 *groups) {
+    CsFlashConfig *dst = &dir_cache.cs_config;
     memset(dst, 0, sizeof(*dst));
-    dst->version = CS_GROUP_CONFIG_VERSION;
-    for (int g = 0; g < CS_MAX_GROUPS; g++) {
-        const CsGroup_v1 *o = &src->groups[g];
-        uint32_t m = o->member_mask;
-        switch (o->target_kind) {
-            case CS_TARGET_INPUT_CH:
-                if (m & ~((1u << NUM_INPUT_CHANNELS) - 1u)) m = 0;
-                break;
-            case CS_TARGET_OUTPUT_CH:
-                m = (m >> (32 - NUM_INPUT_CHANNELS)) ? 0 : (m << NUM_INPUT_CHANNELS);
-                break;
-            case CS_TARGET_DSP_CH:
-                break;
-            default:
-                m = 0;
-                break;
-        }
-        if (o->reserved[0] || o->reserved[1] || o->reserved[2]) m = 0;
-        if (m == 0) continue;
-        dst->groups[g].member_mask = m;
-        memcpy(dst->groups[g].name, o->name, CS_NAME_LEN);
+    dst->version = CS_CONFIG_VERSION;
+    if (src->version > 2) return;
+    for (int s = 0; s < CS_MAX_BINDINGS; s++)
+        cs_binding_from_v2(&dst->bindings[s], &src->bindings[s], groups);
+}
+
+// Directories V7 and V8: 8 shorter bindings with no event, target or index, which
+// read as a short press on the first channel.  Slots 8..15 start empty.
+static void cs_config_from_v1(const CsFlashConfig_v1 *src) {
+    CsFlashConfig *dst = &dir_cache.cs_config;
+    memset(dst, 0, sizeof(*dst));
+    dst->version = CS_CONFIG_VERSION;
+    for (int s = 0; s < 8; s++) {
+        const CsBinding_v1 *o = &src->bindings[s];
+        const CsBinding_v2 b = {
+            .type = o->type, .noun = o->noun, .action = o->action, .flags = o->flags,
+            .gpio = {o->gpio[0], o->gpio[1]}, .value = o->value, .step = o->step,
+            .range_min = o->range_min, .range_max = o->range_max,
+        };
+        cs_binding_from_v2(&dst->bindings[s], &b, NULL);
     }
 }
 
-// Copy `len` bytes of an old data block (PresetDirectory_v29 layout from
-// startup_mode; V18..V29 are prefixes of it) into dir_cache, converting the
-// group table and moving everything after it down to the V30 offsets.
+// `count` stored IR commands (8 before V17, then 16); later sub-slots start empty.
+static void cs_ir_from_v1(const IrCommand_v1 *cmds, int count, const CsGroupConfig_v1 *groups) {
+    CsIrConfig *dst = &dir_cache.cs_ir;
+    memset(dst, 0, sizeof(*dst));
+    dst->version = CS_IR_CONFIG_VERSION;
+    for (int s = 0; s < count; s++) {
+        const IrCommand_v1 *o = &cmds[s];
+        IrCommand *n = &dst->cmds[s];
+        if (o->protocol == CS_IR_PROTO_NONE) continue;
+        bool removed;
+        uint16_t targets = cs_targets_from_v1(o->noun, o->target, (o->flags & CS_V1_FLAG_GROUP) != 0,
+                                              groups, &removed);
+        if (removed) continue;
+        n->noun     = o->noun;
+        n->action   = o->action;
+        n->flags    = cs_flags_from_v1(o->flags, targets);
+        n->index    = o->index;
+        n->targets  = targets;
+        n->value    = o->value;
+        n->step     = o->step;
+        n->protocol = o->protocol;
+        n->code     = o->code;
+    }
+}
+
+static void cs_macros_from_v1(const CsMacroConfig_v1 *src, const CsGroupConfig_v1 *groups) {
+    static const CsMacroStep empty_step;
+    CsMacroConfig *dst = &dir_cache.cs_macros;
+    memset(dst, 0, sizeof(*dst));
+    dst->version = CS_MACRO_CONFIG_VERSION;
+    if (src->version > 1 || src->reserved[0] || src->reserved[1] || src->reserved[2]) return;
+    for (int m = 0; m < CS_MAX_MACROS; m++) {
+        const CsMacro_v1 *om = &src->macros[m];
+        CsMacro *nm = &dst->macros[m];
+        memcpy(nm->name, om->name, CS_NAME_LEN);
+        nm->step_count = om->step_count > CS_MAX_MACRO_STEPS ? CS_MAX_MACRO_STEPS : om->step_count;
+        bool cleared = false, any_left = false;
+        for (int k = 0; k < CS_MAX_MACRO_STEPS; k++) {
+            const CsMacroStep_v1 *o = &om->steps[k];
+            CsMacroStep *n = &nm->steps[k];
+            bool removed;
+            uint16_t targets = cs_targets_from_v1(o->noun, o->target, (o->flags & CS_V1_FLAG_GROUP) != 0,
+                                                  groups, &removed);
+            if (removed) { cleared = true; continue; }
+            n->noun      = o->noun;
+            n->action    = o->action;
+            n->flags     = cs_flags_from_v1(o->flags, targets);
+            n->index     = o->index;
+            n->targets   = targets;
+            n->value     = o->value;
+            n->step      = o->step;
+            n->pre_delay = o->pre_delay;
+            if (k < nm->step_count && memcmp(n, &empty_step, sizeof(*n)) != 0) any_left = true;
+        }
+        // A macro of the removed output alone has nothing left to run: empty it.
+        if (cleared && !any_left) memset(nm, 0, sizeof(*nm));
+    }
+}
+
+static void cs_display_from_v1(const CsDisplayFlash_v1 *src, const CsGroupConfig_v1 *groups) {
+    CsDisplayFlash *dst = &dir_cache.cs_display;
+    memset(dst, 0, sizeof(*dst));
+    dst->version = CS_DISPLAY_CONFIG_VERSION;
+    if (src->version > 1 || src->reserved[0] || src->reserved[1] || src->reserved[2]) return;
+    dst->cfg = src->cfg;
+    for (int p = 0; p < CS_MAX_DISPLAY_PAGES; p++) {
+        const CsDisplayPage_v1 *o = &src->pages[p];
+        CsDisplayPage *n = &dst->pages[p];
+        const uint8_t keep = CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR;
+        if (!(o->flags & CS_DPAGE_ACTIVE) || (o->flags & (uint8_t)~(keep | CS_V1_DPAGE_GROUP))) continue;
+        bool grouped = (o->flags & CS_V1_DPAGE_GROUP) != 0, removed;
+        uint16_t targets = cs_targets_from_v1(o->noun, o->target, grouped, groups, &removed);
+        if (removed) continue;
+        n->noun    = o->noun;
+        n->index   = o->index;
+        n->targets = targets;
+        n->flags   = o->flags & keep;
+        // The title a named group gave the page becomes its label, cut to fit.
+        if (grouped && groups && o->target < CS_V1_MAX_GROUPS && groups->groups[o->target].name[0])
+            (void)snprintf(n->label, sizeof(n->label), "%.*s %s", CS_NAME_LEN - 1,
+                           groups->groups[o->target].name, cs_display_noun_label(o->noun));
+    }
+}
+
+// Convert `len` bytes of an old data block, PresetDirectory_v29 layout from
+// startup_mode, into dir_cache.  V17..V29 are prefixes of it: V17 stops after the
+// IR table, V18 after the macros, V19 and later at some member past the display.
 static void dir_copy_v29_layout(const uint8_t *src, size_t len) {
-    const size_t base  = offsetof(PresetDirectory_v29, startup_mode);
-    const size_t g_old = offsetof(PresetDirectory_v29, cs_groups) - base;
-    const size_t t_old = offsetof(PresetDirectory_v29, cs_macros) - base;
-    const size_t t_new = offsetof(PresetDirectory, cs_macros) - base;
-    uint8_t *dst = (uint8_t *)&dir_cache.startup_mode;
-    memcpy(dst, src, len < g_old ? len : g_old);
-    if (len < t_old) return;
-    cs_groups_from_v1(&dir_cache.cs_groups, (const CsGroupConfig_v1 *)(src + g_old));
-    memcpy(dst + t_new, src + t_old, len - t_old);
+    const size_t base = offsetof(PresetDirectory_v29, startup_mode);
+    const PresetDirectory_v29 *o = (const PresetDirectory_v29 *)(src - base);
+    const size_t end = base + len;
+    memcpy(&dir_cache.startup_mode, src, offsetof(PresetDirectory_v29, cs_config) - base);
+    memcpy(dir_cache.cs_names, o->cs_names, sizeof(dir_cache.cs_names));
+
+    const CsGroupConfig_v1 *groups = (end >= offsetof(PresetDirectory_v29, cs_macros)) ? &o->cs_groups : NULL;
+    if (groups && (groups->version > 1 || groups->reserved[0] || groups->reserved[1] || groups->reserved[2]))
+        groups = NULL;
+    cs_config_from_v2(&o->cs_config, groups);
+    if (o->cs_ir.version <= 2 && !o->cs_ir.reserved[0] && !o->cs_ir.reserved[1] && !o->cs_ir.reserved[2])
+        cs_ir_from_v1(o->cs_ir.cmds, CS_MAX_IR_COMMANDS, groups);
+    if (end < offsetof(PresetDirectory_v29, cs_display)) return;
+    cs_macros_from_v1(&o->cs_macros, groups);
+    if (end < offsetof(PresetDirectory_v29, limiter)) return;
+    cs_display_from_v1(&o->cs_display, groups);
+    memcpy(&dir_cache.limiter, &o->limiter, end - offsetof(PresetDirectory_v29, limiter));
 }
 
 static bool dir_load_cache(void) {
@@ -2336,7 +2562,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2350,7 +2575,7 @@ static bool dir_load_cache(void) {
     }
 
     if (flash_dir->version == 29) {
-        // V29 -> V30 migration: the group table loses its kind and shrinks.
+        // V29 -> V30 migration: Control Surfaces records take over their channels.
         const uint8_t *v29_data_start = (const uint8_t *)&flash_dir->startup_mode;
         size_t v29_data_len = PRESET_DIRECTORY_V29_SIZE - offsetof(PresetDirectory_v29, startup_mode);
         if (crc32(v29_data_start, v29_data_len) != flash_dir->crc32) {
@@ -2363,7 +2588,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2391,7 +2615,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2419,7 +2642,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2446,7 +2668,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2473,7 +2694,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2501,7 +2721,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2529,7 +2748,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2558,7 +2776,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2589,7 +2806,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2619,7 +2835,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2649,7 +2864,6 @@ static bool dir_load_cache(void) {
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2662,10 +2876,8 @@ static bool dir_load_cache(void) {
     }
 
     if (flash_dir->version == 17) {
-        // V17 -> V18 migration.  V18 appends the Control Surfaces group and
-        // macro tables; everything before them is byte-identical, so copy the
-        // whole V17 data block and leave the new blobs zeroed (no groups, no
-        // macros).
+        // V17 migration.  V17 is a prefix of the V29 layout that ends before
+        // the groups and macros.
         const PresetDirectory_v17 *v17 = (const PresetDirectory_v17 *)flash_dir;
         const uint8_t *v17_data_start = (const uint8_t *)&v17->startup_mode;
         size_t v17_data_len = sizeof(PresetDirectory_v17) - offsetof(PresetDirectory_v17, startup_mode);
@@ -2676,11 +2888,10 @@ static bool dir_load_cache(void) {
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc, and copying
         // the old one would leave the cache reading V17 until it does.
-        memcpy(&dir_cache.startup_mode, v17_data_start, v17_data_len);
+        dir_copy_v29_layout(v17_data_start, v17_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2693,11 +2904,8 @@ static bool dir_load_cache(void) {
     }
 
     if (flash_dir->version == 16) {
-        // V16 -> V17 migration.  V17 doubles the IR command table to 16
-        // sub-slots (CsIrConfig format v2), growing the directory's trailing
-        // cs_ir block from 132 to 260 bytes.  Everything before it is
-        // byte-identical, so copy the whole prefix and widen cs_ir; the new
-        // sub-slots start empty (CS_IR_PROTO_NONE).
+        // V16 migration.  V17 doubled the IR command table, so everything ahead
+        // of cs_config copies across and the Control Surfaces tables convert.
         const PresetDirectory_v16 *v16 = (const PresetDirectory_v16 *)flash_dir;
         const uint8_t *v16_data_start = (const uint8_t *)&v16->startup_mode;
         size_t v16_data_len = sizeof(PresetDirectory_v16) - offsetof(PresetDirectory_v16, startup_mode);
@@ -2709,12 +2917,13 @@ static bool dir_load_cache(void) {
         // Header excluded: dir_flush() restamps magic/version/crc, and copying
         // the old one would leave the cache reading V16 until it does.
         memcpy(&dir_cache.startup_mode, v16_data_start,
-               offsetof(PresetDirectory_v16, cs_ir) - offsetof(PresetDirectory_v16, startup_mode));
-        cs_ir_from_v1(&dir_cache.cs_ir, &v16->cs_ir);
+               offsetof(PresetDirectory_v16, cs_config) - offsetof(PresetDirectory_v16, startup_mode));
+        cs_config_from_v2(&v16->cs_config, NULL);
+        memcpy(dir_cache.cs_names, v16->cs_names, sizeof(dir_cache.cs_names));
+        cs_ir_from_v1(v16->cs_ir.cmds, 8, NULL);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2753,13 +2962,12 @@ static bool dir_load_cache(void) {
         memcpy(&dir_cache.output_config, &v15->output_config, sizeof(v15->output_config));
         dir_cache.uart_ctrl          = v15->uart_ctrl;
         dir_cache.i2c_ctrl           = v15->i2c_ctrl;
-        dir_cache.cs_config          = v15->cs_config;
+        cs_config_from_v2(&v15->cs_config, NULL);
         memcpy(dir_cache.cs_names, v15->cs_names, sizeof(dir_cache.cs_names));
-        cs_ir_from_v1(&dir_cache.cs_ir, &v15->cs_ir);
+        cs_ir_from_v1(v15->cs_ir.cmds, 8, NULL);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2800,13 +3008,12 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // unset (not the zero-fill 0)
         dir_cache.uart_ctrl          = v14->uart_ctrl;
         dir_cache.i2c_ctrl           = v14->i2c_ctrl;
-        dir_cache.cs_config          = v14->cs_config;
+        cs_config_from_v2(&v14->cs_config, NULL);
         memcpy(dir_cache.cs_names, v14->cs_names, sizeof(dir_cache.cs_names));
-        cs_ir_from_v1(&dir_cache.cs_ir, &v14->cs_ir);
+        cs_ir_from_v1(v14->cs_ir.cmds, 8, NULL);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2846,13 +3053,12 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // V15 field: unset (not zero-fill 0)
         dir_cache.uart_ctrl          = v13->uart_ctrl;
         dir_cache.i2c_ctrl           = v13->i2c_ctrl;
-        dir_cache.cs_config          = v13->cs_config;
+        cs_config_from_v2(&v13->cs_config, NULL);
         memcpy(dir_cache.cs_names, v13->cs_names, sizeof(dir_cache.cs_names));
-        cs_ir_from_v1(&dir_cache.cs_ir, &v13->cs_ir);
+        cs_ir_from_v1(v13->cs_ir.cmds, 8, NULL);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2893,13 +3099,12 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // V15 field: unset (not zero-fill 0)
         dir_cache.uart_ctrl          = v12->uart_ctrl;
         dir_cache.i2c_ctrl           = v12->i2c_ctrl;
-        dir_cache.cs_config          = v12->cs_config;
+        cs_config_from_v2(&v12->cs_config, NULL);
         memcpy(dir_cache.cs_names, v12->cs_names, sizeof(dir_cache.cs_names));
-        cs_ir_from_v1(&dir_cache.cs_ir, &v12->cs_ir);
+        cs_ir_from_v1(v12->cs_ir.cmds, 8, NULL);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2939,13 +3144,12 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // V15 field: unset (not zero-fill 0)
         dir_cache.uart_ctrl          = v11->uart_ctrl;
         dir_cache.i2c_ctrl           = v11->i2c_ctrl;
-        dir_cache.cs_config          = v11->cs_config;
+        cs_config_from_v2(&v11->cs_config, NULL);
         memcpy(dir_cache.cs_names, v11->cs_names, sizeof(dir_cache.cs_names));
-        cs_ir_from_v1(&dir_cache.cs_ir, &v11->cs_ir);
+        cs_ir_from_v1(v11->cs_ir.cmds, 8, NULL);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -2985,13 +3189,12 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // V15 field: unset (not zero-fill 0)
         dir_cache.uart_ctrl          = v10->uart_ctrl;
         dir_cache.i2c_ctrl           = v10->i2c_ctrl;
-        dir_cache.cs_config          = v10->cs_config;   // already format v2
+        cs_config_from_v2(&v10->cs_config, NULL);
         memcpy(dir_cache.cs_names, v10->cs_names, sizeof(dir_cache.cs_names));
         // cs_ir stays zeroed from the memset (all sub-slots empty).
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -3030,12 +3233,11 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // V15 field: unset (not zero-fill 0)
         dir_cache.uart_ctrl          = v9->uart_ctrl;
         dir_cache.i2c_ctrl           = v9->i2c_ctrl;
-        dir_cache.cs_config          = v9->cs_config;   // already format v2
+        cs_config_from_v2(&v9->cs_config, NULL);
         // cs_ir stays zeroed from the memset (all sub-slots empty).
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
-        dir_sanitize_cs_groups();
         dir_sanitize_cs_macros();
         dir_sanitize_cs_display();
         dir_sanitize_limiter();
@@ -3076,7 +3278,7 @@ static bool dir_load_cache(void) {
         dir_cache.output_config.adat_input_pin = 0xFF;   // V15 field: unset (not zero-fill 0)
         dir_cache.uart_ctrl          = v8->uart_ctrl;
         dir_cache.i2c_ctrl           = v8->i2c_ctrl;
-        cs_config_from_v1(&dir_cache.cs_config, &v8->cs_config);
+        cs_config_from_v1(&v8->cs_config);
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
         dir_sanitize_ac3();
@@ -3122,7 +3324,7 @@ static bool dir_load_cache(void) {
 #endif
         dir_cache.uart_ctrl          = v7->uart_ctrl;
         dir_cache.i2c_ctrl           = v7->i2c_ctrl;
-        cs_config_from_v1(&dir_cache.cs_config, &v7->cs_config);
+        cs_config_from_v1(&v7->cs_config);
         dir_sanitize_limiter();   // V22 block: defaults when never saved
         dir_sanitize_output_latency();
         dir_sanitize_ac3();
@@ -3414,45 +3616,6 @@ static void dir_sanitize_ctrl_iface(void) {
     }
 }
 
-// Translate a frozen format-v1 Control Surfaces blob (8 x 16-byte bindings)
-// into the current v2 layout (16 x 24-byte bindings).  Read only by the V7→V9
-// and V8→V9 directory migrations.  Each old binding's shared fields carry
-// forward verbatim; the v2-only fields (event / target / index / reserved)
-// start zero, so a migrated button defaults to CS_EVT_PRESS and an untargeted
-// noun to target/index 0.  The old two reserved bytes are dropped, and slots
-// 8..15 start empty (CS_TYPE_NONE).  Full validation still happens at boot in
-// control_surfaces_apply_binding.
-static void cs_config_from_v1(CsFlashConfig *dst, const CsFlashConfig_v1 *src) {
-    memset(dst, 0, sizeof(*dst));
-    dst->version = CS_CONFIG_VERSION;
-    for (int s = 0; s < 8; s++) {
-        const CsBinding_v1 *o = &src->bindings[s];
-        CsBinding *n = &dst->bindings[s];
-        n->type      = o->type;
-        n->noun      = o->noun;
-        n->action    = o->action;
-        n->flags     = o->flags;
-        n->gpio[0]   = o->gpio[0];
-        n->gpio[1]   = o->gpio[1];
-        n->value     = o->value;
-        n->step      = o->step;
-        n->range_min = o->range_min;
-        n->range_max = o->range_max;
-        // event / target / index / reserved / delays / extras / reserved2 stay zero.
-    }
-    // slots 8..15 stay zero (CS_TYPE_NONE) from the memset.
-}
-
-// Widen a frozen format-v1 IR command table (8 sub-slots) to the current v2
-// layout (16).  Read by every pre-V17 directory migration.  IrCommand is
-// unchanged, so the learned commands copy verbatim; sub-slots 8..15 stay empty
-// (CS_IR_PROTO_NONE) from the memset.
-static void cs_ir_from_v1(CsIrConfig *dst, const CsIrConfig_v1 *src) {
-    memset(dst, 0, sizeof(*dst));
-    dst->version = CS_IR_CONFIG_VERSION;
-    for (int s = 0; s < 8; s++) dst->cmds[s] = src->cmds[s];
-}
-
 // Bound-check the directory's Control Surfaces config.  An implausible blob
 // version resets the whole block; an implausible binding resets that slot.
 // Deeper checks (action masks, pin collisions) run at apply time in
@@ -3468,8 +3631,7 @@ static void dir_sanitize_cs_config(void) {
         CsBinding *b = &c->bindings[s];
         // Shallow enum-range check, same philosophy as the v1 layout: reset a
         // slot whose persisted type/noun/action/event is out of its enum range.
-        // event joins the set as a v2 addition; target/index are channel/band
-        // indices with no static bound here and are validated at apply time.
+        // targets/index have no static bound here and are validated at apply time.
         if (b->type >= CS_TYPE_COUNT ||
             (b->type != CS_TYPE_NONE &&
              (b->noun >= CS_NOUN_COUNT || b->action >= CS_ACT_COUNT ||
@@ -3515,26 +3677,6 @@ static void dir_sanitize_cs_ir(void) {
     c->version = CS_IR_CONFIG_VERSION;
 }
 
-// Bound-check the directory's Control Surfaces group table.  An implausible blob
-// version (or a dirty reserved field) resets the whole block.  member_mask is
-// not range-checked here; control_surfaces.c validates it at apply time.
-static void dir_sanitize_cs_groups(void) {
-    CsGroupConfig *c = &dir_cache.cs_groups;
-    if (c->version > CS_GROUP_CONFIG_VERSION ||
-        c->reserved[0] || c->reserved[1] || c->reserved[2]) {
-        memset(c, 0, sizeof(*c));
-        c->version = CS_GROUP_CONFIG_VERSION;
-        return;
-    }
-    // Guarantee NUL termination so hand-edited flash can never leak an
-    // unterminated string to CS.GROUP readers.
-    for (int g = 0; g < CS_MAX_GROUPS; g++)
-        c->groups[g].name[CS_NAME_LEN - 1] = '\0';
-    // Normalize the version byte; a fresh/migrated all-zero block leaves it 0
-    // (still idle, every group empty).
-    c->version = CS_GROUP_CONFIG_VERSION;
-}
-
 // Bound-check the directory's Control Surfaces macro table.  An implausible blob
 // version (or a dirty reserved field) resets the whole block; per macro the step
 // count is clamped so the sequencer can never run past steps[].  Per-step
@@ -3561,7 +3703,7 @@ static void dir_sanitize_cs_macros(void) {
 // blob version (or a dirty reserved field) resets the whole block; a page with
 // unknown flag bits is cleared.  Page nouns are deliberately not checked here:
 // the noun set is platform-dependent, so control_surfaces.c validates them at
-// apply/render time.  Mirrors dir_sanitize_cs_groups.
+// apply/render time.  Labels keep their terminator.
 static void dir_sanitize_cs_display(void) {
     CsDisplayFlash *c = &dir_cache.cs_display;
     if (c->version > CS_DISPLAY_CONFIG_VERSION ||
@@ -3576,8 +3718,9 @@ static void dir_sanitize_cs_display(void) {
         CsDisplayPage *pg = &c->pages[p];
         // Flag bits outside the known set mean the record is not ours; an
         // all-zero page is simply an empty slot.
-        if (pg->flags & ~(uint8_t)(CS_DPAGE_ACTIVE | CS_DPAGE_GROUP | CS_DPAGE_LARGE | CS_DPAGE_BAR))
+        if (pg->flags & ~(uint8_t)(CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR))
             memset(pg, 0, sizeof(*pg));
+        pg->label[CS_PAGE_LABEL_LEN - 1] = '\0';
     }
     // Normalize the version byte; a fresh/migrated all-zero block leaves it 0
     // (still idle, every page empty).
@@ -3674,74 +3817,15 @@ static void dir_sanitize_pwm_output(void) {
     memset(c->reserved, 0, sizeof(c->reserved));
 }
 
-// V28: the outputs lost their last entry (the sub).  Neutralise the pin, limiter
-// record and group bits an older directory stored for it.  Groups are already
-// in V30 DSP-channel numbering, where the sub is bit NUM_CHANNELS.
-// True when a control-surface entry addresses the removed output: directly by its
-// channel index, or through a group the migration emptied.
-static bool cs_entry_removed(uint8_t noun, uint8_t target, bool grouped, uint8_t emptied) {
-    if (grouped) return target < CS_MAX_GROUPS && (emptied & (1u << target));
-    const CsNounDesc *nd = control_surfaces_noun_desc(noun);
-    if (!nd) return false;
-    if (nd->target_kind == CS_TARGET_OUTPUT_CH) return target == NUM_OUTPUT_CHANNELS;
-    if (nd->target_kind == CS_TARGET_DSP_CH || nd->target_kind == CS_TARGET_DSP_BAND)
-        return target == NUM_CHANNELS;
-    return false;
-}
-
+// V28: the outputs lost their last entry (the sub).  Neutralise the pin and the
+// limiter record an older directory stored for it; the Control Surfaces converters
+// drop its channel themselves.
 static void dir_drop_removed_output(void) {
     dir_cache.output_config.output_pins[NUM_PIN_OUTPUTS] = 0;
     FlashLimiterOutput *lim = &dir_cache.limiter.out[NUM_OUTPUT_CHANNELS];
     memset(lim, 0, sizeof(*lim));
     lim->threshold_db = LIMITER_DEFAULT_THRESHOLD;
     lim->release_ms   = LIMITER_DEFAULT_RELEASE;
-    uint8_t emptied = 0;
-    for (int g = 0; g < CS_MAX_GROUPS; g++) {
-        CsGroup *grp = &dir_cache.cs_groups.groups[g];
-        const uint32_t gone = 1u << NUM_CHANNELS;
-        if (!(grp->member_mask & gone)) continue;
-        grp->member_mask &= ~gone;
-        // A group of the sub alone has no members left: empty the slot.
-        if (grp->member_mask == 0) {
-            memset(grp, 0, sizeof(*grp));
-            emptied |= (uint8_t)(1u << g);
-        }
-    }
-    // Entries on the removed output are freed as a delete would: all-zero records.
-    for (int s = 0; s < CS_MAX_BINDINGS; s++) {
-        CsBinding *b = &dir_cache.cs_config.bindings[s];
-        if (b->type != CS_TYPE_NONE &&
-            cs_entry_removed(b->noun, b->target, (b->flags & CS_FLAG_GROUP) != 0, emptied))
-            memset(b, 0, sizeof(*b));
-    }
-    for (int s = 0; s < CS_MAX_IR_COMMANDS; s++) {
-        IrCommand *c = &dir_cache.cs_ir.cmds[s];
-        if (c->protocol != CS_IR_PROTO_NONE &&
-            cs_entry_removed(c->noun, c->target, (c->flags & CS_FLAG_GROUP) != 0, emptied))
-            memset(c, 0, sizeof(*c));
-    }
-    static const CsMacroStep empty_step;
-    for (int m = 0; m < CS_MAX_MACROS; m++) {
-        CsMacro *mac = &dir_cache.cs_macros.macros[m];
-        bool cleared = false, any_left = false;
-        for (int k = 0; k < CS_MAX_MACRO_STEPS; k++) {
-            CsMacroStep *st = &mac->steps[k];
-            if (cs_entry_removed(st->noun, st->target, (st->flags & CS_FLAG_GROUP) != 0, emptied)) {
-                memset(st, 0, sizeof(*st));
-                cleared = true;
-            } else if (k < mac->step_count && memcmp(st, &empty_step, sizeof(*st)) != 0) {
-                any_left = true;
-            }
-        }
-        // A macro of the removed output alone has nothing left to run: empty it.
-        if (cleared && !any_left) memset(mac, 0, sizeof(*mac));
-    }
-    for (int p = 0; p < CS_MAX_DISPLAY_PAGES; p++) {
-        CsDisplayPage *pg = &dir_cache.cs_display.pages[p];
-        if ((pg->flags & CS_DPAGE_ACTIVE) &&
-            cs_entry_removed(pg->noun, pg->target, (pg->flags & CS_DPAGE_GROUP) != 0, emptied))
-            memset(pg, 0, sizeof(*pg));
-    }
 }
 
 static int dir_flush_migrated(void) {
@@ -5605,14 +5689,8 @@ const CsIrConfig *preset_stored_cs_ir_config(void) {
     return &dir_cache.cs_ir;
 }
 
-// Control Surfaces group and macro tables (V18).  Getters read the RAM cache;
-// both persist through preset_set_cs_all below.
-void preset_get_cs_groups(CsGroupConfig *out) {
-    if (!out) return;
-    dir_ensure();
-    memcpy(out, &dir_cache.cs_groups, sizeof(*out));
-}
-
+// Control Surfaces macro table (V18).  Getter reads the RAM cache; persists
+// through preset_set_cs_all below.
 void preset_get_cs_macros(CsMacroConfig *out) {
     if (!out) return;
     dir_ensure();
@@ -5629,16 +5707,14 @@ void preset_get_cs_display(CsDisplayFlash *out) {
 
 uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
                           const char (*names)[CS_NAME_LEN],
-                          const CsGroupConfig *groups, const CsMacroConfig *macros,
+                          const CsMacroConfig *macros,
                           const CsDisplayFlash *display) {
-    if (!cfg || !ir || !names || !groups || !macros || !display) return PRESET_ERR_INVALID_SLOT;
+    if (!cfg || !ir || !names || !macros || !display) return PRESET_ERR_INVALID_SLOT;
     dir_ensure();
     memcpy(&dir_cache.cs_config, cfg, sizeof(dir_cache.cs_config));
     dir_cache.cs_config.version = CS_CONFIG_VERSION;
     memcpy(&dir_cache.cs_ir, ir, sizeof(dir_cache.cs_ir));
     dir_cache.cs_ir.version = CS_IR_CONFIG_VERSION;
-    memcpy(&dir_cache.cs_groups, groups, sizeof(dir_cache.cs_groups));
-    dir_cache.cs_groups.version = CS_GROUP_CONFIG_VERSION;
     memcpy(&dir_cache.cs_macros, macros, sizeof(dir_cache.cs_macros));
     dir_cache.cs_macros.version = CS_MACRO_CONFIG_VERSION;
     memcpy(&dir_cache.cs_display, display, sizeof(dir_cache.cs_display));
@@ -5646,8 +5722,6 @@ uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
     memcpy(dir_cache.cs_names, names, sizeof(dir_cache.cs_names));
     for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++)
         dir_cache.cs_names[s][CS_NAME_LEN - 1] = '\0';
-    for (uint8_t g = 0; g < CS_MAX_GROUPS; g++)
-        dir_cache.cs_groups.groups[g].name[CS_NAME_LEN - 1] = '\0';
     for (uint8_t m = 0; m < CS_MAX_MACROS; m++)
         dir_cache.cs_macros.macros[m].name[CS_NAME_LEN - 1] = '\0';
     if (dir_flush() != 0) {

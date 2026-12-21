@@ -1,14 +1,14 @@
 # Control Surfaces: I2C Character Displays (caps v10 bundle)
 
 *Spec version 3, implemented at caps v10 / directory V19. Companion to
-`control_surfaces_spec.md` and `control_surfaces_groups_macros_spec.md`.
-Caps v10 bundles three additions: the display component, IR remote group
-support, and four new nouns (CPU_LOAD, DISPLAY_PAGE, DISPLAY_EDIT,
+`control_surfaces_spec.md` and `control_surfaces_macros_spec.md`.
+Caps v10 bundles three additions: the display component, multi-channel IR
+commands, and four new nouns (CPU_LOAD, DISPLAY_PAGE, DISPLAY_EDIT,
 PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-21 (s1.3, s3: groups lost their kind at caps v27; grouped pages read the lowest applicable member). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -18,10 +18,10 @@ the user is turning) for a hold time, then the screen falls back to a
 **home page**: either one fixed page, a rotation through a user-chosen
 page set, or a rotation through everything, with a configurable dwell.
 
-Displayable items are not a new catalog: a page is `{noun, target}` from
+Displayable items are not a new catalog: a page is `{noun, targets}` from
 the existing noun table, rendered generically by the noun's kind and unit.
-Anything a control can bind to, a display can show, including groups
-("Fronts  -12.0 dB"), and future nouns appear on displays automatically.
+Anything a control can bind to, a display can show, including several
+channels at once ("Out1,2 Gain  -12.0 dB"), and future nouns appear on displays automatically.
 
 ## 1. Concepts
 
@@ -62,12 +62,13 @@ against the top edge.
 
 ### 1.3 Pages
 
-Up to 16 page slots, device-global, each 4 bytes: `{noun, target, index,
-flags}`. Flags: bit0 = ACTIVE (all-zero record = empty slot), bit1 = GROUP
-(`target` is a group index, same rules as bindings), bit2 = LARGE (render the
+Up to 16 page slots, device-global, each 24 bytes: `{noun, index,
+targets, flags, label}`. `targets` is the channel mask, with the same rules as
+bindings. Flags: bit0 = ACTIVE (all-zero record = empty slot), bit2 = LARGE (render the
 value pixel-doubled on graphic OLEDs; ignored on character modules), bit3 =
 BAR (draw a level bar for the value; continuous nouns only, rejected with
-`CS_STATUS_INVALID_PAGE` on bools and enums, see s5.2).
+`CS_STATUS_INVALID_PAGE` on bools and enums, see s5.2). Bit1 is unassigned and
+refused.
 
 A noun whose action mask is exactly TRIGGER (it fires a command and has no
 value, so a page would show its label over `Off`) is refused as a page with
@@ -80,8 +81,32 @@ on radio builds (elsewhere their mask is 0, already refused as
 trigger-only nouns from their page pickers from caps v24.
 Rendering is generic: the label line is the item's name, the value line its
 value formatted by unit (dB, Hz, percent, ms, on/off, enum name). Labels
-come from a flash string table per noun; targeted pages prefix the channel
-("Out3 Gain") or the group's user-assigned name ("Fronts Gain"). Enum nouns
+come from a flash string table per noun, and targeted pages prefix the channels.
+
+**Custom label.** `label` holds up to 18 characters and a NUL. When it is set it
+replaces the whole title, channels and function together, in every layout that
+draws a title, including the row shared with the value on two-row panels. It
+never replaces the value or its unit. A label too long for its row is cut. An
+overlay uses the label of the page it matches. Three text pages fill the label
+line with their own text and ignore the label: BT_NOW_PLAYING, BT_TRACK and
+WIFI_STATUS.
+
+**Automatic title.** With an empty label the title is the channels and then the
+function.
+
+| Channels | Title |
+|---|---|
+| One | `Out3 Gain` |
+| Every channel the noun has | `All Out Gain` |
+| Three or more in a row | `Out1-4 Gain` |
+| Any other set | `In1,2 Mute` |
+| A set too long for the row | `5 ch Gain` |
+| None (idle after conversion) | `Gain` |
+
+Band nouns add the band (`Ch3 B4 Freq`). The two-row bar layout shares one row
+between title and value, so it uses `O`, `I` and `C` prefixes and `5ch`.
+
+A page that shows several channels reads the lowest one. Enum nouns
 with fixed value sets render names from per-noun label tables: INPUT_SOURCE,
 SAMPLE_RATE, CROSSFEED_PRESET (Default/Chu Moy/Meier/Custom), LEVELLER_SPEED
 (Slow/Medium/Fast), FILTER_TYPE, and the upmix centre/surround modes
@@ -93,8 +118,8 @@ value rendered in the LARGE font swaps to an abbreviated table sized for its
 12 columns ("LS 12dB/oct", "HC 6dB/oct"); character modules always use the
 long names. Special cases: a PRESET page
 shows the active preset's stored name, a MACRO page the macro's name, a
-grouped page whose group is empty, or has no member the noun can address,
-renders `--` (the value shown is the lowest applicable member's, caps v27), and an enum value with no
+targeted page with no channels
+renders `--`, and an enum value with no
 table entry (out-of-range or unrecognised values) falls back to `#N`.
 
 The first time a display component attaches with an all-empty page table, it
@@ -122,8 +147,8 @@ returns. An overlay always renders its value LARGE on graphic models.
 `overlay_hold` = 0 disables the overlay entirely. Two triggers:
 
 - **Any CS dispatch** (physical control, IR, macro step): the engine's op
-  initiators call `cs_display_note_adjust()` with `{noun, target, index,
-  grouped}`; the overlay shows the matching configured page, or a synthesized
+  initiators call `cs_display_note_adjust()` with `{noun, targets,
+  index}`; the overlay shows the matching configured page, or a synthesized
   generic page when the adjusted item has none and `CS_DCFG_OVERLAY_ANY` is
   set. A knob always gives feedback, even for items the user never
   configured. A trigger-only noun can have no configured page, so its press
@@ -148,11 +173,11 @@ momentary hold, with an inactivity timeout (`edit_timeout`) so the panel
 never stays hot; an LED can indicate the armed state (`IND_EQUALS`) and the
 display brackets the value line with `>` and `<` while armed, or `!` on both
 sides when the shown item is read-only (s5.1). `PAGE_VALUE` (virtual) resolves the currently shown page's
-`{noun, target, index}` at event time and applies STEP / INC / DEC / TOGGLE
+`{noun, targets, index}` at event time and applies STEP / INC / DEC / TOGGLE
 through the normal dispatch path using the resolved noun's unit, step law,
 and range: continuous items step, bools switch (a TOGGLE flips; an encoder
-detent sets on for up and off for down), grouped pages fan out through the
-group engine, read-only pages no-op.
+detent sets on for up and off for down), pages with several channels fan out
+through the multi-channel engine, read-only pages no-op.
 
 `CsDisplayCfg` flag bit1 (`CS_DCFG_EDIT_GATED`) gates `PAGE_VALUE` behind
 edit mode, and page seeding sets it, so a fresh config is gated and a host
@@ -165,7 +190,7 @@ deliberately excluded: an absolute control against a changing target would
 slam values on every page change. A `PAGE_VALUE` binding must carry zeroed
 value/step/range fields (nothing static to validate them against); stepping
 uses the resolved noun's defaults plus encoder acceleration, and the op and
-group-session state reset whenever the resolved item changes (a per-binding
+gesture-session state reset whenever the resolved item changes (a per-binding
 and per-IR-command resolved-item key).
 
 Buttons, encoders and IR commands may bind `PAGE_VALUE`. **Macro steps may
@@ -207,9 +232,17 @@ Brightness reaches the panel through the init script, so a change takes
 effect on the next attach or after an I2C fault re-init; character modules
 ignore it (their backlight line is driven on unconditionally).
 
-### 2.3 `CsDisplayPage` (4 bytes)
+### 2.3 `CsDisplayPage` (24 bytes)
 
-`{noun, target, index, flags}` as in s1.3. All-zero clears the slot.
+| Off | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 1 | `noun` | `CsNoun` to show |
+| 1 | 1 | `index` | filter band for band nouns, else 0 |
+| 2 | 2 | `targets` (uint16) | channel mask, 0 for untargeted nouns |
+| 4 | 1 | `flags` | `CS_DPAGE_ACTIVE` 0x01, `CS_DPAGE_LARGE` 0x04, `CS_DPAGE_BAR` 0x08 |
+| 5 | 19 | `label` | custom title, all zero = automatic. The firmware forces the last byte to 0 |
+
+All-zero clears the slot.
 
 ### 2.4 Commands (`CS` page 0x0A)
 
@@ -217,7 +250,7 @@ ignore it (their backlight line is driven on unconditionally).
 |---|---|---|---|---|---|---|
 | `CS.DISPLAY_CONFIG` | 0x0A | 0x70 | GET, SET | none (0) | GET 12, SET 12 | `CsDisplayCfg`. GET reads the live record, SET stages a preview |
 | `CS.DISPLAY_CAPS` | 0x0A | 0x71 | GET | none (0) | GET 4 | `{max_pages, model_count, reserved[2]}` |
-| `CS.DISPLAY_PAGE` | 0x0A | 0x72 | GET, SET | page 0-15 | GET 4, SET 4 | `CsDisplayPage`. All-zero clears |
+| `CS.DISPLAY_PAGE` | 0x0A | 0x74 | GET, SET | page 0-15 | GET 24, SET 24 | `CsDisplayPage`. All-zero clears |
 | `CS.DISPLAY_STATUS` | 0x0A | 0x73 | GET | none (0) | GET 8 | `CsDisplayStatus` |
 
 In firmware 1.1.6 the config GET (opcode 0x28) returned 16 bytes, the four
@@ -234,7 +267,7 @@ All SETs are deferred single-deep handoffs in the established shape,
 apply-live-only previews under the shared dirty flag; `CS.SAVE` /
 `CS.REVERT` cover the display config and pages. `cs_last_slot` tags:
 `0x50` bare for the config, `0x50 | page` for a page (0x50 = display
-namespace, distinct from 0x40 groups and 0x60 macros). New status codes:
+namespace, distinct from 0x60 macros). New status codes:
 `CS_STATUS_DISPLAY_IN_USE` 0x22, `CS_STATUS_PIN_NOT_I2C` 0x23,
 `CS_STATUS_I2C_IN_USE` 0x24, `CS_STATUS_INVALID_PAGE` 0x25.
 A bad page index or a wrong length STALLs with `VC_ERR_ADDRESS` or
@@ -247,8 +280,7 @@ readable from `SYS.LAST_RESULT`.
 **type table** by one 4-byte `CsTypeDesc` row, so the `CS.CAPS`
 header response goes from 40 to 44 bytes. This is the self-describing
 mechanism documented since caps v3: hosts read `type_count` and locate the
-post-table fields (`max_ir_commands`, `max_groups`, `max_macros`,
-`max_macro_steps`) at offset `4 + 4 * type_count`, never at a hard-coded
+post-table fields (`max_ir_commands`, `max_macros`, `max_macro_steps`) at offset `4 + 4 * type_count`, never at a hard-coded
 offset. Every other structure (`CsBinding`, `IrCommand`, `CsStatusPacket`,
 `CsExtStatusPacket`, `CsNounDesc`) is byte-identical to caps v9. This is the
 one pre-existing GET whose length changes at caps v10; external clients that
@@ -256,30 +288,23 @@ do exact-length readback (see the ESP32 front-panel client) must be updated
 before shipping this firmware to them. Display limits are served separately
 by `CS.DISPLAY_CAPS`.
 
-## 3. IR remote group support (bundled)
+## 3. IR commands on several channels
 
-`IrCommand.flags` gains `CS_FLAG_GROUP` (0x20): `target` becomes a group
-index under the same validation as bindings (at least one applicable member;
-since caps v27 groups have no kind and members the noun cannot address are
-skipped). All button-subset actions compose,
-including hold-to-repeat on grouped INC/DEC and grouped MOMENTARY
-engage/restore, which closes the v9 gap where grouped volume from a remote
-needed press-per-step macro firing. The 16-byte `IrCommand` record and the
-IR config blob are unchanged; pre-v10 firmware rejects a grouped record at
-validation (slot loads inactive), the same graceful downgrade as every prior
-caps bump.
+An `IrCommand` may select several channels in `targets`, under the same
+validation as bindings. All button-subset actions compose, including
+hold-to-repeat on INC/DEC and MOMENTARY engage/restore.
 
 Runtime cost is bounded by physics: an IR receiver delivers one key at a
-time, so the IR path gets a pool of **2** shared group contexts (one may be
-pinned by a held grouped momentary while another key fires), not one per
+time, so the IR path gets a pool of **2** shared multi-channel contexts (one may be
+pinned by a held momentary while another key fires), not one per
 command slot. Pool exhaustion (only reachable via a held momentary plus
-interleaved grouped keys) drops the new op for that press. The tick pumps
-BUSY members, ages sessions, and frees an idle context back to the pool;
-receiver teardown restores any engaged grouped momentary first.
+interleaved multi-channel keys) drops the new op for that press. The tick pumps
+BUSY channels, ages sessions, and frees an idle context back to the pool;
+receiver teardown restores any engaged multi-channel momentary first.
 
 IR commands may also bind `PAGE_VALUE` (INC / DEC / TOGGLE), so a remote can
 drive the browse/arm/adjust panel. Each command carries its own resolved-item
-key, and a grouped resolved page borrows a context from the same pool.
+key, and a resolved page with several channels borrows a context from the same pool.
 
 ## 4. New nouns
 
@@ -542,7 +567,7 @@ timeline also keeps 87-89 exactly as they were.
 **Track change pop.** When the title changes to a non-empty one, the overlay
 shows the fullest now playing page configured for `overlay_hold`: the
 `BT_TRACK` page, else the `BT_NOW_PLAYING` page, else the `BT_TITLE` page, and
-only when such a page is configured (untargeted, not grouped). `BT_TRACK` comes
+only when such a page is configured (untargeted). `BT_TRACK` comes
 first because at a new track it names the track most fully (title, artist and
 album), while 92 would show `0:00` beside the title and artist. `CS_DCFG_OVERLAY_ANY` does not
 synthesize one, since it covers items the user adjusts, not tracks. No pop
@@ -756,7 +781,7 @@ established rule that nothing on the main loop may block:
   blackout.
 
 The event hook is a call at each op initiator recording the last-adjusted
-`{noun, target, index, grouped}`; the compare poll walks only active pages'
+`{noun, targets, index}`; the compare poll walks only active pages'
 items with quantized comparison.
 
 ## 7. Electrical notes
@@ -772,7 +797,7 @@ not sufficient for I2C at 400 kHz with module capacitance; external
 ## 8. Persistence (directory V19)
 
 `CsDisplayFlash` (version + reserved[3] + `CsDisplayCfg` 12 B +
-`CsDisplayPage[16]` 64 B = 80 B) joins the directory as one versioned blob
+16 pages of 4 B = 80 B at V19, 24 B pages and 400 B since V30) joins the directory as one versioned blob
 appended after `cs_macros`; the V18 prefix stays byte-identical (frozen
 `PresetDirectory_v18` snapshot plus `_Static_assert`s), so the V18->V19
 migration is a prefix copy with the new blob zero-filled. A migrated device
@@ -789,19 +814,20 @@ page saved before trigger-only nouns were refused, or a noun this build lacks)
 is cleared alone; the rest of the config and the other pages stay. If it was
 the home page, `home_page` moves to the first page left, or to 0 when none is
 left (attach then seeds the default pages there, s1.3), so the display never
-comes up blank. The directory copy keeps the old page until the next
+comes up blank. A targeted page with no channels is the exception: it stays,
+because the V30 conversion keeps such pages for the user to fix. The directory copy keeps the old page until the next
 `CS.SAVE` writes the live set. The display binding
 itself lives in the ordinary binding table as today, and `preset_set_cs_all`
 persists the blob in the same single directory write as bindings, names, IR
-commands, groups and macros.
+commands and macros.
 
 ## 9. Budget
 
 | Resource | Cost |
 |---|---|
-| RAM | ~750 B BSS on both platforms: ~370 B in the display module (80 B live blob, 128 B TX ring, 2 x 22 B last-transmitted line buffers, 64 B poll cache, driver state) plus the engine-side PAGE_VALUE keys (16 binding + 16 IR) and the 2-entry grouped-IR context pool |
-| Flash | ~12 KB: per-model drivers and init scripts, the ~480 B font table, the noun label table, plus the `dir_cache` mirror of the 80 B blob |
-| Directory | 80 B, taking the directory to 3035 of its 4096-byte sector at V19 |
+| RAM | ~1070 B BSS on both platforms: ~690 B in the display module (400 B live blob, 128 B TX ring, 2 x 22 B last-transmitted line buffers, 64 B poll cache, driver state) plus the engine-side PAGE_VALUE keys (16 binding + 16 IR) and the 2-entry multi-channel IR context pool |
+| Flash | ~12 KB: per-model drivers and init scripts, the ~480 B font table, the noun label table, plus the `dir_cache` mirror of the 400 B blob |
+| Directory | 400 B of the 3455 B V30 directory, in a 4096-byte sector |
 | Main loop | a few microseconds per tick while redrawing; zero when idle |
 
 ## 10. Validation summary
@@ -815,10 +841,9 @@ Page: ACTIVE implies the noun exists on this platform (non-empty action
 mask, or `CS_NDF_DISPLAY` in its `dflags` for the text nouns of s5.3) and
 its mask is not TRIGGER alone (`CS_STATUS_INVALID_PAGE`, s1.3); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns
 (`CS_STATUS_INVALID_PAGE`); a non-ACTIVE record must be all-zero;
-target/index/group rules identical to bindings, and GROUP pages follow group
-edits exactly as grouped bindings do (a page whose group empties renders
-`--`). PAGE_VALUE bindings: actions STEP/INC/DEC/TOGGLE only, untargeted
-(target/index 0), value/step/range 0; PAGE_VALUE IR commands additionally
+targets/index rules identical to bindings, and flag bit1 is refused. A label is
+not checked beyond its NUL. PAGE_VALUE bindings: actions STEP/INC/DEC/TOGGLE only, untargeted
+(targets/index 0), value/step/range 0; PAGE_VALUE IR commands additionally
 require value/step 0; PAGE_VALUE is rejected in macro steps. DISPLAY_EDIT
 and PAGE_VALUE both require a live display component to act (no-op without
 one, valid to configure in advance, matching the IR-commands-before-receiver

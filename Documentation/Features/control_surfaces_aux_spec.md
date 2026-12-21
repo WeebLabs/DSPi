@@ -4,7 +4,7 @@
 `control_surfaces_spec.md`, which remains authoritative for bindings,
 components, actions and the validity model.*
 
-*Last updated: 2026-12-21 (s1.4 and the refusal table: groups have no kind since caps v27). Previously 2026-11-16 (section 3 and the command names on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-21 (caps v27: `targets` is a slot mask with exactly one bit, the aux slot layout in 2.1 follows the new `CsBinding`, and groups are gone). Previously 2026-11-16 (section 3 and the command names on the paged protocol of firmware 1.1.7)*
 
 An auxiliary output is a GPIO the firmware attaches no audio meaning to. It
 exists so a front panel can switch and dim things the firmware does not know
@@ -17,7 +17,7 @@ LED is.
 
 Controls reach it by noun. A button, switch, encoder, pot, IR key, macro step
 or display page addresses `CS_NOUN_AUX` (68) or `CS_NOUN_AUX_LEVEL` (69) with
-`target` set to the slot holding the output.
+bit N of `targets` set, where N is the slot holding the output.
 
 ## 1. Concepts
 
@@ -37,12 +37,12 @@ when it comes back.
 
 Both are **container** types, like `CS_TYPE_IR` and `CS_TYPE_DISPLAY`. Their
 caps action mask is `0x0000` and the container binding carries no noun, action
-or target of its own.
+or targets of its own.
 
 ### 1.2 The two nouns
 
-Both use target kind `CS_TARGET_AUX` (5), where `target` is the binding slot
-holding the aux component and `index` must be 0. `target_count` reads
+Both use target kind `CS_TARGET_AUX` (5), where bit N of `targets` is binding slot N,
+holding the aux component, and `index` must be 0. Exactly one bit is set. `target_count` reads
 `CS_MAX_BINDINGS` (16).
 
 | Noun | Value | Kind | Unit | Actions | Needs |
@@ -70,9 +70,8 @@ brightness. That is optional decoration now, not the mechanism.
 
 ### 1.4 What aux nouns do not do
 
-- **No groups.** A binding that sets `CS_FLAG_GROUP` on an aux noun is
-  rejected with `CS_STATUS_INVALID_GROUP`. Groups hold DSP channels only
-  (since caps v27 a group has no kind), and aux nouns never resolve a member.
+- **One output per control.** A record that selects two or more aux slots is
+  rejected with `CS_STATUS_INVALID_TARGET`. Use a macro to switch several.
 - **No `CYCLE_ALL` display pages.** That mode walks untargeted nouns only, so
   aux outputs appear on the display as explicit pages.
 
@@ -82,8 +81,7 @@ brightness. That is optional decoration now, not the mechanism.
 
 ### 2.1 An aux slot's `CsBinding` (24 bytes)
 
-The layout is the ordinary `CsBinding` (`control_surfaces_spec.md` 2.2),
-unchanged in size and field order. This is what the fields mean on an aux
+The layout is the ordinary `CsBinding` (`control_surfaces_spec.md` 2.2). This is what the fields mean on an aux
 slot.
 
 | Off | Size | Field | Meaning on an aux slot | `AUX_OUT` | `AUX_PWM` |
@@ -94,22 +92,20 @@ slot.
 | 3 | 1 | `flags` | `CS_FLAG_INVERT` (`0x01`) makes the pin active-low | 0 or `0x01` | 0 or `0x01` |
 | 4 | 1 | `gpio[0]` | the output pin | any free GPIO | any free GPIO with a free PWM slice output |
 | 5 | 1 | `gpio[1]` | unused | `0xFF` | `0xFF` |
-| 6 | 1 | `event` | unused | 0 | 0 |
-| 7 | 1 | `target` | unused | 0 | 0 |
-| 8 | 1 | `index` | unused | 0 | 0 |
-| 9 | 1 | `base_bright` | PWM duty ceiling, percent 1-100, 0 = full | 0 | 0-100 |
-| 10 | 2 | `value` (int16) | boot level, 8.8 percent | 0 | 0..25600 |
-| 12 | 2 | `step` (int16) | unused | 0 | 0 |
-| 14 | 2 | `range_min` (int16) | unused | 0 | 0 |
-| 16 | 2 | `range_max` (int16) | unused | 0 | 0 |
-| 18 | 2 | `on_delay` (uint16) | TON filter on the on/off flag, 0.1 s units, 0 = immediate | any | any |
-| 20 | 2 | `off_delay` (uint16) | TOF filter on the on/off flag, same units | any | any |
-| 22 | 1 | `extras` | `CS_AUX_X_*` bits (2.2) | `0x01`, `0x02` | `0x01`, `0x02`, `0x04` |
-| 23 | 1 | `reserved2` | write 0 | 0 | 0 |
+| 6 | 2 | `targets` (uint16) | unused | 0 | 0 |
+| 8 | 1 | `event` | unused | 0 | 0 |
+| 9 | 1 | `index` | unused | 0 | 0 |
+| 10 | 1 | `base_bright` | PWM duty ceiling, percent 1-100, 0 = full | 0 | 0-100 |
+| 11 | 1 | `extras` | `CS_AUX_X_*` bits (2.2) | `0x01`, `0x02` | `0x01`, `0x02`, `0x04` |
+| 12 | 2 | `value` (int16) | boot level, 8.8 percent | 0 | 0..25600 |
+| 14 | 2 | `step` (int16) | unused | 0 | 0 |
+| 16 | 2 | `range_min` (int16) | unused | 0 | 0 |
+| 18 | 2 | `range_max` (int16) | unused | 0 | 0 |
+| 20 | 2 | `on_delay` (uint16) | TON filter on the on/off flag, 0.1 s units, 0 = immediate | any | any |
+| 22 | 2 | `off_delay` (uint16) | TOF filter on the on/off flag, same units | any | any |
 
-Byte 22 was `reserved2[0]` before caps v18. It is now a type-extras flags byte
-and must still be 0 on every type except the two aux types, so a pre-v18
-config stays valid unchanged.
+`extras` is a type-extras flags byte and must be 0 on every type except the two
+aux types.
 
 The output's name is the ordinary per-slot name, set and read with
 `CS.SLOT_NAME`. There is no separate
@@ -130,7 +126,7 @@ heater rather than a lamp. Leave it clear for anything the eye judges.
 ### 2.3 Caps v18
 
 `caps_version` reads 18. `CS_TYPE_COUNT` is 11, so `type_count` reads 11 and
-the header is `4 + 4*11 + 4 = 52` bytes. Hosts must keep locating the v3 tail
+the header was `4 + 4*11 + 4 = 52` bytes (51 since caps v27). Hosts must keep locating the v3 tail
 at `4 + 4*type_count`, as always. Both new type descriptors read
 `{ actions = 0x0000, pin_count = 1, pin_class = CS_PINCLASS_ANY }`.
 
@@ -191,16 +187,15 @@ keeps it current.
 
 | Fault | Status |
 |-------|--------|
-| `target` >= 16, or `index` != 0, on a binding / IR command / macro step / display page | `CS_STATUS_INVALID_TARGET` (`0x17`) |
+| `targets` without exactly one bit set, or `index` != 0, on a binding / IR command / macro step / display page | `CS_STATUS_INVALID_TARGET` (`0x17`) |
 | noun 68 whose target slot holds neither aux type | `CS_STATUS_INVALID_AUX` (`0x26`) |
 | noun 69 whose target slot is not `CS_TYPE_AUX_PWM` | `CS_STATUS_INVALID_AUX` (`0x26`) |
-| a binding on noun 68 / 69 whose target is the slot it is being written to | `CS_STATUS_INVALID_TARGET` (`0x17`) |
+| a binding on noun 68 / 69 whose `targets` bit is the slot it is being written to | `CS_STATUS_INVALID_TARGET` (`0x17`) |
 | `CS.AUX_STATE` / `CS.AUX_LEVEL` SET on a slot that is not an aux output that is up | `CS_STATUS_INVALID_AUX` (`0x26`), SET refused with `VC_ERR_STATE` |
 | `CS.AUX_LEVEL` SET on an `AUX_OUT` slot | `CS_STATUS_INVALID_AUX` (`0x26`), SET refused with `VC_ERR_STATE` |
 | `CS.AUX_STATE` / `CS.AUX_LEVEL` SET payload other than 1 / 2 bytes | no status record, SET refused with `VC_ERR_LENGTH` |
 | `CS.AUX_STATE` / `CS.AUX_LEVEL` GET on a slot that is not an aux output that is up | no status record, GET refused with `VC_ERR_STATE` |
-| `CS_FLAG_GROUP` on an aux noun | `CS_STATUS_INVALID_GROUP` (`0x1F`) |
-| aux container with a non-zero `noun`, `action`, `event`, `target`, `index`, `step` or range field | `CS_STATUS_INVALID_VALUE` (`0x14`) |
+| aux container with a non-zero `noun`, `action`, `event`, `targets`, `index`, `step` or range field | `CS_STATUS_INVALID_VALUE` (`0x14`) |
 | `extras` outside `CS_AUX_X_MASK`, or non-zero on a non-aux type | `CS_STATUS_INVALID_VALUE` (`0x14`) |
 | `CS_AUX_X_LINEAR`, `base_bright` or a non-zero `value` on `AUX_OUT` | `CS_STATUS_INVALID_VALUE` (`0x14`) |
 | `value` outside 0..25600 on `AUX_PWM` | `CS_STATUS_INVALID_VALUE` (`0x14`) |
@@ -322,18 +317,19 @@ pin only when the computed value changes.
 
 ### 6.3 Dependents
 
-When an aux slot appears, vanishes or changes kind, every non-grouped binding,
+When an aux slot appears, vanishes or changes kind, every binding,
 IR command and macro step on nouns 68 or 69 targeting that slot is
 re-validated. Active bindings that no longer validate go down with
 `CS_STATUS_INVALID_AUX` and release their pins; down ones are resurrected if
-they validate again. This mirrors the group-edit rule.
+they validate again.
 
 Display pages are **not** re-validated. A page whose target stops being an aux
 simply shows `Off` or `0 %`.
 
 ### 6.4 Display
 
-An aux page's label is the slot's name when one is set, otherwise `Aux N` with
+An aux page shows its own label when it has one. Otherwise the title is the
+slot's name when one is set, or `Aux N` with
 N = slot + 1. A level page appends ` Level` (` Lvl` on the tight two-row bar
 layout) so the two pages of one output stay distinguishable. Values render as
 `On` / `Off` for the bool noun and `NN%` for the level, which supports the
@@ -349,7 +345,7 @@ event overlay like any other watched page.
 
 | Slot | Type | Noun | Action | Fields |
 |------|------|------|--------|--------|
-| 0 | `BUTTON` (GPIO 16) | `AUX` (68) | `TOGGLE` | `target = 1`, `event = CS_EVT_PRESS` |
+| 0 | `BUTTON` (GPIO 16) | `AUX` (68) | `TOGGLE` | `targets = 1 << 1`, `event = CS_EVT_PRESS` |
 | 1 | `AUX_OUT` (GPIO 21) | - | - | `CS_FLAG_INVERT` for an active-low relay board, `extras = 0` so it boots off |
 
 Name slot 1 "Amp" with `CS.SLOT_NAME`. Leaving `CS_AUX_X_BOOT_ON` clear is
@@ -360,9 +356,9 @@ what keeps the amp from waking up with the device. Add an `off_delay` on slot
 
 | Slot | Type | Noun | Action | Fields |
 |------|------|------|--------|--------|
-| 2 | `ENCODER` (GPIO 18/19) | `AUX_LEVEL` (69) | `STEP` | `target = 3`, `step = 5 %` (1280 in 8.8) |
+| 2 | `ENCODER` (GPIO 18/19) | `AUX_LEVEL` (69) | `STEP` | `targets = 1 << 3`, `step = 5 %` (1280 in 8.8) |
 | 3 | `AUX_PWM` (GPIO 22) | - | - | `extras = CS_AUX_X_BOOT_SAVED`, `base_bright` to cap the top end |
-| 4 | `BUTTON` (GPIO 17) | `AUX` (68) | `TOGGLE` | `target = 3`, `event = CS_EVT_PRESS` |
+| 4 | `BUTTON` (GPIO 17) | `AUX` (68) | `TOGGLE` | `targets = 1 << 3`, `event = CS_EVT_PRESS` |
 
 The encoder dims the lamp and the button switches it. That switch is the part
 caps v17 could not do without a second indicator binding; the flag now gates
@@ -371,8 +367,8 @@ the brightness and on/off position it had at the last save.
 
 ### 7.3 Aux as a menu item
 
-Add a display page with `noun = 68`, `target = 3` and a second with
-`noun = 69`, `target = 3`, then bind a button to `PAGE_VALUE` with `TOGGLE`
+Add a display page with `noun = 68`, `targets = 1 << 3` and a second with
+`noun = 69`, `targets = 1 << 3`, then bind a button to `PAGE_VALUE` with `TOGGLE`
 (or an encoder with `STEP`). The pages read "Lamp On" and "Lamp Level 40%" if
 slot 3 is named "Lamp", and the same control edits whichever page is shown. An
 unnamed slot 3 reads "Aux 4", since the fallback label is `Aux N` with
@@ -447,11 +443,11 @@ host. Everything below replaces it rather than extending it.
 - `CsAuxCfg` (36 B) and `CsAuxConfig` (292 B) are gone, and with them
   the aux config commands (then opcodes 0x02 and 0x03).
 - Boot mode became two `extras` bits, `CS_AUX_X_BOOT_ON` and
-  `CS_AUX_X_BOOT_SAVED`, on `CsBinding` byte 22 (formerly `reserved2[0]`).
+  `CS_AUX_X_BOOT_SAVED`, in the `CsBinding` field of that name.
   `CS_AUX_X_LINEAR` was added for non-perceptual loads.
 - The name is the ordinary per-slot name (`CS.SLOT_NAME`); there is no
   separate aux name.
-- `target` is now the **binding slot** 0-15, not an aux index 0-7, and
+- The noun's target is now the **binding slot** 0-15, not an aux index 0-7, and
   `target_count` reads 16. Validation is strict at bind time.
 - `CS_STATUS_INVALID_AUX` (`0x26`) changed meaning from "index out of range"
   to "target slot is not an aux output, or the level noun targets a non-PWM
