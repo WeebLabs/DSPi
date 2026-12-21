@@ -8138,8 +8138,9 @@ character modules.
 shared with the value included. The three text nouns that write the label line
 themselves ignore it (`disp_own_title()`). Without a label
 `disp_channel_text()` names the channels, "Out3", "Out1-4" for a run, "In1,2"
-for a list or "All Out", and falls back to a count ("5 ch Gain") when the title
-would not fit. Overlays match a page on noun, targets and index, so a pop-up
+for a list or "All Out". DSP channels are named as the input or output they are,
+and crossover bands read "X1" to "X4" ("Out1-6 X1 Freq"). It falls back to a
+count ("5 ch Gain") when the title would not fit or mixes inputs and outputs. Overlays match a page on noun, targets and index, so a pop-up
 carries that page's label. The `PAGE_VALUE` session key packs the same three
 into 32 bits.
 
@@ -8179,7 +8180,7 @@ glyph columns, giving `5 * cols` steps; code 0 stays unused so bar strings
 remain NUL-terminated, and the solid cell comes from CGRAM rather than the
 ROM block at 0xFF). `DispModelDesc.bar_row` says where it lands: a 4-row
 panel spends its spare bottom row, a 2-row panel has none to spare so the
-value folds into the label row (compact `O1`/`C3B4` prefixes, unit space
+value folds into the label row (compact `O1`/`I3B4` prefixes, unit space
 dropped, value flush right and never truncated, label giving up columns).
 Graphic panels set `DISP_NO_BAR_ROW` and spend no row at all: since the
 renderer emits font columns on the fly, the bar is an inverted run XORed over

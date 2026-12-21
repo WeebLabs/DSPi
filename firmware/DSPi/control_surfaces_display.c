@@ -878,15 +878,22 @@ static bool disp_own_title(uint8_t noun) {
 }
 
 // Channel part of an automatic title: "Out3", "Out1-4" for a run, "In1,2" for a
-// list, "All Out" for every channel.  False when it does not fit `n`.
+// list, "All Out" for every channel.  DSP channels are named as the inputs or
+// outputs they are.  False when it does not fit `n` or mixes the two.
 static bool disp_channel_text(const CsNounDesc *nd, uint16_t targets, bool tight,
                               char *out, size_t n) {
-    const char *pre = nd->target_kind == CS_TARGET_INPUT_CH  ? (tight ? "I" : "In")
-                    : nd->target_kind == CS_TARGET_OUTPUT_CH ? (tight ? "O" : "Out")
-                                                             : (tight ? "C" : "Ch");
+    bool in = nd->target_kind == CS_TARGET_INPUT_CH;
+    unsigned count = (unsigned)__builtin_popcount(targets), total = nd->target_count;
+    if (nd->target_kind == CS_TARGET_DSP_CH || nd->target_kind == CS_TARGET_DSP_BAND) {
+        if (count == total) return (size_t)snprintf(out, n, tight ? "All C" : "All Ch") < n;
+        in = (targets >> NUM_INPUT_CHANNELS) == 0;
+        if (!in && (targets & ((1u << NUM_INPUT_CHANNELS) - 1u))) return false;
+        if (!in) targets = (uint16_t)(targets >> NUM_INPUT_CHANNELS);
+        total = in ? NUM_INPUT_CHANNELS : NUM_OUTPUT_CHANNELS;
+    }
+    const char *pre = in ? (tight ? "I" : "In") : (tight ? "O" : "Out");
     unsigned lo = cs_first_target(targets), run = (unsigned)targets >> lo;
-    unsigned count = (unsigned)__builtin_popcount(targets);
-    if (count > 1 && count == nd->target_count)
+    if (count > 1 && count == total)
         return (size_t)snprintf(out, n, "All %s", pre) < n;
     if (count >= 3 && (run & (run + 1u)) == 0)
         return (size_t)snprintf(out, n, "%s%u-%u", pre, lo + 1u, lo + count) < n;
@@ -897,8 +904,8 @@ static bool disp_channel_text(const CsNounDesc *nd, uint16_t targets, bool tight
 }
 
 // A page's title: its own label, else channels and function.  `tight` picks the
-// one-letter channel prefixes (O1/I2/C3/C3B4) for a title that shares its row
-// with the value; a channel list too long for `cols` becomes a count.
+// one-letter prefixes (O1/I2/I3B4/O1X1) for a title that shares its row with the
+// value; a set mixing inputs and outputs, or too long for `cols`, becomes a count.
 static void disp_format_label(const CsDisplayPage *p, char *out, size_t n,
                               bool tight, uint8_t cols) {
     const CsNounDesc *nd = &cs_noun_table[p->noun];
@@ -924,7 +931,9 @@ static void disp_format_label(const CsDisplayPage *p, char *out, size_t n,
     }
     char ch[DISP_MAX_COLS + 1], band[8] = "";
     if (nd->target_kind == CS_TARGET_DSP_BAND)
-        snprintf(band, sizeof(band), tight ? "B%u" : " B%u", p->index + 1u);
+        snprintf(band, sizeof(band), "%s%c%u", tight ? "" : " ",
+                 p->index >= XOVER_BAND_BASE ? 'X' : 'B',
+                 p->index >= XOVER_BAND_BASE ? p->index - XOVER_BAND_BASE + 1u : p->index + 1u);
     bool fits = disp_channel_text(nd, p->targets, tight, ch, sizeof(ch)) &&
                 strlen(ch) + strlen(band) + 1u + strlen(base) <= cols;
     if (!fits && cs_targets_multi(p->targets))

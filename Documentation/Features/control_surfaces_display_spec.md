@@ -97,14 +97,18 @@ function.
 | Channels | Title |
 |---|---|
 | One | `Out3 Gain` |
-| Every channel the noun has | `All Out Gain` |
+| Every input, or every output | `All Out Gain` |
+| Every channel of both kinds | `All Ch Level` |
+| Some inputs and some outputs | `3 ch Level` |
 | Three or more in a row | `Out1-4 Gain` |
 | Any other set | `In1,2 Mute` |
 | A set too long for the row | `5 ch Gain` |
 | None (idle after conversion) | `Gain` |
 
-Band nouns add the band (`Ch3 B4 Freq`). The two-row bar layout shares one row
-between title and value, so it uses `O`, `I` and `C` prefixes and `5ch`.
+Nouns that take both kinds of channel use the same input and output numbers, so
+DSP channel 9 on an RP2350 reads `Out1`. Band nouns add the band: `In3 B4 Freq`
+for PEQ band 4, `Out1-6 X1 Freq` for crossover band 1. The two-row bar layout
+shares one row between title and value, so it uses `O` and `I` prefixes and `5ch`.
 
 A page that shows several channels reads the lowest one. Enum nouns
 with fixed value sets render names from per-noun label tables: INPUT_SOURCE,
@@ -391,7 +395,7 @@ Where the bar goes depends on how many rows the model has spare:
 | Graphic | no bar row; the value row's pixels invert instead |
 
 On a 2-row panel the value is folded into the label row: the label switches
-to compact channel prefixes (`O1`/`I2`/`C3`/`C3B4`), the value drops the
+to compact channel prefixes (`O1`/`I2`/`I3B4`/`O1X1`), the value drops the
 space before its unit, and the value is placed flush right and never
 truncated, with the label giving up columns instead. `Volume   -12.5dB` and
 `C2B4 Freq 1200Hz` both land in exactly 16. Neither the merged line nor the
