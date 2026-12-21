@@ -4,7 +4,7 @@
 `control_surfaces_spec.md`, which remains authoritative for bindings,
 components, actions and the validity model.*
 
-*Last updated: 2026-11-16 (section 3 and the command names on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-21 (s1.4 and the refusal table: groups have no kind since caps v27). Previously 2026-11-16 (section 3 and the command names on the paged protocol of firmware 1.1.7)*
 
 An auxiliary output is a GPIO the firmware attaches no audio meaning to. It
 exists so a front panel can switch and dim things the firmware does not know
@@ -71,8 +71,8 @@ brightness. That is optional decoration now, not the mechanism.
 ### 1.4 What aux nouns do not do
 
 - **No groups.** A binding that sets `CS_FLAG_GROUP` on an aux noun is
-  rejected with `CS_STATUS_INVALID_GROUP`, and a `CsGroup` created with
-  `target_kind = 5` is rejected the same way. Groups exist for channel spaces.
+  rejected with `CS_STATUS_INVALID_GROUP`. Groups hold DSP channels only
+  (since caps v27 a group has no kind), and aux nouns never resolve a member.
 - **No `CYCLE_ALL` display pages.** That mode walks untargeted nouns only, so
   aux outputs appear on the display as explicit pages.
 
@@ -199,7 +199,7 @@ keeps it current.
 | `CS.AUX_LEVEL` SET on an `AUX_OUT` slot | `CS_STATUS_INVALID_AUX` (`0x26`), SET refused with `VC_ERR_STATE` |
 | `CS.AUX_STATE` / `CS.AUX_LEVEL` SET payload other than 1 / 2 bytes | no status record, SET refused with `VC_ERR_LENGTH` |
 | `CS.AUX_STATE` / `CS.AUX_LEVEL` GET on a slot that is not an aux output that is up | no status record, GET refused with `VC_ERR_STATE` |
-| `CS_FLAG_GROUP` on an aux noun, or a `CsGroup` with `target_kind = 5` | `CS_STATUS_INVALID_GROUP` (`0x1F`) |
+| `CS_FLAG_GROUP` on an aux noun | `CS_STATUS_INVALID_GROUP` (`0x1F`) |
 | aux container with a non-zero `noun`, `action`, `event`, `target`, `index`, `step` or range field | `CS_STATUS_INVALID_VALUE` (`0x14`) |
 | `extras` outside `CS_AUX_X_MASK`, or non-zero on a non-aux type | `CS_STATUS_INVALID_VALUE` (`0x14`) |
 | `CS_AUX_X_LINEAR`, `base_bright` or a non-zero `value` on `AUX_OUT` | `CS_STATUS_INVALID_VALUE` (`0x14`) |

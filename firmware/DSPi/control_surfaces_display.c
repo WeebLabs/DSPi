@@ -752,9 +752,9 @@ static bool disp_item_readonly(const CsNounDesc *nd) {
     return (nd->actions & writers) == 0;
 }
 
-// Live value of an item; grouped items read their anchor (lowest member).
-// Grouped pages re-validate through the engine so a group edited under
-// them (emptied, re-kinded) reads as unavailable, matching bindings.
+// Live value of an item; grouped items read their anchor (lowest applicable
+// member).  A group edited under the page so no member applies reads as
+// unavailable, matching bindings.
 static float disp_item_get(const CsDisplayPage *p, bool *ok) {
     *ok = true;
     uint8_t target = p->target;
@@ -765,12 +765,12 @@ static float disp_item_get(const CsDisplayPage *p, bool *ok) {
         v.flags = CS_FLAG_GROUP;
         v.target = p->target;
         v.index = p->index;
-        if (cs_validate_grouped_target(&v) != PIN_CONFIG_SUCCESS) {
+        uint32_t m = cs_group_resolve(p->noun, p->index, p->target);
+        if (cs_validate_grouped_target(&v) != PIN_CONFIG_SUCCESS || m == 0) {
             *ok = false;
             return 0.0f;
         }
-        const CsGroupConfig *gc = control_surfaces_group_config();
-        target = (uint8_t)__builtin_ctz(gc->groups[p->target].member_mask);
+        target = (uint8_t)__builtin_ctz(m);
     }
     return cs_noun_get(p->noun, target, p->index);
 }

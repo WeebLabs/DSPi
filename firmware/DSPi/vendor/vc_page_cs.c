@@ -17,7 +17,7 @@ _Static_assert(sizeof(CsStatusPacket) == 41, "CS.STATUS size");
 _Static_assert(sizeof(CsExtStatusPacket) == 24, "CS.EXT_STATUS size");
 _Static_assert(sizeof(CsBinding) == 24, "CS.BINDING size");
 _Static_assert(sizeof(IrCommand) == 16, "CS.IR_CMD size");
-_Static_assert(sizeof(CsGroup) == 40, "CS.GROUP size");
+_Static_assert(sizeof(CsGroup) == 36, "CS.GROUP size");
 _Static_assert(sizeof(CsMacro) == 132, "CS.MACRO size");
 _Static_assert(sizeof(CsMacroHeaderWire) == 36, "CS.MACRO_HEADER size");
 _Static_assert(sizeof(CsMacroStep) == 12, "CS.MACRO_STEP size");

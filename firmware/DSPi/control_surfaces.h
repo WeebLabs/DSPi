@@ -135,6 +135,10 @@
  * text pages, bitrates, the Bluetooth link signal and playout buffer, and the
  * CS_UNIT_KBPS unit.  Radio builds only.  No structure sizes change.
  *
+ * Caps v27 drops the group kind: CsGroup shrinks to 36 bytes (mask + name),
+ * the mask uses DSP channel numbering, and a grouped reference acts on the
+ * members its noun can address.  Directory V30 migrates stored groups.
+ *
  * See Documentation/Features/control_surfaces_spec.md.
  */
 
@@ -577,25 +581,22 @@ typedef struct __attribute__((packed)) {
     IrCommand cmds[CS_MAX_IR_COMMANDS];
 } CsIrConfig;              // 260 bytes
 
-// One target group; 40 bytes, identical on the wire (CS.GROUP
-// payload) and in flash.  target_kind 0 marks the slot empty (the record
-// must then be all-zero).  member_mask bit N = channel N of the kind's
-// space; 32-bit because the RP2350 DSP-channel space exceeds 16.
+// One target group; 36 bytes, identical on the wire (CS.GROUP payload) and in
+// flash.  member_mask bit N = DSP channel N (inputs first, then outputs); each
+// noun acts on the members it can address (cs_group_resolve).  All-zero = empty.
 typedef struct __attribute__((packed)) {
-    uint8_t  target_kind;  // CS_TARGET_INPUT_CH / _OUTPUT_CH / _DSP_CH; 0 = empty
-    uint8_t  reserved[3];  // write 0
     uint32_t member_mask;
     char     name[CS_NAME_LEN];
-} CsGroup;                 // 40 bytes
+} CsGroup;                 // 36 bytes
 
 // Group table, directory-persisted (device-global, V18+).  All-zero = no
-// groups; a fresh directory needs no seeding.
-#define CS_GROUP_CONFIG_VERSION  1
+// groups.  Format v2 dropped the per-group kind; v1 lives in flash_storage.c.
+#define CS_GROUP_CONFIG_VERSION  2
 typedef struct __attribute__((packed)) {
     uint8_t  version;      // CS_GROUP_CONFIG_VERSION
     uint8_t  reserved[3];
     CsGroup  groups[CS_MAX_GROUPS];
-} CsGroupConfig;           // 324 bytes
+} CsGroupConfig;           // 292 bytes
 
 // One macro step; 12 bytes, identical on the wire (CS.MACRO_STEP
 // payload) and in flash.  A stripped button-shaped binding: actions SET /
@@ -773,7 +774,7 @@ typedef struct __attribute__((packed)) {
 #define CS_STATUS_NO_IR           0x1E  // IR command/learn needs a live
                                         // CS_TYPE_IR binding first
 #define CS_STATUS_INVALID_GROUP   0x1F  // group reference empty, out of range,
-                                        // or kind-incompatible with the noun
+                                        // or no member the noun can address
 #define CS_STATUS_INVALID_MACRO   0x20  // bad macro index or step_count
 #define CS_STATUS_INVALID_STEP    0x21  // macro step record invalid
 #define CS_STATUS_DISPLAY_IN_USE  0x22  // another slot already holds the display
@@ -1004,6 +1005,10 @@ uint8_t cs_noun_validate_target_ch(uint8_t noun, uint8_t ch, uint8_t index);
 // Grouped-reference check against the live group table (engine-owned);
 // exported for the display module's page validation.
 uint8_t cs_validate_grouped_target(const CsBinding *b);
+
+// Members of group `grp` that noun+index can address, as a mask in the noun's
+// own target space (0 = none, or the group is empty/invalid).
+uint32_t cs_group_resolve(uint8_t noun, uint8_t index, uint8_t grp);
 
 // True for units that step and map in octaves (Hz, Q, log ms); shared by
 // the engine and the display bar so the two never disagree.

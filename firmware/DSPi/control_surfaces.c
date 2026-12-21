@@ -141,7 +141,7 @@ CsMacroStep      cs_set_macro_step_val;
 // ---------------------------------------------------------------------------
 
 static const CsCapsHeader s_caps = {
-    .caps_version = 26,
+    .caps_version = 27,
     .max_bindings = CS_MAX_BINDINGS,
     .type_count   = CS_TYPE_COUNT,
     .noun_count   = CS_NOUN_COUNT,
@@ -487,15 +487,32 @@ static bool cs_binding_grouped(const CsBinding *b) {
     return (b->flags & CS_FLAG_GROUP) != 0;
 }
 
-// A group is usable by a live op iff its stored record validated and it has
-// members inside the noun's channel space.
+// The one place a group's DSP-channel mask becomes a noun's targets: input
+// nouns take the input bits, output nouns the output bits re-based to 0, and
+// band nouns drop members without the band.  Every grouped path goes here.
+uint32_t cs_group_resolve(uint8_t noun, uint8_t index, uint8_t grp) {
+    if (noun >= CS_NOUN_COUNT || grp >= CS_MAX_GROUPS) return 0;
+    if (s_group_status[grp] != PIN_CONFIG_SUCCESS) return 0;
+    const CsNounDesc *nd = &cs_noun_table[noun];
+    uint32_t m = s_groups.groups[grp].member_mask;
+    switch (nd->target_kind) {
+        case CS_TARGET_INPUT_CH:  m &= (1u << NUM_INPUT_CHANNELS) - 1u; break;
+        case CS_TARGET_OUTPUT_CH: m >>= NUM_INPUT_CHANNELS;             break;
+        case CS_TARGET_DSP_CH:
+        case CS_TARGET_DSP_BAND:  break;
+        default: return 0;   // untargeted and aux nouns are never grouped
+    }
+    if (nd->target_count < 32) m &= (1u << nd->target_count) - 1u;
+    for (uint32_t r = m; r; r &= r - 1) {
+        uint8_t ch = (uint8_t)__builtin_ctz(r);
+        if (cs_noun_validate_target_ch(noun, ch, index) != PIN_CONFIG_SUCCESS)
+            m &= ~(1u << ch);
+    }
+    return m;
+}
+
 static uint32_t cs_group_members(const CsBinding *b) {
-    const CsNounDesc *nd = &cs_noun_table[b->noun];
-    if (b->target >= CS_MAX_GROUPS) return 0;
-    if (s_group_status[b->target] != PIN_CONFIG_SUCCESS) return 0;
-    uint32_t lim = (nd->target_count >= 32) ? 0xFFFFFFFFu
-                                            : ((1u << nd->target_count) - 1u);
-    return s_groups.groups[b->target].member_mask & lim;
+    return cs_group_resolve(b->noun, b->index, b->target);
 }
 
 static uint8_t cs_mask_lowest(uint32_t m) {
@@ -1538,34 +1555,15 @@ static void cs_recount_active(void) {
         if (s_rt[i].active) { s_any_active = true; break; }
 }
 
-// Grouped-binding reference check: the group must exist, be valid and
-// non-empty, and its kind must match the noun's channel space (DSP_BAND
-// nouns take DSP_CH groups; the band index must be valid on every member).
+// Grouped-binding reference check: valid when at least one member applies
+// (cs_group_resolve); the others are skipped at run time.  A non-band noun
+// still needs index 0, as a single target does.
 static uint8_t cs_validate_group_ref(const CsBinding *b) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
-    if (b->target >= CS_MAX_GROUPS) return CS_STATUS_INVALID_GROUP;
-    if (s_group_status[b->target] != PIN_CONFIG_SUCCESS)
-        return CS_STATUS_INVALID_GROUP;
-    const CsGroup *g = &s_groups.groups[b->target];
-    uint8_t want;
-    switch (nd->target_kind) {
-        case CS_TARGET_INPUT_CH:  want = CS_TARGET_INPUT_CH;  break;
-        case CS_TARGET_OUTPUT_CH: want = CS_TARGET_OUTPUT_CH; break;
-        case CS_TARGET_DSP_CH:
-        case CS_TARGET_DSP_BAND:  want = CS_TARGET_DSP_CH;    break;
-        default: return CS_STATUS_INVALID_GROUP;   // untargeted noun
-    }
-    if (g->target_kind != want) return CS_STATUS_INVALID_GROUP;
-    uint32_t lim = (nd->target_count >= 32) ? 0xFFFFFFFFu
-                                            : ((1u << nd->target_count) - 1u);
-    uint32_t members = g->member_mask & lim;
-    if (!members) return CS_STATUS_INVALID_GROUP;
-    for (uint32_t m = members; m; m &= m - 1) {
-        uint8_t st = cs_noun_validate_target_ch(b->noun, cs_mask_lowest(m),
-                                                b->index);
-        if (st != PIN_CONFIG_SUCCESS) return st;
-    }
-    return PIN_CONFIG_SUCCESS;
+    if (nd->target_kind != CS_TARGET_DSP_BAND && b->index != 0)
+        return CS_STATUS_INVALID_TARGET;
+    return cs_group_resolve(b->noun, b->index, b->target) ? PIN_CONFIG_SUCCESS
+                                                          : CS_STATUS_INVALID_GROUP;
 }
 
 // Group-flag context rules shared by bindings and macro steps: modifiers
@@ -2251,25 +2249,17 @@ static void cs_tick_macro(void) {
 // Group / macro apply (deferred SET consumers) and dependent re-validation
 // ---------------------------------------------------------------------------
 
+_Static_assert(NUM_CHANNELS < 32, "group member_mask holds every DSP channel");
+
 static uint8_t cs_validate_group(const CsGroup *g) {
-    if (g->target_kind == CS_TARGET_NONE) {
+    if (g->member_mask == 0) {
         // Clearing: the record must be all-zero (strict, like bindings).
         const uint8_t *p = (const uint8_t *)g;
         for (size_t i = 0; i < sizeof(*g); i++)
             if (p[i] != 0) return CS_STATUS_INVALID_VALUE;
         return PIN_CONFIG_SUCCESS;
     }
-    uint8_t count;
-    switch (g->target_kind) {
-        case CS_TARGET_INPUT_CH:  count = NUM_INPUT_CHANNELS;  break;
-        case CS_TARGET_OUTPUT_CH: count = NUM_OUTPUT_CHANNELS; break;
-        case CS_TARGET_DSP_CH:    count = NUM_CHANNELS;        break;
-        default: return CS_STATUS_INVALID_GROUP;
-    }
-    for (int i = 0; i < (int)sizeof(g->reserved); i++)
-        if (g->reserved[i] != 0) return CS_STATUS_INVALID_VALUE;
-    uint32_t lim = (count >= 32) ? 0xFFFFFFFFu : ((1u << count) - 1u);
-    if (g->member_mask == 0 || (g->member_mask & ~lim))
+    if (g->member_mask & ~((1u << NUM_CHANNELS) - 1u))
         return CS_STATUS_INVALID_GROUP;
     return PIN_CONFIG_SUCCESS;
 }
@@ -2324,8 +2314,8 @@ uint8_t control_surfaces_apply_group(uint8_t idx, const CsGroup *g) {
         if (!cs_binding_grouped(b) || b->target != idx) continue;
         cs_revalidate_grouped_slot(s);
     }
-    // Grouped IR commands referencing this group revalidate too; a stale
-    // kind mismatch would otherwise keep dispatching to the wrong channels.
+    // Grouped IR commands referencing this group revalidate too, so one whose
+    // members no longer apply stops dispatching.
     for (uint8_t sub = 0; sub < CS_MAX_IR_COMMANDS; sub++) {
         const IrCommand *c = &s_ir.cmds[sub];
         if (c->protocol == CS_IR_PROTO_NONE ||

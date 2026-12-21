@@ -1660,7 +1660,7 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 | 0x31 | `IR_LEARN_STATUS` | G | none | 8 | - |  | Learn state, protocol and the last learned code |
 | 0x32 | `IR_LEARN_ARM` | S0 | none | - | 0 |  | Arm IR learn on the live receiver |
 | 0x33 | `IR_LEARN_CANCEL` | S0 | none | - | 0 |  | Cancel IR learn |
-| 0x40 | `GROUP` | G, S | CS group | 40 | 40 | DEFERRED | One target group, live preview |
+| 0x40 | `GROUP` | G, S | CS group | 36 | 36 | DEFERRED | One target group, live preview |
 | 0x50 | `MACRO` | G | CS macro | 132 | - |  | Whole macro: header and every step |
 | 0x51 | `MACRO_HEADER` | G, S | CS macro | 36 | 36 | DEFERRED | Macro name and step count |
 | 0x52 | `MACRO_STEP` | G, S | CS macro step | 12 | 12 | DEFERRED | One macro step, address (step << 8) \| macro |

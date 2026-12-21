@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-21 (s1.3, s3: groups lost their kind at caps v27; grouped pages read the lowest applicable member). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -93,7 +93,8 @@ value rendered in the LARGE font swaps to an abbreviated table sized for its
 12 columns ("LS 12dB/oct", "HC 6dB/oct"); character modules always use the
 long names. Special cases: a PRESET page
 shows the active preset's stored name, a MACRO page the macro's name, a
-grouped page whose group is empty renders `--`, and an enum value with no
+grouped page whose group is empty, or has no member the noun can address,
+renders `--` (the value shown is the lowest applicable member's, caps v27), and an enum value with no
 table entry (out-of-range or unrecognised values) falls back to `#N`.
 
 The first time a display component attaches with an all-empty page table, it
@@ -258,8 +259,9 @@ by `CS.DISPLAY_CAPS`.
 ## 3. IR remote group support (bundled)
 
 `IrCommand.flags` gains `CS_FLAG_GROUP` (0x20): `target` becomes a group
-index under the same validation as bindings (kind compatibility, non-empty
-group, per-member band checks). All button-subset actions compose,
+index under the same validation as bindings (at least one applicable member;
+since caps v27 groups have no kind and members the noun cannot address are
+skipped). All button-subset actions compose,
 including hold-to-repeat on grouped INC/DEC and grouped MOMENTARY
 engage/restore, which closes the v9 gap where grouped volume from a remote
 needed press-per-step macro firing. The 16-byte `IrCommand` record and the

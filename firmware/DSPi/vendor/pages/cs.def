@@ -33,7 +33,7 @@ VC_CMD(0x33, IR_LEARN_CANCEL, VC_NONE, cs_ir_learn_set,
        NONE, 0, 0, 0, 0, 0, "Cancel IR learn")
 
 VC_CMD(0x40, GROUP, cs_group_get, cs_group_set,
-       CS_GROUP, 40, 40, 40, VC_F_DEFERRED, 0, "One target group, live preview")
+       CS_GROUP, 36, 36, 36, VC_F_DEFERRED, 0, "One target group, live preview")
 
 VC_CMD(0x50, MACRO, cs_macro_get, VC_NONE,
        CS_MACRO, 132, 0, 0, 0, 0, "Whole macro: header and every step")

@@ -563,8 +563,8 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x1D | `SET_SUBHARM_SELECT` | W | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | S | `0` | unchanged | 1 |
 | 0x1E | `GET_SUBHARM_SELECT` | R | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | G | `0` | - | 1 |
 | 0x1F | `GET_SUBHARM_METER` | R | any | same | `FX.SUBHARM_METER` | `0x082F` | G | `0` | - | var |
-| 0x20 | `SET_CS_GROUP` | W | any | folded | `CS.GROUP` | `0x0A40` | S | `old` | unchanged | 40 |
-| 0x21 | `GET_CS_GROUP` | R | any | folded | `CS.GROUP` | `0x0A40` | G | `old` | - | 40 |
+| 0x20 | `SET_CS_GROUP` | W | any | folded | `CS.GROUP` | `0x0A40` | S | `old` | unchanged | 36 |
+| 0x21 | `GET_CS_GROUP` | R | any | folded | `CS.GROUP` | `0x0A40` | G | `old` | - | 36 |
 | 0x22 | `SET_CS_MACRO` | W | any | same | `CS.MACRO_HEADER` | `0x0A51` | S | `old` | unchanged | 36 |
 | 0x23 | `GET_CS_MACRO` | R | any | same | `CS.MACRO` | `0x0A50` | G | `old` | - | 132 |
 | 0x24 | `SET_CS_MACRO_STEP` | W | any | same | `CS.MACRO_STEP` | `0x0A52` | S | `old` | unchanged | 12 |
@@ -1551,7 +1551,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `CS.BINDING_PIN_AVAIL` | 0x0A | 0x22 | `(CS type << 8) \| slot` | 80 |  |  |
 | `CS.IR_CMD` | 0x0A | 0x30 | CS sub-slot | 16 |  |  |
 | `CS.IR_LEARN_STATUS` | 0x0A | 0x31 | none | 8 |  |  |
-| `CS.GROUP` | 0x0A | 0x40 | CS group | 40 |  |  |
+| `CS.GROUP` | 0x0A | 0x40 | CS group | 36 |  |  |
 | `CS.MACRO` | 0x0A | 0x50 | CS macro | 132 |  |  |
 | `CS.MACRO_HEADER` | 0x0A | 0x51 | CS macro | 36 |  |  |
 | `CS.MACRO_STEP` | 0x0A | 0x52 | CS macro step | 12 |  |  |

@@ -158,8 +158,8 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x1D | `SET_SUBHARM_SELECT` | W | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | S | `0` | unchanged | 1 |
 | 0x1E | `GET_SUBHARM_SELECT` | R | any | folded | `FX.SUBHARM_SELECT` | `0x0826` | G | `0` | - | 1 |
 | 0x1F | `GET_SUBHARM_METER` | R | any | same | `FX.SUBHARM_METER` | `0x082F` | G | `0` | - | var |
-| 0x20 | `SET_CS_GROUP` | W | any | folded | `CS.GROUP` | `0x0A40` | S | `old` | unchanged | 40 |
-| 0x21 | `GET_CS_GROUP` | R | any | folded | `CS.GROUP` | `0x0A40` | G | `old` | - | 40 |
+| 0x20 | `SET_CS_GROUP` | W | any | folded | `CS.GROUP` | `0x0A40` | S | `old` | unchanged | 36 |
+| 0x21 | `GET_CS_GROUP` | R | any | folded | `CS.GROUP` | `0x0A40` | G | `old` | - | 36 |
 | 0x22 | `SET_CS_MACRO` | W | any | same | `CS.MACRO_HEADER` | `0x0A51` | S | `old` | unchanged | 36 |
 | 0x23 | `GET_CS_MACRO` | R | any | same | `CS.MACRO` | `0x0A50` | G | `old` | - | 132 |
 | 0x24 | `SET_CS_MACRO_STEP` | W | any | same | `CS.MACRO_STEP` | `0x0A52` | S | `old` | unchanged | 12 |

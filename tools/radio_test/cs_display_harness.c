@@ -86,6 +86,7 @@ bool cs_noun_span(uint8_t noun, float *lo, float *hi) {   // the percent and dB 
 bool cs_unit_is_log(uint8_t unit) { (void)unit; return false; }
 uint8_t cs_noun_validate_target_ch(uint8_t n, uint8_t c, uint8_t i) { (void)n, (void)c, (void)i; return 0; }
 uint8_t cs_validate_grouped_target(const CsBinding *b) { (void)b; return 1; }
+uint32_t cs_group_resolve(uint8_t n, uint8_t i, uint8_t g) { (void)n, (void)i, (void)g; return 0; }
 bool control_surfaces_busy(void) { return false; }
 const CsMacro *control_surfaces_get_macro(uint8_t i) { (void)i; return NULL; }
 const char *control_surfaces_get_name(uint8_t i) { (void)i; return ""; }

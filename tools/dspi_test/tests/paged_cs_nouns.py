@@ -23,7 +23,6 @@ TUBE_DRIVE, LIMITER_THRESHOLD, LIMITER_RELEASE = 71, 75, 76
 
 INC, DEC, SET, TRIGGER = 2, 3, 5, 7
 FLAG_GROUP = 0x20
-TARGET_DSP_CH = 3
 PEAKING, LOWSHELF, LT = 1, 2, 11
 FLAT_WHEN_ZERO_GAIN = (PEAKING, LOWSHELF, 3, 9, 10)
 QP = 777                      # marker Qp: survives only if every RMW carries the stored value
@@ -301,7 +300,7 @@ def _case_eq(c):
         flat = (PEAKING, 1, QP, 1000.0, 0.707, 0.0)
         _band_put(c, a, band, flat)
         _band_put(c, b, band, flat)
-        grp_rec = struct.pack("<BBBBI32s", TARGET_DSP_CH, 0, 0, 0, (1 << a) | (1 << b), b"NounGroup")
+        grp_rec = struct.pack("<I32s", (1 << a) | (1 << b), b"NounGroup")
         c.put("CS.GROUP", grp_rec, c.grp, 0x40 | c.grp)
         c.run([_step(FILTER_FREQ, SET, 3000, c.grp, band, flags=FLAG_GROUP)])
         for ch in (a, b):

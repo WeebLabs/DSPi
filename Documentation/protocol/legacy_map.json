@@ -208,7 +208,7 @@
   "CS.IR_LEARN_STATUS": {"page": "CS", "cmd": 49, "dir": "G", "addr": "NONE", "get_len": 8},
   "CS.IR_LEARN_ARM": {"page": "CS", "cmd": 50, "dir": "S0", "addr": "NONE", "set": [0, 0]},
   "CS.IR_LEARN_CANCEL": {"page": "CS", "cmd": 51, "dir": "S0", "addr": "NONE", "set": [0, 0]},
-  "CS.GROUP": {"page": "CS", "cmd": 64, "dir": "GS", "addr": "CS_GROUP", "get_len": 40, "set": [40, 40]},
+  "CS.GROUP": {"page": "CS", "cmd": 64, "dir": "GS", "addr": "CS_GROUP", "get_len": 36, "set": [36, 36]},
   "CS.MACRO": {"page": "CS", "cmd": 80, "dir": "G", "addr": "CS_MACRO", "get_len": 132},
   "CS.MACRO_HEADER": {"page": "CS", "cmd": 81, "dir": "GS", "addr": "CS_MACRO", "get_len": 36, "set": [36, 36]},
   "CS.MACRO_STEP": {"page": "CS", "cmd": 82, "dir": "GS", "addr": "CS_MACRO_STEP", "get_len": 12, "set": [12, 12]},

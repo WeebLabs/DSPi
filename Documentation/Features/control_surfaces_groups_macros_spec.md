@@ -1,10 +1,10 @@
 # Control Surfaces: Target Groups and Macros
 
-*Spec version 1; caps v9, directory V18. Companion to
+*Spec version 2; caps v9 (untyped groups since caps v27, directory V30). Companion to
 `control_surfaces_spec.md`, which remains authoritative for everything a
 single-target binding already did.*
 
-*Last updated: 2026-11-16 (section 3 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-21 (groups lost their kind at caps v27: sections 1.1, 2.1, 2.2, 4.4, 5, 6 and 7)*
 
 Groups let one physical control (or IR command via a macro, or macro step)
 address a named set of channels as a unit: mute a speaker group, trim gain or
@@ -25,28 +25,39 @@ untouched by construction.
 
 ### 1.1 Groups
 
-A group is `{target_kind, member_mask, name}` in one of 8 device-global
-slots. `target_kind` uses the existing `CS_TARGET_*` channel spaces
-(`INPUT_CH`, `OUTPUT_CH`, `DSP_CH`); bit N of `member_mask` = channel N of
-that space. Groups are pure configuration: they are created and edited by
-the host (Console), persisted with the rest of the CS config, and referenced
-by bindings, and macro steps, through a flag.
+A group is `{member_mask, name}` in one of 8 device-global slots. It is a
+named set of channels in DSP-channel numbering: bit N of `member_mask` is DSP
+channel N, inputs first and then outputs (RP2350: bits 0-7 are inputs 1-8 and
+bits 8-15 outputs 1-8; RP2040: bits 0-1 are inputs 1-2 and bits 2-5 outputs
+1-4). A group has no type. Groups are pure configuration: they are created and
+edited by the host (Console), persisted with the rest of the CS config, and
+referenced by bindings, IR commands, macro steps and display pages through a
+flag.
 
 A binding references a group by setting `CS_FLAG_GROUP` (0x20) in `flags`;
 `target` then carries the group index instead of a channel index. The
-binding's noun must be targeted, and the group's kind must be compatible
-with the noun's target kind:
+binding's noun must be targeted (not `NONE` and not `AUX`). Each grouped
+reference acts on the **applicable members**, the members its noun can
+address:
 
-| Noun `target_kind`  | Accepted group kind |
-|---------------------|---------------------|
-| `CS_TARGET_INPUT_CH`  | `CS_TARGET_INPUT_CH`  |
-| `CS_TARGET_OUTPUT_CH` | `CS_TARGET_OUTPUT_CH` |
-| `CS_TARGET_DSP_CH`    | `CS_TARGET_DSP_CH`    |
-| `CS_TARGET_DSP_BAND`  | `CS_TARGET_DSP_CH` (binding `index` = band, validated per member) |
+| Noun `target_kind`  | Applicable members |
+|---------------------|--------------------|
+| `CS_TARGET_INPUT_CH`  | the input bits, as input channels |
+| `CS_TARGET_OUTPUT_CH` | the output bits, re-based to output channels 0.. |
+| `CS_TARGET_DSP_CH`    | every member |
+| `CS_TARGET_DSP_BAND`  | every member on which band `index` exists (a crossover band skips the inputs) |
 
-IR commands do not carry the GROUP flag in this revision (`IrCommand.flags`
-still accepts only WRAP and REPEAT); a remote button reaches groups by
-firing a macro whose steps use them.
+The other members are skipped. A grouped reference is refused with
+`CS_STATUS_INVALID_GROUP` only when no member applies. One function,
+`cs_group_resolve()`, computes the applicable set for validation, fan-out and
+the display page read. An input group can therefore drive a filter bypass,
+and a group holding both inputs and outputs can drive an output gain (on its
+outputs) and an input preamp (on its inputs) alike. The anchor rule, the
+GROUP_ALL test, the IND_LEVEL maximum and momentary engage and restore all run
+over the applicable members only.
+
+IR commands accept the GROUP flag since caps v10 (`IrCommand.flags` takes
+WRAP, REPEAT and GROUP), with the same rules as a button binding.
 
 ### 1.2 Link laws (continuous nouns)
 
@@ -108,30 +119,33 @@ one; firing the *same* macro restarts it. An empty macro (`step_count` 0) is
 a no-op. Steps execute in order on the 1 kHz CS tick; each step's dispatch
 honours the BUSY-retry machinery, so a step landing during a flash write
 waits rather than being lost. Steps are re-validated at fire time; a step
-that no longer validates (e.g. its group was since emptied or re-kinded) is
-skipped, not fatal.
+that no longer validates (e.g. its group was since emptied, or no member
+applies any more) is skipped, not fatal.
 
 ## 2. Wire reference
 
 All multi-byte fields little-endian, as everywhere in the vendor protocol.
 
-### 2.1 `CsGroup` (40 bytes)
+### 2.1 `CsGroup` (36 bytes)
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
-| 0 | 1 | `target_kind` | `CS_TARGET_INPUT_CH`/`OUTPUT_CH`/`DSP_CH`; 0 = slot empty |
-| 1 | 3 | `reserved` | write 0 |
-| 4 | 4 | `member_mask` | bit N = channel N; 32-bit (RP2350 DSP space is 17 channels) |
-| 8 | 32 | `name` | NUL-terminated, same convention as slot names |
+| 0 | 4 | `member_mask` | bit N = DSP channel N (inputs, then outputs) |
+| 4 | 32 | `name` | NUL-terminated, same convention as slot names |
 
-Empty slot = all-zero record (strict, like binding clears). A non-empty
-group must have a valid kind, a non-zero mask, and no mask bits at or above
-the platform's channel count for that kind.
+Empty slot = all-zero record (strict, like binding clears; a zero mask with a
+name is refused). A non-empty group needs no mask bits at or above the
+platform's DSP channel count (16 on RP2350, 6 on RP2040). CS.GROUP GET
+returns 36 bytes and SET takes exactly 36.
 
-### 2.2 `CsGroupConfig` (324 bytes, flash)
+Caps v9 to v26 used a 40-byte record with a leading `target_kind` byte and
+three reserved bytes, the mask counted in that kind's own channel space.
 
-`{uint8 version (=1); uint8 reserved[3]; CsGroup groups[8]}`. All-zero =
-no groups; a fresh directory needs no seeding.
+### 2.2 `CsGroupConfig` (292 bytes, flash)
+
+`{uint8 version (=2); uint8 reserved[3]; CsGroup groups[8]}`. All-zero =
+no groups; a fresh directory needs no seeding. Version 1 (324 bytes) held the
+40-byte records; section 5 covers its migration.
 
 ### 2.3 `CsMacroStep` (12 bytes)
 
@@ -200,7 +214,7 @@ macro header and step SETs (IR keeps `0x80 | sub`).
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
 |---|---|---|---|---|---|---|
-| `CS.GROUP` | 0x0A | 0x40 | GET, SET | group 0-7 | GET 40, SET 40 | `CsGroup`. GET returns the live group, SET stages a preview. All-zero clears |
+| `CS.GROUP` | 0x0A | 0x40 | GET, SET | group 0-7 | GET 36, SET 36 | `CsGroup` (36 bytes since caps v27). GET returns the live group, SET stages a preview. All-zero clears |
 | `CS.MACRO` | 0x0A | 0x50 | GET | macro 0-7 | GET 132 | Live `CsMacro`, header and every step |
 | `CS.MACRO_HEADER` | 0x0A | 0x51 | GET, SET | macro 0-7 | GET 36, SET 36 | `CsMacroHeaderWire`. The GET returns exactly what the SET accepts |
 | `CS.MACRO_STEP` | 0x0A | 0x52 | GET, SET | `(step << 8) \| macro` | GET 12, SET 12 | `CsMacroStep`. All-zero clears |
@@ -261,8 +275,8 @@ of any kind can strand a parameter at its held value.
 ### 4.4 Group edits and dependents
 
 Applying a group SET re-validates every active binding that references any
-group. A binding that no longer validates (group emptied, kind changed,
-band index invalid for a new member) is deactivated with its failure in
+group. A binding that no longer validates (group emptied, or no member left
+that its noun and band can address) is deactivated with its failure in
 `slot_status`, exactly like a stored binding that fails at boot; it
 reactivates automatically when a later group SET makes it valid again.
 There is no in-use refusal. A running macro is not cancelled by a group
@@ -280,18 +294,36 @@ no step fires while one is queued, so later steps are never overwritten by
 it. Cancellation (new fire, `CS.MACRO_CANCEL`,
 or revert) drops remaining steps; anything already dispatched stands.
 
-## 5. Persistence (directory V18)
+## 5. Persistence (directory V18, V30)
 
-`PresetDirectory` gains `cs_groups` (324 B) then `cs_macros` (1060 B)
-appended after `cs_ir`, total directory ~2955 bytes of the 4096-byte
-sector. `DIR_VERSION_CURRENT` = 18. The V17 layout is byte-identical to the
-V18 prefix, so the V17 to V18 migration is a prefix copy with zeroed new
-blobs (= no groups, no macros), following the V16 to V17 pattern, with a
-frozen `PresetDirectory_v17` snapshot and static asserts pinning the
-geometry. Sanitizers bound-check the blob versions, `target_kind` and
-`step_count` on load, zeroing implausible entries; `member_mask` range and
-step records are platform-dependent and validate at apply / fire time
-instead.
+`PresetDirectory` gained `cs_groups` then `cs_macros` (1060 B) after `cs_ir`
+at V18. The V17 to V18 migration is a prefix copy with zeroed new blobs (no
+groups, no macros), with a frozen `PresetDirectory_v17` snapshot and static
+asserts pinning the geometry.
+
+V30 drops the group kind. `cs_groups` shrinks from 324 to 292 bytes and every
+later directory member moves down 32 bytes. V18 to V29 directories are all
+prefixes of the frozen `PresetDirectory_v29` layout (V20 up to its dropped aux
+table), and `dir_copy_v29_layout()` copies them: the bytes ahead of the group
+table in place, the table through `cs_groups_from_v1()`, and the rest 32 bytes
+lower. Each old group converts as follows.
+
+| Old kind | New mask |
+|----------|----------|
+| `INPUT_CH` | unchanged (a mask with bits past the inputs becomes empty) |
+| `OUTPUT_CH` | shifted left by the input count |
+| `DSP_CH` | unchanged |
+| 0 or unknown, or dirty reserved bytes | empty |
+
+The V28 removed-output step (`dir_drop_removed_output()`) runs after this, on
+the converted masks, where the old sub output is bit `NUM_CHANNELS` for
+either old kind. Bindings, IR commands, macro steps and pages store only a
+group index and need no change; one that was down for a kind mismatch may now
+validate.
+
+The sanitizer bound-checks the blob version and reserved bytes and
+NUL-terminates names on load. `member_mask` range and step records are
+platform-dependent and validate at apply / fire time instead.
 
 Boot order: groups and macros load before bindings (bindings validate
 against groups). Factory reset and preset load/save do not touch them;
@@ -300,16 +332,16 @@ like all CS config they are device-global.
 ## 6. Validation summary
 
 Binding (`cs_validate` additions):
-- `CS_FLAG_GROUP`: noun must be targeted; `target` < 8; group non-empty;
-  kind compatible per the 1.1 table; for `DSP_BAND` nouns, `index` must be a
-  valid band for **every** member; `TRIGGER` never grouped (no targeted
-  trigger nouns exist).
+- `CS_FLAG_GROUP`: noun must be targeted and not `AUX`; `target` < 8; at
+  least one member applies per the 1.1 table (for `DSP_BAND` nouns, a member
+  applies when band `index` exists on it); `index` 0 for non-band nouns;
+  `TRIGGER` never grouped (no targeted trigger nouns exist).
 - `CS_FLAG_LINK_ABS`: requires GROUP + `ADJUST` + continuous noun.
 - `CS_FLAG_GROUP_ALL`: requires GROUP + `IND_EQUALS`/`IND_ABOVE`.
 - Without GROUP, the three new bits must be 0 (strict, as ever).
 
-Group SET: kind in {1,2,3} or all-zero clear; mask non-zero and inside the
-platform channel count; reserved bytes 0.
+Group SET: all-zero clear, or a non-zero mask inside the platform's DSP
+channel count.
 
 Macro header SET: `step_count` <= 8; reserved 0. Step SET: action in the
 step subset; noun accepts it (per the caps noun mask, button column);
@@ -320,7 +352,7 @@ failure.
 
 ## 7. RAM and platform notes
 
-Live tables (groups 324 B + macros 1060 B), per-slot group contexts
+Live tables (groups 292 B + macros 1060 B), per-slot group contexts
 (pending mask, session base per DSP channel), and the macro sequencer add
 roughly 3 KB BSS on RP2350 and 2.5 KB on RP2040 (fewer channels). Both
 platforms get the full feature; the only platform difference is channel

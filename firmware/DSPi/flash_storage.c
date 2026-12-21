@@ -668,6 +668,10 @@ typedef struct __attribute__((packed)) {
 //
 // V28 keeps the V27 layout.  The outputs lost their last entry (the sub), so
 // every older directory passes dir_drop_removed_output() before it is persisted.
+//
+// V30 drops the per-group kind: cs_groups shrinks from 324 to 292 bytes and
+// every later member moves down 32 bytes.  V18..V29 directories hold the
+// PresetDirectory_v29 layout and migrate through dir_copy_v29_layout().
 
 // Device-global output limiter settings, used when output_config_mode is
 // INDEPENDENT.  Fixed at 9 records so the layout is the same on both platforms;
@@ -770,8 +774,9 @@ typedef struct __attribute__((packed)) {
     CsIrConfig cs_ir;                        // 260 bytes
 
     // V18 addition: Control Surfaces target groups and macros.  Board-level /
-    // device-global like cs_config; all-zero = no groups, no macros.
-    CsGroupConfig cs_groups;                 // 324 bytes
+    // device-global like cs_config; all-zero = no groups, no macros.  V30
+    // shrank the group table from 324 to 292 bytes (group format v2).
+    CsGroupConfig cs_groups;                 // 292 bytes
     CsMacroConfig cs_macros;                 // 1060 bytes
 
     // V19 addition: Control Surfaces display config and page table.  Board-level
@@ -1167,6 +1172,23 @@ typedef struct __attribute__((packed)) {
     CsIrConfig cs_ir;                        // 260 bytes (current format v2)
 } PresetDirectory_v17;
 
+// --- Control Surfaces group table format v1 (directories V18..V29) ---
+// Every mask counted in its kind's own channel space; cs_groups_from_v1()
+// converts it to the v2 DSP-channel mask.
+typedef struct __attribute__((packed)) {
+    uint8_t  target_kind;                    // CS_TARGET_INPUT_CH / _OUTPUT_CH / _DSP_CH; 0 = empty
+    uint8_t  reserved[3];
+    uint32_t member_mask;
+    char     name[CS_NAME_LEN];
+} CsGroup_v1;                                // 40 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t    version;                      // 1
+    uint8_t    reserved[3];
+    CsGroup_v1 groups[CS_MAX_GROUPS];
+} CsGroupConfig_v1;                          // 324 bytes
+_Static_assert(sizeof(CsGroupConfig_v1) == 324, "group table v1 geometry is frozen");
+
 // --- Preset Directory v18 (kept only for upgrade migration) ---
 // Identical to the live layout except it lacks the trailing cs_display block.
 // The embedded types are still the live ones only because nothing has grown
@@ -1194,7 +1216,7 @@ typedef struct __attribute__((packed)) {
     CsFlashConfig cs_config;                 // 388 bytes (current format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig cs_ir;                        // 260 bytes (current format v2)
-    CsGroupConfig cs_groups;                 // 324 bytes
+    CsGroupConfig_v1 cs_groups;              // 324 bytes
     CsMacroConfig cs_macros;                 // 1060 bytes
 } PresetDirectory_v18;
 
@@ -1224,7 +1246,7 @@ typedef struct __attribute__((packed)) {
     CsFlashConfig cs_config;                 // 388 bytes (current format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig cs_ir;                        // 260 bytes (current format v2)
-    CsGroupConfig cs_groups;                 // 324 bytes
+    CsGroupConfig_v1 cs_groups;              // 324 bytes
     CsMacroConfig cs_macros;                 // 1060 bytes
     CsDisplayFlash cs_display;               // 80 bytes
 } PresetDirectory_v19;
@@ -1255,11 +1277,49 @@ typedef struct __attribute__((packed)) {
     CsFlashConfig cs_config;                 // 388 bytes (current format v2)
     char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
     CsIrConfig cs_ir;                        // 260 bytes (current format v2)
-    CsGroupConfig cs_groups;                 // 324 bytes
+    CsGroupConfig_v1 cs_groups;              // 324 bytes
     CsMacroConfig cs_macros;                 // 1060 bytes
     CsDisplayFlash cs_display;               // 80 bytes
     uint8_t cs_aux[292];                     // dropped by V21
 } PresetDirectory_v20;
+
+// --- Preset Directory v29 (kept only for upgrade migration) ---
+// The last layout with the v1 group table.  V18..V29 are all prefixes of it
+// (V20 aside, which dir_copy_v29_layout() reads only up to its aux table).
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t version;                        // == 29
+    uint16_t reserved;
+    uint32_t crc32;
+
+    uint8_t  startup_mode;
+    uint8_t  default_slot;
+    uint8_t  last_active_slot;
+    uint8_t  output_config_mode;
+    uint16_t slot_occupied;
+    uint8_t  master_volume_mode;
+    uint8_t  spdif_rx_pin;
+    float    master_volume_db;
+    char     slot_names[PRESET_SLOTS][PRESET_NAME_LEN];
+    DacHwMuteConfig dac_hw_mute;
+    FlashOutputConfig output_config;         // 35 bytes
+    UartCtrlConfig uart_ctrl;
+    I2cCtrlConfig  i2c_ctrl;
+    CsFlashConfig cs_config;                 // 388 bytes
+    char cs_names[CS_MAX_BINDINGS][CS_NAME_LEN];  // 512 bytes
+    CsIrConfig cs_ir;                        // 260 bytes
+    CsGroupConfig_v1 cs_groups;              // 324 bytes
+    CsMacroConfig cs_macros;                 // 1060 bytes
+    CsDisplayFlash cs_display;               // 80 bytes
+    FlashLimiterConfig limiter;              // 112 bytes
+    FlashOutputLatencyConfig output_latency; // 4 bytes
+    char input_source_names[INPUT_SOURCE_NAME_SLOTS][INPUT_SOURCE_NAME_LEN];  // 256 bytes
+    char device_name[DEVICE_NAME_LEN];       // 32 bytes
+    FlashAc3Config ac3;                      // 4 bytes
+    FlashPwmOutputConfig pwm_output;         // 12 bytes
+    uint8_t status_led_mode;
+    uint8_t status_led_reserved[3];
+} PresetDirectory_v29;
 
 // The V16->V17 migration copies everything ahead of cs_ir with one memcpy, so
 // the two layouts must agree byte-for-byte up to that point.
@@ -1272,7 +1332,7 @@ _Static_assert(sizeof(PresetDirectory_v16) == 1443,
 
 // V18 only appends, so the V17->V18 migration copies the whole V17 data block
 // as one prefix; cs_ir must therefore still start at the same offset.
-_Static_assert(offsetof(PresetDirectory_v17, cs_ir) == offsetof(PresetDirectory, cs_ir),
+_Static_assert(offsetof(PresetDirectory_v17, cs_ir) == offsetof(PresetDirectory_v29, cs_ir),
                "V17 and V18 directories must share a byte-identical pre-cs_ir prefix");
 // Pins the on-flash V17 geometry, which the offset check above cannot.
 _Static_assert(sizeof(PresetDirectory_v17) == 1571,
@@ -1280,7 +1340,7 @@ _Static_assert(sizeof(PresetDirectory_v17) == 1571,
 
 // V19 only appends, so the V18->V19 migration copies the whole V18 data block
 // as one prefix; cs_macros must therefore still start at the same offset.
-_Static_assert(offsetof(PresetDirectory_v18, cs_macros) == offsetof(PresetDirectory, cs_macros),
+_Static_assert(offsetof(PresetDirectory_v18, cs_macros) == offsetof(PresetDirectory_v29, cs_macros),
                "V18 and V19 directories must share a byte-identical pre-cs_display prefix");
 // Pins the on-flash V18 geometry, which the offset check above cannot.
 _Static_assert(sizeof(PresetDirectory_v18) == 2955,
@@ -1288,10 +1348,10 @@ _Static_assert(sizeof(PresetDirectory_v18) == 2955,
 
 // V21 restored the V19 layout and V22 only appends, so a V19 or V21 directory
 // migrates by copying its whole data block; the size check pins that layout.
-_Static_assert(offsetof(PresetDirectory_v19, cs_display) == offsetof(PresetDirectory, cs_display),
+_Static_assert(offsetof(PresetDirectory_v19, cs_display) == offsetof(PresetDirectory_v29, cs_display),
                "V19/V21 directories must be a byte-identical prefix of V22");
 // The V19/V21 whole-block copy relies on the limiter block following directly.
-_Static_assert(offsetof(PresetDirectory, limiter) == sizeof(PresetDirectory_v19),
+_Static_assert(offsetof(PresetDirectory_v29, limiter) == sizeof(PresetDirectory_v19),
                "V22 limiter block must directly follow the V19/V21 layout");
 _Static_assert(sizeof(FlashLimiterConfig) == 112, "V22 limiter block geometry is frozen");
 // Pins the on-flash V19 geometry, which the offset check above cannot.
@@ -1302,54 +1362,69 @@ _Static_assert(sizeof(PresetDirectory_v19) == 3035,
 // block; the latency block must directly follow the V22 layout, whose on-flash
 // geometry (V19 plus the 112-byte limiter block) is pinned here.
 #define PRESET_DIRECTORY_V22_SIZE (3035 + 112)
-_Static_assert(offsetof(PresetDirectory, output_latency) == PRESET_DIRECTORY_V22_SIZE,
+_Static_assert(offsetof(PresetDirectory_v29, output_latency) == PRESET_DIRECTORY_V22_SIZE,
                "V23 output latency block must directly follow the V22 layout");
 _Static_assert(sizeof(FlashOutputLatencyConfig) == 4, "V23 output latency block geometry is frozen");
 
 // V24 only appends, so a V23 directory migrates by copying its whole data block.
 #define PRESET_DIRECTORY_V23_SIZE (PRESET_DIRECTORY_V22_SIZE + 4)
-_Static_assert(offsetof(PresetDirectory, input_source_names) == PRESET_DIRECTORY_V23_SIZE,
+_Static_assert(offsetof(PresetDirectory_v29, input_source_names) == PRESET_DIRECTORY_V23_SIZE,
                "V24 input source name block must directly follow the V23 layout");
-_Static_assert(sizeof(((PresetDirectory *)0)->input_source_names) == 256,
+_Static_assert(sizeof(((PresetDirectory_v29 *)0)->input_source_names) == 256,
                "V24 input source name block geometry is frozen");
 
 // V25 only appends, so a V24 directory migrates by copying its whole data block.
 #define PRESET_DIRECTORY_V24_SIZE (PRESET_DIRECTORY_V23_SIZE + 256)
-_Static_assert(offsetof(PresetDirectory, device_name) == PRESET_DIRECTORY_V24_SIZE,
+_Static_assert(offsetof(PresetDirectory_v29, device_name) == PRESET_DIRECTORY_V24_SIZE,
                "V25 device name block must directly follow the V24 layout");
-_Static_assert(sizeof(((PresetDirectory *)0)->device_name) == 32,
+_Static_assert(sizeof(((PresetDirectory_v29 *)0)->device_name) == 32,
                "V25 device name block geometry is frozen");
 
 // V27 only appends, so a V25 or V26 directory (same layout) migrates by copying
 // its whole data block.
 #define PRESET_DIRECTORY_V26_SIZE (PRESET_DIRECTORY_V24_SIZE + 32)
-_Static_assert(offsetof(PresetDirectory, ac3) == PRESET_DIRECTORY_V26_SIZE,
+_Static_assert(offsetof(PresetDirectory_v29, ac3) == PRESET_DIRECTORY_V26_SIZE,
                "V27 AC-3 block must directly follow the V26 layout");
 _Static_assert(sizeof(FlashAc3Config) == 4, "V27 AC-3 block geometry is frozen");
 
 // V28 only appends, so a V27 directory migrates by copying its whole data block.
 #define PRESET_DIRECTORY_V27_SIZE (PRESET_DIRECTORY_V26_SIZE + 4)
-_Static_assert(offsetof(PresetDirectory, pwm_output) == PRESET_DIRECTORY_V27_SIZE,
+_Static_assert(offsetof(PresetDirectory_v29, pwm_output) == PRESET_DIRECTORY_V27_SIZE,
                "V28 PWM output block must directly follow the V27 layout");
 _Static_assert(sizeof(FlashPwmOutputConfig) == 12 && NUM_PIN_OUTPUTS <= 4,
                "V28 PWM output block geometry is frozen");
 
 // V29 only appends, so a V28 directory migrates by copying its whole data block.
 #define PRESET_DIRECTORY_V28_SIZE (PRESET_DIRECTORY_V27_SIZE + 12)
-_Static_assert(offsetof(PresetDirectory, status_led_mode) == PRESET_DIRECTORY_V28_SIZE,
+_Static_assert(offsetof(PresetDirectory_v29, status_led_mode) == PRESET_DIRECTORY_V28_SIZE,
                "V29 status LED block must directly follow the V28 layout");
-_Static_assert(sizeof(PresetDirectory) == PRESET_DIRECTORY_V28_SIZE + 4,
+#define PRESET_DIRECTORY_V29_SIZE (PRESET_DIRECTORY_V28_SIZE + 4)
+_Static_assert(sizeof(PresetDirectory_v29) == PRESET_DIRECTORY_V29_SIZE,
                "V29 directory ends with the status LED block");
+
+// V30 converts the group table in place and moves everything after it down by
+// the shrink; ahead of the table, and after it, the two layouts agree byte for byte.
+#define DIR_V30_GROUP_SHRINK (sizeof(CsGroupConfig_v1) - sizeof(CsGroupConfig))
+_Static_assert(DIR_V30_GROUP_SHRINK == 32, "V30 group table shrinks by 4 bytes a group");
+_Static_assert(offsetof(PresetDirectory, cs_groups) == offsetof(PresetDirectory_v29, cs_groups),
+               "V30 keeps every member ahead of the group table in place");
+_Static_assert(offsetof(PresetDirectory, cs_macros) ==
+               offsetof(PresetDirectory_v29, cs_macros) - DIR_V30_GROUP_SHRINK,
+               "V30 cs_macros moves down by the group shrink");
+_Static_assert(offsetof(PresetDirectory, status_led_mode) ==
+               offsetof(PresetDirectory_v29, status_led_mode) - DIR_V30_GROUP_SHRINK &&
+               sizeof(PresetDirectory) == sizeof(PresetDirectory_v29) - DIR_V30_GROUP_SHRINK,
+               "V30 members after the group table keep the V29 order and sizes");
 
 // V20 only differs by the trailing aux table, so the V20->V21 migration is a
 // prefix copy that stops at cs_aux; everything ahead of it must match V21.
-_Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirectory, cs_display),
+_Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirectory_v29, cs_display),
                "V20 and V21 directories must share a byte-identical pre-cs_aux prefix");
 // Pins the on-flash V20 geometry, which the offset check above cannot.
 _Static_assert(sizeof(PresetDirectory_v20) == 3327,
                "V20 directory geometry is frozen; snapshot any struct that grew");
 
-#define DIR_VERSION_CURRENT  29
+#define DIR_VERSION_CURRENT  30
 
 // The directory occupies exactly one flash sector; growth past it would
 // silently overrun into preset slot 0.
@@ -2193,8 +2268,53 @@ static void dir_upgrade_input_blocks(void) {
 // master_volume_mode).  The independent master_volume_db defaults to
 // MASTER_VOL_MAX_DB so boot-time audible behavior is unchanged post-upgrade.
 static int dir_flush(void);  // forward decl — migration calls it
-static int dir_flush_migrated(void);   // every pre-V28 migration persists through it
+static int dir_flush_migrated(void);   // every older-version migration persists through it
 static void dir_flush_or_defer(void);  // restores: preset_load, preset_delete
+
+// Group table v1 to v2.  Input and DSP-channel masks keep their bits; output
+// masks move up past the inputs.  A record its kind could not hold empties, but
+// out-of-range output bits stay so dir_drop_removed_output() sees the sub.
+static void cs_groups_from_v1(CsGroupConfig *dst, const CsGroupConfig_v1 *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->version = CS_GROUP_CONFIG_VERSION;
+    for (int g = 0; g < CS_MAX_GROUPS; g++) {
+        const CsGroup_v1 *o = &src->groups[g];
+        uint32_t m = o->member_mask;
+        switch (o->target_kind) {
+            case CS_TARGET_INPUT_CH:
+                if (m & ~((1u << NUM_INPUT_CHANNELS) - 1u)) m = 0;
+                break;
+            case CS_TARGET_OUTPUT_CH:
+                m = (m >> (32 - NUM_INPUT_CHANNELS)) ? 0 : (m << NUM_INPUT_CHANNELS);
+                break;
+            case CS_TARGET_DSP_CH:
+                break;
+            default:
+                m = 0;
+                break;
+        }
+        if (o->reserved[0] || o->reserved[1] || o->reserved[2]) m = 0;
+        if (m == 0) continue;
+        dst->groups[g].member_mask = m;
+        memcpy(dst->groups[g].name, o->name, CS_NAME_LEN);
+    }
+}
+
+// Copy `len` bytes of an old data block (PresetDirectory_v29 layout from
+// startup_mode; V18..V29 are prefixes of it) into dir_cache, converting the
+// group table and moving everything after it down to the V30 offsets.
+static void dir_copy_v29_layout(const uint8_t *src, size_t len) {
+    const size_t base  = offsetof(PresetDirectory_v29, startup_mode);
+    const size_t g_old = offsetof(PresetDirectory_v29, cs_groups) - base;
+    const size_t t_old = offsetof(PresetDirectory_v29, cs_macros) - base;
+    const size_t t_new = offsetof(PresetDirectory, cs_macros) - base;
+    uint8_t *dst = (uint8_t *)&dir_cache.startup_mode;
+    memcpy(dst, src, len < g_old ? len : g_old);
+    if (len < t_old) return;
+    cs_groups_from_v1(&dir_cache.cs_groups, (const CsGroupConfig_v1 *)(src + g_old));
+    memcpy(dst + t_new, src + t_old, len - t_old);
+}
+
 static bool dir_load_cache(void) {
     const PresetDirectory *flash_dir = DIR_ADDR;
     if (flash_dir->magic != DIR_MAGIC) {
@@ -2229,6 +2349,34 @@ static bool dir_load_cache(void) {
         return true;
     }
 
+    if (flash_dir->version == 29) {
+        // V29 -> V30 migration: the group table loses its kind and shrinks.
+        const uint8_t *v29_data_start = (const uint8_t *)&flash_dir->startup_mode;
+        size_t v29_data_len = PRESET_DIRECTORY_V29_SIZE - offsetof(PresetDirectory_v29, startup_mode);
+        if (crc32(v29_data_start, v29_data_len) != flash_dir->crc32) {
+            dir_cache_valid = false;
+            return false;
+        }
+        memset(&dir_cache, 0, sizeof(dir_cache));
+        // Header excluded: dir_flush() restamps magic/version/crc.
+        dir_copy_v29_layout(v29_data_start, v29_data_len);
+        dir_sanitize_ctrl_iface();
+        dir_sanitize_cs_config();
+        dir_sanitize_cs_ir();
+        dir_sanitize_cs_groups();
+        dir_sanitize_cs_macros();
+        dir_sanitize_cs_display();
+        dir_sanitize_limiter();
+        dir_sanitize_output_latency();
+        dir_sanitize_ac3();
+        dir_sanitize_input_source_names();
+        dir_sanitize_pwm_output();
+        dir_sanitize_status_led();
+        dir_cache_valid = true;
+        (void)dir_flush_migrated();
+        return true;
+    }
+
     if (flash_dir->version == 28) {
         // V28 -> V29 migration: the status LED block is appended and reads 0 (blink).
         const uint8_t *v28_data_start = (const uint8_t *)&flash_dir->startup_mode;
@@ -2239,7 +2387,7 @@ static bool dir_load_cache(void) {
         }
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc.
-        memcpy(&dir_cache.startup_mode, v28_data_start, v28_data_len);
+        dir_copy_v29_layout(v28_data_start, v28_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2267,7 +2415,7 @@ static bool dir_load_cache(void) {
         }
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc.
-        memcpy(&dir_cache.startup_mode, v27_data_start, v27_data_len);
+        dir_copy_v29_layout(v27_data_start, v27_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2294,7 +2442,7 @@ static bool dir_load_cache(void) {
         }
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc.
-        memcpy(&dir_cache.startup_mode, v26_data_start, v26_data_len);
+        dir_copy_v29_layout(v26_data_start, v26_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2321,7 +2469,7 @@ static bool dir_load_cache(void) {
         }
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc.
-        memcpy(&dir_cache.startup_mode, v25_data_start, v25_data_len);
+        dir_copy_v29_layout(v25_data_start, v25_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2349,7 +2497,7 @@ static bool dir_load_cache(void) {
         }
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc.
-        memcpy(&dir_cache.startup_mode, v24_data_start, v24_data_len);
+        dir_copy_v29_layout(v24_data_start, v24_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2377,7 +2525,7 @@ static bool dir_load_cache(void) {
         }
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc.
-        memcpy(&dir_cache.startup_mode, v23_data_start, v23_data_len);
+        dir_copy_v29_layout(v23_data_start, v23_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2406,7 +2554,7 @@ static bool dir_load_cache(void) {
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc, and copying
         // the old one would leave the cache reading V22 until it does.
-        memcpy(&dir_cache.startup_mode, v22_data_start, v22_data_len);
+        dir_copy_v29_layout(v22_data_start, v22_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2436,7 +2584,7 @@ static bool dir_load_cache(void) {
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc, and copying
         // the old one would leave the cache reading V20 until it does.
-        memcpy(&dir_cache.startup_mode, v20_data_start,
+        dir_copy_v29_layout(v20_data_start,
                offsetof(PresetDirectory_v20, cs_aux) - offsetof(PresetDirectory_v20, startup_mode));
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
@@ -2467,7 +2615,7 @@ static bool dir_load_cache(void) {
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc, and copying
         // the old one would leave the cache reading V19 until it does.
-        memcpy(&dir_cache.startup_mode, v19_data_start, v19_data_len);
+        dir_copy_v29_layout(v19_data_start, v19_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -2497,7 +2645,7 @@ static bool dir_load_cache(void) {
         memset(&dir_cache, 0, sizeof(dir_cache));
         // Header excluded: dir_flush() restamps magic/version/crc, and copying
         // the old one would leave the cache reading V18 until it does.
-        memcpy(&dir_cache.startup_mode, v18_data_start, v18_data_len);
+        dir_copy_v29_layout(v18_data_start, v18_data_len);
         dir_sanitize_ctrl_iface();
         dir_sanitize_cs_config();
         dir_sanitize_cs_ir();
@@ -3368,10 +3516,8 @@ static void dir_sanitize_cs_ir(void) {
 }
 
 // Bound-check the directory's Control Surfaces group table.  An implausible blob
-// version (or a dirty reserved field) resets the whole block; an implausible
-// group resets that slot.  member_mask is deliberately not range-checked here:
-// the channel count is platform-dependent, so control_surfaces.c validates it at
-// apply time.  Mirrors dir_sanitize_cs_ir.
+// version (or a dirty reserved field) resets the whole block.  member_mask is
+// not range-checked here; control_surfaces.c validates it at apply time.
 static void dir_sanitize_cs_groups(void) {
     CsGroupConfig *c = &dir_cache.cs_groups;
     if (c->version > CS_GROUP_CONFIG_VERSION ||
@@ -3380,18 +3526,10 @@ static void dir_sanitize_cs_groups(void) {
         c->version = CS_GROUP_CONFIG_VERSION;
         return;
     }
-    for (int g = 0; g < CS_MAX_GROUPS; g++) {
-        CsGroup *grp = &c->groups[g];
-        // target_kind 0 marks the slot empty; anything past the channel-space
-        // enum, or a dirty reserved field, means the record is not ours.
-        if (grp->target_kind > CS_TARGET_DSP_CH ||
-            grp->reserved[0] || grp->reserved[1] || grp->reserved[2]) {
-            memset(grp, 0, sizeof(*grp));
-        }
-        // Guarantee NUL termination so hand-edited flash can never leak an
-        // unterminated string to CS.GROUP readers.
-        grp->name[CS_NAME_LEN - 1] = '\0';
-    }
+    // Guarantee NUL termination so hand-edited flash can never leak an
+    // unterminated string to CS.GROUP readers.
+    for (int g = 0; g < CS_MAX_GROUPS; g++)
+        c->groups[g].name[CS_NAME_LEN - 1] = '\0';
     // Normalize the version byte; a fresh/migrated all-zero block leaves it 0
     // (still idle, every group empty).
     c->version = CS_GROUP_CONFIG_VERSION;
@@ -3537,7 +3675,8 @@ static void dir_sanitize_pwm_output(void) {
 }
 
 // V28: the outputs lost their last entry (the sub).  Neutralise the pin, limiter
-// record and group bits an older directory stored for it.
+// record and group bits an older directory stored for it.  Groups are already
+// in V30 DSP-channel numbering, where the sub is bit NUM_CHANNELS.
 // True when a control-surface entry addresses the removed output: directly by its
 // channel index, or through a group the migration emptied.
 static bool cs_entry_removed(uint8_t noun, uint8_t target, bool grouped, uint8_t emptied) {
@@ -3559,9 +3698,7 @@ static void dir_drop_removed_output(void) {
     uint8_t emptied = 0;
     for (int g = 0; g < CS_MAX_GROUPS; g++) {
         CsGroup *grp = &dir_cache.cs_groups.groups[g];
-        uint32_t gone = 0;
-        if (grp->target_kind == CS_TARGET_OUTPUT_CH) gone = 1u << NUM_OUTPUT_CHANNELS;
-        else if (grp->target_kind == CS_TARGET_DSP_CH) gone = 1u << NUM_CHANNELS;
+        const uint32_t gone = 1u << NUM_CHANNELS;
         if (!(grp->member_mask & gone)) continue;
         grp->member_mask &= ~gone;
         // A group of the sub alone has no members left: empty the slot.

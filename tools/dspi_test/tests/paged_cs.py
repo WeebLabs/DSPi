@@ -16,7 +16,7 @@ TYPE_IR = 7
 
 # Known-valid records from the golden script (tools/dspi_test/golden/script.py).
 IR_REC = struct.pack("<BBBBBBhhBBI", 3, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0x00FF12ED)
-GROUP_REC = struct.pack("<BBBBI32s", 2, 0, 0, 0, 0x05, b"PagedGrp")
+GROUP_REC = struct.pack("<I32s", 0x05, b"PagedGrp")
 STEP0 = struct.pack("<BBBBBBhhH", 3, 5, 0, 0, 0, 0, 1, 0, 0)
 STEP1 = struct.pack("<BBBBBBhhH", 9, 4, 0, 0, 0, 0, 0, 0, 10)
 PAGE_REC = bytes([17, 1, 0, 0x09])
@@ -74,7 +74,7 @@ def pcs_reads_shape(dev, profile, chk):
     for i in range(lim["ir"]):
         chk.eq(len(dev.pget("CS.IR_CMD", addr=i)), 16, f"IR_CMD {i} length")
     for g in range(lim["groups"]):
-        chk.eq(len(dev.pget("CS.GROUP", addr=g)), 40, f"GROUP {g} length")
+        chk.eq(len(dev.pget("CS.GROUP", addr=g)), 36, f"GROUP {g} length")
     for m in range(lim["macros"]):
         mac = dev.pget("CS.MACRO", addr=m)
         chk.eq(len(mac), 132, f"MACRO {m} length")
@@ -116,7 +116,7 @@ def pcs_address_errors(dev, profile, chk):
     for name, a in bad_get:
         expect_stall(chk, lambda: dev.pget(name, addr=a), "VC_ERR_ADDRESS", f"GET {name} @0x{a:04X}")
     bad_set = [("CS.BINDING", lim["slots"], 24), ("CS.SLOT_NAME", lim["slots"], 4), ("CS.IR_CMD", lim["ir"], 16),
-               ("CS.GROUP", lim["groups"], 40), ("CS.MACRO_HEADER", lim["macros"], 36),
+               ("CS.GROUP", lim["groups"], 36), ("CS.MACRO_HEADER", lim["macros"], 36),
                ("CS.MACRO_STEP", lim["steps"] << 8, 12), ("CS.MACRO_FIRE", lim["macros"], 0),
                ("CS.AUX_STATE", lim["slots"], 1), ("CS.AUX_LEVEL", lim["slots"], 2),
                ("CS.DISPLAY_PAGE", lim["pages"], 4), ("CS.DISPLAY_CONFIG", 1, 12),
@@ -132,7 +132,7 @@ def pcs_length_and_direction(dev, profile, chk):
     require_page(dev, CS)
     before = cs_status(dev)["raw"]
     bad_len = [("CS.BINDING", 23), ("CS.BINDING", 25), ("CS.SLOT_NAME", 0), ("CS.SLOT_NAME", 33),
-               ("CS.IR_CMD", 15), ("CS.IR_CMD", 17), ("CS.GROUP", 39), ("CS.MACRO_HEADER", 35),
+               ("CS.IR_CMD", 15), ("CS.IR_CMD", 17), ("CS.GROUP", 35), ("CS.GROUP", 37), ("CS.MACRO_HEADER", 35),
                ("CS.MACRO_STEP", 11), ("CS.MACRO_STEP", 13), ("CS.AUX_STATE", 0), ("CS.AUX_STATE", 2),
                ("CS.AUX_LEVEL", 1), ("CS.DISPLAY_CONFIG", 11), ("CS.DISPLAY_CONFIG", 13),
                ("CS.DISPLAY_PAGE", 3), ("CS.SAVE", 1), ("CS.REVERT", 1), ("CS.MACRO_FIRE", 1),
@@ -255,7 +255,7 @@ def pcs_preview_roundtrip_and_save(dev, profile, chk):
 
         put("CS.GROUP", GROUP_REC, grp, 0x40 | grp)
         chk.eq(dev.pget("CS.GROUP", addr=grp), GROUP_REC, "GROUP round trip")
-        grp2 = GROUP_REC[:8] + b"OtherGrp".ljust(32, b"\0")
+        grp2 = GROUP_REC[:4] + b"OtherGrp".ljust(32, b"\0")
         put("CS.GROUP", grp2, grp, 0x40 | grp)
         chk.eq(dev.pget("CS.GROUP", addr=grp), grp2, "a second GROUP write replaces the record")
 
