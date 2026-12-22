@@ -1,9 +1,10 @@
 # Control Surfaces: Channel Selection and Macros
 
 *Spec version 3; caps v27, directory V30. Companion to `control_surfaces_spec.md`,
-which remains authoritative for everything a single-channel binding does.*
+which remains authoritative for everything a single-channel binding does. A macro
+can also fire by itself, see `automations_spec.md` (caps v28).*
 
-*Last updated: 2026-12-21 (target groups removed: every record holds its own
+*Last updated: 2026-12-22 (pointer to automations). Previously 2026-12-21 (target groups removed: every record holds its own
 channels; new command numbers for the reshaped records)*
 
 One physical control, IR command or macro step can act on several channels at

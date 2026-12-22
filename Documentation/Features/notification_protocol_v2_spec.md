@@ -1,7 +1,7 @@
 # Notification Protocol v2 Specification
 
 *Status: implemented*
-*Last updated: 2026-12-19 (0x15 BT_AAC: codec 2 is aptX HD in `DSPI_BT_APTX` builds). Previously 2026-12-16 (event 0x16 INPUT_SOURCES; the 0x15 BT_AAC row added to the table). Previously 2026-12-12 (source values 10 `PARAM_SRC_UDP` and 11 `PARAM_SRC_BLE` for the wireless control transports). Previously 2026-11-30 (event 0x0E SPDIF_FORMAT from the ac3-dts-decode merge, AC-3 and DTS decode in bs_flags bit 2, paged status command). Previously 2026-11-18 (event 0x11 PIN_MAP_CHANGED). Previously 2026-11-16 (vendor command names on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-22 (event 0x17 CS_AUTOMATION). Previously 2026-12-19 (0x15 BT_AAC: codec 2 is aptX HD in `DSPI_BT_APTX` builds). Previously 2026-12-16 (event 0x16 INPUT_SOURCES; the 0x15 BT_AAC row added to the table). Previously 2026-12-12 (source values 10 `PARAM_SRC_UDP` and 11 `PARAM_SRC_BLE` for the wireless control transports). Previously 2026-11-30 (event 0x0E SPDIF_FORMAT from the ac3-dts-decode merge, AC-3 and DTS decode in bs_flags bit 2, paged status command). Previously 2026-11-18 (event 0x11 PIN_MAP_CHANGED). Previously 2026-11-16 (vendor command names on the paged protocol of firmware 1.1.7)*
 
 ## 1. Motivation
 
@@ -59,7 +59,7 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 
 ### 3.3 Event IDs
 
-*Last updated: 2026-12-16 (rows for 0x15 and 0x16). Previously 2026-12-08 (rows for 0x12-0x14 added from `notify.h` / `notify.c`; earlier rows 2026-11-15).*
+*Last updated: 2026-12-22 (row for 0x17). Previously 2026-12-16 (rows for 0x15 and 0x16). Previously 2026-12-08 (rows for 0x12-0x14 added from `notify.h` / `notify.c`; earlier rows 2026-11-15).*
 
 | ID   | Name                          | Class        | Description |
 |------|-------------------------------|--------------|-------------|
@@ -86,6 +86,7 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 | 0x14 | `NOTIFY_EVT_BT_NOW_PLAYING`   | Coalesced    | Radio builds only. The now playing text changed: GET `RADIO.BT_NOW_PLAYING`. 8-byte packet `[ver=2, 0x14, 0, seq, text change count (byte 2 of the GET reply), 0, 0, 0]`. |
 | 0x15 | `NOTIFY_EVT_BT_AAC`           | Coalesced    | `DSPI_BT_AAC` builds only. The AAC setting or the configured codec changed. 8-byte packet `[ver=2, 0x15, 0, seq, AAC endpoint on, codec (0 SBC, 1 AAC, 2 aptX HD in `DSPI_BT_APTX` builds, 0xFF none configured), 0, 0]`. |
 | 0x16 | `NOTIFY_EVT_INPUT_SOURCES`    | Coalesced    | Every build. The `INPUT.SOURCES` masks changed, whatever the cause (an input block switch or count, the ADAT pin, a Bluetooth or AirPlay enable, a preset load, factory reset). 8-byte packet `[ver=2, 0x16, 0, seq, valid (uint16 LE), selectable (uint16 LE)]`, the same 4 bytes `INPUT.SOURCES` returns, so no follow-up read is needed. The main loop compares the masks every 50 ms, so a change is reported within about 50 ms and a burst is one packet with the latest masks. Never sent at boot: read `INPUT.SOURCES` on connect. |
+| 0x17 | `NOTIFY_EVT_CS_AUTOMATION`     | Discrete     | An automation ran, was dropped or was stopped. 8-byte packet `[ver=2, 0x17, 0, seq, automation, reason, event, 0]`. Reasons: 1 run started, 2 tripped by the breaker, 3 dropped because a condition is false, 4 dropped because the event is no longer true, 5 gated manual fire refused (event 0xFF). See `automations_spec.md` section 3. |
 | 0x17..0x7F | reserved (coalesceable) |              | |
 | 0x80..0xFF | reserved (discrete)     |              | |
 

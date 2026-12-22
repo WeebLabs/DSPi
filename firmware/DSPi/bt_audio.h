@@ -40,6 +40,7 @@ void bt_audio_rename(void);          // the unit name changed: the controller's 
 // RADIO.CTRL_CONFIG BLE bit, at init and after each settings write: the lease is held for it too.
 void bt_audio_le_config(bool on);
 BtHost *bt_audio_le_host(void);       // the host while an LE central is connected, else NULL
+bool bt_audio_connected(void);       // a phone holds the ACL link
 bool bt_audio_streaming(void);       // AVDTP streaming (the phone sent START), whether or not playout is ready
 // The input the auto switch would return to, plus one (BT_AUTO_NONE), and RADIO.WL_SOURCES live flags.
 uint8_t bt_audio_auto_ret(void);

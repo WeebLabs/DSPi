@@ -1665,6 +1665,9 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 | 0x54 | `MACRO_STEP` | G, S | CS macro step | 12 | 12 | DEFERRED | One macro step, address (step << 8) \| macro |
 | 0x58 | `MACRO_FIRE` | S0 | CS macro | - | 0 | DEFERRED | Run a macro; an empty macro is a no-op |
 | 0x59 | `MACRO_CANCEL` | S0 | none | - | 0 |  | Stop the running macro |
+| 0x5A | `AUTO_TRIGGER` | G, S | CS macro | 54 | 54 | DEFERRED | Events and conditions that fire one macro, live preview; all zero clears |
+| 0x5B | `AUTO_STATUS` | G | none | 24 | - |  | Automation limits, queue, breaker trips, validity and run counts |
+| 0x5C | `AUTO_ARM` | G, S | none | 1 | 1 |  | Arm switch: 0 off, 1 on, 2 on and clear breaker trips |
 | 0x60 | `AUX_STATE` | G, S | CS slot | 1 | 1 |  | Aux output on or off |
 | 0x61 | `AUX_LEVEL` | G, S | CS slot | 2 | 2 |  | Aux PWM level, 8.8 percent, clamped to 100 |
 | 0x62 | `AUX_ALL` | G | none | 48 | - |  | 16 state bytes then 16 levels; non-aux slots read zero |
@@ -1677,7 +1680,7 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 
 ### 15.1 Preview, status, Save and Revert
 
-The edit SETs (`CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`) are live previews.
+The edit SETs (`CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.AUTO_TRIGGER`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`) are live previews.
 
 1. The dispatcher checks the address and the length. A bad one is refused (`VC_ERR_ADDRESS`, `VC_ERR_LENGTH`) and leaves the status packet alone.
 2. The handler copies the record into that kind's single pending slot and sets `CS.STATUS` byte 0 to `0x16` (PENDING). If the slot is still occupied by an earlier SET of the same kind, the request is `VC_ERR_BUSY` and the status becomes `0x1B` (BUSY). The earlier one is kept.
@@ -1691,12 +1694,13 @@ So `VC_OK` on an edit SET means queued. Poll `CS.STATUS` until byte 0 is no long
 | `0x50` | `CS.DISPLAY_CONFIG` (and `CS.DISPLAY_PAGE` of page 0) |
 | `0x50` to `0x5F` | `CS.DISPLAY_PAGE`, `0x50 \| page` |
 | `0x60` to `0x67` | `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `0x60 \| macro` |
+| `0x70` to `0x77` | `CS.AUTO_TRIGGER`, `0x70 \| automation` |
 | `0x80` to `0x8F` | `CS.IR_CMD`, `0x80 \| sub-slot` |
 | `0xFF` | `CS.SAVE`, `CS.REVERT`, or `CS.IR_LEARN_ARM` refused for want of an IR receiver |
 
-`CS.SAVE` stores the whole live configuration (16 bindings, 16 IR commands, 16 slot names, 8 macros, the display configuration and pages) in one directory flash write. The result is `0x00` or `0x1C` (flash error), and the dirty flag clears on success. `CS.REVERT` discards the preview and re-applies the stored configuration as a background job, releasing and reclaiming pins, PWM slices, the IR receiver and the display as at boot. Both report PENDING, then the result. A Save or Revert while one is already queued is `VC_ERR_BUSY` (status BUSY). A reboot discards an unsaved preview.
+`CS.SAVE` stores the whole live configuration (16 bindings, 16 IR commands, 16 slot names, 8 macros, 8 automation triggers and the arm switch, the display configuration and pages) in one directory flash write. The result is `0x00` or `0x1C` (flash error), and the dirty flag clears on success. `CS.REVERT` discards the preview and re-applies the stored configuration as a background job, releasing and reclaiming pins, PWM slices, the IR receiver and the display as at boot. Both report PENDING, then the result. A Save or Revert while one is already queued is `VC_ERR_BUSY` (status BUSY). A reboot discards an unsaved preview.
 
-While a revert runs, queued edit SETs wait. `CS.MACRO_FIRE`, `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.AUX_STATE` and `CS.AUX_LEVEL` SETs are `VC_ERR_BUSY` and leave the status alone. `CS.BINDING` and `CS.IR_CMD` GETs return the stored records, and `CS.STATUS` returns the per-slot fields as they were when the revert began.
+While a revert runs, queued edit SETs wait. `CS.MACRO_FIRE`, `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.AUTO_ARM`, `CS.AUX_STATE` and `CS.AUX_LEVEL` SETs are `VC_ERR_BUSY` and leave the status alone. `CS.BINDING`, `CS.IR_CMD` and `CS.AUTO_TRIGGER` GETs return the stored records, and `CS.STATUS` returns the per-slot fields as they were when the revert began.
 
 Status codes. `0x00` to `0x02` are shared with the pin results.
 
@@ -1714,20 +1718,21 @@ Status codes. `0x00` to `0x02` are shared with the pin results.
 | `0x16` | PENDING | `0x24` | I2C_IN_USE |
 | `0x17` | INVALID_TARGET | `0x25` | INVALID_PAGE |
 | `0x18` | INVALID_EVENT | `0x26` | INVALID_AUX |
-| `0x19` | PWM_CONFLICT | | |
+| `0x19` | PWM_CONFLICT | `0x27` | INVALID_TRIGGER |
+| | | `0x28` | CONDITION_FALSE |
 
 Spec: `Features/control_surfaces_spec.md`.
 
 ### 15.2 Capabilities and status
 
-`CS.CAPS` (51 bytes at capability version 27).
+`CS.CAPS` (51 bytes at capability version 28).
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | Capability version (27) |
+| 0 | u8 | Capability version (28) |
 | 1 | u8 | Binding slots (16) |
 | 2 | u8 | Component type count (11) |
-| 3 | u8 | Noun count (107) |
+| 3 | u8 | Noun count (111) |
 | 4 | 4 bytes per type | Per type: u16 allowed actions mask, u8 pin count, u8 pin class (0 any, 1 ADC) |
 | 4 + 4 x types | u8 | IR command slots (16) |
 | +1 | u8 | Macros (8) |
@@ -1832,6 +1837,47 @@ A macro is up to 8 steps that run in order, each after its own delay. `CS.MACRO_
 `CS.MACRO_HEADER` (36 bytes) is a 32-byte name, u8 step count (0 to 8) and 3 reserved bytes that must be 0. `CS.MACRO` (132 bytes) is the header followed by the 8 steps, read in one transfer. Write the steps first and the header, with the final step count, last. The header and a step have separate pending slots, so both can be queued at once.
 
 `CS.MACRO_FIRE` starts a macro at once. A macro already running is cancelled at its next step boundary. An empty macro is a successful no-op. `CS.MACRO_CANCEL` stops the running macro and always succeeds, even during a revert. Spec: `Features/control_surfaces_macros_spec.md`.
+
+An automation is a macro with a trigger. Automation *n* fires macro *n*. `CS.AUTO_TRIGGER` (54 bytes, address = automation 0 to 7).
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Flags: `0x01` enabled, `0x02` manual fires obey the conditions, `0x04` events already true at power-on count, `0x08` all events together |
+| 1 | u8 | Reserved, 0 |
+| 2 | u16 | Hold-off, 10 ms units: how long an event must stay true |
+| 4 | u16 | Release, 10 ms units: how long it must stay false before it can fire again. 0 is 2 s |
+| 6 | 3 x 8 | Events |
+| 30 | 3 x 8 | Conditions, all of which must be true when the run starts |
+
+An event or condition is 8 bytes, and an unused one is all zero.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Noun |
+| 1 | u8 | Comparison: 0 unused, 1 equal, 2 not equal, 3 at least, 4 below. The first two are for switches and choices, the last two for numbers |
+| 2 | u8 | Flags: `0x80` every channel must match, else any one |
+| 3 | u8 | Index |
+| 4 | u16 | Channel mask (15.3) |
+| 6 | i16 | Value |
+
+Off USB, an enabled trigger is `VC_ERR_BLOCKED` when its macro stores a step that only USB may set up. `CS.MACRO_FIRE` is `VC_ERR_STATE`, with status CONDITION_FALSE, when the automation applies its conditions to manual fires and one is false.
+
+`CS.AUTO_ARM` applies at once. A change marks the configuration as unsaved. `CS.AUTO_STATUS` is 24 bytes.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Events per automation (3) |
+| 1 | u8 | Conditions per automation (3) |
+| 2 | u8 | Bit 0 armed, bit 1 the 10 s boot window is open |
+| 3 | u8 | Automation running on its own, `0xFF` none |
+| 4 | u8 | Mask of automations waiting to run |
+| 5 | u8 | Mask of automations stopped for repeating too often |
+| 6 | u8 | Last automation that ran on its own, `0xFF` none since boot |
+| 7 | u8 | The event (0 to 2) that caused it |
+| 8 | u8 x 8 | Status code of each trigger |
+| 16 | u8 x 8 | Runs of each since boot, saturating |
+
+Notification `CS_AUTOMATION` (`0x17`) reports each run, refusal and stop. Spec: `Features/automations_spec.md`.
 
 ### 15.6 Aux outputs
 
@@ -2390,6 +2436,7 @@ Every packet except the idle and the legacy master volume packet starts `[0x02, 
 | `0x0E` | `SPDIF_FORMAT` | 8 | `[2, 0x0E, 0, seq, format, data_type, muted, flags]`, the S/PDIF input's bitstream format, mute or decode state changed. Fields as in `INPUT.SPDIF_RX_BITSTREAM_STATUS` |
 | `0x0F` | `INPUT_SOURCE_NAME` | 40 | `[2, 0x0F, 0, seq, source_id, source, 0, 0, name (32)]`, all zero when cleared |
 | `0x10` | `DEVICE_NAME` | 40 | `[2, 0x10, 0, seq, 0, source, 0, 0, name (32)]` |
+| `0x17` | `CS_AUTOMATION` | 8 | `[2, 0x17, 0, seq, automation, reason, event, 0]`, reason 1 started, 2 stopped for repeating, 3 a condition was false, 4 the event had ended, 5 a manual fire was refused. `event` is `0xFF` for reason 5 |
 
 `PARAM_CHANGED` names the changed field by its byte offset in `WireBulkParams` (section 19.3) and carries its new bytes, so a host can keep a mirror of the bulk structure and dispatch on the offset with no per-command switch. Notifications never name a command.
 
@@ -2452,6 +2499,7 @@ Every setting that can be written can be read back with the same command, by rul
 | `CS.*` preview SETs, `CS.SAVE`, `CS.REVERT` | `CS.STATUS` byte 0 and 1, then the matching GET |
 | `CS.IR_LEARN_ARM` | `CS.IR_LEARN_STATUS`, or notification `CS_IR_LEARN` |
 | `CS.MACRO_FIRE` | `CS.EXT_STATUS` (running macro and step) |
+| `CS.AUTO_ARM` | `CS.AUTO_ARM`, or `CS.AUTO_STATUS` for the cleared trips |
 | `SYS.STATS_RESET` | The watermark fields of `SYS.BUFFER_STATS`, `SYS.PIPELINE_STATS`, `SYS.USB_AUDIO_STATUS` |
 
 ---
@@ -2526,6 +2574,9 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | APTX_BENCH_RUN | [`DIAG.APTX_BENCH_RUN`](#18-diag-0xf0) | `0xF06A` | `DSPI_APTX_BENCH` |
 | APTX_MICRO | [`DIAG.APTX_MICRO`](#18-diag-0xf0) | `0xF06B` | `DSPI_APTX_BENCH` |
 | AP_PROF | [`DIAG.AP_PROF`](#18-diag-0xf0) | `0xF088` | `DSPI_AP_PROF` |
+| AUTO_ARM | [`CS.AUTO_ARM`](#15-cs-0x0a) | `0x0A5C` |  |
+| AUTO_STATUS | [`CS.AUTO_STATUS`](#15-cs-0x0a) | `0x0A5B` |  |
+| AUTO_TRIGGER | [`CS.AUTO_TRIGGER`](#15-cs-0x0a) | `0x0A5A` |  |
 | AUX_ALL | [`CS.AUX_ALL`](#15-cs-0x0a) | `0x0A62` |  |
 | AUX_LEVEL | [`CS.AUX_LEVEL`](#15-cs-0x0a) | `0x0A61` |  |
 | AUX_STATE | [`CS.AUX_STATE`](#15-cs-0x0a) | `0x0A60` |  |

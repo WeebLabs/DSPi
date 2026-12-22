@@ -57,6 +57,7 @@
 #include "uart_control.h"
 #include "i2c_control.h"
 #include "control_surfaces.h"
+#include "cs_automation.h"
 #include "loudness.h"
 #include "crossfeed.h"
 #include "spatial.h"
@@ -1376,6 +1377,48 @@ bool pipeline_producer_is_streaming(void) {
     return false;
 }
 
+bool pipeline_input_is_live(void) {
+    if (active_input_source == INPUT_SOURCE_USB && !siggen_running) return usb_audio_stream_active();
+    return pipeline_producer_is_streaming();
+}
+
+// The settle outlasts the fade-in after a refill; the limit matches spdif_input_restarting().
+#define INPUT_RESTART_SETTLE_US  200000u
+#define INPUT_RESTART_LIMIT_US  3000000u
+
+static struct {
+    bool     active;
+    bool     live;         // streaming since live_us
+    uint8_t  source;
+    uint32_t start_us;
+    uint32_t live_us;
+} input_restart;
+
+// Only a playing input can drop out, so a source that had already stopped is not covered.
+static void __attribute__((noinline)) input_restart_note(void) {
+    if (!pipeline_input_is_live()) return;
+    input_restart.source = active_input_source;
+    input_restart.start_us = time_us_32();
+    input_restart.live = false;
+    input_restart.active = true;
+}
+
+bool pipeline_input_restarting(void) {
+    if (!input_restart.active) return false;
+    uint32_t now = time_us_32();
+    if (!pipeline_input_is_live()) {
+        input_restart.live = false;
+    } else if (!input_restart.live) {
+        input_restart.live = true;
+        input_restart.live_us = now;
+    }
+    if (input_restart.source != active_input_source ||
+        now - input_restart.start_us >= INPUT_RESTART_LIMIT_US ||
+        (input_restart.live && now - input_restart.live_us >= INPUT_RESTART_SETTLE_US))
+        input_restart.active = false;
+    return input_restart.active;
+}
+
 // The limiter's delay can only appear or vanish in silence.  With packets
 // flowing, hold the fade and let the pipeline switch once the rings are zero.
 // With none (no producer, or USB flagged live but idle) switch directly.
@@ -1518,6 +1561,7 @@ static void pipeline_settle_to_silence(void) {
 // through the audio they prefill.  Full ordering rationale:
 // Documentation/current_architecture.md "DAC Hardware Mute".
 static void prepare_pipeline_reset(uint32_t mute_samples) {
+    input_restart_note();
     pipeline_settle_to_silence();
 
     if (core1_mode == CORE1_MODE_EQ_WORKER) {
@@ -1572,7 +1616,7 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
     // the time their body runs prepare, the hold has elapsed and this is
     // skipped — USB-path mute durations are unchanged.  The flash brackets
     // are covered separately: their settle loop waits the hold out before
-    // the blackout when the source is streaming, and flash_write_sector()'s
+    // the blackout when the source is streaming, and flash_program_staged()'s
     // trailing re-arm (flash_mute_hold_samples) applies this same floor for
     // the non-streaming case, where the hold is still pending at completion.
     if (!dac_hw_mute_hold_elapsed()) {
@@ -1969,7 +2013,7 @@ static void enable_outputs_in_sync(void) {
 // Premute must exceed settle + flash write (~45ms) + margin so the mute counter
 // never expires before the pipeline is reset.  A configured DAC hardware-mute
 // hold above ~75 ms burns through this while the settle loop services the
-// input, but flash_write_sector()'s trailing re-arm restores preset_loading
+// input, but flash_program_staged()'s trailing re-arm restores preset_loading
 // after every write (with the pending-hold floor from flash_mute_hold_samples),
 // so the completion path always sees the flag set regardless of hold length.
 #define FLASH_WRITE_PREMUTE_MS       120u
@@ -2880,6 +2924,7 @@ int main(void) {
         // read pots, drive LEDs.  Internally throttled to 1 kHz; immediate
         // no-op while no binding is active.
         LOOP_PROF(LP_CS_TICK);
+        if (input_restart.active) (void)pipeline_input_restarting();   // keeps its settle current
         control_surfaces_tick();
 
         // Test-signal generator: apply staged configs and emit deferred
@@ -3235,9 +3280,31 @@ int main(void) {
                     }
                 }
 
+                // Control Surfaces automation trigger SET (deferred).  Reports as 0x70 | automation.
+                if (cs_set_auto_pending) {
+                    CsAutoTrigger t;
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&t, (const void *)&cs_set_auto_val, sizeof(t));
+                    slot = cs_set_auto_slot;
+                    bool usb = cs_set_auto_usb;
+                    cs_set_auto_pending = false;
+                    restore_interrupts(f);
+                    // Repeats the SET handler's check: a revert or step SET since then can bring a USB-only step back.
+                    uint8_t status = (!usb && (t.flags & CS_AUTO_FLAG_ENABLED) &&
+                                      control_surfaces_macro_stores_usb_only(slot))
+                                         ? CS_STATUS_INVALID_TRIGGER
+                                         : cs_auto_apply_trigger(slot, &t);
+                    cs_last_status = status;
+                    cs_last_slot = 0x70 | slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
+                }
+
                 // Control Surfaces SAVE (deferred).  Persist the whole live config
-                // (bindings + IR commands + slot names + macros + display config
-                // and pages) in one directory flash write, then clear the
+                // (bindings + IR commands + slot names + macros + automations +
+                // display config and pages) in one directory flash write, then clear the
                 // dirty preview flag on success.
                 if (cs_save_pending && transient_region_flash_acquire()) {
                     uint32_t f = save_and_disable_interrupts();
@@ -3251,7 +3318,8 @@ int main(void) {
                                                    control_surfaces_ir_config(),
                                                    control_surfaces_names(),
                                                    control_surfaces_macro_config(),
-                                                   control_surfaces_display_flash());
+                                                   control_surfaces_display_flash(),
+                                                   cs_auto_config());
                     transient_region_flash_release();
                     complete_flash_write_operation_full();
                     cs_last_status = (rc == PRESET_OK) ? PIN_CONFIG_SUCCESS

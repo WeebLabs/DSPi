@@ -37,6 +37,21 @@ static uint32_t g_flash[1024];   // the directory sector the loader reads
 #define DIR_MAGIC 0x44535032u
 static int g_flushes;
 
+// The flash the real dir_flush() programs. A failed program leaves the sector erased.
+#define FLASH_STAGE_BYTES 4096
+#define DIR_SECTOR_OFFSET 0
+static uint8_t flash_stage_bytes[FLASH_STAGE_BYTES] __attribute__((aligned(4)));
+static bool g_stage_held = true, g_program_fails;
+static bool flash_stage_held(void) { return g_stage_held; }
+static int flash_program_staged(uint32_t offset, size_t len) {
+    (void)offset;
+    g_flushes++;
+    memset(g_flash, 0xFF, sizeof g_flash);
+    if (g_program_fails) return -1;
+    memcpy(g_flash, flash_stage_bytes, len);
+    return 0;
+}
+
 #include "label.inc"
 #include "validate.inc"
 #include "flash.inc"
@@ -482,6 +497,55 @@ static void test_current(void) {
 
 // ---- Validation -------------------------------------------------------------------------------------
 
+// ---- Automations in the directory sector ----------------------------------------------------------
+
+static CsAutoConfig autos(uint8_t mark) {
+    CsAutoConfig a = {.version = CS_AUTO_CONFIG_VERSION};
+    a.triggers[7].hold_off = mark;
+    a.triggers[7].conditions[2].value = -5;
+    return a;
+}
+
+static void test_automations(void) {
+    static const CsAutoConfig zero;
+    PresetDirectory img;
+    memset(&img, 0, sizeof img);
+    img.status_led_mode = 1;
+    img.last_active_slot = 3;
+    img.previous_slot = 9;   // past the end of a V30 record, so it must not be read
+    CHECK(load(&img, PRESET_DIRECTORY_V30_SIZE, 30), "V30 loads");
+    CHECK(dir_cache.status_led_mode == 1 && dir_cache.last_active_slot == 3 && dir_cache.previous_slot == 0,
+          "V30: tail kept, no previous preset");
+    CHECK(DIR_ADDR->version == DIR_VERSION_CURRENT && !memcmp(preset_stored_cs_auto(), &zero, sizeof zero),
+          "V30 is rewritten as the current version with no automations");
+
+    CsAutoConfig a = autos(11);
+    CHECK(dir_flush_with(&a) == 0 && !memcmp(preset_stored_cs_auto(), &a, sizeof a), "a save stores the live triggers");
+    dir_set_active(5);
+    CHECK(dir_cache.last_active_slot == 5 && dir_cache.previous_slot == 4, "previous is the slot left");
+    dir_set_active(5);
+    CHECK(dir_cache.previous_slot == 4, "loading the active preset again keeps previous");
+    CHECK(dir_flush() == 0 && !memcmp(preset_stored_cs_auto(), &a, sizeof a), "another write carries them over");
+    CHECK(dir_load_cache() && dir_cache.previous_slot == 4, "the written sector loads");
+
+    ((uint8_t *)g_flash)[sizeof(PresetDirectory) + 20] ^= 1;
+    CHECK(!memcmp(preset_stored_cs_auto(), &zero, sizeof zero), "a damaged block reads as none");
+    CHECK(dir_load_cache(), "and does not take the directory with it");
+
+    CHECK(dir_flush_with(&a) == 0, "stored again");
+    g_stage_held = false;
+    CHECK(dir_flush() != 0 && !memcmp(preset_stored_cs_auto(), &a, sizeof a), "no stage, no write");
+    g_stage_held = true;
+    g_program_fails = true;
+    CHECK(dir_flush() != 0 && !memcmp(preset_stored_cs_auto(), &zero, sizeof zero), "a failed write reports it");
+    g_program_fails = false;
+    CHECK(dir_flush_with(&a) == 0 && !memcmp(preset_stored_cs_auto(), &a, sizeof a), "the next save restores them");
+
+    dir_fresh = true;   // the directory was unusable and a new one starts
+    CHECK(!memcmp(preset_stored_cs_auto(), &zero, sizeof zero), "a new directory starts without them");
+    CHECK(dir_flush() == 0 && !dir_fresh && !memcmp(preset_stored_cs_auto(), &zero, sizeof zero), "and stores none");
+}
+
 static void test_validation(void) {
     const uint8_t ok = PIN_CONFIG_SUCCESS, bad = CS_STATUS_INVALID_TARGET;
     for (int ch = 0; ch < NUM_CHANNELS; ch++) channel_band_counts[ch] = 10;
@@ -589,6 +653,7 @@ int main(void) {
     test_macros_and_labels();
     test_damaged();
     test_current();
+    test_automations();
     test_validation();
     test_titles();
     printf("cs_targets_test (%d in + %d out): %d checks, %d failed: %s\n", NUM_INPUT_CHANNELS,

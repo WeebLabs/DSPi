@@ -1,6 +1,6 @@
 #!/bin/bash
-# Host checks for Control Surfaces channel selection: the directory migration to V30, target and flag
-# validation, and page titles, once per platform channel count.  Usage: run.sh [workdir]
+# Host checks for Control Surfaces channel selection: the directory migration to V31 and its write path,
+# target and flag validation, and page titles, once per platform channel count.  Usage: run.sh [workdir]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FW="$HERE/../../firmware/DSPi"
@@ -17,13 +17,18 @@ F="$FW/flash_storage.c"
     # Every directory type with its size and offset asserts.
     awk '/^\/\/ Device-global physical IO\/output configuration/{on=1} /^#define DIR_VERSION_CURRENT/{print; exit} on{print}' "$F"
     echo "static PresetDirectory dir_cache;"
-    echo "static bool dir_cache_valid;"
+    echo "static bool dir_cache_valid, dir_fresh, dir_flush_deferred;"
+    grep '^#define DIR_VERSION_CURRENT' "$F"
     echo '#include "stubs.inc"'
     fn "static uint32_t crc32(" "$F"
     for f in input_blocks_encode input_blocks_count input_blocks_from_legacy; do fn "static uint8_t $f(" "$F"; done
     fn "static void dir_upgrade_input_blocks(" "$F"
     for f in config ir macros display; do fn "static void dir_sanitize_cs_$f(" "$F"; done
     fn "static void dir_drop_removed_output(" "$F"
+    fn "const CsAutoConfig *preset_stored_cs_auto(" "$F"
+    fn "static int dir_flush_with(" "$F"
+    fn "static int dir_flush(" "$F"
+    fn "static void dir_set_active(" "$F"
     fn "static int dir_flush_migrated(" "$F"
     fn "static uint16_t cs_targets_from_v1(" "$F"
     fn "static uint8_t cs_flags_from_v1(" "$F"

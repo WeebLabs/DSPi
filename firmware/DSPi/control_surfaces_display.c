@@ -28,6 +28,7 @@
 #include "tube.h"
 #include "limiter.h"
 #include "output_latency.h"
+#include "iec61937.h"
 #ifdef DSPI_RADIO
 #include "bt_audio.h"
 #include "control_surfaces_text.h"
@@ -625,6 +626,8 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_BT_STREAM] = "Bluetooth",     [CS_NOUN_BT_BITRATE] = "BT Bitrate",
     [CS_NOUN_BT_SIGNAL] = "BT Signal",     [CS_NOUN_BT_BUFFER] = "BT Buffer",
     [CS_NOUN_AIRPLAY_STREAM] = "AirPlay",  [CS_NOUN_AIRPLAY_BITRATE] = "AirPlay Bitrate",
+    [CS_NOUN_SPDIF_FORMAT] = "SPDIF Format", [CS_NOUN_BT_CONNECTED] = "BT Link",
+    [CS_NOUN_PRESET_PREVIOUS] = "Previous", [CS_NOUN_AUTOMATION_ARM] = "Automations",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -640,6 +643,7 @@ static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
 #endif
 };
 static const char *const s_rate_label[]  = {"44.1 kHz", "48 kHz", "96 kHz"};
+static const char *const s_spdif_format_label[] = {"PCM", "Dolby", "DTS", "Other"};
 static const char *const s_xf_preset_label[] = {"Default", "Chu Moy", "Meier", "Custom"};
 static const char *const s_lev_speed_label[] = {"Slow", "Medium", "Fast"};
 static const char *const s_subharm_select_label[] = {"All", "Percussive", "Sustained"};
@@ -681,6 +685,8 @@ _Static_assert(DISP_N(s_input_label) == INPUT_SOURCE_LAST + 1,
                "input-source names must cover the enum");
 _Static_assert(DISP_N(s_filter_type_label) == FILTER_HIGHPASS1 + 1,
                "filter-type names must cover the PEQ types");
+_Static_assert(DISP_N(s_spdif_format_label) == IEC61937_FORMAT_OTHER + 1,
+               "bitstream format names must cover the enum");
 _Static_assert(DISP_N(s_xf_preset_label) == CROSSFEED_PRESET_CUSTOM + 1,
                "crossfeed preset names must cover the enum");
 _Static_assert(DISP_N(s_lev_speed_label) == LEVELLER_SPEED_COUNT,
@@ -711,6 +717,7 @@ static const char *disp_enum_label(uint8_t noun, int v, bool large) {
     switch (noun) {
         case CS_NOUN_INPUT_SOURCE:        DISP_TAB(s_input_label); break;
         case CS_NOUN_SAMPLE_RATE:         DISP_TAB(s_rate_label); break;
+        case CS_NOUN_SPDIF_FORMAT:        DISP_TAB(s_spdif_format_label); break;
         case CS_NOUN_CROSSFEED_PRESET:    DISP_TAB(s_xf_preset_label); break;
         case CS_NOUN_LEVELLER_SPEED:      DISP_TAB(s_lev_speed_label); break;
         case CS_NOUN_SUBHARM_SELECT:      DISP_TAB(s_subharm_select_label); break;

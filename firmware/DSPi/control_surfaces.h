@@ -136,6 +136,10 @@
  * commands, macro steps and display pages, and pages gain a custom label.
  * CS.CAPS is 51 bytes, CS.EXT_STATUS 12, and the resized or reordered records
  * have their own command numbers.  Directory V30 converts stored settings.
+ *
+ * Caps v28 adds automations: a trigger block per macro that fires it on events
+ * (CS.AUTO_*, directory V31), and nouns 107-110.  No structure sizes change.
+ * See Documentation/Features/automations_spec.md.
  */
 
 #ifndef CONTROL_SURFACES_H
@@ -303,6 +307,10 @@ typedef enum {
     CS_NOUN_BT_BUFFER      = 104, // continuous ms 1..500 (log), read-only: the playout fill; 0 while not playing
     CS_NOUN_AIRPLAY_STREAM = 105, // text: "Off", "Idle", "Connected" or "ALAC 912k 44.1k" (AirPlay images only)
     CS_NOUN_AIRPLAY_BITRATE = 106, // continuous kbps 0..2000, read-only (AirPlay images only)
+    CS_NOUN_SPDIF_FORMAT   = 107, // enum, read-only: IEC61937_FORMAT_* of the active S/PDIF input
+    CS_NOUN_BT_CONNECTED   = 108, // bool, read-only: a phone is connected
+    CS_NOUN_PRESET_PREVIOUS = 109, // trigger (load the last preset that differs from the active one)
+    CS_NOUN_AUTOMATION_ARM = 110, // bool: 0 stops every automation; stored by CS.SAVE
     CS_NOUN_COUNT
 } CsNoun;
 
@@ -617,6 +625,68 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved[3];  // write 0
 } CsMacroHeaderWire;       // 36 bytes
 
+// Automations: trigger block n fires macro n.  Wire and flash layouts; rules in
+// Documentation/Features/automations_spec.md.
+#define CS_AUTO_MAX_EVENTS      3
+#define CS_AUTO_MAX_CONDITIONS  3
+
+#define CS_AUTO_OP_NONE  0      // empty term
+#define CS_AUTO_OP_EQ    1      // bool and enum nouns
+#define CS_AUTO_OP_NE    2
+#define CS_AUTO_OP_GE    3      // continuous nouns
+#define CS_AUTO_OP_LT    4
+
+typedef struct __attribute__((packed)) {
+    uint8_t  noun;
+    uint8_t  op;           // CS_AUTO_OP_*
+    uint8_t  flags;        // CS_FLAG_REQUIRE_ALL or 0
+    uint8_t  index;        // filter band for CS_TARGET_DSP_BAND nouns (else 0)
+    uint16_t targets;      // as CsBinding.targets
+    int16_t  value;        // as CsBinding.value
+} CsAutoTerm;              // 8 bytes
+
+#define CS_AUTO_FLAG_ENABLED       0x01  // events are watched
+#define CS_AUTO_FLAG_GATE_MANUAL   0x02  // manual fires obey the conditions
+#define CS_AUTO_FLAG_FIRE_AT_BOOT  0x04  // events already true at power-on count
+#define CS_AUTO_FLAG_ALL_EVENTS    0x08  // fire once every event is true, not on any one
+#define CS_AUTO_FLAGS_ALL          0x0F
+
+typedef struct __attribute__((packed)) {
+    uint8_t    flags;      // CS_AUTO_FLAG_*
+    uint8_t    reserved;   // write 0
+    uint16_t   hold_off;   // 10 ms units an event must stay true before it counts
+    uint16_t   release;    // 10 ms units it must stay false to rearm; 0 = CS_AUTO_RELEASE_DEFAULT
+    CsAutoTerm events[CS_AUTO_MAX_EVENTS];
+    CsAutoTerm conditions[CS_AUTO_MAX_CONDITIONS];
+} CsAutoTrigger;           // 54 bytes
+
+#define CS_AUTO_RELEASE_DEFAULT  200    // 2 s
+
+#define CS_AUTO_CONFIG_VERSION   1
+#define CS_AUTO_CFG_DISARMED     0x01   // inverted so an all-zero block is armed and empty
+typedef struct __attribute__((packed)) {
+    uint8_t       version;  // CS_AUTO_CONFIG_VERSION
+    uint8_t       flags;    // CS_AUTO_CFG_*
+    uint8_t       reserved[2];
+    CsAutoTrigger triggers[CS_MAX_MACROS];
+} CsAutoConfig;            // 436 bytes
+
+#define CS_AUTO_STATE_ARMED        0x01
+#define CS_AUTO_STATE_BOOT_WINDOW  0x02
+// CS.AUTO_STATUS reply.
+typedef struct __attribute__((packed)) {
+    uint8_t max_events;
+    uint8_t max_conditions;
+    uint8_t state;          // CS_AUTO_STATE_*
+    uint8_t running;        // automation whose automatic run is active; 0xFF = none
+    uint8_t pending_mask;   // waiting for the sequencer
+    uint8_t tripped_mask;   // stopped by the breaker
+    uint8_t last_fired;     // last automatic run started; 0xFF = none since boot
+    uint8_t last_event;     // event term that caused it
+    uint8_t status[CS_MAX_MACROS];      // stored-record validity
+    uint8_t fire_count[CS_MAX_MACROS];  // automatic runs since boot, saturating
+} CsAutoStatusPacket;      // 24 bytes
+
 // Display configuration; 12 bytes, identical on the wire
 // (CS.DISPLAY_CONFIG payload) and inside CsDisplayFlash.
 typedef struct __attribute__((packed)) {
@@ -756,6 +826,8 @@ typedef struct __attribute__((packed)) {
 #define CS_STATUS_INVALID_PAGE    0x25  // display cfg/page record invalid
 #define CS_STATUS_INVALID_AUX     0x26  // target slot is not an aux output, or the
                                         // level noun targets a non-PWM aux slot
+#define CS_STATUS_INVALID_TRIGGER 0x27  // automation term, flag or reserved byte invalid
+#define CS_STATUS_CONDITION_FALSE 0x28  // manual fire refused by the automation's conditions
 
 // ---------------------------------------------------------------------------
 // Public API (all main-loop context)
@@ -820,12 +892,15 @@ uint8_t control_surfaces_apply_macro_header(uint8_t idx, const CsMacroHeaderWire
 uint8_t control_surfaces_apply_macro_step(uint8_t idx, uint8_t step,
                                           const CsMacroStep *s);
 
-// Fire macro `idx` (cancelling any running macro at its step boundary) or
-// cancel the running one.  Main-loop only.  Returns PIN_CONFIG_SUCCESS or
-// CS_STATUS_INVALID_MACRO.  Firing an empty macro succeeds as a no-op.
+// Fire macro `idx` by hand (cancelling any running macro at its step boundary)
+// or cancel the running one.  Main-loop only.  Returns PIN_CONFIG_SUCCESS,
+// CS_STATUS_INVALID_MACRO, or CS_STATUS_CONDITION_FALSE when its automation gates
+// manual fires.  Firing an empty macro succeeds as a no-op.
 uint8_t control_surfaces_macro_fire(uint8_t idx);
 // True when the macro has a step on a noun that only a USB host may set up (cs_noun_usb_only()).
 bool control_surfaces_macro_has_usb_only(uint8_t idx);
+// The same over every stored step, those past step_count included.
+bool control_surfaces_macro_stores_usb_only(uint8_t idx);
 void    control_surfaces_macro_cancel(void);
 
 // Validate and apply the display config / one page (all-zero page clears the
@@ -923,9 +998,16 @@ extern volatile bool    cs_set_disp_page_pending;
 extern uint8_t          cs_set_disp_page_slot;
 extern CsDisplayPage    cs_set_disp_page_val;
 
+// Deferred automation trigger SET (CS.AUTO_TRIGGER); same single-deep handoff
+// shape.  Results land in cs_last_status with cs_last_slot = 0x70 | automation.
+extern volatile bool    cs_set_auto_pending;
+extern uint8_t          cs_set_auto_slot;
+extern bool             cs_set_auto_usb;
+extern CsAutoTrigger    cs_set_auto_val;
+
 // Deferred save / revert (CS.SAVE / CS.REVERT).  Save persists the
 // whole live CS config (bindings + IR commands + slot names + macros +
-// display) in one directory write; revert re-applies the
+// display + automations) in one directory write; revert re-applies the
 // stored config.  Results land in cs_last_status (cs_last_slot = 0xFF).
 extern volatile bool    cs_save_pending;
 extern volatile bool    cs_revert_pending;
@@ -985,5 +1067,16 @@ uint16_t cs_noun_link_mates(uint8_t noun, uint8_t target, uint8_t index, bool *k
 
 // Running macro index (255 = idle); the CS_NOUN_MACRO live read.
 uint8_t cs_macro_running_index(void);
+
+// Wire value field in natural units (dB, Hz, percent, ms).
+float cs_decode(uint8_t unit, int16_t raw);
+
+// For cs_automation.c: start macro `idx` as an automatic run, whether the active
+// run is one, and whether its current step still owes a BUSY dispatch.
+void cs_macro_start_auto(uint8_t idx);
+bool cs_macro_run_is_auto(void);
+bool cs_macro_dispatch_owed(void);
+// A preset load, factory reset or bulk SET is queued behind the fade.
+bool cs_state_replace_pending(void);
 
 #endif // CONTROL_SURFACES_H

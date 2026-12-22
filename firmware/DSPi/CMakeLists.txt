@@ -51,6 +51,8 @@ add_executable(DSPi
     control_surfaces_ir.c
     control_surfaces_ir.h
     control_surfaces_nouns.c
+    cs_automation.c
+    cs_automation.h
     clock_diag.c
     crossfeed.c
     crossfeed.h

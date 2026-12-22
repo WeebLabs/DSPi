@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -146,6 +146,11 @@ same -100..-20 scale as `WIFI_RSSI` and `BT_BUFFER`
 built with AirPlay. All six are read-only, so nothing is set up or sent. A host
 must learn unit 7 before it encodes an indicator threshold on 102 or 106. No
 structure or stored-config changes. `noun_count` reads 107.
+Caps v28 adds automations, which let a macro fire by itself when an event
+happens (`automations_spec.md`), and nouns 107-110. `SPDIF_FORMAT` (107) and
+`BT_CONNECTED` (108) are read-only, `PRESET_PREVIOUS` (109) is a trigger and
+`AUTOMATION_ARM` (110) is a settable switch. No existing structure changes.
+`noun_count` reads 111.
 
 Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
 reserved) is `scroll_step`, the text page scroll time per column in 10 ms
@@ -325,7 +330,7 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
 | 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26; read `noun_count`) |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26, 0-110 at caps v28; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -392,7 +397,7 @@ the firmware stores and what `STORE.ALL_PARAMS` does **not** contain.
 | 0 | 1 | `caps_version` | capability format version (27) |
 | 1 | 1 | `max_bindings` | `CS_MAX_BINDINGS` (16) |
 | 2 | 1 | `type_count` | `CS_TYPE_COUNT` (11); the type table has this many entries, indexed by `CsType` |
-| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (107) |
+| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (111) |
 | 4 | 44 | `types[11]` | eleven `CsTypeDesc`, one per `CsType` including index 0 (`NONE`, all-zero) |
 | 48 | 1 | `max_ir_commands` | `CS_MAX_IR_COMMANDS` (16) |
 | 49 | 1 | `max_macros` | `CS_MAX_MACROS` (8) |
@@ -415,7 +420,7 @@ reads `max_bindings`. See `control_surfaces_aux_spec.md`.
 
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25 and 0-106 at caps v26).
+Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26 and 0-110 at caps v28).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
@@ -607,6 +612,8 @@ Surfaces extends it from `0x10`.
 | `0x1D` | `CS_STATUS_IR_IN_USE` | another slot already holds the IR component (one receiver per device) |
 | `0x1E` | `CS_STATUS_NO_IR` | learn was armed with no live `CS_TYPE_IR` binding |
 | `0x26` | `CS_STATUS_INVALID_AUX` | the target slot is not an auxiliary output, or `CS_NOUN_AUX_LEVEL` targets a non-PWM aux slot (`control_surfaces_aux_spec.md`) |
+| `0x27` | `CS_STATUS_INVALID_TRIGGER` | an automation trigger has a bad term, flag or reserved byte (`automations_spec.md` section 6) |
+| `0x28` | `CS_STATUS_CONDITION_FALSE` | a macro whose automation gates manual fires was refused because a condition is false |
 
 ### 3.4 Per-slot names (`CS.SLOT_NAME`)
 
@@ -887,6 +894,10 @@ Action-mask groups used below:
 | `BT_BUFFER` | 104 | CONT | MS_LOG | 1..500 ms, read-only; 0 while Bluetooth is not playing; radio builds only (mask 0 elsewhere) | - | CONT-RO |
 | `AIRPLAY_STREAM` | 105 | TEXT | - | the AirPlay receiver's state or stream summary; radio builds with AirPlay only (dflags 0 elsewhere) | - | none (0) |
 | `AIRPLAY_BITRATE` | 106 | CONT | KBPS | 0..2000 kbit/s, read-only; 0 while not streaming; radio builds with AirPlay only (mask 0 elsewhere) | - | CONT-RO |
+| `SPDIF_FORMAT` | 107 | ENUM 4 | - | 0 PCM, 1 AC-3, 2 DTS, 3 other, read-only; 0 while the input is not S/PDIF | - | `IND_EQUALS` |
+| `BT_CONNECTED` | 108 | BOOL | - | a phone is connected, read-only; radio builds only (mask 0 elsewhere) | - | BOOL-RO |
+| `PRESET_PREVIOUS` | 109 | BOOL | - | loads the last preset that differs from the active one | - | `TRIGGER` |
+| `AUTOMATION_ARM` | 110 | BOOL | - | the automation arm switch | - | BOOL-RW |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -1013,6 +1024,10 @@ target and dispatches it.
 | `BT_BUFFER` | (read-only, `RADIO.BT_AUDIO_STATUS` bytes 180 and 226) | The playout fill in ms while Bluetooth is the input and playing: the filtered fill once the stream has settled, the instantaneous fill before that. 0 (shown `--`) otherwise. |
 | `AIRPLAY_STREAM` | (read-only, `RADIO.AIRPLAY_STATUS`) | Display page: the noun label `AirPlay` over `Off`, `Idle` (on, no sender), `Connected` (a sender's session before RECORD) or `ALAC 912k 44.1k` while recording. Images built with AirPlay only. |
 | `AIRPLAY_BITRATE` | (read-only) | Received RTP audio payload (headers excluded) over the last whole second, in kbit/s; 0 while not recording or after 2 s without audio. Images built with AirPlay only. |
+| `SPDIF_FORMAT` | (read-only, `INPUT.SPDIF_RX_BITSTREAM_STATUS`) | The format last reported by the `SPDIF_FORMAT` notification. |
+| `BT_CONNECTED` | (read-only) | 1 while a phone is connected, playing or not. |
+| `PRESET_PREVIOUS` | `STORE.PRESET_LOAD` | Does nothing until a preset change has happened. The slot survives a reboot, and deleting that preset forgets it. |
+| `AUTOMATION_ARM` | `CS.AUTO_ARM` | Sends 0 or 1 only, so a control cannot clear a tripped automation. |
 
 ### 5.1 Enum stepping detail
 
@@ -1659,7 +1674,16 @@ readback are unaffected until they opt in. The directory becomes V21, which is
 byte-identical to V19; the V20 aux table is dropped, so any aux output
 configured on a V20 build is lost and must be recreated as a binding slot.
 
-### 11.0 v26 -> v27 (directory V30)
+### 11.0 v27 -> v28 (directory V31)
+
+- Automations add `CS.AUTO_TRIGGER` 0x5A, `CS.AUTO_STATUS` 0x5B and
+  `CS.AUTO_ARM` 0x5C. No existing command changes length or meaning.
+- Four nouns (107-110) and two status codes (0x27, 0x28) are appended.
+- A macro can refuse a manual fire, but only once its trigger sets
+  `CS_AUTO_FLAG_GATE_MANUAL`. Stored macros are unaffected.
+- The directory becomes V31. V30 data is kept and starts with no automations.
+
+### 11.0.1 v26 -> v27 (directory V30)
 
 - **`CsBinding` and `IrCommand` keep their size and change their layout.** The
   one-byte `target` becomes the 16-bit mask `targets`, and the other fields move

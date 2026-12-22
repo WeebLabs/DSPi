@@ -122,7 +122,7 @@ exactness.
 Two distinct failure modes contribute to today's pops:
 
 **Failure mode A — interrupt-disabled DMA stall during flash writes.**
-`flash_write_sector()` (flash_storage.c:387–439) parks Core 1 via
+`flash_program_staged()` (flash_storage.c:387–439) parks Core 1 via
 `multicore_lockout_start_blocking()`, then enters a ~45 ms critical
 section with all interrupts disabled. During that window:
 
@@ -1325,7 +1325,7 @@ continues to dispatch EQ work (with fade-gain-zero output gain folded
 into `vol_mul`). Core 1 processes the work normally. No special
 handling needed.
 
-**Flash blackout**: `flash_write_sector()` calls
+**Flash blackout**: `flash_program_staged()` calls
 `multicore_lockout_start_blocking()` which parks Core 1. Before this
 call, `prepare_pipeline_reset()` already spin-waits for any in-flight
 Core 1 work to complete (main.c:505–509). So Core 1 is idle when the

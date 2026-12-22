@@ -181,7 +181,12 @@ void preset_get_cs_display(CsDisplayFlash *out);
 uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
                           const char (*names)[CS_NAME_LEN],
                           const CsMacroConfig *macros,
-                          const CsDisplayFlash *display);
+                          const CsDisplayFlash *display,
+                          const CsAutoConfig *autos);
+
+// Stored automations (directory V31+), read in place from flash; all-zero when
+// there are none or the block is damaged.
+const CsAutoConfig *preset_stored_cs_auto(void);
 
 // Control Surfaces slot names (board-level, directory-stored, V10+).  User
 // labels for what each control slot is for; independent of the bindings
@@ -192,6 +197,8 @@ uint8_t preset_get_cs_name(uint8_t slot, char *name_out);
 
 // Get the currently active preset slot (always 0-9).
 uint8_t preset_get_active(void);
+// Last active slot that differs from the current one; 0xFF = none.
+uint8_t preset_get_previous(void);
 
 // ============================================================================
 // BOOT / MIGRATION

@@ -1,10 +1,15 @@
 # Automations
 
-*Spec version 2 (draft, not implemented). Proposed for caps v28, directory V31.
-Companion to `control_surfaces_macros_spec.md`, which stays authoritative for
-macro steps, channel masks and the sequencer.*
+*Spec version 3; caps v28, directory V31, `CS` page revision 3. Implemented in
+`cs_automation.c`, host-tested, and run on an RP2350 board (section 8). Companion to
+`control_surfaces_macros_spec.md`, which stays authoritative for macro steps,
+channel masks and the sequencer.*
 
-*Last updated: 2026-12-21 (revised against caps v27: channel masks in terms,
+*Last updated: 2026-12-22 (bench results; level terms pause for a restart of any
+input, not only S/PDIF). Earlier the same day: brought in line with the
+implementation (paused terms, own-change marks without channels, shared refill
+clock, measured memory).
+Previously 2026-12-21 (revised against caps v27: channel masks in terms,
 free wire numbers, release delay, dropout handling, own-change rule, boot
 window, new breaker, triggers kept out of the directory cache)*
 
@@ -79,7 +84,10 @@ directly. By default they ignore the conditions. Setting
 
 A refused `CS.MACRO_FIRE` STALLs with `VC_ERR_STATE` and posts
 `CS_STATUS_CONDITION_FALSE`. A refused button or IR command does nothing and is
-reported by the notification in section 3.
+reported by the notification in section 3. A gated automation whose trigger no
+longer validates refuses manual fires too, since its conditions cannot be read.
+So does one with a condition on a paused term (section 4.2), until the term can
+be read again.
 
 ### 1.4 Worked example: a preset for DTS, and back again
 
@@ -240,8 +248,9 @@ of those is false for every `op`, `NE` and `LT` included.
 
 | Noun | No reading when |
 |---|---|
-| `SAMPLE_RATE`, `DISPLAY_PAGE` | the value is 255 |
+| any enum | the value is 255 |
 | `WIFI_RSSI`, `BT_SIGNAL` | the value is at its -100 floor |
+| `BT_BUFFER` and other log-unit nouns | the value is 0 |
 
 The meters behind `LEVEL` freeze at their last value when audio stops. A term on
 `LEVEL` therefore reads -60 dB while `pipeline_producer_is_streaming()` is
@@ -250,15 +259,24 @@ false, as `INPUT_LEVEL_MAX` already does.
 ### 4.2 Dropouts the device causes itself
 
 State the device is in the middle of replacing must never look like an event.
-Two rules cover this. In both, a paused term keeps its state and its timers do
+Three rules cover this. In each, a paused term keeps its state and its timers do
 not advance.
 
 1. **All terms pause** while `preset_load_pending`, `factory_reset_pending`,
    `bulk_params_pending` or `input_source_change_pending` is set.
 2. **S/PDIF terms pause** (`SPDIF_LOCK`, `SPDIF_FORMAT`, `LG_PRESENT`,
-   `LG_MUTED`) from `spdif_input_suspend()` until the receiver has been locked
+   `LG_MUTED`, `LEVEL`, `INPUT_LEVEL_MAX`) from `spdif_input_suspend()` until the receiver has been locked
    for 200 ms. The pause ends early if the input source changes, and after 3 s
    if the receiver does not lock.
+3. **Input activity terms pause** (`LEVEL`, `INPUT_LEVEL_MAX`, `USB_STREAMING`,
+   `BT_BUFFER`) from any pipeline reset the device makes while the input plays,
+   until the input has streamed again for 200 ms. The same early end and 3 s
+   limit apply. An input that had already stopped is not covered, so its terms
+   keep working.
+
+The two level nouns are in both lists because a restart silences the input. A
+pending run whose event or condition reads a paused term is not dropped. It
+stays pending until the term can be read.
 
 Rule 2 is needed because preset loads and most flash writes suspend the
 receiver, and suspending it resets the format detector to PCM. Without the
@@ -266,6 +284,14 @@ rule, the example in section 1.4 would reload its preset until the breaker
 stopped it, and a `CS.SAVE` from Console would fire DTS automations. The 200 ms
 covers two of the longest legal gaps between DTS bursts, 4096 frames, which is
 93 ms at 44.1 kHz.
+
+Rule 3 is needed because every flash write restarts the playing input, whatever
+it is. On the bench a save during Bluetooth playback read as silence for 50 to
+100 ms, which started an `INPUT_LEVEL_MAX` "below" automation with a `hold_off`
+of 50 ms or less.
+
+The time before a change is first seen never counts towards `hold_off` or
+`release`, so a stalled main loop cannot use up a delay.
 
 A dropout caused by the source, such as a TV changing channel, is not paused.
 The `release` and `hold_off` delays filter it.
@@ -323,9 +349,11 @@ every automation. A marked term follows its live value without firing.
 | Step | Terms marked |
 |---|---|
 | `PRESET`, `PRESET_RELOAD`, `PRESET_PREVIOUS` | every term on a settable noun |
-| Any other | terms on the same noun and `index` with an overlapping channel |
+| Any other | terms on the same noun and `index`, on any channel |
 
 A noun is settable if it accepts any action other than the indicator ones.
+Channels are not compared, because channel links and limiter groups carry a
+write to channels the step does not name.
 
 The marks clear 500 ms after the change has landed. It has landed when the step
 has no BUSY work left and none of the flags in rule 1 of section 4.2 is set.
@@ -348,7 +376,8 @@ fire "when preset is 3".
 ### 4.6 Breaker
 
 Chains through read-only nouns can still loop. Each automation has a budget of
-8 automatic runs, and gets one back every 3 minutes up to that maximum. An
+8 automatic runs, and gets one back every 3 minutes up to that maximum. One
+clock refills every automation. An
 automation that fires with no budget left is tripped. Its bit is set in
 `tripped_mask`, it stops watching events, and the notification reports it.
 Manual fires still work.
@@ -361,7 +390,7 @@ one run every 3 minutes is not caught, which caps the wear from one automation
 at 480 directory writes a day with one preset load per run.
 
 A tripped automation re-arms with a full budget at boot, on an edit of its
-trigger, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1
+trigger, on `CS.REVERT`, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1
 only, so a macro cannot clear its own trip.
 
 ### 4.7 Global arm switch
@@ -376,7 +405,7 @@ The switch is part of the live CS config. Changing it marks the config dirty,
 
 A macro step that saves waits for the write as it does today. Sampling misses
 the 45 ms blackout. The receiver restart that follows the write is covered by
-rule 2 of section 4.2.
+rules 2 and 3 of section 4.2.
 
 ## 5. Persistence (directory V31)
 
@@ -391,13 +420,14 @@ directory cache. The engine holds the only RAM copy, its live one.
 
 The sector use grows from 3455 to 3899 of 4096 bytes, leaving 197 bytes.
 `DIR_VERSION_CURRENT` = 31. The V30 layout is the V31 prefix, so the migration
-is a prefix copy with the additions zeroed, with a frozen V30 snapshot and
-static asserts as in earlier bumps.
+is a prefix copy with the additions zeroed. `PRESET_DIRECTORY_V30_SIZE` and
+static asserts pin that prefix, so no frozen V30 struct is needed.
 
 The block has its own CRC, and the directory CRC covers only
 `PresetDirectory`. A damaged block then loses the automations and nothing else.
 `preset_stored_cs_auto()` returns the block in flash, or an all-zero one when
-the stored directory is older than V31 or the CRC does not match. Boot and
+the stored directory is older than V31 or either CRC does not match, so a
+directory that had to be rebuilt starts with no automations. Boot and
 `CS.REVERT` load the live copy through it.
 
 **Every directory write must carry the block.** The write erases the whole
@@ -454,7 +484,10 @@ refused with `VC_ERR_BLOCKED` when any of the macro's 8 stored steps is on a
 `cs_noun_usb_only()` noun. All 8 are checked, not only the first `step_count`,
 because a later header SET could extend the macro over a hidden step. Macro step
 SETs on those nouns are already refused off USB. Without this a front panel
-could make the device switch Bluetooth or AirPlay on by itself.
+could make the device switch Bluetooth or AirPlay on by itself. The check is
+repeated when the deferred SET is applied, because a revert or a step SET in
+between can put such a step back. A refusal there reports
+`CS_STATUS_INVALID_TRIGGER`.
 
 ## 7. RAM, CPU and platform notes
 
@@ -462,18 +495,17 @@ could make the device switch Bluetooth or AirPlay on by itself.
 |---|---|
 | Live `CsAutoConfig` | 436 |
 | Directory cache growth (`previous_slot`) | 4 |
-| SET handoff | about 56 |
-| Event timers and state bits (24 terms) | about 60 |
-| Breaker, queue, counters | about 25 |
+| SET handoff, event timers, thresholds, breaker, queue, counters | 244 on RP2040, 248 on RP2350 |
 
-About 580 bytes of BSS on both platforms. The code runs from flash. Nothing here
+Measured on clean builds, the feature costs 684 bytes of BSS on RP2040 and 688
+on RP2350, and about 6.6 KB of flash on RP2040 and 6.4 KB on RP2350. The code runs from flash. Nothing here
 is in the audio path, so none of it needs to be RAM-resident.
 
 On RP2040 the flash stage grows from 3584 to 4096 bytes, because the directory
-is the largest record it holds. The shared transient region is already 6144
-bytes there, so this adds no RAM. The stage then ends exactly where the
-spectrum analyser's capture buffer begins (`TRANSIENT_RTA_OFFSET`, 4096), so
-flash writes still leave the analyser running but there is no margin left.
+is the largest record it holds. The shared transient region is already 6400
+bytes there, so this adds no RAM. The spectrum analyser's capture buffer begins
+at 4352 (`TRANSIENT_RTA_OFFSET`), so flash writes still leave the analyser
+running, with 256 bytes of margin.
 RP2350 stages a larger preset slot and does not change.
 
 Automations with no enabled trigger are skipped, so a device with none
@@ -481,31 +513,38 @@ configured pays one branch per tick. One tick evaluates at most 6 terms. A
 term over many channels reads each of them, and most reads are a single load.
 
 The exception is `LEVEL`, whose read is a `log10f` per channel. It would be
-costly on RP2040 with 6 terms over many channels. `LEVEL` and `INPUT_LEVEL_MAX`
-terms therefore compare the raw peak with a threshold converted from dB once,
-when the trigger is applied.
+costly on RP2040 with several terms over many channels. `LEVEL` and
+`INPUT_LEVEL_MAX` events therefore compare the raw peak with a threshold
+converted from dB once, when the trigger is applied. Conditions are only read
+when a run is about to start, so they convert each time.
 
 Both platforms get the full feature. Radio nouns validate only in radio
 builds.
 
 ## 8. Implementation notes
 
-- Move the macro sequencer out of `control_surfaces.c` into a new
-  `cs_automation.c` together with the trigger engine. Macros and triggers are
-  one subsystem that bindings and IR happen to call. Wire commands and flash
-  layout are not affected by the move.
-- `control_surfaces_macro_fire()` gains an internal variant that records
-  whether the run was automatic, for section 4.5.
-- Rule 2 of section 4.2 needs a small query in `spdif_input.c`, true from
-  `spdif_input_suspend()` until the rule's end conditions. `spdif_trim_held`
+- The trigger engine is `cs_automation.c`. The macro sequencer stays in
+  `control_surfaces.c`, because its steps share the dispatch and BUSY retry
+  state with bindings and IR commands.
+- `cs_macro_start_auto()` starts an automatic run, and `cs_macro_run_is_auto()`
+  tells the sequencer to report each dispatch for section 4.5.
+- Rule 2 of section 4.2 reads `spdif_input_restarting()`. `spdif_trim_held`
   cannot serve because `spdif_input_start()` clears it before the lock.
+- Rule 3 reads `pipeline_input_restarting()` in `main.c`. The reset notes itself
+  in `prepare_pipeline_reset()`, which every device-made restart goes through.
+- The level and `USB_STREAMING` nouns read `pipeline_input_is_live()` or
+  `usb_audio_stream_active()`. `sync_started` stays set after a USB host stops,
+  because it clears only when the next packet arrives.
 - `CS_NOUN_SPDIF_FORMAT` reads the format last reported by
   `NOTIFY_EVT_SPDIF_FORMAT`, so host and automations agree.
 
-Host tests run against a stubbed `cs_noun_get()` and cover:
+Host tests are `tools/automation_test/run.sh`, which runs the real engine,
+sequencer and noun table against a small device model, and
+`tools/cs_targets_test/run.sh` for the directory. They cover:
 - hold-off, release and the all-events flag
 - queue order and both drop reasons
-- a format dropout during a receiver restart
+- a format dropout during a receiver restart, and a level dropout during any
+  input restart
 - own-change marks, including an input switch that lands after the run ends
   and a run cancelled by a button
 - the breaker with a fast loop and a slow loop
@@ -515,12 +554,20 @@ Host tests run against a stubbed `cs_noun_get()` and cover:
   in flash and the edited ones live
 - `PRESET_PREVIOUS` after a repeated load of the same preset
 
-Bench checks:
-- The section 1.4 pair with a real DTS source on RP2350 and RP2040. Each
-  transition must start exactly one run.
-- `CS.SAVE` and a preset save while DTS plays start no run.
-- The time from `spdif_input_suspend()` to lock at every supported rate, which
-  must be well inside the 3 s limit.
+Bench checks on an RP2350 Pico 2 W, 2026-12-22. The scripts and logs are in
+`bench_results/automation_bench_2026-12-22/`. The S/PDIF source was generated on
+the board itself, so it shares the board's clock and has no cable.
+- The section 1.4 pair ran three times in each direction with real DTS frames.
+  Each change started exactly one run and none started a second.
+- `CS.SAVE`, a preset save and a preset picked by hand during DTS started no run.
+- `spdif_input_suspend()` to lock took 95 to 267 ms across all six rates, against
+  the 3 s limit. The slowest was 44.1 kHz.
+- Ten saves during Bluetooth playback and ten during USB playback started no
+  "below" run at any `hold_off` from 0. Stopping playback started each one once.
+
+Still outstanding:
+- All of the above on RP2040.
+- The section 1.4 pair with an external DTS source, such as a TV or disc player.
 
 ## 9. Follow-ups outside this repo
 

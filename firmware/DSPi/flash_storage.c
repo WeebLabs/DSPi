@@ -917,7 +917,19 @@ typedef struct __attribute__((packed)) {
     // V29 addition: board LED mode (status_led.h).  0 = blink, so older layouts need no seeding.
     uint8_t status_led_mode;
     uint8_t status_led_reserved[3];
+
+    // V31 addition: the last active slot that differs from the current one, + 1.  0 = none.
+    uint8_t previous_slot;
+    uint8_t previous_reserved[3];
 } PresetDirectory;
+
+// The whole directory sector.  The automations stay out of the RAM cache, so
+// every directory write must carry them over: dir_flush() does.
+typedef struct __attribute__((packed, may_alias)) {
+    PresetDirectory dir;
+    CsAutoConfig    cs_auto;                 // 436 bytes
+    uint32_t        cs_auto_crc;             // over cs_auto alone
+} DirectorySector;
 
 // Historical directory layout at V4, where output_config was the 20-byte
 // FlashOutputConfig_v4.  Read only by the V4→V5 migration in load_directory();
@@ -1490,10 +1502,16 @@ _Static_assert(offsetof(PresetDirectory, cs_config) == offsetof(PresetDirectory_
                "V30 keeps every member ahead of cs_config in place");
 _Static_assert(offsetof(PresetDirectory, status_led_mode) - offsetof(PresetDirectory, limiter) ==
                offsetof(PresetDirectory_v29, status_led_mode) - offsetof(PresetDirectory_v29, limiter) &&
-               sizeof(PresetDirectory) - offsetof(PresetDirectory, limiter) ==
+               offsetof(PresetDirectory, previous_slot) - offsetof(PresetDirectory, limiter) ==
                sizeof(PresetDirectory_v29) - offsetof(PresetDirectory_v29, limiter),
                "V30 members from the limiter on keep the V29 order and sizes");
-_Static_assert(sizeof(PresetDirectory) == 3455, "V30 directory geometry");
+
+// V31 only appends, so a V30 directory migrates by copying its whole data block.
+#define PRESET_DIRECTORY_V30_SIZE 3455
+_Static_assert(offsetof(PresetDirectory, previous_slot) == PRESET_DIRECTORY_V30_SIZE,
+               "V31 previous slot must directly follow the V30 layout");
+_Static_assert(sizeof(PresetDirectory) == 3459 && sizeof(CsAutoConfig) == 436 &&
+               sizeof(DirectorySector) == 3899, "V31 directory geometry");
 
 // V20 only differs by the trailing aux table, so the V20->V21 migration is a
 // prefix copy that stops at cs_aux; everything ahead of it must match V21.
@@ -1503,12 +1521,12 @@ _Static_assert(offsetof(PresetDirectory_v20, cs_display) == offsetof(PresetDirec
 _Static_assert(sizeof(PresetDirectory_v20) == 3327,
                "V20 directory geometry is frozen; snapshot any struct that grew");
 
-#define DIR_VERSION_CURRENT  30
+#define DIR_VERSION_CURRENT  31
 
 // The directory occupies exactly one flash sector; growth past it would
 // silently overrun into preset slot 0.
-_Static_assert(sizeof(PresetDirectory) <= FLASH_SECTOR_SIZE,
-               "PresetDirectory must fit the single directory sector");
+_Static_assert(sizeof(DirectorySector) <= FLASH_SECTOR_SIZE,
+               "the directory must fit its single sector");
 
 // --- Preset Slot (sectors 1-10) ---
 // may_alias: preset_save() builds a slot in place in the byte-typed transient region.
@@ -2047,6 +2065,8 @@ static PresetDirectory dir_cache;
 static bool dir_cache_valid = false;
 // dir_cache holds changes not yet written (preset_dir_flush_service()).
 static bool dir_flush_deferred = false;
+// The cache holds a new directory while flash still holds the unusable old one.
+static bool dir_fresh = false;
 
 // Flash mute hold time in samples (rate-aware).
 //
@@ -2201,7 +2221,7 @@ static float db_to_linear(float db) {
 #define flash_stage_bytes  (transient_region.bytes)
 #define FLASH_STAGE_MAX(a, b)  ((a) > (b) ? (a) : (b))
 _Static_assert(FLASH_STAGE_BYTES ==
-               TRANSIENT_ROUND256(FLASH_STAGE_MAX(sizeof(PresetSlot), sizeof(PresetDirectory))),
+               TRANSIENT_ROUND256(FLASH_STAGE_MAX(sizeof(PresetSlot), sizeof(DirectorySector))),
                "TRANSIENT_STAGE_BYTES must track the largest flash record");
 _Static_assert(FLASH_STAGE_BYTES % FLASH_PAGE_SIZE == 0 &&
                FLASH_STAGE_BYTES <= sizeof(transient_region.bytes),
@@ -2302,14 +2322,6 @@ int radio_sector_program(size_t len) {
     return flash_program_staged(RADIO_SECTOR_OFFSET, TRANSIENT_RADIO_STAGE_BYTES);
 }
 #endif
-
-// Stage `len` bytes of `data` (0xFF-padded) and write them to `offset`.
-static int flash_write_sector(uint32_t offset, const void *data, size_t len) {
-    if (len > FLASH_STAGE_BYTES || !flash_stage_held()) return -1;
-    memset(flash_stage_bytes, 0xFF, FLASH_STAGE_BYTES);
-    memcpy(flash_stage_bytes, data, len);
-    return flash_program_staged(offset, len);
-}
 
 // Input block byte (DIR V26, slot V41): bits 1:0 S/PDIF count - 1, bit 2 S/PDIF block on,
 // bit 3 I2S block on. ADAT keeps its own enable byte.
@@ -2580,6 +2592,33 @@ static bool dir_load_cache(void) {
         dir_sanitize_pwm_output();
         dir_sanitize_status_led();
         dir_cache_valid = true;
+        return true;
+    }
+
+    if (flash_dir->version == 30) {
+        // V30 -> V31 migration: previous_slot is appended and reads 0 (none).
+        const uint8_t *v30_data_start = (const uint8_t *)&flash_dir->startup_mode;
+        size_t v30_data_len = PRESET_DIRECTORY_V30_SIZE - offsetof(PresetDirectory, startup_mode);
+        if (crc32(v30_data_start, v30_data_len) != flash_dir->crc32) {
+            dir_cache_valid = false;
+            return false;
+        }
+        memset(&dir_cache, 0, sizeof(dir_cache));
+        // Header excluded: dir_flush() restamps magic/version/crc.
+        memcpy(&dir_cache.startup_mode, v30_data_start, v30_data_len);
+        dir_sanitize_ctrl_iface();
+        dir_sanitize_cs_config();
+        dir_sanitize_cs_ir();
+        dir_sanitize_cs_macros();
+        dir_sanitize_cs_display();
+        dir_sanitize_limiter();
+        dir_sanitize_output_latency();
+        dir_sanitize_ac3();
+        dir_sanitize_input_source_names();
+        dir_sanitize_pwm_output();
+        dir_sanitize_status_led();
+        dir_cache_valid = true;
+        (void)dir_flush_migrated();
         return true;
     }
 
@@ -3843,9 +3882,19 @@ static int dir_flush_migrated(void) {
     return dir_flush();
 }
 
-// Write the RAM-cached directory back to flash.
-// Recomputes the CRC before writing.
-static int dir_flush(void) {
+const CsAutoConfig *preset_stored_cs_auto(void) {
+    static const CsAutoConfig none;
+    const DirectorySector *f = (const DirectorySector *)DIR_ADDR;
+    if (dir_fresh || f->dir.magic != DIR_MAGIC || f->dir.version != DIR_VERSION_CURRENT ||
+        crc32((const uint8_t *)&f->cs_auto, sizeof(f->cs_auto)) != f->cs_auto_crc)
+        return &none;
+    return &f->cs_auto;
+}
+
+// Write the RAM-cached directory and `autos` back to flash.  `autos` may point
+// into the sector itself: it is staged before the erase.
+static int dir_flush_with(const CsAutoConfig *autos) {
+    if (!flash_stage_held()) return -1;
     dir_cache.magic = DIR_MAGIC;
     dir_cache.version = DIR_VERSION_CURRENT;
     dir_cache.reserved = 0;
@@ -3854,11 +3903,22 @@ static int dir_flush(void) {
     size_t data_len = sizeof(PresetDirectory) - offsetof(PresetDirectory, startup_mode);
     dir_cache.crc32 = crc32(data_start, data_len);
 
-    if (flash_write_sector(DIR_SECTOR_OFFSET, &dir_cache, sizeof(dir_cache)) != 0) {
+    DirectorySector *st = (DirectorySector *)flash_stage_bytes;
+    memset(flash_stage_bytes, 0xFF, FLASH_STAGE_BYTES);
+    memcpy(&st->dir, &dir_cache, sizeof(dir_cache));
+    memcpy(&st->cs_auto, autos, sizeof(st->cs_auto));
+    st->cs_auto_crc = crc32((const uint8_t *)&st->cs_auto, sizeof(st->cs_auto));
+    if (flash_program_staged(DIR_SECTOR_OFFSET, sizeof(*st)) != 0) {
         return -1;
     }
     dir_flush_deferred = false;
+    dir_fresh = false;
     return 0;
+}
+
+// Every write but CS.SAVE keeps the stored automations, not the live edits.
+static int dir_flush(void) {
+    return dir_flush_with(preset_stored_cs_auto());
 }
 
 // Ensure the directory cache is populated.  If no directory exists on flash,
@@ -3869,6 +3929,7 @@ static void dir_ensure(void) {
 
     // No valid directory — create a fresh one
     memset(&dir_cache, 0, sizeof(dir_cache));
+    dir_fresh = true;
     dir_cache.startup_mode = PRESET_STARTUP_SPECIFIED;
     dir_cache.default_slot = 0;
     dir_cache.last_active_slot = 0;     // Default to slot 0
@@ -5323,6 +5384,13 @@ static const PresetSlot *validate_slot(uint8_t slot, uint8_t *err) {
 // PUBLIC PRESET API
 // ============================================================================
 
+// Loading or saving the active slot again leaves "previous" alone.
+static void dir_set_active(uint8_t slot) {
+    if (slot != dir_cache.last_active_slot)
+        dir_cache.previous_slot = (uint8_t)(dir_cache.last_active_slot + 1);
+    dir_cache.last_active_slot = slot;
+}
+
 uint8_t preset_save(uint8_t slot) {
     if (slot >= PRESET_SLOTS) return PRESET_ERR_INVALID_SLOT;
 
@@ -5346,7 +5414,7 @@ uint8_t preset_save(uint8_t slot) {
 
     // Update directory: mark occupied, set last active
     dir_cache.slot_occupied |= (1u << slot);
-    dir_cache.last_active_slot = slot;
+    dir_set_active(slot);
     if (dir_flush() != 0) {
         return PRESET_ERR_FLASH_WRITE;
     }
@@ -5430,7 +5498,7 @@ uint8_t preset_load(uint8_t slot) {
     }
 
     // Update directory: set last active
-    dir_cache.last_active_slot = slot;
+    dir_set_active(slot);
     dir_flush_or_defer();  // Best-effort; preset is already loaded even if dir write fails
     if (took_region) transient_region_flash_release();
 
@@ -5485,6 +5553,7 @@ uint8_t preset_delete(uint8_t slot) {
     // Update directory — clear occupied bit and name, keep slot selected if active
     dir_cache.slot_occupied &= ~(1u << slot);
     memset(dir_cache.slot_names[slot], 0, PRESET_NAME_LEN);
+    if (dir_cache.previous_slot == slot + 1) dir_cache.previous_slot = 0;
     dir_flush_or_defer();
 
     // If deleting the active slot, apply factory defaults to live state
@@ -5739,8 +5808,9 @@ void preset_get_cs_display(CsDisplayFlash *out) {
 uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
                           const char (*names)[CS_NAME_LEN],
                           const CsMacroConfig *macros,
-                          const CsDisplayFlash *display) {
-    if (!cfg || !ir || !names || !macros || !display) return PRESET_ERR_INVALID_SLOT;
+                          const CsDisplayFlash *display,
+                          const CsAutoConfig *autos) {
+    if (!cfg || !ir || !names || !macros || !display || !autos) return PRESET_ERR_INVALID_SLOT;
     dir_ensure();
     memcpy(&dir_cache.cs_config, cfg, sizeof(dir_cache.cs_config));
     dir_cache.cs_config.version = CS_CONFIG_VERSION;
@@ -5755,7 +5825,7 @@ uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
         dir_cache.cs_names[s][CS_NAME_LEN - 1] = '\0';
     for (uint8_t m = 0; m < CS_MAX_MACROS; m++)
         dir_cache.cs_macros.macros[m].name[CS_NAME_LEN - 1] = '\0';
-    if (dir_flush() != 0) {
+    if (dir_flush_with(autos) != 0) {
         return PRESET_ERR_FLASH_WRITE;
     }
     return PRESET_OK;
@@ -5805,6 +5875,12 @@ uint8_t preset_save_output_config(void) {
 uint8_t preset_get_active(void) {
     dir_ensure();
     return dir_cache.last_active_slot;
+}
+
+uint8_t preset_get_previous(void) {
+    dir_ensure();
+    uint8_t p = dir_cache.previous_slot;
+    return (p >= 1 && p <= PRESET_SLOTS) ? (uint8_t)(p - 1) : 0xFF;
 }
 
 // ============================================================================
@@ -5862,6 +5938,7 @@ int preset_boot_load(void) {
         apply_output_config_from_mode(boot_slot, true);
 
         dir_cache.last_active_slot = target_slot;
+        if (dir_cache.previous_slot == target_slot + 1) dir_cache.previous_slot = 0;
         return FLASH_OK;
     }
 

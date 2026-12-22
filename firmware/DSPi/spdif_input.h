@@ -120,6 +120,10 @@ void spdif_input_bitstream_service(void);
 // (decode_floor.h); updated by the service, applied by the main loop.
 bool spdif_input_decode_floor(void);
 
+// True from spdif_input_suspend() until the receiver has held lock for 200 ms, the
+// input is left, or 3 s pass: the source did not go away, the device restarted it.
+bool spdif_input_restarting(void);
+
 // Called by main loop when lock event fires and rate differs from current
 // Returns true if rate change was needed
 bool spdif_input_check_rate_change(void);

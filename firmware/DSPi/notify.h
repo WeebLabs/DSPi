@@ -131,6 +131,15 @@
 // Packet (8 bytes): [ver=2, evt=0x16, flags=0, seq, valid_LE16, selectable_LE16]
 #define NOTIFY_EVT_INPUT_SOURCES     0x16
 
+// v2 Control Surfaces automation started, was stopped or was refused.  Not coalesced.
+// Packet (8 bytes): [ver=2, evt=0x17, flags=0, seq, automation, CS_AUTO_NOTE_*, event term, 0]
+#define NOTIFY_EVT_CS_AUTOMATION     0x17
+#define CS_AUTO_NOTE_STARTED          1
+#define CS_AUTO_NOTE_TRIPPED          2   // breaker: too many runs
+#define CS_AUTO_NOTE_CONDITION_FALSE  3
+#define CS_AUTO_NOTE_EVENT_ENDED      4   // no longer true when its turn came
+#define CS_AUTO_NOTE_MANUAL_REFUSED   5   // gated manual fire; event term 0xFF
+
 // v2 protocol version byte (first byte of every v2 packet)
 #define NOTIFY_V2_VERSION            0x02
 
@@ -239,6 +248,9 @@ void notify_push_pin_map_changed(uint32_t generation);
 
 // INPUT.SOURCES masks changed (NOTIFY_EVT_INPUT_SOURCES).  Main loop only.
 void notify_push_input_sources(uint16_t valid, uint16_t selectable);
+
+// Automation activity (NOTIFY_EVT_CS_AUTOMATION).  Main loop only.
+void notify_push_cs_automation(uint8_t automation, uint8_t reason, uint8_t event);
 
 #ifdef DSPI_RADIO
 // Radio link state (NOTIFY_EVT_RADIO); a queued unsent entry is refreshed.  Main loop only.

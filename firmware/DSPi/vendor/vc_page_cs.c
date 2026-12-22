@@ -7,6 +7,7 @@
 #include "vc_core.h"
 #include "config.h"
 #include "control_surfaces.h"
+#include "cs_automation.h"
 #include "vc_pins.h"
 #include "notify.h"
 #include "hardware/sync.h"
@@ -20,6 +21,8 @@ _Static_assert(sizeof(IrCommand) == 16, "CS.IR_CMD size");
 _Static_assert(sizeof(CsMacro) == 132, "CS.MACRO size");
 _Static_assert(sizeof(CsMacroHeaderWire) == 36, "CS.MACRO_HEADER size");
 _Static_assert(sizeof(CsMacroStep) == 12, "CS.MACRO_STEP size");
+_Static_assert(sizeof(CsAutoTrigger) == 54, "CS.AUTO_TRIGGER size");
+_Static_assert(sizeof(CsAutoStatusPacket) == 24, "CS.AUTO_STATUS size");
 _Static_assert(sizeof(CsDisplayCfg) == 12, "CS.DISPLAY_CONFIG size");
 _Static_assert(sizeof(CsDisplayPage) == 24, "CS.DISPLAY_PAGE size");
 _Static_assert(sizeof(CsDisplayStatus) == 8, "CS.DISPLAY_STATUS size");
@@ -27,6 +30,7 @@ _Static_assert(3 * CS_MAX_BINDINGS == 48, "CS.AUX_ALL size");
 
 // cs_last_slot tags keep the result channel's slot spaces apart (control_surfaces.h).
 #define CS_TAG_IR     0x80u
+#define CS_TAG_AUTO   0x70u
 #define CS_TAG_MACRO  0x60u
 #define CS_TAG_DISP   0x50u
 #define CS_TAG_GLOBAL 0xFFu
@@ -257,7 +261,7 @@ static VcResult cs_macro_fire_set(VcCtx *c) {
     if (rc == CS_STATUS_BUSY) return VC_ERR_BUSY;   // revert running; status untouched
     if (rc != PIN_CONFIG_SUCCESS) {
         cs_report(rc, (uint8_t)(CS_TAG_MACRO | idx));
-        return VC_ERR_VALUE;
+        return rc == CS_STATUS_CONDITION_FALSE ? VC_ERR_STATE : VC_ERR_VALUE;
     }
     return VC_OK;
 }
@@ -265,6 +269,50 @@ static VcResult cs_macro_fire_set(VcCtx *c) {
 static VcResult cs_macro_cancel_set(VcCtx *c) {
     (void)c;
     control_surfaces_macro_cancel();
+    return VC_OK;
+}
+
+// ---- Automations ----
+
+static VcResult cs_auto_trigger_get(VcCtx *c) {
+    cs_auto_get_trigger((uint8_t)c->addr, (CsAutoTrigger *)(void *)c->out);
+    return VC_OK;
+}
+
+static VcResult cs_auto_trigger_set(VcCtx *c) {
+    uint8_t idx = (uint8_t)c->addr;
+    // Every stored step counts: a later header SET could extend the macro over a hidden one.
+    if (c->src != CTRL_SOURCE_USB && (c->in[0] & CS_AUTO_FLAG_ENABLED) &&
+        control_surfaces_macro_stores_usb_only(idx)) return VC_ERR_BLOCKED;
+    if (cs_set_auto_pending) {
+        cs_report(CS_STATUS_BUSY, (uint8_t)(CS_TAG_AUTO | idx));
+        return VC_ERR_BUSY;
+    }
+    memcpy((void *)&cs_set_auto_val, c->in, sizeof(CsAutoTrigger));
+    cs_set_auto_slot = idx;
+    cs_set_auto_usb = c->src == CTRL_SOURCE_USB;
+    cs_report(CS_STATUS_PENDING, (uint8_t)(CS_TAG_AUTO | idx));
+    __dmb();
+    cs_set_auto_pending = true;
+    return VC_OK;
+}
+
+static VcResult cs_auto_status_get(VcCtx *c) {
+    cs_auto_get_status((CsAutoStatusPacket *)(void *)c->out);
+    return VC_OK;
+}
+
+static VcResult cs_auto_arm_get(VcCtx *c) {
+    vc_out_u8(c, 0, cs_auto_armed() ? 1 : 0);
+    return VC_OK;
+}
+
+static VcResult cs_auto_arm_set(VcCtx *c) {
+    if (c->in[0] > CS_AUTO_ARM_RESET) return VC_ERR_VALUE;
+    if (control_surfaces_busy()) return VC_ERR_BUSY;
+    bool was = cs_auto_armed();
+    cs_auto_set_arm(c->in[0]);
+    if (was != cs_auto_armed()) control_surfaces_set_dirty(true);
     return VC_OK;
 }
 

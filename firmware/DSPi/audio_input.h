@@ -114,6 +114,13 @@ extern volatile uint8_t active_input_source;
 // in main.c beside the pipeline-settle logic that is its other consumer.
 bool pipeline_producer_is_streaming(void);
 
+// The same, but false as soon as a USB host stops: the flag behind the one above clears only
+// when the next packet arrives.
+bool pipeline_input_is_live(void);
+
+// True from a pipeline reset the device made until its input has streamed again for a moment.
+bool pipeline_input_restarting(void);
+
 // SPDIF RX pin (device-level setting, stored in PresetDirectory)
 extern uint8_t spdif_rx_pin;
 

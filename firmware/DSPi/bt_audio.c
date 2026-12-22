@@ -964,6 +964,7 @@ void bt_audio_le_config(bool on) {
 
 BtHost *bt_audio_le_host(void) { return s_bt && s_bt->host.le_conn ? &s_bt->host : NULL; }
 
+bool bt_audio_connected(void) { return s_bt && s_bt->host.connected; }
 bool bt_audio_streaming(void) { return s_bt && s_bt->host.av.state == BT_AV_STREAMING; }
 
 #ifdef DSPI_RADIO_BENCH

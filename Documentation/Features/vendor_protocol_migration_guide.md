@@ -1776,7 +1776,7 @@ These are the 1.1.7 values. The channel, output and pin output counts each dropp
 | Output latency options | 7 (IDs 1 to 7, default 5) | 7 |
 | Control Surfaces binding slots, IR sub-slots | 16, 16 | 16, 16 |
 | Macros, steps per macro, display pages, display models | 8, 8, 16, 9 | same |
-| `CS.CAPS` capability version, type count, noun count | 27, 11, 107 | same |
+| `CS.CAPS` capability version, type count, noun count | 28, 11, 111 | same |
 | Spectrum analyser version, bands, bass bands | 3, 37, 14 | same |
 | Signal generator version, signal types | 1, 15 | same |
 | `WireBulkParams` format version, length | 38, 5920 | 38, 5920 |

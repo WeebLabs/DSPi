@@ -84,6 +84,8 @@ static uint8_t spdif_loss_count = 0;
 static uint32_t servo_tick_last_us = 0;
 // Set by spdif_input_suspend(): the VCXO keeps its trim until the next start or stop.
 static bool     spdif_trim_held = false;
+static bool     spdif_restarting = false;   // spdif_input_restarting()
+static uint32_t spdif_restart_us = 0;
 static uint64_t servo_long_us[2];       // dual-anchor timestamps
 static uint32_t servo_long_blocks[2];   // dual-anchor decoded-block counts
 static bool     servo_long_valid = false;
@@ -432,12 +434,28 @@ void spdif_input_stop(void) {
     // Also parks a trim an earlier suspend held, so leaving S/PDIF always ends at nominal.
     if (active || spdif_trim_held) input_servo_reset();
     spdif_trim_held = false;
+    spdif_restarting = false;
 }
 
 void spdif_input_suspend(void) {
     if (spdif_state == SPDIF_INPUT_INACTIVE) return;
     spdif_input_halt();
     spdif_trim_held = true;
+    spdif_restart_us = time_us_32();
+    spdif_restarting = true;
+}
+
+// The settle time covers two of the longest gaps between DTS bursts (4096 frames).
+#define SPDIF_RESTART_SETTLE_US  200000u
+#define SPDIF_RESTART_LIMIT_US  3000000u
+
+bool spdif_input_restarting(void) {
+    if (!spdif_restarting) return false;
+    uint32_t now = time_us_32();
+    if (now - spdif_restart_us >= SPDIF_RESTART_LIMIT_US ||
+        (spdif_state == SPDIF_INPUT_LOCKED && now - lock_time_us >= SPDIF_RESTART_SETTLE_US))
+        spdif_restarting = false;
+    return spdif_restarting;
 }
 
 SpdifInputState spdif_input_get_state(void) {

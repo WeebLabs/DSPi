@@ -77,7 +77,7 @@ output is ever stopped.
 
 `flash_irq_blackout_begin()` / `flash_irq_blackout_end()` in
 `flash_storage.c` replace `save_and_disable_interrupts()` around both flash
-critical sections (`flash_write_sector()` and `preset_delete()`'s slot
+critical sections (`flash_program_staged()` and `preset_delete()`'s slot
 erase):
 
 - Thread context (the only production path; every runtime flash write is

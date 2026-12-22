@@ -37,6 +37,7 @@
 
 #include "control_surfaces.h"
 #include "control_surfaces_ir.h"
+#include "cs_automation.h"
 #include "control_surfaces_display.h"
 #include "config.h"
 #include "vc_pins.h"
@@ -132,6 +133,12 @@ uint8_t          cs_set_macro_step_slot = 0;
 uint8_t          cs_set_macro_step_idx = 0;
 CsMacroStep      cs_set_macro_step_val;
 
+// Deferred automation trigger SET handoff (caps v28)
+volatile bool    cs_set_auto_pending = false;
+uint8_t          cs_set_auto_slot = 0;
+bool             cs_set_auto_usb = false;
+CsAutoTrigger    cs_set_auto_val;
+
 // ---------------------------------------------------------------------------
 // Type capability table; the per-noun half lives in control_surfaces_nouns.c.
 // CS.CAPS and CS.NOUN_DESC serve these verbatim, so host UIs and the firmware can
@@ -139,7 +146,7 @@ CsMacroStep      cs_set_macro_step_val;
 // ---------------------------------------------------------------------------
 
 static const CsCapsHeader s_caps = {
-    .caps_version = 27,
+    .caps_version = 28,
     .max_bindings = CS_MAX_BINDINGS,
     .type_count   = CS_TYPE_COUNT,
     .noun_count   = CS_NOUN_COUNT,
@@ -335,6 +342,7 @@ static uint8_t   s_macro_run = 0xFF;             // running macro (0xFF idle)
 static uint8_t   s_macro_step = 0;
 static uint32_t  s_macro_delay = 0;              // ticks left before the step runs
 static bool      s_macro_fired = false;          // step dispatched, draining BUSY
+static bool      s_macro_auto = false;           // the run was started by an automation
 static CsOpState s_macro_op;                     // single-target step dispatches
 static CsMultiOp s_macro_mop;                    // multi-channel step dispatches
 // Snapshot of the step taken at fire time.  BUSY retries dispatch from this,
@@ -361,7 +369,7 @@ bool cs_unit_is_log(uint8_t unit) {
     return unit == CS_UNIT_HZ || unit == CS_UNIT_Q || unit == CS_UNIT_MS_LOG;
 }
 
-static float cs_decode(uint8_t unit, int16_t raw) {
+float cs_decode(uint8_t unit, int16_t raw) {
     return (unit == CS_UNIT_HZ || unit == CS_UNIT_MS_LOG || unit == CS_UNIT_KBPS)
          ? (float)raw : (float)raw * (1.0f / 256.0f);
 }
@@ -2149,9 +2157,14 @@ bool control_surfaces_macro_has_usb_only(uint8_t idx) {
     return false;
 }
 
-uint8_t control_surfaces_macro_fire(uint8_t idx) {
-    if (control_surfaces_busy()) return CS_STATUS_BUSY;
-    if (idx >= CS_MAX_MACROS) return CS_STATUS_INVALID_MACRO;
+bool control_surfaces_macro_stores_usb_only(uint8_t idx) {
+    if (idx >= CS_MAX_MACROS) return false;
+    for (uint8_t k = 0; k < CS_MAX_MACRO_STEPS; k++)
+        if (cs_noun_usb_only(s_macros.macros[idx].steps[k].noun)) return true;
+    return false;
+}
+
+static void cs_macro_start(uint8_t idx, bool automatic) {
     // Cancel-at-step-boundary: anything already dispatched stands, the old
     // macro's undelivered work is dropped with its op contexts.
     memset(&s_macro_op, 0, sizeof(s_macro_op));
@@ -2159,14 +2172,26 @@ uint8_t control_surfaces_macro_fire(uint8_t idx) {
     uint8_t n = s_macros.macros[idx].step_count;
     if (n == 0 || n > CS_MAX_MACRO_STEPS) {
         s_macro_run = 0xFF;              // empty macro: a successful no-op
-        return PIN_CONFIG_SUCCESS;
+        return;
     }
+    s_macro_auto = automatic;
     s_macro_run = idx;
     s_macro_step = 0;
     s_macro_delay = (uint32_t)s_macros.macros[idx].steps[0].pre_delay * 10u;
     s_macro_fired = false;
+}
+
+uint8_t control_surfaces_macro_fire(uint8_t idx) {
+    if (control_surfaces_busy()) return CS_STATUS_BUSY;
+    if (idx >= CS_MAX_MACROS) return CS_STATUS_INVALID_MACRO;
+    if (!cs_auto_manual_allowed(idx)) return CS_STATUS_CONDITION_FALSE;
+    cs_macro_start(idx, false);
     return PIN_CONFIG_SUCCESS;
 }
+
+void cs_macro_start_auto(uint8_t idx) { cs_macro_start(idx, true); }
+bool cs_macro_run_is_auto(void) { return s_macro_run != 0xFF && s_macro_auto; }
+bool cs_macro_dispatch_owed(void) { return s_macro_op.pending || s_macro_mop.pend_mask; }
 
 void control_surfaces_macro_cancel(void) {
     s_macro_run = 0xFF;
@@ -2188,7 +2213,7 @@ static void cs_macro_advance(uint8_t step) {
 
 // A whole-state replace queued behind the fade (preset load, factory reset,
 // bulk params) would overwrite anything a step dispatches before it lands.
-static bool cs_state_replace_pending(void) {
+bool cs_state_replace_pending(void) {
     return preset_load_pending || factory_reset_pending || bulk_params_pending;
 }
 
@@ -2235,6 +2260,7 @@ static void cs_tick_macro(void) {
         prev_key_valid = true;
     }
     s_macro_cur = *s;
+    if (s_macro_auto) cs_auto_note_own_change(s->noun, s->index);
     if (cs_binding_multi(&v)) cs_multi_press(&v, &s_macro_mop);
     else                        cs_button_press(&v, &s_macro_op);
     s_macro_fired = true;
@@ -2396,6 +2422,7 @@ static void cs_revalidate_aux_dependents(uint8_t slot) {
         s_ir_cmd_status[sub] = cs_validate_ir_cmd(c);
     }
     cs_macro_recount_status();
+    cs_auto_revalidate();
 }
 
 // Derived state of the whole binding set (any-active flag, button gesture
@@ -2592,6 +2619,7 @@ static bool cs_reload_unit(void) {
         // existed; a failed aux apply never triggers the dependents recount.
         cs_macro_recount_status();
         cs_bindings_changed();
+        cs_auto_load_stored();   // after the aux slots its terms may name
         break;
     default:
         return true;
@@ -2619,7 +2647,8 @@ static uint16_t *cs_reload_estimate(void) {
 static bool cs_requests_queued(void) {
     return cs_set_binding_pending || cs_set_name_pending || cs_set_ir_cmd_pending ||
            cs_set_macro_hdr_pending || cs_set_macro_step_pending ||
-           cs_set_disp_cfg_pending || cs_set_disp_page_pending || cs_save_pending ||
+           cs_set_disp_cfg_pending || cs_set_disp_page_pending ||
+           cs_set_auto_pending || cs_save_pending ||
            cs_revert_pending;
 }
 
@@ -2664,6 +2693,7 @@ void control_surfaces_init(void) {
     s_rl.phase = CS_RL_RESET;
     s_rl.slot = 0;
     while (!cs_reload_unit()) {}
+    cs_auto_boot();
 }
 
 void control_surfaces_revert_begin(void) {
@@ -2677,8 +2707,8 @@ bool control_surfaces_busy(void) { return bg_job_active(&s_revert_job); }
 
 void control_surfaces_tick(void) {
     // A macro fired by the host (CS.MACRO_FIRE) must run with zero
-    // bindings active, so the sequencer keeps the tick alive too.
-    if (!s_any_active && s_macro_run == 0xFF) return;
+    // bindings active, so the sequencer and automations keep the tick alive too.
+    if (!s_any_active && s_macro_run == 0xFF && !cs_auto_wants_tick()) return;
     uint64_t now = time_us_64();
     if (now - s_last_tick_us < CS_TICK_INTERVAL_US) return;
     s_last_tick_us = now;
@@ -2744,6 +2774,7 @@ void control_surfaces_tick(void) {
             s_macro_mop.mode = CS_MOP_IDLE;
         cs_tick_macro();
     }
+    cs_auto_tick(s_tick_ct, s_last_tick_us);
 
     // Multi-channel IR contexts: pump BUSY members, age sessions, free idle
     // entries back to the pool (an engaged momentary pins its entry).

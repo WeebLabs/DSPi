@@ -15,6 +15,7 @@
  */
 
 #include "control_surfaces.h"
+#include "cs_automation.h"
 #include "control_surfaces_display.h"
 #include "config.h"
 #include "vc_core.h"
@@ -23,6 +24,7 @@
 #include "flash_storage.h"
 #include "spdif_input.h"
 #include "lg_sound_sync.h"
+#include "iec61937.h"
 #include "siggen.h"
 #include "crossover.h"
 #include "audio_pipeline.h"
@@ -50,9 +52,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-// USB input sync state (usb_audio.c); true while the host stream is running.
-extern volatile bool sync_started;
 
 // PEQ filter types run 0..FILTER_HIGHSHELF1 contiguously (crossover types
 // start at FILTER_XOVER_FIRST = 32 and are not front-panel material).
@@ -362,6 +361,13 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_AIRPLAY_STREAM]  = { CS_KIND_TEXT, 0, 0, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_AIRPLAY_TEXT },
     [CS_NOUN_AIRPLAY_BITRATE] = { CS_KIND_CONTINUOUS, 0, CS_AIRPLAY_METER, 0, CS_AP_KBPS_MAX, CS_UNIT_KBPS,
                                   CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SPDIF_FORMAT]    = { CS_KIND_ENUM, IEC61937_FORMAT_OTHER + 1, CS_ENUM_RO, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_BT_CONNECTED]    = { CS_KIND_BOOL, 0, CS_BT_RO, 0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_PRESET_PREVIOUS] = { CS_KIND_BOOL, 0, CS_ACT_BIT(CS_ACT_TRIGGER), 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_AUTOMATION_ARM]  = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -656,7 +662,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             // peaks[] freezes at its last value when block delivery stops
             // (nothing clears it), so a dead source must read as silence or
             // an amp-trigger LED would latch on forever.
-            if (!pipeline_producer_is_streaming()) return -60.0f;
+            if (!pipeline_input_is_live()) return -60.0f;
             // Inputs occupy peaks[0..n); inactive channels read 0, so the
             // max over the active count is the live signal-presence level.
             uint16_t pk = 0;
@@ -678,7 +684,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
                 default:    return 255.0f;
             }
         case CS_NOUN_USB_STREAMING:
-            return (active_input_source == INPUT_SOURCE_USB && sync_started) ? 1.0f : 0.0f;
+            return (active_input_source == INPUT_SOURCE_USB && usb_audio_stream_active()) ? 1.0f : 0.0f;
 #if PICO_RP2350
         case CS_NOUN_ADAT_ACTIVE: {
             AdatStatus st;
@@ -730,6 +736,14 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         case CS_NOUN_OUTPUT_DELAY:      return matrix_mixer.outputs[target].delay_ms;
         case CS_NOUN_PRESET_RELOAD:     return 0.0f;
         case CS_NOUN_PRESET_SAVE:       return 0.0f;
+        case CS_NOUN_PRESET_PREVIOUS:   return 0.0f;
+        case CS_NOUN_AUTOMATION_ARM:    return cs_auto_armed() ? 1.0f : 0.0f;
+        case CS_NOUN_SPDIF_FORMAT: {
+            if (!input_source_is_spdif(active_input_source)) return 0.0f;
+            SpdifBitstreamStatus st;
+            spdif_input_get_bitstream_status(&st);
+            return (float)st.format;
+        }
         // The request, not the option in force: USB runs a stream-only
         // request as 2 ms, and reading that back would fight the step.
         case CS_NOUN_OUTPUT_LATENCY:    return (float)(output_latency_requested() - 1);
@@ -758,6 +772,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             return (gr > CS_LIMITER_GR_MAX_DB) ? CS_LIMITER_GR_MAX_DB : gr;
         }
 #ifdef DSPI_RADIO
+        case CS_NOUN_BT_CONNECTED:       return bt_audio_connected() ? 1.0f : 0.0f;
         case CS_NOUN_BT_PLAYING:         return bt_audio_np_state() == BT_AUDIO_NP_PLAYING ? 1.0f : 0.0f;
         case CS_NOUN_BT_PROGRESS: {       // percent, so the bar and IND_LEVEL need no span of their own
             uint32_t pos, len;
@@ -878,6 +893,12 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             // config in independent mode, CS bindings) keeps its own save path.
             id = VC_STORE_PRESET_SAVE;
             addr = preset_get_active();
+            len = 0;
+            break;
+        case CS_NOUN_PRESET_PREVIOUS:
+            addr = preset_get_previous();
+            if (addr == 0xFF) return true;   // no other preset has been active yet
+            id = VC_STORE_PRESET_LOAD;
             len = 0;
             break;
         case CS_NOUN_PRESET:
@@ -1003,6 +1024,7 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
                 case CS_NOUN_LEVELLER:           id = VC_DYN_LEVELLER_ENABLE;       break;
                 case CS_NOUN_INPUT_SOURCE:       id = VC_INPUT_SOURCE;              break;
                 case CS_NOUN_EQ_BYPASS:          id = VC_FILTER_EQ_BYPASS;          break;
+                case CS_NOUN_AUTOMATION_ARM:     id = VC_CS_AUTO_ARM;               break;
                 case CS_NOUN_LG_SYNC:            id = VC_INPUT_LG_SOUND_SYNC_ENABLE; break;
                 case CS_NOUN_CROSSFEED_PRESET:   id = VC_FX_CROSSFEED_PRESET;       break;
                 case CS_NOUN_CROSSFEED_ITD:      id = VC_FX_CROSSFEED_ITD;          break;

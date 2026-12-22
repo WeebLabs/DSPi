@@ -1,6 +1,6 @@
 // Grammar: Documentation/Features/vendor_command_overhaul_plan.md section 8.8.
 // Deferred SETs only stage the record; the result arrives through CS.STATUS.
-VC_PAGE(CS, 0x0A, 2, "Control Surfaces")
+VC_PAGE(CS, 0x0A, 3, "Control Surfaces")
 
 VC_CMD(0x10, CAPS, cs_caps_get, VC_NONE,
        NONE, 51, 0, 0, 0, 0, "Capability header and component type table")
@@ -42,6 +42,13 @@ VC_CMD(0x58, MACRO_FIRE, VC_NONE, cs_macro_fire_set,
        CS_MACRO, 0, 0, 0, VC_F_DEFERRED, 0, "Run a macro; an empty macro is a no-op")
 VC_CMD(0x59, MACRO_CANCEL, VC_NONE, cs_macro_cancel_set,
        NONE, 0, 0, 0, 0, 0, "Stop the running macro")
+
+VC_CMD(0x5A, AUTO_TRIGGER, cs_auto_trigger_get, cs_auto_trigger_set,
+       CS_MACRO, 54, 54, 54, VC_F_DEFERRED, 0, "Events and conditions that fire one macro, live preview; all zero clears")
+VC_CMD(0x5B, AUTO_STATUS, cs_auto_status_get, VC_NONE,
+       NONE, 24, 0, 0, 0, 0, "Automation limits, queue, breaker trips, validity and run counts")
+VC_CMD(0x5C, AUTO_ARM, cs_auto_arm_get, cs_auto_arm_set,
+       NONE, 1, 1, 1, 0, 0, "Arm switch: 0 off, 1 on, 2 on and clear breaker trips")
 
 VC_CMD(0x60, AUX_STATE, cs_aux_state_get, cs_aux_set,
        CS_SLOT, 1, 1, 1, 0, 0, "Aux output on or off")

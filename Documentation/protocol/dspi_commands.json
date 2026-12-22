@@ -231,7 +231,7 @@
        {"cmd": 73, "name": "SIGGEN_STOP", "id": 2377, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_STOP", "build": null, "doc": "Fade out, then stop"},
        {"cmd": 74, "name": "SIGGEN_STOP_NOW", "id": 2378, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_STOP_NOW", "build": null, "doc": "Stop at once, no fade"}
      ]},
-    {"page": 10, "mnemonic": "CS", "revision": 2, "doc": "Control Surfaces",
+    {"page": 10, "mnemonic": "CS", "revision": 3, "doc": "Control Surfaces",
      "commands": [
        {"cmd": 16, "name": "CAPS", "id": 2576, "get": true, "set": false, "addr": "NONE", "get_len": 51, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Capability header and component type table"},
        {"cmd": 17, "name": "NOUN_DESC", "id": 2577, "get": true, "set": false, "addr": "CS_NOUN", "get_len": 12, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Descriptor of one noun"},
@@ -251,6 +251,9 @@
        {"cmd": 84, "name": "MACRO_STEP", "id": 2644, "get": true, "set": true, "addr": "CS_MACRO_STEP", "get_len": 12, "set_min": 12, "set_max": 12, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "One macro step, address (step << 8) | macro"},
        {"cmd": 88, "name": "MACRO_FIRE", "id": 2648, "get": false, "set": true, "addr": "CS_MACRO", "get_len": null, "set_min": 0, "set_max": 0, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Run a macro; an empty macro is a no-op"},
        {"cmd": 89, "name": "MACRO_CANCEL", "id": 2649, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Stop the running macro"},
+       {"cmd": 90, "name": "AUTO_TRIGGER", "id": 2650, "get": true, "set": true, "addr": "CS_MACRO", "get_len": 54, "set_min": 54, "set_max": 54, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Events and conditions that fire one macro, live preview; all zero clears"},
+       {"cmd": 91, "name": "AUTO_STATUS", "id": 2651, "get": true, "set": false, "addr": "NONE", "get_len": 24, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Automation limits, queue, breaker trips, validity and run counts"},
+       {"cmd": 92, "name": "AUTO_ARM", "id": 2652, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Arm switch: 0 off, 1 on, 2 on and clear breaker trips"},
        {"cmd": 96, "name": "AUX_STATE", "id": 2656, "get": true, "set": true, "addr": "CS_SLOT", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Aux output on or off"},
        {"cmd": 97, "name": "AUX_LEVEL", "id": 2657, "get": true, "set": true, "addr": "CS_SLOT", "get_len": 2, "set_min": 2, "set_max": 2, "flags": [], "arg": "1", "build": null, "doc": "Aux PWM level, 8.8 percent, clamped to 100"},
        {"cmd": 98, "name": "AUX_ALL", "id": 2658, "get": true, "set": false, "addr": "NONE", "get_len": 48, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "16 state bytes then 16 levels; non-aux slots read zero"},
