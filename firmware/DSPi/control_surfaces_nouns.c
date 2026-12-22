@@ -31,6 +31,7 @@
 #include "subharm.h"
 #include "tube.h"
 #include "limiter.h"
+#include "channel_links.h"
 #include "upmix.h"
 #include "loudness.h"
 #include "output_latency.h"
@@ -1024,6 +1025,27 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
 // ---------------------------------------------------------------------------
 // Target validation
 // ---------------------------------------------------------------------------
+
+uint16_t cs_noun_link_mates(uint8_t noun, uint8_t target, uint8_t index, bool *keep) {
+    uint8_t setting, base = CH_OUT_1;
+    *keep = false;
+    switch (noun) {
+        case CS_NOUN_PREAMP:       setting = LINK_S_GAIN;  base = 0; break;
+        case CS_NOUN_OUTPUT_GAIN:  setting = LINK_S_GAIN;  break;
+        case CS_NOUN_OUTPUT_MUTE:  setting = LINK_S_MUTE;  break;
+        case CS_NOUN_OUTPUT_DELAY: setting = LINK_S_DELAY; break;
+        case CS_NOUN_FILTER_FREQ:
+        case CS_NOUN_FILTER_GAIN:
+        case CS_NOUN_FILTER_Q:
+        case CS_NOUN_FILTER_TYPE:
+        case CS_NOUN_FILTER_BYPASS:
+            setting = (index >= XOVER_BAND_BASE) ? LINK_S_XOVER : LINK_S_EQ;
+            base = 0;
+            break;
+        default: return (uint16_t)(1u << target);
+    }
+    return (uint16_t)(links_members((uint8_t)(base + target), setting, index, keep) >> base);
+}
 
 // One channel (+ band for DSP_BAND nouns) of the mask check below.
 uint8_t cs_noun_validate_target_ch(uint8_t noun, uint8_t ch, uint8_t index) {

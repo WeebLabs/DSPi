@@ -196,6 +196,8 @@ Plus the prefill to the ring target. The ANNOUNCE reply is sent only once the ke
 
 ## 9. Decisions for the user
 
+**Decision, 2026-12-22: AirPlay and VBAN in the default builds.** The owner: "all bt/wifi should be included in builds by default." `DSPI_AIRPLAY` defaults ON for RP2350 radio builds, which brings VBAN with it. RP2040 stays OFF, because neither input fits its memory. This replaces the shelving of 2026-12-15 below.
+
 **Decision, 2026-12-15: AirPlay shelved on boards without PSRAM.** The owner, after the iPhone run: "AirPlay isn't going to work. Get the RAM that we just spent back and keep AirPlay build flags off by default. We are going to restrict that to configurations with PSRAM." `DSPI_AIRPLAY` now defaults OFF. No shipping image carries AirPlay code or RAM; the code stays in the tree and builds with `-DDSPI_AIRPLAY=ON` for PSRAM work.
 
 Why. An iPhone's arrival gaps reach past any depth the SRAM can afford, the job's steps run long on real music, and the receiver costs 9.7 % of core 0 on a tone (Bluetooth SBC 3.1 %, AAC 4.44 %).

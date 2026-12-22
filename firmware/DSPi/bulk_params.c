@@ -73,7 +73,9 @@ _Static_assert(sizeof(WireAc3Params) == 8, "V37 AC-3 section must be 8 bytes");
 _Static_assert(offsetof(WireBulkParams, ac3) == 5912,
                "V37 AC-3 section must sit at wire offset 5912");
 _Static_assert(sizeof(WirePinConfig) == 16, "V38 pin section must be 16 bytes");
-_Static_assert(sizeof(WireBulkParams) == 5920, "V38 wire total must be 5920 bytes");
+_Static_assert(offsetof(WireBulkParams, links) == 5920 && sizeof(WireLinkParams) == 288,
+               "V39 link section must be 288 bytes at wire offset 5920");
+_Static_assert(sizeof(WireBulkParams) == 6208, "V39 wire total must be 6208 bytes");
 _Static_assert(NUM_OUTPUT_CHANNELS <= WIRE_MAX_OUTPUT_CHANNELS &&
                NUM_CHANNELS <= WIRE_MAX_CHANNELS &&
                NUM_INPUT_CHANNELS <= WIRE_MAX_INPUT_CHANNELS &&
@@ -391,6 +393,9 @@ void bulk_params_collect(WireBulkParams *out) {
     out->ac3.enabled_p1       = (uint8_t)(ac3_config.enabled + 1);
     out->ac3.drc_mode_p1      = (uint8_t)(ac3_config.drc_mode + 1);
     out->ac3.dialnorm_mode_p1 = (uint8_t)(ac3_config.dialnorm_mode + 1);
+
+    // Channel links (V39+).
+    memcpy(out->links.entries, channel_links, sizeof(out->links.entries));
 
     // Stereo upmixer (V25+).  RP2350 only; the whole section (including reserved)
     // stays zeroed on RP2040 from the memset above.
@@ -801,6 +806,9 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
         upmix_update_pending = true;
     }
 #endif
+
+    // Channel links (V39+).  The values above stand as sent, linked or not.
+    links_load(in->links.entries);
 
     // Close the bulk bracket — emits BULK_INVALIDATED(source=BULK_SET).
     notify_end_bulk();

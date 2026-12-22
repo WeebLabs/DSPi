@@ -43,6 +43,7 @@
 #include "flash_storage.h"
 #include "audio_input.h"
 #include "notify.h"
+#include "channel_links.h"
 #include "i2c_control.h"
 #include "usb_audio.h"
 #include "bg_job.h"
@@ -287,8 +288,10 @@ static void cs_ir_release_momentary(uint8_t sub);
 // log2 domain) and the momentary restore set (natural units).
 typedef struct {
     uint8_t  mode;          // CS_MOP_*
-    uint32_t member_mask;   // members resolved at op/session start
-    uint32_t pend_mask;     // members whose dispatch is still owed (BUSY)
+    bool     match;         // ABS: listed channels end up equal, link differences or not
+    uint16_t member_mask;   // channels the control lists
+    uint16_t send_mask;     // members dispatched: one per link, which carries the rest
+    uint16_t pend_mask;     // members whose dispatch is still owed (BUSY)
     uint16_t age;           // ticks since the last event (session expiry)
     float    delta;         // REL/ADJ accumulated offset (octaves for log units)
     float    abs_value;     // ABS/engage target; ADJ stores the capture mean
@@ -481,17 +484,57 @@ static bool cs_binding_multi(const CsBinding *b) {
     return cs_targets_multi(b->targets);
 }
 
+// The lowest listed member of each link, plus every unlinked member.  Dispatching only
+// these moves a link once, because the setters carry the linked channels along.
+static uint16_t cs_link_senders(const CsBinding *b) {
+    uint16_t left = b->targets, send = 0;
+    while (left) {
+        bool keep;
+        uint8_t ch = (uint8_t)__builtin_ctz(left);
+        send |= (uint16_t)(1u << ch);
+        left &= (uint16_t)~(cs_noun_link_mates(b->noun, ch, b->index, &keep) | (1u << ch));
+    }
+    return send;
+}
+
+// Match writes the listed channels of a link that keeps differences one by one.
+static uint16_t cs_match_senders(const CsBinding *b) {
+    uint16_t send = cs_link_senders(b);
+    for (uint32_t m = b->targets; m; m &= m - 1) {
+        bool keep;
+        uint8_t ch = (uint8_t)__builtin_ctz(m);
+        (void)cs_noun_link_mates(b->noun, ch, b->index, &keep);
+        if (keep) send |= (uint16_t)(1u << ch);
+    }
+    return send;
+}
+
 // Capture the session bases (log units in log2 domain so delta is octaves).
-static void cs_mop_capture(const CsBinding *b, CsMultiOp *mop, uint32_t members) {
+static void cs_mop_capture(const CsBinding *b, CsMultiOp *mop) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     bool logu = cs_unit_is_log(nd->unit);
-    mop->member_mask = members;
+    const uint32_t members = b->targets;
+    mop->member_mask = b->targets;
+    mop->send_mask = cs_link_senders(b);
+    mop->match = false;
     for (uint32_t m = members; m; m &= m - 1) {
         uint8_t ch = (uint8_t)__builtin_ctz(m);
         float v = cs_noun_get(b->noun, ch, b->index);
         if (logu) v = (v > 0.0f) ? log2f(v) : 0.0f;
         mop->base[ch] = v;
     }
+}
+
+// How far member ch sat from the average of the listed members of its link when the op
+// began, or 0 where the link holds them identical.
+static float cs_link_offset(const CsBinding *b, const CsMultiOp *mop, uint8_t ch) {
+    bool keep;
+    uint32_t m = cs_noun_link_mates(b->noun, ch, b->index, &keep) & mop->member_mask;
+    if (!keep || mop->match) return 0.0f;
+    float sum = 0.0f;
+    int n = 0;
+    for (; m; m &= m - 1, n++) sum += mop->base[(uint8_t)__builtin_ctz(m)];
+    return mop->base[ch] - sum / (float)n;
 }
 
 // Member target for the current op, clamped to the noun's range.
@@ -508,9 +551,24 @@ static float cs_mop_target(const CsBinding *b, const CsMultiOp *mop, uint8_t ch)
         }
         case CS_MOP_MOM_RESTORE:
             return mop->base[ch];
-        default:  // ABS / MOM_ENGAGE
-            return mop->abs_value;
+        default: {  // ABS / MOM_ENGAGE: a link that keeps differences moves its average
+            if (nd->kind != CS_KIND_CONTINUOUS) return mop->abs_value;
+            float off = cs_link_offset(b, mop, ch);
+            if (off == 0.0f) return mop->abs_value;
+            return cs_clampf(mop->abs_value + off, cs_decode(nd->unit, nd->min_q),
+                             cs_decode(nd->unit, nd->max_q));
+        }
     }
+}
+
+// Match writes every listed channel itself, so a link may only drag its unlisted channels,
+// and only behind its first listed one.
+static void cs_link_match_scope(const CsBinding *b, const CsMultiOp *mop, uint8_t ch) {
+    bool keep;
+    uint16_t base = (cs_noun_table[b->noun].target_kind == CS_TARGET_OUTPUT_CH) ? CH_OUT_1 : 0;
+    uint16_t listed = (uint16_t)(cs_noun_link_mates(b->noun, ch, b->index, &keep) & mop->member_mask);
+    bool first = (listed & (uint16_t)-listed) == (1u << ch);
+    if (keep) links_follow = first ? (uint16_t)~(mop->member_mask << base) : 0;
 }
 
 // Dispatch every pending member once; survivors retry next tick.  Only a
@@ -520,21 +578,37 @@ static float cs_mop_target(const CsBinding *b, const CsMultiOp *mop, uint8_t ch)
 static void cs_mop_pump(const CsBinding *b, CsMultiOp *mop) {
     for (uint32_t m = mop->pend_mask; m; m &= m - 1) {
         uint8_t ch = (uint8_t)__builtin_ctz(m);
+        if (mop->match) cs_link_match_scope(b, mop, ch);
         if (cs_noun_dispatch(b->noun, ch, b->index, cs_mop_target(b, mop, ch)))
-            mop->pend_mask &= ~(1u << ch);
+            mop->pend_mask &= (uint16_t)~(1u << ch);
+        links_follow = LINK_FOLLOW_ALL;
     }
     if (mop->pend_mask == 0 && mop->mode == CS_MOP_MOM_RESTORE)
         mop->mode = CS_MOP_IDLE;
 }
 
+// Once a limit has stopped every member, forget the rest of the turn, so turning back acts at
+// once.  Deferred nouns cannot tell: their live value still lags.
+static void cs_mop_drop_overtravel(const CsBinding *b, CsMultiOp *mop, int dir) {
+    const CsNounDesc *nd = &cs_noun_table[b->noun];
+    if ((nd->dflags & CS_NDF_DEFERRED) || cs_unit_is_log(nd->unit) || mop->pend_mask) return;
+    float best = -INFINITY;
+    for (uint32_t m = mop->send_mask; m; m &= m - 1) {
+        uint8_t ch = (uint8_t)__builtin_ctz(m);
+        float moved = (cs_noun_get(b->noun, ch, b->index) - mop->base[ch]) * (float)dir;
+        if (moved > best) best = moved;
+    }
+    if (mop->delta * (float)dir > best + 0.01f) mop->delta = best * (float)dir;
+}
+
 // One value to every member (SET / FOLLOW / anchor results / pot MATCH_ABS).
-static void cs_multi_abs(const CsBinding *b, CsMultiOp *mop, float value) {
-    const uint32_t members = b->targets;
+static void cs_multi_abs(const CsBinding *b, CsMultiOp *mop, float value, bool match) {
     cs_display_note_adjust(b->noun, b->targets, b->index);
+    cs_mop_capture(b, mop);
     mop->mode = CS_MOP_ABS;
-    mop->member_mask = members;
+    mop->match = match;
     mop->abs_value = value;
-    mop->pend_mask = members;
+    mop->pend_mask = match ? cs_match_senders(b) : mop->send_mask;
     mop->age = 0;
     cs_mop_pump(b, mop);
 }
@@ -545,18 +619,18 @@ static void cs_multi_abs(const CsBinding *b, CsMultiOp *mop, float value) {
 static void cs_multi_step(const CsBinding *b, CsMultiOp *mop, int dir, int steps) {
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     if (nd->kind == CS_KIND_CONTINUOUS) {
-        const uint32_t members = b->targets;
         cs_display_note_adjust(b->noun, b->targets, b->index);
         if (mop->mode != CS_MOP_REL || mop->age >= CS_MULTI_SESSION_TICKS ||
-            mop->member_mask != members) {
+            mop->member_mask != b->targets || mop->send_mask != cs_link_senders(b)) {
             mop->mode = CS_MOP_REL;
             mop->delta = 0.0f;
-            cs_mop_capture(b, mop, members);
+            cs_mop_capture(b, mop);
         }
         mop->delta += (float)(dir * steps) * cs_step_size(b, nd->unit);
         mop->age = 0;
-        mop->pend_mask = members;
+        mop->pend_mask = mop->send_mask;
         cs_mop_pump(b, mop);
+        cs_mop_drop_overtravel(b, mop, dir);
     } else {
         // Anchor rule: compute the step against the lowest member, then
         // drive every channel to the anchor's new value so a mixed set
@@ -573,19 +647,18 @@ static void cs_multi_step(const CsBinding *b, CsMultiOp *mop, int dir, int steps
             tmp.shadow = mop->abs_value;
         }
         int t = cs_enum_step(&av, &tmp, dir);
-        if (t >= 0) cs_multi_abs(b, mop, (float)t);
+        if (t >= 0) cs_multi_abs(b, mop, (float)t, false);
     }
 }
 
 // Momentary on several channels: capture per-member restores at the press, drive all
 // members to `value`, restore each member on release.
 static void cs_multi_momentary_engage(const CsBinding *b, CsMultiOp *mop) {
-    const uint32_t members = b->targets;
     cs_display_note_adjust(b->noun, b->targets, b->index);
-    cs_mop_capture(b, mop, members);
+    cs_mop_capture(b, mop);
     mop->mode = CS_MOP_MOM_ENGAGE;
     mop->abs_value = (float)b->value;
-    mop->pend_mask = members;
+    mop->pend_mask = mop->send_mask;
     mop->age = 0;
     cs_mop_pump(b, mop);
 }
@@ -593,7 +666,7 @@ static void cs_multi_momentary_engage(const CsBinding *b, CsMultiOp *mop) {
 static void cs_multi_momentary_release(const CsBinding *b, CsMultiOp *mop) {
     if (mop->mode != CS_MOP_MOM_ENGAGE) return;
     mop->mode = CS_MOP_MOM_RESTORE;
-    mop->pend_mask = mop->member_mask;
+    mop->pend_mask = mop->send_mask;
     cs_mop_pump(b, mop);
 }
 
@@ -611,13 +684,13 @@ static void cs_multi_press(const CsBinding *b, CsMultiOp *mop) {
             float anchor = (mop->mode == CS_MOP_ABS && mop->member_mask == members)
                          ? mop->abs_value
                          : cs_noun_get(b->noun, (uint8_t)__builtin_ctz(members), b->index);
-            cs_multi_abs(b, mop, anchor >= 0.5f ? 0.0f : 1.0f);
+            cs_multi_abs(b, mop, anchor >= 0.5f ? 0.0f : 1.0f, false);
             break;
         }
         case CS_ACT_SET: {
             float v = (nd->kind == CS_KIND_CONTINUOUS)
                     ? cs_decode(nd->unit, b->value) : (float)b->value;
-            cs_multi_abs(b, mop, v);
+            cs_multi_abs(b, mop, v, false);
             break;
         }
         default: break;   // TRIGGER nouns are untargeted
@@ -647,16 +720,16 @@ static uint8_t cs_multi_ind_cond(const CsBinding *b, bool above) {
 // (log units work in log2 domain so offsets are ratios).
 static void cs_multi_adjust(const CsBinding *b, CsMultiOp *mop, float value) {
     if (b->flags & CS_FLAG_MATCH_ABS) {
-        cs_multi_abs(b, mop, value);
+        cs_multi_abs(b, mop, value, true);
         return;
     }
     const CsNounDesc *nd = &cs_noun_table[b->noun];
     const uint32_t members = b->targets;
     cs_display_note_adjust(b->noun, b->targets, b->index);
     if (mop->mode != CS_MOP_ADJ || mop->age >= CS_MULTI_SESSION_TICKS ||
-        mop->member_mask != members) {
+        mop->member_mask != members || mop->send_mask != cs_link_senders(b)) {
         mop->mode = CS_MOP_ADJ;
-        cs_mop_capture(b, mop, members);
+        cs_mop_capture(b, mop);
         float sum = 0.0f;
         int n = 0;
         for (uint32_t m = members; m; m &= m - 1) {
@@ -669,7 +742,7 @@ static void cs_multi_adjust(const CsBinding *b, CsMultiOp *mop, float value) {
                                        : value;
     mop->delta = v - mop->abs_value;
     mop->age = 0;
-    mop->pend_mask = members;
+    mop->pend_mask = mop->send_mask;
     cs_mop_pump(b, mop);
 }
 
@@ -1085,7 +1158,7 @@ static void cs_tick_switch(uint8_t slot) {
     rt->sw_stable = rt->sw_candidate;
     // A switch is authoritative, including at claim/boot (matches the
     // pot's immediate-takeover semantics).
-    if (cs_binding_multi(b)) cs_multi_abs(b, &s_mop[slot], (float)rt->sw_stable);
+    if (cs_binding_multi(b)) cs_multi_abs(b, &s_mop[slot], (float)rt->sw_stable, false);
     else                       cs_queue_op(b, &rt->op, (float)rt->sw_stable);
 }
 

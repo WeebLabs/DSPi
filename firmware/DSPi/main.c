@@ -37,6 +37,7 @@
 #include "dac_hw_mute.h"
 #include "dsp_pipeline.h"
 #include "crossover.h"
+#include "channel_links.h"
 #include "flash_clkdiv.h"
 #include "flash_storage.h"
 #include "pico/audio_i2s_multi.h"
@@ -2426,6 +2427,91 @@ void core0_init() {
 #endif
 }
 
+// Store one band and publish its coefficients.  p.channel and p.band are already valid.
+static void eq_band_apply(EqParamPacket p, uint16_t qpx) {
+    bool is_xover = (p.band >= XOVER_BAND_BASE &&
+                     p.band < (XOVER_BAND_BASE + MAX_XOVER_BANDS));
+    uint8_t local = is_xover ? (uint8_t)(p.band - XOVER_BAND_BASE) : p.band;
+
+    if (is_xover) {
+        xover_recipes[p.channel][local] = p;
+        // Notification offset points into the WireCrossoverConfig
+        // section, NOT eq[].  Apps receiving PARAM_CHANGED can
+        // distinguish the section by offset; bulk readers see the
+        // same byte position they got from STORE.ALL_PARAMS.
+        WireBandParams wbp;
+        memset(&wbp, 0, sizeof(wbp));
+        wbp.type    = (uint8_t)p.type;
+        wbp.bypass  = (p.bypass == 1) ? 1 : 0;
+        wbp.freq    = p.freq;
+        wbp.q       = p.Q;
+        wbp.gain_db = p.gain_db;
+        uint16_t off = (uint16_t)(offsetof(WireBulkParams, crossovers)
+            + offsetof(WireCrossoverConfig, bands)
+            + ((uint16_t)p.channel * WIRE_MAX_XOVER_BANDS + local) * sizeof(WireBandParams));
+        notify_param_write(off, sizeof(WireBandParams), &wbp);
+    } else {
+        // Store the LT target Qp before filter_recipes so it is in
+        // place ahead of the dsp_compute_coefficients call below.
+        peq_qp_x512[p.channel][p.band] = qpx;
+        filter_recipes[p.channel][p.band] = p;
+        WireBandParams wbp;
+        memset(&wbp, 0, sizeof(wbp));
+        wbp.type    = (uint8_t)p.type;
+        wbp.bypass  = (p.bypass == 1) ? 1 : 0;
+        wbp.freq    = p.freq;
+        wbp.q       = p.Q;
+        wbp.gain_db = p.gain_db;
+        // LT bands carry Qp (Q*512, LE) in the otherwise-zero reserved
+        // bytes so notification readers can recover the 4th parameter.
+        if (p.type == FILTER_LINKWITZ_TRANSFORM) {
+            wbp.reserved[0] = (uint8_t)(qpx & 0xFF);
+            wbp.reserved[1] = (uint8_t)((qpx >> 8) & 0xFF);
+        }
+        uint16_t off = (uint16_t)(offsetof(WireBulkParams, eq)
+            + ((uint16_t)p.channel * WIRE_MAX_BANDS + p.band) * sizeof(WireBandParams));
+        notify_param_write(off, sizeof(WireBandParams), &wbp);
+    }
+
+    // If updating a Core 1 output's channel, wait for Core 1 to
+    // finish current work before modifying coefficients.  Applies
+    // equally to PEQ and crossover — both run on Core 1 for the
+    // same output range when EQ_WORKER mode is active.
+    bool is_core1_channel = (p.channel >= (CH_OUT_1 + CORE1_EQ_FIRST_OUTPUT) &&
+                             p.channel <= (CH_OUT_1 + CORE1_EQ_LAST_OUTPUT));
+    if (is_core1_channel && core1_mode == CORE1_MODE_EQ_WORKER) {
+        while (core1_eq_work.work_ready && !core1_eq_work.work_done) {
+            tight_loop_contents();
+        }
+        __dmb();
+    }
+
+    uint32_t flags = save_and_disable_interrupts();
+    if (is_xover) {
+        // Input channels have no cascade storage; upstream handlers
+        // reject them, and this guard keeps a stray one in bounds.
+        if (p.channel >= CH_OUT_1) {
+            uint8_t out = (uint8_t)(p.channel - CH_OUT_1);
+            xover_design_filter(&p, &xover_filters[out][local],
+                                (float)audio_state.freq);
+            xover_update_output_bypass(out);
+        }
+    } else {
+        dsp_compute_coefficients(&p, &filters[p.channel][p.band],
+                                (float)audio_state.freq);
+        // Recalculate channel bypass flag (PEQ side)
+        bool all_bypassed = true;
+        for (int b = 0; b < channel_band_counts[p.channel]; b++) {
+            if (!filters[p.channel][b].bypass) {
+                all_bypassed = false;
+                break;
+            }
+        }
+        channel_bypassed[p.channel] = all_bypassed;
+    }
+    restore_interrupts(flags);
+}
+
 // A main-loop delivery point (current_architecture.md "Delivery points").
 static void deliver_stream_input(void) {
     pipeline_service_producer(true);
@@ -3238,92 +3324,24 @@ int main(void) {
         //   0..channel_band_counts-1 → PEQ
         //   XOVER_BAND_BASE..XOVER_BAND_BASE+MAX_XOVER_BANDS-1 → crossover band (band - XOVER_BAND_BASE)
         // Anything else is invalid and would have been rejected upstream.
+        links_task();
         if (eq_update_pending) {
             EqParamPacket p = pending_packet;
             uint16_t qpx = pending_eq_qp_x512;
             eq_update_pending = false;
 
-            bool is_xover = (p.band >= XOVER_BAND_BASE &&
-                             p.band < (XOVER_BAND_BASE + MAX_XOVER_BANDS));
-            uint8_t local = is_xover ? (uint8_t)(p.band - XOVER_BAND_BASE) : p.band;
-
-            if (is_xover) {
-                xover_recipes[p.channel][local] = p;
-                // Notification offset points into the WireCrossoverConfig
-                // section, NOT eq[].  Apps receiving PARAM_CHANGED can
-                // distinguish the section by offset; bulk readers see the
-                // same byte position they got from STORE.ALL_PARAMS.
-                WireBandParams wbp;
-                memset(&wbp, 0, sizeof(wbp));
-                wbp.type    = (uint8_t)p.type;
-                wbp.bypass  = (p.bypass == 1) ? 1 : 0;
-                wbp.freq    = p.freq;
-                wbp.q       = p.Q;
-                wbp.gain_db = p.gain_db;
-                uint16_t off = (uint16_t)(offsetof(WireBulkParams, crossovers)
-                    + offsetof(WireCrossoverConfig, bands)
-                    + ((uint16_t)p.channel * WIRE_MAX_XOVER_BANDS + local) * sizeof(WireBandParams));
-                notify_param_write(off, sizeof(WireBandParams), &wbp);
-            } else {
-                // Store the LT target Qp before filter_recipes so it is in
-                // place ahead of the dsp_compute_coefficients call below.
-                peq_qp_x512[p.channel][p.band] = qpx;
-                filter_recipes[p.channel][p.band] = p;
-                WireBandParams wbp;
-                memset(&wbp, 0, sizeof(wbp));
-                wbp.type    = (uint8_t)p.type;
-                wbp.bypass  = (p.bypass == 1) ? 1 : 0;
-                wbp.freq    = p.freq;
-                wbp.q       = p.Q;
-                wbp.gain_db = p.gain_db;
-                // LT bands carry Qp (Q*512, LE) in the otherwise-zero reserved
-                // bytes so notification readers can recover the 4th parameter.
-                if (p.type == FILTER_LINKWITZ_TRANSFORM) {
-                    wbp.reserved[0] = (uint8_t)(qpx & 0xFF);
-                    wbp.reserved[1] = (uint8_t)((qpx >> 8) & 0xFF);
-                }
-                uint16_t off = (uint16_t)(offsetof(WireBulkParams, eq)
-                    + ((uint16_t)p.channel * WIRE_MAX_BANDS + p.band) * sizeof(WireBandParams));
-                notify_param_write(off, sizeof(WireBandParams), &wbp);
+            eq_band_apply(p, qpx);
+            // Linked channels take the same band.  Their hosts did not send it, hence the tag.
+            bool xover = p.band >= XOVER_BAND_BASE;
+            uint16_t mates = links_members(p.channel, xover ? LINK_S_XOVER : LINK_S_EQ, p.band, NULL);
+            mates &= (uint16_t)~(1u << p.channel);
+            notify_set_source(PARAM_SRC_INTERNAL);
+            for (uint8_t ch = 0; mates; ch++, mates >>= 1) {
+                if (!(mates & 1u) || (!xover && p.band >= channel_band_counts[ch])) continue;
+                p.channel = ch;
+                eq_band_apply(p, qpx);
             }
-
-            // If updating a Core 1 output's channel, wait for Core 1 to
-            // finish current work before modifying coefficients.  Applies
-            // equally to PEQ and crossover — both run on Core 1 for the
-            // same output range when EQ_WORKER mode is active.
-            bool is_core1_channel = (p.channel >= (CH_OUT_1 + CORE1_EQ_FIRST_OUTPUT) &&
-                                     p.channel <= (CH_OUT_1 + CORE1_EQ_LAST_OUTPUT));
-            if (is_core1_channel && core1_mode == CORE1_MODE_EQ_WORKER) {
-                while (core1_eq_work.work_ready && !core1_eq_work.work_done) {
-                    tight_loop_contents();
-                }
-                __dmb();
-            }
-
-            uint32_t flags = save_and_disable_interrupts();
-            if (is_xover) {
-                // Input channels have no cascade storage; upstream handlers
-                // reject them, and this guard keeps a stray one in bounds.
-                if (p.channel >= CH_OUT_1) {
-                    uint8_t out = (uint8_t)(p.channel - CH_OUT_1);
-                    xover_design_filter(&p, &xover_filters[out][local],
-                                        (float)audio_state.freq);
-                    xover_update_output_bypass(out);
-                }
-            } else {
-                dsp_compute_coefficients(&p, &filters[p.channel][p.band],
-                                        (float)audio_state.freq);
-                // Recalculate channel bypass flag (PEQ side)
-                bool all_bypassed = true;
-                for (int b = 0; b < channel_band_counts[p.channel]; b++) {
-                    if (!filters[p.channel][b].bypass) {
-                        all_bypassed = false;
-                        break;
-                    }
-                }
-                channel_bypassed[p.channel] = all_bypassed;
-            }
-            restore_interrupts(flags);
+            notify_set_source(PARAM_SRC_UNKNOWN);
         }
 
         LOOP_PROF(LP_COEFF_UPDATES);

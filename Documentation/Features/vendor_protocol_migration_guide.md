@@ -757,7 +757,7 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x9C | `GET_CHANNEL_NAME` | R | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | G | `old` | - | 32 |
 | 0x9D | `CS_SAVE` | W-as-R | any | action | `CS.SAVE` | `0x0A18` | S0 | `0` | none | 0 |
 | 0x9E | `CS_REVERT` | W-as-R | any | action | `CS.REVERT` | `0x0A19` | S0 | `0` | none | 0 |
-| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 5920 |
+| 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6208 |
 | 0xA1 | [`SET_ALL_PARAMS`](#set_all_params-0xa1) | W | any | custom | `STORE.ALL_PARAMS` S | `0x0240` | - | see recipe | [see recipe](#set_all_params-0xa1) | see recipe |
 | 0xA2 | `GET_ALL_PARAMS_CHUNK` | R | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | G | `old` | - | var |
 | 0xA3 | `SET_ALL_PARAMS_CHUNK` | W | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | S | `old` | unchanged | chunk |
@@ -1379,7 +1379,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `STORE.DIRECTORY` | 0x02 | 0x15 | none | 7 |  |  |
 | `STORE.STARTUP` | 0x02 | 0x16 | none | 2 |  |  |
 | `STORE.OUTPUT_CONFIG_MODE` | 0x02 | 0x20 | none | 1 |  |  |
-| `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 5920 |  | Bulk buffer, `min(wLength, 5920)` |
+| `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 6208 |  | Bulk buffer, `min(wLength, 6208)` |
 | `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | byte offset | var | USB only | min(wLength, 5920 - offset). wLength 0 is `VC_ERR_LENGTH` |
 | `INPUT.SOURCE` | 0x03 | 0x10 | none | 1 |  |  |
 | `INPUT.STATUS` | 0x03 | 0x11 | none | 12 |  |  |
@@ -1606,6 +1606,9 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.BT_AAC_CONFIG` | 0x0D | 0x59 | none | 4 | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |  |
 | `RADIO.BT_APTX_CONFIG` | 0x0D | 0x5A | none | 4 | `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` |  |
 | `RADIO.BT_APTX_STATUS` | 0x0D | 0x5B | none | 32 | `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` |  |
+| `LINK.ENTRY` | 0x0E | 0x10 | index | 24 |  |  |
+| `LINK.CHANNEL_GAIN` | 0x0E | 0x20 | channel | 4 |  |  |
+| `LINK.CHANNEL_DELAY` | 0x0E | 0x21 | output | 4 |  |  |
 | `DIAG.CLOCK_DIAG` | 0xF0 | 0x10 | none | var | `DSPI_CLOCK_DIAG` | `ClockDiagPacket`. 226 on RP2040, 248 on RP2350 |
 | `DIAG.LOOPBACK_STATS` | 0xF0 | 0x20 | none | 8 | `DSPI_LOOPBACK` |  |
 | `DIAG.LOOP_PROF_SECTION` | 0xF0 | 0x30 | index | 4 | `DSPI_LOOP_PROF` |  |
@@ -1894,7 +1897,7 @@ Both SETs are USB only, as in 1.1.6. Over UART or I2C they answer `VC_ERR_BLOCKE
 | `0x44`, `0x45` | None | Retired. Use `ROUTE.PREAMP` per input channel (6.7) |
 | `0xD6` | `ROUTE.MASTER_VOLUME_SAVE` | Zero-length SET, no status byte |
 
-A `ROUTE.CHANNEL_DELAY` write to an output channel does not change what `ROUTE.OUTPUT_DELAY` reads back for that output, while a `ROUTE.OUTPUT_DELAY` write updates both. This is unchanged from 1.1.6 (`SET_DELAY` and `SET_OUTPUT_DELAY`). Set output delays through `ROUTE.OUTPUT_DELAY`.
+On an output channel, `ROUTE.CHANNEL_DELAY` and `ROUTE.OUTPUT_DELAY` set the same delay and each reads back what the other wrote. In 1.1.6, `SET_DELAY` did not change what `GET_OUTPUT_DELAY` returned.
 
 ### 8.10 FILTER
 

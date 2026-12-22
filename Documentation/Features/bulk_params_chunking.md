@@ -18,10 +18,10 @@ commands are on the `STORE` page of the paged protocol (see `../commands.md`):
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
 |---|---|---|---|---|---|---|
-| `STORE.ALL_PARAMS` | 0x02 | 0x40 | GET, SET | none (0) | GET 5920, SET 5920 | Single shot. A SET must be the whole struct |
+| `STORE.ALL_PARAMS` | 0x02 | 0x40 | GET, SET | none (0) | GET 6208, SET 6208 | Single shot. A SET must be the whole struct |
 | `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | GET, SET | byte offset | GET var, SET var | `wLength` is the chunk size. USB, UDP and BLE (see "Wireless transports") |
 
-At wire V38 the struct is 5920 bytes (`WireBulkParams`, `bulk_params.h`). The single-shot `STORE.ALL_PARAMS`
+At wire V39 the struct is 6208 bytes (`WireBulkParams`, `bulk_params.h`). The single-shot `STORE.ALL_PARAMS`
 remains the right choice on macOS, Linux, and on the UART/I2C control
 transports (no size cap there). `STORE.ALL_PARAMS_CHUNK` is refused on UART
 and I2C with `VC_ERR_BLOCKED`. The wire payload is byte-identical to the
@@ -46,14 +46,14 @@ vendor interface 2 in the low byte).
    offset 0 makes the device snapshot the complete struct into an internal
    buffer under its bulk lock, so all chunks come from one coherent image.
 2. Repeat with `wValue = 2048`, then `4096`, until you have accumulated
-   the full struct. The final chunk returns short (5920 - 4096 = 1824 bytes
+   the full struct. The final chunk returns short (6208 - 4096 = 2112 bytes
    at wire V38); the device clamps `wLength` past the end for you.
    An offset at or past the end STALLs with `VC_ERR_ADDRESS`.
 3. Concatenate in offset order. Sanity-check `header.payload_length`
    against what you received, as with `STORE.ALL_PARAMS`.
 
 You may read `header` fields from the first chunk to learn the exact total
-instead of hardcoding 5920.
+instead of hardcoding 6208.
 
 ### Write (replaces one `STORE.ALL_PARAMS` SET)
 
@@ -91,7 +91,7 @@ instead of hardcoding 5920.
 ### pyusb sketch (tools/dspi_test)
 
 ```python
-TOTAL = 5920          # wire V38, or read header.payload_length from the first chunk
+TOTAL = 6208          # wire V39, or read header.payload_length from the first chunk
 CHUNK = 2048
 STORE_WINDEX = (0x02 << 8) | 2    # page STORE, vendor interface 2
 ALL_PARAMS_CHUNK = 0x41
@@ -131,7 +131,7 @@ with `VC_ERR_BLOCKED`. The request and reply carry the same offset and
 bytes as over USB, but the chunk size and the session rules are those of
 the transport.
 
-| Transport | Largest SET chunk | Largest GET chunk | Recommended | Chunks for 5920 B |
+| Transport | Largest SET chunk | Largest GET chunk | Recommended | Chunks for 6208 B |
 |---|---|---|---|---|
 | UDP | 512 B | 512 B | 512 B | 12 |
 | BLE | 256 B | 268 B | 256 B | 24 |

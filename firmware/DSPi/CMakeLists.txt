@@ -54,6 +54,9 @@ add_executable(DSPi
     clock_diag.c
     crossfeed.c
     crossfeed.h
+    channel_links.c
+    channel_links.h
+    channel_links_apply.c
     spatial.c
     spatial.h
     crossover.c
@@ -144,6 +147,7 @@ add_executable(DSPi
     vendor/vc_page_cs.c
     vendor/vc_page_xport.c
     vendor/vc_page_clock.c
+    vendor/vc_page_link.c
     vendor/vc_page_diag.c
     usb_descriptors.c
     usb_descriptors.h
@@ -199,9 +203,14 @@ endif()
 # pinned hashes; nothing blob-derived is in the repo. The CLM is the 1YN one ("Wi-Fi country").
 option(DSPI_RADIO "Build the radio image (RADIO page); runs on boards without a radio too" ON)
 option(DSPI_RADIO_BENCH "Add the radio bench commands (DIAG.RADIO_*); needs DSPI_RADIO" OFF)
-# DSPI_AIRPLAY: the AirPlay receiver in a radio image (needs DSPI_AIRPLAY_KEY). OFF: AirPlay is kept
-# for boards with PSRAM (airplay_plan.md section 9). Ignored without DSPI_RADIO.
-option(DSPI_AIRPLAY "Build the AirPlay receiver (RADIO.AIRPLAY_*); radio builds only, for PSRAM boards" OFF)
+# DSPI_AIRPLAY: the AirPlay receiver and the VBAN input (needs DSPI_AIRPLAY_KEY). Default ON for RP2350
+# radio builds; RP2040 has no memory for either input. Ignored without DSPI_RADIO.
+if (DSPI_RADIO AND NOT PICO_PLATFORM STREQUAL "rp2040")
+    set(DSPI_AIRPLAY_DEFAULT ON)
+else()
+    set(DSPI_AIRPLAY_DEFAULT OFF)
+endif()
+option(DSPI_AIRPLAY "Build the AirPlay receiver (RADIO.AIRPLAY_*) and the VBAN input; radio builds only" ${DSPI_AIRPLAY_DEFAULT})
 set(DSPI_RADIO_FW_DIR "$ENV{HOME}/.pico-sdk/sdk/2.2.0/lib/cyw43-driver/firmware" CACHE PATH
     "cyw43-driver firmware directory the radio blobs are extracted from")
 if (DSPI_RADIO_BENCH AND NOT DSPI_RADIO)

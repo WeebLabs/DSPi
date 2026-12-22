@@ -1,6 +1,6 @@
 # Channel links: plan
 
-*Status: proposal, 2026-12-21. Nothing here is built.*
+*Status: built 2026-12-22 in firmware and Console, not yet tested on hardware. The DSPi-Link step is still to do. "Today" describes the behaviour before this work.*
 
 ## Goal
 
@@ -29,7 +29,7 @@ A channel can be in several links, but each setting on it (each band, for EQ) be
 ### Rules
 
 1. **Making a link.** Identical settings that differ are reconciled first. Console asks which channel to keep, as it does today. Matching channels link with no prompt.
-2. **Limits.** Settings that move together stop when the first channel reaches its limit, so differences are never lost. The limits are those of the matching Control Surfaces function.
+2. **Limits.** Settings that move together stop when the first channel reaches its limit, so differences are never lost. The limits are -60 to +24 dB for trim, -60 to +12 dB for gain, and 0 to the board's longest delay.
 3. **One channel only.** Option-drag changes one channel's gain or delay and so sets a new difference. To make an EQ band independent, right-click it and choose **Unlink This Band**.
 4. **Unlinking.** Every channel keeps its current values.
 5. **Loading.** A preset or backup loads its stored values as they are. The device never rewrites them to satisfy a link. If identical settings disagree, Console marks the link **Doesn't match** and offers **Match**.
@@ -51,9 +51,8 @@ The "one level control" case works only if gain is off in the pair links, becaus
 ## In Console
 
 - **Channel page.** One link control above the graph on the left, replacing the **Filter Response** title and today's **Link 1/2** pill. It is a link icon, one word and a small chevron: **Linked** with a blue icon, or **Link** in grey. Text size and weight match the device picker at the other end of the row, with no outline and a fill only on hover or while open. It names no channels, because the sidebar shows the selected channel and highlights the linked ones. Hovering lists them. Clicking opens the link, or on an unlinked channel offers the stereo partner or a choice of channels.
-- **Overview and popped-out graph.** The overview has no selected channel, so the same spot shows **All Links** and opens the Links window. While the graph is popped out, the button that closes the pop-out stays at the far left with the link control beside it.
+- **Overview and popped-out graph.** The overview has no selected channel, so it keeps the **Filter Response** title. While the graph is popped out, the button that closes the pop-out stays at the far left with the link control beside it.
 - **Link popover.** Name, channel checklist (the one Control Surfaces uses), and a row per setting. Gain and delay have a **Keep differences** switch, and EQ has a band picker.
-- **Links window.** Every link in one list, with **Link All Stereo Pairs** and **Unlink All**.
 - **Sidebar.** No link icons, because the level meters need the space. Hovering or opening a channel highlights the ones linked with it.
 - **Graph.** Opening a linked channel shows the others' curves, dashed and dimmed, with no label on the graph.
 - **Limiter.** Its groups stay as they are, because they also share gain reduction and are saved with the output configuration. The popover shows a **Limiter** row that sets the existing group.
@@ -83,7 +82,7 @@ Channels that share the setting an action changes appear as one row in the chann
 - **Enforced on the device**, so Console, phones, DSPi Link, UART, I2C, knobs and remotes all behave the same.
 - **State.** 12 links of 24 bytes: channels (u16), settings (u8), keep-differences flags (u8), EQ band mask (u16), reserved (u16), name (16). 12 allows all 8 stereo pairs on RP2350 plus 4 wider links.
 - **Saved with the preset**, beside the values it governs. A device-level link could contradict the preset being loaded, for example one with different room EQ on each side, and the device would then have to overwrite the preset or hold a link that is not true. Appended to the slot (V46) and the bulk format (V39). A V44 RP2350 slot was 6,604 of 8,192 bytes, so it fits.
-- **RAM.** 288 bytes live, plus 288 in the notification shadow, on each board. Estimate, to be measured.
+- **RAM.** 288 bytes live, plus 288 in the notification shadow, on each board. Measured growth is 764 bytes on RP2040 and 760 on RP2350.
 - **Commands.** A new LINK page (0x0E): read or write one link, and set one member's gain or delay without moving the rest. Writes that claim a setting another link holds are refused.
 - **Where it hooks in.** EQ and crossover follow in the main-loop band apply, so one write updates every member without using the single pending slot again. Gain, mute, delay and trim follow in their handlers.
 - **Notifications.** Every changed member is notified under a firmware source tag, because hosts may ignore echoes of their own writes.
@@ -97,14 +96,14 @@ Channels that share the setting an action changes appear as one row in the chann
 
 ## Not in the first version
 
-Matrix routing and polarity, effect settings, mirrored left/right routing, and links between inputs and outputs.
+A list of every link (links are made and edited from the channel page), matrix routing and polarity, effect settings, mirrored left/right routing, and links between inputs and outputs.
 
 ## Order of work
 
 1. Firmware: link table, commands, follow logic, preset and bulk formats, host tests.
 2. Control Surfaces: single-move rule, **Set** on linked channels, and tests.
 3. Console: model, popover, link control, sidebar highlight, graph, upgrade step.
-4. Console: Links window, limiter row, linked rows in the Control Surfaces channel list, README.
+4. Console: limiter row, linked rows in the Control Surfaces channel list, README.
 5. DSPi-Link: command registry and permission table.
 
 Firmware and Console ship together.

@@ -17,7 +17,7 @@
 #endif
 #define VC_PAGE_LIST(X) \
     X(SYS) X(STORE) X(INPUT) X(OUTPUT) X(ROUTE) X(FILTER) X(DYN) \
-    X(FX) X(MEAS) X(CS) X(XPORT) X(CLOCK) VC_PAGE_LIST_RADIO(X) X(DIAG)
+    X(FX) X(MEAS) X(CS) X(XPORT) X(CLOCK) VC_PAGE_LIST_RADIO(X) X(LINK) X(DIAG)
 
 #define VC_IDS_CAT_(a, b) a##b
 #define VC_IDS_CAT(a, b) VC_IDS_CAT_(a, b)
@@ -72,6 +72,9 @@ enum {
 #include "pages/radio.def"
 #undef VC_MNEM
 #endif
+#define VC_MNEM LINK
+#include "pages/link.def"
+#undef VC_MNEM
 #define VC_MNEM DIAG
 #include "pages/diag.def"
 #undef VC_MNEM

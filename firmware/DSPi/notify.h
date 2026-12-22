@@ -168,6 +168,7 @@ void notify_rebaseline(void);
 // Scoped source tag.  A setter called inside a source bracket will attach
 // that tag to its notification.  The tag is a single global (see spec §4.4).
 void notify_set_source(ParamSource src);
+ParamSource notify_get_source(void);
 
 // Bulk-operation bracket.  While an outer bulk is active, per-field
 // notify_param_write calls only update the shadow — they do not push

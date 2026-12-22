@@ -13,6 +13,7 @@
 #include "bulk_params.h"
 #include "notify.h"
 #include "core1_worker.h"
+#include "channel_links.h"
 #include "hardware/sync.h"
 
 // ---- Matrix ----
@@ -82,13 +83,9 @@ static VcResult route_out_gain_get(VcCtx *c) {
 }
 
 static VcResult route_out_gain_set(VcCtx *c) {
-    uint8_t out = (uint8_t)c->addr;
     float db = vc_in_f32(c, 0);
     if (!isfinite(db)) return VC_ERR_VALUE;
-    matrix_mixer.outputs[out].gain_db = db;
-    matrix_mixer.outputs[out].gain_linear = powf(10.0f, db / 20.0f);
-    notify_param_write(route_out_wire_off(out, offsetof(WireOutputChannel, gain_db)),
-                       sizeof(float), &db);
+    links_set_gain((uint8_t)(CH_OUT_1 + c->addr), db);
     return VC_OK;
 }
 
@@ -98,10 +95,7 @@ static VcResult route_out_mute_get(VcCtx *c) {
 }
 
 static VcResult route_out_mute_set(VcCtx *c) {
-    uint8_t out = (uint8_t)c->addr;
-    uint8_t v = vc_in_u8(c, 0);
-    matrix_mixer.outputs[out].mute = v;
-    notify_param_write(route_out_wire_off(out, offsetof(WireOutputChannel, mute)), 1, &v);
+    links_set_mute((uint8_t)c->addr, vc_in_u8(c, 0));
     return VC_OK;
 }
 
@@ -111,19 +105,9 @@ static VcResult route_out_delay_get(VcCtx *c) {
 }
 
 static VcResult route_out_delay_set(VcCtx *c) {
-    uint8_t out = (uint8_t)c->addr;
     float ms = vc_in_f32(c, 0);
     if (!isfinite(ms)) return VC_ERR_VALUE;
-    if (ms < 0) ms = 0;
-    matrix_mixer.outputs[out].delay_ms = ms;
-    channel_delays_ms[CH_OUT_1 + out] = ms;
-    dsp_update_delay_samples((float)audio_state.freq);
-
-    notify_param_write(route_out_wire_off(out, offsetof(WireOutputChannel, delay_ms)),
-                       sizeof(float), &ms);
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, delays.delay_ms)
-                                  + (CH_OUT_1 + out) * sizeof(float)),
-                       sizeof(float), &ms);
+    links_set_delay((uint8_t)c->addr, ms);
     return VC_OK;
 }
 
@@ -144,6 +128,10 @@ static VcResult route_ch_delay_set(VcCtx *c) {
     uint8_t ch = (uint8_t)c->addr;
     float ms = vc_in_f32(c, 0);
     if (!isfinite(ms)) return VC_ERR_VALUE;
+    if (ch >= CH_OUT_1) {   // the same delay as ROUTE.OUTPUT_DELAY, which also saves it
+        links_set_delay((uint8_t)(ch - CH_OUT_1), ms);
+        return VC_OK;
+    }
     if (ms < 0) ms = 0;
     channel_delays_ms[ch] = ms;
     dsp_update_delay_samples((float)audio_state.freq);
@@ -178,7 +166,7 @@ static VcResult route_preamp_get(VcCtx *c) {
 static VcResult route_preamp_set(VcCtx *c) {
     float db = vc_in_f32(c, 0);
     if (!isfinite(db)) return VC_ERR_VALUE;
-    update_preamp((uint8_t)c->addr, db);
+    links_set_gain((uint8_t)c->addr, db);
     return VC_OK;
 }
 

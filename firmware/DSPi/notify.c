@@ -226,6 +226,10 @@ void notify_set_source(ParamSource src) {
     notify_current_source = (uint8_t)src;
 }
 
+ParamSource notify_get_source(void) {
+    return (ParamSource)notify_current_source;
+}
+
 void notify_begin_bulk(ParamSource src) {
     uint32_t flags = save_and_disable_interrupts();
     if (notify_bulk_depth == 0) {

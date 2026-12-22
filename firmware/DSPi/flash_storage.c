@@ -48,6 +48,7 @@
 #include "upmix.h"           // upmix_config + UPMIX_DEFAULT_* (RP2350 only)
 #include "tube.h"            // tube_config + TUBE_DEFAULT_*
 #include "spatial.h"         // spatial codec and defaults
+#include "channel_links.h"
 #include "limiter.h"         // limiter_config + limiter_config_defaults
 #include "ac3_config.h"      // ac3_config + defaults (slot V44, directory V27)
 #include "notify.h"
@@ -227,7 +228,11 @@
 //        V21..V44 slots are rebuilt from PresetSlot_v44 by slot_from_v44() on load.
 //        PWM output type (2) with a right pin and quality level per slot appended;
 //        older slots take the left pin's partner and High, and never load as PWM.
-#define SLOT_DATA_VERSION       45
+//   V46: Channel links appended (ChannelLink x MAX_CHANNEL_LINKS, 288 bytes).  Older slots
+//        get the IN1/IN2 link when those two inputs hold the same EQ and trim.
+#define SLOT_DATA_VERSION       46
+// Oldest version in the current layout; V21..V44 are rebuilt by slot_from_v44().
+#define SLOT_LAYOUT_VERSION     45
 
 // ============================================================================
 // ON-FLASH STRUCTURES
@@ -1786,6 +1791,10 @@ typedef struct __attribute__((packed, may_alias)) {
     // Gated on version >= 45 in io_config_from_slot().
     uint8_t  output_pins_r[NUM_PIN_OUTPUTS];
     uint8_t  output_pwm_levels[NUM_PIN_OUTPUTS];
+
+    // V46: channel links (see channel_links.h).  Gated on version >= 46 in
+    // apply_slot_to_live(); links_load() drops entries that do not hold together.
+    ChannelLink channel_links[MAX_CHANNEL_LINKS];
 } PresetSlot;
 
 // The whole slot must fit its 2-sector (8 KB) flash allocation.
@@ -4586,6 +4595,9 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
     // Channel names
     memcpy(slot->channel_names, channel_names, sizeof(slot->channel_names));
 
+    // Channel links (V46)
+    memcpy(slot->channel_links, channel_links, sizeof(slot->channel_links));
+
     // I2S configuration (V9)
     extern uint8_t output_types[];
     extern uint8_t i2s_bck_pin;
@@ -4703,6 +4715,17 @@ static void apply_master_volume_from_mode(const PresetSlot *slot_or_null,
 static inline uint8_t remap_filter_type_pre_v18(uint8_t old_type) {
     if (old_type >= 8 && old_type <= 39) return (uint8_t)(old_type + 24);
     return old_type;
+}
+
+// Live IN1 and IN2 hold the same EQ and trim, so linking them changes nothing.
+static bool stereo_inputs_match(void) {
+    if (global_preamp_db[0] != global_preamp_db[1]) return false;
+    for (int b = 0; b < channel_band_counts[0]; b++) {
+        const EqParamPacket *l = &filter_recipes[0][b], *r = &filter_recipes[1][b];
+        if (l->type != r->type || l->bypass != r->bypass || l->freq != r->freq || l->Q != r->Q ||
+            l->gain_db != r->gain_db || peq_qp_x512[0][b] != peq_qp_x512[1][b]) return false;
+    }
+    return true;
 }
 
 // Apply a validated PresetSlot to the live DSP state.
@@ -5090,6 +5113,10 @@ static void apply_slot_to_live(const PresetSlot *slot) {
         // V<16: no crossover data in the slot — apply defaults.
         xover_init_default_filters();
     }
+
+    // Channel links (V46).  The values above are never rewritten to satisfy a link.
+    if (slot->version >= 46) links_load(slot->channel_links);
+    else                     links_defaults(stereo_inputs_match());
 }
 
 // ============================================================================
@@ -5159,13 +5186,17 @@ static void apply_slot_to_live(const PresetSlot *slot) {
     (sizeof(PresetSlot_v44) - offsetof(PresetSlot_v44, filter_recipes))
 // V45 is the first current-layout version.
 #define SLOT_DATA_SIZE_V45 \
+    (offsetof(PresetSlot, channel_links) - offsetof(PresetSlot, filter_recipes))
+#define SLOT_DATA_SIZE_V46 \
     (sizeof(PresetSlot) - offsetof(PresetSlot, filter_recipes))
 
 // Stored byte range per accepted slot version; 0 rejects (older than V21, V40 of
 // the pre-merge ac3-dts-decode branch, unknown).  History: the SLOT_DATA_VERSION comment above.
 static size_t slot_data_size_for_version(uint16_t version) {
     switch (version) {
-        case SLOT_DATA_VERSION:   // 45
+        case SLOT_DATA_VERSION:   // 46
+            return SLOT_DATA_SIZE_V46;
+        case 45:
             return SLOT_DATA_SIZE_V45;
         case 44:
             return SLOT_DATA_SIZE_V44;
@@ -5263,7 +5294,7 @@ static void slot_from_v44(PresetSlot *d, const PresetSlot_v44 *s) {
     }
 }
 
-// Read and validate a preset slot from flash in the current layout.  V45 is the
+// Read and validate a preset slot from flash in the current layout.  V45 and V46 are the
 // flash copy itself; V21..V44 is rebuilt in the flash stage, valid while the
 // region is held and until the next flash write.  NULL with *err when unusable.
 static const PresetSlot *validate_slot(uint8_t slot, uint8_t *err) {
@@ -5277,7 +5308,7 @@ static const PresetSlot *validate_slot(uint8_t slot, uint8_t *err) {
 
     const uint8_t *data_start = (const uint8_t *)&s->filter_recipes;
     if (crc32(data_start, data_len) != s->crc32) return NULL;
-    if (s->version == SLOT_DATA_VERSION) return SLOT_ADDR(slot);
+    if (s->version >= SLOT_LAYOUT_VERSION) return SLOT_ADDR(slot);
 
     if (!transient_region_flash_holds()) {
         *err = PRESET_ERR_BUSY;   // stage owned by a bulk transfer; the caller retries
@@ -5326,7 +5357,7 @@ uint8_t preset_save(uint8_t slot) {
 bool preset_load_needs_stage(uint8_t slot) {
     if (slot >= PRESET_SLOTS) return false;
     dir_ensure();
-    return (dir_cache.slot_occupied & (1u << slot)) && SLOT_ADDR(slot)->version != SLOT_DATA_VERSION;
+    return (dir_cache.slot_occupied & (1u << slot)) && SLOT_ADDR(slot)->version < SLOT_LAYOUT_VERSION;
 }
 
 uint8_t preset_load(uint8_t slot) {
@@ -5346,7 +5377,7 @@ uint8_t preset_load(uint8_t slot) {
     // Without it nothing is touched or announced, so a retry starts clean.
     bool took_region = false;
     bool occupied = (dir_cache.slot_occupied & (1u << slot)) != 0;
-    if (occupied && SLOT_ADDR(slot)->version != SLOT_DATA_VERSION && !transient_region_flash_holds()) {
+    if (occupied && SLOT_ADDR(slot)->version < SLOT_LAYOUT_VERSION && !transient_region_flash_holds()) {
         took_region = transient_region_flash_acquire();
         if (!took_region) return PRESET_ERR_BUSY;
     }
@@ -5994,6 +6025,8 @@ static void apply_factory_defaults(void) {
     // preset-context callers invoke after this returns (WITH_PRESET → firmware
     // IO defaults; INDEPENDENT → device-global value preserved).  Mirrors how
     // master volume is left to apply_master_volume_from_mode().
+
+    links_defaults(true);   // IN1/IN2, whose EQ and trim were reset alike above
 
     // Reset channel names to factory defaults (USB input, all-SPDIF outputs).
     // The source switch to USB is queued below; pass NULL for output_types so

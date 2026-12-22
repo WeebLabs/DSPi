@@ -359,6 +359,11 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 button INC/DEC are rejected with `CS_STATUS_INVALID_VALUE`. So are the two
 multi-channel flags with fewer than two channels, and the unassigned bit `0x20`.
 
+**Channel links.** Channels linked for the setting a noun changes move as one,
+and once, however many of them the binding lists. On a link that keeps
+differences `SET` moves the members' average, and `CS_FLAG_MATCH_ABS` writes each
+listed channel by itself. See `channel_links_plan.md`.
+
 ### 2.3 `CsFlashConfig` (388 bytes)
 
 The device-global persisted blob. Not sent by any single command; it is what

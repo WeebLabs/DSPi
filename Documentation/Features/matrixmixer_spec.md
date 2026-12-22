@@ -49,7 +49,7 @@ USB Stereo Input (L/R)
     └────┬────┘
          ▼
     ┌─────────┐
-    │  Delay  │  (per-output, 0-170ms RP2350 / 0-85ms RP2040)
+    │  Delay  │  (per-output, 0-42ms RP2350 / 0-21ms RP2040)
     └────┬────┘
          ▼
     ┌─────────┐
@@ -186,10 +186,11 @@ Mute or unmute an output channel. Muted outputs are silenced but still consume C
 Set or read the delay for an output channel. Payload and reply are a float, delay in milliseconds. A NaN or infinite value is refused with `VC_ERR_VALUE`. A negative value is clamped to 0.
 
 **Delay Limits:**
-- RP2350: 0 to 170ms (8192 samples at 48kHz)
-- RP2040: 0 to 85ms (4096 samples at 48kHz)
+- RP2350: 0 to 42ms (2048 samples at 48kHz)
+- RP2040: 0 to 21ms (1024 samples at 48kHz)
+- At 96kHz the line holds half as many milliseconds. A longer value is stored and read back as sent, and the delay stops at the end of the line.
 
-An `OUTPUT_DELAY` write also updates the output's entry in `ROUTE.CHANNEL_DELAY`. A `ROUTE.CHANNEL_DELAY` write to an output channel does not change what `OUTPUT_DELAY` reads back, so set output delays through `OUTPUT_DELAY`.
+An `OUTPUT_DELAY` write also updates the output's entry in `ROUTE.CHANNEL_DELAY`. A `ROUTE.CHANNEL_DELAY` write to an output channel sets the same delay, so `OUTPUT_DELAY` reads it back.
 
 ---
 
@@ -307,7 +308,7 @@ R → Out8 (-6dB, phase_invert=1)
 | Gain (dB) | float | -60.0 to +12.0 | IEEE 754 single precision |
 | Frequency (Hz) | float | 20.0 to 20000.0 | |
 | Q factor | float | 0.1 to 10.0 | |
-| Delay (ms) | float | 0.0 to 170.0 | RP2040 max: 85.0 |
+| Delay (ms) | float | 0.0 to 42.0 | RP2040 max: 21.0 |
 
 ---
 
@@ -330,7 +331,7 @@ R → Out8 (-6dB, phase_invert=1)
 
 | Feature | RP2040 | RP2350 |
 |---------|--------|--------|
-| Max delay | 85ms | 170ms |
+| Max delay | 21ms | 42ms |
 | Output EQ bands | 2 per channel | 10 per channel |
 | DSP precision | 32-bit fixed-point | 32-bit float (64-bit accumulators) |
 | RAM for delays | 144KB (shared) | 295KB |

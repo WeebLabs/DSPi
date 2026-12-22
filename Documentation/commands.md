@@ -106,7 +106,7 @@ A STALL is an answer, not a fault. Retrying the same request gives the same answ
 - **GET replies** are at most 256 bytes (`SYS.PROTOCOL_INFO` bytes 10 and 11), except for the bulk commands. A fixed-length reply always has the length in the "GET bytes" column. A `var` reply has the length the command describes.
 - **Truncation.** The device sends at most `wLength` bytes. A shorter `wLength` gets a prefix of the same reply (for example 6 bytes of `SYS.PROTOCOL_INFO` return `44 53 50 69 01 00`). A longer `wLength` gets the whole reply and a short packet, which is how a host learns the length of a `var` reply. Ask for the length you know.
 - **Long data** is read in pieces addressed by a byte offset in `wValue`. `MEAS.RTA_BINS` returns at most 256 bytes per request, and `STORE.ALL_PARAMS_CHUNK` moves the bulk structure in pieces.
-- **Bulk commands** (`BULK` flag) use the 5920-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
+- **Bulk commands** (`BULK` flag) use the 6208-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
 
 ### 1.5 Result codes and `SYS.LAST_RESULT`
 
@@ -430,7 +430,7 @@ Pin moves are RAM only. They persist when they are saved with the IO configurati
 
 ## 5. Page map
 
-The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F` are free for future subsystems, `0x80` to `0xDF` and `0xF1` to `0xFF` are reserved, and `0xE0` to `0xEF` are kept for private use by forks and ports and are never allocated upstream.
+The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F` are free for future subsystems, `0x80` to `0xDF` and `0xF1` to `0xFF` are reserved, and `0xE0` to `0xEF` are kept for private use by forks and ports and are never allocated upstream.
 
 <!-- VC:BEGIN PAGES -->
 
@@ -449,6 +449,7 @@ The page map is generated from the firmware's page table. Pages `0x0E` to `0x7F`
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 4 | 35 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0x0E | `LINK` | 1 | 4 | Channel links and single-channel moves within a link |
 | 0xF0 | `DIAG` | 1 | 53 | Bench and diagnostic commands with no stability promise |
 
 <!-- VC:END PAGES -->
@@ -619,7 +620,7 @@ The preset store, the startup policy, IO configuration persistence, factory rese
 | 0x20 | `OUTPUT_CONFIG_MODE` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | IO config persistence: 0 independent, 1 with preset; other values store 0 |
 | 0x21 | `OUTPUT_CONFIG_SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the live IO config to the device-wide block |
 | 0x30 | `FACTORY_RESET` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written |
-| 0x40 | `ALL_PARAMS` | G, S | none | 5920 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V38; a SET must be the whole struct |
+| 0x40 | `ALL_PARAMS` | G, S | none | 6208 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V39; a SET must be the whole struct |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
 <!-- VC:END STORE -->
@@ -1023,7 +1024,7 @@ Addressed by output index.
 
 There is one delay per channel. `ROUTE.CHANNEL_DELAY` addresses it by channel index and `ROUTE.OUTPUT_DELAY` by output index. Only output channels are delayed. A value stored on an input channel reads back but has no effect. The delay line holds 1023 samples on RP2040 and 2047 on RP2350, about 21 ms and 42 ms at 48 kHz and half that at 96 kHz. Longer values are stored but capped when applied.
 
-`ROUTE.OUTPUT_DELAY` writes both the output's record and its channel delay. `ROUTE.CHANNEL_DELAY` on an output channel writes the channel delay only, so `ROUTE.OUTPUT_DELAY` then still reads the old value. Set output delays through `ROUTE.OUTPUT_DELAY`.
+On an output channel the two commands set the same delay, and each reads back what the other wrote.
 
 ### 10.4 Names
 
@@ -2091,6 +2092,38 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 
 ---
 
+## 17b. LINK (0x0E)
+
+A channel link makes two or more channels share chosen settings, so writing one channel writes them all. It covers inputs or outputs, never both. Up to 12 links are held, saved with the preset and carried in the `links` section of `WireBulkParams` (V39). Spec: `Features/channel_links_plan.md`.
+
+<!-- VC:BEGIN LINK -->
+
+| Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
+|---|---|---|---|---|---|---|---|
+| 0x10 | `ENTRY` | G, S | index | 24 | 24 |  | One link, wValue 0-11: u16 channels, u8 settings, u8 keep differences, u16 EQ bands, u16 zero, 16-byte name; no channels clears it, VC_ERR_STATE when another link holds a setting |
+| 0x11 | `MATCH` | S | index | - | 1 | DEFERRED | Copy the identical settings of link wValue from channel u8 to its other channels |
+| 0x20 | `CHANNEL_GAIN` | G, S | channel | 4 | 4 |  | Trim or gain of one channel, f32 dB, leaving its link behind; VC_ERR_STATE when the link holds gain identical |
+| 0x21 | `CHANNEL_DELAY` | G, S | output | 4 | 4 |  | Delay of one output, f32 ms, leaving its link behind; VC_ERR_STATE when the link holds delay identical |
+
+<!-- VC:END LINK -->
+
+`LINK.ENTRY` (24 bytes).
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u16 | Channels, bit n = channel n (inputs first). 0 is an empty entry |
+| 2 | u8 | Shared settings: bit 0 EQ, bit 1 crossover, bit 2 trim or gain, bit 3 mute, bit 4 delay. Inputs take bits 0 and 2 only |
+| 3 | u8 | Settings that move together and keep their differences, a subset of bits 2 and 4. The other shared settings are held identical |
+| 4 | u16 | Shared EQ bands, bit n = PEQ band n. Zero exactly when bit 0 of the settings is clear |
+| 6 | u16 | Zero |
+| 8 | char[16] | Name, NUL padded. Empty when the user gave none |
+
+Each setting on a channel, and each EQ band, belongs to one link at most. A SET that claims one another link holds is `VC_ERR_STATE`. Making a link changes no values, so a host that links channels whose identical settings differ follows with `LINK.MATCH`. While a match is still copying bands, another that copies bands is `VC_ERR_BUSY`. Removing a link leaves every channel as it is.
+
+`ROUTE.PREAMP`, `ROUTE.OUTPUT_GAIN`, `ROUTE.OUTPUT_MUTE`, `ROUTE.OUTPUT_DELAY`, `ROUTE.CHANNEL_DELAY`, `FILTER.BAND` and `FILTER.BAND_BYPASS` all follow links. When differences are kept, the whole link stops as soon as one channel reaches its limit: -60 to +24 dB of trim, -60 to +12 dB of output gain, and 0 to the board's longest delay. Every channel that changed is notified. Channels the host did not write, and a written value that a limit changed, carry source 6 (internal).
+
+---
+
 ## 18. DIAG (0xF0)
 
 Bench and diagnostic commands with no stability promise. Release firmware builds none of them, so the whole page is absent from `SYS.PAGE_LIST`. Each command exists only in the bench build whose option enables it.
@@ -2165,19 +2198,19 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 *Updated 2026-12-02.*
 
-`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 5920 bytes at wire format version 38, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
+`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6208 bytes at wire format version 39, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
 
 ### 19.1 `STORE.ALL_PARAMS`
 
-**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 5920)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
+**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6208)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
 
-**SET.** `wValue` 0, exactly 5920 bytes. The device checks the request in two steps.
+**SET.** `wValue` 0, exactly 6208 bytes. The device checks the request in two steps.
 
 | When | Check | Result |
 |---|---|---|
-| SETUP | Length is not 5920 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
+| SETUP | Length is not 6208 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is still pending | `VC_ERR_BUSY` (UART and I2C: status `0x04`) |
-| After the data | `format_version` is not 38, `payload_length` is not 5920, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
+| After the data | `format_version` is not 39, `payload_length` is not 6208, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
 Then the main loop applies the structure under a muted, synchronized restart of every output, and sends one `BULK_INVALIDATED` notification with source 2. The bulk SET does not check float values and stores them as sent.
 
@@ -2195,11 +2228,11 @@ WinUSB limits a control transfer to 4096 bytes, so USB hosts on Windows move the
 
 **Reading in chunks.** A GET at offset 0 takes the bulk buffer and snapshots the whole state. Later GETs read that snapshot at any offset. The session ends when a chunk that reaches the end of the structure completes, or when any other USB vendor request arrives.
 
-**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 5920, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
+**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6208, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
 
 | Refusal | Result |
 |---|---|
-| Offset at or past 5920 | `VC_ERR_ADDRESS` |
+| Offset at or past 6208 | `VC_ERR_ADDRESS` |
 | A SET chunk that runs past the end, or a zero-length chunk | `VC_ERR_LENGTH` |
 | A chunk with no open session, or a SET chunk at the wrong offset | `VC_ERR_STATE`. Restart at offset 0 (a SET refused for its offset keeps the session, so the right offset can be resent) |
 | The bulk buffer is held elsewhere when offset 0 arrives | `VC_ERR_BUSY` |
@@ -2241,6 +2274,7 @@ Offsets are bytes from the start of the structure. Arrays are sized for RP2350 o
 | 5764 | 116 | `upmix2` | Profile 0 in the `FX.UPMIX_CONFIG_EXT` layout (36 bytes), then profile 1 in the `FX.UPMIX_CONFIG` (44) and `FX.UPMIX_CONFIG_EXT` (36) layouts. Zero on RP2040 |
 | 5880 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6). Both platforms |
 | 5912 | 8 | `ac3` | u8 enabled_p1; u8 drc_mode_p1; u8 dialnorm_mode_p1, each the `INPUT.DECODE_CONFIG` value plus one; u8[5] reserved. Applied only when the SET applies pins (with-preset mode). Both platforms |
+| 5920 | 288 | `links` | 12 records of 24 bytes, each a `LINK.ENTRY` (section 17b). A record that fails the `LINK.ENTRY` checks, or claims a setting an earlier record holds, loads as empty. Both platforms |
 
 Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live value" on a SET.
 
@@ -2248,13 +2282,13 @@ Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live v
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `format_version` (38). A SET must match |
+| 0 | u8 | `format_version` (39). A SET must match |
 | 1 | u8 | `platform_id`: 0 RP2040, 1 RP2350. A SET must match the device |
 | 2 | u8 | `num_channels` (6 or 16). A SET must match |
 | 3 | u8 | `num_output_channels` (4 or 8). A SET must match |
 | 4 | u8 | `num_input_channels` (2 or 8). A SET must match |
 | 5 | u8 | `max_bands` (12) |
-| 6 | u16 | `payload_length` (5920). A SET must match |
+| 6 | u16 | `payload_length` (6208). A SET must match |
 | 8 | u16 | Firmware major (GET only) |
 | 10 | u16 | Firmware minor (GET only) |
 | 12 | u32 | Reserved, 0 |
@@ -2402,7 +2436,7 @@ Every setting that can be written can be read back with the same command, by rul
 | `STORE.FACTORY_RESET` | `STORE.ALL_PARAMS` on `BULK_INVALIDATED` |
 | `STORE.ALL_PARAMS` SET | `STORE.ALL_PARAMS` GET after the busy window |
 | `ROUTE.MASTER_VOLUME_SAVE` | `ROUTE.MASTER_VOLUME_SAVED` |
-| `ROUTE.CHANNEL_DELAY` on an output channel | `ROUTE.CHANNEL_DELAY` (`ROUTE.OUTPUT_DELAY` is not updated) |
+| `ROUTE.CHANNEL_DELAY` on an output channel | `ROUTE.CHANNEL_DELAY` or `ROUTE.OUTPUT_DELAY`, which hold the same value |
 | `INPUT.SOURCE` | `INPUT.SOURCE` after the switch, or `INPUT.STATUS` |
 | `INPUT.SPDIF_RX_ENABLE` | `INPUT.SPDIF_RX_ENABLE` or `INPUT.SPDIF_RX_CONFIG` |
 | `INPUT.ADAT_RX_CLOCK_MODE`, `CLOCK.I2S_CLOCK_MODE` | The same command, once the main loop has applied it |
@@ -2519,6 +2553,8 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | BUS_STATS | [`RADIO.BUS_STATS`](#17a-radio-0x0d) | `0x0D12` | `DSPI_RADIO` |
 | CAPS | [`CS.CAPS`](#15-cs-0x0a) | `0x0A10` |  |
 | CHANNEL_DELAY | [`ROUTE.CHANNEL_DELAY`](#10-route-0x05) | `0x0530` |  |
+| CHANNEL_DELAY | [`LINK.CHANNEL_DELAY`](#17b-link-0x0e) | `0x0E21` |  |
+| CHANNEL_GAIN | [`LINK.CHANNEL_GAIN`](#17b-link-0x0e) | `0x0E20` |  |
 | CHANNEL_NAME | [`ROUTE.CHANNEL_NAME`](#10-route-0x05) | `0x0531` |  |
 | CLIP_CLEAR | [`MEAS.CLIP_CLEAR`](#14-meas-0x09) | `0x0912` |  |
 | CLIP_FLAGS | [`MEAS.CLIP_FLAGS`](#14-meas-0x09) | `0x0911` |  |
@@ -2550,6 +2586,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | DTS_PROF_IRQ | [`DIAG.DTS_PROF_IRQ`](#18-diag-0xf0) | `0xF065` | `DSPI_AC3_BENCH` |
 | DTS_PROF_RESET | [`DIAG.DTS_PROF_RESET`](#18-diag-0xf0) | `0xF064` | `DSPI_AC3_BENCH` |
 | ENTER_BOOTLOADER | [`SYS.ENTER_BOOTLOADER`](#6-sys-0x01) | `0x0130` |  |
+| ENTRY | [`LINK.ENTRY`](#17b-link-0x0e) | `0x0E10` |  |
 | EQ_BYPASS | [`FILTER.EQ_BYPASS`](#11-filter-0x06) | `0x0612` |  |
 | EQ_PROF | [`DIAG.EQ_PROF`](#18-diag-0xf0) | `0xF040` | `DSPI_EQ_PROF` |
 | EQ_PROF_RESET_MIN | [`DIAG.EQ_PROF_RESET_MIN`](#18-diag-0xf0) | `0xF041` | `DSPI_EQ_PROF` |
@@ -2613,6 +2650,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | MASTER_VOLUME_MODE | [`ROUTE.MASTER_VOLUME_MODE`](#10-route-0x05) | `0x0551` |  |
 | MASTER_VOLUME_SAVE | [`ROUTE.MASTER_VOLUME_SAVE`](#10-route-0x05) | `0x0552` |  |
 | MASTER_VOLUME_SAVED | [`ROUTE.MASTER_VOLUME_SAVED`](#10-route-0x05) | `0x0553` |  |
+| MATCH | [`LINK.MATCH`](#17b-link-0x0e) | `0x0E11` |  |
 | MATRIX_ROUTE | [`ROUTE.MATRIX_ROUTE`](#10-route-0x05) | `0x0510` |  |
 | MCK_ENABLE | [`CLOCK.MCK_ENABLE`](#17-clock-0x0c) | `0x0C20` |  |
 | MCK_MULTIPLIER | [`CLOCK.MCK_MULTIPLIER`](#17-clock-0x0c) | `0x0C22` |  |

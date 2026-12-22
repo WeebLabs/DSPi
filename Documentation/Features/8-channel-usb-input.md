@@ -285,7 +285,7 @@ input or output STALLs with `VC_ERR_ADDRESS`, and a NaN or infinite gain with `V
 | `ROUTE.OUTPUT_ENABLE` | 0x05 | 0x20 | GET, SET | output | GET 1, SET 1 | `u8` 0/1 |
 | `ROUTE.OUTPUT_GAIN` | 0x05 | 0x21 | GET, SET | output | GET 4, SET 4 | `float` dB (-60..+12) |
 | `ROUTE.OUTPUT_MUTE` | 0x05 | 0x22 | GET, SET | output | GET 1, SET 1 | `u8` 0/1 |
-| `ROUTE.OUTPUT_DELAY` | 0x05 | 0x23 | GET, SET | output | GET 4, SET 4 | `float` ms (0..170 RP2350) |
+| `ROUTE.OUTPUT_DELAY` | 0x05 | 0x23 | GET, SET | output | GET 4, SET 4 | `float` ms (0..42 RP2350) |
 
 ### Per-input AND per-output EQ (same command; channel = the EQ index)
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
@@ -593,7 +593,7 @@ Compatibility is **intentionally broken at V16/V21** — there is no forward/bac
 | EQ / channel index | u8 | 0-16 (RP2350): inputs 0-7, outputs `output + 8` |
 | EQ band | u8 | 0-9 |
 | gain (dB) | float | -60.0 .. +12.0 (EQ band gain -24..+24) |
-| delay (ms) | float | 0 .. 170 (RP2350) |
+| delay (ms) | float | 0 .. 42 (RP2350) |
 | crosspoint | 8 B | enabled, phase_invert, reserved[2], gain_db |
 | clip_flags | u32 | one bit per channel |
 

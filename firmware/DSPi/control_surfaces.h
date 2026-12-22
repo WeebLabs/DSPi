@@ -979,6 +979,10 @@ bool cs_unit_is_log(uint8_t unit);
 // with no usable span (non-continuous, or min >= max).
 bool cs_noun_span(uint8_t noun, float *lo, float *hi);
 
+// Targets of `noun` that a channel link moves with `target`, itself included.  *keep: the link
+// keeps their differences.  Just `target` when unlinked or when no link covers the noun.
+uint16_t cs_noun_link_mates(uint8_t noun, uint8_t target, uint8_t index, bool *keep);
+
 // Running macro index (255 = idle); the CS_NOUN_MACRO live read.
 uint8_t cs_macro_running_index(void);
 

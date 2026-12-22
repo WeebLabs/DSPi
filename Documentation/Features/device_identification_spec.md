@@ -90,7 +90,7 @@ See `firmware_versioning_spec.md` for the versioning policy, the nibble cap, and
 | Output channels | 9 | 9 |
 | EQ precision | Fixed-point (32-bit) | Float + DCP double |
 | Core 1 EQ worker | No | Yes |
-| Max delay | 85ms (4096 samples) | 170ms (8192 samples) |
+| Max delay | 21ms (1024 samples at 48kHz) | 42ms (2048 samples at 48kHz) |
 
 ### Example
 
@@ -161,10 +161,10 @@ for each usb_device with VID/PID matching DSPi:
 // Adapt UI/behavior based on platform capabilities
 if (platform == PLATFORM_RP2350) {
     enable_eq_worker_status()     // Core 1 EQ worker available
-    set_max_delay_slider(170.0)   // 170ms max
+    set_max_delay_slider(42.0)    // 42ms max
 } else {
     disable_eq_worker_status()
-    set_max_delay_slider(85.0)    // 85ms max
+    set_max_delay_slider(21.0)    // 21ms max
 }
 ```
 

@@ -1,0 +1,11 @@
+VC_PAGE(LINK, 0x0E, 1, "Channel links and single-channel moves within a link")
+
+VC_CMD(0x10, ENTRY, link_entry_get, link_entry_set,
+       INDEX, 24, 24, 24, 0, 0, "One link, wValue 0-11: u16 channels, u8 settings, u8 keep differences, u16 EQ bands, u16 zero, 16-byte name; no channels clears it, VC_ERR_STATE when another link holds a setting")
+VC_CMD(0x11, MATCH, VC_NONE, link_match_set,
+       INDEX, 0, 1, 1, VC_F_DEFERRED, 0, "Copy the identical settings of link wValue from channel u8 to its other channels")
+
+VC_CMD(0x20, CHANNEL_GAIN, link_gain_get, link_gain_set,
+       CHANNEL, 4, 4, 4, 0, 0, "Trim or gain of one channel, f32 dB, leaving its link behind; VC_ERR_STATE when the link holds gain identical")
+VC_CMD(0x21, CHANNEL_DELAY, link_delay_get, link_delay_set,
+       OUTPUT, 4, 4, 4, 0, 0, "Delay of one output, f32 ms, leaving its link behind; VC_ERR_STATE when the link holds delay identical")
