@@ -5414,7 +5414,7 @@ The undo has three limits.
 
 **Startup.** `preset_boot_load()` applies the device settings and the device's wiring first, then the sound of the startup preset. The master volume starts at the last used value or at a fixed one, as `ROUTE.STARTUP_VOLUME` says. The user volume and input start as last used. An input or volume stored in the startup preset is not applied at boot, because a person may have changed it since. An automation that loads a preset does not change which preset counts as last used.
 
-**Reporting.** `STORE.SAVE_STATE` returns the flags, the last result, the seconds left, the save count and the pending records. `NOTIFY_EVT_SAVE_STATE` (0x18) follows every change of the flags. `SAVE_F_LIST_REBUILT` says that the preset list was missing at boot and was rebuilt from the areas. `SAVE_F_PRESET_WIRING` says that the live wiring is a preset's own.
+**Reporting.** `STORE.SAVE_STATE` returns the flags, the last result, the seconds left, the save count and the pending records. When the device is already silent, the seconds left are those of the 1 s wait after the last change, in both modes and for every record. `NOTIFY_EVT_SAVE_STATE` (0x18) follows every change of the flags. `SAVE_F_LIST_REBUILT` says that the preset list was missing at boot and was rebuilt from the areas. `SAVE_F_PRESET_WIRING` says that the live wiring is a preset's own.
 
 Rules and reasons are in `Documentation/Features/persistence_redesign_spec.md`, sections 3.5 and 4.
 

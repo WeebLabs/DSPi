@@ -152,7 +152,10 @@ static void test_timing(void) {
     CHECK(near(run(5000), 2000), "for 2 s of silence");
     CHECK(!(flags() & (SAVE_F_VALUE_PENDING | SAVE_F_DEVICE_PENDING)), "all stored");
     set_volume(PARAM_SRC_HOST_SET, -8);
+    CHECK(seconds() == 1, "the count knows of the silence");
     CHECK(near(run(5000), 1000), "in silence a second after the change");
+    set_board("S");
+    CHECK(seconds() == 1 && near(run(5000), 1000), "a device setting too, whatever the chosen time");
     g_audible = true;
     run(100);
     set_volume(PARAM_SRC_HOST_SET, -7);

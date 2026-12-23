@@ -325,7 +325,7 @@ The origin follows from the transport. `CTRL_SOURCE_GPIO` alone cannot separate 
 
 All of them are built.
 
-`SAVE_STATE` holds u16 flags, u8 last result (0 or a preset error code), u8 seconds until the save (0xFF when it waits for silence), u32 saves since boot, u32 pending records (one bit per record number) and 4 reserved bytes. The layout is `SaveState` in `save_policy.h`.
+`SAVE_STATE` holds u16 flags, u8 last result (0 or a preset error code), u8 seconds until the save (0xFF when it waits for silence, and at most 1 when the device is already silent), u32 saves since boot, u32 pending records (one bit per record number) and 4 reserved bytes. The layout is `SaveState` in `save_policy.h`.
 
 | Flag | Meaning |
 |---|---|

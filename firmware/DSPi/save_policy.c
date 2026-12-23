@@ -179,10 +179,13 @@ static uint16_t flags_now(void) {
         (wiring_is_own() ? SAVE_F_PRESET_WIRING : 0));
 }
 
+// Silence that is already there shortens the wait, also for records that wait for it.
 static uint8_t seconds_left(void) {
     if (!s.pending) return 0;
-    if (s.hold || s.tried || !(s.pending & ~patient())) return 0xFF;
+    if (s.hold || s.tried) return 0xFF;
     uint32_t wait = device_settings.timing.seconds * 1000u;
+    if (s.quiet_ms >= QUIET_MS) wait = SETTLED_MS;
+    else if (!(s.pending & ~patient())) return 0xFF;
     return s.since_change_ms >= wait ? 0 : (uint8_t)((wait - s.since_change_ms + 999u) / 1000u);
 }
 
