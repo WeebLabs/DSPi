@@ -38,7 +38,7 @@ void dspi_flash_apply_clkdiv(void) { dspi_set_clkdiv(); }
 //      mode, with our CLKDIV=6 overlaid on the preserved TIMING.
 // Caller is responsible for the interrupt blackout + Core 1 parked, same
 // contract as the SDK's flash_range_erase/program.  Note the blackout is
-// deliberately NOT total: flash_irq_blackout_begin() (flash_storage.c) masks
+// deliberately NOT total: flash_irq_blackout_begin() (flash_write.c) masks
 // at the NVIC and leaves the output-ring stall alarm enabled so framed silence
 // stays stamped ahead of every slot reader through the window.  That handler
 // and everything it calls are RAM-resident and touch no flash (enforced by

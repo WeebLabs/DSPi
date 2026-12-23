@@ -9,7 +9,7 @@
 #include "config.h"
 #include "usb_audio.h"
 #include "dsp_pipeline.h"
-#include "flash_storage.h"
+#include "settings_records.h"
 #include "bulk_params.h"
 #include "notify.h"
 #include "core1_worker.h"
@@ -188,14 +188,11 @@ static VcResult route_master_vol_set(VcCtx *c) {
 }
 
 static VcResult route_master_mode_get(VcCtx *c) {
-    uint16_t occupied;
-    uint8_t startup, def_slot, last_active, inc_pins, mv_mode;
-    preset_get_directory(&occupied, &startup, &def_slot, &last_active, &inc_pins, &mv_mode);
-    vc_out_u8(c, 0, mv_mode);
+    vc_out_u8(c, 0, device_settings.index.master_volume_mode);
     return VC_OK;
 }
 
-// The directory flash write runs on the main loop.
+// The flash write runs on the main loop.
 static VcResult route_master_mode_set(VcCtx *c) {
     uint8_t m = vc_in_u8(c, 0);
     if (m > MASTER_VOLUME_MODE_WITH_PRESET) m = MASTER_VOLUME_MODE_INDEPENDENT;
@@ -213,7 +210,9 @@ static VcResult route_master_save_set(VcCtx *c) {
 }
 
 static VcResult route_master_saved_get(VcCtx *c) {
-    vc_out_f32(c, 0, preset_get_saved_master_volume());
+    float db;
+    settings_get(REC_MASTER_VOLUME, &db);
+    vc_out_f32(c, 0, db);
     return VC_OK;
 }
 

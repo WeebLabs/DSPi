@@ -40,6 +40,7 @@
 #include "channel_links.h"
 #include "flash_clkdiv.h"
 #include "flash_storage.h"
+#include "settings_records.h"
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_pwm_multi.h"
 #include "pwm_slot_check.h"
@@ -1619,7 +1620,7 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
     // the time their body runs prepare, the hold has elapsed and this is
     // skipped — USB-path mute durations are unchanged.  The flash brackets
     // are covered separately: their settle loop waits the hold out before
-    // the blackout when the source is streaming, and flash_program_staged()'s
+    // the blackout when the source is streaming, and flash_write_end()'s
     // trailing re-arm (flash_mute_hold_samples) applies this same floor for
     // the non-streaming case, where the hold is still pending at completion.
     if (!dac_hw_mute_hold_elapsed()) {
@@ -2015,10 +2016,10 @@ static void enable_outputs_in_sync(void) {
 // Settle must exceed envelope ramp (~8ms) + consumer pipeline drain (~16ms @ 48kHz).
 // Premute must exceed settle + flash write (~45ms) + margin so the mute counter
 // never expires before the pipeline is reset.  A configured DAC hardware-mute
-// hold above ~75 ms burns through this while the settle loop services the
-// input, but flash_program_staged()'s trailing re-arm restores preset_loading
-// after every write (with the pending-hold floor from flash_mute_hold_samples),
-// so the completion path always sees the flag set regardless of hold length.
+// hold above ~75 ms would burn through this in the settle loop, so
+// prepare_pipeline_reset() floors the counter to outlast the hold. That alone
+// must carry preset_loading to the completion path: a save that finds nothing
+// changed writes no flash, so flash_write_end() does not re-arm it.
 #define FLASH_WRITE_PREMUTE_MS       120u
 #define FLASH_WRITE_FADE_SETTLE_US   30000u
 
@@ -2276,9 +2277,12 @@ void core0_init() {
     if (wireless_present()) wireless_boot_config();
 #endif
     preset_boot_load();
-    status_led_boot(preset_get_status_led_mode());
     if (boot_flash) transient_region_flash_release();
-    output_latency_request(preset_get_output_latency());
+    uint8_t led_mode, latency_id;
+    settings_get(REC_STATUS_LED, &led_mode);
+    settings_get(REC_OUTPUT_LATENCY, &latency_id);
+    status_led_boot(led_mode);
+    output_latency_request(latency_id);
     output_latency_apply(48000u, active_input_source);
 
     {
@@ -2298,12 +2302,11 @@ void core0_init() {
         }
     }
 
-    // DAC hardware mute init: after preset_boot_load() (its config lives in
-    // dir_cache) and after the output pins settle, so no slot release can
+    // DAC hardware mute init: after preset_boot_load() (it loads the stored
+    // config) and after the output pins settle, so no slot release can
     // take back a GPIO this claims.
     {
-        DacHwMuteConfig hw;
-        preset_get_dac_hw_mute(&hw);
+        DacHwMuteConfig hw = device_settings.dac_mute;
         // Judged against the IO just restored; a clash leaves the mute off and its pin stored.
         if (hw.enabled && dac_hw_mute_validate(&hw) != PIN_CONFIG_SUCCESS) hw.enabled = 0;
         dac_hw_mute_init(&hw);
@@ -2458,7 +2461,8 @@ void core0_init() {
     {
         UartCtrlConfig ucfg;
         I2cCtrlConfig  icfg;
-        preset_get_ctrl_iface(&ucfg, &icfg);
+        settings_get(REC_UART, &ucfg);
+        settings_get(REC_I2C, &icfg);
         // Record the boot validation results so XPORT.STATUS is
         // truthful when a stored config's pins now collide (live stays 0).
         ctrl_uart_last_status = uart_ctrl_init(&ucfg);
@@ -3050,10 +3054,10 @@ int main(void) {
             // Pending stays set until then, so a host can tell when it landed.
             if (flash_set_output_latency_pending && transient_region_flash_acquire()) {
                 uint8_t id = flash_set_output_latency_id;
-                prepare_flash_write_operation();
-                preset_set_output_latency(id);
-                transient_region_flash_release();
                 output_latency_request(id);
+                prepare_flash_write_operation();
+                (void)settings_save(REC_BIT(REC_OUTPUT_LATENCY));
+                transient_region_flash_release();
                 output_latency_apply(audio_state.freq, active_input_source);
                 dsp_update_delay_samples((float)audio_state.freq);
                 complete_flash_write_operation_full();
@@ -3082,7 +3086,7 @@ int main(void) {
                 flash_save_output_config_pending = false;
                 restore_interrupts(f);
                 prepare_flash_write_operation();
-                preset_save_output_config();
+                (void)settings_save(REC_BIT(REC_WIRING) | REC_BIT(REC_LIMITER) | REC_BIT(REC_AC3));
                 transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
@@ -3107,15 +3111,14 @@ int main(void) {
                 flash_save_master_volume_pending = false;
                 restore_interrupts(f);
                 prepare_flash_write_operation();
-                preset_save_master_volume();
+                (void)settings_save(REC_BIT(REC_MASTER_VOLUME));
                 transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
 
             // UART / I2C control-interface config (USB-only SETs, deferred).
-            // Live apply first (GPIO/IRQ work, no flash); persist to the
-            // directory only when the new config validated, so a bad SET
-            // can never clobber a good stored config.
+            // Live apply first (GPIO/IRQ work, no flash); persist only when the new
+            // config validated, so a bad SET can never clobber a good stored config.
             if (ctrl_set_uart_pending && transient_region_flash_acquire()) {
                 UartCtrlConfig cfg;
                 uint32_t f = save_and_disable_interrupts();
@@ -3126,7 +3129,7 @@ int main(void) {
                 ctrl_uart_last_status = status;
                 if (status == PIN_CONFIG_SUCCESS) {
                     prepare_flash_write_operation();
-                    preset_set_ctrl_iface(&cfg, NULL);
+                    (void)settings_save(REC_BIT(REC_UART));
                     transient_region_flash_release();
                     complete_flash_write_operation_full();
                 } else {
@@ -3144,7 +3147,7 @@ int main(void) {
                 ctrl_i2c_last_status = status;
                 if (status == PIN_CONFIG_SUCCESS) {
                     prepare_flash_write_operation();
-                    preset_set_ctrl_iface(NULL, &cfg);
+                    (void)settings_save(REC_BIT(REC_I2C));
                     transient_region_flash_release();
                     complete_flash_write_operation_full();
                 } else {
@@ -3311,7 +3314,7 @@ int main(void) {
 
                 // Control Surfaces SAVE (deferred).  Persist the whole live config
                 // (bindings + IR commands + slot names + macros + automations +
-                // display config and pages) in one directory flash write, then clear the
+                // display config and pages) in one flash write, then clear the
                 // dirty preview flag on success.
                 if (cs_save_pending && transient_region_flash_acquire()) {
                     uint32_t f = save_and_disable_interrupts();
@@ -3321,12 +3324,7 @@ int main(void) {
                     // binding's boot fields now, before the cfg is copied out.
                     control_surfaces_aux_prepare_save();
                     prepare_flash_write_operation();
-                    uint8_t rc = preset_set_cs_all(control_surfaces_config(),
-                                                   control_surfaces_ir_config(),
-                                                   control_surfaces_names(),
-                                                   control_surfaces_macro_config(),
-                                                   control_surfaces_display_flash(),
-                                                   cs_auto_config());
+                    uint8_t rc = settings_save(REC_CS_ALL);
                     transient_region_flash_release();
                     complete_flash_write_operation_full();
                     cs_last_status = (rc == PRESET_OK) ? PIN_CONFIG_SUCCESS
@@ -3350,10 +3348,9 @@ int main(void) {
 
             // DAC hardware mute config update (deferred from USB ISR).
             // dac_hw_mute_set_config does validation, applies live pin
-            // claims, writes the directory (~45 ms flash), and emits the
-            // wire-format notify so other connected hosts see the new
-            // state.  prepare_flash_write_operation brackets so SPDIF RX
-            // and other peripherals survive the flash blackout.
+            // claims, writes flash, and emits the wire-format notify so other
+            // connected hosts see the new state.  prepare_flash_write_operation
+            // brackets so SPDIF RX and other peripherals survive the blackout.
             extern volatile bool flash_set_dac_hw_mute_pending;
             extern DacHwMuteConfig flash_set_dac_hw_mute_val;
             if (flash_set_dac_hw_mute_pending && transient_region_flash_acquire()) {
@@ -3368,10 +3365,10 @@ int main(void) {
                 complete_flash_write_operation_full();
             }
 
-            // A directory write a restore deferred and that did not land inline.
-            if (preset_dir_flush_pending() && transient_region_flash_acquire()) {
+            // A settings write a restore deferred and that did not land inline.
+            if (settings_pending() && transient_region_flash_acquire()) {
                 prepare_flash_write_operation();
-                (void)preset_dir_flush_service();
+                (void)settings_save(0);
                 transient_region_flash_release();
                 complete_flash_write_operation_full();
             }
@@ -3582,8 +3579,8 @@ int main(void) {
                 // idempotently (hold not re-armed).
                 prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
 
-                // Tear down SPDIF RX across the flash write (preset_load's
-                // dir_flush does a ~45 ms blackout).  Leaving RX running
+                // Tear down SPDIF RX across the flash write (preset_load
+                // saves the preset index).  Leaving RX running
                 // during the blackout lets decode-timeout alarms fire on the
                 // post-blackout edge, racing with the downstream pipeline.
                 // See prepare_flash_write_operation() for the same pattern.
@@ -3608,8 +3605,8 @@ int main(void) {
 
                 // Apply the new preset: overwrites all DSP state (EQ, delays,
                 // matrix, gains, output_types[]), recalculates filter coefficients,
-                // transitions Core 1 mode, and writes the directory to flash.
-                // Without the region the load still runs now and its directory
+                // transitions Core 1 mode, and stores the preset index.
+                // Without the region the load still runs now and its index
                 // write is deferred, so it keeps its place against a bulk SET.
                 bool dir_held = preset_load_region_held || transient_region_flash_acquire();
                 preset_load_region_held = false;
@@ -3662,7 +3659,7 @@ int main(void) {
                     active_input_source == INPUT_SOURCE_I2S &&
                     !input_source_change_pending) {
                     i2s_input_start(i2s_input_should_be_master());
-                    // io_config_apply() may have flagged a pin hot-swap
+                    // wiring_apply() may have flagged a pin hot-swap
                     // (i2s_rx_pin_change_pending) OR a full restart for a
                     // multichannel / channel-count change (i2s_input_restart_
                     // pending) while applying the slot; this restart already
@@ -3693,7 +3690,7 @@ int main(void) {
                 __dmb();
 
                 // Even though save does not modify DSP parameters, it performs
-                // two flash writes (slot + directory), each with long interrupt
+                // two flash writes (slot + index), each with long interrupt
                 // blackout.  Always do a full post-write resync so outputs
                 // cannot remain in a skewed/underfilled state.
                 prepare_flash_write_operation();
@@ -3725,7 +3722,7 @@ int main(void) {
 
                 // Single prepare/complete bracket around all deletes —
                 // each preset_delete() does its own flash erase internally.
-                // The erase needs no stage; only the directory write is
+                // The erase needs no stage; only the index write is
                 // deferred when the region is busy, as for a preset load.
                 bool dir_held = transient_region_flash_acquire();
                 prepare_flash_write_operation();
@@ -3946,19 +3943,17 @@ int main(void) {
             // with-preset mode (output_config_mode == 1); in independent mode the
             // device-global IO is left to apply_output_config_from_mode / the
             // explicit STORE.OUTPUT_CONFIG_SAVE, so a bulk push doesn't stomp it.
-            uint16_t _occ; uint8_t _m, _d, _la, oc_mode, _mv_mode;
-            preset_get_directory(&_occ, &_m, &_d, &_la, &oc_mode, &_mv_mode);
             int err = bulk_params_apply(&transient_region.bulk,
-                                        oc_mode == OUTPUT_CONFIG_MODE_WITH_PRESET);
+                                        device_settings.index.output_config_mode == OUTPUT_CONFIG_MODE_WITH_PRESET);
             // The flag guards bulk_param_buf against a new acquire, so it drops
             // only after the apply's last read of the payload.
             __dmb();
             bulk_params_pending = false;
-            // The apply deferred its directory write (DAC mute) until the payload
+            // The apply deferred its settings write (DAC mute) until the payload
             // was consumed; it lands here, inside this handler's mute bracket,
             // unless a transport took the region first (then a later pass writes it).
-            if (preset_dir_flush_pending() && transient_region_flash_acquire()) {
-                (void)preset_dir_flush_service();
+            if (settings_pending() && transient_region_flash_acquire()) {
+                (void)settings_save(0);
                 transient_region_flash_release();
             }
             if (err == 0) {

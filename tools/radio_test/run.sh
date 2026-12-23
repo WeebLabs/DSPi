@@ -13,7 +13,7 @@ RADIO="$ROOT/firmware/DSPi/radio"
 WORK="${1:-$HERE/build}"
 mkdir -p "$WORK"
 
-SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c"
+SRCS=("$RADIO/radio_bus.c" "$RADIO/radio_sdpcm.c" "$RADIO/radio_svc.c" "$RADIO/radio_boot.c" "$RADIO/../crc32.c"
       "$RADIO/bt_ring.c" "$RADIO/bt_hci.c" "$RADIO/bt_ctl.c" "$RADIO/bt_snoop.c"
       "$RADIO/bt_host.c" "$RADIO/bt_l2cap.c" "$RADIO/bt_sdp.c" "$RADIO/bt_avdtp.c" "$RADIO/bt_avrcp.c" "$RADIO/sbc_dec.c" "$RADIO/bt_play.c"
       "$RADIO/wifi_join.c" "$RADIO/wifi_scan.c" "$RADIO/radio_store.c" "$RADIO/net_ip.c" "$RADIO/net_tcp.c" "$RADIO/net_dhcp.c" "$RADIO/net_mdns.c" "$RADIO/ctrl_wire.c" "$RADIO/radio_id.c"
@@ -127,8 +127,8 @@ cc "${CFLAGS[@]}" -I"$ROOT/firmware/DSPi" -o "$WORK/cs_text_test" "$HERE/cs_text
 echo "== cs_display_harness (the display driver against an emulated panel: now playing, Wi-Fi and stream pages, in-phase scroll, pop)"
 awk '/^ *\[CS_NOUN_(BT_[A-Z_]*|WIFI_[A-Z_]*|AIRPLAY_[A-Z_]*|CLIP|DAC_MUTE_TEST|PRESET_RELOAD|PRESET_SAVE)\]/{on=1} on{print} on && /},$/{on=0}' \
     "$ROOT/firmware/DSPi/control_surfaces_nouns.c" > "$WORK/cs_noun_rows.inc"
-cc "${CFLAGS[@]}" -Wno-unused-function -DDSPI_RADIO=1 -I"$HERE/disp_stubs" -I"$WORK" -I"$ROOT/firmware/DSPi" \
-    -o "$WORK/cs_display_harness" "$HERE/cs_display_harness.c" "$ROOT/firmware/DSPi/control_surfaces_text.c"
+cc "${CFLAGS[@]}" -Wno-unused-function -DDSPI_RADIO=1 -I"$HERE/disp_stubs" -I"$HERE/../settings_log_test/stubs" -I"$WORK" \
+    -I"$ROOT/firmware/DSPi" -o "$WORK/cs_display_harness" "$HERE/cs_display_harness.c" "$ROOT/firmware/DSPi/control_surfaces_text.c"
 "$WORK/cs_display_harness" --check || status=1
 
 echo "== bt_play_test (playout against simulated phones; ring fuzz: 200000 operations)"

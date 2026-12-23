@@ -2,7 +2,7 @@
  * radio_store.c: radio settings record layout, CRC and host-command transforms (SDK-free).
  */
 #include "radio_store.h"
-#include "radio_boot.h"   // radio_crc32()
+#include "../crc32.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -18,7 +18,7 @@ void radio_store_seal(RadioStoreRec *r) {
     r->magic = RADIO_STORE_MAGIC;
     r->version = RADIO_STORE_VERSION;
     r->size = (uint16_t)sizeof *r;
-    r->crc = radio_crc32(0, (const uint8_t *)r + RADIO_STORE_CRC_FROM, sizeof *r - RADIO_STORE_CRC_FROM);
+    r->crc = crc32_update(0, (const uint8_t *)r + RADIO_STORE_CRC_FROM, sizeof *r - RADIO_STORE_CRC_FROM);
 }
 
 const RadioStoreRec *radio_store_view(const void *p, uint32_t avail) {
@@ -26,7 +26,7 @@ const RadioStoreRec *radio_store_view(const void *p, uint32_t avail) {
     if (avail < sizeof *r || r->magic != RADIO_STORE_MAGIC || r->version < 1u ||
         r->size < sizeof *r || r->size > avail)
         return NULL;
-    uint32_t crc = radio_crc32(0, (const uint8_t *)p + RADIO_STORE_CRC_FROM, r->size - RADIO_STORE_CRC_FROM);
+    uint32_t crc = crc32_update(0, (const uint8_t *)p + RADIO_STORE_CRC_FROM, r->size - RADIO_STORE_CRC_FROM);
     return crc == r->crc ? r : NULL;
 }
 

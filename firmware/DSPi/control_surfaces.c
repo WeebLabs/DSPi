@@ -42,6 +42,7 @@
 #include "config.h"
 #include "vc_pins.h"
 #include "flash_storage.h"
+#include "settings_records.h"
 #include "audio_input.h"
 #include "notify.h"
 #include "channel_links.h"
@@ -105,7 +106,7 @@ CsBinding        cs_set_binding_val;
 volatile uint8_t cs_last_status = PIN_CONFIG_SUCCESS;
 volatile uint8_t cs_last_slot = 0;
 
-// Deferred slot-name SET handoff (persist is a directory flash write)
+// Deferred slot-name SET handoff (persist is a flash write)
 volatile bool    cs_set_name_pending = false;
 uint8_t          cs_set_name_slot = 0;
 char             cs_set_name_val[CS_NAME_LEN];
@@ -877,8 +878,7 @@ static int cs_enum_step(const CsBinding *b, const CsOpState *op, int dir) {
         // sources (disabled optional SPDIF and ADAT are not offered).
         uint16_t occ;
         if (b->noun == CS_NOUN_PRESET) {
-            uint8_t sm, ds, la, ocm, mvm;
-            preset_get_directory(&occ, &sm, &ds, &la, &ocm, &mvm);
+            occ = device_settings.index.slot_occupied;
         } else if (b->noun == CS_NOUN_INPUT_SOURCE) {
             occ = 0;
             for (int i = 0; i < count; i++)
@@ -2492,13 +2492,13 @@ uint8_t control_surfaces_apply_binding(uint8_t slot, const CsBinding *nb) {
     return st;
 }
 
-// Reload one stored binding from the directory cache (read in place). A stored
+// Reload one stored binding (read in place). A stored
 // entry that no longer validates is kept visible (inactive) so the config
 // survives round-trips; the failure is reported in slot_status. aux_pass loads
 // only the aux output slots, so bindings AND display pages that target an aux
 // slot validate against its type whatever the slot order.
 static void cs_load_stored_slot(uint8_t slot, bool aux_pass) {
-    const CsFlashConfig *stored = preset_stored_cs_config();
+    const CsFlashConfig *stored = settings_view(REC_CS_BINDINGS);
     if (stored->version > CS_CONFIG_VERSION) return;   // future format stays idle
     const CsBinding *b = &stored->bindings[slot];
     if (b->type == CS_TYPE_NONE || cs_type_is_aux(b->type) != aux_pass) return;
@@ -2510,7 +2510,7 @@ static void cs_load_stored_slot(uint8_t slot, bool aux_pass) {
 }
 
 static void cs_load_stored_ir(void) {
-    const CsIrConfig *ir = preset_stored_cs_ir_config();
+    const CsIrConfig *ir = settings_view(REC_CS_IR);
     if (ir->version > CS_IR_CONFIG_VERSION) return;
     for (uint8_t sub = 0; sub < CS_MAX_IR_COMMANDS; sub++) {
         const IrCommand *c = &ir->cmds[sub];
@@ -2523,7 +2523,7 @@ static void cs_load_stored_ir(void) {
 // Copies straight into the live table; a stack snapshot of the 1060-byte
 // macro blob would not fit the 2 KB main stack beside the binding frames.
 static void cs_load_stored_macros(void) {
-    preset_get_cs_macros(&s_macros);
+    memcpy(&s_macros, settings_view(REC_CS_MACROS), sizeof(s_macros));
     if (s_macros.version > CS_MACRO_CONFIG_VERSION) {
         memset(&s_macros, 0, sizeof(s_macros));
         s_macros.version = CS_MACRO_CONFIG_VERSION;
@@ -2548,7 +2548,7 @@ static void cs_reset_macros(void) {
     control_surfaces_macro_cancel();
 }
 
-// The reload from the directory cache, one unit at a time: boot runs it from
+// The reload of the stored config, one unit at a time: boot runs it from
 // CS_RL_RESET straight through, CS.REVERT from CS_RL_STASH as a background
 // job (bg_job.h). While the job runs, binding and IR reads answer from the
 // stored image; every other host-readable table changes within one unit.
@@ -2613,8 +2613,7 @@ static bool cs_reload_unit(void) {
         cs_load_stored_ir();
         break;
     case CS_RL_FINISH:
-        for (uint8_t i = 0; i < CS_MAX_BINDINGS; i++)
-            preset_get_cs_name(i, s_names[i]);
+        memcpy(s_names, settings_view(REC_CS_NAMES), sizeof(s_names));
         // Macro steps on aux nouns were counted invalid before the aux slots
         // existed; a failed aux apply never triggers the dependents recount.
         cs_macro_recount_status();
@@ -2637,7 +2636,7 @@ static uint16_t *cs_reload_estimate(void) {
     if (s_rl.phase == CS_RL_TEARDOWN) {
         type = s_cfg.bindings[s_rl.slot].type;
     } else if (s_rl.phase == CS_RL_AUX_SLOTS || s_rl.phase == CS_RL_SLOTS) {
-        const CsFlashConfig *stored = preset_stored_cs_config();
+        const CsFlashConfig *stored = settings_view(REC_CS_BINDINGS);
         if (stored->version <= CS_CONFIG_VERSION) type = stored->bindings[s_rl.slot].type;
     }
     if (type >= CS_TYPE_COUNT) type = CS_TYPE_NONE;
@@ -2877,7 +2876,7 @@ uint8_t control_surfaces_apply_name(uint8_t slot, const char *name) {
 // tables that are part way through a teardown and reload.
 static const CsBinding *cs_reverted_binding(uint8_t slot) {
     static const CsBinding none;
-    const CsFlashConfig *stored = preset_stored_cs_config();
+    const CsFlashConfig *stored = settings_view(REC_CS_BINDINGS);
     return stored->version > CS_CONFIG_VERSION ? &none : &stored->bindings[slot];
 }
 
@@ -2890,7 +2889,7 @@ const IrCommand *control_surfaces_get_ir_cmd(uint8_t sub) {
     if (sub >= CS_MAX_IR_COMMANDS) return NULL;
     if (control_surfaces_busy()) {
         static const IrCommand none;
-        const CsIrConfig *stored = preset_stored_cs_ir_config();
+        const CsIrConfig *stored = settings_view(REC_CS_IR);
         const IrCommand *c = &stored->cmds[sub];
         return (stored->version > CS_IR_CONFIG_VERSION || c->protocol == CS_IR_PROTO_NONE)
              ? &none : c;

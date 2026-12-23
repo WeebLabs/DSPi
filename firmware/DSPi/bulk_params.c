@@ -20,7 +20,8 @@
 #include "leveller.h"
 #include "lg_sound_sync.h"
 #include "dac_hw_mute.h"
-#include "flash_storage.h"   // preset_defer_dac_hw_mute
+#include "settings_records.h"
+#include "wiring_record.h"
 #include "adat_output.h"
 #include "upmix.h"     // upmix_config / upmix_update_pending (RP2350; header body #if-guarded)
 #include "tube.h"      // tube_config / tube_update_pending
@@ -293,7 +294,7 @@ void bulk_params_collect(WireBulkParams *out) {
     out->user_volume.user_mute      = user_mute ? 1 : 0;
 
     // DAC hardware mute (V10+).  Pulled from the module's live config
-    // (which mirrors the flash directory's stored value).  The struct
+    // (the stored value is a settings record).  The struct
     // layout matches WireDacHwMute byte-for-byte so we can copy directly.
     {
         DacHwMuteConfig hw;
@@ -583,7 +584,8 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
         dac.enabled = pc.dac_mute_enabled;
         dac.pin = pc.dac_mute_pin;
         dac_hw_mute_apply_live(&dac);
-        preset_defer_dac_hw_mute(&dac);
+        device_settings.dac_mute = dac;
+        settings_defer(REC_BIT(REC_DAC_MUTE));
     }
 
     // EQ bands
@@ -634,7 +636,7 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
     for (int i = 0; i < NUM_INPUT_CHANNELS; i++)
         update_preamp((uint8_t)i, in->preamp.preamp_db[i]);
 
-    // Master volume (bulk params always applies, ignoring the directory flag).
+    // Master volume (bulk params always applies, ignoring the persistence mode).
     // Delegated to update_master_volume() for consistent clamping and to emit
     // a device→host notification via interrupt EP 0x83.
     {

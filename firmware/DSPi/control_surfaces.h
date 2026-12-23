@@ -5,7 +5,7 @@
  * toggle switch, potentiometer, rotary encoder, LED, PWM-dimmed LED) to one
  * firmware parameter (a "noun") through one operation (an "action").
  * Bindings are configured through the CS page (CS.BINDING, CS.SAVE), persisted
- * device-global in the preset directory (V9+), and processed by a 1 kHz
+ * device-global (settings_records.h), and processed by a 1 kHz
  * main-loop tick.
  *
  * Every control action is applied by dispatching the SAME paged vendor
@@ -59,11 +59,11 @@
  * are unchanged; pre-v8 configs carry zeros there, meaning no delay.
  *
  * Caps v9 adds macros (8 step sequences fired through the CS_NOUN_MACRO noun),
- * CS.MACRO and CS.MACRO_*, directory V18.
+ * CS.MACRO and CS.MACRO_*.
  * See Documentation/Features/control_surfaces_macros_spec.md.
  *
  * Caps v10 adds the I2C display component (CS_TYPE_DISPLAY container,
- * CS.DISPLAY_*, directory V19) and nouns 53-56 (CPU_LOAD,
+ * CS.DISPLAY_*) and nouns 53-56 (CPU_LOAD,
  * DISPLAY_PAGE, DISPLAY_EDIT, PAGE_VALUE).  The caps type table grows by
  * one row (the documented self-describing mechanism); every fixed-offset
  * structure is unchanged.
@@ -96,7 +96,7 @@
  * on/off, CS_TYPE_AUX_PWM dimmable) that owns its GPIO, name, invert sense,
  * delays and boot values.  Nouns 68-69 keep their numbers but target the
  * slot; CS.AUX_STATE and CS.AUX_LEVEL carry the slot and an 8.8 level; NOTIFY_EVT_CS_AUX
- * grows to 9 bytes.  Directory V21 drops the V20 table.
+ * grows to 9 bytes.
  * See Documentation/Features/control_surfaces_aux_spec.md.
  *
  * Caps v19 appends the tube preamp nouns (70-73: TUBE, TUBE_DRIVE,
@@ -135,10 +135,10 @@
  * `targets` is a bit mask in the noun's own target space on bindings, IR
  * commands, macro steps and display pages, and pages gain a custom label.
  * CS.CAPS is 51 bytes, CS.EXT_STATUS 12, and the resized or reordered records
- * have their own command numbers.  Directory V30 converts stored settings.
+ * have their own command numbers.  settings_import.c converts older settings.
  *
  * Caps v28 adds automations: a trigger block per macro that fires it on events
- * (CS.AUTO_*, directory V31), and nouns 107-110.  No structure sizes change.
+ * (CS.AUTO_*), and nouns 107-110.  No structure sizes change.
  * See Documentation/Features/automations_spec.md.
  *
  * Caps v29 appends the tone nouns (111-114: TONE, _BASS, _TREBLE, _TILT).
@@ -489,7 +489,7 @@ typedef enum {
 #define CS_IR_LEARN_TIMEOUT  3   // nothing received within the learn window
 
 // Per-slot user label ("Sub Level", "Mute All", ...), NUL-terminated, set by
-// the host app and persisted device-global in the preset directory (V10+)
+// the host app and persisted device-global
 // so external MCUs and apps on other hosts can read what each control is
 // for.  Same 32-byte convention as preset and channel names.  Names are
 // slot metadata, independent of the binding: they survive binding changes
@@ -571,8 +571,8 @@ typedef struct __attribute__((packed)) {
     uint32_t code;         // learned code (encoding per protocol; see spec)
 } IrCommand;
 
-// Directory-persisted blob (device-global, V9+).  All-zero = every slot
-// CS_TYPE_NONE = feature idle; a fresh directory needs no special seeding.
+// Persisted blob (device-global).  All-zero = every slot
+// CS_TYPE_NONE = feature idle; a new device needs no special seeding.
 #define CS_CONFIG_VERSION  3
 typedef struct __attribute__((packed)) {
     uint8_t   version;     // CS_CONFIG_VERSION
@@ -580,9 +580,9 @@ typedef struct __attribute__((packed)) {
     CsBinding bindings[CS_MAX_BINDINGS];
 } CsFlashConfig;           // 388 bytes
 
-// IR command table, directory-persisted (device-global, V11+) beside
-// cs_config.  All-zero = every sub-slot empty; a fresh directory needs no
-// seeding (protocol 0 = CS_IR_PROTO_NONE).  Older formats live in flash_storage.c.
+// IR command table, persisted device-global beside
+// cs_config.  All-zero = every sub-slot empty; a new device needs no
+// seeding (protocol 0 = CS_IR_PROTO_NONE).  Older formats live in settings_import.c.
 #define CS_IR_CONFIG_VERSION  3
 typedef struct __attribute__((packed)) {
     uint8_t   version;     // CS_IR_CONFIG_VERSION
@@ -612,7 +612,7 @@ typedef struct __attribute__((packed)) {
     CsMacroStep steps[CS_MAX_MACRO_STEPS];
 } CsMacro;                 // 132 bytes
 
-// Macro table, directory-persisted (device-global, V18+).  All-zero = no
+// Macro table, persisted device-global.  All-zero = no
 // macros.
 #define CS_MACRO_CONFIG_VERSION  2
 typedef struct __attribute__((packed)) {
@@ -717,7 +717,7 @@ typedef struct __attribute__((packed)) {
     char     label[CS_PAGE_LABEL_LEN];   // replaces the title; all zero = automatic
 } CsDisplayPage;            // 24 bytes
 
-// Display blob, directory-persisted (device-global, V19+).  All-zero =
+// Display blob, persisted device-global.  All-zero =
 // feature idle; pages seed on first display apply, not at migration.
 #define CS_DISPLAY_CONFIG_VERSION  2
 typedef struct __attribute__((packed)) {
@@ -818,7 +818,7 @@ typedef struct __attribute__((packed)) {
                                         // this GPIO+event pair
 #define CS_STATUS_BUSY            0x1B  // a previous SET is still queued for
                                         // apply, or a revert is running; retry
-#define CS_STATUS_FLASH_ERROR     0x1C  // directory persist failed (CS.SAVE)
+#define CS_STATUS_FLASH_ERROR     0x1C  // flash write failed (CS.SAVE)
 #define CS_STATUS_IR_IN_USE       0x1D  // another slot already holds the IR
                                         // component (one receiver per device)
 #define CS_STATUS_NO_IR           0x1E  // IR command/learn needs a live
@@ -942,7 +942,7 @@ bool     control_surfaces_set_aux_level(uint8_t slot, uint16_t level_q8);  // cl
 // and level into the boot fields of every CS_AUX_X_BOOT_SAVED slot.
 void control_surfaces_aux_prepare_save(void);
 
-// Start re-applying the persisted config from the directory cache, discarding
+// Start re-applying the persisted config, discarding
 // the live preview, as a background job (bg_job.h). Per-slot failures land in
 // slot_status exactly as at boot; on completion the dirty flag clears and
 // cs_last_status reads SUCCESS. Main-loop only (releases and reclaims GPIOs).
@@ -1013,7 +1013,7 @@ extern CsAutoTrigger    cs_set_auto_val;
 
 // Deferred save / revert (CS.SAVE / CS.REVERT).  Save persists the
 // whole live CS config (bindings + IR commands + slot names + macros +
-// display + automations) in one directory write; revert re-applies the
+// display + automations) in one write; revert re-applies the
 // stored config.  Results land in cs_last_status (cs_last_slot = 0xFF).
 extern volatile bool    cs_save_pending;
 extern volatile bool    cs_revert_pending;

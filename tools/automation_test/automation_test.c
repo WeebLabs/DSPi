@@ -53,7 +53,7 @@ bool spdif_input_restarting(void) { return g_spdif_restart; }
 bool pipeline_input_restarting(void) { return g_input_restart; }
 bool control_surfaces_busy(void) { return g_revert; }
 uint8_t control_surfaces_slot_type(uint8_t s) { return s == 4 ? CS_TYPE_AUX_OUT : CS_TYPE_NONE; }
-const CsAutoConfig *preset_stored_cs_auto(void) { return &g_stored; }
+const void *settings_view(uint8_t tag) { (void)tag; return &g_stored; }
 float cs_noun_get(uint8_t noun, uint8_t ch, uint8_t index) {
     (void)index;
     return noun == CS_NOUN_AUTOMATION_ARM ? cs_auto_armed() : g_val[noun][ch];

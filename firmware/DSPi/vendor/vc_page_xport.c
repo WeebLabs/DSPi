@@ -8,7 +8,7 @@
 #include "vc_pins.h"
 #include "config.h"
 #include "usb_audio.h"
-#include "flash_storage.h"
+#include "settings_records.h"
 #include "uart_control.h"
 #include "i2c_control.h"
 #include "hardware/sync.h"
@@ -19,7 +19,7 @@ _Static_assert(sizeof(CtrlIfaceStatus) == 8, "XPORT.STATUS is 8 bytes");
 
 static VcResult xport_uart_config_get(VcCtx *c) {
     UartCtrlConfig cfg;
-    preset_get_ctrl_iface(&cfg, NULL);
+    settings_get(REC_UART, &cfg);
     memcpy(c->out, &cfg, sizeof(cfg));
     return VC_OK;
 }
@@ -42,7 +42,7 @@ static VcResult xport_uart_config_set(VcCtx *c) {
 
 static VcResult xport_i2c_config_get(VcCtx *c) {
     I2cCtrlConfig cfg;
-    preset_get_ctrl_iface(NULL, &cfg);
+    settings_get(REC_I2C, &cfg);
     memcpy(c->out, &cfg, sizeof(cfg));
     return VC_OK;
 }

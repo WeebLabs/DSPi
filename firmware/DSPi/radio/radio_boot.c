@@ -3,6 +3,7 @@
  * Sequence: research_bus.md 1.3, 2.6, 3.4, 3.5, 4.1 to 4.4, then research_wifi.md 1.3.
  */
 #include "radio_boot.h"
+#include "../crc32.h"
 #include "bt_prof.h"
 #include "radio_ram.h"
 
@@ -36,16 +37,6 @@ enum { U_MORE = 0, U_WAIT };
 
 static uint32_t now_us(const RadioBoot *rb) { return rb->bus.ops->now_us(rb->bus.ctx); }
 static bool after(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
-
-uint32_t radio_crc32(uint32_t crc, const void *data, uint32_t len) {
-    const uint8_t *p = data;
-    crc = ~crc;
-    while (len--) {
-        crc ^= *p++;
-        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
 
 static void go(RadioBoot *rb, uint8_t step) {
     rb->step = step;
@@ -192,9 +183,9 @@ static void verify_unit(RadioBoot *rb, int *r) {
     if (*r < 0) return;
     uint32_t real = off < rb->blobs->fw_len ? rb->blobs->fw_len - off : 0;
     if (real > n) real = n;
-    rb->crc = radio_crc32(rb->crc, radio_pkt, n);
-    v->crc_blob = radio_crc32(v->crc_blob, rb->blobs->fw + off, real);
-    v->crc_blob = radio_crc32(v->crc_blob, zeros, n - real);
+    rb->crc = crc32_update(rb->crc, radio_pkt, n);
+    v->crc_blob = crc32_update(v->crc_blob, rb->blobs->fw + off, real);
+    v->crc_blob = crc32_update(v->crc_blob, zeros, n - real);
     if (v->first_mismatch == 0xFFFFFFFFu) {
         for (uint32_t i = 0; i < n; i++) {
             uint8_t want = i < real ? rb->blobs->fw[off + i] : 0;

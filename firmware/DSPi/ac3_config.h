@@ -3,7 +3,7 @@
  *
  * Both platforms hold the config so it round-trips through presets and the
  * wire; only RP2350 decodes.  Sourced by output_config_mode like the output
- * limiter (slot in WITH_PRESET, directory at boot in INDEPENDENT).  See
+ * limiter (slot in WITH_PRESET, device record at boot in INDEPENDENT).  See
  * Documentation/Features/ac3_decoding_spec.md.
  */
 

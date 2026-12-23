@@ -1,6 +1,6 @@
 /*
  * status_led.h: the board LED mode (blink, solid, off), one setting for every board type.
- * Stored in the preset directory; design: current_architecture.md "Status LED mode".
+ * Stored device-wide; design: current_architecture.md "Status LED mode".
  */
 #ifndef STATUS_LED_H
 #define STATUS_LED_H
@@ -13,7 +13,7 @@
 #define STATUS_LED_OFF    2u
 #define STATUS_LED_GPIO   25u  // plain Pico and Pico 2; W boards drive radio GPIO 0 instead
 
-void    status_led_boot(uint8_t mode);       // the stored mode, once the directory has loaded
+void    status_led_boot(uint8_t mode);       // the stored mode, once the settings have loaded
 uint8_t status_led_mode(void);
 void    status_led_set(uint8_t mode);        // live at once; the main loop stores it
 bool    status_led_write_pending(void);

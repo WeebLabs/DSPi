@@ -78,7 +78,12 @@ firmware/
 │   ├── lg_sound_sync.c/.h        LG TV volume/mute via SPDIF channel status
 │   ├── dac_hw_mute.c/.h          Hardware DAC mute GPIO (glitch-free resets)
 │   ├── notify.c/.h               Device->host change notifications (EP 0x83)
-│   ├── flash_storage.c/.h        10-slot preset system, directory, factory defaults
+│   ├── flash_storage.c/.h        Ten presets, factory defaults
+│   ├── settings_records.c/.h     Device-wide settings, one table row each
+│   ├── settings_log.c/.h         Append-only record store in flash
+│   ├── settings_import.c/.h      One-time upgrade from the old directory sector
+│   ├── wiring_record.c/.h        Physical wiring as one record
+│   ├── flash_write.c/.h          The one run-time flash write path
 │   ├── bulk_params.c/.h          Whole-DSP-state wire format (GET/SET all params)
 │   ├── flash_clkdiv.c/.h         RP2350 QMI flash clock-divider management
 │   └── config.h                  Channel enums, platform counts, structs, REQ_* IDs
@@ -485,30 +490,25 @@ Heavy or flash-touching commands set a `*_pending` flag and return immediately; 
 
 Two serialization systems, both of which you must touch when adding a persisted setting.
 
-**Flash preset system** (`flash_storage.c`) — 10 user slots + a directory + a legacy sector, 12 × 4 KB at the top of flash:
-
-```
-[Sector 0]  Directory   magic "DSP2" 0x44535032  (v4)  startup/active/modes/names/dac-mute/io-config
-[Sector 1..10] Slots 0-9 magic "DSP3" 0x44535033 (v16) full DSP state per slot
-[Sector 11] Legacy      magic "DSP1" 0x44535031  pre-preset data (migration source only)
-```
+**Device-wide settings** (`settings_records.c`, `settings_log.c`) and **ten presets** (`flash_storage.c`). `flash_layout.h` holds the flash map, `flash_write.c` is the only run-time write path, and `settings_import.c` upgrades older devices once. See "Settings Storage" in `current_architecture.md`.
 
 | Function | Location | What it does |
 |---|---|---|
 | `preset_save` | `flash_storage.c:1301` | Snapshot live state -> slot (`collect_live_state():872`) |
 | `preset_load` | `flash_storage.c:1330` | Validate + apply slot (`apply_slot_to_live():1041`), or factory defaults if empty |
 | `preset_delete` | `flash_storage.c:1404` | Erase slot |
-| `preset_boot_load` | `flash_storage.c:1723` | Boot: load directory, migrate legacy, apply preset/defaults |
+| `preset_boot_load` | `flash_storage.c:1723` | Boot: open the settings store, apply preset/defaults |
 | `flash_factory_reset` | `flash_storage.c:1929` | Reset DSP chain (keeps device-level volume/IO per mode) |
 | `apply_factory_defaults` | `flash_storage.c:1821` | Flat EQ, 0 dB preamp, stereo matrix, etc. |
 | `validate_slot` | `flash_storage.c:1284` | Magic + index + version-aware CRC |
-| `migrate_legacy` | `flash_storage.c:1590` | Upgrade old single-sector data to a v16 slot 0 |
 
 Master volume and physical I/O can be stored **per-preset** or **independently** (device-global), selected by mode flags; `apply_master_volume_from_mode()` / `apply_output_config_from_mode()` resolve which source wins.
 
 **Bulk param wire format** (`bulk_params.c/.h`) — the entire DSP state in one USB transfer (`WireBulkParams`, currently `WIRE_FORMAT_VERSION` = 11). `bulk_params_collect()` (`:81`) serializes live state; `bulk_params_apply()` (`:256`) deserializes with version-gated backward compatibility (older/shorter payloads are accepted, newer sections skipped). Exposed as `REQ_GET_ALL_PARAMS` (0xA0) / `REQ_SET_ALL_PARAMS` (0xA1).
 
-> **Adding a persisted field checklist:** bump `SLOT_DATA_VERSION` and extend `PresetSlot` (+ CRC range) in `flash_storage.c`; bump `WIRE_FORMAT_VERSION` and add a `Wire*` section in `bulk_params.h`; update `collect_live_state`, `apply_slot_to_live`, `bulk_params_collect`, `bulk_params_apply`; add GET/SET vendor commands; update the notify shadow if it should emit change events.
+> **Adding a device-wide setting:** add a field at the end of its record, or a new tag and row in `settings_records.c`.
+>
+> **Adding a preset field checklist:** bump `SLOT_DATA_VERSION` and extend `PresetSlot` (+ CRC range) in `flash_storage.c`; bump `WIRE_FORMAT_VERSION` and add a `Wire*` section in `bulk_params.h`; update `collect_live_state`, `apply_slot_to_live`, `bulk_params_collect`, `bulk_params_apply`; add GET/SET vendor commands; update the notify shadow if it should emit change events.
 
 ### 6.11 Pico Audio Libraries
 
@@ -563,7 +563,7 @@ All in `config.h` unless noted.
 | `OutputChannel` | `config.h:529` | Per-output enable/mute/gain/delay |
 | `Core1Mode` / `Core1EqWork` | `config.h:473` / `:495` | Dual-core dispatch |
 | `DacHwMuteConfig` | `dac_hw_mute.h:125` | DAC mute GPIO config (16 B wire-stable) |
-| `PresetSlot` / `PresetDirectory` | `flash_storage.c:222` / `:193` | On-flash persistence |
+| `PresetSlot` / `k_rows[]` | `flash_storage.c` / `settings_records.c` | On-flash persistence |
 | `WireBulkParams` | `bulk_params.h:285` | Whole-state wire format |
 
 ---

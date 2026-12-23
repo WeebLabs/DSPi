@@ -37,17 +37,13 @@
  *     loop dac_hw_mute_tick() deasserts later.  This keeps the SPDIF
  *     in-to-out path draining while the external DAC remains muted.
  *
- *   - Persistence is via flash_storage.c's directory cache.  This
- *     module does not directly touch flash — dac_hw_mute_set_config()
- *     writes the in-RAM dir_cache and triggers a deferred flash
- *     write via flash_storage_mark_directory_dirty() (the same
- *     mechanism master volume mode and include_pins use).
+ *   - Persistence is the DAC mute record (settings_records.h).
  */
 
 #include "dac_hw_mute.h"
 
 #include "config.h"            /* PIN_CONFIG_* status codes, NUM_SPDIF_INSTANCES */
-#include "flash_storage.h"     /* dir_cache, flash_storage_mark_directory_dirty */
+#include "settings_records.h"
 #include "notify.h"            /* notify_param_write */
 #include "bulk_params.h"       /* WireBulkParams offsets */
 #include "vc_pins.h"           /* pin_check */
@@ -197,7 +193,7 @@ void dac_hw_mute_init(const DacHwMuteConfig *cfg) {
      * set_config() is invoked from inside the flash-write brackets:
      * prepare_flash_write_operation() (via prepare_pipeline_reset ->
      * dac_hw_mute_assert) has ALREADY driven the pin muted and waited out
-     * the hold, and dir_flush() runs a ~45 ms IRQ-off flash blackout a few
+     * the hold, and the settings save runs a flash blackout a few
      * lines later.  A fresh boot init drops the pin to its un-muted level;
      * doing that here would un-mute the DAC for that blackout, exposing the
      * output-pool underrun as full-volume noise — the exact event this
@@ -272,7 +268,8 @@ uint8_t dac_hw_mute_validate(const DacHwMuteConfig *cfg) {
 
 void dac_hw_mute_commit(const DacHwMuteConfig *cfg) {
     dac_hw_mute_init(cfg);
-    preset_set_dac_hw_mute(cfg);
+    device_settings.dac_mute = *cfg;
+    (void)settings_save(REC_BIT(REC_DAC_MUTE));
     notify_param_write(offsetof(WireBulkParams, dac_hw_mute),
                        sizeof(DacHwMuteConfig), cfg);
 }

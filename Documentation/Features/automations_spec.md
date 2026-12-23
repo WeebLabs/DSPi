@@ -5,7 +5,8 @@
 `control_surfaces_macros_spec.md`, which stays authoritative for macro steps,
 channel masks and the sequencer.*
 
-*Last updated: 2026-12-22 (bench results; level terms pause for a restart of any
+*Last updated: 2026-12-23 (future work added, section 11).
+Previously 2026-12-22 (bench results; level terms pause for a restart of any
 input, not only S/PDIF). Earlier the same day: brought in line with the
 implementation (paused terms, own-change marks without channels, shared refill
 clock, measured memory).
@@ -586,3 +587,37 @@ Still outstanding:
    directory sector. Four of each would need a split SET.
 4. Would a dedicated "audio present" noun with its own silence timer be easier
    to use? `INPUT_LEVEL_MAX` with a long `release` covers it for now.
+
+## 11. Future work
+
+### 11.1 Put it back when the condition ends
+
+*Added 2026-12-23. Not started. Needs phase 2 of `persistence_redesign_spec.md`,
+which makes the device keep the user's own value apart from the live one.*
+
+Reversing an automation takes a second automation today, as in section 1.4. A
+per-automation option, "Put it back when the condition ends", would do it with
+one. "Limiter on while DTS plays" would then turn the limiter off again by
+itself.
+
+Intended behaviour:
+
+- The automation has ended once none of its events is true, after the `release`
+  delay. With `CS_AUTO_FLAG_ALL_EVENTS` it has ended once any of them is false.
+  A paused term (section 4.2) does not count as ended.
+- Limiters, output latency and LG Sound Sync return to the configured value.
+  Volume, input and preset return to what a person last chose.
+- A value that something else has changed since the run is left alone. This
+  replaces the condition on automation 2 in section 1.4.
+- Putting a value back counts as an automatic change. It triggers no events
+  (section 4.5) and is not saved.
+
+To settle before building:
+
+1. What a sound setting returns to. The stored preset is simple but would drop
+   the user's unsaved edits. The value before the run keeps them but needs RAM
+   for every step.
+2. What happens when two automations change the same setting and end in a
+   different order.
+3. How Console shows steps that cannot be put back, such as play, pause and
+   save preset.

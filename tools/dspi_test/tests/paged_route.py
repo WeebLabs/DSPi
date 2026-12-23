@@ -228,7 +228,11 @@ def preamp(dev, profile, chk):
         chk.ok(len(saved[ch]) == 4 and _finite(saved[ch]), f"input {ch} preamp {saved[ch].hex()}")
     expect_stall(chk, lambda: dev.pget("ROUTE.PREAMP", ni), "VC_ERR_ADDRESS", "GET past the inputs")
     expect_stall(chk, lambda: dev.pset("ROUTE.PREAMP", bytes(4), ni), "VC_ERR_ADDRESS", "SET past the inputs")
+    # A trim link would carry the other inputs along and limit the range.
+    links = [(i, dev.pget("LINK.ENTRY", i)) for i in range(12)] if has_command(dev, "LINK.ENTRY") else []
     try:
+        for i, _ in links:
+            dev.pset("LINK.ENTRY", bytes(24), i)
         for ch in range(ni):
             dev.pset("ROUTE.PREAMP", struct.pack("<f", ch - 3.0), ch)
         for ch in range(ni):
@@ -241,6 +245,8 @@ def preamp(dev, profile, chk):
     finally:
         for ch, raw in enumerate(saved):
             dev.pset("ROUTE.PREAMP", raw, ch)
+        for i, raw in links:
+            dev.pset("LINK.ENTRY", raw, i)
 
 
 # ---- Master volume ----

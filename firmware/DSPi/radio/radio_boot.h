@@ -176,7 +176,4 @@ uint32_t radio_boot_poll_due(const RadioBoot *rb, uint32_t now, uint32_t hk_us);
 // Milliseconds since UP, 0 unless UP. Wraps at 71.6 min: RADIO.STATUS uses wireless_radio_uptime_ms().
 uint32_t radio_boot_uptime_ms(const RadioBoot *rb);
 
-// CRC-32 (IEEE 802.3, reflected, init and final xor 0xFFFFFFFF), chainable from 0.
-uint32_t radio_crc32(uint32_t crc, const void *data, uint32_t len);
-
 #endif // RADIO_BOOT_H

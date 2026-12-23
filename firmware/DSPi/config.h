@@ -109,7 +109,7 @@ extern volatile uint32_t nominal_feedback_10_14;
 
 // Master Volume Persistence Modes
 // Mode 0 (default): master volume is independent of presets. ROUTE.MASTER_VOLUME_SAVE
-//   stores it in the directory sector; it's applied at boot and on factory reset.
+//   stores it as a settings record; it's applied at boot and on factory reset.
 //   Preset save/load does not touch it.
 // Mode 1: master volume is part of the preset. Saved with the preset, restored on
 //   preset load.
@@ -119,11 +119,11 @@ extern volatile uint32_t nominal_feedback_10_14;
 // Output (Physical IO) Configuration Persistence Modes
 // Governs the device's physical IO/routing: output pins, output types (SPDIF/I2S),
 // I2S MCK/BCK, and the SPDIF RX pin.  Same 0/1 convention as the master-volume
-// modes, so the include_pins directory byte (default 1) maps straight onto it.
+// modes, so the old include_pins byte (default 1) maps straight onto it.
 // Mode 1 (WITH_PRESET, default): IO config travels with presets, stored in each
 //   slot and applied on load.
 // Mode 0 (INDEPENDENT): IO config is device-global.  STORE.OUTPUT_CONFIG_SAVE stores
-//   it in the directory; it is applied at boot and preset load/factory reset never
+//   it as a settings record; it is applied at boot and preset load/factory reset never
 //   touch it.  Mirrors the master-volume independent mode.
 #define OUTPUT_CONFIG_MODE_INDEPENDENT   0
 #define OUTPUT_CONFIG_MODE_WITH_PRESET   1
@@ -131,10 +131,10 @@ extern volatile uint32_t nominal_feedback_10_14;
 
 // UART control interface configuration.  Fixed 8N1 framing (the wire CRC16
 // covers integrity, so parity adds nothing); only the baud rate is
-// configurable.  Persisted device-level in the preset directory (V6+).
+// configurable.  Stored device-level (settings_records.h).
 // notify_enable claims the former reserved byte: every stored/wired config
 // predating it carries 0 there, so notifications default off with no
-// directory version bump or wire change.
+// settings record version or wire change.
 typedef struct __attribute__((packed)) {
     uint8_t  enabled;       // 0/1
     uint8_t  tx_pin;        // GPIO with UARTx TX mux (pin%4 == 0)

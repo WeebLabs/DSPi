@@ -1,7 +1,7 @@
 /*
  * input_source_names.h; user names for input sources and for the board
  *
- * Device-global, stored in the preset directory: one entry per InputSource
+ * Device-global, stored as settings records: one entry per InputSource
  * plus the board name, all staged and flushed together.  Design:
  * Documentation/Features/input_source_names_spec.md and device_name_spec.md.
  */
@@ -45,7 +45,7 @@ uint8_t device_name_generation(void);
 // True while any source or board name is staged.
 bool input_source_names_pending(void);
 
-// Persist every staged source and board name in one directory write and
+// Store every staged source and board name in one write and
 // notify.  Main loop only, inside a flash write bracket.
 void input_source_names_apply_pending(void);
 

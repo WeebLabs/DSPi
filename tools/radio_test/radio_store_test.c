@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "radio_boot.h"
+#include "../crc32.h"
 #include "radio_store.h"
 #include "test_util.h"
 
@@ -86,21 +87,21 @@ static void test_version(void) {
     uint16_t v = 2, size = 400;
     memcpy(sector + 4, &v, 2);
     memcpy(sector + 6, &size, 2);
-    uint32_t crc = radio_crc32(0, sector + 12, size - 12u);
+    uint32_t crc = crc32_update(0, sector + 12, size - 12u);
     memcpy(sector + 8, &crc, 4);
     RadioStoreRec out;
     CHECK(radio_store_load(&out, sector, sizeof sector) && out.wifi.ssid_len == 4 && memcmp(out.wifi.ssid, "Home", 4) == 0,
           "a longer v2 record reads as v1");
     size = 300;
     memcpy(sector + 6, &size, 2);
-    crc = radio_crc32(0, sector + 12, size - 12u);
+    crc = crc32_update(0, sector + 12, size - 12u);
     memcpy(sector + 8, &crc, 4);
     CHECK(radio_store_view(sector, sizeof sector) == NULL, "a record shorter than v1 is refused");
     v = 0;
     size = 384;
     memcpy(sector + 4, &v, 2);
     memcpy(sector + 6, &size, 2);
-    crc = radio_crc32(0, sector + 12, size - 12u);
+    crc = crc32_update(0, sector + 12, size - 12u);
     memcpy(sector + 8, &crc, 4);
     CHECK(radio_store_view(sector, sizeof sector) == NULL, "version 0 is refused");
 }

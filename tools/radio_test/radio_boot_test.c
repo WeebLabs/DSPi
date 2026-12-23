@@ -9,6 +9,7 @@
 #include "bt_snoop.h"
 #include "fake_radio.h"
 #include "radio_boot.h"
+#include "../crc32.h"
 #include "test_util.h"
 
 #define PASS_US        80.0
@@ -225,8 +226,8 @@ static void check_up(const char *what) {
 // ---- tests ----
 
 static void test_crc(void) {
-    CHECK(radio_crc32(0, "123456789", 9) == 0xCBF43926u, "CRC-32 check value");
-    CHECK(radio_crc32(radio_crc32(0, "1234", 4), "56789", 5) == 0xCBF43926u, "CRC-32 chains");
+    CHECK(crc32_update(0, "123456789", 9) == 0xCBF43926u, "CRC-32 check value");
+    CHECK(crc32_update(crc32_update(0, "1234", 4), "56789", 5) == 0xCBF43926u, "CRC-32 chains");
 }
 
 static void test_boot_ok(const RadioBlobs *b, const char *what) {
@@ -322,7 +323,7 @@ static void test_verify(void) {
     uint32_t padded = (g_blobs.fw_len + 3) & ~3u;
     uint8_t *pb = calloc(1, padded);
     memcpy(pb, g_blobs.fw, g_blobs.fw_len);
-    uint32_t crc = radio_crc32(0, pb, padded);
+    uint32_t crc = crc32_update(0, pb, padded);
     free(pb);
     RadioVerify *v = &RB.verify;
     CHECK(v->state == 2 && v->match && v->crc_blob == crc && v->crc_read == crc && v->first_mismatch == 0xFFFFFFFFu &&

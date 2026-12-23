@@ -20,7 +20,7 @@
  * disproportionate to the benefit.
  *
  * INTEGRATION SEAMS (main.c):
- *   - core0_init() → dac_hw_mute_init(&dir_cache.dac_hw_mute) once
+ *   - core0_init() → dac_hw_mute_init() with the stored config once
  *     after preset_boot_load() so the loaded config applies at boot.
  *   - prepare_pipeline_reset() → dac_hw_mute_assert() AFTER the
  *     software fade has actually reached silence on the wire (and
@@ -69,7 +69,7 @@
  * all hot paths. */
 #define DAC_HW_MUTE_PIN_NONE     0xFFu
 
-/* Default GPIO assigned to a fresh / factory-reset directory.  GPIO 11
+/* Default GPIO assigned to a new device.  GPIO 11
  * sits inside the contiguous output-pin neighborhood (SPDIF outs on
  * 6-9, I²S BCK/LRCLK on 14-15, MCK on 13) but is itself
  * unused by any output, so users who route DAC mute through a header
@@ -109,7 +109,7 @@
 
 /*
  * Per-installation configuration.  Wire/flash-stable 16-byte layout.
- * Lives in the flash directory sector (NOT per-preset) because mute
+ * Stored device-wide (NOT per-preset) because mute
  * pin assignment is a board-level attribute that does not change
  * between listening profiles.
  *
@@ -145,7 +145,7 @@ _Static_assert(sizeof(DacHwMuteConfig) == 16,
                "DacHwMuteConfig must be 16 bytes for wire/flash stability");
 
 /* One-time initialization.  Called from core0_init() after
- * preset_boot_load() has loaded the directory.  Reserves GPIOs
+ * preset_boot_load() has loaded the settings.  Reserves GPIOs
  * (gpio_init + gpio_set_dir to OUT) and drives each configured pin
  * to its un-muted level per polarity.  Idempotent: subsequent calls
  * release any previously-claimed pins before claiming the new ones,
@@ -167,7 +167,7 @@ void dac_hw_mute_init(const DacHwMuteConfig *cfg);
  *
  * Returns one of the PIN_CONFIG_* status codes from config.h.
  * PIN_CONFIG_SUCCESS means the config has been applied live AND
- * persisted to the flash directory.  Any other return code means the
+ * persisted to flash.  Any other return code means the
  * live state is unchanged (config was rejected before any pin was
  * touched).
  *
@@ -194,8 +194,8 @@ uint8_t dac_hw_mute_validate(const DacHwMuteConfig *cfg);
  * unit validator (pin_config_validate) has already judged the config. */
 void dac_hw_mute_commit(const DacHwMuteConfig *cfg);
 
-/* dac_hw_mute_commit() without the directory write, for bulk_params_apply(),
- * which defers the persist (preset_defer_dac_hw_mute) until its payload is read. */
+/* dac_hw_mute_commit() without the flash write, for bulk_params_apply(),
+ * which defers the persist (settings_defer) until its payload is read. */
 void dac_hw_mute_apply_live(const DacHwMuteConfig *cfg);
 
 /* Snapshot the current live config into *out.  Used by

@@ -97,10 +97,9 @@ bool control_surfaces_busy(void) { return false; }
 const CsMacro *control_surfaces_get_macro(uint8_t i) { (void)i; return NULL; }
 const char *control_surfaces_get_name(uint8_t i) { (void)i; return ""; }
 static CsDisplayFlash g_stored;   // the blob in flash, all zero unless a check stores one
-void preset_get_cs_display(CsDisplayFlash *d) { *d = g_stored; }
+const void *settings_view(uint8_t tag) { (void)tag; return &g_stored; }
 uint8_t preset_get_name(uint8_t s, char *n) { (void)s, (void)n; return 1; }
-const char *preset_stored_device_name(void) { return ""; }
-const char *preset_stored_input_source_name(uint8_t s) { (void)s; return ""; }
+DeviceSettings device_settings;
 void gpio_set_function(unsigned g, int f) { (void)g, (void)f; }
 void gpio_pull_up(unsigned g) { (void)g; }
 

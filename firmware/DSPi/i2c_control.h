@@ -45,7 +45,7 @@
 #define I2C_CTRL_HEADER_LEN  8
 #define I2C_CTRL_RESP_HDR_LEN 3
 
-// Boot-time bring-up from the persisted directory config.  Main loop only.
+// Boot-time bring-up from the persisted config.  Main loop only.
 // Returns the PIN_CONFIG_* validation status.
 uint8_t i2c_ctrl_init(const I2cCtrlConfig *cfg);
 

@@ -22,6 +22,7 @@
 #include "usb_audio.h"
 #include "audio_input.h"
 #include "flash_storage.h"
+#include "settings_records.h"
 #include "spdif_input.h"
 #include "lg_sound_sync.h"
 #include "iec61937.h"
@@ -631,7 +632,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         case CS_NOUN_LOUDNESS:      return loudness_enabled ? 1.0f : 0.0f;
         case CS_NOUN_CROSSFEED:     return crossfeed_config.enabled ? 1.0f : 0.0f;
         case CS_NOUN_LEVELLER:      return leveller_config.enabled ? 1.0f : 0.0f;
-        case CS_NOUN_PRESET:        return (float)preset_get_active();
+        case CS_NOUN_PRESET:        return (float)device_settings.index.last_active_slot;
         case CS_NOUN_INPUT_SOURCE:  return (float)active_input_source;
         case CS_NOUN_CLIP:          return global_status.clip_flags ? 1.0f : 0.0f;
         case CS_NOUN_EQ_BYPASS:     return bypass_master_eq ? 1.0f : 0.0f;
@@ -904,14 +905,14 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             // takes.  Device-global state (master volume in independent
             // mode, output config, CS bindings) is untouched.
             id = VC_STORE_PRESET_LOAD;
-            addr = preset_get_active();
+            addr = device_settings.index.last_active_slot;
             len = 0;
             break;
         case CS_NOUN_PRESET_SAVE:
             // Same deferred save a host issues; device-global state (output
             // config in independent mode, CS bindings) keeps its own save path.
             id = VC_STORE_PRESET_SAVE;
-            addr = preset_get_active();
+            addr = device_settings.index.last_active_slot;
             len = 0;
             break;
         case CS_NOUN_PRESET_PREVIOUS:

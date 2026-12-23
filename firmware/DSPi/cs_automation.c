@@ -8,7 +8,7 @@
 #include "audio_input.h"
 #include "audio_pipeline.h"
 #include "config.h"
-#include "flash_storage.h"
+#include "settings_records.h"
 #include "notify.h"
 #include "spdif_input.h"
 #include "usb_audio.h"
@@ -269,7 +269,7 @@ uint8_t cs_auto_apply_trigger(uint8_t idx, const CsAutoTrigger *t) {
 }
 
 void cs_auto_load_stored(void) {
-    s_auto = *preset_stored_cs_auto();
+    memcpy(&s_auto, settings_view(REC_CS_AUTO), sizeof(s_auto));
     if (s_auto.version > CS_AUTO_CONFIG_VERSION) memset(&s_auto, 0, sizeof(s_auto));
     s_auto.version = CS_AUTO_CONFIG_VERSION;
     s_auto.flags &= CS_AUTO_CFG_DISARMED;
@@ -462,7 +462,8 @@ const CsAutoConfig *cs_auto_config(void) { return &s_auto; }
 
 void cs_auto_get_trigger(uint8_t idx, CsAutoTrigger *out) {
     if (idx >= CS_MAX_MACROS) { memset(out, 0, sizeof(*out)); return; }
-    *out = control_surfaces_busy() ? preset_stored_cs_auto()->triggers[idx] : s_auto.triggers[idx];
+    const CsAutoConfig *from = control_surfaces_busy() ? settings_view(REC_CS_AUTO) : &s_auto;
+    *out = from->triggers[idx];
 }
 
 void cs_auto_get_status(CsAutoStatusPacket *out) {

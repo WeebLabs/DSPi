@@ -2,7 +2,7 @@
  * status_led.c: board LED mode, and the GPIO driver for boards without a radio.
  */
 #include "status_led.h"
-#include "flash_storage.h"
+#include "settings_records.h"
 #include "hardware/gpio.h"
 #include "hardware/sync.h"
 
@@ -19,7 +19,7 @@ void status_led_boot(uint8_t mode) { s_mode = mode <= STATUS_LED_OFF ? mode : ST
 
 uint8_t status_led_mode(void) { return s_mode; }
 
-// The same mode again queues nothing: every directory write costs an audio blackout.
+// The same mode again queues nothing: every flash write costs an audio blackout.
 void status_led_set(uint8_t mode) {
     if (mode == s_mode && !s_store) return;
     s_mode = mode;
@@ -33,7 +33,7 @@ bool status_led_write_pending(void) { return s_store; }
 void status_led_store_pending(void) {
     s_store = false;
     __dmb();
-    preset_set_status_led_mode(s_mode);
+    (void)settings_save(REC_BIT(REC_STATUS_LED));
 }
 
 void status_led_gpio_poll(uint32_t now_us) {

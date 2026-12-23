@@ -16,8 +16,8 @@
 #include "bulk_params.h"
 #include "rta_fft.h"   // rta_sample_t, RTA_MAX_POINTS
 
-// Flash staging size, round_up(max(sizeof(PresetSlot), sizeof(DirectorySector)), 256).
-// flash_storage.c asserts the exact value, so a layout change fails the build here.
+// Flash staging size, whole 256-byte pages: one PresetSlot, or a settings page buffer with its
+// scratch (settings_records.h). flash_storage.c and settings_import.c assert that both fit.
 #if PICO_RP2350
 #define TRANSIENT_STAGE_BYTES  6656u
 #else

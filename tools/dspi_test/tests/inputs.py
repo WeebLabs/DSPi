@@ -20,7 +20,7 @@ INPUT_USB, INPUT_SPDIF, INPUT_I2S, INPUT_ADAT = 0, 1, 2, 3
 INPUT_SPDIF2, INPUT_SPDIF3, INPUT_SPDIF4 = 4, 5, 6
 INPUT_SOURCE_MAX = INPUT_SPDIF4
 INPUT_ALL = (INPUT_USB, INPUT_SPDIF, INPUT_I2S, INPUT_ADAT, INPUT_SPDIF2, INPUT_SPDIF3, INPUT_SPDIF4)
-INPUT_INVALID = INPUT_SOURCE_MAX + 1
+INPUT_INVALID = 0x7F   # past every input a build may add; radio builds use 7 to 9
 
 
 def _source(dev):
@@ -52,7 +52,7 @@ def _i2s_block_on(dev, chk):
 
 @test("inputs", mutating=True)
 def input_source_switch_roundtrip(dev, profile, chk):
-    """INPUT.SOURCE: switch USB <-> S/PDIF and back (deferred, mute and reset); a source past 6 is VC_ERR_VALUE."""
+    """INPUT.SOURCE: switch USB <-> S/PDIF and back (deferred, mute and reset); an unknown source is VC_ERR_VALUE."""
     orig = _source(dev)
     other = INPUT_USB if orig == INPUT_SPDIF else INPUT_SPDIF
     if other == INPUT_SPDIF and not spdif_rx_config(dev)["enabled"]:
@@ -375,7 +375,7 @@ def _source_name(dev, src):
 @test("inputs", mutating=True, flash=8)
 def input_source_name_roundtrip(dev, profile, chk):
     """INPUT.SOURCE_NAME round-trips, keeps 31 bytes, clears on a leading NUL and survives a preset load (flash).
-    A source past 6, or a high address byte, is VC_ERR_ADDRESS both ways."""
+    An unknown source, or a high address byte, is VC_ERR_ADDRESS both ways."""
     touched = (INPUT_USB, INPUT_SPDIF, INPUT_SOURCE_MAX)
     orig = {src: _source_name(dev, src) for src in touched}
     for src, raw in orig.items():

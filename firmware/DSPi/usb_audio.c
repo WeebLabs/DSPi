@@ -106,7 +106,7 @@ volatile uint8_t output_pin_change_mask = 0;                    // Bit N = slot 
 volatile bool stream_restart_resync_pending = false;
 
 // Preset operations — deferred to main loop so that:
-//  1. Flash writes (preset_save/delete/dir_flush) don't run in USB IRQ context,
+//  1. Flash writes (preset_save/delete, settings_save) don't run in USB IRQ context,
 //     avoiding a ~45ms interrupt blackout inside an ISR.
 //  2. preset_load can be bracketed with prepare_pipeline_reset() /
 //     complete_pipeline_reset() to drain stale consumer buffers and resync
@@ -144,7 +144,7 @@ volatile bool flash_set_startup_pending = false;
 uint8_t flash_set_startup_mode = 0;
 uint8_t flash_set_startup_slot = 0;
 
-// Deferred output_config_mode directory update + explicit IO-config save
+// Deferred output_config_mode update + explicit IO-config save
 // (flash writes must happen on the main loop, not in the USB ISR).
 volatile bool flash_set_output_config_mode_pending = false;
 uint8_t flash_set_output_config_mode_val = 0;
@@ -155,13 +155,13 @@ volatile bool flash_save_output_config_pending = false;
 volatile bool flash_set_output_latency_pending = false;
 uint8_t flash_set_output_latency_id = OUTPUT_LATENCY_DEFAULT;
 
-// Deferred master_volume_mode directory update (flash write must happen on main loop)
+// Deferred master_volume_mode update (flash write must happen on main loop)
 volatile bool flash_set_master_volume_mode_pending = false;
 uint8_t flash_set_master_volume_mode_val = 0;
 
 // Deferred DAC hardware-mute config update.  USB ISR copies the 16-byte
 // payload into flash_set_dac_hw_mute_val and sets the pending flag; main
-// loop drains, validates, persists to flash directory, and applies the
+// loop drains, validates, persists to flash, and applies the
 // pin claims.  The blocking flash write (~45 ms) must run from main-loop
 // context to avoid stalling USB.
 #include "dac_hw_mute.h"  // DacHwMuteConfig
@@ -174,12 +174,11 @@ DacHwMuteConfig flash_set_dac_hw_mute_val = {0};
 volatile bool dac_hw_mute_test_pending = false;
 
 // Deferred ROUTE.MASTER_VOLUME_SAVE: captures current live master_volume_db
-// into the directory's independent field.  Value is read at dispatch time.
+// into the device's own record.  Value is read at dispatch time.
 volatile bool flash_save_master_volume_pending = false;
 
 // Deferred UART / I2C control-interface config (USB-only commands).  Main
-// loop validates, applies live (GPIO/IRQ work), and persists to the
-// directory; the status bytes back XPORT.STATUS.
+// loop validates, applies live (GPIO/IRQ work), and persists; the status bytes back XPORT.STATUS.
 volatile bool ctrl_set_uart_pending = false;
 UartCtrlConfig ctrl_set_uart_val;
 volatile uint8_t ctrl_uart_last_status = PIN_CONFIG_SUCCESS;

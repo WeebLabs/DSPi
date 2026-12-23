@@ -70,7 +70,7 @@ static inline void wireless_tick(void) {
     if (now - wireless_cpu_win_us >= 1000000u) wireless_cpu_window();
 }
 
-// flash_program_staged() and preset_delete() bracket every erase and program with these.
+// flash_write_begin() and flash_write_end() call these around every erase and program.
 void wireless_flash_quiesce(void);
 void wireless_flash_resume(void);
 

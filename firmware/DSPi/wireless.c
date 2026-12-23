@@ -16,7 +16,8 @@
 #include "radio/net_tcp.h"
 #include "radio/radio_ram.h"
 #include "config.h"
-#include "flash_storage.h"
+#include "crc32.h"
+#include "flash_write.h"
 #include "input_source_names.h"
 #include "notify.h"
 #include "transient_region.h"
@@ -355,7 +356,7 @@ static void poll_peak(const PollSnap *a, uint32_t t0, uint32_t dt) {
 #endif
 
 const RadioStoreRec *wireless_store(void) {
-    return radio_sector_usable() ? radio_store_view(radio_sector_xip(), sizeof(RadioStoreRec)) : NULL;
+    return radio_store_view(radio_sector_xip(), sizeof(RadioStoreRec));
 }
 
 // The join reads the stored network straight from flash; nothing stored means nothing to join.
@@ -1014,7 +1015,7 @@ void wireless_flash_resume(void) {
 
 // Opens or refreshes the stage. A new stage starts from the stored record.
 static VcResult stage_open(void) {
-    if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
+    if (!s_inited) return VC_ERR_UNSUPPORTED;
     if (s_stage & STAGE_COMMITTED) return VC_ERR_BUSY;
     if (!(s_stage & STAGE_OPEN)) {
         // Queued writes go first, so they never land on top of half-entered settings.
@@ -1057,7 +1058,7 @@ uint8_t wireless_wifi_commit(uint8_t security) {
 }
 
 static uint8_t queue_op(uint16_t op) {
-    if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
+    if (!s_inited) return VC_ERR_UNSUPPORTED;
     s_ops |= op;
     return VC_OK;
 }
@@ -1065,7 +1066,7 @@ static uint8_t queue_op(uint16_t op) {
 uint8_t wireless_wifi_forget(uint8_t scope) {
     if (scope > 2) return VC_ERR_VALUE;
     if (scope == 2) {
-        if (!s_inited || !radio_sector_usable()) return VC_ERR_UNSUPPORTED;
+        if (!s_inited) return VC_ERR_UNSUPPORTED;
         const RadioStoreRec *r = wireless_store();
         if (!(s_ops & OP_BOND) && !(r && radio_store_bond_count(r))) return VC_OK;   // nothing to forget: no write
         s_ops &= (uint16_t)~OP_BOND;
@@ -1102,9 +1103,9 @@ bool wireless_store_take(void) {
 // A random static address (Core Vol 6 Part B 1.3.2.1): top two bits set, the rest neither all 0 nor all 1.
 static RADIO_COLD void ble_addr_make(uint8_t a[6]) {
     uint64_t t = time_us_64();
-    uint32_t x = radio_crc32(0, usb_descriptor_str_serial, 16);
-    x = radio_crc32(x, &t, sizeof t);
-    uint32_t y = radio_crc32(~x, s_radio.mac, 6);
+    uint32_t x = crc32_update(0, usb_descriptor_str_serial, 16);
+    x = crc32_update(x, &t, sizeof t);
+    uint32_t y = crc32_update(~x, s_radio.mac, 6);
     memcpy(a, &x, 4);
     memcpy(a + 4, &y, 2);
     a[5] |= 0xC0u;

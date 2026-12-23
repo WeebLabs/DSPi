@@ -157,7 +157,7 @@ static int32_t vol_mul_master_prev_q15 = 0;
 
 // Preset mute smoothing
 //
-// Flash-backed operations (save/load/delete, directory writes) drive
+// Flash-backed operations (preset save/load/delete, settings writes) drive
 // `preset_loading` to force a temporary mute. A hard step between full-scale
 // and zero can produce an audible pop on some DAC chains, so we apply a short
 // envelope around the mute gate.

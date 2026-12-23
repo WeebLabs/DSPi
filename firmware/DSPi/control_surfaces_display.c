@@ -19,6 +19,7 @@
 #include "control_surfaces_display.h"
 #include "config.h"
 #include "flash_storage.h"
+#include "settings_records.h"
 #include "usb_audio.h"
 #include "audio_input.h"
 #include "crossfeed.h"
@@ -734,9 +735,9 @@ static const char *disp_enum_label(uint8_t noun, int v, bool large) {
             break;
         default: break;
     }
-    if (noun == CS_NOUN_INPUT_SOURCE && v >= 0) {
-        const char *custom = preset_stored_input_source_name((uint8_t)v);
-        if (custom && custom[0]) return custom;
+    if (noun == CS_NOUN_INPUT_SOURCE && v >= 0 && v < INPUT_SOURCE_NAME_SLOTS) {
+        const char *custom = device_settings.input_names[v];
+        if (custom[0]) return custom;
     }
     return (tab && v >= 0 && v < count) ? tab[v] : NULL;
 }
@@ -1221,7 +1222,7 @@ static void disp_render(void) {
     char label[DISP_MAX_COLS + 1] = "DSPi";
     char value[DISP_MAX_COLS + 1] = "";
     // With no page current the label line names the board.
-    const char *board = preset_stored_device_name();
+    const char *board = device_settings.board_name;
     if (board[0]) {
         strncpy(label, board, m->cols);
         label[m->cols] = '\0';
@@ -1580,7 +1581,7 @@ void cs_display_reset(void) {
 }
 
 void cs_display_load_stored(void) {
-    preset_get_cs_display(&s_disp);
+    memcpy(&s_disp, settings_view(REC_CS_DISPLAY), sizeof(s_disp));
     if (s_disp.version > CS_DISPLAY_CONFIG_VERSION) {
         memset(&s_disp, 0, sizeof(s_disp));   // future format stays idle
     }

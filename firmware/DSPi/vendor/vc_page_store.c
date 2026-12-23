@@ -9,6 +9,7 @@
 #include "config.h"
 #include "usb_audio.h"
 #include "flash_storage.h"
+#include "settings_records.h"
 #include "bulk_params.h"
 #include "hardware/sync.h"
 
@@ -52,29 +53,24 @@ static VcResult store_preset_name_set(VcCtx *c) {
 }
 
 static VcResult store_preset_active_get(VcCtx *c) {
-    c->out[0] = preset_get_active();
+    c->out[0] = device_settings.index.last_active_slot;
     return VC_OK;
 }
 
 static VcResult store_directory_get(VcCtx *c) {
-    uint16_t occupied;
-    uint8_t startup, def_slot, last_active, oc_mode, mv_mode;
-    preset_get_directory(&occupied, &startup, &def_slot, &last_active, &oc_mode, &mv_mode);
-    vc_out_u16(c, 0, occupied);
-    c->out[2] = startup;
-    c->out[3] = def_slot;
-    c->out[4] = last_active;
-    c->out[5] = oc_mode;
-    c->out[6] = mv_mode;
+    const PresetIndex *ix = &device_settings.index;
+    vc_out_u16(c, 0, ix->slot_occupied);
+    c->out[2] = ix->startup_mode;
+    c->out[3] = ix->default_slot;
+    c->out[4] = ix->last_active_slot;
+    c->out[5] = ix->output_config_mode;
+    c->out[6] = ix->master_volume_mode;
     return VC_OK;
 }
 
 static VcResult store_startup_get(VcCtx *c) {
-    uint16_t occupied;
-    uint8_t startup, def_slot, last_active, oc_mode, mv_mode;
-    preset_get_directory(&occupied, &startup, &def_slot, &last_active, &oc_mode, &mv_mode);
-    c->out[0] = startup;
-    c->out[1] = def_slot;
+    c->out[0] = device_settings.index.startup_mode;
+    c->out[1] = device_settings.index.default_slot;
     return VC_OK;
 }
 
@@ -90,10 +86,7 @@ static VcResult store_startup_set(VcCtx *c) {
 }
 
 static VcResult store_output_config_mode_get(VcCtx *c) {
-    uint16_t occupied;
-    uint8_t startup, def_slot, last_active, oc_mode, mv_mode;
-    preset_get_directory(&occupied, &startup, &def_slot, &last_active, &oc_mode, &mv_mode);
-    c->out[0] = oc_mode;
+    c->out[0] = device_settings.index.output_config_mode;
     return VC_OK;
 }
 

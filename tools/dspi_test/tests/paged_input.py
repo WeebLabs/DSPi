@@ -157,8 +157,8 @@ def address_length_direction_errors(dev, profile, chk):
     require_page(dev, INPUT)
     pairs = 4 if profile.platform_id == 1 else 1
     E = expect_stall
-    E(chk, lambda: dev.pget("INPUT.SOURCE_NAME", addr=7, length=32), "VC_ERR_ADDRESS", "SOURCE_NAME source 7")
-    E(chk, lambda: dev.pset("INPUT.SOURCE_NAME", b"x", addr=7), "VC_ERR_ADDRESS", "SET SOURCE_NAME source 7")
+    E(chk, lambda: dev.pget("INPUT.SOURCE_NAME", addr=0x7F, length=32), "VC_ERR_ADDRESS", "SOURCE_NAME source 127")
+    E(chk, lambda: dev.pset("INPUT.SOURCE_NAME", b"x", addr=0x7F), "VC_ERR_ADDRESS", "SET SOURCE_NAME source 127")
     E(chk, lambda: dev.pget("INPUT.SPDIF_RX_PIN", addr=4, length=1), "VC_ERR_ADDRESS", "SPDIF_RX_PIN input 4")
     E(chk, lambda: dev.pset("INPUT.SPDIF_RX_PIN", b"\x05", addr=4), "VC_ERR_ADDRESS", "SET SPDIF_RX_PIN input 4")
     E(chk, lambda: dev.pget("INPUT.I2S_RX_PIN", addr=pairs, length=1), "VC_ERR_ADDRESS", f"I2S_RX_PIN pair {pairs}")
@@ -187,7 +187,7 @@ def value_errors_leave_state(dev, profile, chk):
     rate = dev.pget("INPUT.I2S_RX_RATE", length=4)
     nch = dev.pget_u8("INPUT.I2S_RX_CHANNELS")
     blocks = input_blocks(dev)
-    E(chk, lambda: dev.pset("INPUT.SOURCE", b"\x07"), "VC_ERR_VALUE", "source 7")
+    E(chk, lambda: dev.pset("INPUT.SOURCE", b"\x7f"), "VC_ERR_VALUE", "source 127")
     out = blocks["count"] if blocks["spdif"] else 0       # first S/PDIF input outside the block
     if out < 4:
         E(chk, lambda: dev.pset("INPUT.SOURCE", bytes([spdif_source(out)])), "VC_ERR_STATE",
