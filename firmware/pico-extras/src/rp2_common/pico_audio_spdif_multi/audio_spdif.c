@@ -92,10 +92,19 @@ static uint8_t spdif_channel_status[5] = {
     0x0B,  // Byte 4: max=24bit, word length=24bit (0x01 | 0x0A)
 };
 
+// With no pin only the counters move after a reset. The reset itself always stamps the
+// ring: the preamble counts in each word set a subframe's length, so words of another
+// format would change the rate at which the ring is read.
+static inline __attribute__((always_inline))
+bool spdif_has_pin(const audio_spdif_instance_t *inst) {
+    return inst->pin != AUDIO_SPDIF_PIN_NONE;
+}
+
 // Stamp n silence frames at absolute frames [e, e+n). Always inline:
 // callers run while flash may be unavailable.
 static inline __attribute__((always_inline))
 void stamp_silence_run(const audio_spdif_instance_t *inst, uint32_t e, uint32_t n) {
+    if (!spdif_has_pin(inst)) return;
     spdif_stamp_silence(inst->ring, RING_FRAMES, spdif_channel_status, e, n);
 }
 
@@ -103,11 +112,14 @@ void stamp_silence_run(const audio_spdif_instance_t *inst, uint32_t e, uint32_t 
 static inline __attribute__((always_inline))
 void stamp_audio_run(const audio_spdif_instance_t *inst, uint32_t w,
                      const int32_t *l, const int32_t *r, uint32_t n) {
+    if (!spdif_has_pin(inst)) return;
     spdif_stamp_audio(inst->ring, RING_FRAMES, spdif_channel_status, w, l, r, n);
 }
 
-// (Re)initialise an instance's SM with the block's loaded program.
+// (Re)initialise an instance's SM with the block's loaded program. With no pin the SM
+// leaves its old GPIO, which another output on this PIO may take.
 static void spdif_sm_init(audio_spdif_instance_t *inst, uint pin) {
+    if (pin == AUDIO_SPDIF_PIN_NONE) pin = AUDIO_SPDIF_PADLESS_PIO_PIN;
     uint idx = pio_get_index(inst->pio);
     assert(pio_program_offset[idx] >= 0);
     uint offset = (uint)pio_program_offset[idx];
@@ -220,9 +232,9 @@ void audio_spdif_ring_reset(audio_spdif_instance_t *inst) {
     // Stamp the whole ring with valid CURRENT-format silence: the re-arm
     // prefetches into the PIO FIFO straight from position 0, and after an
     // output-type switch (shared store) or at boot (uninitialized RAM) the raw
-    // contents are not valid for this format. Must follow the read-addr
-    // re-anchor above so the pump's consumed read is exactly zero.
-    audio_spdif_ring_silence_pump(inst, RING_FRAMES);
+    // contents are not valid for this format.
+    spdif_stamp_silence(inst->ring, RING_FRAMES, spdif_channel_status, 0, RING_FRAMES);
+    inst->erased_frames = RING_FRAMES;
 }
 
 SPDIF_TIME_CRITICAL
@@ -464,7 +476,7 @@ void audio_spdif_setup(audio_spdif_instance_t *inst, uint32_t sample_freq,
     audio_spdif_ring_reset(inst);
 
     // GPIO init for this PIO block
-    pio_gpio_init(inst->pio, config->pin);
+    if (config->pin != AUDIO_SPDIF_PIN_NONE) pio_gpio_init(inst->pio, config->pin);
 
     // Claim SM
     pio_sm_claim(inst->pio, inst->pio_sm);
@@ -499,6 +511,7 @@ void audio_spdif_setup(audio_spdif_instance_t *inst, uint32_t sample_freq,
 // Release the pin to high-Z, but only while it is still muxed to our PIO: a
 // pin another subsystem claimed (SIO, GPCK, another PIO) is no longer ours.
 static void spdif_release_pin(audio_spdif_instance_t *inst) {
+    if (!spdif_has_pin(inst)) return;
     if (gpio_get_function(inst->pin) != (gpio_function_t)pio_get_funcsel(inst->pio)) return;
     gpio_set_function(inst->pin, GPIO_FUNC_NULL);
     gpio_set_dir(inst->pin, GPIO_IN);
@@ -522,7 +535,7 @@ void audio_spdif_attach_pin(audio_spdif_instance_t *inst, uint new_pin) {
     ring_dma_stop(inst);
 
     // Claim new pin for PIO
-    pio_gpio_init(inst->pio, new_pin);
+    if (new_pin != AUDIO_SPDIF_PIN_NONE) pio_gpio_init(inst->pio, new_pin);
 
     // Reinitialize SM with new pin using the block's loaded program
     spdif_sm_init(inst, new_pin);

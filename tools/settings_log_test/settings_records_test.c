@@ -48,7 +48,9 @@ static void *live_ptr(uint8_t tag) {
 static void set_wiring(const WiringRecord *w) {
     memcpy(output_pins, w->output_pins, NUM_PIN_OUTPUTS);
     memcpy(output_pins_r, w->output_pins_r, NUM_PIN_OUTPUTS);
-    memcpy(output_types, w->output_types, NUM_SPDIF_INSTANCES);
+    memcpy(output_setup.types, w->output_types, NUM_SPDIF_INSTANCES);
+    output_setup.count = w->output_block & OUTPUT_BLOCK_COUNT;
+    output_setup.on = !(w->output_block & OUTPUT_BLOCK_OFF);
     memcpy(output_pwm_levels, w->output_pwm_levels, NUM_SPDIF_INSTANCES);
     i2s_bck_pin = w->i2s_bck_pin;
     i2s_mck_pin = w->i2s_mck_pin;
@@ -113,6 +115,7 @@ static void sample(uint8_t tag, uint8_t mark, void *rec) {
         for (uint8_t i = 0; i < SPDIF_RX_NUM_INPUTS - 1; i++) *wiring_spdif_ext_pin(w, i) = (uint8_t)(70 + i);
         w->i2s_clock_mode = 1; w->i2s_clock_pin_mode = 1; w->i2s_bck_pin_slave = 73;
         w->adat_input_pin = 74; w->adat_input_enabled = 1; w->adat_input_clock_mode = 1;
+        w->output_block = output_block_encode(!PICO_RP2350 || mark % 2, (uint8_t)(1 + mark % NUM_SPDIF_INSTANCES));
         break;
     }
     case REC_MASTER_VOLUME: *(float *)rec = -(float)mark / 2; break;
@@ -163,7 +166,7 @@ static void test_rows(void) {
     for (uint8_t t = 1; t < REC_COUNT; t++) {
         const RecordRow *r = &k_rows[t];
         CHECK(r->size && r->size <= MAX_REC && r->version && r->check && (r->ram || r->live), "record %u: a whole row", t);
-        CHECK(sizeof(WiringRecord) == 43 && r->size + 8u <= SETTINGS_SCRATCH_BYTES, "record %u: fits the scratch", t);
+        CHECK(sizeof(WiringRecord) == 44 && r->size + 8u <= SETTINGS_SCRATCH_BYTES, "record %u: fits the scratch", t);
         settings_get(t, a);
         memcpy(b, a, sizeof b);
         r->check(b);
@@ -326,6 +329,30 @@ static void test_undo(void) {
     CHECK(!device_settings.uart.enabled, "a first save is undone to the defaults");
 }
 
+// The switch and count: what a record may hold, and what comes back live.
+static void test_output_block(void) {
+    WiringRecord w;
+    for (unsigned b = 0; b < 256; b++) {
+        wiring_defaults(&w);
+        w.output_block = (uint8_t)b;
+        wiring_check(&w);
+        const unsigned count = b & 7, valid = count >= 1 && count <= NUM_SPDIF_INSTANCES ? count : NUM_SPDIF_INSTANCES;
+        CHECK(w.output_block == (valid | (PICO_RP2350 ? b & 0x80 : 0)), "output block 0x%02x", b);
+    }
+    for (uint8_t on = PICO_RP2350 ? 0 : 1; on <= 1; on++)
+        for (uint8_t count = 1; count <= NUM_SPDIF_INSTANCES; count++) {
+            new_device();
+            output_setup.on = on, output_setup.count = count, output_setup.types[1] = OUTPUT_TYPE_PWM;
+            CHECK(settings_save(REC_BIT(REC_WIRING)) == PRESET_OK, "store %u %u", on, count);
+            output_setup = (OutputSetup){.count = NUM_SPDIF_INSTANCES, .on = 1};
+            boot();
+            settings_get(REC_WIRING, &w);
+            wiring_use_device(&w, NULL, INPUT_SOURCE_USB, PIN_VALIDATE_BOOT);
+            CHECK(output_setup.on == on && output_setup.count == count && output_setup.types[1] == OUTPUT_TYPE_PWM,
+                  "%u of the slots, switch %u, after a restart", count, on);
+        }
+}
+
 // Records longer, shorter, newer or damaged compared to what this firmware writes.
 static void test_other_lengths(void) {
     static uint32_t page[FLASH_LAYOUT_PAGE / 4], rec[MAX_REC / 4 + 4], got[MAX_REC / 4];
@@ -342,6 +369,14 @@ static void test_other_lengths(void) {
     uint16_t len;
     uint8_t ver;
     CHECK(settings_log_find(REC_WIRING, &len, &ver) && len == sizeof(WiringRecord), "and it is completed in flash");
+
+    // One from before the switch and count, which end the record: every slot, switched on.
+    sample(REC_WIRING, 4, rec);
+    r = (LogRecord){REC_WIRING, 1, 43, rec};
+    CHECK(settings_log_write(&r, 1, (uint8_t *)page), "a 43-byte record");
+    boot();
+    settings_get(REC_WIRING, &w);
+    CHECK(!memcmp(&w, rec, 43) && w.output_block == NUM_SPDIF_INSTANCES, "all slots, switched on");
 
     // A longer one from newer firmware: its tail survives a save here.
     sample(REC_BOARD_NAME, 1, rec);
@@ -573,6 +608,7 @@ int main(void) {
     test_refusals();
     test_copies();
     test_undo();
+    test_output_block();
     test_other_lengths();
     test_upgrade();
     printf("settings_records_test (RP%s): %d checks, %d failed: %s\n", PICO_RP2350 ? "2350" : "2040", g_checks, g_fail,

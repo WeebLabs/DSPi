@@ -459,6 +459,7 @@ static void wiring_from_dir(WiringRecord *w, const void *const at[B_COUNT], cons
         // Data from before PWM existed can never select it.
         if (!saved && w->output_types[i] == OUTPUT_TYPE_PWM) w->output_types[i] = OUTPUT_TYPE_SPDIF;
     }
+    w->output_block = output_block_encode(1, NUM_SPDIF_INSTANCES);
 }
 
 static uint8_t startup_slot(const DirIndex *ix) {

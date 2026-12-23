@@ -108,7 +108,7 @@ void pin_state_add(PinState *st, uint8_t gpio, uint8_t fn, uint8_t idx,
 typedef struct {
     uint8_t output_pins[NUM_PIN_OUTPUTS];          // one per output slot (PWM: left)
     uint8_t output_pins_r[NUM_PIN_OUTPUTS];        // PWM right pin, stored for every slot
-    uint8_t output_types[NUM_SPDIF_INSTANCES];
+    OutputSetup outputs;                           // a pin of a slot not in use blocks nothing
     uint8_t input_source;
     uint8_t bck_pin[2];                            // [0] master or unified, [1] slave
     uint8_t clock_pin_mode;
@@ -188,10 +188,11 @@ uint8_t pin_check_set(uint8_t fn, uint8_t idx, uint8_t pin0, uint8_t pin1);
 // ---- Start checks: a function about to begin using its stored pins ----
 
 uint8_t pin_start_check(uint8_t fn, uint8_t idx);
-// Output slot `slot` becomes `type`, an input block changes its switch or count, or the
-// clock mode or clock-pin mode changes. Each judges every pin it brings into use as one
-// unit and refuses before anything changes.
+// Output slot `slot` becomes `type`, the outputs or an input block change their switch or
+// count, or the clock mode or clock-pin mode changes. Each judges every pin it brings into
+// use as one unit and refuses before anything changes.
 uint8_t pin_start_check_output_type(uint8_t slot, uint8_t type);
+uint8_t pin_start_check_output_block(uint8_t on, uint8_t count);
 uint8_t pin_start_check_spdif_rx(uint8_t enabled, uint8_t count);
 uint8_t pin_start_check_i2s_rx(uint8_t enabled, uint8_t pairs);
 uint8_t pin_start_check_clock(uint8_t clock_pin_mode, uint8_t clock_mode);

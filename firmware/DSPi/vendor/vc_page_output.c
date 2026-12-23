@@ -1,6 +1,6 @@
 /*
  * vc_page_output.c: OUTPUT page. Command set: vendor_command_overhaul_plan.md section 5.4.
- * Type and pin moves only queue work: the main loop applies them inside the
+ * Type, slot count, switch and pin changes only queue work: the main loop applies them inside the
  * muted pipeline reset that keeps every output slot in phase.
  */
 
@@ -17,95 +17,177 @@
 #include "adat_output.h"
 #include "dac_hw_mute.h"
 #include "bulk_params.h"
+#include "wiring_record.h"
 #include "notify.h"
 #include "hardware/sync.h"
 
 // ---- Type and pins ----
 
+// Always the type the user chose, also for a slot not in use.
 static VcResult output_type_get(VcCtx *c) {
-    c->out[0] = output_types[c->addr];
+    c->out[0] = output_setup.types[c->addr];
     return VC_OK;
 }
 
-// The slot's type as the main loop will run it.
-static uint8_t slot_type_eventual(uint8_t slot) {
-    return (output_type_change_mask & (1u << slot)) ? pending_output_types[slot] : output_types[slot];
+// In use now, or once the queued changes are made. Any other slot only stores its settings.
+static bool slot_used(uint8_t slot) {
+    const OutputSetup eventual = output_setup_eventual();
+    return output_slot_used(&output_setup, slot) || output_slot_used(&eventual, slot);
+}
+
+// PWM chosen now, or once the queued changes are made.
+static bool slot_chose_pwm(uint8_t slot) {
+    return output_setup.types[slot] == OUTPUT_TYPE_PWM || output_setup_eventual().types[slot] == OUTPUT_TYPE_PWM;
 }
 
 static uint8_t slot_level_eventual(uint8_t slot) {
     return (pwm_level_change_mask & (1u << slot)) ? pending_pwm_levels[slot] : output_pwm_levels[slot];
 }
 
-// Every slot's type as the main loop will run it.
-static void slot_types_eventual(uint8_t *types) {
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
-        types[i] = slot_type_eventual(i);
+// True while no slot may start PWM: a NOT_PWM latency option, or a rate with no exact split.
+static bool pwm_barred(void) {
+    const OutputLatencyOption *o = output_latency_find(output_latency_selected());
+    uint32_t k, top;
+    return (o && (o->flags & OUTPUT_LATENCY_FLAG_NOT_PWM)) || !audio_pwm_rate_params(output_rate_hz, &k, &top);
 }
 
-// A switch to PWM, judged by the main loop's own rule (pwm_slot_check.h) so its
-// backstop can only fail for what changes after the SET. No rate split is a state
-// refusal; anything else is a pin refusal.
-static VcResult pwm_switch_check(uint8_t slot) {
+// `slot` starts to run PWM under `after`, judged by the main loop's own rule (pwm_slot_check.h)
+// so its backstop can only fail for what changes after the SET.
+static VcResult pwm_start_check(const OutputSetup *after, uint8_t slot) {
     uint8_t types[NUM_SPDIF_INSTANCES];
-    slot_types_eventual(types);
-    types[slot] = OUTPUT_TYPE_PWM;
-    uint32_t k, top;
-    if (!audio_pwm_rate_params(output_rate_hz, &k, &top)) return VC_ERR_STATE;
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) types[i] = output_slot_runs(after, i);
     return pwm_slot_pins_valid(slot, types, output_pins, output_pins_r, output_rate_hz)
                ? VC_OK : VC_ERR_PIN_IN_USE;
 }
 
+// Judged against the setup the change would produce. A slot that brings the I2S clocks up
+// checks the clock pair too.
+static VcResult output_type_check(uint8_t slot, uint8_t new_type) {
+    OutputSetup after = output_setup_eventual();
+    if (!output_slot_used(&after, slot)) return VC_OK;   // judged when it starts
+    after.types[slot] = new_type;
+    if (new_type == OUTPUT_TYPE_PWM && pwm_barred()) return VC_ERR_STATE;
+    // The live type needs no check: it holds its pins until the main loop has switched.
+    if (!output_slot_used(&output_setup, slot) || new_type != output_setup.types[slot]) {
+        uint8_t st = pin_start_check_output_type(slot, new_type);
+        if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
+    }
+    return new_type == OUTPUT_TYPE_PWM ? pwm_start_check(&after, slot) : VC_OK;
+}
+
 // Notified at request time against the eventual type; the main loop applies it.
-// A slot that brings the I2S clocks up checks the clock pair first; a PWM slot
-// checks its pin pair and is refused while a NOT_PWM latency option is selected.
 static VcResult output_type_set(VcCtx *c) {
     uint8_t slot = (uint8_t)c->addr;
     uint8_t new_type = vc_in_u8(c, 0);
     if (new_type >= OUTPUT_TYPE_COUNT) return VC_ERR_VALUE;
-    if (new_type == OUTPUT_TYPE_PWM && slot_type_eventual(slot) != OUTPUT_TYPE_PWM) {
-        const OutputLatencyOption *o = output_latency_find(output_latency_selected());
-        if (o && (o->flags & OUTPUT_LATENCY_FLAG_NOT_PWM)) return VC_ERR_STATE;
-    }
+    const OutputSetup eventual = output_setup_eventual();
     // Judged against the eventual type, so a revert also replaces a queued switch.
-    if (new_type != slot_type_eventual(slot)) {
-        if (new_type != output_types[slot]) {
-            uint8_t st = pin_start_check_output_type(slot, new_type);
-            if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
+    if (new_type != eventual.types[slot]) {
+        VcResult r = output_type_check(slot, new_type);
+        if (r != VC_OK) return r;
+        // A queued bit also waits for the main loop, or it would overwrite the value stored here.
+        if (slot_used(slot) || (output_type_change_mask & (1u << slot))) {
+            pending_output_types[slot] = new_type;
+            __dmb();
+            output_type_change_mask |= (uint8_t)(1u << slot);
+        } else {
+            uint8_t old_types[NUM_SPDIF_INSTANCES];
+            memcpy(old_types, output_setup.types, NUM_SPDIF_INSTANCES);
+            output_setup.types[slot] = new_type;
+            output_default_names_follow(old_types, output_setup.types);
         }
-        if (new_type == OUTPUT_TYPE_PWM) {
-            VcResult r = pwm_switch_check(slot);
-            if (r != VC_OK) return r;
-        }
-        pending_output_types[slot] = new_type;
-        __dmb();
-        output_type_change_mask |= (uint8_t)(1u << slot);
     }
     notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_types) + slot),
                        1, &new_type);
     return VC_OK;
 }
 
+// ---- Slots in use ----
+
+// All or nothing: every slot the change starts must be able to run, or nothing changes.
+static VcResult output_block_check(const OutputSetup *before, const OutputSetup *after) {
+    uint8_t st = pin_start_check_output_block(after->on, after->count);
+    if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_slot_runs(after, i) != OUTPUT_TYPE_PWM || output_slot_used(before, i)) continue;
+        if (output_types[i] == OUTPUT_TYPE_PWM) continue;   // a queued stop is taken back
+        if (pwm_barred()) return VC_ERR_STATE;
+        VcResult r = pwm_start_check(after, i);
+        if (r != VC_OK) return r;
+    }
+    return VC_OK;
+}
+
+static VcResult output_block_set(uint8_t on, uint8_t count) {
+    const OutputSetup before = output_setup_eventual();
+    OutputSetup after = before;
+    after.on = on;
+    after.count = count;
+    if (on == before.on && count == before.count) return VC_OK;
+    VcResult r = output_block_check(&before, &after);
+    if (r != VC_OK) return r;
+    if (on || output_setup.on || output_block_change_pending) {
+        pending_output_on = on;
+        pending_output_count = count;
+        __dmb();
+        output_block_change_pending = true;
+    } else {
+        output_setup.count = count;   // switched off: nothing runs that could change
+    }
+    uint8_t v = output_block_encode(on, count);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.output_block), 1, &v);
+    return VC_OK;
+}
+
+static VcResult output_slot_count_get(VcCtx *c) {
+    c->out[0] = output_setup.count;
+    return VC_OK;
+}
+
+static VcResult output_slot_count_set(VcCtx *c) {
+    uint8_t v = vc_in_u8(c, 0);
+    if (v < 1 || v > NUM_SPDIF_INSTANCES) return VC_ERR_VALUE;
+    return output_block_set(output_setup_eventual().on, v);
+}
+
+#if PICO_RP2350
+static VcResult output_enable_get(VcCtx *c) {
+    c->out[0] = output_setup.on;
+    return VC_OK;
+}
+
+static VcResult output_enable_set(VcCtx *c) {
+    uint8_t v = vc_in_u8(c, 0);
+    if (v > 1) return VC_ERR_VALUE;
+    return output_block_set(v, output_setup_eventual().count);
+}
+#endif
+
+// ---- Pins and PWM level ----
+
 static VcResult output_pin_get(VcCtx *c) {
     c->out[0] = output_pins[c->addr];
     return VC_OK;
 }
 
-// A PWM slot (live or queued) judges its pair as one PWM_OUT unit, else the data pin alone.
+// A PWM slot (now or queued) judges its pair as one PWM_OUT unit, else the data pin alone.
+// A slot not in use is judged on validity only (pin_check_set()).
 static uint8_t slot_pins_check(uint8_t slot, uint8_t pin_l, uint8_t pin_r) {
-    if (output_types[slot] == OUTPUT_TYPE_PWM || slot_type_eventual(slot) == OUTPUT_TYPE_PWM)
+    if (slot_chose_pwm(slot))
         return pin_check_set(PIN_FN_PWM_OUT, slot, pin_l, pin_r);
     (void)pin_r;   // a stored right pin blocks nothing while the slot is not PWM
     return pin_check_set(PIN_FN_OUTPUT, slot, pin_l, 0xFF);
 }
 
 // RAM-only; process_pin_changes() restarts the slot in phase with the others. A right
-// pin alone restarts nothing unless the slot runs PWM now (a queued switch takes it).
+// pin alone restarts nothing unless the slot runs PWM now (a queued switch takes it). A slot
+// not in use takes its pins when it starts.
 static void slot_pins_commit(uint8_t slot, uint8_t pin_l, uint8_t pin_r) {
     bool moved = pin_l != output_pins[slot] ||
                  (pin_r != output_pins_r[slot] && output_types[slot] == OUTPUT_TYPE_PWM);
     output_pins[slot] = pin_l;
     output_pins_r[slot] = pin_r;
-    if (moved) output_pin_change_mask |= (uint8_t)(1u << slot);
+    if (moved && slot_used(slot)) output_pin_change_mask |= (uint8_t)(1u << slot);
 }
 
 // The right pin follows the left one when the pair would otherwise break.
@@ -142,8 +224,7 @@ static VcResult output_pin_r_set(VcCtx *c) {
     if (reset) new_r = pin_pwm_partner(output_pins[slot], 0xFF);
     if (new_r != output_pins_r[slot]) {
         // A reset on a slot not on PWM stores the partner unchecked, as a left-pin SET does.
-        bool pwm = output_types[slot] == OUTPUT_TYPE_PWM || slot_type_eventual(slot) == OUTPUT_TYPE_PWM;
-        if (!reset || pwm) {
+        if (!reset || slot_chose_pwm(slot)) {
             uint8_t status = pin_check_set(PIN_FN_PWM_OUT, slot, output_pins[slot], new_r);
             if (status != PIN_CONFIG_SUCCESS) return vc_from_pin_status(status);
         }

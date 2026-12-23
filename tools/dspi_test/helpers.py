@@ -426,7 +426,7 @@ def _gpio_owners_legacy(dev, profile) -> dict:
     def add(pin, who):
         if pin != 0xFF:
             own.setdefault(pin, set()).add(who)
-    for i in range(profile.num_pin_outputs):
+    for i in slots_in_use(dev, profile):
         add(u8("OUTPUT.PIN", i), f"output{i}")
     cfg = dev.pget("INPUT.SPDIF_RX_CONFIG", length=7)
     for i in range(cfg[0]):
@@ -503,8 +503,33 @@ def pwm_capable(dev) -> bool:
     return has_command(dev, "OUTPUT.PWM_LEVEL")
 
 
+def main_outputs_on(dev) -> bool:
+    """The main output switch. Always on where it does not exist (RP2040 and older firmware)."""
+    return not has_command(dev, "OUTPUT.ENABLE") or bool(dev.pget_u8("OUTPUT.ENABLE"))
+
+
+def slots_in_use(dev, profile) -> list:
+    """Output slots in use now. The others are stopped and hold no pin."""
+    if not main_outputs_on(dev):
+        return []
+    n = dev.pget_u8("OUTPUT.SLOT_COUNT") if has_command(dev, "OUTPUT.SLOT_COUNT") else profile.num_spdif
+    return list(range(n))
+
+
+def held_output_pin(dev) -> int:
+    """Output slot 0's GPIO, for tests that need one an output holds. Skips while the main outputs are off."""
+    if not main_outputs_on(dev):
+        raise Skip("the main outputs are switched off, so no output holds a GPIO")
+    return dev.pget_u8("OUTPUT.PIN", 0)
+
+
+def any_slot_type(dev, profile, t) -> bool:
+    """A slot in use has type `t`."""
+    return any(dev.pget_u8("OUTPUT.TYPE", s) == t for s in slots_in_use(dev, profile))
+
+
 def any_slot_pwm(dev, profile) -> bool:
-    return any(dev.pget_u8("OUTPUT.TYPE", s) == TYPE_PWM for s in range(profile.num_spdif))
+    return any_slot_type(dev, profile, TYPE_PWM)
 
 
 def poll_type(dev, slot, want, timeout_s=2.0) -> bool:

@@ -50,6 +50,12 @@ extern "C" {
 
 #define PICO_AUDIO_SPDIF_MAX_INSTANCES 4
 
+// Pin value of an instance that runs, and keeps its place in time, with no GPIO.
+#define AUDIO_SPDIF_PIN_NONE 0xFFu
+// Where such an instance's state machine points. It must have no pad, so a part that
+// has this GPIO must never hand it out as an output pin (vc_pins.c is_valid_gpio_pin()).
+#define AUDIO_SPDIF_PADLESS_PIO_PIN 31u
+
 #include "hardware/pio.h"
 
 /** \brief Per-instance state for an S/PDIF output
@@ -70,7 +76,7 @@ typedef struct audio_spdif_instance {
     uint8_t pio_sm;
     uint8_t dma_channel;
     uint8_t dma_reload_channel; // RP2040 only: free-running reload pair partner
-    uint8_t pin;
+    uint8_t pin;                // or AUDIO_SPDIF_PIN_NONE
     uint8_t instance_index;     // Stable slot identity (== dma_channel)
 
     // Runtime state
@@ -107,7 +113,7 @@ typedef struct audio_spdif_instance {
  * \ingroup audio_spdif
  */
 typedef struct audio_spdif_config {
-    uint8_t pin;
+    uint8_t pin;                // or AUDIO_SPDIF_PIN_NONE
     uint8_t dma_channel;
     uint8_t dma_reload_channel; // RP2040 only: reload partner (ignored on RP2350)
     uint8_t pio_sm;
@@ -159,7 +165,7 @@ void audio_spdif_change_pin(audio_spdif_instance_t *inst, uint new_pin);
  * (so a pin swap between outputs cannot release a pin another output just took).
  *
  * \param inst The S/PDIF instance (must be disabled)
- * \param new_pin The new GPIO pin number
+ * \param new_pin The new GPIO pin number, or AUDIO_SPDIF_PIN_NONE
  */
 void audio_spdif_attach_pin(audio_spdif_instance_t *inst, uint new_pin);
 

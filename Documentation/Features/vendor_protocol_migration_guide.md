@@ -24,7 +24,7 @@ Porting a host comes down to seven changes.
 4. **Turn write-as-reads into writes.** 34 old commands changed state through an IN transfer and answered a status byte. They are now ordinary SETs, and an action with no value is a SET with no payload.
 5. **Treat a STALL as a refusal.** A rejected request now fails explicitly. On USB it STALLs, and `SYS.LAST_RESULT` says why. On UART and I2C the status byte carries the reason.
 6. **Re-check every reply length.** Most replies kept their 1.1.6 bytes exactly. A few changed or split. Section 7 lists every reply length and says which ones changed.
-7. **Regenerate the bulk struct.** `WireBulkParams` changed from version 32 and 6136 bytes to version 41 and 5692 bytes, and most section offsets moved. A bulk SET must match the version and length exactly (section 9).
+7. **Regenerate the bulk struct.** `WireBulkParams` changed from version 32 and 6136 bytes to version 42 and 5692 bytes, and most section offsets moved. A bulk SET must match the version and length exactly (section 9).
 
 1.1.7-beta4 changed how settings are stored. Every device setting now saves itself, so the 1.1.6 save commands have no successor. A preset holds the sound and the input, and never the wiring, the limiter, the decode settings, LG Sound Sync or the master volume. `STORE.SAVE_STATE` shows what still waits to be saved, and `STORE.SAVE_NOW` writes it at once. The rules are in `Documentation/commands.md`, "Saving device settings".
 
@@ -60,7 +60,7 @@ The host appendices in section 13 cover the ESP32 front panel, DSPi Console for 
 - **Actions are zero-length SETs.** A request that does something, such as loading a preset or clearing clip flags, is a SET with `wLength` 0. Reads never change anything.
 - **Failure is explicit.** A refused request STALLs on USB and returns a result code on UART and I2C. 1.1.6 accepted most bad writes silently and changed nothing. 1.1.7 tells you.
 - **Discovery.** The device reports its pages, page revisions and the commands each page implements. A host decides whether a feature exists by asking the device, not by comparing firmware versions.
-- **The bulk blob changed.** `WireBulkParams` is format version 41, 5692 bytes, the same on both platforms. The layout is new and all offsets moved (section 9.1). A bulk SET must match the version and length exactly, so regenerate the struct (section 9).
+- **The bulk blob changed.** `WireBulkParams` is format version 42, 5692 bytes, the same on both platforms. The layout is new and all offsets moved (section 9.1). A bulk SET must match the version and length exactly, so regenerate the struct (section 9).
 
 ### 2.2 What did not change
 
@@ -1218,7 +1218,7 @@ A clip that lands between the two requests is cleared without being seen. The fl
 
 #### `SET_ALL_PARAMS` (0xA1)
 
-The blob changed to format version 41 and 5692 bytes (section 9.1), and the length rule is now strict. Send exactly 5692 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. 1.1.6 ACKed and ignored a payload of 64 bytes or fewer and STALLed other wrong lengths at SETUP. 1.1.7 STALLs every length other than 5692 at SETUP with `VC_ERR_LENGTH`, and a header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` instead of being dropped after the ACK. Section 9 has the details.
+The blob changed to format version 42 and 5692 bytes (section 9.1), and the length rule is now strict. Send exactly 5692 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. 1.1.6 ACKed and ignored a payload of 64 bytes or fewer and STALLed other wrong lengths at SETUP. 1.1.7 STALLs every length other than 5692 at SETUP with `VC_ERR_LENGTH`, and a header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` instead of being dropped after the ACK. Section 9 has the details.
 
 ### 6.6 Former write-as-reads
 
@@ -1427,6 +1427,8 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `OUTPUT.PIN_R` | 0x04 | 0x13 | pin output | 1 |  |  |
 | `OUTPUT.PWM_PIN_AVAIL` | 0x04 | 0x14 | pin output | 40 |  |  |
 | `OUTPUT.PWM_LEVEL` | 0x04 | 0x15 | output slot | 1 |  |  |
+| `OUTPUT.SLOT_COUNT` | 0x04 | 0x16 | none | 1 |  |  |
+| `OUTPUT.ENABLE` | 0x04 | 0x17 | none | 1 | RP2350 only |  |
 | `OUTPUT.LATENCY` | 0x04 | 0x20 | none | 1 |  |  |
 | `OUTPUT.LATENCY_STATUS` | 0x04 | 0x21 | none | 12 |  |  |
 | `OUTPUT.LATENCY_OPTIONS` | 0x04 | 0x22 | none | var |  | 8 x options (`OUTPUT.LATENCY_STATUS` byte 9). 56 today |
@@ -2011,7 +2013,7 @@ Flag `0x40` (match channels exactly) and flag `0x80` (require every channel) nee
 
 ### 9.1 The blob grew
 
-*Updated 2026-12-23.* `WireBulkParams` is format version 41 and 5692 bytes on both platforms. 1.1.6 shipped format version 32 at 6136 bytes. The layout is new, so regenerate the struct instead of patching it.
+*Updated 2026-12-23.* `WireBulkParams` is format version 42 and 5692 bytes on both platforms. 1.1.6 shipped format version 32 at 6136 bytes. The layout is new, so regenerate the struct instead of patching it.
 
 - The sound comes first, then the preset options and the device sections from offset 5472. A SET applies the second part only with header flag bit 0.
 - Every field has one place. The first preamp field, the retired section, the second upmixer section and the separate pin, I2S, ADAT and input sections are gone. All wiring is in one 44-byte `wiring` section.
@@ -2072,7 +2074,7 @@ The 1.1.6 notifications did not change. One event is new, `SAVE_STATE` (`0x18`),
 
 - They arrive on bulk IN endpoint `0x83` of interface 2, in packets of up to 64 bytes. With nothing queued, a 1-byte idle packet `00` goes out after 100 ms of quiet.
 - Every packet except the idle packet and the legacy master volume packet starts `[0x02, event, flags, seq]`. The events, their numbers and their layouts are the same as in 1.1.6 (`Documentation/commands.md` section 21).
-- `PARAM_CHANGED` names the changed field by its byte offset in `WireBulkParams`. Those offsets follow the version 41 layout (9.1), so a host that dispatches on the offset must take them from its regenerated struct. Notifications never name a command. A SET through a 1.1.7 command produces the same notifications as the 1.1.6 opcode it replaces.
+- `PARAM_CHANGED` names the changed field by its byte offset in `WireBulkParams`. Those offsets follow the version 42 layout (9.1), so a host that dispatches on the offset must take them from its regenerated struct. Notifications never name a command. A SET through a 1.1.7 command produces the same notifications as the 1.1.6 opcode it replaces.
 - The source byte still says where a change came from. It is 1 for a USB vendor SET, 2 for a bulk SET, 3 for a preset load, 4 for a sound reset, 5 for Control Surfaces, 6 for the firmware itself, 7 for the host's UAC1 volume or mute, 8 for the UART transport, 9 for the I2C transport, 10 for the UDP transport, 11 for Bluetooth LE and 12 for an automation.
 - On `BULK_INVALIDATED` or `PRESET_LOADED`, or on a gap in `seq`, re-read `STORE.ALL_PARAMS`, as before.
 - The same v2 packets are delivered over UART as type `0x40` frames when `XPORT.UART_CONFIG` enables them (11.5). The legacy master volume packet is USB only, and I2C has no notification channel.
@@ -3105,7 +3107,7 @@ With today's sync order, an unprobed sync against 1.1.6 stops at its first reque
 - Port from `release/v1.1.6`. The branches `room-correction`, `room_correction_poles`, `room_correction_scheduled_fit` and `zero2w` add protocol reads of their own and need the same port when they are rebased. The `overclock` branch sends 0x40 and 0x41 for the system clock, which have no command in 1.1.7 beta 1, so it cannot be ported yet.
 - Vendor a copy of `Documentation/protocol/dspi_commands.json` from the firmware tag you pair with, and generate the command constants from it (13.2.5). Never hand-copy numbers again.
 - Coordinate the Link changes (13.2.8) with the DSPi Link appendix (13.3). The Console embeds the same `commands.json` policy table and frame format as the other hubs and clients.
-- The bulk blob parser (`fetchAllParams`, `WireBulkParams`) must move from version 32 and 6136 bytes to version 41 and 5692 bytes (section 9.1).
+- The bulk blob parser (`fetchAllParams`, `WireBulkParams`) must move from version 32 and 6136 bytes to version 42 and 5692 bytes (section 9.1).
 - These stay exactly as they are. The hub's `SnapshotCache`, the notification path (`USBNotificationReader`, `applyNotifiedParamChange`, `InterruptMonitor`), `FirmwareVersion.fromPlatformReply` (`SYS.PLATFORM` has the same 7 bytes), CoreAudio streaming, and the Link frame wire format, which already carries a 16-bit `wIndex` (`Link/LinkFrames.swift`).
 - The "USB Protocol" section of the Console's own `CLAUDE.md` still describes 1.1.6 opcodes. Rewrite it from this guide once the port lands.
 
@@ -3498,7 +3500,7 @@ Three SETs cannot be derived and need a human decision.
 | UART config | `dspi_link_read_identity` | Exactly 8 bytes | `XPORT.UART_CONFIG`, 8 bytes, same layout |
 | Board name | `dspi_link_read_identity` | Exactly 32 bytes, else old firmware | `SYS.DEVICE_NAME`, 32 bytes on every build |
 | Meter frame | `hub.h` snapshot buffer, `decodeStatusFrame` | `2N + 7`, at most 132 | `MEAS.LEVELS`, 21 bytes on RP2040, 41 on RP2350 |
-| Bulk blob | snapshot, web `isSupportedBulkVersion` | 6136 bytes, format 30 to 32 | 5692 bytes, format 41 (9.1) |
+| Bulk blob | snapshot, web `isSupportedBulkVersion` | 6136 bytes, format 30 to 32 | 5692 bytes, format 42 (9.1) |
 | Volume read | `readDeviceVolume` in `volume.ts` | At least 4 bytes | `ROUTE.MASTER_VOLUME`, 4 bytes |
 | Largest non-bulk reply | `DSPI_UART_MAX_GET_REPLY_BYTES` 132, event pool small buffers | 132 bytes | 256 bytes. `MEAS.RTA_BINS` returns up to 256 per request (7.3) |
 | Swallowed analyser STOP | `answer_swallowed_stop`, `release_deferred_acks` | `OK` + `01` | `OK`, length 0 |
@@ -3599,7 +3601,7 @@ Tests to change.
 - Add `serde_json` to `[build-dependencies]` of `crates/dspi-proto`. It is already a workspace dependency. The current note in that `Cargo.toml`, saying the build script is dependency free, has to go.
 - Keep two devices to hand, one on 1.1.6 and one on 1.1.7, and both platforms if you can.
 
-The bulk blob codec (`crates/dspi-proto/src/wire.rs`, generated section offsets) must be regenerated from version 32 and 6136 bytes to version 41 and 5692 bytes (section 9.1). These stay exactly as they are. The notification parser (`crates/dspi-session/src/notify.rs`), the USB identity constants, `bmRequestType`, the 1024-byte chunking of the blob, the `.dspipreset` and filter-file formats, and the command grammar. Users keep typing `vol.user` and `eq.freq`. The undo journal, the write gate and the dry-run log are keyed by parameter path, so they survive unchanged.
+The bulk blob codec (`crates/dspi-proto/src/wire.rs`, generated section offsets) must be regenerated from version 32 and 6136 bytes to version 42 and 5692 bytes (section 9.1). These stay exactly as they are. The notification parser (`crates/dspi-session/src/notify.rs`), the USB identity constants, `bmRequestType`, the 1024-byte chunking of the blob, the `.dspipreset` and filter-file formats, and the command grammar. Users keep typing `vol.user` and `eq.freq`. The undo journal, the write gate and the dry-run log are keyed by parameter path, so they survive unchanged.
 
 #### 13.4.3 Transport and choke points
 

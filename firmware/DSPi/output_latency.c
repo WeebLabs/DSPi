@@ -8,7 +8,7 @@
 #include "notify.h"
 #include "audio_input.h"
 #include "config.h"
-#include "usb_audio.h"   // output_types, pending type switches
+#include "usb_audio.h"   // output_types, output_setup_eventual()
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 
@@ -89,10 +89,9 @@ uint8_t output_latency_take(void) {
 void output_latency_done(void) { s_queued.pending = false; }
 
 bool output_slots_any_pwm(void) {
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (output_types[i] == OUTPUT_TYPE_PWM) return true;
-        if ((output_type_change_mask & (1u << i)) && pending_output_types[i] == OUTPUT_TYPE_PWM) return true;
-    }
+    const OutputSetup eventual = output_setup_eventual();
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
+        if (output_types[i] == OUTPUT_TYPE_PWM || output_slot_runs(&eventual, i) == OUTPUT_TYPE_PWM) return true;
     return false;
 }
 

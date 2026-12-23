@@ -12,7 +12,8 @@ from .. import wire
 from ..device import Timeout
 from ..framework import Skip, test
 from ..helpers import (TYPE_I2S, TYPE_SPDIF, bool_roundtrip, expect_result, expect_stall,
-                       free_gpio, gpio_owners, has_command, held_by_others, input_blocks, invalid_gpios, poll_type,
+                       free_gpio, gpio_owners, has_command, held_by_others, input_blocks, invalid_gpios,
+                       main_outputs_on, poll_type,
                        push_bulk, read_bulk, restore_input_blocks, set_type, settle, spdif_rx_config, spdif_source,
                        try_set, wait_for)
 from ..profile import MAX_GPIO
@@ -242,7 +243,9 @@ def spdif_rx_pin_validation(dev, profile, chk):
         expect_stall(chk, lambda: dev.pset_u8("INPUT.SPDIF_RX_PIN", g, 0), "VC_ERR_PIN_INVALID", f"GPIO {g}")
     expect_result(chk, lambda: dev.pset_u8("INPUT.SPDIF_RX_PIN", orig, 0), "VC_OK", "same pin")
     out_pin = dev.pget_u8("OUTPUT.PIN", 0)
-    if spdif_rx_config(dev)["enabled"]:
+    if not main_outputs_on(dev):
+        chk.note("main outputs off: output 0 holds no GPIO, held-GPIO refusal not probed")
+    elif spdif_rx_config(dev)["enabled"]:
         expect_stall(chk, lambda: dev.pset_u8("INPUT.SPDIF_RX_PIN", out_pin, 0), "VC_ERR_PIN_IN_USE",
                      f"GPIO {out_pin} held by output 0")
     else:
@@ -275,9 +278,10 @@ def i2s_rx_pin_validation(dev, profile, chk):
     expect_result(chk, lambda: dev.pset_u8("INPUT.I2S_RX_PIN", orig, 0), "VC_OK", "same pin")
     # Pair 0 claims its pin only while the I2S block is on; otherwise it stores any valid GPIO.
     if dev.pget_u8("INPUT.I2S_RX_ENABLE"):
-        out_pin = dev.pget_u8("OUTPUT.PIN", 0)
-        expect_stall(chk, lambda: dev.pset_u8("INPUT.I2S_RX_PIN", out_pin, 0), "VC_ERR_PIN_IN_USE",
-                     f"GPIO {out_pin} held by output 0")
+        if main_outputs_on(dev):
+            out_pin = dev.pget_u8("OUTPUT.PIN", 0)
+            expect_stall(chk, lambda: dev.pset_u8("INPUT.I2S_RX_PIN", out_pin, 0), "VC_ERR_PIN_IN_USE",
+                         f"GPIO {out_pin} held by output 0")
         spdif_pin = dev.pget_u8("INPUT.SPDIF_RX_PIN", 0)
         if spdif_pin != orig and spdif_rx_config(dev)["enabled"]:
             expect_stall(chk, lambda: dev.pset_u8("INPUT.I2S_RX_PIN", spdif_pin, 0), "VC_ERR_PIN_IN_USE",

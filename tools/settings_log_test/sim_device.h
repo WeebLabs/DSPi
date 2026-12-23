@@ -55,7 +55,9 @@ bool tud_suspended(void) { return g_usb_sleeps; }
 bool watchdog_enable_caused_reboot(void) { return g_watchdog_reset; }
 
 // Accepted changes the main loop has not applied yet.
-volatile uint8_t output_type_change_mask, output_pin_change_mask;
+volatile uint8_t output_type_change_mask, output_pin_change_mask, pending_output_types[NUM_SPDIF_INSTANCES];
+volatile bool output_block_change_pending;
+volatile uint8_t pending_output_count, pending_output_on;
 volatile bool bulk_params_pending;
 volatile bool ctrl_set_uart_pending, ctrl_set_i2c_pending;
 bool dac_hw_mute_set_pending;
@@ -115,7 +117,8 @@ volatile uint8_t active_input_source, pending_input_source, pending_i2s_clock_mo
 volatile uint8_t pwm_level_change_mask, pending_pwm_levels[NUM_SPDIF_INSTANCES];
 volatile bool input_source_change_pending, i2s_clock_mode_change_pending, adat_clock_mode_change_pending;
 uint8_t output_pins[NUM_PIN_OUTPUTS], output_pins_r[NUM_PIN_OUTPUTS];
-uint8_t output_types[NUM_SPDIF_INSTANCES], output_pwm_levels[NUM_SPDIF_INSTANCES];
+OutputSetup output_setup = {.count = NUM_SPDIF_INSTANCES, .on = 1};
+uint8_t output_types[NUM_SPDIF_INSTANCES], output_pwm_levels[NUM_SPDIF_INSTANCES];   // no slot ever runs PWM here
 uint8_t spdif_rx_pin, spdif_rx_pin_ext[SPDIF_RX_NUM_INPUTS - 1], spdif_rx_enabled, spdif_rx_count = 1;
 uint8_t i2s_input_enabled, i2s_rx_pin[I2S_RX_MAX_PAIRS], i2s_input_channels, i2s_clock_mode;
 uint8_t i2s_clock_pin_mode, i2s_bck_pin_slave, i2s_bck_pin, i2s_mck_pin;
@@ -141,7 +144,7 @@ void pin_config_capture(PinConfig *c) {
                      .adat_rx_enabled = adat_input_enabled, .adat_rx_pin = adat_input_pin};
     memcpy(c->output_pins, output_pins, sizeof c->output_pins);
     memcpy(c->output_pins_r, output_pins_r, sizeof c->output_pins_r);
-    memcpy(c->output_types, output_types, sizeof c->output_types);
+    c->outputs = output_setup;
     c->spdif_rx_pin[0] = spdif_rx_pin;
     memcpy(c->spdif_rx_pin + 1, spdif_rx_pin_ext, sizeof spdif_rx_pin_ext);
     memcpy(c->i2s_rx_pin, i2s_rx_pin, sizeof c->i2s_rx_pin);
@@ -165,7 +168,7 @@ void pin_restore_apply(PinConfig *c, const PinConfig *fallback, uint8_t f, PinVa
     pin_config_validate(c, fallback ? fallback : &live, f, r);
     memcpy(output_pins, c->output_pins, sizeof c->output_pins);
     memcpy(output_pins_r, c->output_pins_r, sizeof c->output_pins_r);
-    memcpy(output_types, c->output_types, sizeof c->output_types);
+    output_setup = c->outputs;
     spdif_rx_pin = c->spdif_rx_pin[0];
     memcpy(spdif_rx_pin_ext, c->spdif_rx_pin + 1, sizeof spdif_rx_pin_ext);
     memcpy(i2s_rx_pin, c->i2s_rx_pin, sizeof c->i2s_rx_pin);

@@ -23,6 +23,7 @@
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
 #include "pico/audio_pwm_multi.h"   // audio_pwm_pin_pair_slice
+#include "pico/audio_spdif.h"       // AUDIO_SPDIF_PADLESS_PIO_PIN
 #ifdef DSPI_RADIO
 #include "wireless.h"   // wireless_present(): a plain Pico running the radio image gets the plain pin rules
 #endif
@@ -43,6 +44,7 @@ _Static_assert(PIN_STATE_MAX_CLAIMS <= 255, "PinState.count is a uint8_t");
 
 bool is_valid_gpio_pin(uint8_t pin) {
 #ifdef DSPI_PLATFORM_PINS
+    if (pin == AUDIO_SPDIF_PADLESS_PIO_PIN) return false;   // an S/PDIF slot with no pin runs there
 #ifdef DSPI_RADIO
     // The CYW43439 bus (radio/radio_port.h): a platform table must not hand these out.
     if (wireless_present() && ((pin >= 23 && pin <= 25) || pin == 29)) return false;
@@ -106,7 +108,7 @@ void pin_config_capture(PinConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     memcpy(cfg->output_pins, output_pins, NUM_PIN_OUTPUTS);
     memcpy(cfg->output_pins_r, output_pins_r, NUM_PIN_OUTPUTS);
-    memcpy(cfg->output_types, output_types, NUM_SPDIF_INSTANCES);
+    cfg->outputs = output_setup;
     cfg->input_source = active_input_source;
     cfg->bck_pin[0] = i2s_bck_pin;
     cfg->bck_pin[1] = i2s_bck_pin_slave;
@@ -138,6 +140,8 @@ void pin_config_defaults(PinConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     memcpy(cfg->output_pins, default_output_pins, NUM_PIN_OUTPUTS);
     for (uint8_t i = 0; i < NUM_PIN_OUTPUTS; i++) cfg->output_pins_r[i] = DEFAULT_OUTPUT_PIN_R(i);
+    cfg->outputs.count = NUM_SPDIF_INSTANCES;   // types all 0 (S/PDIF) from memset
+    cfg->outputs.on = 1;
     cfg->input_source = INPUT_SOURCE_USB;
     cfg->bck_pin[0] = PICO_I2S_BCK_PIN;
     cfg->bck_pin[1] = PICO_I2S_BCK_PIN_SLAVE;
@@ -177,13 +181,16 @@ bool pin_config_source_ok(const PinConfig *c) {
     return true;
 }
 
+static bool any_slot_runs(const OutputSetup *s, uint8_t type) {
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
+        if (output_slot_runs(s, i) == type) return true;
+    return false;
+}
+
 // The clock pair is reserved while the I2S input block is on, selected or not, so a
 // switch to I2S never needs a pin it does not already hold.
 static bool cfg_clocks_run(const PinConfig *c) {
-    if (c->i2s_rx_enabled) return true;
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
-        if (c->output_types[i] == OUTPUT_TYPE_I2S) return true;
-    return false;
+    return c->i2s_rx_enabled || any_slot_runs(&c->outputs, OUTPUT_TYPE_I2S);
 }
 
 static uint8_t cfg_clock_pair(const PinConfig *c) {
@@ -197,8 +204,8 @@ static bool cfg_in_use(const PinConfig *c, uint8_t fn, uint8_t idx) {
     // over every index sees them as new at idx 1..3 and clashes them with their own idx 0 claim.
     if (idx != 0 && (fn == PIN_FN_MCK || fn == PIN_FN_ADAT_TX || fn == PIN_FN_ADAT_RX)) return false;
     switch (fn) {
-        case PIN_FN_OUTPUT:   return idx < NUM_SPDIF_INSTANCES && c->output_types[idx] != OUTPUT_TYPE_PWM;
-        case PIN_FN_PWM_OUT:  return idx < NUM_SPDIF_INSTANCES && c->output_types[idx] == OUTPUT_TYPE_PWM;
+        case PIN_FN_OUTPUT:   return output_slot_used(&c->outputs, idx) && c->outputs.types[idx] != OUTPUT_TYPE_PWM;
+        case PIN_FN_PWM_OUT:  return output_slot_used(&c->outputs, idx) && c->outputs.types[idx] == OUTPUT_TYPE_PWM;
         case PIN_FN_I2S_CLK:  return cfg_clocks_run(c) && cfg_clock_pair(c) == idx;
         case PIN_FN_MCK:      return c->mck_enabled != 0;
         case PIN_FN_ADAT_TX:  return c->adat_tx_enabled != 0;
@@ -304,8 +311,7 @@ static void add_hw_claims(PinState *st, const PinConfig *live) {
 
 static void capture_pending(PinConfig *p, const PinConfig *live) {
     *p = *live;
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
-        if (output_type_change_mask & (1u << i)) p->output_types[i] = pending_output_types[i];
+    p->outputs = output_setup_eventual();
     if (input_source_change_pending) p->input_source = pending_input_source;
     if (i2s_clock_mode_change_pending) p->clock_mode = pending_i2s_clock_mode;
 }
@@ -525,14 +531,10 @@ uint8_t pin_check(const PinState *st, const PinRequest *rq, PinCheckMode mode) {
 // Live function status and SET helpers
 // ---------------------------------------------------------------------------
 
-// The pair the I2S outputs run on now (live or pending type), or 0xFF.
+// The pair the I2S outputs run on now or once queued changes are made, or 0xFF.
 static uint8_t outputs_clock_pair(void) {
-    bool any = false;
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        uint8_t t = (output_type_change_mask & (1u << i)) ? pending_output_types[i] : output_types[i];
-        if (t == OUTPUT_TYPE_I2S || output_types[i] == OUTPUT_TYPE_I2S) any = true;
-    }
-    if (!any) return 0xFF;
+    const OutputSetup eventual = output_setup_eventual();
+    if (!any_slot_runs(&output_setup, OUTPUT_TYPE_I2S) && !any_slot_runs(&eventual, OUTPUT_TYPE_I2S)) return 0xFF;
     uint8_t mode = i2s_clock_mode_change_pending ? pending_i2s_clock_mode : i2s_clock_mode;
     return (i2s_clock_pin_mode == I2S_CLOCK_PIN_MODE_SPLIT && mode == I2S_CLOCK_MODE_SLAVE) ? 1 : 0;
 }
@@ -620,7 +622,11 @@ static void edit_enable(PinConfig *c, uint8_t fn, uint8_t idx) {
         default: break;
     }
 }
-static void edit_type(PinConfig *c, uint8_t slot, uint8_t type) { c->output_types[slot] = type; }
+static void edit_type(PinConfig *c, uint8_t slot, uint8_t type) { c->outputs.types[slot] = type; }
+static void edit_output_block(PinConfig *c, uint8_t on, uint8_t count) {
+    c->outputs.on = on;
+    c->outputs.count = count;
+}
 static void edit_spdif_rx(PinConfig *c, uint8_t en, uint8_t count) {
     c->spdif_rx_enabled = en;
     c->spdif_rx_count = count;
@@ -646,6 +652,9 @@ uint8_t pin_start_check(uint8_t fn, uint8_t idx) {
 
 uint8_t pin_start_check_output_type(uint8_t slot, uint8_t type) {
     return start_with(edit_type, slot, type);
+}
+uint8_t pin_start_check_output_block(uint8_t on, uint8_t count) {
+    return start_with(edit_output_block, on, count);
 }
 uint8_t pin_start_check_spdif_rx(uint8_t enabled, uint8_t count) {
     return start_with(edit_spdif_rx, enabled, count);
@@ -840,9 +849,7 @@ static bool claim_i2s_set(Vctx *v, uint8_t pair, bool with_clock) {
 // and its counted receive pins. A unit that cannot claim switches the block off. When the
 // device is listening to I2S each pin falls back like a no-off function instead.
 static void i2s_units(Vctx *v) {
-    bool outputs_need = false;
-    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
-        if (v->cfg->output_types[i] == OUTPUT_TYPE_I2S) outputs_need = true;
+    const bool outputs_need = any_slot_runs(&v->cfg->outputs, OUTPUT_TYPE_I2S);
     uint8_t pair = cfg_clock_pair(v->cfg);
     bool rx_on = v->cfg->i2s_rx_enabled && !v->abandon;
     bool taken = false;   // the in-use pair and counted receive pins are already accepted
@@ -953,7 +960,7 @@ void pin_config_install(const PinConfig *c) {
 
     memcpy(output_pins, c->output_pins, NUM_PIN_OUTPUTS);
     memcpy(output_pins_r, c->output_pins_r, NUM_PIN_OUTPUTS);
-    memcpy(output_types, c->output_types, NUM_SPDIF_INSTANCES);
+    output_setup = c->outputs;   // output_types[] follows when the slots do
 
     for (uint8_t i = 0; i < SPDIF_RX_NUM_INPUTS; i++) {
         if (c->spdif_rx_pin[i] == spdif_rx_pin_for_index(i)) continue;

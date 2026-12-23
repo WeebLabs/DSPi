@@ -303,7 +303,7 @@ Several index spaces exist. Mixing them up is the most common integration bug.
 
 ### 4.3 Output slots and pin outputs
 
-An **output slot** is one physical stereo output (`NUM_SPDIF_INSTANCES` is 2 on RP2040 and 4 on RP2350). Slot `s` carries outputs `2s` and `2s + 1`. Any slot can be S/PDIF, I2S or PWM (`OUTPUT.TYPE`), and the output index does not change when a slot changes type. Bit `s` of `FX.CROSSFEED_OUTPUTS` is slot `s`.
+An **output slot** is one physical stereo output (`NUM_SPDIF_INSTANCES` is 2 on RP2040 and 4 on RP2350). Slot `s` carries outputs `2s` and `2s + 1`. Any slot can be S/PDIF, I2S or PWM (`OUTPUT.TYPE`), and the output index does not change when a slot changes type. `OUTPUT.SLOT_COUNT` and `OUTPUT.ENABLE` (section 9.1) say which slots are in use. Bit `s` of `FX.CROSSFEED_OUTPUTS` is slot `s`.
 
 A **pin output** is one output data pin (`NUM_PIN_OUTPUTS` is 2 on RP2040 and 4 on RP2350), one per slot. Pin output `s` is slot `s`.
 
@@ -314,7 +314,7 @@ A **pin output** is one output data pin (`NUM_PIN_OUTPUTS` is 2 on RP2040 and 4 
 | 2 (RP2350) | Slot 2 (outputs 4, 5) | 8 |
 | 3 (RP2350) | Slot 3 (outputs 6, 7) | 9 |
 
-A PWM slot drives two pins. The pin output's GPIO carries the left channel and `OUTPUT.PIN_R` the right. The two must be the A and B outputs of one RP2xxx PWM slice, which in practice means a GPIO pair `2n`, `2n + 1` (or any two GPIOs on the same slice). Every slot stores a right pin whatever its type. The default is the slice partner of the default left pin (`pin ^ 1`), so with factory pins a PWM slot 0 needs GPIO 7, which slot 1 holds. Move a pin first. *Updated 2026-12-02.*
+A PWM slot drives two pins. The pin output's GPIO carries the left channel and `OUTPUT.PIN_R` the right. The two must be the A and B outputs of one RP2xxx PWM slice, which in practice means a GPIO pair `2n`, `2n + 1` (or any two GPIOs on the same slice). Every slot stores a right pin whatever its type. The default is the slice partner of the default left pin (`pin ^ 1`), so with factory pins a PWM slot 0 needs GPIO 7, which slot 1 holds. Move a pin first, or take slot 1 out of use. *Updated 2026-12-23.*
 
 ### 4.4 Band index
 
@@ -439,7 +439,7 @@ The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F`
 | 0x01 | `SYS` | 3 | 20 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
 | 0x02 | `STORE` | 3 | 18 | Preset slots, startup, saving, sound reset, bulk parameters |
 | 0x03 | `INPUT` | 3 | 25 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
-| 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
+| 0x04 | `OUTPUT` | 2 | 18 | Output type, pins and PWM level, slots in use, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 2 | 13 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
 | 0x07 | `DYN` | 4 | 24 | Limiter, leveller, loudness, tone |
@@ -598,7 +598,7 @@ Per-slot record (8 bytes).
 | 5 | u8 | Highest fill percent since the last reset |
 | 6 | u16 | Fill in hundredths of a percent of 768 frames, sample resolution. May exceed 10000. Saturates at 65535. 0 when there is no valid reading |
 
-During an output type switch a slot reads 16, 0, 0.
+During an output type switch a slot reads 16, 0, 0. So does a slot that is not in use, except slot 0, which keeps running inside the device while the main outputs are off. The lowest and highest fill of a slot that is not in use stand still.
 
 `SYS.STATS_RESET` takes a 1-byte mask. Bit 0 resets the watermarks. They are the per-slot minimum and maximum fill, the lowest pre-write fill, the worst input gap and the worst USB packet gap. Counters are never reset. Spec: `Features/buffer_statistics_spec.md`. Any other bit is `VC_ERR_VALUE`.
 
@@ -628,7 +628,7 @@ The preset store, the startup preset, how device settings are saved, the sound r
 | 0x24 | `TEMPORARY` | G, S | none | 4 | 1 |  | GET: u16 limiter outputs, u8 others (1 latency, 2 LG Sound Sync, 4 automation arm), u8 1 when an automation made any. SET: 1 keep, 2 undo |
 | 0x30 | `RESET_SOUND` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live sound to its defaults; nothing is stored until PRESET_SAVE |
 | 0x31 | `ERASE` | S | none | - | 5 | USB_ONLY, DEFERRED, FLASH, RESTART | Erase and restart: u8 what (1 presets, 2 device settings, 4 wireless settings), u32 0x45524153 to confirm |
-| 0x40 | `ALL_PARAMS` | G, S | none | 5692 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V41; a SET must be the whole struct and applies the device sections only with header flag bit 0 |
+| 0x40 | `ALL_PARAMS` | G, S | none | 5692 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V42; a SET must be the whole struct and applies the device sections only with header flag bit 0 |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
 <!-- VC:END STORE -->
@@ -940,12 +940,14 @@ The physical output bus. This page holds slot types and pins, output latency, th
 
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
-| 0x10 | `TYPE` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM |
+| 0x10 | `TYPE` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | Chosen type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM; a slot not in use only stores it |
 | 0x11 | `PIN` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks |
 | 0x12 | `PIN_AVAIL` | G | pin output | 24 | - |  | Pins one pin output could take: status, flags, generation, valid and free masks |
 | 0x13 | `PIN_R` | G, S | pin output | 1 | 1 | DEFERRED, RESTART | PWM right-channel GPIO, the other output of the left pin's slice; 0xFF restores the left pin's partner |
 | 0x14 | `PWM_PIN_AVAIL` | G | pin output | 40 | - |  | Pins one PWM output could take, roles left and right: status, flags, generation, valid and free masks |
 | 0x15 | `PWM_LEVEL` | G, S | output slot | 1 | 1 | DEFERRED, RESTART | PWM quality level of one slot, 0 Low, 1 Medium, 2 High; stored for every type |
+| 0x16 | `SLOT_COUNT` | G, S | none | 1 | 1 | DEFERRED, RESTART | How many output slots are in use, from slot 0 up; the others stop and free their pins but keep their settings |
+| 0x17 | `ENABLE` | G, S | none | 1 | 1 | DEFERRED, RESTART | Main output switch; off frees every main output pin and keeps the settings (build: `PICO_RP2350` only) |
 | 0x20 | `LATENCY` | G, S | none | 1 | 1 | DEFERRED, RESTART | Requested output latency option ID; NOT_PWM options are refused while a slot is PWM |
 | 0x21 | `LATENCY_STATUS` | G | none | 12 | - |  | Requested and effective latency, ring target, batch, pending flag, option count |
 | 0x22 | `LATENCY_OPTIONS` | G | none | var | - |  | Every latency option, 8 bytes each, with its effective latency now |
@@ -959,11 +961,28 @@ The physical output bus. This page holds slot types and pins, output latency, th
 
 <!-- VC:END OUTPUT -->
 
-### 9.1 Slot type and pins
+### 9.1 Slots in use, slot type and pins
 
-*Updated 2026-12-02.*
+*Updated 2026-12-23.*
 
-`OUTPUT.TYPE` sets one slot (address 0 to 1 on RP2040, 0 to 3 on RP2350) to 0 S/PDIF, 1 I2S or 2 PWM. Any slot of either platform can be PWM. Another value is `VC_ERR_VALUE`. The main loop tears the slot's output down and builds the new one inside a synchronized restart of every slot, so all outputs stay sample-aligned. The GET reports the live type, which changes once the switch has run. I2S slots share one BCK and LRCLK pair (`CLOCK` page). A PWM slot drives its left and right pins directly from a PWM slice, for a filtered analog output (spec: `Features/pwm_output_plan.md`).
+`OUTPUT.SLOT_COUNT` says how many output slots are in use, 1 to 2 on RP2040 and 1 to 4 on RP2350. Slots from 0 up to the count run. The default is every slot. `OUTPUT.ENABLE` (RP2350 only) is the main output switch, 1 on (the default) or 0 off. While it is off no main output slot is in use, whatever the count.
+
+- A slot that is not in use stops and frees its pins, and the I2S clock pins if no I2S slot or input is left. It keeps its type, pins and PWM level and comes back with them.
+- `OUTPUT.TYPE`, `OUTPUT.PIN`, `OUTPUT.PIN_R` and `OUTPUT.PWM_LEVEL` work on a slot that is not in use. They only store the value. Nothing restarts, and pins are checked for validity alone.
+- The switch does not touch the ADAT output, which has its own (9.3). Outputs, matrix and meters keep working for every output channel.
+- Both are deferred. All slots restart together, so they stay sample-aligned. The GETs report the live state, and a freed pin is available once the GET shows the change. A host that moves another function onto a freed pin waits for that.
+- An accepted SET sends `PARAM_CHANGED` for the byte `output_block` of the `wiring` bulk section, which holds both (section 19.3).
+
+Taking slots out of use is never refused. Bringing them back is all or nothing, and a refused SET changes nothing. The count can change while the switch is off. The pins are then checked when the switch turns on.
+
+| `OUTPUT.SLOT_COUNT`, `OUTPUT.ENABLE` refusal | Result |
+|---|---|
+| Value out of range | `VC_ERR_VALUE` |
+| A slot that would start needs a GPIO, the I2S clock pair or a PWM slice that another function holds | `VC_ERR_PIN_IN_USE` |
+| A PWM slot that would start has pins that do not form a valid PWM pair | `VC_ERR_PIN_INVALID` |
+| A PWM slot that would start cannot run with the selected latency option or at the sample rate | `VC_ERR_STATE` |
+
+`OUTPUT.TYPE` sets one slot (address 0 to 1 on RP2040, 0 to 3 on RP2350) to 0 S/PDIF, 1 I2S or 2 PWM. Any slot of either platform can be PWM. Another value is `VC_ERR_VALUE`. The main loop tears the slot's output down and builds the new one inside a synchronized restart of every slot, so all outputs stay sample-aligned. The GET reports the chosen type, which on a slot in use changes once the switch has run. I2S slots share one BCK and LRCLK pair (`CLOCK` page). A PWM slot drives its left and right pins directly from a PWM slice, for a filtered analog output (spec: `Features/pwm_output_plan.md`).
 
 | `OUTPUT.TYPE` refusal | Result |
 |---|---|
@@ -2364,7 +2383,7 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 *Updated 2026-12-23.*
 
-`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 5692 bytes at wire format version 41, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
+`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 5692 bytes at wire format version 42, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
 
 ### 19.1 `STORE.ALL_PARAMS`
 
@@ -2466,13 +2485,13 @@ The `wiring` section is `WiringRecord` in `firmware/DSPi/wiring_record.h`, one b
 | 34 | spdif_rx_pin4, S/PDIF input 4 |
 | 35 | output_pins_r[4], the PWM right pins |
 | 39 | output_pwm_levels[4]: 0 Low, 1 Medium, 2 High |
-| 43 | reserved |
+| 43 | output_block: bits 0 to 2 the number of output slots in use (0 or too many means all), bit 7 set while the main outputs are switched off (RP2350) |
 
 ### 19.4 `WireHeader` (16 bytes)
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `format_version` (41). A SET must match |
+| 0 | u8 | `format_version` (42). A SET must match |
 | 1 | u8 | `platform_id`: 0 RP2040, 1 RP2350. A SET must match the device |
 | 2 | u8 | `num_channels` (6 or 16). A SET must match |
 | 3 | u8 | `num_output_channels` (4 or 8). A SET must match |
@@ -2533,7 +2552,7 @@ The device saves its own settings, in one write per burst of changes, inside the
 
 ### 20.6 Output configuration
 
-`OUTPUT.TYPE` tears down and rebuilds the slot's S/PDIF or I2S output inside its own synchronized restart. `CLOCK.MCK_ENABLE`, `CLOCK.MCK_PIN` and `CLOCK.MCK_MULTIPLIER` act at once with no restart. `OUTPUT.DAC_MUTE_CONFIG` is validated and applied by the main loop. `OUTPUT.DAC_MUTE_TEST` pulses the pin for about a second and changes nothing.
+`OUTPUT.TYPE`, `OUTPUT.SLOT_COUNT` and `OUTPUT.ENABLE` tear down and build output slots inside their own synchronized restart. Changes that wait together are made in one. `CLOCK.MCK_ENABLE`, `CLOCK.MCK_PIN` and `CLOCK.MCK_MULTIPLIER` act at once with no restart. `OUTPUT.DAC_MUTE_CONFIG` is validated and applied by the main loop. `OUTPUT.DAC_MUTE_TEST` pulses the pin for about a second and changes nothing.
 
 ### 20.7 Reset sound
 
@@ -2638,6 +2657,7 @@ Every setting that can be written can be read back with the same command, by rul
 | `INPUT.SPDIF_RX_ENABLE` | `INPUT.SPDIF_RX_ENABLE` or `INPUT.SPDIF_RX_CONFIG` |
 | `INPUT.ADAT_RX_CLOCK_MODE`, `CLOCK.I2S_CLOCK_MODE` | The same command, once the main loop has applied it |
 | `OUTPUT.TYPE` | `OUTPUT.TYPE`, once the switch has run |
+| `OUTPUT.SLOT_COUNT`, `OUTPUT.ENABLE` | The same command, once the main loop has applied it |
 | `OUTPUT.LATENCY` | `OUTPUT.LATENCY` at once, `OUTPUT.LATENCY_STATUS` byte 8 clears when applied |
 | `OUTPUT.DAC_MUTE_CONFIG` | `OUTPUT.DAC_MUTE_CONFIG`. Compare: a refused config is dropped |
 | `XPORT.UART_CONFIG`, `XPORT.I2C_CONFIG` | `XPORT.STATUS`, then the config GET |
@@ -2667,6 +2687,7 @@ These commands change physical I/O, claim GPIOs, write flash, restart the audio 
 | `STORE.PRESET_LOAD` | Replaces the live state under a restart |
 | Every other `FLASH` command | A flash blackout and an output restart |
 | `OUTPUT.TYPE` | Rebuilds an output slot, restarts every slot |
+| `OUTPUT.SLOT_COUNT`, `OUTPUT.ENABLE` | Stops or starts output slots and frees or claims their pins, restarts every slot |
 | `OUTPUT.PIN`, `OUTPUT.PIN_R` | Moves an output data pin (a PWM slot's pin pair), restarts every slot |
 | `OUTPUT.PWM_LEVEL` | Changes a PWM slot's level, live or with a restart of every slot |
 | `OUTPUT.LATENCY` | A restart of every output |
@@ -2785,6 +2806,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | DTS_PROF_INFO | [`DIAG.DTS_PROF_INFO`](#18-diag-0xf0) | `0xF063` | `DSPI_AC3_BENCH` |
 | DTS_PROF_IRQ | [`DIAG.DTS_PROF_IRQ`](#18-diag-0xf0) | `0xF065` | `DSPI_AC3_BENCH` |
 | DTS_PROF_RESET | [`DIAG.DTS_PROF_RESET`](#18-diag-0xf0) | `0xF064` | `DSPI_AC3_BENCH` |
+| ENABLE | [`OUTPUT.ENABLE`](#9-output-0x04) | `0x0417` | RP2350 only |
 | ENTER_BOOTLOADER | [`SYS.ENTER_BOOTLOADER`](#6-sys-0x01) | `0x0130` |  |
 | ENTRY | [`LINK.ENTRY`](#17b-link-0x0e) | `0x0E10` |  |
 | EQ_BYPASS | [`FILTER.EQ_BYPASS`](#11-filter-0x06) | `0x0612` |  |
@@ -2926,6 +2948,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | SIGGEN_STOP | [`MEAS.SIGGEN_STOP`](#14-meas-0x09) | `0x0949` |  |
 | SIGGEN_STOP_NOW | [`MEAS.SIGGEN_STOP_NOW`](#14-meas-0x09) | `0x094A` |  |
 | SIGGEN_TYPE_DESC | [`MEAS.SIGGEN_TYPE_DESC`](#14-meas-0x09) | `0x0943` |  |
+| SLOT_COUNT | [`OUTPUT.SLOT_COUNT`](#9-output-0x04) | `0x0416` |  |
 | SLOT_NAME | [`CS.SLOT_NAME`](#15-cs-0x0a) | `0x0A21` |  |
 | SOURCE | [`INPUT.SOURCE`](#8-input-0x03) | `0x0310` |  |
 | SOURCES | [`INPUT.SOURCES`](#8-input-0x03) | `0x0313` |  |

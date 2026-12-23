@@ -36,8 +36,9 @@ typedef struct __attribute__((packed)) {
     uint8_t spdif_rx_pin4;
     uint8_t output_pins_r[4];        // PWM right channel
     uint8_t output_pwm_levels[4];    // OUTPUT_PWM_LEVEL_*
+    uint8_t output_block;            // output_block_encode()
 } WiringRecord;
-_Static_assert(sizeof(WiringRecord) == 43, "stored wiring only grows at its end");
+_Static_assert(sizeof(WiringRecord) == 44, "stored wiring only grows at its end");
 
 // S/PDIF inputs 2..4 as one array, i = 0..2.
 static inline uint8_t *wiring_spdif_ext_pin(WiringRecord *w, uint8_t i) {
@@ -51,6 +52,13 @@ static inline uint8_t wiring_spdif_ext_pin_get(const WiringRecord *w, uint8_t i)
 uint8_t input_blocks_encode(uint8_t spdif_on, uint8_t count, uint8_t i2s_on);
 // The same from an S/PDIF 2/3/4 enable mask, as firmware before 1.1.7 stored it.
 uint8_t input_blocks_from_legacy(uint8_t mask);
+
+// Output block byte: bits 2:0 slot count, bit 7 main outputs switched off.
+#define OUTPUT_BLOCK_COUNT  0x07u
+#define OUTPUT_BLOCK_OFF    0x80u
+static inline uint8_t output_block_encode(uint8_t on, uint8_t count) {
+    return (uint8_t)(count | (on ? 0 : OUTPUT_BLOCK_OFF));
+}
 
 void wiring_defaults(void *rec);              // rec is a WiringRecord
 void wiring_check(void *rec);
@@ -79,8 +87,8 @@ bool wiring_changes_queued(void);
 // PWM level a slot runs or is queued to run.
 uint8_t output_pwm_level_eventual(uint8_t slot);
 // Restore paths: install per-slot levels. A slot that is PWM before and after the restore goes
-// through pwm_level_change_mask; any other is written directly. `old_types` is output_types[]
-// from before the restore.
-void output_pwm_levels_restore(const uint8_t levels[], const uint8_t old_types[], bool boot);
+// through pwm_level_change_mask; any other is written directly. Call it once output_setup holds
+// the restored setup and before the slots follow it.
+void output_pwm_levels_restore(const uint8_t levels[]);
 
 #endif // WIRING_RECORD_H

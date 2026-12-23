@@ -76,7 +76,7 @@ typedef struct __attribute__((packed)) {
     // per-slot (NUM_SPDIF_INSTANCES)
     uint8_t  slot_fill[NUM_SPDIF_INSTANCES];
     uint8_t  slot_min_fill[NUM_SPDIF_INSTANCES];  // windowed
-    uint8_t  slot_is_i2s[NUM_SPDIF_INSTANCES];    // slot type: 0=spdif, 1=i2s, 2=pwm
+    uint8_t  slot_is_i2s[NUM_SPDIF_INSTANCES];    // OUTPUT_TYPE_*, 0xFF = stopped
     uint32_t slot_starv[NUM_SPDIF_INSTANCES];     // cumulative DMA starvations
     uint32_t slot_dwc[NUM_SPDIF_INSTANCES];       // words consumed this window
 

@@ -36,7 +36,7 @@ Offset  Size  Field
 6-7     2     fill_centi_pct         Sample-granular fill, 0.01% of 768 frames (u16 LE)
 ```
 
-`fill_centi_pct` can exceed 10000 because a ring holds more than 768 frames. It saturates at 65535. All slot fields read zero while a slot is not set up. During an output-type switch `consumer_free` reads 16 and the rest read zero.
+`fill_centi_pct` can exceed 10000 because a ring holds more than 768 frames. It saturates at 65535. While a slot is not in use, or not set up, and during an output-type switch, `consumer_free` reads 16 and the rest read zero, except the lowest and highest fill, which stand still.
 
 ### PdmBufferStats (8 bytes)
 

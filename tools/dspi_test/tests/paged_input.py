@@ -12,7 +12,8 @@ import struct
 from .. import wire
 from ..framework import Skip, test
 from ..helpers import (BAD_GPIO, HIGHEST_GPIO, PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED,
-                       blob_input_blocks, expect_stall, has_command, input_blocks, pin_claims, read_bulk, read_len,
+                       any_slot_type, blob_input_blocks, expect_stall, has_command, input_blocks, main_outputs_on,
+                       pin_claims, read_bulk, read_len,
                        require_page, restore_input_blocks, spdif_rx_config, spdif_source, try_set, TYPE_I2S)
 
 INPUT = 0x03
@@ -203,12 +204,13 @@ def value_errors_leave_state(dev, profile, chk):
         E(chk, lambda: dev.pset("INPUT.I2S_RX_CHANNELS", b"\x04"), "VC_ERR_UNSUPPORTED", "4 channels on RP2040")
     E(chk, lambda: dev.pset("INPUT.SPDIF_RX_PIN", bytes([BAD_GPIO]), addr=0), "VC_ERR_PIN_INVALID", "S/PDIF pin 0xFE")
     out0 = dev.pget_u8("OUTPUT.PIN", 0)
-    if dev.pget_u8("INPUT.SPDIF_RX_PIN", 0) != out0:
+    held = main_outputs_on(dev)          # else output 0 holds no pin and its GPIO is free to take
+    if held and dev.pget_u8("INPUT.SPDIF_RX_PIN", 0) != out0:
         E(chk, lambda: dev.pset("INPUT.SPDIF_RX_PIN", bytes([out0]), addr=0), "VC_ERR_PIN_IN_USE",
           f"S/PDIF input 0 onto output pin {out0}")
     E(chk, lambda: dev.pset("INPUT.I2S_RX_PIN", bytes([BAD_GPIO]), addr=0), "VC_ERR_PIN_INVALID", "I2S pin 0xFE")
     # Pair 0 claims its pin only while the I2S block is on.
-    if blocks["i2s"] and dev.pget_u8("INPUT.I2S_RX_PIN", 0) != out0:
+    if held and blocks["i2s"] and dev.pget_u8("INPUT.I2S_RX_PIN", 0) != out0:
         E(chk, lambda: dev.pset("INPUT.I2S_RX_PIN", bytes([out0]), addr=0), "VC_ERR_PIN_IN_USE",
           f"I2S pair 0 onto output pin {out0}")
     if has_command(dev, "INPUT.ADAT_RX_ENABLE"):
@@ -415,7 +417,7 @@ def i2s_rx_enable_roundtrip(dev, profile, chk):
     saved = input_blocks(dev)
     nch = dev.pget_u8("INPUT.I2S_RX_CHANNELS")
     pairs = 4 if profile.platform_id == 1 else 1
-    no_i2s_out = all(dev.pget_u8("OUTPUT.TYPE", i) != TYPE_I2S for i in range(profile.num_spdif))
+    no_i2s_out = not any_slot_type(dev, profile, TYPE_I2S)
     try:
         chk.eq(try_set(dev, "INPUT.I2S_RX_ENABLE", b"\x00"), "VC_OK", "switch the block off")
         chk.eq(_claim_states(dev, FN_I2S_RX), {p: PIN_CLAIM_STORED for p in range(pairs)}, "data pins stored while off")

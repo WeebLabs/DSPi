@@ -1715,7 +1715,7 @@ void get_slot_consumer_stats(uint slot, uint *cons_free, uint *cons_prepared, ui
     // prepared = fill buckets, free = capacity minus fill, playing = enabled.
     uint32_t fill;
     if (!slot_ring_fill(slot, &fill)) {
-        *cons_free = output_type_switch_in_progress ? SLOT_FILL_MAX_BUCKETS : 0;
+        *cons_free = SLOT_FILL_MAX_BUCKETS;
         *cons_prepared = 0;
         *playing = 0;
         return;
@@ -1883,6 +1883,7 @@ static void update_buffer_watermarks(void) {
     uint consumer_capacity = SPDIF_CONSUMER_BUFFER_COUNT;
 
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_types[i] == OUTPUT_TYPE_NONE) continue;   // a stopped slot is no underrun
         uint fill = get_slot_consumer_fill(i);
         uint8_t cons_pct = (uint8_t)(fill * 100 / consumer_capacity);
         if (cons_pct < spdif_consumer_min_fill_pct[i]) spdif_consumer_min_fill_pct[i] = cons_pct;

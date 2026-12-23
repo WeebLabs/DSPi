@@ -100,6 +100,9 @@ void wirecap_usb_set_selected_rate(uint32_t rate) { usb_audio_set_selected_rate(
 // Per-slot bitmask supports back-to-back requests without dropping any.
 volatile uint8_t output_type_change_mask = 0;                   // Bit N = slot N has pending change
 volatile uint8_t pending_output_types[NUM_SPDIF_INSTANCES];     // New type per slot
+volatile bool output_block_change_pending = false;              // New slot count or main switch
+volatile uint8_t pending_output_count;
+volatile uint8_t pending_output_on;
 // Output data-pin reassignment (SPDIF/I2S slots) — deferred to main loop so the
 // change runs through a muted, synchronized pipeline reset (preserves alignment).
 volatile uint8_t output_pin_change_mask = 0;                    // Bit N = slot N has pending pin change
@@ -273,6 +276,25 @@ void get_default_channel_name(int ch, uint8_t input_source,
                        : (type == OUTPUT_TYPE_PWM) ? "PWM" : "SPDIF";
     snprintf(buf, PRESET_NAME_LEN, "%s %d %c",
              prefix, slot_idx + 1, (side == 0) ? 'L' : 'R');
+}
+
+// RAM-only; persisted on STORE.PRESET_SAVE. A name the user chose never matches a default.
+void output_default_names_follow(const uint8_t old_types[], const uint8_t new_types[]) {
+    for (int slot = 0; slot < NUM_SPDIF_INSTANCES; slot++) {
+        if (old_types[slot] == new_types[slot]) continue;
+        for (int side = 0; side < 2; side++) {
+            int ch = CH_OUT_1 + slot * 2 + side;
+            char old_default[PRESET_NAME_LEN];
+            char new_default[PRESET_NAME_LEN];
+            get_default_channel_name(ch, active_input_source, old_types, old_default);
+            get_default_channel_name(ch, active_input_source, new_types, new_default);
+            if (strcmp(channel_names[ch], old_default) != 0) continue;
+            memcpy(channel_names[ch], new_default, PRESET_NAME_LEN);
+            notify_param_write(
+                (uint16_t)(offsetof(WireBulkParams, channel_names.names) + ch * WIRE_NAME_LEN),
+                WIRE_NAME_LEN, channel_names[ch]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1571,8 +1593,15 @@ audio_spdif_instance_t *spdif_instance_ptrs[NUM_SPDIF_INSTANCES];
 // OutputSlot — per-slot output type management (S/PDIF or I2S)
 // ---------------------------------------------------------------------------
 
-// Per-slot output type: OUTPUT_TYPE_SPDIF (0), OUTPUT_TYPE_I2S (1) or OUTPUT_TYPE_PWM (2)
-uint8_t output_types[NUM_SPDIF_INSTANCES] = {0};  // All S/PDIF by default
+OutputSetup output_setup = { .count = NUM_SPDIF_INSTANCES, .on = 1 };   // all S/PDIF
+
+// Boot runs slot 0 alone, with no pin, until the stored wiring is known.
+uint8_t output_types[NUM_SPDIF_INSTANCES] = {
+    OUTPUT_TYPE_SPDIF, OUTPUT_TYPE_NONE,
+#if PICO_RP2350
+    OUTPUT_TYPE_NONE, OUTPUT_TYPE_NONE
+#endif
+};
 
 // I2S instances — statically allocated, activated when a slot switches to I2S
 static audio_i2s_instance_t i2s_instance_1 = {0};
@@ -1656,8 +1685,10 @@ static audio_spdif_instance_t spdif_instance_3 = {0};  // Out 5-6
 static audio_spdif_instance_t spdif_instance_4 = {0};  // Out 7-8
 #endif
 
-struct audio_spdif_config spdif_config_1 = {
-    .pin = PICO_AUDIO_SPDIF_PIN,  // GPIO 6
+// Every other slot, and slot 0's own pin, wait for the stored wiring (main.c
+// apply_restored_outputs()): a pin the user freed or moved must never be driven.
+static const audio_spdif_config_t boot_slot_config = {
+    .pin = AUDIO_SPDIF_PIN_NONE,
     .dma_channel = 0,
 #if !PICO_RP2350
     .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + 0,
@@ -1666,35 +1697,6 @@ struct audio_spdif_config spdif_config_1 = {
     .pio = PICO_AUDIO_SPDIF_PIO,
     .ring_base = slot_ring_store[0],
 };
-
-struct audio_spdif_config spdif_config_2 = {
-    .pin = PICO_SPDIF_PIN_2,  // GPIO 7
-    .dma_channel = 1,
-#if !PICO_RP2350
-    .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + 1,
-#endif
-    .pio_sm = 1,
-    .pio = PICO_AUDIO_SPDIF_PIO,
-    .ring_base = slot_ring_store[1],
-};
-
-#if PICO_RP2350
-struct audio_spdif_config spdif_config_3 = {
-    .pin = PICO_SPDIF_PIN_3,  // GPIO 8
-    .dma_channel = 2,
-    .pio_sm = 2,
-    .pio = PICO_AUDIO_SPDIF_PIO,
-    .ring_base = slot_ring_store[2],
-};
-
-struct audio_spdif_config spdif_config_4 = {
-    .pin = PICO_SPDIF_PIN_4,  // GPIO 9
-    .dma_channel = 3,
-    .pio_sm = 3,
-    .pio = PICO_AUDIO_SPDIF_PIO,
-    .ring_base = slot_ring_store[3],
-};
-#endif
 
 // Initialize matrix mixer with default stereo pass-through
 static void matrix_init_defaults(void) {
@@ -1729,12 +1731,7 @@ void usb_sound_card_init(void) {
 
     // S/PDIF setup (this must happen before USB init to claim DMA channels).
     // Rings are static, so there is nothing to allocate per slot.
-    audio_spdif_setup(&spdif_instance_1, output_rate_hz, &spdif_config_1);
-    audio_spdif_setup(&spdif_instance_2, output_rate_hz, &spdif_config_2);
-#if PICO_RP2350
-    audio_spdif_setup(&spdif_instance_3, output_rate_hz, &spdif_config_3);
-    audio_spdif_setup(&spdif_instance_4, output_rate_hz, &spdif_config_4);
-#endif
+    audio_spdif_setup(&spdif_instance_1, output_rate_hz, &boot_slot_config);
 
     // Populate instance pointer arrays for pin/type config commands
     spdif_instance_ptrs[0] = &spdif_instance_1;
@@ -1760,18 +1757,8 @@ void usb_sound_card_init(void) {
     // block is configured on the first audio_i2s_mck_set_enabled(true) call.
     audio_i2s_mck_setup(i2s_mck_pin);
 
-    // Start all outputs synchronized
-#if PICO_RP2350
-    audio_spdif_instance_t *spdif_all[] = {
-        &spdif_instance_1, &spdif_instance_2, &spdif_instance_3, &spdif_instance_4
-    };
-    audio_spdif_enable_sync(spdif_all, 4);
-#else
-    audio_spdif_instance_t *spdif_all[] = {
-        &spdif_instance_1, &spdif_instance_2
-    };
-    audio_spdif_enable_sync(spdif_all, 2);
-#endif
+    audio_spdif_instance_t *boot_slot[] = { &spdif_instance_1 };
+    audio_spdif_enable_sync(boot_slot, 1);
 
     // Initialize TinyUSB device stack.  The UAC1 class driver registered via
     // usbd_app_driver_get_cb() will own the AC + AS interfaces.

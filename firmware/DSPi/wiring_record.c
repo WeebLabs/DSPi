@@ -31,6 +31,17 @@ uint8_t input_blocks_from_legacy(uint8_t mask) {
     return input_blocks_encode(1, count, 0);
 }
 
+// No count, or more slots than this board has, means all of them.
+static uint8_t output_block_valid(uint8_t b) {
+    uint8_t count = b & OUTPUT_BLOCK_COUNT;
+    if (count < 1 || count > NUM_SPDIF_INSTANCES) count = NUM_SPDIF_INSTANCES;
+#if PICO_RP2350
+    return output_block_encode(!(b & OUTPUT_BLOCK_OFF), count);
+#else
+    return output_block_encode(1, count);   // RP2040 has no switch: this is its only output
+#endif
+}
+
 // All outputs S/PDIF, one S/PDIF input, everything else off.
 void wiring_defaults(void *rec) {
     WiringRecord *cfg = rec;
@@ -42,6 +53,7 @@ void wiring_defaults(void *rec) {
     cfg->output_pins[3] = PICO_SPDIF_PIN_4;
 #endif
     // output_types[] all 0 (S/PDIF) from memset
+    cfg->output_block = output_block_encode(1, NUM_SPDIF_INSTANCES);
     cfg->i2s_bck_pin        = PICO_I2S_BCK_PIN;
     cfg->i2s_mck_pin        = PICO_I2S_MCK_PIN;
     cfg->i2s_mck_enabled    = 0;
@@ -81,12 +93,14 @@ void wiring_check(void *rec) {
         if (w->output_types[i] >= OUTPUT_TYPE_COUNT) w->output_types[i] = OUTPUT_TYPE_SPDIF;
         if (w->output_pwm_levels[i] > OUTPUT_PWM_LEVEL_HIGH) w->output_pwm_levels[i] = OUTPUT_PWM_LEVEL_DEFAULT;
     }
+    w->output_block = output_block_valid(w->output_block);
 }
 
 void wiring_from_live(WiringRecord *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     for (int i = 0; i < NUM_PIN_OUTPUTS; i++)     cfg->output_pins[i]  = output_pins[i];
-    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) cfg->output_types[i] = output_types[i];
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) cfg->output_types[i] = output_setup.types[i];
+    cfg->output_block       = output_block_encode(output_setup.on, output_setup.count);
     cfg->i2s_bck_pin        = i2s_bck_pin;
     cfg->i2s_mck_pin        = i2s_mck_pin;
     cfg->i2s_mck_enabled    = i2s_mck_enabled ? 1 : 0;
@@ -127,12 +141,12 @@ uint8_t output_pwm_level_eventual(uint8_t slot) {
     return (pwm_level_change_mask & (1u << slot)) ? pending_pwm_levels[slot] : output_pwm_levels[slot];
 }
 
-void output_pwm_levels_restore(const uint8_t levels[], const uint8_t old_types[], bool boot) {
+void output_pwm_levels_restore(const uint8_t levels[]) {
     for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         uint8_t lv = (levels[i] <= OUTPUT_PWM_LEVEL_HIGH) ? levels[i] : OUTPUT_PWM_LEVEL_DEFAULT;
         uint8_t bit = (uint8_t)(1u << i);
         uint32_t f = save_and_disable_interrupts();
-        if (!boot && old_types[i] == OUTPUT_TYPE_PWM && output_types[i] == OUTPUT_TYPE_PWM) {
+        if (output_types[i] == OUTPUT_TYPE_PWM && output_slot_runs(&output_setup, i) == OUTPUT_TYPE_PWM) {
             // A slot that stays PWM changes level through the main loop (it may resync).
             if (lv != output_pwm_level_eventual(i)) {
                 pending_pwm_levels[i] = lv;
@@ -158,8 +172,11 @@ static void overlay(PinConfig *out, const WiringRecord *cfg) {
     memcpy(pc.output_pins, cfg->output_pins, NUM_PIN_OUTPUTS);
     memcpy(pc.output_pins_r, cfg->output_pins_r, NUM_PIN_OUTPUTS);
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
-        pc.output_types[i] = (cfg->output_types[i] < OUTPUT_TYPE_COUNT) ? cfg->output_types[i]
-                                                                      : OUTPUT_TYPE_SPDIF;
+        pc.outputs.types[i] = (cfg->output_types[i] < OUTPUT_TYPE_COUNT) ? cfg->output_types[i]
+                                                                       : OUTPUT_TYPE_SPDIF;
+    const uint8_t block = output_block_valid(cfg->output_block);
+    pc.outputs.count = block & OUTPUT_BLOCK_COUNT;
+    pc.outputs.on = (block & OUTPUT_BLOCK_OFF) ? 0 : 1;
     if (cfg->spdif_rx_pin != 0) pc.spdif_rx_pin[0] = cfg->spdif_rx_pin;
     for (uint8_t i = 0; i < SPDIF_RX_NUM_INPUTS - 1; i++) {
         uint8_t stored = wiring_spdif_ext_pin_get(cfg, i);
@@ -223,14 +240,12 @@ static uint8_t apply(const WiringRecord *cfg, const WiringRecord *fallback, DacH
         pc.dac_mute_enabled = dac->enabled != 0;
         pc.dac_mute_pin = dac->pin;
     }
-    uint8_t old_types[NUM_SPDIF_INSTANCES];
-    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
     pin_restore_apply(&pc, fallback ? &base : NULL, flags, &res);
     if (dac) {
         dac->enabled = pc.dac_mute_enabled;
         dac->pin = pc.dac_mute_pin;
     }
-    output_pwm_levels_restore(cfg->output_pwm_levels, old_types, (flags & PIN_VALIDATE_BOOT) != 0);
+    output_pwm_levels_restore(cfg->output_pwm_levels);
     i2s_mck_multiplier = (cfg->i2s_mck_multiplier == 1) ? 256 : 128;
 
     // I2S input rate (+1 sentinel: 0 = unset, leave live value alone).
@@ -278,16 +293,19 @@ static uint8_t apply(const WiringRecord *cfg, const WiringRecord *fallback, DacH
 bool wiring_is_own(void) { return s_own; }
 
 void wiring_chosen(WiringRecord *w) {
-    static const uint8_t whole[] = {0xFF}, blocks[] = {0x03, 0x04, 0x08};   // three settings in one byte
+    // Two bytes hold several settings, each tracked on its own.
+    static const uint8_t whole[] = {0xFF}, in_masks[] = {0x03, 0x04, 0x08};
+    static const uint8_t out_masks[] = {OUTPUT_BLOCK_COUNT, OUTPUT_BLOCK_OFF};
     wiring_from_live(w);
     uint8_t *live = (uint8_t *)w, *asked = (uint8_t *)&s_asked, *result = (uint8_t *)&s_result;
     for (unsigned i = 0; i < sizeof *w; i++) {
-        const bool split = i == offsetof(WiringRecord, input_blocks);
+        const uint8_t *masks = whole;
+        unsigned n = sizeof whole;
+        if (i == offsetof(WiringRecord, input_blocks)) masks = in_masks, n = sizeof in_masks;
+        if (i == offsetof(WiringRecord, output_block)) masks = out_masks, n = sizeof out_masks;
         uint8_t edited = 0;          // bits of the settings changed since
-        for (unsigned k = 0; k < (split ? sizeof blocks : sizeof whole); k++) {
-            const uint8_t mask = split ? blocks[k] : whole[k];
-            if ((live[i] ^ result[i]) & mask) edited |= mask;
-        }
+        for (unsigned k = 0; k < n; k++)
+            if ((live[i] ^ result[i]) & masks[k]) edited |= masks[k];
         asked[i] = (uint8_t)((asked[i] & ~edited) | (live[i] & edited));
         result[i] = live[i];
         live[i] = asked[i];
@@ -319,6 +337,6 @@ uint8_t wiring_use_own(const WiringRecord *w, DacHwMuteConfig *dac_mute, uint8_t
 }
 
 bool wiring_changes_queued(void) {
-    return output_type_change_mask || output_pin_change_mask || pwm_level_change_mask ||
+    return output_type_change_mask || output_block_change_pending || output_pin_change_mask || pwm_level_change_mask ||
            i2s_clock_mode_change_pending || adat_clock_mode_change_pending || input_source_change_pending;
 }

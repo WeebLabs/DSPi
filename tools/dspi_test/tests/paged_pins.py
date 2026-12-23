@@ -10,9 +10,9 @@ import time
 
 from .. import wire
 from ..framework import Skip, test
-from ..helpers import (PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, PIN_FN_RADIO, TYPE_I2S, TYPE_PWM, expect_stall,
-                       has_command, input_blocks, pin_claims, push_bulk, reached, read_bulk, require_paged,
-                       restore_input_blocks, settle, spdif_rx_config, try_set)
+from ..helpers import (PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, PIN_FN_RADIO, TYPE_I2S, TYPE_PWM, any_slot_type,
+                       expect_stall, has_command, held_output_pin, input_blocks, pin_claims, push_bulk, reached, read_bulk, require_paged,
+                       restore_input_blocks, settle, slots_in_use, spdif_rx_config, try_set)
 
 F_IN_USE, F_PAIR_PLUS1, F_UNASSIGNED, F_START_OK = 0x01, 0x02, 0x04, 0x08
 FN_SPDIF_RX, FN_I2S_RX = 7, 8
@@ -292,7 +292,7 @@ def spdif_count_raise_refused_on_held_pin(dev, profile, chk):
         raise Skip("an S/PDIF input above 1 is the source")
     try:
         dev.pset_u8("INPUT.SPDIF_RX_COUNT", 1)
-        _refused_start(dev, chk, "S/PDIF count 1 to 4", "INPUT.SPDIF_RX_PIN", 3, dev.pget_u8("OUTPUT.PIN", 0),
+        _refused_start(dev, chk, "S/PDIF count 1 to 4", "INPUT.SPDIF_RX_PIN", 3, held_output_pin(dev),
                        lambda: dev.pset("INPUT.SPDIF_RX_COUNT", b"\x04"),
                        unchanged=lambda: (dev.pget_u8("INPUT.SPDIF_RX_COUNT"), pin_claims(dev)))
     finally:
@@ -306,7 +306,7 @@ def source_switch_never_pin_error(dev, profile, chk):
     refused with VC_ERR_STATE and never a pin error: I2S with the block off, S/PDIF input 4 above the count."""
     _require(dev)
     src = dev.pget_u8("INPUT.SOURCE")
-    held = dev.pget_u8("OUTPUT.PIN", 0)
+    held = held_output_pin(dev)
     ran = 0
     if not dev.pget_u8("INPUT.I2S_RX_ENABLE"):
         _refused_start(dev, chk, "I2S source, block off", "INPUT.I2S_RX_PIN", 0, held,
@@ -327,7 +327,7 @@ def _i2s_rx_idle(dev, profile):
     """Skip unless the I2S block is off and no output slot is I2S, so no I2S clock pair is in use."""
     if dev.pget_u8("INPUT.I2S_RX_ENABLE"):
         raise Skip("the I2S input block is on")
-    if any(dev.pget_u8("OUTPUT.TYPE", i) == TYPE_I2S for i in range(profile.num_spdif)):
+    if any_slot_type(dev, profile, TYPE_I2S):
         raise Skip("an output slot is I2S: the clocks are running")
 
 
@@ -367,7 +367,7 @@ def i2s_enable_refused_on_held_data_pin(dev, profile, chk):
     VC_ERR_PIN_IN_USE and nothing claims, in unified and in split slave mode. Restores pin and modes."""
     _require(dev)
     _i2s_rx_idle(dev, profile)
-    held = dev.pget_u8("OUTPUT.PIN", 0)
+    held = held_output_pin(dev)
 
     def body(role, label):
         if not _avail(dev, "CLOCK.I2S_BCK_PIN_AVAIL", role)["flags"] & F_START_OK:
@@ -405,12 +405,15 @@ def output_type_refused_on_held_clock_pair(dev, profile, chk):
     """With the idle clock pair stored on a held GPIO and no clocks running, OUTPUT.TYPE to I2S is
     refused and the type is unchanged."""
     _require(dev)
-    types = [dev.pget_u8("OUTPUT.TYPE", i) for i in range(profile.num_spdif)]
-    if TYPE_I2S in types or dev.pget_u8("INPUT.I2S_RX_ENABLE"):
+    used = slots_in_use(dev, profile)
+    if not used:
+        raise Skip("the main outputs are switched off, so a type is only stored")
+    if any_slot_type(dev, profile, TYPE_I2S) or dev.pget_u8("INPUT.I2S_RX_ENABLE"):
         raise Skip("the I2S clocks are running or the I2S input block holds a pair")
     split = dev.pget_u8("CLOCK.I2S_CLOCK_PIN_MODE") == 1
     role = 1 if (split and dev.pget_u8("CLOCK.I2S_CLOCK_MODE") == 1) else 0
-    slot = profile.num_spdif - 1
+    slot = used[-1]
+    was = dev.pget_u8("OUTPUT.TYPE", slot)
     valid, free = _avail(dev, "CLOCK.I2S_BCK_PIN_AVAIL", role)["pairs"][0]
     held = next((g for g in range(64) if (valid >> g) & 1 and not (free >> g) & 1), None)
     if held is None:
@@ -418,7 +421,7 @@ def output_type_refused_on_held_clock_pair(dev, profile, chk):
     _refused_start(dev, chk, "I2S type", "CLOCK.I2S_BCK_PIN", role, held,
                    lambda: dev.pset("OUTPUT.TYPE", b"\x01", addr=slot))
     time.sleep(0.05)
-    chk.eq(dev.pget_u8("OUTPUT.TYPE", slot), 0, "slot type unchanged")
+    chk.eq(dev.pget_u8("OUTPUT.TYPE", slot), was, "slot type unchanged")
 
 
 @test("paged_pins", mutating=True)
@@ -505,7 +508,7 @@ def bulk_push_cuts_spdif_count_on_clash(dev, profile, chk):
     on and the stored pin, and sets the S/PDIF bit in PIN_STATE's substituted mask. Restores the blob."""
     _require(dev)
     _require_bulk_pins(dev)
-    held = dev.pget_u8("OUTPUT.PIN", 0)
+    held = held_output_pin(dev)
 
     def edit(b):
         b[wire.WIRING["spdif_rx_pin4"]] = held
@@ -527,7 +530,7 @@ def bulk_push_switches_i2s_off_on_clash(dev, profile, chk):
     sets the I2S RX bit in PIN_STATE's substituted mask. Restores the blob."""
     _require(dev)
     _require_bulk_pins(dev)
-    held = dev.pget_u8("OUTPUT.PIN", 0)
+    held = held_output_pin(dev)
 
     def edit(b):
         b[wire.WIRING["i2s_rx_pin"]] = held                              # pair 0

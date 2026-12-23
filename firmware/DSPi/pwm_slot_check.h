@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 // Arrays have NUM_SPDIF_INSTANCES entries and describe the prospective configuration.
+// types[] is what each slot would run: the pins of an OUTPUT_TYPE_NONE slot block nothing.
 // An A/B pair on one slice that is not the soft VCXO's, not owned by a
 // control-surface PWM, not another PWM target's; pins no other slot drives; an exact rate split.
 bool pwm_slot_pins_valid(int slot, const uint8_t *types, const uint8_t *pins_l, const uint8_t *pins_r, uint32_t rate_hz);

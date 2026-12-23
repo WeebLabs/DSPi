@@ -116,7 +116,7 @@ def decode(buf):
 def hz_ppm(hz):
     return (hz - NOM_SYS_HZ) / (NOM_SYS_HZ / 1e6)
 
-SLOT_TYPE = {0: "spd", 1: "i2s", 2: "pwm"}
+SLOT_TYPE = {0: "spd", 1: "i2s", 2: "pwm", 0xFF: "off"}
 STATE = {0: "INACTIVE", 1: "ACQUIRING", 2: "LOCKED", 3: "RELOCKING"}
 
 def fmt_block(t, d):

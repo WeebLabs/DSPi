@@ -530,28 +530,45 @@ static void RADIO_LOOP_RAM(stop_foreign_input_receivers)(uint8_t keep) {
 #endif
 }
 
-// Hardware data pin of slot i's live instance, or 0xFF if the slot is not set up.
-static uint8_t live_slot_data_pin(int i) {
+#define SLOT_NOT_SET_UP  (-1)
+
+// Hardware data pin of slot i's live instance, AUDIO_SPDIF_PIN_NONE if it runs with no
+// pin, or SLOT_NOT_SET_UP.
+static int live_slot_data_pin(int i) {
     extern uint8_t output_types[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     extern audio_i2s_instance_t *i2s_instance_ptrs[];
     if (output_types[i] == OUTPUT_TYPE_I2S) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-        return (inst && inst->ring) ? inst->data_pin : 0xFF;
+        return (inst && inst->ring) ? inst->data_pin : SLOT_NOT_SET_UP;
     }
     if (output_types[i] == OUTPUT_TYPE_PWM) {
         audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
-        return (inst && inst->ring) ? inst->pin_l : 0xFF;
+        return (inst && inst->ring) ? inst->pin_l : SLOT_NOT_SET_UP;
     }
     audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-    return (inst && inst->ring) ? (uint8_t)inst->pin : 0xFF;
+    return (inst && inst->ring) ? inst->pin : SLOT_NOT_SET_UP;
 }
 
+// The data pin slot i should drive under `s`.
+static uint8_t slot_wanted_pin(const OutputSetup *s, int i) {
+    return output_slot_used(s, (uint8_t)i) ? output_pins[i] : (uint8_t)AUDIO_SPDIF_PIN_NONE;
+}
+
+// True if slot i is set up on another data pin than `want`.
+static bool slot_data_pin_moves(int i, uint8_t want) {
+    const int live = live_slot_data_pin(i);
+    return live != SLOT_NOT_SET_UP && live != want;
+}
+
+// A restore changes output_setup before the hardware follows. A slot it takes off I2S has let
+// go of the clocks by then, or the restore could not hand their pins on.
 uint8_t i2s_outputs_live_bck_pin(void) {
     extern audio_i2s_instance_t *i2s_instance_ptrs[];
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-        if (output_types[i] == OUTPUT_TYPE_I2S && inst && inst->ring) return (uint8_t)inst->clock_pin_base;
+        if (output_types[i] == OUTPUT_TYPE_I2S && output_slot_runs(&output_setup, (uint8_t)i) == OUTPUT_TYPE_I2S &&
+            inst && inst->ring) return (uint8_t)inst->clock_pin_base;
     }
     return 0xFF;
 }
@@ -613,10 +630,10 @@ static void pwm_levels_apply_stopped(const uint8_t types[]) {
 }
 
 // S/PDIF instance for slot i on DMA channel i and SM i, both free (mirrors boot).
-static void spdif_slot_setup(int i) {
+static void spdif_slot_setup(int i, uint8_t pin) {
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     audio_spdif_config_t spdif_cfg = {
-        .pin = output_pins[i],
+        .pin = pin,
         .dma_channel = i,
 #if !PICO_RP2350
         .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + i,
@@ -690,19 +707,17 @@ static void apply_mck_policy(void) {
 // ---------------------------------------------------------------------------
 // process_type_switches: the unified output transition
 //
-// Brings the live outputs to the configured state (types, I2S clocking, slot
-// data pins, MCK pin) in one muted transition with a synchronized
-// restart.  Ordering and pin-ownership rules: Documentation/current_architecture.md
-// "Runtime Reconfiguration".  Returns false (no disruption) if nothing differs.
+// Brings the live outputs to `want` (slots in use, types) and the configured pins
+// and I2S clocking in one muted transition with a synchronized restart, and makes
+// it the live output_setup.  Ordering and pin-ownership rules:
+// Documentation/current_architecture.md "Runtime Reconfiguration".  Returns false
+// (no disruption) if nothing that runs differs.
 //
-// change_mask: bitmask of slots whose type may change (bit N = slot N)
-// new_types[]: desired output type per slot (only slots in change_mask are read)
-// restore: the targets come from a restore (boot, preset load, factory reset,
-// bulk SET); a PWM slot that cannot run falls back to S/PDIF, written back to new_types[]
+// old_chosen[]: the types the default channel names were made for
+// restore: `want` comes from a restore (boot, preset load, factory reset, bulk
+// SET); a PWM slot that cannot run falls back to S/PDIF
 // ---------------------------------------------------------------------------
-static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool restore) {
-    if (change_mask == 0) return false;
-
+static bool process_type_switches(const OutputSetup *want, const uint8_t old_chosen[], bool restore) {
     extern uint8_t output_types[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     extern audio_i2s_instance_t *i2s_instance_ptrs[];
@@ -712,32 +727,25 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
 
     uint8_t current_types[NUM_SPDIF_INSTANCES];
     uint8_t target_types[NUM_SPDIF_INSTANCES];
+    uint8_t target_pins[NUM_SPDIF_INSTANCES];
+    OutputSetup next = *want;
     memcpy(current_types, output_types, NUM_SPDIF_INSTANCES);
-    memcpy(target_types, current_types, NUM_SPDIF_INSTANCES);
-
-    // Snapshot requested targets for this batch so ISR updates that arrive
-    // mid-switch are handled in the NEXT batch.
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (change_mask & (1u << i)) {
-            uint8_t req = new_types[i];
-            if (req < OUTPUT_TYPE_COUNT) {
-                target_types[i] = req;
-            }
-        }
+        target_types[i] = output_slot_runs(&next, (uint8_t)i);
+        target_pins[i] = slot_wanted_pin(&next, i);
     }
-    // A PWM target whose pins or rate cannot run: a request stays on its current
-    // type, a restore falls back to S/PDIF. The host hears the type that runs.
+    // A PWM target whose pins or rate cannot run: a request on a running slot stays on
+    // its type, anything else falls back to S/PDIF. The host hears the type that runs.
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (target_types[i] != OUTPUT_TYPE_PWM) continue;
         if (!restore && current_types[i] == OUTPUT_TYPE_PWM) continue;
         if (pwm_target_valid(i, target_types)) continue;
         printf("Slot %d: PWM %s refused (pins or rate)\n", i, restore ? "restore" : "request");
-        target_types[i] = restore ? (uint8_t)OUTPUT_TYPE_SPDIF : current_types[i];
+        const bool stays = !restore && output_slot_used(&output_setup, (uint8_t)i);
+        target_types[i] = stays ? current_types[i] : (uint8_t)OUTPUT_TYPE_SPDIF;
+        next.types[i] = target_types[i];
         notify_slot_type(i, target_types[i]);
-        if (restore) {
-            new_types[i] = target_types[i];
-            continue;
-        }
+        if (restore) continue;
         // Dropped from the queue now, or it would floor the latency until the transition ends.
         uint32_t f = save_and_disable_interrupts();
         if ((output_type_change_mask & (1u << i)) && pending_output_types[i] == OUTPUT_TYPE_PWM)
@@ -786,10 +794,10 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
             }
         }
     }
-    // Restores can also move a slot's data pin or the MCK pin.
+    // A slot's data pin or the MCK pin can move too. Slot 0 staying S/PDIF gains or
+    // loses its pin with the main output switch.
     for (int i = 0; i < NUM_SPDIF_INSTANCES && !any_change; i++) {
-        uint8_t live = live_slot_data_pin(i);
-        if (live != 0xFF && live != output_pins[i]) any_change = true;
+        if (slot_data_pin_moves(i, target_pins[i])) any_change = true;
         if (current_types[i] == OUTPUT_TYPE_PWM && pwm_slot_pins_moved(i)) any_change = true;
     }
     // A stopped MCK moves as bookkeeping, so only a running one forces the
@@ -798,7 +806,11 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
     const bool mck_pin_moves = (live_mck_pin != 0xFF && live_mck_pin != i2s_mck_pin &&
                                 audio_i2s_mck_is_enabled());
     if (mck_pin_moves) any_change = true;
-    if (!any_change) return false;
+    if (!any_change) {
+        output_setup = next;
+        output_default_names_follow(old_chosen, next.types);
+        return false;
+    }
 
     // Fade the outputs to silence BEFORE masking the USB IRQ below.  The fade
     // needs the producer to keep delivering packets; once the IRQ is off the
@@ -886,8 +898,8 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
     // claimed.  Teardowns release their own pins, so all of them run here too;
     // setup and attach_pin only claim. ----
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        uint8_t live = live_slot_data_pin(i);
-        if (live != 0xFF && live != output_pins[i]) release_slot_gpio(live);
+        const int live = live_slot_data_pin(i);
+        if (slot_data_pin_moves(i, target_pins[i]) && live != AUDIO_SPDIF_PIN_NONE) release_slot_gpio((uint)live);
         if (current_types[i] == OUTPUT_TYPE_PWM && target_types[i] == OUTPUT_TYPE_PWM &&
             pwm_slot_pins_moved(i)) {
             // Staying PWM on new pins: free the old ones here, Pass 2 attaches.
@@ -926,10 +938,11 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
     // ---- Pass 1: Teardown outgoing types ----
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (target_types[i] == current_types[i]) continue;  // No type change
+        if (current_types[i] == OUTPUT_TYPE_NONE) continue;  // a stopped slot holds nothing
 
         if (current_types[i] == OUTPUT_TYPE_I2S) {
-            // I2S → SPDIF: teardown the I2S instance (releases DMA channel i
-            // and PIO SM i; the SPDIF instance is fully re-set-up in Pass 2).
+            // I2S → SPDIF or stopped: teardown the I2S instance (releases DMA channel i
+            // and PIO SM i; a SPDIF instance is fully re-set-up in Pass 2).
             audio_i2s_teardown(i2s_instance_ptrs[i]);
         } else if (current_types[i] == OUTPUT_TYPE_PWM) {
             // Releases DMA channel i (and its reload partner), the slice and both pins.
@@ -937,8 +950,8 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
             if (inst->ring) audio_pwm_teardown(inst);
             memset(inst, 0, sizeof(audio_pwm_instance_t));
         } else {
-            // SPDIF → I2S: fully tear down the SPDIF instance so it releases
-            // DMA channel i (and PIO SM i) for this slot's I2S instance to
+            // SPDIF → any other: fully tear down the SPDIF instance so it releases
+            // DMA channel i (and PIO SM i) for this slot's next instance to
             // claim in Pass 2.  SPDIF and I2S now share one DMA channel per
             // output slot (channel == slot index), freeing the high channels
             // for input use.
@@ -962,7 +975,10 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
         bool want_i2s = (target_types[i] == OUTPUT_TYPE_I2S);
         bool had_pwm = (current_types[i] == OUTPUT_TYPE_PWM);
 
-        if (want_i2s) {
+        if (target_types[i] == OUTPUT_TYPE_NONE) {
+            // Pass 1 released everything it had.
+            if (had_i2s) memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
+        } else if (want_i2s) {
             bool want_master = (i == target_master_slot);
             bool need_rebuild = !had_i2s || i2s_rebuild[i];
 
@@ -1010,43 +1026,25 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
                 // Falls back to S/PDIF rather than sit silent holding PWM pin claims.
                 printf("Slot %d: PWM could not start, falling back to S/PDIF\n", i);
                 target_types[i] = OUTPUT_TYPE_SPDIF;
-                spdif_slot_setup(i);
+                next.types[i] = OUTPUT_TYPE_SPDIF;
+                spdif_slot_setup(i, target_pins[i]);
                 notify_slot_type(i, OUTPUT_TYPE_SPDIF);
             }
-        } else if (had_i2s || had_pwm) {
-            // I2S or PWM → SPDIF (the Pass 1 teardown released DMA channel i and
-            // PIO SM i): fully re-set-up the S/PDIF instance on the same
-            // channel/SM (mirrors boot).
-            spdif_slot_setup(i);
+        } else if (current_types[i] != OUTPUT_TYPE_SPDIF) {
+            // I2S, PWM or stopped → SPDIF (nothing holds DMA channel i and PIO SM i):
+            // fully re-set-up the S/PDIF instance on the same channel/SM (mirrors boot).
+            spdif_slot_setup(i, target_pins[i]);
             if (had_i2s) memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
         } else {
             // SPDIF stays SPDIF: claim a moved pin (the old one was released above).
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-            if (inst && inst->ring && inst->pin != output_pins[i])
-                audio_spdif_attach_pin(inst, output_pins[i]);
+            if (inst && inst->ring && inst->pin != target_pins[i])
+                audio_spdif_attach_pin(inst, target_pins[i]);
         }
     }
 
-    // Regenerate default channel names for slots whose type is changing.
-    // Only overwrite names that still match the OLD default — user customisations
-    // are preserved by string-inequality.  RAM-only; persisted on STORE.PRESET_SAVE.
-    for (int slot = 0; slot < NUM_SPDIF_INSTANCES; slot++) {
-        if (current_types[slot] == target_types[slot]) continue;
-        for (int side = 0; side < 2; side++) {
-            int ch = CH_OUT_1 + slot * 2 + side;
-            char old_default[PRESET_NAME_LEN];
-            char new_default[PRESET_NAME_LEN];
-            get_default_channel_name(ch, active_input_source, current_types, old_default);
-            get_default_channel_name(ch, active_input_source, target_types, new_default);
-            if (strcmp(old_default, new_default) == 0) continue;
-            if (strcmp(channel_names[ch], old_default) != 0) continue;
-            memcpy(channel_names[ch], new_default, PRESET_NAME_LEN);
-            notify_param_write(
-                (uint16_t)(offsetof(WireBulkParams, channel_names.names) + ch * WIRE_NAME_LEN),
-                WIRE_NAME_LEN, channel_names[ch]);
-        }
-    }
-
+    output_setup = next;
+    output_default_names_follow(old_chosen, next.types);
     memcpy(output_types, target_types, NUM_SPDIF_INSTANCES);
 
     // In I2S clock-slave mode MCK is forced off: a local MCK would be
@@ -1083,7 +1081,8 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
         i2s_input_start(i2s_input_should_be_master());
     }
 
-    printf("Type switch complete: mask=0x%02x\n", change_mask);
+    printf("Output switch complete: %u of %u slots, %s\n", output_setup.count,
+           (unsigned)NUM_SPDIF_INSTANCES, output_setup.on ? "on" : "off");
     return true;
 }
 
@@ -1091,27 +1090,21 @@ static bool process_type_switches(uint8_t change_mask, uint8_t new_types[], bool
 // transition crosses the I2S clock-slave boundary (mode change, or a source
 // switch into/out of slave-clocked I2S).  No-op when nothing mismatches.
 static void rebuild_i2s_output_clocking(void) {
-    extern uint8_t output_types[];
-    uint8_t mask = 0;
+    const OutputSetup same = output_setup;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (output_types[i] == OUTPUT_TYPE_I2S) mask |= (uint8_t)(1u << i);
+        if (output_types[i] != OUTPUT_TYPE_I2S) continue;
+        process_type_switches(&same, same.types, false);
+        return;
     }
-    if (mask) process_type_switches(mask, output_types, false);
 }
 
-// Shared tail of boot and the restore handlers: old_types is the live type map
-// from before the restore wrote output_types[] and the pin globals.  Returns
-// true if it ran a transition, else false after the bookkeeping-only moves
-// (stopped MCK), leaving the caller's own completion to run.
-static bool apply_restored_outputs(const uint8_t old_types[]) {
-    extern uint8_t output_types[];
-
-    uint8_t new_types[NUM_SPDIF_INSTANCES];
-    memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
-    memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
-    if (process_type_switches((uint8_t)((1u << NUM_SPDIF_INSTANCES) - 1), new_types, true))
-        return true;
-    memcpy(output_types, new_types, NUM_SPDIF_INSTANCES);
+// Shared tail of boot and the restore handlers, once the restore wrote output_setup and the
+// pin globals. old_chosen is output_setup.types from before it.  Returns true if it ran a
+// transition, else false after the bookkeeping-only moves (stopped MCK), leaving the caller's
+// own completion to run.
+static bool apply_restored_outputs(const uint8_t old_chosen[]) {
+    const OutputSetup want = output_setup;
+    if (process_type_switches(&want, old_chosen, true)) return true;
     apply_mck_policy();
     // The restore may have moved the latency request; the caller's completion restarts on it.
     output_latency_apply(output_rate_hz, active_input_source);
@@ -1131,8 +1124,6 @@ static bool apply_restored_outputs(const uint8_t old_types[]) {
 // mask: bit N = slot N's output_pins[N] differs from its live data pin.
 // ---------------------------------------------------------------------------
 static void process_pin_changes(uint8_t mask) {
-    if (mask == 0) return;
-
     extern uint8_t output_types[];
     extern uint8_t output_pins[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
@@ -2296,13 +2287,11 @@ void core0_init() {
         restore_interrupts(flags);
 
         // Apply output types and pins from the preset (before Core 1 starts).
-        // usb_sound_card_init() created every slot as SPDIF on the default
-        // pins and set MCK up on its default pin; this also syncs MCK.
+        // usb_sound_card_init() started slot 0 alone, with no pin, and set MCK
+        // up on its default pin; this also syncs MCK.
         {
-            uint8_t boot_live_types[NUM_SPDIF_INSTANCES];
-            for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
-                boot_live_types[i] = OUTPUT_TYPE_SPDIF;
-            apply_restored_outputs(boot_live_types);
+            const uint8_t boot_types[NUM_SPDIF_INSTANCES] = {0};   // names start as S/PDIF
+            apply_restored_outputs(boot_types);
         }
     }
 
@@ -2858,13 +2847,13 @@ static void save_service(void) {
 // hold). Between the two the outputs are silent, core 1 is idle and no receiver runs: a decode
 // timeout alarm that fires in the middle of the change crashes the core.
 typedef struct {
-    uint8_t old_types[NUM_SPDIF_INSTANCES];
+    uint8_t old_chosen[NUM_SPDIF_INSTANCES];
     bool    spdif, i2s;              // receivers stopped here
 } StateSwap;
 
 static StateSwap state_swap_begin(void) {
     StateSwap w = {0};
-    memcpy(w.old_types, output_types, NUM_SPDIF_INSTANCES);
+    memcpy(w.old_chosen, output_setup.types, NUM_SPDIF_INSTANCES);
     usb_audio_drain_ring();
     prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
     if (input_source_is_spdif(active_input_source) && spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
@@ -2889,7 +2878,7 @@ static void state_swap_end(const StateSwap *w) {
 #endif
     // Moves the outputs to the new wiring in one transition, or restarts them as they are. With
     // S/PDIF or wireless input the rings play on, muted, until the lock handshake restarts them.
-    if (!apply_restored_outputs(w->old_types)) {
+    if (!apply_restored_outputs(w->old_chosen)) {
         if (input_source_is_spdif(active_input_source) || SRC_IS_WL(active_input_source))
             reset_usb_feedback_loop();
         else
@@ -3393,31 +3382,34 @@ int main(void) {
             if (save_policy_discard_due() && pipeline_reset_ready()) device_settings_discard();
         }
 
-        // Handle output type change (deferred from USB ISR — needs heap allocation)
-        {
-            extern volatile uint8_t output_type_change_mask;
-            extern volatile uint8_t pending_output_types[];
-
-            // Gated on the non-blocking DAC hardware-mute hold.
-            // process_type_switches()'s own prepare_pipeline_reset() then
-            // engages the soft mute + Core 1 fence and re-asserts the
-            // (already-held) hardware mute; its teardown runs after the hold.
-            if (output_type_change_mask && pipeline_reset_ready()) {
-                // The bits stay set until output_types holds the new map, so the
-                // vendor side and the latency rules see the eventual type throughout.
-                uint8_t types[NUM_SPDIF_INSTANCES];
-                uint32_t f = save_and_disable_interrupts();
-                uint8_t mask = output_type_change_mask;
-                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) types[i] = pending_output_types[i];
-                restore_interrupts(f);
-                process_type_switches(mask, types, false);
-                // A request that changed meanwhile keeps its bit for the next pass.
-                f = save_and_disable_interrupts();
-                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
-                    if ((mask & (1u << i)) && pending_output_types[i] == types[i])
-                        output_type_change_mask &= (uint8_t)~(1u << i);
-                restore_interrupts(f);
+        // Handle queued output changes: slot types, the slot count and the main switch.
+        // Gated on the non-blocking DAC hardware-mute hold. process_type_switches()'s own
+        // prepare_pipeline_reset() then engages the soft mute + Core 1 fence and re-asserts
+        // the (already-held) hardware mute; its teardown runs after the hold.
+        if ((output_type_change_mask || output_block_change_pending) && pipeline_reset_ready()) {
+            // The flags stay set until output_setup holds the change, so the vendor side
+            // and the latency rules see the eventual setup throughout.
+            uint32_t f = save_and_disable_interrupts();
+            const uint8_t mask = output_type_change_mask;
+            const OutputSetup want = output_setup_eventual();
+            restore_interrupts(f);
+            uint8_t old_chosen[NUM_SPDIF_INSTANCES];
+            memcpy(old_chosen, output_setup.types, NUM_SPDIF_INSTANCES);
+            if (!process_type_switches(&want, old_chosen, false)) {
+                // Changed back meanwhile. Only a restart releases the DAC mute the gate asserted.
+                spdif_prefilling = false;
+                WL_PREFILL_CLEAR();
+                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+                complete_pipeline_reset();
             }
+            // A request that changed meanwhile stays queued for the next pass.
+            f = save_and_disable_interrupts();
+            for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
+                if ((mask & (1u << i)) && pending_output_types[i] == want.types[i])
+                    output_type_change_mask &= (uint8_t)~(1u << i);
+            if (pending_output_count == want.count && pending_output_on == want.on)
+                output_block_change_pending = false;
+            restore_interrupts(f);
         }
 
         // PWM quality level changes (deferred from the vendor SET).
@@ -3442,6 +3434,10 @@ int main(void) {
         // process_pin_changes() mutes, repins, and restarts all slots in sync.
         {
             extern volatile uint8_t output_pin_change_mask;
+            // A slot that stopped since the SET takes its pin when it starts. Dropped before the
+            // gate, which asserts a DAC mute that only a restart releases.
+            for (int i = 0; output_pin_change_mask && i < NUM_SPDIF_INSTANCES; i++)
+                if (!output_slot_used(&output_setup, (uint8_t)i)) output_pin_change_mask &= (uint8_t)~(1u << i);
             if (output_pin_change_mask && pipeline_reset_ready()) {
                 uint8_t mask = output_pin_change_mask;
                 output_pin_change_mask = 0;
@@ -3743,12 +3739,11 @@ int main(void) {
                 // not just the stereo pair.  Custom names are preserved by
                 // string-inequality.  RAM-only; persisted on STORE.PRESET_SAVE.
                 {
-                    extern uint8_t output_types[];
                     for (int ch = 0; ch < NUM_INPUT_CHANNELS; ch++) {
                         char old_default[PRESET_NAME_LEN];
                         char new_default[PRESET_NAME_LEN];
-                        get_default_channel_name(ch, old_source, output_types, old_default);
-                        get_default_channel_name(ch, new_source, output_types, new_default);
+                        get_default_channel_name(ch, old_source, NULL, old_default);
+                        get_default_channel_name(ch, new_source, NULL, new_default);
                         if (strcmp(old_default, new_default) == 0) continue;
                         if (strcmp(channel_names[ch], old_default) != 0) continue;
                         memcpy(channel_names[ch], new_default, PRESET_NAME_LEN);

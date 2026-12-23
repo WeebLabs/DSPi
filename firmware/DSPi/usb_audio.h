@@ -118,6 +118,8 @@ extern char channel_names[NUM_CHANNELS][PRESET_NAME_LEN];
 // `output_types` may be NULL when `ch` is an input channel.
 void get_default_channel_name(int ch, uint8_t input_source,
                               const uint8_t *output_types, char *buf);
+// Output channels that still have the default name of their slot's old type take the new one's.
+void output_default_names_follow(const uint8_t old_types[], const uint8_t new_types[]);
 
 // Core 1 mode derivation (used by preset load and bulk params)
 Core1Mode derive_core1_mode(void);
@@ -127,6 +129,9 @@ Core1Mode derive_core1_mode(void);
 // ----------------------------------------------------------------------------
 
 extern uint8_t output_pins[];
+// What the user set, and what each slot runs now (OUTPUT_TYPE_NONE while stopped). Protocol,
+// storage, pin claims and default names use the first; everything that touches audio the second.
+extern OutputSetup output_setup;
 extern uint8_t output_types[];
 // PWM slots: right-channel GPIO (the slice partner of output_pins[i] or its alias) and
 // quality level. Kept for every slot, used only while the slot is OUTPUT_TYPE_PWM.
@@ -163,11 +168,27 @@ extern volatile bool ctrl_set_i2c_pending;
 extern I2cCtrlConfig ctrl_set_i2c_val;
 extern volatile uint8_t ctrl_i2c_last_status;
 
+// Queued changes of output_setup. The main loop makes them all in one transition.
 extern volatile uint8_t output_type_change_mask;
+extern volatile uint8_t pending_output_types[];
+extern volatile bool output_block_change_pending;
+extern volatile uint8_t pending_output_count;
+extern volatile uint8_t pending_output_on;
+
+// output_setup with every queued change made.
+static inline OutputSetup output_setup_eventual(void) {
+    OutputSetup s = output_setup;
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++)
+        if (output_type_change_mask & (1u << i)) s.types[i] = pending_output_types[i];
+    if (output_block_change_pending) {
+        s.count = pending_output_count;
+        s.on = pending_output_on;
+    }
+    return s;
+}
 
 // BCK of the clock pair the live I2S output slots run on, or 0xFF (main.c).
 uint8_t i2s_outputs_live_bck_pin(void);
-extern volatile uint8_t pending_output_types[];
 extern volatile uint8_t output_pin_change_mask;
 // PWM level change, deferred to the main loop like type switches (bit N = slot N).
 extern volatile uint8_t pwm_level_change_mask;

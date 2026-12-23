@@ -30,7 +30,7 @@ Every 1.1.6 request has page 0, and page 0 has no commands. A 1.1.6 client there
 
 These are unchanged: the VID and PID, the interface numbers, the USB audio class, the Microsoft OS 2.0 descriptor, the notification endpoint and packets, and the UART and I2C frame format and CRC. Most GET replies are also byte-for-byte the same. Section 7 lists the ones that changed.
 
-The bulk parameter blob changed. `WireBulkParams` was version 32 and 6136 bytes in 1.1.6. In 1.1.7 it is version 41 and 5692 bytes on both platforms. The layout is new. The sound sections come first and the device sections last, every field has one place, and the fields that held their value plus one hold the plain value (except the I2S input rate). All offsets moved, and the `PARAM_CHANGED` offsets with them. A bulk SET must match the device's version and length exactly, so regenerate your struct. *Updated 2026-12-23.*
+The bulk parameter blob changed. `WireBulkParams` was version 32 and 6136 bytes in 1.1.6. In 1.1.7 it is version 42 and 5692 bytes on both platforms. The layout is new. The sound sections come first and the device sections last, every field has one place, and the fields that held their value plus one hold the plain value (except the I2S input rate). All offsets moved, and the `PARAM_CHANGED` offsets with them. A bulk SET must match the device's version and length exactly, so regenerate your struct. *Updated 2026-12-23.*
 
 1.1.7-beta4 changed how settings are stored. Every device setting now saves itself, so the 1.1.6 save commands have no successor. A preset holds the sound and the input, and never the wiring, the limiter, the decode settings, LG Sound Sync or the master volume. `STORE.SAVE_STATE` shows what still waits to be saved, and `STORE.SAVE_NOW` writes it at once. The rules are in `Documentation/commands.md`, "Saving device settings".
 
@@ -554,7 +554,7 @@ The old 16-byte reply is split. Bytes 0 to 3 are `CS.DISPLAY_CAPS` (`0x0A71`, 4 
 
 ### `SET_ALL_PARAMS` (0xA1)
 
-The blob changed to version 41, 5692 bytes (section 1). Send exactly 5692 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. Any other length, or a header with any other version, is refused. On Windows, move the blob with `STORE.ALL_PARAMS_CHUNK` (`0x0241`, `wValue` = byte offset) in pieces of at most 4096 bytes.
+The blob changed to version 42, 5692 bytes (section 1). Send exactly 5692 bytes to `STORE.ALL_PARAMS` (`0x0240`) with `wValue` 0. Any other length, or a header with any other version, is refused. On Windows, move the blob with `STORE.ALL_PARAMS_CHUNK` (`0x0241`, `wValue` = byte offset) in pieces of at most 4096 bytes.
 
 ### Retired opcodes
 
@@ -610,6 +610,7 @@ Every other GET reply has the same length, layout and values as in 1.1.6, so its
 Some values are new even where the length is not. A client that checks values strictly must accept them. *Added 2026-12-02.*
 
 - `OUTPUT.TYPE` can read 2, a PWM output, on any slot. `SET_OUTPUT_TYPE` accepted only 0 and 1 in 1.1.6.
+- `OUTPUT.SLOT_COUNT` (`0x0416`) and, on RP2350, `OUTPUT.ENABLE` (`0x0417`) take output slots out of use. Such a slot holds no GPIO, so two values of `OUTPUT.PIN` can be the same. `OUTPUT.TYPE` still reports its chosen type. A client that does not know the two commands sees every slot as before unless another client changed them. *Added 2026-12-23.*
 - `OUTPUT.LATENCY_OPTIONS` flag bit 1 (`0x02`, `NOT_PWM`) is set on options 1, 2 and 3 (0.67, 1 and 2 ms). While a slot is PWM, `OUTPUT.LATENCY` refuses them with `VC_ERR_STATE`. *Updated 2026-12-02.*
 - A restore (boot, bulk SET with the device flag) that leaves a slot PWM never rewrites the stored option. The device runs option 4 (3 ms) instead, so `OUTPUT.LATENCY_STATUS` reports effective ID 4 for a request of 1, 2 or 3 while a slot is PWM. *Updated 2026-12-02.*
 - `OUTPUT.TYPE` SET to 2 is refused with `VC_ERR_STATE` while option 1, 2 or 3 is selected, or when the slot's pins have no rate split. It is refused with `VC_ERR_PIN_IN_USE` on a pin conflict. A refused request leaves the slot's type unchanged. *Added 2026-12-02.*

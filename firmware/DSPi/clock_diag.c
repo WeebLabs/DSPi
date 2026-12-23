@@ -327,6 +327,9 @@ void clock_diag_poll(void) {
                 starv = audio_pwm_get_dma_starvations_instance((uint)i);
                 audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
                 words = (inst && inst->ring) ? audio_pwm_ring_consumed_words(inst) : 0;
+            } else if (output_types[i] == OUTPUT_TYPE_NONE) {
+                ty = "off";
+                starv = words = 0;
             } else {
                 ty = "spd";
                 starv = audio_spdif_get_dma_starvations_instance((uint)i);
@@ -338,7 +341,7 @@ void clock_diag_poll(void) {
 
             g_snapshot.slot_fill[i]     = (uint8_t)fill;
             g_snapshot.slot_min_fill[i] = slot_min_fill[i];
-            g_snapshot.slot_is_i2s[i]   = output_types[i];   // OUTPUT_TYPE_*: 0 S/PDIF, 1 I2S, 2 PWM
+            g_snapshot.slot_is_i2s[i]   = output_types[i];
             g_snapshot.slot_starv[i]    = starv;
             g_snapshot.slot_dwc[i]      = dwc;
 

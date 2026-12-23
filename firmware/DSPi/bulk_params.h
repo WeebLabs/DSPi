@@ -23,7 +23,7 @@
 #define WIRE_MAX_XOVER_BANDS      4
 #define WIRE_NAME_LEN            32   // PRESET_NAME_LEN
 
-#define WIRE_FORMAT_VERSION      41
+#define WIRE_FORMAT_VERSION      42
 
 // Platform IDs
 #define WIRE_PLATFORM_RP2040      0
@@ -243,7 +243,6 @@ typedef struct __attribute__((packed)) {
 // The preset's own when recall has PRESET_RECALL_WIRING, else the device's.
 typedef struct __attribute__((packed)) {
     WiringRecord record;
-    uint8_t  reserved;
 } WireWiring;                        // 44 bytes
 
 typedef struct __attribute__((packed)) {

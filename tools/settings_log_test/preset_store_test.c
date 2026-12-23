@@ -387,6 +387,14 @@ static void test_options(void) {
     wiring_make_own();
     CHECK(!save_policy_pending(REC_BIT(REC_WIRING)), "nothing was ever owed for the device");
 
+    // The slot count and the main output switch travel with the wiring.
+    output_setup.count = 1, output_setup.on = !PICO_RP2350;
+    ask(PRESET_OP_SAVE, 2);
+    ask(PRESET_OP_LOAD, 1);
+    CHECK(output_setup.count == NUM_SPDIF_INSTANCES && output_setup.on, "the device runs every slot");
+    ask(PRESET_OP_LOAD, 2);
+    CHECK(output_setup.count == 1 && output_setup.on == !PICO_RP2350, "the preset one, switched off");
+
     ask(PRESET_OP_SAVE, 7);
     ask(PRESET_OP_LOAD, 1);
     CHECK(preset_get_previous() == 7, "the one before");
@@ -585,6 +593,9 @@ static void test_old_in_place(void) {
     p.output_pins[0] = 31;
     p.i2s_bck_pin = w.i2s_bck_pin, p.input_blocks = w.input_blocks, p.adat_input_pin = 0xFF;
     old_preset_store(&p, 47, 5, g_flash + SLOT_SECTOR_OFFSET(5));
+    output_setup.count = 1;
+    save_policy_changed(REC_WIRING);
+    store_list();
     boot();
     CHECK(device_settings.index.slot_occupied == 1u << 9, "the stored list knows no such preset");
     device_settings.index.slot_occupied |= 1u << 5;
@@ -594,6 +605,7 @@ static void test_old_in_place(void) {
     look(&b);
     CHECK(!memcmp(a.eq, b.eq, sizeof a.eq) && !memcmp(&a.channel_names, &b.channel_names, sizeof a.channel_names), "plays");
     CHECK(wiring_is_own() && output_pins[0] == 31, "on its own wiring");
+    CHECK(output_setup.count == 1 && output_setup.on, "with the device's slot count, which it never held");
     ask(PRESET_OP_SAVE, 5);
     CHECK(device_settings.index.area[5] != 5 && device_settings.index.undo_area == 5, "saved elsewhere, the old one kept for undo");
     ask(PRESET_OP_LOAD, 0);

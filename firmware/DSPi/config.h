@@ -220,6 +220,7 @@ typedef struct __attribute__((packed)) {
 #define OUTPUT_TYPE_I2S             1
 #define OUTPUT_TYPE_PWM             2   // two pins: A and B of one PWM slice
 #define OUTPUT_TYPE_COUNT           3
+#define OUTPUT_TYPE_NONE            0xFF  // a stopped slot; never stored, never sent to a host
 
 // PWM quality level per slot; values match pwm_level_t in pico/pwm_mod.h.
 #define OUTPUT_PWM_LEVEL_LOW        0
@@ -312,6 +313,24 @@ typedef struct __attribute__((packed)) {
 #define NUM_SPDIF_INSTANCES         2
 #define NUM_PIN_OUTPUTS             2
 #endif
+
+// The main outputs as the user set them. Slots below `count` are in use while `on`; the
+// others keep their type and pins but run nothing (Documentation/Features/output_count_spec.md).
+typedef struct {
+    uint8_t types[NUM_SPDIF_INSTANCES];   // OUTPUT_TYPE_*
+    uint8_t count;                        // 1..NUM_SPDIF_INSTANCES
+    uint8_t on;                           // the main output switch; always 1 on RP2040
+} OutputSetup;
+
+static inline bool output_slot_used(const OutputSetup *s, uint8_t slot) {
+    return s->on && slot < s->count;
+}
+// Slot 0 never stops: feedback, prefill and the ADAT anchor follow it. Unused, it runs
+// as S/PDIF with no pin.
+static inline uint8_t output_slot_runs(const OutputSetup *s, uint8_t slot) {
+    if (output_slot_used(s, slot)) return s->types[slot];
+    return slot == 0 ? OUTPUT_TYPE_SPDIF : OUTPUT_TYPE_NONE;
+}
 
 // USB Audio Feature Unit IDs
 #define FEATURE_MUTE_CONTROL 1u

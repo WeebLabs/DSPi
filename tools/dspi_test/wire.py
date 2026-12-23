@@ -1,9 +1,9 @@
 """
-WireBulkParams V41 layout (firmware/DSPi/bulk_params.h): section offsets and sizes in one table.
+WireBulkParams V42 layout (firmware/DSPi/bulk_params.h): section offsets and sizes in one table.
 The selftest checks it against the firmware's static asserts and wiring_record.h, so edit them together.
 """
 
-FORMAT_VERSION = 41
+FORMAT_VERSION = 42
 
 # (section, size) in wire order; arrays are sized for RP2350 on both platforms.
 _SECTIONS = (
@@ -41,17 +41,20 @@ _WIRING = (
     ("i2s_input_channels", 1), ("i2s_rx_pin_ext", 3), ("adat_enabled", 1), ("adat_pin", 1), ("input_blocks", 1),
     ("spdif_rx_pin_ext", 2), ("i2s_clock_mode", 1), ("i2s_clock_pin_mode", 1), ("i2s_bck_pin_slave", 1),
     ("adat_input_pin", 1), ("adat_input_enabled", 1), ("adat_input_clock_mode", 1), ("spdif_rx_pin4", 1),
-    ("output_pins_r", 4), ("output_pwm_levels", 4),
+    ("output_pins_r", 4), ("output_pwm_levels", 4), ("output_block", 1),
 )
 WIRING = {}                         # field -> offset in the blob
 _o = off("wiring")
 for _name, _size in _WIRING:
     WIRING[_name] = _o
     _o += _size
-assert _o == span("wiring")[1] - 1, _o
+assert _o == span("wiring")[1], _o
 
 # WiringRecord.input_blocks: bits 1:0 S/PDIF input count - 1, then the block switches.
 BLOCK_SPDIF, BLOCK_I2S = 0x04, 0x08
+
+# WiringRecord.output_block: bits 2:0 output slots in use, then the main output switch, set while off.
+OUTPUT_BLOCK_COUNT, OUTPUT_BLOCK_OFF = 0x07, 0x80
 
 # Physical IO sections, applied only by a bulk SET that carries FLAG_DEVICE.
 IO_SECTIONS = [span(s) for s in ("wiring", "input", "dac_hw_mute")]

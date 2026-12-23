@@ -33,7 +33,7 @@ bool pwm_slot_pins_valid(int slot, const uint8_t *types, const uint8_t *pins_l, 
     if (s < 0 || s == SOFT_VCXO_PWM_SLICE || !audio_pwm_rate_params(rate_hz, &k, &top))
         return false;
     for (int j = 0; j < NUM_SPDIF_INSTANCES; j++) {
-        if (j == slot) continue;
+        if (j == slot || types[j] == OUTPUT_TYPE_NONE) continue;
         if (pins_l[j] == pins_l[slot] || pins_l[j] == pins_r[slot]) return false;
         if (types[j] == OUTPUT_TYPE_PWM &&
             (pins_r[j] == pins_l[slot] || pins_r[j] == pins_r[slot] ||

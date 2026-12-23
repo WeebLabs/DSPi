@@ -1,6 +1,7 @@
 """
-Output enables and the core 1 interlock, output pins and slot types, the I2S BCK pair, MCK and output latency
-(ROUTE.OUTPUT_ENABLE, SYS.CORE1_MODE, OUTPUT.PIN/TYPE/LATENCY*, CLOCK.I2S_BCK_PIN/MCK_*). Every hardware
+Output enables and the core 1 interlock, output pins, slot types, slots in use, the main output switch, the
+I2S BCK pair, MCK and output latency (ROUTE.OUTPUT_ENABLE, SYS.CORE1_MODE, OUTPUT.PIN/TYPE/SLOT_COUNT/ENABLE/
+LATENCY*, CLOCK.I2S_BCK_PIN/MCK_*). Every hardware
 change is restored in a finally block: pin and type moves restart all slots together, so a perturbed one
 would break slot alignment for later tests.
 """
@@ -8,11 +9,13 @@ would break slot alignment for later tests.
 import struct
 import time
 
-from ..framework import test
-from ..helpers import (LAT_FLAG_AVAILABLE, LAT_FLAG_NOT_PWM, LAT_FLAG_STREAM_ONLY, TYPE_I2S, TYPE_PWM, TYPE_SPDIF,
-                       any_slot_pwm, pwm_capable, busy_gpios, expect_result, expect_stall, free_gpio, gpio_owners,
-                       has_command, held_by_others, invalid_gpios, poll_type, sample_rate, set_type, settle, try_set,
-                       wait_for)
+from .. import telemetry
+from ..framework import Skip, test
+from ..helpers import (LAT_FLAG_AVAILABLE, LAT_FLAG_NOT_PWM, LAT_FLAG_STREAM_ONLY, PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT,
+                       TYPE_I2S, TYPE_PWM, TYPE_SPDIF, any_slot_pwm, any_slot_type, busy_gpios, expect_result,
+                       expect_stall, free_gpio, gpio_owners, has_command, held_by_others, invalid_gpios,
+                       main_outputs_on, pin_claims, poll_type, push_bulk, pwm_capable, read_bulk, sample_rate,
+                       set_and_wait, set_type, settle, slots_in_use, try_set, wait_for)
 from ..profile import MAX_GPIO
 
 CORE1_IDLE, CORE1_EQ_WORKER = 0, 2   # 1 is retired
@@ -100,8 +103,9 @@ def output_pin_status_codes(dev, profile, chk):
                      f"SET pin output {npin}")
         for g in invalid_gpios(profile):
             expect_stall(chk, lambda: dev.pset_u8("OUTPUT.PIN", g, 0), "VC_ERR_PIN_INVALID", f"GPIO {g}")
-        expect_stall(chk, lambda: dev.pset_u8("OUTPUT.PIN", saved[1], 0), "VC_ERR_PIN_IN_USE",
-                     f"GPIO {saved[1]} held by output 1")
+        if 1 in slots_in_use(dev, profile):
+            expect_stall(chk, lambda: dev.pset_u8("OUTPUT.PIN", saved[1], 0), "VC_ERR_PIN_IN_USE",
+                         f"GPIO {saved[1]} held by output 1")
         expect_stall(chk, lambda: dev.pget("OUTPUT.PIN", npin, 1), "VC_ERR_ADDRESS", f"GET pin output {npin}")
         chk.eq(_pins(dev, profile), saved, "no output pin moved")
     finally:
@@ -160,6 +164,9 @@ def output_pwm_switch_and_level(dev, profile, chk):
         settle(dev)
         if orig_type == TYPE_PWM:
             return
+        if not main_outputs_on(dev):
+            chk.note("the main outputs are switched off; type switch not tried")
+            return
         if dev.pget("OUTPUT.LATENCY_STATUS", length=12)[0] in (1, 2, 3):
             chk.note("a NOT_PWM latency option is selected; type switch not tried")
             return
@@ -180,6 +187,160 @@ def output_pwm_switch_and_level(dev, profile, chk):
         chk.eq(level(), orig_level, "PWM level restored")
 
 
+# --- Slots in use (Documentation/Features/output_count_spec.md) ----------------
+
+def _active_slots(dev) -> set:
+    """Output slots that hold a pin now, as a data pin or as a PWM pair."""
+    return {idx for _g, fn, idx, state, *_ in pin_claims(dev)
+            if fn in (1, PIN_FN_PWM_OUT) and state == PIN_CLAIM_ACTIVE}
+
+
+def _slot_settings(dev, profile) -> list:
+    """(type, pin, right pin, PWM level) of every slot, in use or not."""
+    return [tuple(dev.pget_u8(f"OUTPUT.{c}", s) for c in ("TYPE", "PIN", "PIN_R", "PWM_LEVEL"))
+            for s in range(profile.num_spdif)]
+
+
+def _set_block(dev, chk, cmd, value, label):
+    """SET a slot count or the switch and wait until its GET shows it live."""
+    got = set_and_wait(dev, f"OUTPUT.{cmd}", bytes([value]), timeout_s=3.0)
+    chk.eq(got[0], value, label)
+    settle(dev)
+
+
+def _all_slots_running(dev, profile, chk):
+    """Start from every slot in use; skips when a stored pin does not allow it."""
+    if not has_command(dev, "OUTPUT.SLOT_COUNT"):
+        raise Skip("no output slot count on this build")
+    for cmd, v in (("SLOT_COUNT", profile.num_spdif), ("ENABLE", 1)):
+        if not has_command(dev, f"OUTPUT.{cmd}") or dev.pget_u8(f"OUTPUT.{cmd}") == v:
+            continue
+        r = try_set(dev, f"OUTPUT.{cmd}", bytes([v]))
+        if r != "VC_OK":
+            raise Skip(f"{cmd} {v} is refused on this setup: {r}")
+        chk.eq(wait_for(lambda: dev.pget_u8(f"OUTPUT.{cmd}"), v, 3.0), v, f"start from {cmd} {v}")
+        settle(dev)
+
+
+@test("outputs", mutating=True)
+def output_count_steps(dev, profile, chk):
+    """OUTPUT.SLOT_COUNT steps down to 1 and back up. Slots above it stop and free their pins, and every
+    slot's settings stay. Restores the wiring."""
+    live = read_bulk(dev, profile)
+    top = profile.num_spdif
+    try:
+        _all_slots_running(dev, profile, chk)
+        want = _slot_settings(dev, profile)
+        for n in list(range(top - 1, 0, -1)) + list(range(2, top + 1)):
+            _set_block(dev, chk, "SLOT_COUNT", n, f"{n} slots in use")
+            chk.eq(_active_slots(dev), set(range(n)), f"count {n}: only those slots hold a pin")
+            chk.eq(_slot_settings(dev, profile), want, f"count {n}: settings of every slot kept")
+            slots = telemetry.buffer_stats(dev)["spdif"]
+            for s in range(n, top):
+                chk.eq(tuple(slots[s].values())[:4], (16, 0, 0, 0), f"count {n}: slot {s} reads as empty, not playing")
+    finally:
+        push_bulk(dev, live)
+
+
+@test("outputs", mutating=True)
+def output_slot_not_in_use(dev, profile, chk):
+    """A slot not in use stores a type and a held GPIO at once. Raising the count is then refused with
+    VC_ERR_PIN_IN_USE and changes nothing, and with a free GPIO it starts with the new settings."""
+    live = read_bulk(dev, profile)
+    last = profile.num_spdif - 1
+    count = lambda: dev.pget_u8("OUTPUT.SLOT_COUNT")  # noqa: E731
+    try:
+        _all_slots_running(dev, profile, chk)
+        own = dev.pget_u8("OUTPUT.PIN", last)
+        _set_block(dev, chk, "SLOT_COUNT", last, "the last slot out of use")
+        dev.pset_u8("OUTPUT.TYPE", TYPE_SPDIF, last)
+        chk.eq(dev.pget_u8("OUTPUT.TYPE", last), TYPE_SPDIF, "its type is stored at once")
+        held = dev.pget_u8("OUTPUT.PIN", 0)
+        chk.eq(try_set(dev, "OUTPUT.PIN", bytes([held]), last), "VC_OK", f"it stores GPIO {held}, which slot 0 holds")
+        before = (count(), _slot_settings(dev, profile), pin_claims(dev))
+        expect_stall(chk, lambda: dev.pset_u8("OUTPUT.SLOT_COUNT", last + 1), "VC_ERR_PIN_IN_USE",
+                     "raise onto a held GPIO")
+        chk.eq((count(), _slot_settings(dev, profile), pin_claims(dev)), before, "the refused raise changed nothing")
+        dev.pset_u8("OUTPUT.PIN", own, last)
+        _set_block(dev, chk, "SLOT_COUNT", last + 1, "raised once its GPIO is free")
+        chk.eq(gpio_owners(dev, profile).get(own), {f"output{last}"}, "it holds its own GPIO")
+        chk.eq(dev.pget_u8("OUTPUT.TYPE", last), TYPE_SPDIF, "and runs the type stored while stopped")
+    finally:
+        push_bulk(dev, live)
+
+
+@test("outputs", flash=True, mutating=True)
+def output_count_pwm_refusals(dev, profile, chk):
+    """A PWM slot that would start is refused with VC_ERR_STATE under a NOT_PWM latency and, on RP2040, with
+    VC_ERR_PIN_INVALID on the soft VCXO's slice. The count stays. Restores the wiring and the latency."""
+    live = read_bulk(dev, profile)
+    lat0 = _latency(dev)["requested"]
+    last = profile.num_spdif - 1
+    try:
+        _all_slots_running(dev, profile, chk)
+        _set_block(dev, chk, "SLOT_COUNT", last, "the last slot out of use")
+        if any_slot_pwm(dev, profile):
+            raise Skip("another slot is PWM, so no NOT_PWM latency can be selected")
+        own = dev.pget_u8("OUTPUT.PIN", last)
+        dev.pset_u8("OUTPUT.TYPE", TYPE_SPDIF, last)
+        if profile.platform_id == 0:
+            chk.eq(try_set(dev, "OUTPUT.PIN", b"\x0e", last), "VC_OK", "GPIO 14 is valid for S/PDIF")
+            dev.pset_u8("OUTPUT.TYPE", TYPE_PWM, last)
+            expect_stall(chk, lambda: dev.pset_u8("OUTPUT.SLOT_COUNT", last + 1), "VC_ERR_PIN_INVALID",
+                         "start PWM on GPIO 14 and 15")
+            dev.pset_u8("OUTPUT.TYPE", TYPE_SPDIF, last)
+            dev.pset_u8("OUTPUT.PIN", own, last)
+        dev.pset_u8("OUTPUT.TYPE", TYPE_PWM, last)
+        chk.eq(_set_latency(dev, LAT_2MS)["requested"], LAT_2MS, "a stopped PWM slot does not bar a NOT_PWM latency")
+        r = dev.pget("OUTPUT.PWM_PIN_AVAIL", last, 40)
+        if not r[1] & 0x08:
+            chk.note("the PWM pair is held elsewhere; the latency refusal is not probed")
+            return
+        expect_stall(chk, lambda: dev.pset_u8("OUTPUT.SLOT_COUNT", last + 1), "VC_ERR_STATE",
+                     "start PWM under a NOT_PWM latency")
+        chk.eq(dev.pget_u8("OUTPUT.SLOT_COUNT"), last, "count unchanged by the refused raise")
+    finally:
+        _set_latency(dev, lat0)          # first, or a NOT_PWM latency would cost a restored PWM slot its type
+        push_bulk(dev, live)
+
+
+@test("outputs", mutating=True)
+def main_output_switch(dev, profile, chk):
+    """OUTPUT.ENABLE 0 frees every main output pin and keeps the settings, the count changes at once meanwhile,
+    and ADAT can take output 0's GPIO, which then refuses the switch. Restores the wiring. RP2350 only."""
+    if not has_command(dev, "OUTPUT.ENABLE"):
+        chk.ok(profile.platform_id == 0 or not has_command(dev, "OUTPUT.SLOT_COUNT"), "only RP2350 has the switch")
+        return
+    live = read_bulk(dev, profile)
+    top = profile.num_spdif
+    try:
+        _all_slots_running(dev, profile, chk)
+        want = _slot_settings(dev, profile)
+        adat_was_on = dev.pget_u8("OUTPUT.ADAT_TX_ENABLE")
+        _set_block(dev, chk, "ENABLE", 0, "main outputs off")
+        chk.eq(_active_slots(dev), set(), "no output slot holds a pin")
+        chk.eq(_slot_settings(dev, profile), want, "every slot keeps its settings")
+        chk.eq(dev.pget_u8("OUTPUT.ADAT_TX_ENABLE"), adat_was_on, "the ADAT output keeps its own switch")
+        dev.pset_u8("OUTPUT.SLOT_COUNT", 1)
+        chk.eq(dev.pget_u8("OUTPUT.SLOT_COUNT"), 1, "the count changes at once while off")
+        dev.pset_u8("OUTPUT.SLOT_COUNT", top)
+        if sample_rate(dev) <= 48000:
+            taken = want[0][1]
+            chk.eq(set_and_wait(dev, "OUTPUT.ADAT_TX_PIN", bytes([taken]))[0], taken, f"ADAT pin -> GPIO {taken}")
+            chk.eq(set_and_wait(dev, "OUTPUT.ADAT_TX_ENABLE", b"\x01")[0], 1, "ADAT on")
+            settle(dev)
+            chk.eq(gpio_owners(dev, profile).get(taken), {"adat_tx"}, f"ADAT holds GPIO {taken}")
+            expect_stall(chk, lambda: dev.pset_u8("OUTPUT.ENABLE", 1), "VC_ERR_PIN_IN_USE", "switch on under ADAT")
+            chk.eq(dev.pget_u8("OUTPUT.ENABLE"), 0, "still off after the refusal")
+            set_and_wait(dev, "OUTPUT.ADAT_TX_ENABLE", b"\x00")
+            settle(dev)
+        _set_block(dev, chk, "ENABLE", 1, "main outputs back on")
+        chk.eq(_active_slots(dev), set(range(top)), "every slot holds its pin again")
+        chk.eq(_slot_settings(dev, profile), want, "with the settings it had")
+    finally:
+        push_bulk(dev, live)
+
+
 # --- I2S BCK / MCK ----------------------------------------------------------
 
 @test("outputs", mutating=True)
@@ -192,7 +353,7 @@ def i2s_bck_pin(dev, profile, chk):
         expect_stall(chk, lambda: dev.pset_u8("CLOCK.I2S_BCK_PIN", b, 0), "VC_ERR_PIN_INVALID",
                      f"BCK {b} (LRCLK {b + 1} invalid)")
     chk.eq(dev.pget_u8("CLOCK.I2S_BCK_PIN", 0), orig, "BCK unchanged by refused SETs")
-    if any(dev.pget_u8("OUTPUT.TYPE", s) == TYPE_I2S for s in range(profile.num_spdif)):
+    if any_slot_type(dev, profile, TYPE_I2S):
         cand = next(p for p in (16, 18) if p not in (orig, orig + 1))
         expect_stall(chk, lambda: dev.pset_u8("CLOCK.I2S_BCK_PIN", cand, 0), "VC_ERR_STATE",
                      "BCK move refused while an I2S slot is active")

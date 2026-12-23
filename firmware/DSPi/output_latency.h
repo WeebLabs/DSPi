@@ -82,7 +82,7 @@ uint8_t output_latency_take(void);
 void output_latency_done(void);
 uint8_t output_latency_effective(void);
 
-// Any output slot PWM, counting queued type switches.
+// Any output slot runs PWM, counting queued changes.
 bool output_slots_any_pwm(void);
 // True when `id` cannot be selected because a slot is PWM.
 bool output_latency_pwm_blocked(uint8_t id);
