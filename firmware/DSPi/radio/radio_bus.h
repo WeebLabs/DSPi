@@ -112,7 +112,8 @@ typedef struct RadioBus {
     uint8_t   lease;         // RADIO_LEASE_*: the holder of a transaction left running across passes
     uint16_t  rx_declared;   // rx bytes promised to begin(), status excluded
     uint16_t  rx_queued;
-    uint16_t  lease_t0;      // start of the leased transaction, low 16 bits of now_us
+    uint16_t  wait_t0;       // low 16 bits of now_us when the wait below began (a lease's start)
+    uint16_t  wait_us;       // no poll can act before this long after wait_t0; 0 none
     uint32_t  cmd;
     RadioSeg  seg[RADIO_SEG_MAX];
     uint32_t  transfers;     // transactions started
@@ -153,6 +154,11 @@ int  radio_bus_lease_read(RadioBus *b, uint8_t who, uint32_t addr, uint32_t *buf
 int  radio_bus_lease_collect(RadioBus *b, uint8_t who, uint32_t timeout_us);
 // Flash-write bracket: runs the leased read to its end, or aborts it after timeout_us. The holder collects.
 int  radio_bus_lease_settle(RadioBus *b, uint32_t timeout_us);
+
+#define RADIO_LEASE_WAIT_US 38u   // command, F1 pad, 64 B and status at the 19.2 Mbit/s read clock
+// The running transaction still has rx_bytes to clock in: sets the wait to that. The data pin carries
+// data until then, so wireless_tick() ignores it as well ("Wi-Fi frame bodies without polling").
+void radio_bus_expect(RadioBus *b, uint32_t rx_bytes);
 
 // Synchronous helpers. Each spins at most one short transaction (about 25 us at 38.4 MHz).
 // len 1, 2 or 4; F0 registers on RADIO_FN_BUS, F1 registers (0x1000x) on RADIO_FN_BP.

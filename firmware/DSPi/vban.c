@@ -57,23 +57,27 @@ static void listen(const NetUdpRx *u) {
     if (vb_parse(u->data, u->len, &h) == VB_H_OK && vb_name_match(h.name, stored_name())) auto_take();
 }
 
-static bool take(const NetUdpRx *u) {
+static bool take(RadioSvc *s, const NetUdpRx *u) {
     if (u->dport != VB_PORT || !(s_f & VF_ON)) return false;
-    if (s_f & VF_SEL) vb_udp(core(), u, time_us_32());
-    else listen(u);
+    if (s_f & VF_SEL) {
+        vb_udp(core(), u, time_us_32());
+        s->media = bt_audio_wifi_hold();
+    } else {
+        listen(u);
+    }
     return true;
 }
 
 static bool vban_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
-    return take(u) || ctrl_radio_udp(ctx, n, s, u);
+    return take(s, u) || ctrl_radio_udp(ctx, n, s, u);
 }
 
 static bool vban_big(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
 #ifdef DSPI_RADIO_BENCH
-    return take(u) || wireless_big_sink_udp(ctx, n, s, u);
+    return take(s, u) || wireless_big_sink_udp(ctx, n, s, u);
 #else
-    (void)ctx, (void)n, (void)s;
-    return take(u);
+    (void)ctx, (void)n;
+    return take(s, u);
 #endif
 }
 

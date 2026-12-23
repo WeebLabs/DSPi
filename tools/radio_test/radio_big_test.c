@@ -18,8 +18,10 @@ static struct {
     uint32_t peer;
 } K;
 
+static bool k_media;   // the consumer marks its datagrams as a running stream's
+
 static bool k_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
-    (void)ctx, (void)n, (void)s;
+    (void)ctx, (void)n;
     if (u->dport != SINK_PORT) {
         K.other_port++;
         return false;
@@ -38,6 +40,7 @@ static bool k_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     K.got++;
     K.bytes += u->len;
     K.last_len = u->len;
+    if (k_media) s->media = true;
     return true;
 }
 
@@ -255,6 +258,66 @@ static void test_stream(void) {
     CHECK(F.violations == 0, "stream: no violations (%s)", F.first_violation);
 }
 
+#define LOOP_US 25.0   // a main-loop pass while Wi-Fi audio streams
+
+// A VBAN-sized stream through wireless_tick()'s rule, at the real 19.2 Mbit/s read clock: no poll while a body
+// is on the wire, the body collected as soon as it is in, and no pass forced after a media frame.
+static void test_body_wait(void) {
+    ready();
+    radio_svc_lend_big(&RB.svc, g_big, sizeof g_big);
+    static uint8_t f[1600];
+    double sck = F.sck_mhz;
+    F.sck_mhz = 19.2;
+    k_media = true;
+    uint32_t seq = 0, due = fake_ops.now_us(&F), body_polls = 0, bodies = 0, follows = 0, late = 0;
+    double next = F.now, t0 = F.now;
+    uint8_t handed = RB.svc.handed;
+    while (F.now - t0 < 2e6) {
+        if (F.now >= next) {
+            fake_queue_eth(&F, f, big_udp(f, RB.mac, PEER_IP, LEASE_IP, SINK_PORT, seq++, 1052));
+            next += 5333.0;
+        }
+        uint32_t now = fake_ops.now_us(&F);
+        const RadioBus *b = &RB.bus;
+        bool go = b->wait_us ? (uint16_t)(now - b->wait_t0) >= b->wait_us
+                             : (int32_t)(now - due) >= 0 || fake_ops.irq_line(&F);
+        if (go) {
+            bool body = RB.svc.rx_phase == RADIO_RX_BODY;
+            if (body && (uint16_t)(now - b->wait_t0) > b->wait_us + 3u * (uint32_t)LOOP_US) late++;
+            follows += radio_boot_up_pass(&RB, false);
+            due = radio_boot_poll_due(&RB, fake_ops.now_us(&F), 5000u);
+            body_polls += body;
+            bodies += !body && RB.svc.rx_phase == RADIO_RX_BODY;
+            CHECK(RB.svc.rx_phase == RADIO_RX_BODY || !RB.bus.wait_us || RB.bus.lease, "body wait: cleared with the body");
+        }
+        fake_advance(&F, LOOP_US);
+    }
+    drain(50e3);
+    CHECK(K.got == seq && K.bad_data == 0 && seq > 370u, "body wait: every frame whole (%u of %u)", K.got, seq);
+    CHECK(bodies >= seq - 1u && body_polls <= bodies * 2u && !late, "body wait: %u polls for %u bodies, %u late", body_polls,
+          bodies, late);
+    CHECK(follows <= 4u, "body wait: %u passes forced by %u media frames", follows, seq);   // link query answers
+
+    // The same datagram outside a running stream is handed up as any other frame.
+    k_media = false;
+    handed = RB.svc.handed;
+    fake_queue_eth(&F, f, big_udp(f, RB.mac, PEER_IP, LEASE_IP, SINK_PORT, seq++, 1052));
+    CHECK(drain(50e3) && RB.svc.handed != handed && K.got == seq, "body wait: not media, handed up");
+
+    // Withdrawn mid-read, and a power cycle mid-read: no wait may outlive its transfer.
+    for (int k = 0; k < 2; k++) {
+        fake_queue_eth(&F, f, big_udp(f, RB.mac, PEER_IP, LEASE_IP, SINK_PORT, seq++, 1052));
+        for (int n = 0; n < 2000 && RB.svc.rx_phase != RADIO_RX_BODY; n++) up_pass();
+        CHECK(RB.bus.wait_us > 300u, "body wait: %u us set", RB.bus.wait_us);
+        if (k == 0) radio_svc_take_big(&RB.svc);
+        else radio_boot_restart(&RB, false);
+        CHECK(RB.bus.wait_us == 0, "body wait: cleared by %s", k ? "a restart" : "a withdraw");
+        if (k == 0) radio_svc_lend_big(&RB.svc, g_big, sizeof g_big);
+    }
+    CHECK(F.violations == 0, "body wait: no violations (%s)", F.first_violation);
+    F.sck_mhz = sck;
+}
+
 int main(void) {
     make_synthetic();
     make_synthetic_bt();
@@ -265,6 +328,7 @@ int main(void) {
     test_wrong_address_flood();
     test_withdraw_and_link_loss();
     test_stream();
+    test_body_wait();
     fake_free(&F);
     free(syn_fw);
     free(syn_clm);

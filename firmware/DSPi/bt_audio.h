@@ -33,6 +33,7 @@ void bt_audio_init(struct RadioBoot *rb);
 void bt_audio_config(uint8_t cfg);   // the stored bt_cfg, at init and after each settings write
 void bt_audio_poll(bool busy);       // each wireless pass while the radio is UP; busy: it already did work
 bool bt_audio_poll_due(uint32_t now);
+bool bt_audio_wifi_hold(void);      // a Wi-Fi stream's hold is on, so its next packets need no full pass to arm it
 #ifdef DSPI_BT_PROF
 void bt_audio_poll_why(uint32_t now);   // bench: which of its terms hold, into DIAG.BT_PROF
 #endif // false: bt_audio_poll() would change nothing at now

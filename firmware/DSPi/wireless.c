@@ -90,7 +90,7 @@ enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_ENABLE = 0x1
 enum { STAGE_OPEN = 0x01, STAGE_KEY = 0x02, STAGE_COMMITTED = 0x04 };
 
 static RadioBoot s_radio;
-const RadioBus *const wireless_bus = &s_radio.bus;   // wireless_tick() reads the lease
+const RadioBus *const wireless_bus = &s_radio.bus;   // wireless_tick() reads the wait
 static NetMdns   s_mdns;
 #if defined(DSPI_RADIO_TCP)
 static NetTcp    s_tcp;
@@ -101,7 +101,7 @@ static uint32_t  s_tcp_tick;
 #define TCP_OPEN()   false   // no TCP user built: never open, due or owed
 #define TCP_TICK(t)  ((void)0)
 #endif
-static bool      s_rx_follow;         // a frame was handed up last pass: this pass runs the full path
+static bool      s_rx_follow;         // a frame other than running media was handed up last pass: run the full path
 uint32_t         wireless_due_us;
 #ifdef DSPI_RADIO_BENCH
 uint32_t         wireless_passes;
@@ -713,24 +713,27 @@ static bool RADIO_HOT_RAM(pre_due)(uint32_t t0) {
 }
 
 // busy: this pass already moved bus data or ran LED_AFTER_US, so a due blink would defer (led_heartbeat()).
-static bool RADIO_HOT_RAM(tail_due)(uint32_t now, bool busy) {
+// Which tail parts could act: TAIL_* bits, TAIL_ALL for every part, 0 for none.
+enum { TAIL_ALL = 0x01, TAIL_CTRL = 0x02, TAIL_AP = 0x04, TAIL_BT = 0x08, TAIL_MDNS = 0x10 };
+static uint8_t RADIO_HOT_RAM(tail_due)(uint32_t now, bool busy) {
     const RadioSvc *s = &s_radio.svc;
     int32_t led = (int32_t)(now - s_led_next_us);
     if (s_led_pending || (led >= 0 && (!busy || (uint32_t)led >= LED_DEFER_MAX_US)) || s->ioctl_state != RADIO_IOCTL_IDLE ||
         (s_coex & COEX_OWED))
-        return true;
+        return TAIL_ALL;
 #ifdef DSPI_RADIO_BENCH
     uint8_t pm = net_big_prof.pm_state;
-    if (pm == 1 || pm == 4 || pm == 5 || pm == 6) return true;
-    if ((s_big.on && s_radio.net.link && !s->big_buf) || (!s_big.on && s->big_buf == s_big_buf)) return true;
+    if (pm == 1 || pm == 4 || pm == 5 || pm == 6) return TAIL_ALL;
+    if ((s_big.on && s_radio.net.link && !s->big_buf) || (!s_big.on && s->big_buf == s_big_buf)) return TAIL_ALL;
 #endif
 #ifdef DSPI_VBAN_PROBE
-    if (vban_probe_knob_due()) return true;
+    if (vban_probe_knob_due()) return TAIL_ALL;
 #endif
 #ifdef DSPI_RADIO_BENCH
-    if (cc_probe_due(&s_cc)) return true;
+    if (cc_probe_due(&s_cc)) return TAIL_ALL;
 #endif
-    return ctrl_radio_due(&s_radio, now) || bt_audio_poll_due(now) || net_mdns_due(&s_mdns, &s_radio.net, now);
+    return (uint8_t)((ctrl_radio_due(&s_radio, now) ? TAIL_CTRL : 0u) | (bt_audio_poll_due(now) ? TAIL_BT : 0u) |
+                     (net_mdns_due(&s_mdns, &s_radio.net, now) ? TAIL_MDNS : 0u));
 }
 
 #ifdef DSPI_BT_PROF
@@ -853,35 +856,48 @@ static RADIO_COLD void coex_poll(uint32_t now) {
     if (radio_iovar_set(s, "btc_mode", &v, 4) == RADIO_OK) s_coex = (uint8_t)((s_coex & ~COEX_OWED) | COEX_PENDING);
 }
 
-static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, const PassSnap *snap) {
-    led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    coex_poll(t0);
-    BTP(btp_mark(BTP_P_LED);)
+// what: TAIL_*. The parts not named have nothing to do, and the LED brings TAIL_ALL every LED_HALF_PERIOD_US.
+static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, uint8_t what, const PassSnap *snap) {
+    bool all = (what & TAIL_ALL) != 0, again = false;
+    if (all) {
+        led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+        coex_poll(t0);
+        BTP(btp_mark(BTP_P_LED);)
 #ifdef DSPI_RADIO_BENCH
-    big_sink_poll();
-    pm_query();
-    if (s_radio.state == RADIO_STATE_UP && !s_led_pending) cc_probe_poll(&s_cc, &s_radio.svc);
+        big_sink_poll();
+        pm_query();
+        if (s_radio.state == RADIO_STATE_UP && !s_led_pending) cc_probe_poll(&s_cc, &s_radio.svc);
 #endif
 #ifdef DSPI_VBAN_PROBE
-    if (!s_led_pending) vban_probe_knob_poll(&s_radio.svc);
+        if (!s_led_pending) vban_probe_knob_poll(&s_radio.svc);
 #endif
-    BTP(btp_mark(BTP_P_BENCH);)
-    name_follow();
-    bool again = ctrl_radio_poll(&s_radio);
-    BTP(btp_mark(BTP_P_CTRL);)
+        BTP(btp_mark(BTP_P_BENCH);)
+        name_follow();
+    }
+    if (all || (what & TAIL_CTRL)) {
+        again = ctrl_radio_poll(&s_radio);
+        BTP(btp_mark(BTP_P_CTRL);)
+    }
 #if defined(DSPI_RADIO_AIRPLAY)
-    airplay_poll();
-    BTP(btp_mark(BTP_P_AIRPLAY);)
+    if (all || (what & TAIL_AP)) {
+        airplay_poll();
+        BTP(btp_mark(BTP_P_AIRPLAY);)
+    }
 #endif
 #if defined(DSPI_RADIO_VBAN)
-    vban_poll(&s_radio.svc, s_radio.net.link);
+    if (all) vban_poll(&s_radio.svc, s_radio.net.link);
 #endif
-    bt_audio_poll(s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    BTP(btp_mark(BTP_P_BTAUDIO);)
-    net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
-                  s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
-    BTP(btp_mark(BTP_P_MDNS);)
-    tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    if (all || (what & TAIL_BT)) {
+        bt_audio_poll(s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+        BTP(btp_mark(BTP_P_BTAUDIO);)
+    }
+    if (all || (what & TAIL_MDNS)) {
+        net_mdns_poll(&s_mdns, &s_radio.net, &s_radio.svc, time_us_32(),
+                      s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+        BTP(btp_mark(BTP_P_MDNS);)
+    }
+    if (all) tcp_timers(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
+    else TCP_TICK(t0);   // a due TCP makes the pass TAIL_ALL
     next_due();
     if (again) wireless_due_us = t0;   // a BLE request waits for its own pass
     BTP(btp_mark(BTP_P_TAIL);)
@@ -965,14 +981,16 @@ static void RADIO_HOT_RAM(poll_body)(void) {
         pass_end(t0, time_us_32() - t0, PASS_SNAP);
         return;
     }
-    // A frame handed up gets the full path in the next pass, never stacked on its own delivery.
+    // A frame handed up (media excepted) gets the full path in the next pass, never stacked on its delivery.
     bool follow = s_rx_follow;
     s_rx_follow = radio_boot_up_pass(&s_radio, hk || follow);
     uint32_t now = time_us_32(), ap = ap_next(now);
     bool busy = s_radio.bus.transfers != xfers || now - t0 >= LED_AFTER_US;
-    if (hk || follow || (int32_t)(ap - now) <= 0 || tail_due(now, busy)) {
+    uint8_t what = hk || follow ? TAIL_ALL : tail_due(now, busy);
+    if ((int32_t)(ap - now) <= 0) what |= TAIL_AP;
+    if (what) {
         BTP(full_why(now, hk, follow, (int32_t)(ap - now) <= 0, busy);)
-        tail_pass(t0, xfers, PASS_SNAP);
+        tail_pass(t0, xfers, what, PASS_SNAP);
         if (s_rx_follow) wireless_due_us = t0;
         return;
     }

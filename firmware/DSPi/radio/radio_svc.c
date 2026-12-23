@@ -376,17 +376,19 @@ static void eth_deliver(RadioSvc *s) {
     uint16_t have = (uint16_t)(kept - s->rx_off), len = (uint16_t)(s->rx_copy - s->rx_off);
     if (have > RADIO_ETH_MAX) have = RADIO_ETH_MAX;
     if (s->rx_off != RADIO_ETH_OFF) memmove(radio_pkt + RADIO_ETH_OFF, radio_pkt + s->rx_off, have);
-    s->handed++;
+    s->media = false;
     s->on_eth(s->ev_ctx, s, radio_pkt + RADIO_ETH_OFF, have, len);
+    if (!s->media) s->handed++;
 }
 
 static void xfer_abort(RadioSvc *s);
 
 static void big_deliver(RadioSvc *s) {
     s->big_held = false;
-    s->handed++;
+    s->media = false;
     if (s->on_big && s->big_buf)
         s->on_big(s->ev_ctx, s, s->big_buf + (s->rx_off & 3u), (uint16_t)(s->rx_copy - s->rx_off));
+    if (!s->media) s->handed++;
 }
 
 void radio_svc_lend_big(RadioSvc *s, uint8_t *buf, uint16_t cap) {
@@ -409,6 +411,7 @@ static void rx_go(RadioSvc *s) {
         s->rx_phase = RADIO_RX_BODY;
         xfer_mark(s, now_us(s));
         if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
+        else radio_bus_expect(b, (uint32_t)padded - peek);
         return;
     }
 #ifdef DSPI_VBAN_PROBE
@@ -420,6 +423,7 @@ static void rx_go(RadioSvc *s) {
         s->rx_phase = RADIO_RX_BODY;
         xfer_mark(s, now_us(s));
         if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
+        else radio_bus_expect(b, (uint32_t)padded - peek);
         return;
     }
 #endif
@@ -442,6 +446,7 @@ static void rx_go(RadioSvc *s) {
     s->rx_phase = RADIO_RX_BODY;
     xfer_mark(s, now_us(s));
     if (radio_bus_poll(b) == RADIO_BUS_DONE) rx_complete(s);
+    else radio_bus_expect(b, (uint32_t)padded - peek);
 }
 
 #ifdef DSPI_RADIO_BENCH
@@ -719,6 +724,11 @@ static void advance(RadioSvc *s, uint32_t now) {
     case RADIO_RX_TX:
     case RADIO_RX_BODY: {
         RadioBusState st = radio_bus_poll(b);
+        // Only the status word is left, and the PIO has already clocked it in: not worth another pass.
+        if (st == RADIO_BUS_RUN && s->rx_phase == RADIO_RX_BODY && b->seg_i == b->nseg + 2u) {
+            radio_bus_wait(b, SYNC_TIMEOUT_US);
+            st = (RadioBusState)b->state;
+        }
         if (st != RADIO_BUS_DONE) {
             if (b->seg_i != s->xfer_seg) xfer_mark(s, now);
             else if (after(now, s->xfer_t0 + XFER_TIMEOUT_US)) xfer_abort(s);

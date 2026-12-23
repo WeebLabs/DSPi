@@ -50,7 +50,7 @@ static AP_HOT_FLASH(13) void refresh(ApPlay *p, ApRecv *a) {
     if (p->state == AP_PL_RUN && a->st.playing && p->gen != a->st.gen) to_fade(p);
 }
 
-bool ap_play_locked(ApPlay *p, ApRecv *a) {
+bool RADIO_HOT_RAM(ap_play_locked)(ApPlay *p, ApRecv *a) {
     refresh(p, a);
     return p->state != AP_PL_IDLE;
 }
@@ -124,7 +124,7 @@ static AP_HOT_FLASH(17) bool out_unit(ApPlay *p) {
     return true;
 }
 
-AP_HOT_FLASH(11) bool ap_play_wants(const ApPlay *p, const ApRecv *a) {
+bool RADIO_HOT_RAM(ap_play_wants)(const ApPlay *p, const ApRecv *a) {
     if (p->state != AP_PL_RUN || !session(a)) return false;
     if (a->st.playing && p->gen != a->st.gen) return false;
     int32_t fill = ahead(p->wts, p->rts);

@@ -220,8 +220,9 @@ static void wl_flash_restart(void) {
     bt_audio_flash_restart();
 }
 #ifdef DSPI_VBAN_INPUT
-// The Wi-Fi input's delivery, out of the RAM producer pass so that pass keeps one compare for both.
-static void __attribute__((noinline)) wl_wifi_deliver(void) {
+// The Wi-Fi input's delivery, out of the producer pass so that pass keeps one compare for both. In RAM with all
+// an AirPlay delivery with nothing due runs ("AirPlay delivery path in RAM").
+static void __attribute__((noinline)) RADIO_HOT_RAM(wl_wifi_deliver)(void) {
     if (SRC_IS_VB(active_input_source)) vban_deliver();
     else airplay_deliver();
 }

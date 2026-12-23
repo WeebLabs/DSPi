@@ -1114,7 +1114,7 @@ static void test_svc_due(void) {
     bt_ctl_detach(&RB.bt, &RB.bus);
 }
 
-#define LEASE_HOLD_US 38u   // WIRELESS_LEASE_US (wireless.h)
+#define LEASE_HOLD_US RADIO_LEASE_WAIT_US
 #define HK_US         5000u // IDLE_HK_US (wireless.c)
 
 typedef struct {
@@ -1127,11 +1127,11 @@ static Gate G;
 static void gated_pass(void) {
     uint32_t now = fake_ops.now_us(&F);
     const RadioBus *b = &RB.bus;
-    bool go = b->lease ? (uint16_t)(now - b->lease_t0) >= LEASE_HOLD_US
-                       : (int32_t)(now - G.due) >= 0 || fake_ops.irq_line(&F);
+    bool go = b->wait_us ? (uint16_t)(now - b->wait_t0) >= b->wait_us
+                         : (int32_t)(now - G.due) >= 0 || fake_ops.irq_line(&F);
     G.passes++;
     if (go) {
-        if (b->lease && (uint16_t)(now - b->lease_t0) < LEASE_HOLD_US) G.early++;
+        if (b->lease && (uint16_t)(now - b->wait_t0) < LEASE_HOLD_US) G.early++;
         if (G.first_poll < 0) G.first_poll = F.now;
         uint32_t x = RB.bus.transfers;
         radio_boot_up_pass(&RB, false);
@@ -1211,7 +1211,7 @@ static void test_poll_gate(void) {
     double worst_lease = 0;
     link_queue_acl();
     for (int n = 0; n < 3000 && g_link.rx_recs == recs + 86u; n++) {
-        uint16_t t0 = RB.bus.lease_t0;
+        uint16_t t0 = RB.bus.wait_t0;
         bool held = RB.bus.lease != 0;
         gated_pass();
         if (held && !RB.bus.lease) {

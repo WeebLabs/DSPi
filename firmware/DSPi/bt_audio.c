@@ -286,6 +286,8 @@ static inline __attribute__((always_inline)) bool wifi_hold(uint32_t now) {
 #endif
 }
 
+bool bt_audio_wifi_hold(void) { return wifi_hold(time_us_32()); }
+
 static inline __attribute__((always_inline)) bool lease_wanted(void) {
     return wl_share_bt_lease((s_cfg & BT_CFG_ON) != 0, s_le_on);
 }

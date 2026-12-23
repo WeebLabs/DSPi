@@ -35,10 +35,12 @@ void radio_bus_reset_link(RadioBus *b) {
     b->rx_declared = 0;
     b->rx_queued = 0;
     b->lease = RADIO_LEASE_NONE;
+    b->wait_us = 0;
 }
 
 static RADIO_COLD void bus_abort(RadioBus *b) {
     b->ops->abort(b->ctx);
+    if (!b->lease) b->wait_us = 0;
     b->state = RADIO_BUS_IDLE;
     b->nseg = 0;
     b->seg_i = 0;
@@ -129,6 +131,7 @@ RadioBusState RADIO_HOT_RAM(radio_bus_poll)(RadioBus *b) {
             o->end(b->ctx);
             if (b->status_on) b->status = b->status_buf;
             b->state = RADIO_BUS_DONE;
+            if (!b->lease) b->wait_us = 0;   // a lease keeps its wait until collected
             return RADIO_BUS_DONE;
         }
     }
@@ -150,6 +153,12 @@ void radio_bus_resume(RadioBus *b) {
     b->seg[b->seg_i - 1].hold = 0;
     b->state = RADIO_BUS_RUN;
     radio_bus_poll(b);
+}
+
+void radio_bus_expect(RadioBus *b, uint32_t rx_bytes) {
+    if (b->state != RADIO_BUS_RUN || b->lease) return;
+    b->wait_t0 = (uint16_t)now_us(b);
+    b->wait_us = (uint16_t)(rx_bytes * 27u / 64u);   // 0.417 us a byte
 }
 
 int RADIO_HOT_RAM(radio_bus_wait)(RadioBus *b, uint32_t timeout_us) {
@@ -203,10 +212,12 @@ int RADIO_HOT_RAM(radio_bus_lease_read)(RadioBus *b, uint8_t who, uint32_t addr,
     if (addr - off != b->window || !n || (addr & 3u)) return RADIO_ERR_ARG;
     RadioSeg s = { buf, (uint16_t)(RADIO_F1_PAD_BYTES + n + 4u), 1, 0 };
     b->lease = who;   // first: radio_bus_poll() then leaves the status word to the segment
-    b->lease_t0 = (uint16_t)now_us(b);
+    b->wait_t0 = (uint16_t)now_us(b);
+    b->wait_us = RADIO_LEASE_WAIT_US;
     int r = start_core(b, radio_cmd(false, RADIO_FN_BP, off | BP_ACCESS_32, n), &s, 1, 0, true);
     if (r < 0) {
         b->lease = RADIO_LEASE_NONE;
+        b->wait_us = 0;
         return r;
     }
     return (int)n;
@@ -215,10 +226,11 @@ int RADIO_HOT_RAM(radio_bus_lease_read)(RadioBus *b, uint8_t who, uint32_t addr,
 int RADIO_HOT_RAM(radio_bus_lease_collect)(RadioBus *b, uint8_t who, uint32_t timeout_us) {
     if (b->lease != who) return RADIO_ERR_ARG;
     if (radio_bus_poll(b) == RADIO_BUS_RUN) {
-        if ((uint16_t)(now_us(b) - b->lease_t0) < timeout_us) return RADIO_PENDING;
+        if ((uint16_t)(now_us(b) - b->wait_t0) < timeout_us) return RADIO_PENDING;
         bus_abort(b);
     }
     b->lease = RADIO_LEASE_NONE;
+    b->wait_us = 0;
     if (b->state == RADIO_BUS_DONE) b->status = ((const uint32_t *)b->seg[0].ptr)[b->seg[0].len / 4u - 1u];
     int r = radio_bus_finish(b);   // IDLE here means aborted
     return r == RADIO_ERR_ARG ? RADIO_ERR_TIMEOUT : r;

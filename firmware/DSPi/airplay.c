@@ -221,6 +221,12 @@ static bool send_ctl(const uint8_t *p, uint16_t len, uint32_t ip, uint16_t port,
     return net_udp_send(n, s, mac, n->ip, ip, AP_PORT_CONTROL, port, len) == RADIO_OK;
 }
 
+// A datagram the stream took: running media, once the Wi-Fi stream hold is on (RadioSvc.media).
+static RADIO_COLD bool took(RadioSvc *s) {
+    s->media = bt_audio_wifi_hold();
+    return true;
+}
+
 static bool on_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     ApLease *l = ctx;
 #ifdef DSPI_RADIO_BENCH
@@ -228,19 +234,20 @@ static bool on_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     bool mine = ap_recv_udp(&l->core, u);
     uint32_t el = time_us_32() - t0;
     if (mine) {
+        took(s);
         net_big_prof.tag |= NET_TAG_AP_UDP;
         if (el > net_big_prof.ap_udp_worst) net_big_prof.ap_udp_worst = (uint16_t)(el > 0xFFFFu ? 0xFFFFu : el);
         return true;
     }
 #else
-    if (ap_recv_udp(&l->core, u)) return true;
+    if (ap_recv_udp(&l->core, u)) return took(s);
 #endif
     return l->prev_udp ? l->prev_udp(l->prev_udp_ctx, n, s, u) : false;
 }
 
 static AP_HOT_FLASH(30) bool on_big(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     ApLease *l = ctx;
-    if (ap_recv_udp(&l->core, u)) return true;
+    if (ap_recv_udp(&l->core, u)) return took(s);
     return l->prev_big ? l->prev_big(l->prev_big_ctx, n, s, u) : false;
 }
 
@@ -478,7 +485,8 @@ bool ap_recv_source_busy(void) { return !wl_share_ap_start_ok(bt_audio_streaming
 uint32_t RADIO_HOT_RAM(airplay_next_us)(uint32_t now) {
     if (!s_ap) return wl_share_ap_lease(s_enabled, s_sel) ? now : now + AIRPLAY_IDLE_US;
     if (s_rb->net.link && s_rb->svc.big_buf != s_ap->big) return now;
-    return ap_recv_timed(s_ap) ? ap_recv_next_us(s_ap, now) : now + AIRPLAY_IDLE_US;
+    // A running job owns the stream's timers: a poll could only start it again, and its end pulls one in.
+    return ap_recv_timed(s_ap) && !bg_job_active(&s_job) ? ap_recv_next_us(s_ap, now) : now + AIRPLAY_IDLE_US;
 }
 
 void airplay_rename(void) {
@@ -548,7 +556,8 @@ void airplay_flash_restart(void) {
 
 // Pull model, as Bluetooth's: what slot 0 needs, silence included, with the time its first frame is
 // heard. Decoding runs in the job; a delivery only copies, and kicks the job when the stage runs low.
-AP_HOT_FLASH(40) void airplay_deliver(void) {
+// RAM up to the target check, callees included: "AirPlay delivery path in RAM".
+void RADIO_HOT_RAM(airplay_deliver)(void) {
     ApRecv *a = s_ap;
     if (!a) return;
     ApPlay *p = play();

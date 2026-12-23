@@ -1281,7 +1281,7 @@ static AP_HOT_FLASH(16) void consumed(ApRecv *a, bool played, uint32_t ts) {
     if ((s->play_seq & 127u) == 0 && now - s->last_rx < 100000u) ppm_note(a, now);
 }
 
-AP_HOT_FLASH(14) bool ap_recv_ready(const ApRecv *a) {
+bool RADIO_HOT_RAM(ap_recv_ready)(const ApRecv *a) {
     const ApStream *s = &a->st;
     uint16_t seq = s->play_seq;
     if (!s->playing || !(s->have & s->dec & bit(seq))) return false;
