@@ -97,6 +97,8 @@ static void index_from(LogState *s, uint32_t page) {
         uint32_t n = commit_pages(s->bank, page);
         if (n) index_commit(s, page);
         page += n ? n : 1u;
+        // A commit can end in pages that look blank.
+        if (page > s->next_page) s->next_page = (uint16_t)page;
     }
 }
 

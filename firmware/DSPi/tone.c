@@ -38,11 +38,8 @@ const ToneSet *volatile current_tone_set = &tone_sets[0];
 // Settings
 // ---------------------------------------------------------------------------
 
-void tone_config_defaults(void) {
-    tone_config.enabled = true;
-    tone_config.mode = TONE_MODE_STANDARD;
-    tone_config.output_mask = TONE_DEFAULT_OUTPUT_MASK;
-    tone_config.bass_db = tone_config.treble_db = tone_config.tilt_db = 0.0f;
+void tone_packet_defaults(ToneConfigPacket *out) {
+    *out = (ToneConfigPacket){.enabled = 1, .mode = TONE_MODE_STANDARD, .output_mask = TONE_DEFAULT_OUTPUT_MASK};
 }
 
 void tone_config_to_packet(ToneConfigPacket *out) {

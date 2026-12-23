@@ -197,10 +197,7 @@ static void names_apply(const WireBulkParams *in) {
 }
 
 static void links_pack(WireBulkParams *out) { memcpy(out->links.entries, channel_links, sizeof channel_links); }
-static void links_default_entries(WireBulkParams *out) {
-    links_defaults(true);
-    links_pack(out);
-}
+static void links_default_entries(WireBulkParams *out) { links_defaults(out->links.entries, true); }
 // The values stand as given, linked or not.
 static void links_apply(const WireBulkParams *in) { links_load(in->links.entries); }
 
@@ -330,10 +327,7 @@ static void tube_apply(const WireBulkParams *in) {
 
 _Static_assert(sizeof(WireSpatialParams) == sizeof(SpatialConfigPacket), "one layout");
 static void spatial_pack(WireBulkParams *out) { spatial_config_to_packet((SpatialConfigPacket *)&out->spatial); }
-static void spatial_defaults(WireBulkParams *out) {
-    spatial_config_defaults(&spatial_config);
-    spatial_pack(out);
-}
+static void spatial_defaults(WireBulkParams *out) { spatial_packet_defaults((SpatialConfigPacket *)&out->spatial); }
 static void spatial_apply(const WireBulkParams *in) {
     spatial_packet_to_config((const SpatialConfigPacket *)&in->spatial);
     spatial_update_pending = true;
@@ -341,10 +335,7 @@ static void spatial_apply(const WireBulkParams *in) {
 
 _Static_assert(sizeof(WireToneParams) == sizeof(ToneConfigPacket), "one layout");
 static void tone_pack(WireBulkParams *out) { tone_config_to_packet((ToneConfigPacket *)&out->tone); }
-static void tone_defaults(WireBulkParams *out) {
-    tone_config_defaults();
-    tone_pack(out);
-}
+static void tone_defaults(WireBulkParams *out) { tone_packet_defaults((ToneConfigPacket *)&out->tone); }
 static void tone_apply(const WireBulkParams *in) {
     tone_packet_to_config((const ToneConfigPacket *)&in->tone);
     tone_settings_loaded();
@@ -357,8 +348,7 @@ static void upmix_pack(WireBulkParams *out) {
     for (int p = 0; p < UPMIX_NUM_PROFILES; p++) upmix_config_to_packet((uint8_t)p, (UpmixConfigPacket *)&out->upmix[p]);
 }
 static void upmix_defaults(WireBulkParams *out) {
-    for (int p = 0; p < UPMIX_NUM_PROFILES; p++) upmix_profile_defaults(&upmix_profiles[p]);
-    upmix_pack(out);
+    for (int p = 0; p < UPMIX_NUM_PROFILES; p++) upmix_packet_defaults((UpmixConfigPacket *)&out->upmix[p]);
 }
 static void upmix_apply(const WireBulkParams *in) {
     for (int p = 0; p < UPMIX_NUM_PROFILES; p++)

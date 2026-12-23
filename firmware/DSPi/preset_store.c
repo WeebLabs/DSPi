@@ -313,7 +313,8 @@ uint8_t preset_save(uint8_t slot) {
     ix->slot_occupied |= (uint16_t)(1u << slot);
     set_active(slot, true);
     save_policy_sound_clean();
-    return save_policy_write(REC_BIT(REC_PRESET_INDEX));
+    // With the names: while a hold is on, a discard would bring this preset's old name back.
+    return save_policy_write(REC_BIT(REC_PRESET_INDEX) | REC_BIT(REC_PRESET_NAMES));
 }
 
 // ---------------------------------------------------------------------------

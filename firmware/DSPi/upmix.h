@@ -377,6 +377,7 @@ void upmix_get_status(UpmixStatus *st, uint8_t n_inputs, uint16_t out_enabled);
 // Encode profile p as its wire image.  Shared by GET_CONFIG, bulk collect,
 // preset save and notify, so the notify shadow matches collect.
 void upmix_config_to_packet(uint8_t p, UpmixConfigPacket *out);
+void upmix_packet_defaults(UpmixConfigPacket *out);   // the live profiles stay
 
 // Write the parts (UPMIX_PKT_*) of profile p from a wire image, touching nothing
 // else.  Sanitizes every field (bulk and flash rely on it); vendor SETs validate first.

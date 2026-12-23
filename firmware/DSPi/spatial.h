@@ -145,6 +145,7 @@ void spatial_apply_config(float fs);
 // Wire codec.  Decoding sanitizes for bulk and flash: non-finite floats take the
 // default, an unknown mode loads as width with the stage off, the mask is masked.
 void spatial_config_to_packet(SpatialConfigPacket *out);
+void spatial_packet_defaults(SpatialConfigPacket *out);   // the live settings stay
 void spatial_packet_to_config(const SpatialConfigPacket *in);
 
 // Vendor access: SETs clamp, store, raise the pending flag and notify.  A mode

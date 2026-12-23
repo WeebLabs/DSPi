@@ -521,6 +521,8 @@ bool settings_import(uint8_t *page, void *scratch) {
         preset_old_wiring(preset_area(s), &own);
         if (memcmp(&own, &dev->wiring.record, sizeof own)) index.old_recall[s] |= PRESET_RECALL_WIRING;
     }
+    // Older firmware always offered I2S. After the loop above: the presets are compared without it.
+    if (dev->input.source == INPUT_SOURCE_I2S) dev->wiring.record.input_blocks |= 0x08u;
     const StartupConfig startup = {.preset_mode = ix->startup_mode, .preset_slot = ix->default_slot,
                                    .volume_mode = preset_volume ? STARTUP_VOLUME_LAST : STARTUP_VOLUME_FIXED,
                                    .volume_db = master_db};

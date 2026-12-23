@@ -61,7 +61,7 @@ extern const ToneSet *volatile current_tone_set;      // never NULL
 extern ToneOutput tone_output[NUM_OUTPUT_CHANNELS];
 extern uint32_t tone_frames;   // samples played, the glide's clock; core 0 main loop only
 
-void tone_config_defaults(void);
+void tone_packet_defaults(ToneConfigPacket *out);          // the live settings stay
 void tone_config_to_packet(ToneConfigPacket *out);
 void tone_packet_to_config(const ToneConfigPacket *in);   // non-finite becomes 0, the rest is clamped
 

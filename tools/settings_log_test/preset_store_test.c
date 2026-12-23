@@ -87,7 +87,7 @@ static void random_sound(void) {
 #if PICO_RP2350
     g_upmix[1].enabled = rnd() & 1, g_upmix[1].routes[6].out_mask = (uint16_t)rnd(), g_upmix[0].src_a = 3;
 #endif
-    links_defaults(rnd() & 1);
+    links_defaults(channel_links, rnd() & 1);
     g_source = PARAM_SRC_HOST_SET;
     save_policy_changed(REC_SOUND);
 }
@@ -682,6 +682,50 @@ static void test_revert(void) {
     CHECK(!wiring_is_own() && output_pins[0] == pin && !preset_recall(), "back to the device's");
 }
 
+// Reading a preset for its wiring alone leaves the sound that plays.
+static void test_wiring_leaves_sound(void) {
+    static WireBulkParams a, dflt;
+    static OldPresetV44 old;
+    static uint8_t area[SLOT_BYTES];
+    new_device();
+    do random_sound(); while (!g_tone.tilt_db || !g_spatial.width_pct);
+    links_defaults(channel_links, false);
+    look(&a);
+    sound_defaults(&dflt);
+    CHECK(sounds_like(&a) && !same_sound(&a, &dflt), "building the defaults");
+    CHECK(preset_set_recall(PRESET_RECALL_WIRING), "own wiring");
+    ask(PRESET_OP_SAVE, 3);
+    store_list();
+    boot();
+    CHECK(wiring_is_own() && sounds_like(&a), "at power on");
+    preset_wiring_revert(); serve();
+    CHECK(wiring_is_own() && sounds_like(&a), "after a discarded hold");
+    CHECK(preset_set_recall(0), "off"); serve();
+    CHECK(!wiring_is_own() && sounds_like(&a), "after the option is switched off");
+    preset_wiring_revert(); serve();
+    CHECK(sounds_like(&a), "and back on");
+
+    // A preset from before links existed: they follow from its inputs.
+    old_preset_store(&old, 39, 3, area);
+    preset_old_read(area, &dflt);
+    CHECK(dflt.links.entries[0].channels == 3 && !channel_links[0].channels, "reading an old preset");
+}
+
+// Names given during a hold are stored with their presets, so a discard keeps the two together.
+static void test_hold_names(void) {
+    new_device();
+    name(2, "Old"); ask(PRESET_OP_SAVE, 2);
+    store_list();
+    save_policy_hold(SAVE_HOLD_BEGIN);
+    name(2, "New"); ask(PRESET_OP_SAVE, 2);
+    save_policy_hold(SAVE_HOLD_DISCARD);
+    settings_reload(REC_PRESET_NAMES);
+    save_policy_discarded();
+    CHECK(!strcmp(device_settings.preset_names[2], "New"), "after a discard: %s", device_settings.preset_names[2]);
+    boot();
+    CHECK(!strcmp(device_settings.preset_names[2], "New"), "after a restart: %s", device_settings.preset_names[2]);
+}
+
 // ---- Records of other firmware ----
 
 static void test_other_records(void) {
@@ -746,6 +790,8 @@ int main(void) {
     test_old_in_place();
     test_crash();
     test_revert();
+    test_wiring_leaves_sound();
+    test_hold_names();
     test_other_records();
     test_erase();
     printf("preset_store_test (RP%s): %d checks, %d failed: %s\n", PICO_RP2350 ? "2350" : "2040", g_checks, g_fail,

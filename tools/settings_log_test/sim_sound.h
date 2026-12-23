@@ -37,17 +37,16 @@ static int g_state_replaced;
 
 static ToneConfigPacket g_tone;
 static SpatialConfigPacket g_spatial;
-void tone_config_defaults(void) { g_tone = (ToneConfigPacket){.output_mask = 0xFFFF}; }
+void tone_packet_defaults(ToneConfigPacket *o) { *o = (ToneConfigPacket){.output_mask = 0xFFFF}; }
 void tone_config_to_packet(ToneConfigPacket *o) { *o = g_tone; }
 void tone_packet_to_config(const ToneConfigPacket *i) { g_tone = *i; }
 void tone_settings_loaded(void) {}
-void spatial_config_defaults(volatile SpatialConfig *c) { (void)c; g_spatial = (SpatialConfigPacket){.pair_mask = 1, .width_pct = 100}; }
+void spatial_packet_defaults(SpatialConfigPacket *o) { *o = (SpatialConfigPacket){.pair_mask = 1, .width_pct = 100}; }
 void spatial_config_to_packet(SpatialConfigPacket *o) { *o = g_spatial; }
 void spatial_packet_to_config(const SpatialConfigPacket *i) { g_spatial = *i; }
 #if PICO_RP2350
-volatile UpmixConfig upmix_profiles[UPMIX_NUM_PROFILES];
 static UpmixConfigPacket g_upmix[UPMIX_NUM_PROFILES];
-void upmix_profile_defaults(volatile UpmixConfig *c) { g_upmix[c - upmix_profiles] = (UpmixConfigPacket){.strength_pct = 50}; }
+void upmix_packet_defaults(UpmixConfigPacket *o) { *o = (UpmixConfigPacket){.strength_pct = 50}; }
 void upmix_config_to_packet(uint8_t p, UpmixConfigPacket *o) { *o = g_upmix[p]; }
 void upmix_packet_to_config(uint8_t p, const UpmixConfigPacket *i, uint8_t parts) { (void)parts; g_upmix[p] = *i; }
 #include "upmix_v1.inc"

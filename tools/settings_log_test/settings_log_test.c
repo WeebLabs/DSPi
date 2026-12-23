@@ -103,6 +103,24 @@ static void basics(void) {
     CHECK(matches(&m) && !settings_log_service(g_page), "then nothing is due");
 }
 
+// The end of a commit can look like blank flash: the next save must not go over it.
+static void blank_tail(void) {
+    fresh(0xFF);
+    Model m = {0};
+    m.v[5].len = 1000;
+    memset(m.v[5].b, 0xFF, 1000);
+    m.v[3] = (Val){5, 1, "hello"};
+    LogRecord l[2] = {{3, 1, 5, m.v[3].b}, {5, 0, 1000, m.v[5].b}};
+    CHECK(settings_log_write(l, 2, g_page) && matches(&m), "store");
+    settings_log_mount();
+    CHECK(matches(&m), "after a restart");
+    m.v[7] = (Val){3, 1, "new"};
+    l[0] = (LogRecord){7, 1, 3, m.v[7].b};
+    CHECK(settings_log_write(l, 1, g_page) && matches(&m), "the next save");
+    settings_log_mount();
+    CHECK(matches(&m), "both are there after a restart");
+}
+
 // Long random runs with housekeeping, restarted now and then.
 static void endurance(void) {
     fresh(0xFF);
@@ -241,6 +259,7 @@ int main(void) {
     CHECK(SETTINGS_LOG_OFFSET == (PICO_RP2350 ? 3964928 : 1912832), "log offset %d", SETTINGS_LOG_OFFSET);
     basics();
     carries_unknown();
+    blank_tail();
     endurance();
     erase_cuts();
     power_cuts(0, 3, 0xFF);      // the first save, as in an upgrade

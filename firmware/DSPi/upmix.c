@@ -299,8 +299,7 @@ void upmix_get_status(UpmixStatus *st, uint8_t n_inputs, uint16_t out_enabled) {
     memcpy(st->gen_peak, ur.gen_peak, sizeof(st->gen_peak));
 }
 
-void upmix_config_to_packet(uint8_t p, UpmixConfigPacket *out) {
-    volatile const UpmixConfig *cfg = &upmix_profiles[p < UPMIX_NUM_PROFILES ? p : 0];
+static void to_packet(volatile const UpmixConfig *cfg, UpmixConfigPacket *out) {
     memset(out, 0, sizeof(*out));
     out->enabled            = cfg->enabled ? 1 : 0;
     out->center_mode        = cfg->center_mode;
@@ -325,6 +324,16 @@ void upmix_config_to_packet(uint8_t p, UpmixConfigPacket *out) {
         out->routes[g].trim_q1  = cfg->routes[g].trim_q1;
         out->routes[g].flags    = cfg->routes[g].flags;
     }
+}
+
+void upmix_config_to_packet(uint8_t p, UpmixConfigPacket *out) {
+    to_packet(&upmix_profiles[p < UPMIX_NUM_PROFILES ? p : 0], out);
+}
+
+void upmix_packet_defaults(UpmixConfigPacket *out) {
+    UpmixConfig d;
+    upmix_profile_defaults(&d);
+    to_packet(&d, out);
 }
 
 static int8_t um_clamp_trim(int t) {

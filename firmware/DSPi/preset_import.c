@@ -228,8 +228,7 @@ void preset_old_read(const void *area, WireBulkParams *out) {
     if (p.at[P_LINKS]) {
         memcpy(&out->links, p.at[P_LINKS], sizeof out->links);
     } else {
-        links_defaults(stereo_inputs_match(out));
-        memcpy(out->links.entries, channel_links, sizeof channel_links);
+        links_defaults(out->links.entries, stereo_inputs_match(out));
     }
 
     const uint8_t *in = p.at[P_INPUT];

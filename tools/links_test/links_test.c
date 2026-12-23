@@ -79,6 +79,10 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_PREAMP]       = { .kind = CS_KIND_CONTINUOUS, .unit = CS_UNIT_DB, .min_q = -24 * 256, .max_q = 24 * 256, .target_kind = CS_TARGET_INPUT_CH },
     [CS_NOUN_OUTPUT_GAIN]  = { .kind = CS_KIND_CONTINUOUS, .unit = CS_UNIT_DB, .min_q = -60 * 256, .max_q = 12 * 256, .target_kind = CS_TARGET_OUTPUT_CH },
     [CS_NOUN_OUTPUT_MUTE]  = { .kind = CS_KIND_BOOL, .target_kind = CS_TARGET_OUTPUT_CH },
+    [CS_NOUN_MASTER_VOLUME] = { .kind = CS_KIND_CONTINUOUS, .actions = CS_ACT_BIT(CS_ACT_STEP) },
+    [CS_NOUN_CPU_LOAD]     = { .kind = CS_KIND_CONTINUOUS, .actions = CS_ACT_BIT(CS_ACT_IND_ABOVE) },
+    [CS_NOUN_LOUDNESS]     = { .kind = CS_KIND_BOOL, .actions = CS_ACT_BIT(CS_ACT_TOGGLE) | CS_ACT_BIT(CS_ACT_SET) },
+    [CS_NOUN_MACRO]        = { .kind = CS_KIND_ENUM, .actions = CS_ACT_BIT(CS_ACT_SET) | CS_ACT_BIT(CS_ACT_IND_EQUALS) },
     [CS_NOUN_FILTER_FREQ]  = { .kind = CS_KIND_CONTINUOUS, .unit = CS_UNIT_HZ, .min_q = 20, .max_q = 20000, .target_kind = CS_TARGET_DSP_BAND, .dflags = CS_NDF_DEFERRED },
 };
 static int g_dispatches;
@@ -103,6 +107,15 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t t, uint8_t index, float v) {
     return true;
 }
 typedef struct { bool shadow_active; float shadow; } CsOpState;
+static CsDisplayPage g_shown;
+static int g_steps, g_presses;
+bool cs_display_resolve_current(CsDisplayPage *p) { *p = g_shown; return true; }
+bool cs_display_edit_armed(void) { return true; }
+const CsDisplayFlash *control_surfaces_display_flash(void) { static const CsDisplayFlash f; return &f; }
+uint8_t cs_noun_validate_targets(uint8_t n, uint16_t t, uint8_t i) { (void)n, (void)t, (void)i; return PIN_CONFIG_SUCCESS; }
+static void cs_display_page_nav(int dir) { (void)dir; }
+static void cs_apply_step(const CsBinding *b, CsOpState *op, int dir, int n) { (void)b, (void)op, (void)dir, (void)n; g_steps++; }
+static void cs_button_press(const CsBinding *b, CsOpState *op) { (void)b, (void)op; g_presses++; }
 #include "mates.inc"
 #include "cs.inc"
 static int cs_enum_step(const CsBinding *b, const CsOpState *op, int dir) { (void)b, (void)op, (void)dir; return -1; }
@@ -160,7 +173,7 @@ static void test_table(void) {
     t[3] = (ChannelLink){ .channels = O(1) | O(2), .settings = LINK_S_GAIN };
     links_load(t);
     CHECK(channel_links[0].channels && !channel_links[3].channels, "the first claim wins");
-    links_defaults(true);
+    links_defaults(channel_links, true);
     CHECK(links_check(channel_links, 0, &channel_links[0]) == LINK_OK && channel_links[0].channels == 3, "default link is valid");
 }
 
@@ -211,7 +224,9 @@ static void test_match(void) {
     CHECK(xover_recipes[CH_OUT_1 + 1][3].freq == 2003 && peq_qp_x512[CH_OUT_1 + 1][1] == 77, "crossover and Qp copied");
     CHECK(matrix_mixer.outputs[1].mute == 1 && G(1) == -4, "mute copied, kept gain difference left alone");
     links_match(0, CH_OUT_1);
-    links_defaults(false);
+    ChannelLink none[MAX_CHANNEL_LINKS];
+    links_defaults(none, false);
+    links_load(none);
     eq_pass();
     CHECK(!links_match_bands && !eq_update_pending, "a new table ends the copy");
 }
@@ -265,7 +280,7 @@ static void test_surfaces(void) {
 
     reset();
     memset(&mop, 0, sizeof(mop));
-    links_defaults(true);
+    links_defaults(channel_links, true);
     global_preamp_db[1] = -3;
     CsBinding trim = bind(CS_NOUN_PREAMP, 0x3, CS_ACT_STEP);
     cs_multi_step(&trim, &mop, -1, 3);
@@ -285,11 +300,28 @@ static void test_surfaces(void) {
     CHECK(g_dispatches == 2, "an unlinked band is written per channel");
 }
 
+// A knob on the shown value: pages without a step or a toggle ignore it.
+static void test_page_value(void) {
+    static const struct { uint8_t noun; int steps, presses; } want[] = {
+        {CS_NOUN_MASTER_VOLUME, 1, 0}, {CS_NOUN_LOUDNESS, 0, 1}, {CS_NOUN_CPU_LOAD, 0, 0}, {CS_NOUN_MACRO, 0, 0}};
+    for (unsigned i = 0; i < sizeof want / sizeof want[0]; i++) {
+        CsBinding knob = bind(CS_NOUN_PAGE_VALUE, 0, CS_ACT_STEP);
+        CsOpState op = {0};
+        CsMultiOp mop = {0};
+        uint32_t key = 0;
+        g_shown = (CsDisplayPage){.noun = want[i].noun};
+        g_steps = g_presses = 0;
+        cs_pagevalue_apply(&knob, &op, &mop, &key, 1, 1, CS_ACT_STEP);
+        CHECK(g_steps == want[i].steps && g_presses == want[i].presses, "noun %u: %d steps, %d presses", want[i].noun, g_steps, g_presses);
+    }
+}
+
 int main(void) {
     test_table();
     test_follow();
     test_match();
     test_surfaces();
+    test_page_value();
     printf("links_test (%d in + %d out): %d checks, %d failed: %s\n", NUM_INPUT_CHANNELS, NUM_OUTPUT_CHANNELS,
            g_checks, g_fail, g_fail ? "FAIL" : "PASS");
     return g_fail != 0;

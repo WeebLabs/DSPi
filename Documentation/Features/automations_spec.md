@@ -388,8 +388,9 @@ Manual fires still work.
 One budget catches both kinds of loop. A fast loop trips after 8 runs. A slow
 one trips once it has averaged more than 20 runs an hour for long enough, which
 a rate limit over a few seconds would never notice. An automatic run writes
-nothing to flash unless a step saves a preset, because what it changes is
-temporary.
+nothing to flash, because what it changes is temporary. There are two exceptions.
+A step can save a preset, and the Wi-Fi, Bluetooth and AirPlay switches always
+store their setting, because the wireless code runs from the stored record.
 
 A tripped automation re-arms with a full budget at boot, on an edit of its
 trigger, on a discarded save hold, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1

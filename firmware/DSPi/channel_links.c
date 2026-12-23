@@ -43,14 +43,11 @@ void links_load(const ChannelLink *src) {
     }
 }
 
-void links_defaults(bool stereo_input_link) {
-    links_match_bands = 0;
-    memset(channel_links, 0, sizeof(channel_links));
-    if (!stereo_input_link) return;
-    channel_links[0].channels = 0x0003;
-    channel_links[0].settings = LINK_S_INPUTS;
-    channel_links[0].keep     = LINK_S_GAIN;
-    channel_links[0].eq_bands = LINK_BAND_MASK;
+void links_defaults(ChannelLink out[MAX_CHANNEL_LINKS], bool stereo_input_link) {
+    memset(out, 0, MAX_CHANNEL_LINKS * sizeof(ChannelLink));
+    if (stereo_input_link)
+        out[0] = (ChannelLink){.channels = 0x0003, .settings = LINK_S_INPUTS, .keep = LINK_S_GAIN,
+                               .eq_bands = LINK_BAND_MASK};
 }
 
 uint16_t links_members(uint8_t ch, uint8_t setting, uint8_t band, bool *keep) {

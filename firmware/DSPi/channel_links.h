@@ -45,7 +45,7 @@ LinkCheck links_check(const ChannelLink *table, uint8_t idx, const ChannelLink *
 
 // Loads a whole table, dropping entries that fail links_check(); the first claim wins.
 void links_load(const ChannelLink *src);
-void links_defaults(bool stereo_input_link);
+void links_defaults(ChannelLink out[MAX_CHANNEL_LINKS], bool stereo_input_link);
 
 // Channels that share `setting` with ch, ch included.  band matters for LINK_S_EQ only.
 uint16_t links_members(uint8_t ch, uint8_t setting, uint8_t band, bool *keep);

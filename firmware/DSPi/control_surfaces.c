@@ -803,8 +803,9 @@ static void cs_pagevalue_apply(const CsBinding *pv, CsOpState *op, CsMultiOp *mo
         return;
     }
     const CsNounDesc *nd = &cs_noun_table[pg.noun];
+    // SET alone is not enough: stepping a macro page would run macros.
     const uint16_t writers = CS_ACT_BIT(CS_ACT_STEP) | CS_ACT_BIT(CS_ACT_INC) |
-        CS_ACT_BIT(CS_ACT_DEC) | CS_ACT_BIT(CS_ACT_SET) | CS_ACT_BIT(CS_ACT_TOGGLE);
+        CS_ACT_BIT(CS_ACT_DEC) | CS_ACT_BIT(CS_ACT_TOGGLE);
     if ((nd->actions & writers) == 0) return;   // read-only page: no-op
     // A migrated page may be stored without channels; it shows "--" and edits nothing.
     if (cs_noun_validate_targets(pg.noun, pg.targets, pg.index) != PIN_CONFIG_SUCCESS) return;

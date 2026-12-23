@@ -2198,7 +2198,8 @@ void bt_audio_aptx_status(uint8_t out[BT_APTX_STATUS_LEN]) {
     const BtPlay *p = s_sel ? &s_sel->play : NULL;
     const BtAptx *a = p ? p->apt : NULL;
     bool apt = h && h->av.state != BT_AV_IDLE && BT_CODEC_IS_APTX(h->av.codec);
-    bool loaded = a && a->done == a->len[0] + a->len[1];
+    const uint32_t len = a ? (uint32_t)a->len[0] + a->len[1] + a->len[2] : 0u;
+    bool loaded = a && a->done == len;
     out[0] = (uint8_t)((s_aptx_on ? 1u : 0u) | ((wireless_bt_aptx_pending() & 0x100u) ? 2u : 0u) | (loaded ? 4u : 0u) |
                        (codec_dec_owner() == CODEC_OWNER_APTX ? 8u : 0u) | (a && a->hunt ? 16u : 0u) |
                        (a && (a->mute || a->ramp) ? 32u : 0u));
@@ -2216,7 +2217,7 @@ void bt_audio_aptx_status(uint8_t out[BT_APTX_STATUS_LEN]) {
     put16(out + 24, bt_play_stage_count(p));
     put16(out + 26, a->mute);
     put16(out + 28, a->done);
-    put16(out + 30, (uint16_t)(a->len[0] + a->len[1]));
+    put16(out + 30, (uint16_t)len);
 }
 #endif
 

@@ -511,6 +511,19 @@ static void test_upgrade(void) {
           !device_settings.limiter[1].enabled, "a damaged startup preset");
     old_device(&d, 31, false);
 
+    // Firmware without input switches always offered I2S: a device that used it keeps it.
+    for (int p = 0; p < 2; p++) {
+        memset(g_flash, 0xFF, sizeof g_flash);
+        old_device(&d, 25, p);
+        g_old_slot.input.source = INPUT_SOURCE_I2S;
+        old_directory_store(&d, 25);
+        boot();
+        settings_get(REC_WIRING, &w);
+        CHECK(device_settings.input_source == INPUT_SOURCE_I2S && (w.input_blocks & 0x08u), "I2S input stays on");
+        CHECK(!(device_settings.index.old_recall[2] & PRESET_RECALL_WIRING), "and gives no preset wiring of its own");
+    }
+    old_device(&d, 31, false);
+
     // Unreadable directories count as none.
     old_directory_store(&d, 31);
     g_flash[OLD_DIR_OFFSET + 200] ^= 1;

@@ -140,18 +140,26 @@ void spatial_apply_config(float fs) {
 // Codec and vendor access
 // ---------------------------------------------------------------------------
 
-void spatial_config_to_packet(SpatialConfigPacket *out) {
+static void to_packet(const volatile SpatialConfig *cfg, SpatialConfigPacket *out) {
     memset(out, 0, sizeof(*out));
-    out->enabled = spatial_config.enabled ? 1 : 0;
-    out->mode = spatial_config.mode;
-    out->pair_mask = spatial_config.pair_mask;
-    out->width_pct = spatial_config.width_pct;
-    out->bass_width_pct = spatial_config.bass_width_pct;
-    out->shelf_hz = spatial_config.shelf_hz;
-    out->span_deg = spatial_config.span_deg;
-    out->atten_db = spatial_config.atten_db;
-    out->mid_pct = spatial_config.mid_pct;
-    out->trim_db = spatial_config.trim_db;
+    out->enabled = cfg->enabled ? 1 : 0;
+    out->mode = cfg->mode;
+    out->pair_mask = cfg->pair_mask;
+    out->width_pct = cfg->width_pct;
+    out->bass_width_pct = cfg->bass_width_pct;
+    out->shelf_hz = cfg->shelf_hz;
+    out->span_deg = cfg->span_deg;
+    out->atten_db = cfg->atten_db;
+    out->mid_pct = cfg->mid_pct;
+    out->trim_db = cfg->trim_db;
+}
+
+void spatial_config_to_packet(SpatialConfigPacket *out) { to_packet(&spatial_config, out); }
+
+void spatial_packet_defaults(SpatialConfigPacket *out) {
+    SpatialConfig d;
+    spatial_config_defaults(&d);
+    to_packet(&d, out);
 }
 
 static inline float sp_fin(float v, float def) { return isfinite(v) ? v : def; }
