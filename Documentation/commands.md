@@ -106,7 +106,7 @@ A STALL is an answer, not a fault. Retrying the same request gives the same answ
 - **GET replies** are at most 256 bytes (`SYS.PROTOCOL_INFO` bytes 10 and 11), except for the bulk commands. A fixed-length reply always has the length in the "GET bytes" column. A `var` reply has the length the command describes.
 - **Truncation.** The device sends at most `wLength` bytes. A shorter `wLength` gets a prefix of the same reply (for example 6 bytes of `SYS.PROTOCOL_INFO` return `44 53 50 69 01 00`). A longer `wLength` gets the whole reply and a short packet, which is how a host learns the length of a `var` reply. Ask for the length you know.
 - **Long data** is read in pieces addressed by a byte offset in `wValue`. `MEAS.RTA_BINS` returns at most 256 bytes per request, and `STORE.ALL_PARAMS_CHUNK` moves the bulk structure in pieces.
-- **Bulk commands** (`BULK` flag) use the 6208-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
+- **Bulk commands** (`BULK` flag) use the 6224-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
 
 ### 1.5 Result codes and `SYS.LAST_RESULT`
 
@@ -442,10 +442,10 @@ The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F`
 | 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 1 | 15 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
-| 0x07 | `DYN` | 2 | 18 | Limiter, leveller, loudness |
+| 0x07 | `DYN` | 3 | 23 | Limiter, leveller, loudness, tone |
 | 0x08 | `FX` | 3 | 74 | Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer |
 | 0x09 | `MEAS` | 1 | 20 | Level meters, clip flags, spectrum analyser, signal generator |
-| 0x0A | `CS` | 2 | 25 | Control Surfaces |
+| 0x0A | `CS` | 3 | 28 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 4 | 35 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
@@ -620,7 +620,7 @@ The preset store, the startup policy, IO configuration persistence, factory rese
 | 0x20 | `OUTPUT_CONFIG_MODE` | G, S | none | 1 | 1 | DEFERRED, FLASH, RESTART | IO config persistence: 0 independent, 1 with preset; other values store 0 |
 | 0x21 | `OUTPUT_CONFIG_SAVE` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Persist the live IO config to the device-wide block |
 | 0x30 | `FACTORY_RESET` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written |
-| 0x40 | `ALL_PARAMS` | G, S | none | 6208 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V39; a SET must be the whole struct |
+| 0x40 | `ALL_PARAMS` | G, S | none | 6224 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V40; a SET must be the whole struct |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
 <!-- VC:END STORE -->
@@ -1105,6 +1105,11 @@ Dynamics. This page holds the per-output brickwall limiter, the volume leveller 
 | 0x32 | `LOUDNESS_INTENSITY` | G, S | none | 4 | 4 |  | Loudness intensity, f32 percent, clamped |
 | 0x33 | `LOUDNESS_MASK` | G, S | none | 2 | 2 |  | Loudness output mask, u16 |
 | 0x34 | `LOUDNESS_TREBLE` | G, S | none | 1 | 1 |  | Loudness treble shelf, non-zero enables; zero leaves the bass shelf only |
+| 0x40 | `TONE_ENABLE` | G, S | none | 1 | 1 |  | Tone controls enable, non-zero enables; the change glides |
+| 0x41 | `TONE_BASS` | G, S | none | 4 | 4 |  | Bass at 20 Hz, f32 dB, clamped to -12..12 |
+| 0x42 | `TONE_TREBLE` | G, S | none | 4 | 4 |  | Treble at 20 kHz, f32 dB, clamped to -12..12 |
+| 0x43 | `TONE_TILT` | G, S | none | 4 | 4 |  | Tilt, f32 dB: + raises 20 kHz and lowers 20 Hz by this much; clamped to -12..12 |
+| 0x44 | `TONE_MASK` | G, S | none | 2 | 2 |  | Tone output mask, u16, bit n = output n |
 
 <!-- VC:END DYN -->
 
@@ -1158,6 +1163,20 @@ Loudness compensation boosts low and high frequencies as the user volume falls, 
 The compensation follows `ROUTE.USER_VOLUME` (or LG Sound Sync, when it drives the volume). Spec: `Features/loudness_compensation_spec.md`.
 
 `DYN.LOUDNESS_ENABLE` still reads back 0 or 1. In bulk parameters and notify, `global.loudness_enabled` carries the treble choice as bit 1 (set means treble off), and only while loudness is on, so the byte is 0, 1 or 3. A host that treats any non-zero value as on is unaffected.
+
+### 12.4 Tone
+
+Bass, Treble and Tilt share two filters per output, after the EQ and before the output gain. The curve is subtractive: its loudest end sits at 0 dB from 20 Hz to 20 kHz, and everything else is cut.
+
+| Command | Payload | Range |
+|---|---|---|
+| `DYN.TONE_ENABLE` | u8 | non-zero enables. Default 1, which does nothing while the knobs are at 0 |
+| `DYN.TONE_BASS` | f32 | Bass at 20 Hz against the mids, -12 to 12 dB, clamped. Default 0 |
+| `DYN.TONE_TREBLE` | f32 | Treble at 20 kHz against the mids, -12 to 12 dB, clamped. Default 0 |
+| `DYN.TONE_TILT` | f32 | Slope from 20 Hz to 20 kHz, -12 to 12 dB, clamped. +3 puts 20 Hz 6 dB below 20 kHz. Default 0 |
+| `DYN.TONE_MASK` | u16 | Bit k is output k. Default `0xFFFF`. Bits past the output count are stored and ignored |
+
+A NaN or infinity is `VC_ERR_VALUE`. Every change glides, so a host may send values as fast as a knob moves. A GET returns the setting, not the gliding value. Each SET sends `PARAM_CHANGED` at the value's offset in the `tone` bulk section. Needs `DYN` page revision 3. Spec: `Features/tone_control_spec.md`.
 
 ---
 
@@ -2244,19 +2263,19 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 *Updated 2026-12-02.*
 
-`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6208 bytes at wire format version 39, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
+`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6224 bytes at wire format version 40, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
 
 ### 19.1 `STORE.ALL_PARAMS`
 
-**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6208)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
+**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6224)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
 
-**SET.** `wValue` 0, exactly 6208 bytes. The device checks the request in two steps.
+**SET.** `wValue` 0, exactly 6224 bytes. The device checks the request in two steps.
 
 | When | Check | Result |
 |---|---|---|
-| SETUP | Length is not 6208 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
+| SETUP | Length is not 6224 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is still pending | `VC_ERR_BUSY` (UART and I2C: status `0x04`) |
-| After the data | `format_version` is not 39, `payload_length` is not 6208, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
+| After the data | `format_version` is not 40, `payload_length` is not 6224, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
 Then the main loop applies the structure under a muted, synchronized restart of every output, and sends one `BULK_INVALIDATED` notification with source 2. The bulk SET does not check float values and stores them as sent.
 
@@ -2274,11 +2293,11 @@ WinUSB limits a control transfer to 4096 bytes, so USB hosts on Windows move the
 
 **Reading in chunks.** A GET at offset 0 takes the bulk buffer and snapshots the whole state. Later GETs read that snapshot at any offset. The session ends when a chunk that reaches the end of the structure completes, or when any other USB vendor request arrives.
 
-**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6208, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
+**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6224, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
 
 | Refusal | Result |
 |---|---|
-| Offset at or past 6208 | `VC_ERR_ADDRESS` |
+| Offset at or past 6224 | `VC_ERR_ADDRESS` |
 | A SET chunk that runs past the end, or a zero-length chunk | `VC_ERR_LENGTH` |
 | A chunk with no open session, or a SET chunk at the wrong offset | `VC_ERR_STATE`. Restart at offset 0 (a SET refused for its offset keeps the session, so the right offset can be resent) |
 | The bulk buffer is held elsewhere when offset 0 arrives | `VC_ERR_BUSY` |
@@ -2321,6 +2340,7 @@ Offsets are bytes from the start of the structure. Arrays are sized for RP2350 o
 | 5880 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6). Both platforms |
 | 5912 | 8 | `ac3` | u8 enabled_p1; u8 drc_mode_p1; u8 dialnorm_mode_p1, each the `INPUT.DECODE_CONFIG` value plus one; u8[5] reserved. Applied only when the SET applies pins (with-preset mode). Both platforms |
 | 5920 | 288 | `links` | 12 records of 24 bytes, each a `LINK.ENTRY` (section 17b). A record that fails the `LINK.ENTRY` checks, or claims a setting an earlier record holds, loads as empty. Both platforms |
+| 6208 | 16 | `tone` | u8 enabled; u8 reserved; u16 output_mask; f32 bass_db; f32 treble_db; f32 tilt_db. On a SET a non-finite knob becomes 0 and the rest are clamped to -12..12. Both platforms |
 
 Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live value" on a SET.
 
@@ -2328,13 +2348,13 @@ Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live v
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `format_version` (39). A SET must match |
+| 0 | u8 | `format_version` (40). A SET must match |
 | 1 | u8 | `platform_id`: 0 RP2040, 1 RP2350. A SET must match the device |
 | 2 | u8 | `num_channels` (6 or 16). A SET must match |
 | 3 | u8 | `num_output_channels` (4 or 8). A SET must match |
 | 4 | u8 | `num_input_channels` (2 or 8). A SET must match |
 | 5 | u8 | `max_bands` (12) |
-| 6 | u16 | `payload_length` (6208). A SET must match |
+| 6 | u16 | `payload_length` (6224). A SET must match |
 | 8 | u16 | Firmware major (GET only) |
 | 10 | u16 | Firmware minor (GET only) |
 | 12 | u32 | Reserved, 0 |
@@ -2823,6 +2843,11 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | SUBHARM_TOP | [`FX.SUBHARM_TOP`](#13-fx-0x08) | `0x0823` |  |
 | SYSTEM_STATUS | [`SYS.SYSTEM_STATUS`](#6-sys-0x01) | `0x0140` |  |
 | TELEMETRY | [`RADIO.TELEMETRY`](#17a-radio-0x0d) | `0x0D47` | `DSPI_RADIO` |
+| TONE_BASS | [`DYN.TONE_BASS`](#12-dyn-0x07) | `0x0741` |  |
+| TONE_ENABLE | [`DYN.TONE_ENABLE`](#12-dyn-0x07) | `0x0740` |  |
+| TONE_MASK | [`DYN.TONE_MASK`](#12-dyn-0x07) | `0x0744` |  |
+| TONE_TILT | [`DYN.TONE_TILT`](#12-dyn-0x07) | `0x0743` |  |
+| TONE_TREBLE | [`DYN.TONE_TREBLE`](#12-dyn-0x07) | `0x0742` |  |
 | TUBE_ASYM | [`FX.TUBE_ASYM`](#13-fx-0x08) | `0x0865` |  |
 | TUBE_BIAS | [`FX.TUBE_BIAS`](#13-fx-0x08) | `0x0864` |  |
 | TUBE_DRIVE | [`FX.TUBE_DRIVE`](#13-fx-0x08) | `0x0863` |  |

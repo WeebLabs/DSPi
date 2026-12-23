@@ -463,6 +463,7 @@ typedef struct {
     // mid-packet vendor write can't split the outputs across two settings.
     const void       *loud_coeffs;     // LoudnessCoeffs[2] or NULL = off
     uint16_t          loud_mask;       // Bit k = compensate output k
+    const void       *tone_set;        // ToneSet for THIS packet, never NULL
     // Crossfeed snapshot for THIS packet; same single-view rationale.
     const void       *xfeed_coeffs;    // CrossfeedCoeffs or NULL = off
     uint8_t           xfeed_mask;      // Bit p = crossfeed output pair p

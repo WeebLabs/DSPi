@@ -77,8 +77,10 @@ static inline int32_t loudness_mul_q28(int32_t a, int32_t b) {
     uint32_t al = a & 0xFFFF;
     int32_t bh = b >> 16;
     uint32_t bl = b & 0xFFFF;
-    int32_t mid = ah * (int32_t)bl + (int32_t)(al * bh) + (int32_t)((al * bl) >> 16) + 0x800;
-    return ((ah * bh) << 4) + (mid >> 12);
+    // The two cross products can pass 2^31 together (a coefficient near 8.0), so add them at half scale.
+    int32_t m1 = ah * (int32_t)bl;
+    int32_t m2 = (int32_t)al * bh + (int32_t)((al * bl) >> 16) + 0x801;   // +1: the two halvings below
+    return ((ah * bh) << 4) + (((m1 >> 1) + (m2 >> 1)) >> 11);
 }
 
 static inline void loudness_process_output_block(const LoudnessCoeffs * __restrict lc_arr,

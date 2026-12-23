@@ -10,6 +10,7 @@
 #include "limiter.h"
 #include "leveller.h"
 #include "loudness.h"
+#include "tone.h"
 #include "bulk_params.h"
 #include "notify.h"
 
@@ -222,6 +223,54 @@ static VcResult dyn_loud_mask_set(VcCtx *c) {
     loudness_output_mask = vc_in_u16(c, 0);
     uint16_t m = loudness_output_mask;
     notify_param_write(offsetof(WireBulkParams, global.loudness_output_mask), 2, (const uint8_t *)&m);
+    return VC_OK;
+}
+
+// ---- Tone ----
+
+static VcResult dyn_tone_enable_get(VcCtx *c) {
+    vc_out_u8(c, 0, tone_config.enabled ? 1 : 0);
+    return VC_OK;
+}
+
+static VcResult dyn_tone_enable_set(VcCtx *c) {
+    uint8_t v = (vc_in_u8(c, 0) != 0) ? 1 : 0;
+    tone_config.enabled = v != 0;
+    tone_settings_changed();
+    notify_param_write(offsetof(WireBulkParams, tone.enabled), 1, &v);
+    return VC_OK;
+}
+
+// ARG picks the knob: 0 bass, 1 treble, 2 tilt.
+static volatile float *dyn_tone_knob(uint8_t arg) {
+    return arg == 0 ? &tone_config.bass_db : (arg == 1 ? &tone_config.treble_db : &tone_config.tilt_db);
+}
+
+static VcResult dyn_tone_db_get(VcCtx *c) {
+    vc_out_f32(c, 0, *dyn_tone_knob(c->arg));
+    return VC_OK;
+}
+
+static VcResult dyn_tone_db_set(VcCtx *c) {
+    float raw = vc_in_f32(c, 0);
+    if (!isfinite(raw)) return VC_ERR_VALUE;
+    float val = vc_clampf(raw, -TONE_RANGE_DB, TONE_RANGE_DB);
+    *dyn_tone_knob(c->arg) = val;
+    tone_settings_changed();
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, tone.bass_db) + 4u * c->arg), sizeof(float), &val);
+    return VC_OK;
+}
+
+static VcResult dyn_tone_mask_get(VcCtx *c) {
+    vc_out_u16(c, 0, tone_config.output_mask);
+    return VC_OK;
+}
+
+static VcResult dyn_tone_mask_set(VcCtx *c) {
+    uint16_t m = vc_in_u16(c, 0);
+    tone_config.output_mask = m;
+    tone_settings_changed();
+    notify_param_write(offsetof(WireBulkParams, tone.output_mask), 2, (const uint8_t *)&m);
     return VC_OK;
 }
 

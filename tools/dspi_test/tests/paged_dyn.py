@@ -1,5 +1,5 @@
 """
-Native paged tests for the DYN page (plan section 5.7): limiter, leveller, loudness.
+Native paged tests for the DYN page (plan section 5.7): limiter, leveller, loudness, tone.
 The limiter keeps its float32 payloads for every parameter.
 """
 
@@ -8,6 +8,7 @@ import struct
 
 from ..framework import test
 from ..helpers import INF, NAN, expect_stall, finite_rule, nonfinite_refused, push_bulk, read_bulk, require_page
+from ..wire import off as wire_off
 
 DYN = 0x07
 LIM = ["LIMITER_ENABLE", "LIMITER_THRESHOLD", "LIMITER_RELEASE", "LIMITER_LINK_GROUP"]
@@ -106,7 +107,7 @@ def limiter_errors(dev, profile, chk):
         expect_stall(chk, lambda: dev.pget(f"DYN.{name}", 1, 64), "VC_ERR_ADDRESS", f"{name} at wValue 1")
 
 
-# ---- Leveller and loudness ----
+# ---- Leveller, loudness and tone ----
 
 # (name, size, (min, max) of a read for floats or allowed values for ints, [(sent, expected)])
 RANGES = {
@@ -114,6 +115,8 @@ RANGES = {
     "LEVELLER_MAX_GAIN": (0.0, 35.0), "LEVELLER_LOOKAHEAD": (0, 1), "LEVELLER_GATE": (-96.0, 0.0),
     "LEVELLER_MASKS": None, "LOUDNESS_ENABLE": (0, 1), "LOUDNESS_REF": (40.0, 100.0),
     "LOUDNESS_INTENSITY": (0.0, 200.0), "LOUDNESS_MASK": None, "LOUDNESS_TREBLE": (0, 1),
+    "TONE_ENABLE": (0, 1), "TONE_BASS": (-12.0, 12.0), "TONE_TREBLE": (-12.0, 12.0), "TONE_TILT": (-12.0, 12.0),
+    "TONE_MASK": None,
 }
 SCALARS = [
     ("LEVELLER_ENABLE", 1, RANGES["LEVELLER_ENABLE"],
@@ -140,12 +143,22 @@ SCALARS = [
      [(b"\x34\x01", b"\x34\x01"), (b"\x00\x00", b"\x00\x00")]),
     ("LOUDNESS_TREBLE", 1, RANGES["LOUDNESS_TREBLE"],
      [(b"\x00", b"\x00"), (b"\x80", b"\x01"), (b"\x01", b"\x01")]),
+    ("TONE_ENABLE", 1, RANGES["TONE_ENABLE"],
+     [(b"\x00", b"\x00"), (b"\x80", b"\x01"), (b"\x01", b"\x01")]),
+    ("TONE_BASS", 4, RANGES["TONE_BASS"],
+     [(_f(3.5), _f(3.5)), (_f(20.0), _f(12.0)), (_f(-20.0), _f(-12.0))]),
+    ("TONE_TREBLE", 4, RANGES["TONE_TREBLE"],
+     [(_f(-2.25), _f(-2.25)), (_f(20.0), _f(12.0)), (_f(-20.0), _f(-12.0))]),
+    ("TONE_TILT", 4, RANGES["TONE_TILT"],
+     [(_f(6.0), _f(6.0)), (_f(20.0), _f(12.0)), (_f(-20.0), _f(-12.0))]),
+    ("TONE_MASK", 2, RANGES["TONE_MASK"],
+     [(b"\x34\x01", b"\x34\x01"), (b"\x00\x00", b"\x00\x00")]),
 ]
 
 
 @test("paged_dyn")
 def scalar_gets(dev, profile, chk):
-    """Every leveller and loudness GET has its size and a value inside its clamp range; wValue 1 is VC_ERR_ADDRESS."""
+    """Every leveller, loudness and tone GET has its size and a value inside its clamp range; wValue 1 is VC_ERR_ADDRESS."""
     require_page(dev, DYN)
     for name, size, rng, _ in SCALARS:
         r = dev.pget(f"DYN.{name}")
@@ -160,7 +173,7 @@ def scalar_gets(dev, profile, chk):
 
 @test("paged_dyn", mutating=True)
 def scalar_set_roundtrip(dev, profile, chk):
-    """Leveller and loudness SETs clamp and read back; a GET reply is a valid SET payload; bad sizes are refused."""
+    """Leveller, loudness and tone SETs clamp and read back; a GET reply is a valid SET payload; bad sizes are refused."""
     require_page(dev, DYN)
     saved = {name: dev.pget(f"DYN.{name}") for name, *_ in SCALARS}
     try:
@@ -183,7 +196,7 @@ def scalar_set_roundtrip(dev, profile, chk):
 
 @test("paged_dyn", mutating=True)
 def nonfinite_floats_refused(dev, profile, chk):
-    """Leveller and loudness floats refuse NaN and infinity; every limiter parameter refuses NaN."""
+    """Leveller, loudness and tone floats refuse NaN and infinity; every limiter parameter refuses NaN."""
     require_page(dev, DYN)
     if not finite_rule(dev, profile, chk):
         return
@@ -191,7 +204,8 @@ def nonfinite_floats_refused(dev, profile, chk):
     for name in LIM:
         nonfinite_refused(chk, lambda: dev.pget(f"DYN.{name}", k), lambda pl: dev.pset(f"DYN.{name}", pl, k),
                           [(NAN, "NaN")], f"{name} output {k}")
-    for name in ("LEVELLER_AMOUNT", "LEVELLER_MAX_GAIN", "LEVELLER_GATE", "LOUDNESS_REF", "LOUDNESS_INTENSITY"):
+    for name in ("LEVELLER_AMOUNT", "LEVELLER_MAX_GAIN", "LEVELLER_GATE", "LOUDNESS_REF", "LOUDNESS_INTENSITY",
+                 "TONE_BASS", "TONE_TREBLE", "TONE_TILT"):
         nonfinite_refused(chk, lambda: dev.pget(f"DYN.{name}"), lambda pl: dev.pset(f"DYN.{name}", pl),
                           [(NAN, "NaN"), (INF, "infinity")], name)
 
@@ -217,6 +231,27 @@ def loudness_treble_wire_byte(dev, profile, chk):
         chk.eq(dev.pget("DYN.LOUDNESS_ENABLE"), b"\x00", "bulk byte 0 turns loudness off")
         chk.eq(dev.pget("DYN.LOUDNESS_TREBLE"), b"\x00", "bulk byte 0 keeps the treble choice")
         chk.eq(read_bulk(dev, profile)[LOUD_BYTE], 0, "bulk byte reads 0 while off, whatever treble")
+    finally:
+        for n, raw in saved.items():
+            dev.pset(f"DYN.{n}", raw)
+
+
+@test("paged_dyn", mutating=True)
+def tone_bulk_section(dev, profile, chk):
+    """The bulk tone section mirrors DYN.TONE_*, and a bulk SET cleans a non-finite or out-of-range knob."""
+    require_page(dev, DYN)
+    names = ("TONE_ENABLE", "TONE_MASK", "TONE_BASS", "TONE_TREBLE", "TONE_TILT")
+    saved = {n: dev.pget(f"DYN.{n}") for n in names}
+    at = wire_off("tone")
+    try:
+        for n, raw in zip(names, (b"\x01", b"\x05\x00", _f(2.0), _f(-3.0), _f(1.5))):
+            dev.pset(f"DYN.{n}", raw)
+        blob = bytearray(read_bulk(dev, profile))
+        chk.eq(bytes(blob[at:at + 16]), struct.pack("<BBHfff", 1, 0, 5, 2.0, -3.0, 1.5), "bulk section")
+        blob[at:at + 16] = struct.pack("<BBHfff", 0, 0, 3, math.nan, 50.0, -50.0)
+        push_bulk(dev, bytes(blob))
+        got = [dev.pget(f"DYN.{n}") for n in names]
+        chk.eq(got, [b"\x00", b"\x03\x00", _f(0.0), _f(12.0), _f(-12.0)], "bulk SET applied and cleaned")
     finally:
         for n, raw in saved.items():
             dev.pset(f"DYN.{n}", raw)

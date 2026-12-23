@@ -49,6 +49,7 @@
 #include "tube.h"            // tube_config + TUBE_DEFAULT_*
 #include "spatial.h"         // spatial codec and defaults
 #include "channel_links.h"
+#include "tone.h"
 #include "limiter.h"         // limiter_config + limiter_config_defaults
 #include "ac3_config.h"      // ac3_config + defaults (slot V44, directory V27)
 #include "notify.h"
@@ -230,7 +231,9 @@
 //        older slots take the left pin's partner and High, and never load as PWM.
 //   V46: Channel links appended (ChannelLink x MAX_CHANNEL_LINKS, 288 bytes).  Older slots
 //        get the IN1/IN2 link when those two inputs hold the same EQ and trim.
-#define SLOT_DATA_VERSION       46
+//   V47: Tone controls appended (WireToneParams, 16 bytes).  Older slots load the
+//        defaults, which are flat.
+#define SLOT_DATA_VERSION       47
 // Oldest version in the current layout; V21..V44 are rebuilt by slot_from_v44().
 #define SLOT_LAYOUT_VERSION     45
 
@@ -1813,6 +1816,9 @@ typedef struct __attribute__((packed, may_alias)) {
     // V46: channel links (see channel_links.h).  Gated on version >= 46 in
     // apply_slot_to_live(); links_load() drops entries that do not hold together.
     ChannelLink channel_links[MAX_CHANNEL_LINKS];
+
+    // V47: tone controls, same layout as the wire section.  Gated on version >= 47.
+    WireToneParams tone;
 } PresetSlot;
 
 // The whole slot must fit its 2-sector (8 KB) flash allocation.
@@ -4659,6 +4665,13 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
     // Channel links (V46)
     memcpy(slot->channel_links, channel_links, sizeof(slot->channel_links));
 
+    // Tone controls (V47)
+    {
+        ToneConfigPacket tp;
+        tone_config_to_packet(&tp);
+        memcpy(&slot->tone, &tp, sizeof(tp));
+    }
+
     // I2S configuration (V9)
     extern uint8_t output_types[];
     extern uint8_t i2s_bck_pin;
@@ -4961,6 +4974,16 @@ static void apply_slot_to_live(const PresetSlot *slot) {
     }
     tube_update_pending = true;
 
+    // Tone controls (V47): the codec sanitizes; older slots load the defaults, flat.
+    if (slot->version >= 47) {
+        ToneConfigPacket tp;
+        memcpy(&tp, &slot->tone, sizeof(tp));
+        tone_packet_to_config(&tp);
+    } else {
+        tone_config_defaults();
+    }
+    tone_settings_loaded();
+
     // Stereo spatializer (V43): the codec sanitizes and masks the pairs; older slots load defaults, off.
     if (slot->version >= 43) {
         SpatialConfigPacket sp;
@@ -5249,13 +5272,17 @@ static void apply_slot_to_live(const PresetSlot *slot) {
 #define SLOT_DATA_SIZE_V45 \
     (offsetof(PresetSlot, channel_links) - offsetof(PresetSlot, filter_recipes))
 #define SLOT_DATA_SIZE_V46 \
+    (offsetof(PresetSlot, tone) - offsetof(PresetSlot, filter_recipes))
+#define SLOT_DATA_SIZE_V47 \
     (sizeof(PresetSlot) - offsetof(PresetSlot, filter_recipes))
 
 // Stored byte range per accepted slot version; 0 rejects (older than V21, V40 of
 // the pre-merge ac3-dts-decode branch, unknown).  History: the SLOT_DATA_VERSION comment above.
 static size_t slot_data_size_for_version(uint16_t version) {
     switch (version) {
-        case SLOT_DATA_VERSION:   // 46
+        case SLOT_DATA_VERSION:   // 47
+            return SLOT_DATA_SIZE_V47;
+        case 46:
             return SLOT_DATA_SIZE_V46;
         case 45:
             return SLOT_DATA_SIZE_V45;
@@ -5355,7 +5382,7 @@ static void slot_from_v44(PresetSlot *d, const PresetSlot_v44 *s) {
     }
 }
 
-// Read and validate a preset slot from flash in the current layout.  V45 and V46 are the
+// Read and validate a preset slot from flash in the current layout.  V45 onward is the
 // flash copy itself; V21..V44 is rebuilt in the flash stage, valid while the
 // region is held and until the next flash write.  NULL with *err when unusable.
 static const PresetSlot *validate_slot(uint8_t slot, uint8_t *err) {
@@ -6071,6 +6098,8 @@ static void apply_factory_defaults(void) {
 
     spatial_config_defaults(&spatial_config);
     spatial_update_pending = true;
+    tone_config_defaults();
+    tone_settings_loaded();
 
     // Output limiter: left to apply_output_config_from_mode() (see IO note above).
 

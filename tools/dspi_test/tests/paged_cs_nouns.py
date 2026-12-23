@@ -20,6 +20,7 @@ UPMIX_CENTER_MODE, UPMIX_WIDTH, PSYBASS_CUTOFF = 36, 39, 42
 PRESET_RELOAD, LOUDNESS_SPL = 48, 49
 SUBHARM_LOW, SUBHARM_BOOST, SUBHARM_TOP, SUBHARM_SELECT = 58, 60, 61, 62
 TUBE_DRIVE, LIMITER_THRESHOLD, LIMITER_RELEASE = 71, 75, 76
+TONE_ENABLE, TONE_BASS, TONE_TREBLE, TONE_TILT = 111, 112, 113, 114
 
 INC, DEC, SET, TRIGGER = 2, 3, 5, 7
 TARGETED = {PREAMP, OUTPUT_GAIN, OUTPUT_MUTE, FILTER_FREQ, FILTER_GAIN, FILTER_Q, FILTER_TYPE, FILTER_BYPASS,
@@ -156,6 +157,16 @@ def _case_volume_and_mute(c):
     spd = c.dev.pget("DYN.LEVELLER_SPEED")[0]
     _value_case(c, "LEVELLER_SPEED SET (u8 enum)", LEVELLER_SPEED, "DYN.LEVELLER_SPEED", (spd + 1) % 3,
                 (spd + 1) % 3, kind="u8")
+
+
+def _case_tone(c):
+    en = c.dev.pget("DYN.TONE_ENABLE")[0]
+    _value_case(c, "TONE_ENABLE SET (u8 bool)", TONE_ENABLE, "DYN.TONE_ENABLE", 1 - en, 1 - en, kind="u8")
+    for name, noun in (("BASS", TONE_BASS), ("TREBLE", TONE_TREBLE), ("TILT", TONE_TILT)):
+        cmd = f"DYN.TONE_{name}"
+        w = _other(_f32(c.dev.pget(cmd)), -12)
+        rest = [(f"DYN.TONE_{o}", 0) for o in ("BASS", "TREBLE", "TILT") if o != name]
+        _value_case(c, f"TONE_{name} SET", noun, cmd, w, _q8(w), untouched=rest)
 
 
 def _case_per_channel(c):
@@ -379,7 +390,8 @@ def pcsn_macro_noun_dispatch(dev, profile, chk):
     c = _Ctx(dev, chk, profile, lim, empty_mac[-1])
 
     try:
-        for case in (_case_volume_and_mute, _case_per_channel, _case_limiter, _case_effects, _case_eq, _case_clip):
+        for case in (_case_volume_and_mute, _case_tone, _case_per_channel, _case_limiter, _case_effects, _case_eq,
+                     _case_clip):
             case(c)
         _case_preset(c, "PRESET_RELOAD TRIGGER", PRESET_RELOAD, TRIGGER)
         _case_preset(c, "PRESET SET active slot", PRESET, SET)

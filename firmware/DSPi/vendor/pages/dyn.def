@@ -1,4 +1,4 @@
-VC_PAGE(DYN, 0x07, 2, "Limiter, leveller, loudness")
+VC_PAGE(DYN, 0x07, 3, "Limiter, leveller, loudness, tone")
 
 VC_CMD(0x10, LIMITER_ENABLE, dyn_limiter_get, dyn_limiter_set,
        OUTPUT_ALL, 4, 4, 4, 0, 0, "Limiter enable as f32 (non-zero enables); linked outputs follow")
@@ -38,3 +38,14 @@ VC_CMD(0x33, LOUDNESS_MASK, dyn_loud_mask_get, dyn_loud_mask_set,
        NONE, 2, 2, 2, 0, 0, "Loudness output mask, u16")
 VC_CMD(0x34, LOUDNESS_TREBLE, dyn_loud_treble_get, dyn_loud_treble_set,
        NONE, 1, 1, 1, 0, 0, "Loudness treble shelf, non-zero enables; zero leaves the bass shelf only")
+
+VC_CMD(0x40, TONE_ENABLE, dyn_tone_enable_get, dyn_tone_enable_set,
+       NONE, 1, 1, 1, 0, 0, "Tone controls enable, non-zero enables; the change glides")
+VC_CMD(0x41, TONE_BASS, dyn_tone_db_get, dyn_tone_db_set,
+       NONE, 4, 4, 4, 0, 0, "Bass at 20 Hz, f32 dB, clamped to -12..12")
+VC_CMD(0x42, TONE_TREBLE, dyn_tone_db_get, dyn_tone_db_set,
+       NONE, 4, 4, 4, 0, 1, "Treble at 20 kHz, f32 dB, clamped to -12..12")
+VC_CMD(0x43, TONE_TILT, dyn_tone_db_get, dyn_tone_db_set,
+       NONE, 4, 4, 4, 0, 2, "Tilt, f32 dB: + raises 20 kHz and lowers 20 Hz by this much; clamped to -12..12")
+VC_CMD(0x44, TONE_MASK, dyn_tone_mask_get, dyn_tone_mask_set,
+       NONE, 2, 2, 2, 0, 0, "Tone output mask, u16, bit n = output n")

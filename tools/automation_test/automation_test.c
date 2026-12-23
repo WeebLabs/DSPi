@@ -17,6 +17,7 @@
 #include "limiter.h"
 #include "upmix.h"
 #include "loudness.h"
+#include "tone.h"
 #include "output_latency.h"
 #include "iec61937.h"
 

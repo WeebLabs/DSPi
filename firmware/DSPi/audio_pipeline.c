@@ -17,6 +17,7 @@
 #include "dsp_pipeline.h"
 #include "crossover.h"
 #include "loudness.h"
+#include "tone.h"
 #include "crossfeed.h"
 #include "spatial.h"
 #include "leveller.h"
@@ -455,6 +456,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // the outputs selected by loudness_output_mask; input-count agnostic.
     const LoudnessCoeffs *loud_coeffs = loudness_enabled ? current_loudness_coeffs : NULL;
     uint16_t loud_mask = loudness_output_mask;
+    const ToneSet *tone_set = current_tone_set;   // same single view; carries its own mask
+    tone_frames += sample_count;
 
     // Crossfeed snapshot for this packet: published coefficient pointer
     // (NULL = disabled) + output pair mask, shared with Core 1 via
@@ -604,6 +607,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         core1_eq_work.delay_write_idx = delay_write_idx;
         core1_eq_work.loud_coeffs = loud_coeffs;
         core1_eq_work.loud_mask = loud_mask;
+        core1_eq_work.tone_set = tone_set;
         core1_eq_work.xfeed_coeffs = xf_coeffs;
         core1_eq_work.xfeed_mask = xf_mask;
         core1_eq_work.spatial_coeffs = sp_coeffs;
@@ -638,6 +642,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
+                tone_output[out].live = false;
                 psybass_reset_output_state(&psybass_output_state[out]);
                 tube_reset_output_state(&tube_output_state[out]);
                 continue;
@@ -679,6 +684,10 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                                : matrix_gain * vol_mul_master_start;
             float gain_step  = matrix_mixer.outputs[out].mute ? 0.0f
                                : matrix_gain * vol_mul_master_step;
+            // Tone ahead of the gain, so that a fade to silence takes the bass still ringing in its
+            // filters down with it.  Skipped when this packet is silent or a RAW test signal.
+            tone_output_block(tone_set, (uint32_t)out, buf_out[out], sample_count,
+                              !(siggen_raw_mask & (1u << out)) && !(gain_start == 0.0f && gain_step == 0.0f));
             if (gain_step == 0.0f) {
                 if (gain_start == 0.0f) {
                     memset(buf_out[out], 0, sample_count * sizeof(float));
@@ -747,6 +756,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
+                tone_output[out].live = false;
                 psybass_reset_output_state(&psybass_output_state[out]);
                 tube_reset_output_state(&tube_output_state[out]);
                 continue;
@@ -782,6 +792,10 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                                : matrix_gain * vol_mul_master_start;
             float gain_step  = matrix_mixer.outputs[out].mute ? 0.0f
                                : matrix_gain * vol_mul_master_step;
+            // Tone ahead of the gain, so that a fade to silence takes the bass still ringing in its
+            // filters down with it.  Skipped when this packet is silent or a RAW test signal.
+            tone_output_block(tone_set, (uint32_t)out, buf_out[out], sample_count,
+                              !(siggen_raw_mask & (1u << out)) && !(gain_start == 0.0f && gain_step == 0.0f));
             if (gain_step == 0.0f) {
                 if (gain_start == 0.0f) {
                     memset(buf_out[out], 0, sample_count * sizeof(float));
@@ -866,6 +880,8 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // Compensation runs per output (post-gain) in PASS 5-7.
     const LoudnessCoeffs *loud_coeffs = loudness_enabled ? current_loudness_coeffs : NULL;
     uint16_t loud_mask = loudness_output_mask;
+    const ToneSet *tone_set = current_tone_set;   // same single view; carries its own mask
+    tone_frames += sample_count;
 
     // Crossfeed snapshot for this packet (see RP2350 branch above): runs per
     // output pair post-matrix, shared with Core 1 via core1_eq_work.
@@ -968,6 +984,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         core1_eq_work.delay_write_idx = delay_write_idx;
         core1_eq_work.loud_coeffs = loud_coeffs;
         core1_eq_work.loud_mask = loud_mask;
+        core1_eq_work.tone_set = tone_set;
         core1_eq_work.xfeed_coeffs = xf_coeffs;
         core1_eq_work.xfeed_mask = xf_mask;
         core1_eq_work.spatial_coeffs = sp_coeffs;
@@ -999,6 +1016,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
+                tone_output[out].live = false;
                 psybass_reset_output_state(&psybass_output_state[out]);
                 tube_reset_output_state(&tube_output_state[out]);
                 continue;
@@ -1036,6 +1054,10 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                                  : (int32_t)(matrix_gain_f * (float)vol_mul_master_start_q15);
             int32_t gain_step  = matrix_mixer.outputs[out].mute ? 0
                                  : (int32_t)(matrix_gain_f * (float)vol_mul_master_step_q15);
+            // Tone ahead of the gain, so that a fade to silence takes the bass still ringing in its
+            // filters down with it.  Skipped when this packet is silent or a RAW test signal.
+            tone_output_block(tone_set, (uint32_t)out, buf_out[out], sample_count,
+                              !(siggen_raw_mask & (1u << out)) && !(gain_start == 0 && gain_step == 0));
             if (gain_step == 0) {
                 if (gain_start == 0) {
                     memset(buf_out[out], 0, sample_count * sizeof(int32_t));
@@ -1115,6 +1137,7 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
+                tone_output[out].live = false;
                 psybass_reset_output_state(&psybass_output_state[out]);
                 tube_reset_output_state(&tube_output_state[out]);
                 continue;
@@ -1149,6 +1172,10 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
                                  : (int32_t)(matrix_gain_f * (float)vol_mul_master_start_q15);
             int32_t gain_step  = matrix_mixer.outputs[out].mute ? 0
                                  : (int32_t)(matrix_gain_f * (float)vol_mul_master_step_q15);
+            // Tone ahead of the gain, so that a fade to silence takes the bass still ringing in its
+            // filters down with it.  Skipped when this packet is silent or a RAW test signal.
+            tone_output_block(tone_set, (uint32_t)out, buf_out[out], sample_count,
+                              !(siggen_raw_mask & (1u << out)) && !(gain_start == 0 && gain_step == 0));
             if (gain_step == 0) {
                 if (gain_start == 0) {
                     memset(buf_out[out], 0, sample_count * sizeof(int32_t));

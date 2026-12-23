@@ -1,9 +1,9 @@
 """
-WireBulkParams V39 layout (firmware/DSPi/bulk_params.h): section offsets and sizes in one table.
+WireBulkParams V40 layout (firmware/DSPi/bulk_params.h): section offsets and sizes in one table.
 The selftest checks it against the firmware's static asserts, so edit both together.
 """
 
-FORMAT_VERSION = 39
+FORMAT_VERSION = 40
 
 # (section, size) in wire order; arrays are sized for RP2350 on both platforms.
 _SECTIONS = (
@@ -13,7 +13,7 @@ _SECTIONS = (
     ("preamp", 32), ("master_volume", 16), ("input_config", 16), ("lg_sound_sync", 16),
     ("user_volume", 16), ("dac_hw_mute", 16), ("crossovers", 1024), ("adat_config", 8),
     ("psybass", 24), ("upmix", 44), ("subharm", 36), ("tube", 48),
-    ("limiter", 96), ("upmix2", 116), ("spatial", 32), ("ac3", 8), ("links", 288),
+    ("limiter", 96), ("upmix2", 116), ("spatial", 32), ("ac3", 8), ("links", 288), ("tone", 16),
 )
 
 SECTIONS = {}
@@ -22,7 +22,7 @@ for _name, _size in _SECTIONS:
     SECTIONS[_name] = (_o, _size)
     _o += _size
 BULK_LEN = _o
-assert BULK_LEN == 6208, BULK_LEN
+assert BULK_LEN == 6224, BULK_LEN
 
 
 def off(section) -> int:

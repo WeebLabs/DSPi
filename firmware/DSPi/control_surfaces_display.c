@@ -628,6 +628,8 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_AIRPLAY_STREAM] = "AirPlay",  [CS_NOUN_AIRPLAY_BITRATE] = "AirPlay Bitrate",
     [CS_NOUN_SPDIF_FORMAT] = "SPDIF Format", [CS_NOUN_BT_CONNECTED] = "BT Link",
     [CS_NOUN_PRESET_PREVIOUS] = "Previous", [CS_NOUN_AUTOMATION_ARM] = "Automations",
+    [CS_NOUN_TONE] = "Tone",               [CS_NOUN_TONE_BASS] = "Bass",
+    [CS_NOUN_TONE_TREBLE] = "Treble",      [CS_NOUN_TONE_TILT] = "Tilt",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",

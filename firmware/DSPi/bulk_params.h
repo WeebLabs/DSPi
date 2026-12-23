@@ -33,7 +33,7 @@
 #define WIRE_MAX_PIN_OUTPUTS      4   // RP2350 output slots
 #define WIRE_NAME_LEN            32   // Must match PRESET_NAME_LEN
 
-#define WIRE_FORMAT_VERSION      39   // V39: channel links appended (WireLinkParams, 288 bytes). V38: the sub output is gone: num_output_channels 8/4 and num_pin_outputs 4/2 (RP2350/RP2040), and every output-, channel- and pin-dimensioned array shrinks by one entry; the pin section grows 8 to 16 bytes with the PWM right pins and quality levels; output type 2 is PWM; total 5920 bytes. V37: append AC-3 decode config section (8 bytes; enable, DRC mode and dialnorm mode stored PLUS ONE so an all-zero section reads as absent; both platforms). V36: append stereo spatializer section (32 bytes; both platforms). V35: append upmixer v2 section (116 bytes; profile 0's sources, active counts, back offset and routes, then profile 1 whole; RP2350, zeroed on RP2040). V34: input blocks; input-config spdif_rx_enabled_ext_p1 becomes spdif_rx_count and adat_input_enabled_p1 becomes input_enable_p1 (S/PDIF, I2S, ADAT switch mask + 1); sizes unchanged. V33 is unused: the ac3-dts-decode branch held it before landing as V37. V32: append output limiter section (108 bytes; per-output enable, link group, threshold, release; both platforms). V31: append tube preamp section (48 bytes; biased asymmetric waveshaper with sag and a damping-factor output stage, both platforms). V30: subharmonic synthesizer section grows 16 to 36 bytes (third band top_db, selectivity mode/depth/hold, sub ceiling, pair link); solo is runtime-only and stays off the wire. V29: append subharmonic synthesizer section (16 bytes; dbx-style octave divider, both platforms). V28: fourth selectable SPDIF input; input-config spdif_rx_pin_ext grows 2 to 3 entries, shifting the fields below it down one byte and consuming that section's last reserved byte (section size unchanged). V27: upmixer centre mode gains OFF (2), a surrounds-only setting that leaves L/R bit-exact; enum widening only, no struct or offset changes. V26: upmixer presence bell claims the upmix section reserved byte (int8, dB*2; struct sizes unchanged). V25: append upmixer section (44 bytes; RP2350 stereo upmixer, zeroed/ignored on RP2040). V24: ADAT input config (pin/enable/clock mode) claimed from the input-config reserved bytes (struct size unchanged). V23: append psybass section (24 bytes; psychoacoustic bass enhancement). V22: Linkwitz Transform target Q carried in the EQ WireBandParams reserved[2] bytes (uint16 LE, Q*512; zero for non-LT types; struct size unchanged). V21: I2S clock master/slave mode in the input-config section (claims one reserved byte; size unchanged). V20: crossfeed output_pair_mask replaces WireCrossfeedParams reserved byte; struct sizes unchanged. V19: loudness_output_mask replaces global reserved[2]; struct sizes unchanged. V18: leveller detector/apply channel masks (WireLevellerConfig grows 16 to 20 bytes). V17: append ADAT output config section (RP2350; zeroed/ignored on RP2040). V16: unified channel model (inputs are first-class channels with PEQ + metering; no "master"); matrix/preamp direct (8 inputs); compat-breaking, no migration.
+#define WIRE_FORMAT_VERSION      40   // V40: tone controls appended (WireToneParams, 16 bytes). V39: channel links appended (WireLinkParams, 288 bytes). V38: the sub output is gone: num_output_channels 8/4 and num_pin_outputs 4/2 (RP2350/RP2040), and every output-, channel- and pin-dimensioned array shrinks by one entry; the pin section grows 8 to 16 bytes with the PWM right pins and quality levels; output type 2 is PWM; total 5920 bytes. V37: append AC-3 decode config section (8 bytes; enable, DRC mode and dialnorm mode stored PLUS ONE so an all-zero section reads as absent; both platforms). V36: append stereo spatializer section (32 bytes; both platforms). V35: append upmixer v2 section (116 bytes; profile 0's sources, active counts, back offset and routes, then profile 1 whole; RP2350, zeroed on RP2040). V34: input blocks; input-config spdif_rx_enabled_ext_p1 becomes spdif_rx_count and adat_input_enabled_p1 becomes input_enable_p1 (S/PDIF, I2S, ADAT switch mask + 1); sizes unchanged. V33 is unused: the ac3-dts-decode branch held it before landing as V37. V32: append output limiter section (108 bytes; per-output enable, link group, threshold, release; both platforms). V31: append tube preamp section (48 bytes; biased asymmetric waveshaper with sag and a damping-factor output stage, both platforms). V30: subharmonic synthesizer section grows 16 to 36 bytes (third band top_db, selectivity mode/depth/hold, sub ceiling, pair link); solo is runtime-only and stays off the wire. V29: append subharmonic synthesizer section (16 bytes; dbx-style octave divider, both platforms). V28: fourth selectable SPDIF input; input-config spdif_rx_pin_ext grows 2 to 3 entries, shifting the fields below it down one byte and consuming that section's last reserved byte (section size unchanged). V27: upmixer centre mode gains OFF (2), a surrounds-only setting that leaves L/R bit-exact; enum widening only, no struct or offset changes. V26: upmixer presence bell claims the upmix section reserved byte (int8, dB*2; struct sizes unchanged). V25: append upmixer section (44 bytes; RP2350 stereo upmixer, zeroed/ignored on RP2040). V24: ADAT input config (pin/enable/clock mode) claimed from the input-config reserved bytes (struct size unchanged). V23: append psybass section (24 bytes; psychoacoustic bass enhancement). V22: Linkwitz Transform target Q carried in the EQ WireBandParams reserved[2] bytes (uint16 LE, Q*512; zero for non-LT types; struct size unchanged). V21: I2S clock master/slave mode in the input-config section (claims one reserved byte; size unchanged). V20: crossfeed output_pair_mask replaces WireCrossfeedParams reserved byte; struct sizes unchanged. V19: loudness_output_mask replaces global reserved[2]; struct sizes unchanged. V18: leveller detector/apply channel masks (WireLevellerConfig grows 16 to 20 bytes). V17: append ADAT output config section (RP2350; zeroed/ignored on RP2040). V16: unified channel model (inputs are first-class channels with PEQ + metering; no "master"); matrix/preamp direct (8 inputs); compat-breaking, no migration.
 #define WIRE_MAX_SPDIF_INSTANCES  4   // RP2350 max
 
 // Platform IDs
@@ -514,6 +514,20 @@ typedef struct __attribute__((packed)) {
 } WireLinkParams;                    // 288 bytes
 
 // ============================================================================
+// Section 30: Tone controls (16 bytes); V40+
+// ============================================================================
+//
+// Both platforms.  Layout mirrors ToneConfigPacket (tone.h).
+typedef struct __attribute__((packed)) {
+    uint8_t  enabled;
+    uint8_t  reserved;
+    uint16_t output_mask;            // bit k = output k
+    float    bass_db;                // -12..+12, as are the next two
+    float    treble_db;
+    float    tilt_db;
+} WireToneParams;                    // 16 bytes
+
+// ============================================================================
 // Complete Packet
 // ============================================================================
 typedef struct __attribute__((packed)) {
@@ -546,7 +560,8 @@ typedef struct __attribute__((packed)) {
     WireSpatialParams   spatial;         //   32  (V36+)
     WireAc3Params       ac3;             //    8  (V37+)
     WireLinkParams      links;           //  288  (V39+)
-} WireBulkParams;                        // Total: 6208 bytes (V39)
+    WireToneParams      tone;            //   16  (V40+)
+} WireBulkParams;                        // Total: 6224 bytes (V40)
 
 #define WIRE_BULK_PARAMS_SIZE  sizeof(WireBulkParams)
 

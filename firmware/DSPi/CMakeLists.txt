@@ -91,6 +91,8 @@ add_executable(DSPi
     core1_worker.c
     core1_worker.h
     loudness.c
+    tone.c
+    tone.h
     loudness.h
     main.c
     notify.c

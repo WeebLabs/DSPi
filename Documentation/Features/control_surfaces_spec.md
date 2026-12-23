@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -151,6 +151,9 @@ happens (`automations_spec.md`), and nouns 107-110. `SPDIF_FORMAT` (107) and
 `BT_CONNECTED` (108) are read-only, `PRESET_PREVIOUS` (109) is a trigger and
 `AUTOMATION_ARM` (110) is a settable switch. No existing structure changes.
 `noun_count` reads 111.
+Caps v29 adds the tone controls as nouns 111-114: `TONE` (111) is a switch, and
+`TONE_BASS` (112), `TONE_TREBLE` (113) and `TONE_TILT` (114) are dB values. No
+existing structure changes. `noun_count` reads 115.
 
 Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
 reserved) is `scroll_step`, the text page scroll time per column in 10 ms
@@ -330,7 +333,7 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
 | 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26, 0-110 at caps v28; read `noun_count`) |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26, 0-110 at caps v28, 0-114 at caps v29; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -394,10 +397,10 @@ the firmware stores and what `STORE.ALL_PARAMS` does **not** contain.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `caps_version` | capability format version (27) |
+| 0 | 1 | `caps_version` | capability format version (29) |
 | 1 | 1 | `max_bindings` | `CS_MAX_BINDINGS` (16) |
 | 2 | 1 | `type_count` | `CS_TYPE_COUNT` (11); the type table has this many entries, indexed by `CsType` |
-| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (111) |
+| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (115) |
 | 4 | 44 | `types[11]` | eleven `CsTypeDesc`, one per `CsType` including index 0 (`NONE`, all-zero) |
 | 48 | 1 | `max_ir_commands` | `CS_MAX_IR_COMMANDS` (16) |
 | 49 | 1 | `max_macros` | `CS_MAX_MACROS` (8) |
@@ -420,7 +423,7 @@ reads `max_bindings`. See `control_surfaces_aux_spec.md`.
 
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26 and 0-110 at caps v28).
+Returned by `CS.NOUN_DESC` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22, 0-86 at caps v23, 0-93 at caps v24, 0-100 at caps v25, 0-106 at caps v26, 0-110 at caps v28 and 0-114 at caps v29).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
@@ -898,6 +901,10 @@ Action-mask groups used below:
 | `BT_CONNECTED` | 108 | BOOL | - | a phone is connected, read-only; radio builds only (mask 0 elsewhere) | - | BOOL-RO |
 | `PRESET_PREVIOUS` | 109 | BOOL | - | loads the last preset that differs from the active one | - | `TRIGGER` |
 | `AUTOMATION_ARM` | 110 | BOOL | - | the automation arm switch | - | BOOL-RW |
+| `TONE` | 111 | BOOL | - | tone controls on or off | - | BOOL-RW |
+| `TONE_BASS` | 112 | CONT | DB | -12..12 dB | - | CONT-RW |
+| `TONE_TREBLE` | 113 | CONT | DB | -12..12 dB | - | CONT-RW |
+| `TONE_TILT` | 114 | CONT | DB | -12..12 dB | - | CONT-RW |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -1028,6 +1035,8 @@ target and dispatches it.
 | `BT_CONNECTED` | (read-only) | 1 while a phone is connected, playing or not. |
 | `PRESET_PREVIOUS` | `STORE.PRESET_LOAD` | Does nothing until a preset change has happened. The slot survives a reboot, and deleting that preset forgets it. |
 | `AUTOMATION_ARM` | `CS.AUTO_ARM` | Sends 0 or 1 only, so a control cannot clear a tripped automation. |
+| `TONE` | `DYN.TONE_ENABLE` | |
+| `TONE_BASS`, `TONE_TREBLE`, `TONE_TILT` | `DYN.TONE_BASS`, `DYN.TONE_TREBLE`, `DYN.TONE_TILT` | Reads the setting, not the gliding value. |
 
 ### 5.1 Enum stepping detail
 

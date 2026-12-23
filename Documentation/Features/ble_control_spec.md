@@ -612,8 +612,8 @@ These are the BLE differences.
 | GET chunk | Up to 512 B | Up to 268 B. A larger `wLength`, or 0, gives 268 B |
 | SET chunk | Up to 512 B | Up to 256 B. A larger chunk cannot be sent (section 9.3) |
 | Recommended chunk size | 512 B | 256 B, both directions |
-| Chunks for the 5,920 B block (wire V38) | 12 | 24 at 256 B |
-| Time for a full block | About 50 ms | About 1.5 s (24 round trips at about 60 ms) |
+| Chunks for the 6,224 B block (wire V40) | 13 | 25 at 256 B |
+| Time for a full block | About 50 ms | About 1.5 s (25 round trips at about 60 ms) |
 
 Read the block's real length from its header in the first chunk rather than hard-coding it (`bulk_params_chunking.md`).
 

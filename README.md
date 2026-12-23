@@ -63,6 +63,7 @@ Feel free to join the [official Discord server](https://discord.gg/RCyqxAQ5xS) f
 *   **Output Limiter:** A brickwall lookahead peak limiter on every output, with link groups.
 *   **Volume Leveller:** An RMS upward compressor that lifts quiet content toward a target level without amplifying loud passages.
 *   **Loudness Compensation:** Volume-dependent EQ based on ISO 226:2003, selectable per output.
+*   **Tone Controls:** Bass, treble and tilt, up to 12 dB either way, selectable per output. The loudest end stays at 0 dB and the rest is cut, so they need no headroom.
 *   **Headphone Crossfeed:** BS2B-based crossfeed with interaural time delay, selectable per output pair.
 *   **Stereo Upmixer (RP2350):** Derives centre and surround channels from a stereo source.
 *   **Time Alignment:** Per-output delay of up to 42 ms on RP2350 and 21 ms on RP2040 (at 48 kHz).
@@ -128,7 +129,7 @@ PASS 4.5  Headphone Crossfeed (per output pair, optional)
     |
 PASS 5    Per output:
             Subharmonic Synth -> Psychoacoustic Bass -> Tube Preamp
-            -> Crossover -> Output PEQ
+            -> Crossover -> Output PEQ -> Tone
             -> Output Gain x User Volume x Master Volume (and mute)
             -> Loudness Compensation -> Limiter -> Delay
             -> output meters / RTA output tap
@@ -141,7 +142,7 @@ PASS 5    Per output:
     +-- Sub     --> PDM                   (data: GPIO 10 default; Out 9 on RP2350, Out 5 on RP2040)
 ```
 
-The subharmonic synth, psychoacoustic bass, tube preamp, loudness, and crossfeed stages each run only on the outputs selected in their output mask. A muted output skips its per-output DSP to save CPU.
+The subharmonic synth, psychoacoustic bass, tube preamp, loudness, tone, and crossfeed stages each run only on the outputs selected in their output mask. A muted output skips its per-output DSP to save CPU.
 
 ---
 
@@ -500,7 +501,7 @@ See [`control_surfaces_spec.md`](Documentation/Features/control_surfaces_spec.md
 
 DSPi includes a 10-slot preset system that stores complete configurations in flash. A preset is always active; there is no "no preset" state.
 
-*   **10 Preset Slots:** Each slot stores the full DSP state, including preamps, EQ, crossovers, matrix, output gains/mutes/delays, loudness, crossfeed, leveller, bass enhancement, tube, limiter, upmixer, and per-channel names. It can also store the active input source and the I/O configuration (output types, pins, I2S and MCK settings, input pins).
+*   **10 Preset Slots:** Each slot stores the full DSP state, including preamps, EQ, crossovers, matrix, output gains/mutes/delays, loudness, tone, crossfeed, leveller, bass enhancement, tube, limiter, upmixer, and per-channel names. It can also store the active input source and the I/O configuration (output types, pins, I2S and MCK settings, input pins).
 *   **Names:** Each preset and each channel can be given a name of up to 31 characters.
 *   **Startup Configuration:** Choose which preset loads on boot, either a specific slot or whichever slot was last active.
 *   **Output Config Mode:** Choose whether the I/O configuration travels with each preset (default) or is a single device-wide setting that preset loads leave alone.
@@ -689,6 +690,7 @@ In-depth specs for each subsystem are kept under [`Documentation/Features/`](Doc
 | Psychoacoustic Bass | [`psychoacoustic_bass_spec.md`](Documentation/Features/psychoacoustic_bass_spec.md) |
 | Tube Preamp | [`tube_preamp_spec.md`](Documentation/Features/tube_preamp_spec.md) |
 | Loudness Compensation | [`loudness_compensation_spec.md`](Documentation/Features/loudness_compensation_spec.md) |
+| Tone Controls | [`tone_control_spec.md`](Documentation/Features/tone_control_spec.md) |
 | Output Limiter | [`output_limiter_spec.md`](Documentation/Features/output_limiter_spec.md) |
 | Master Volume | [`master_volume_spec.md`](Documentation/Features/master_volume_spec.md) |
 | Spectrum Analyser | [`spectrum_analyser_spec.md`](Documentation/Features/spectrum_analyser_spec.md) |

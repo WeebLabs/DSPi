@@ -84,7 +84,7 @@ A new test goes in the family that matches its purpose. A shape or refusal check
 
 ### Groups
 
-From `python3 -m tools.dspi_test.run --list` (201 tests in 28 groups, plus the opt-in `audio` group).
+From `python3 -m tools.dspi_test.run --list` (223 tests in 28 groups, plus the opt-in `audio` group).
 
 | Group | Tests | Group | Tests |
 |---|---|---|---|
@@ -96,7 +96,7 @@ From `python3 -m tools.dspi_test.run --list` (201 tests in 28 groups, plus the o
 | `inputs` | 11 | `paged_xport` | 2 |
 | `diagnostics` | 3 | `paged_route` | 16 |
 | `presets` | 5 | `paged_filter` | 7 |
-| `crosscut` | 7 | `paged_dyn` | 6 |
+| `crosscut` | 7 | `paged_dyn` | 8 |
 | `stress` | 3 | `paged_fx` | 8 |
 | `rta` | 8 | `paged_meas` | 10 |
 | `control_surfaces` | 3 (opt-in) | `paged_cs` | 7 |
@@ -203,7 +203,7 @@ The group checks the following.
 - **Alignment.** Slot 0 left and right stay sample-aligned, also after an input source switch and an
   output type switch. The capture taps one slot, so inter-slot alignment needs multichannel capture.
 - **Output types.** Slot 0 as I2S measures clean audio, and repeated S/PDIF to I2S switches recover.
-- **Full chain.** Stacked PEQ bands, loudness, crossfeed, leveller and clipping at full scale.
+- **Full chain.** Stacked PEQ bands, loudness, tone (shape, mask, clicks), crossfeed, leveller and clipping at full scale.
 
 The captured slot is probed once per session. macOS asks for microphone access to the DSPi capture
 input on the first run. Output and capture are both found by the name `DSPi` and told apart by

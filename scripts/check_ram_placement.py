@@ -127,6 +127,7 @@ COMMON = [
     ("crossfeed_process_pair_block", False),
     ("crossfeed_process_pairs", False),
     ("tube_process_output_block", False),
+    ("tone_output_block", False),
     ("limiter_packet_begin", False),
     ("limiter_process_outputs", False),
     ("limiter_packet_end", False),

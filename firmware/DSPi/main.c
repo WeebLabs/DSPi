@@ -59,6 +59,7 @@
 #include "control_surfaces.h"
 #include "cs_automation.h"
 #include "loudness.h"
+#include "tone.h"
 #include "crossfeed.h"
 #include "spatial.h"
 #include "leveller.h"
@@ -361,6 +362,7 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
 
     dsp_recalculate_all_filters((float)new_freq);
     loudness_recompute_pending = true;
+    tone_settings_loaded();           // The filters are designed for the rate; muted here, so no glide
     crossfeed_update_pending = true;  // Recalculate crossfeed coefficients for new sample rate
     spatial_update_pending = true;    // Spatializer coefficients carry the rate; pairs reset on it
     leveller_update_pending = true;   // Recalculate leveller coefficients for new sample rate
@@ -2334,6 +2336,10 @@ void core0_init() {
     // Initial spatializer setup (uses loaded or default params)
     spatial_apply_config(48000.0f);
 
+    // Initial tone setup: publishes the loaded settings without a glide
+    tone_settings_loaded();
+    tone_service(48000.0f);
+
     // Initial output limiter setup; the delay engages via the main loop.
     limiter_apply_config(48000.0f);
 
@@ -3438,6 +3444,8 @@ int main(void) {
             loudness_update_begin(loudness_enabled, effective_vol_index, loudness_ref_spl,
                                   loudness_intensity_pct, loudness_treble_enabled, (float)audio_state.freq);
         }
+
+        tone_service((float)audio_state.freq);
 
         // Handle crossfeed coefficient updates: compute into the inactive
         // buffer and publish (NULL = disabled); pair states are reset by

@@ -1536,6 +1536,131 @@ def loudness_output_mask(dev, profile, chk):
         dev.pset_f32("ROUTE.USER_VOLUME", 0.0); dev.wait_ready()
 
 
+def _tone_set(dev, bass=0.0, treble=0.0, tilt=0.0, enable=1, mask=0xFFFF):
+    dev.pset_u8("DYN.TONE_ENABLE", enable)
+    dev.pset("DYN.TONE_MASK", struct.pack("<H", mask))
+    for name, v in (("BASS", bass), ("TREBLE", treble), ("TILT", tilt)):
+        dev.pset_f32(f"DYN.TONE_{name}", v)
+    time.sleep(0.6)     # the longest glide (28 dB at 0.1 dB/ms) and a mask change's hold
+
+
+@test("audio", mutating=True)
+def tone_shape(dev, profile, chk):
+    """Tilt is a straight line hanging from 0 dB, Bass and Treble match the spec table, and flat is flat."""
+    rig = _get_rig(dev, profile)
+    freqs = np.logspace(np.log10(25.0), np.log10(18000.0), 60)
+
+    def sweep():
+        return _capture(dev, lambda: audio.measure_transfer(rig["out"], rig["in"], rig["chan"],
+                                                            rig["fs"], freqs, amp=0.4))[0]
+
+    def at(curve, f):
+        return float(np.interp(np.log(f), np.log(freqs), curve))
+
+    try:
+        _flatten_chain(dev, rig["ch_l"])
+        _tone_set(dev, enable=0)
+        ref = sweep()
+        _tone_set(dev)
+        chk.ok(np.max(np.abs(sweep() - ref)) < 0.02, "knobs at 0 change nothing")
+        for tilt in (6.0, -6.0, 12.0, -12.0):
+            _tone_set(dev, tilt=tilt)
+            got = sweep() - ref
+            line = tilt * (2.0 * np.log10(freqs / 20.0) / 3.0 - 1.0) - abs(tilt)
+            err = float(np.max(np.abs(got - line)))
+            chk.ok(err < 0.25, f"Tilt {tilt:+g}: {err:.3f} dB from the line")
+            chk.ok(np.max(got) < 0.05, f"Tilt {tilt:+g}: highest gain {np.max(got):+.3f} dB")
+        for knob, want in (("bass", ((630.0, -5.5), (15000.0, -6.0))), ("treble", ((30.0, -6.0), (630.0, -5.5)))):
+            _tone_set(dev, **{knob: 6.0})
+            got = sweep() - ref
+            for f, db in want:
+                chk.approx(at(got, f), db, 0.35, f"{knob} +6 at {f:g} Hz")
+            chk.ok(np.max(got) < 0.05, f"{knob} +6: highest gain {np.max(got):+.3f} dB")
+        _tone_set(dev, tilt=6.0, mask=0xFFFF & ~(1 << _slot_indices(profile, rig["slot"])[0]))
+        chk.ok(np.max(np.abs(sweep() - ref)) < 0.02, "an output outside the mask is untouched")
+    finally:
+        _tone_set(dev)
+        dev.wait_ready()
+
+
+@test("audio", mutating=True)
+def tone_glide_click_free(dev, profile, chk):
+    """Changing any tone setting under a 60 Hz tone leaves nothing above 480 Hz."""
+    rig = _get_rig(dev, profile)
+    fs, dur = rig["fs"], 2.0
+    t = np.arange(int(dur * fs)) / fs
+    exc = (10 ** (-12.0 / 20.0) * np.sin(2 * np.pi * 60.0 * t)).astype(np.float32)
+    edge = int(0.02 * fs)
+    ramp = np.sin(np.linspace(0, np.pi / 2, edge)) ** 2
+    exc[:edge] *= ramp
+    exc[-edge:] *= ramp[::-1]
+
+    def f32(name, v):
+        return lambda: dev.pset_f32(f"DYN.TONE_{name}", v)
+
+    def mask(v):
+        return lambda: dev.pset("DYN.TONE_MASK", struct.pack("<H", v))
+
+    def en(v):
+        return lambda: dev.pset_u8("DYN.TONE_ENABLE", v)
+
+    cases = (("nothing", {}, ()),
+             ("tilt", {}, (f32("TILT", 12.0), f32("TILT", -12.0), f32("TILT", 3.0))),
+             ("bass and treble", {}, (f32("BASS", 12.0), f32("TREBLE", 12.0), f32("BASS", -12.0))),
+             ("enable", {"tilt": 9.0}, (en(0), en(1), en(0))),
+             ("mask", {"tilt": 9.0}, (mask(0), mask(0xFFFF), mask(0))))
+
+    def mute(v):
+        return lambda: dev.pset_u8("ROUTE.USER_MUTE", v)
+
+    def residual(actions, muted=False):
+        def run():
+            timers = [threading.Timer(0.9 + 0.35 * i, a) for i, a in enumerate(actions)]
+            for x in timers:
+                x.start()
+            cap = audio.play_record(exc, fs, rig["out"], rig["in"])
+            for x in timers:
+                x.join()
+            return cap[:, rig["chan"]]
+        if muted:       # _capture() would take the muted stretches for a host fault
+            before = _glitches(dev)
+            y = run()
+            chk.eq(_glitches(dev), before, "no dropout during the muted capture")
+        else:
+            y = _capture(dev, run)
+        live = np.flatnonzero(np.abs(y) > 0.01)
+        if not chk.ok(len(live) > fs, "the tone was captured"):
+            return 0.0
+        y = y[live[0] + 2 * edge:live[-1] - 2 * edge]
+        # High-pass by windowed FIR, so the capture's edges do not leak into the band.
+        n = np.arange(-1500, 1501)
+        lp = np.sinc(2 * 480.0 / fs * n) * np.blackman(len(n))
+        hp = -lp / lp.sum()
+        hp[1500] += 1.0
+        z = np.convolve(y, hp, "valid")
+        return 20.0 * np.log10(np.max(np.abs(z)) + 1e-12)
+
+    try:
+        _flatten_chain(dev, rig["ch_l"])
+        for name, start, actions in cases:
+            _tone_set(dev, **start)
+            r = residual(actions)
+            chk.ok(r < -70.0, f"{name}: residual {r:.1f} dBFS")
+            chk.note(f"{name} {r:.1f} dBFS")
+        # A mute has a click of its own, so tone is judged by what it adds.
+        _tone_set(dev)
+        flat = residual((mute(1), mute(0), mute(1), mute(0)), muted=True)
+        for name, start in (("bass +12", {"bass": 12.0}), ("tilt -6", {"tilt": -6.0})):
+            _tone_set(dev, **start)
+            r = residual((mute(1), mute(0), mute(1), mute(0)), muted=True)
+            chk.ok(r < flat + 6.0, f"mute with {name}: residual {r:.1f} dBFS, {flat:.1f} with tone flat")
+            chk.note(f"mute {name} {r:.1f} (flat {flat:.1f}) dBFS")
+    finally:
+        dev.pset_u8("ROUTE.USER_MUTE", 0)
+        _tone_set(dev)
+        dev.wait_ready()
+
+
 def _upmix_route(dev, g, mask, trim_q1=0, flags=0, profile=0):
     dev.pset("FX.UPMIX_ROUTE", struct.pack("<HbB", mask, trim_q1, flags), addr=(profile << 8) | g)
 

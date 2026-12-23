@@ -36,6 +36,7 @@
 #include "channel_links.h"
 #include "upmix.h"
 #include "loudness.h"
+#include "tone.h"
 #include "output_latency.h"
 #if PICO_RP2350
 #include "adat_output.h"
@@ -368,6 +369,17 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_AUTOMATION_ARM]  = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TONE]            = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TONE_BASS]       = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(-TONE_RANGE_DB), Q8(TONE_RANGE_DB),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TONE_TREBLE]     = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(-TONE_RANGE_DB), Q8(TONE_RANGE_DB),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TONE_TILT]       = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(-TONE_RANGE_DB), Q8(TONE_RANGE_DB),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -751,6 +763,10 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         // only the table rebuild is deferred to the main loop.
         case CS_NOUN_LOUDNESS_SPL:       return loudness_ref_spl;
         case CS_NOUN_LOUDNESS_INTENSITY: return loudness_intensity_pct;
+        case CS_NOUN_TONE:               return tone_config.enabled ? 1.0f : 0.0f;
+        case CS_NOUN_TONE_BASS:          return tone_config.bass_db;
+        case CS_NOUN_TONE_TREBLE:        return tone_config.treble_db;
+        case CS_NOUN_TONE_TILT:          return tone_config.tilt_db;
         // 255 while idle so an IND_EQUALS comparand never matches.
         case CS_NOUN_MACRO:              return (float)cs_macro_running_index();
         case CS_NOUN_CPU_LOAD:           return (float)global_status.cpu0_load;
@@ -834,6 +850,9 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
         case CS_NOUN_LEVELLER_AMOUNT:    id = VC_DYN_LEVELLER_AMOUNT;    break;
         case CS_NOUN_LOUDNESS_SPL:       id = VC_DYN_LOUDNESS_REF;       break;
         case CS_NOUN_LOUDNESS_INTENSITY: id = VC_DYN_LOUDNESS_INTENSITY; break;
+        case CS_NOUN_TONE_BASS:          id = VC_DYN_TONE_BASS;          break;
+        case CS_NOUN_TONE_TREBLE:        id = VC_DYN_TONE_TREBLE;        break;
+        case CS_NOUN_TONE_TILT:          id = VC_DYN_TONE_TILT;          break;
         case CS_NOUN_PSYBASS_CUTOFF:     id = VC_FX_PSYBASS_CUTOFF;      break;
         case CS_NOUN_PSYBASS_HARMONICS:  id = VC_FX_PSYBASS_HARMONICS;   break;
         case CS_NOUN_PSYBASS_DRIVE:      id = VC_FX_PSYBASS_DRIVE;       break;
@@ -1020,6 +1039,7 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             switch (noun) {
                 case CS_NOUN_USER_MUTE:          id = VC_ROUTE_USER_MUTE;           break;
                 case CS_NOUN_LOUDNESS:           id = VC_DYN_LOUDNESS_ENABLE;       break;
+                case CS_NOUN_TONE:               id = VC_DYN_TONE_ENABLE;           break;
                 case CS_NOUN_CROSSFEED:          id = VC_FX_CROSSFEED_ENABLE;       break;
                 case CS_NOUN_LEVELLER:           id = VC_DYN_LEVELLER_ENABLE;       break;
                 case CS_NOUN_INPUT_SOURCE:       id = VC_INPUT_SOURCE;              break;

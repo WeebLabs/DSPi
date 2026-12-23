@@ -140,6 +140,8 @@
  * Caps v28 adds automations: a trigger block per macro that fires it on events
  * (CS.AUTO_*, directory V31), and nouns 107-110.  No structure sizes change.
  * See Documentation/Features/automations_spec.md.
+ *
+ * Caps v29 appends the tone nouns (111-114: TONE, _BASS, _TREBLE, _TILT).
  */
 
 #ifndef CONTROL_SURFACES_H
@@ -311,6 +313,10 @@ typedef enum {
     CS_NOUN_BT_CONNECTED   = 108, // bool, read-only: a phone is connected
     CS_NOUN_PRESET_PREVIOUS = 109, // trigger (load the last preset that differs from the active one)
     CS_NOUN_AUTOMATION_ARM = 110, // bool: 0 stops every automation; stored by CS.SAVE
+    CS_NOUN_TONE           = 111, // bool (tone controls enable)
+    CS_NOUN_TONE_BASS      = 112, // continuous dB, -12..+12
+    CS_NOUN_TONE_TREBLE    = 113, // continuous dB, -12..+12
+    CS_NOUN_TONE_TILT      = 114, // continuous dB, -12..+12
     CS_NOUN_COUNT
 } CsNoun;
 

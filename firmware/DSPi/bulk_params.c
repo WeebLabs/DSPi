@@ -25,6 +25,7 @@
 #include "upmix.h"     // upmix_config / upmix_update_pending (RP2350; header body #if-guarded)
 #include "tube.h"      // tube_config / tube_update_pending
 #include "spatial.h"   // spatial codec / spatial_update_pending
+#include "tone.h"
 #include "limiter.h"   // limiter_config / limiter_update_pending
 #include "ac3_config.h" // ac3_config / ac3_config_sanitize
 #include "notify.h"
@@ -75,7 +76,9 @@ _Static_assert(offsetof(WireBulkParams, ac3) == 5912,
 _Static_assert(sizeof(WirePinConfig) == 16, "V38 pin section must be 16 bytes");
 _Static_assert(offsetof(WireBulkParams, links) == 5920 && sizeof(WireLinkParams) == 288,
                "V39 link section must be 288 bytes at wire offset 5920");
-_Static_assert(sizeof(WireBulkParams) == 6208, "V39 wire total must be 6208 bytes");
+_Static_assert(offsetof(WireBulkParams, tone) == 6208 && sizeof(WireToneParams) == sizeof(ToneConfigPacket),
+               "V40 tone section must be 16 bytes at wire offset 6208");
+_Static_assert(sizeof(WireBulkParams) == 6224, "V40 wire total must be 6224 bytes");
 _Static_assert(NUM_OUTPUT_CHANNELS <= WIRE_MAX_OUTPUT_CHANNELS &&
                NUM_CHANNELS <= WIRE_MAX_CHANNELS &&
                NUM_INPUT_CHANNELS <= WIRE_MAX_INPUT_CHANNELS &&
@@ -396,6 +399,13 @@ void bulk_params_collect(WireBulkParams *out) {
 
     // Channel links (V39+).
     memcpy(out->links.entries, channel_links, sizeof(out->links.entries));
+
+    // Tone controls (V40+).
+    {
+        ToneConfigPacket tp;
+        tone_config_to_packet(&tp);
+        memcpy(&out->tone, &tp, sizeof(tp));
+    }
 
     // Stereo upmixer (V25+).  RP2350 only; the whole section (including reserved)
     // stays zeroed on RP2040 from the memset above.
@@ -806,6 +816,14 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
         upmix_update_pending = true;
     }
 #endif
+
+    // Tone controls (V40+); the codec sanitizes.
+    {
+        ToneConfigPacket tp;
+        memcpy(&tp, &in->tone, sizeof(tp));
+        tone_packet_to_config(&tp);
+        tone_settings_loaded();
+    }
 
     // Channel links (V39+).  The values above stand as sent, linked or not.
     links_load(in->links.entries);
