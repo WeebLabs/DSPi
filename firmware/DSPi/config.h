@@ -256,9 +256,8 @@ typedef struct __attribute__((packed)) {
 //
 // We keep GPIO 13 as the default on RP2350 (matches existing hardware
 // designs) and fall back to GPIO 21 on RP2040 (the only board-friendly
-// option).  When an RP2040 board loads a preset that was saved with
-// mck_pin = 13, the preset-apply path in flash_storage.c / bulk_params.c
-// resets the pin to this default and disables MCK.
+// option).  Wiring that arrives with mck_pin = 13 on an RP2040 gets this
+// default and MCK off (wiring_record.c).
 #if PICO_RP2350
 #define PICO_I2S_MCK_PIN            13
 #else
@@ -517,10 +516,8 @@ typedef struct {
 #endif
 
 // FilterType value-space contract.  These values are persisted in flash
-// (PresetSlot.filter_recipes/.xover_recipes) and sent over USB (WireBandParams,
-// FILTER.BAND), so NEVER renumber an existing value without bumping
-// SLOT_DATA_VERSION + WIRE_FORMAT_VERSION and providing a migration (see
-// remap_filter_type_pre_v18() in flash_storage.c).  The space is partitioned:
+// and sent over USB, both as WireBandParams, so NEVER renumber an existing
+// value: stored presets would load as other filters.  The space is partitioned:
 //
 //     0..7    PEQ types        FILTER_FLAT .. FILTER_ALLPASS
 //     8       FILTER_ALLPASS1  first-order all-pass

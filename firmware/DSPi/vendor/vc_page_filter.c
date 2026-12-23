@@ -91,7 +91,7 @@ static VcResult filter_eq_bypass_get(VcCtx *c) {
 static VcResult filter_eq_bypass_set(VcCtx *c) {
     bypass_master_eq = (vc_in_u8(c, 0) != 0);
     uint8_t v = bypass_master_eq ? 1 : 0;
-    notify_param_write(offsetof(WireBulkParams, global.bypass), 1, &v);
+    notify_param_write(offsetof(WireBulkParams, bypass.bypass), 1, &v);
     return VC_OK;
 }
 

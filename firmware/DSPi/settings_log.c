@@ -8,6 +8,7 @@
 #include "crc32.h"
 #include "flash_write.h"
 #include "hardware/sync.h"
+#include "hardware/watchdog.h"
 
 #include <string.h>
 
@@ -32,14 +33,7 @@ typedef struct {
     uint32_t crc;          // over the fields above and the records
 } CommitHeader;
 
-typedef struct {
-    uint8_t  tag;
-    uint8_t  version;
-    uint16_t len;          // without the padding to the next word
-} RecordHeader;
-
-_Static_assert(sizeof(BankHeader) == 12 && sizeof(CommitHeader) == 16 && sizeof(RecordHeader) == 4,
-               "on-flash headers");
+_Static_assert(sizeof(BankHeader) == 12 && sizeof(CommitHeader) == 16, "on-flash headers");
 _Static_assert(SECTORS == 16 && SETTINGS_LOG_BANK_BYTES <= 65536, "16-bit sector mask and record offsets");
 
 typedef struct {
@@ -47,7 +41,7 @@ typedef struct {
     uint32_t generation;
     uint16_t next_page;                      // first page to try, up to PAGES
     uint16_t spare_used;                     // bit per sector of the other bank that is not blank
-    uint16_t at[SETTINGS_LOG_MAX_TAGS];      // RecordHeader offset in the active bank, 0 = none
+    uint16_t at[SETTINGS_LOG_MAX_TAGS];      // record offset in the active bank, 0 = none
     uint8_t  bank;
     bool     exists;
 } LogState;
@@ -55,7 +49,6 @@ static LogState s_log;
 
 static uint32_t bank_offset(uint8_t bank) { return SETTINGS_LOG_OFFSET + bank * (uint32_t)SETTINGS_LOG_BANK_BYTES; }
 static const uint8_t *bank_ptr(uint8_t bank) { return flash_read_ptr(bank_offset(bank)); }
-static uint32_t padded(uint32_t len) { return (len + 3u) & ~3u; }
 
 static bool blank(const uint8_t *p, uint32_t len) {
     const uint32_t *w = (const uint32_t *)(const void *)p;
@@ -93,12 +86,9 @@ static void index_commit(LogState *s, uint32_t page) {
     const CommitHeader *h = (const CommitHeader *)(const void *)(base + page * PAGE);
     uint32_t at = page * PAGE + sizeof *h, end = at + h->len;
     if ((int32_t)(h->sequence - s->sequence) > 0) s->sequence = h->sequence;
-    while (at + sizeof(RecordHeader) <= end) {
-        const RecordHeader *r = (const RecordHeader *)(const void *)(base + at);
-        if (at + sizeof *r + r->len > end) return;
-        if (r->tag && r->tag < SETTINGS_LOG_MAX_TAGS) s->at[r->tag] = (uint16_t)at;
-        at += sizeof *r + padded(r->len);
-    }
+    LogRecord r;
+    for (uint32_t here = at; record_next(base, &at, end, &r); here = at)
+        if (r.tag && r.tag < SETTINGS_LOG_MAX_TAGS) s->at[r.tag] = (uint16_t)here;
 }
 
 // Indexes every commit from `page` up to next_page.
@@ -117,7 +107,7 @@ static void open_bank(uint8_t bank) {
     while (s.next_page > 1 && blank(bank_ptr(bank) + (s.next_page - 1u) * PAGE, PAGE)) s.next_page--;
     index_from(&s, 1);
     s.spare_used = used_sectors(bank ^ 1u);
-    // Control transports read records from interrupts, so the bank and its index change as one.
+    // The bank and its index change as one for any reader.
     uint32_t f = save_and_disable_interrupts();
     s_log = s;
     restore_interrupts(f);
@@ -142,10 +132,12 @@ bool settings_log_exists(void) { return s_log.exists; }
 
 const void *settings_log_find(uint8_t tag, uint16_t *len, uint8_t *version) {
     if (tag >= SETTINGS_LOG_MAX_TAGS || !s_log.at[tag]) return NULL;
-    const RecordHeader *r = (const RecordHeader *)(const void *)(bank_ptr(s_log.bank) + s_log.at[tag]);
-    if (len) *len = r->len;
-    if (version) *version = r->version;
-    return r + 1;
+    uint32_t at = s_log.at[tag];
+    LogRecord r;
+    (void)record_next(bank_ptr(s_log.bank), &at, SETTINGS_LOG_BANK_BYTES, &r);
+    if (len) *len = r.len;
+    if (version) *version = r.version;
+    return r.data;
 }
 
 uint32_t settings_log_sequence(void) { return s_log.sequence; }
@@ -161,11 +153,9 @@ bool settings_log_before(uint8_t tag, uint32_t sequence, LogRecord *r) {
         page += n ? n : 1u;
         if (!n || (int32_t)(h->sequence - sequence) >= 0) continue;
         known = true;
-        for (uint32_t at = sizeof *h; at < sizeof *h + h->len;) {
-            const RecordHeader *rh = (const RecordHeader *)(const void *)(base + at);
-            if (rh->tag == tag) *r = (LogRecord){tag, rh->version, rh->len, rh + 1};
-            at += sizeof *rh + padded(rh->len);
-        }
+        LogRecord k;
+        for (uint32_t at = sizeof *h; record_next(base, &at, sizeof *h + h->len, &k);)
+            if (k.tag == tag) *r = k;
     }
     return known;
 }
@@ -185,61 +175,26 @@ static bool record_at(const LogRecord *list, unsigned count, unsigned *i, LogRec
     return false;
 }
 
-typedef struct {
-    uint8_t *page;
-    uint32_t offset;       // in flash, of the page being filled
-    uint32_t fill;
-} PageWriter;
-
-static void put(PageWriter *w, const void *data, uint32_t len) {
-    const uint8_t *p = data;
-    while (len) {
-        uint32_t n = PAGE - w->fill;
-        if (n > len) n = len;
-        memcpy(w->page + w->fill, p, n);
-        w->fill += n;
-        p += n;
-        len -= n;
-        if (w->fill == PAGE) {
-            flash_write_program(w->offset, w->page, PAGE);
-            w->offset += PAGE;
-            w->fill = 0;
-        }
-    }
-}
-
 // Appends one commit to `bank` and reads it back; one retry further on. *next moves past
 // every page touched.
 static bool append(uint8_t bank, uint16_t *next, const LogRecord *list, unsigned count, uint8_t *page) {
-    static const uint8_t zero[4], ones[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                              0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     LogRecord r;
     uint32_t len = 0;
-    for (unsigned i = 0; record_at(list, count, &i, &r);) len += sizeof(RecordHeader) + padded(r.len);
+    for (unsigned i = 0; record_at(list, count, &i, &r);) len += record_bytes(r.len);
     uint32_t pages = (sizeof(CommitHeader) + len + PAGE - 1u) / PAGE;
     if (len > 0xFFFFu) return false;
 
     for (int attempt = 0; attempt < 2 && *next + pages <= PAGES; attempt++) {
         CommitHeader h = {.magic = COMMIT_MAGIC, .sequence = ++s_log.sequence, .len = (uint16_t)len};
         h.crc = crc32_update(0, &h, offsetof(CommitHeader, crc));
-        for (unsigned i = 0; record_at(list, count, &i, &r);) {
-            RecordHeader rh = {r.tag, r.version, r.len};
-            h.crc = crc32_update(h.crc, &rh, sizeof rh);
-            h.crc = crc32_update(h.crc, r.data, r.len);
-            h.crc = crc32_update(h.crc, zero, padded(r.len) - r.len);
-        }
+        for (unsigned i = 0; record_at(list, count, &i, &r);) h.crc = record_crc(h.crc, &r);
         uint32_t at = *next;
         *next = (uint16_t)(at + pages);
         PageWriter w = {.page = page, .offset = bank_offset(bank) + at * PAGE};
         flash_write_begin();
-        put(&w, &h, sizeof h);
-        for (unsigned i = 0; record_at(list, count, &i, &r);) {
-            RecordHeader rh = {r.tag, r.version, r.len};
-            put(&w, &rh, sizeof rh);
-            put(&w, r.data, r.len);
-            put(&w, zero, padded(r.len) - r.len);
-        }
-        while (w.fill) put(&w, ones, PAGE - w.fill < sizeof ones ? PAGE - w.fill : sizeof ones);
+        page_put(&w, &h, sizeof h);
+        for (unsigned i = 0; record_at(list, count, &i, &r);) record_put(&w, &r);
+        page_flush(&w);
         flash_write_end();
         const CommitHeader *got = (const CommitHeader *)(const void *)(bank_ptr(bank) + at * PAGE);
         if (commit_pages(bank, at) == pages && got->sequence == h.sequence && got->crc == h.crc) return true;
@@ -309,4 +264,17 @@ bool settings_log_service(uint8_t *page) {
     if (s_log.spare_used) return erase_spare_sector(), true;
     if (s_log.next_page < CLEANUP_PAGE) return false;
     return switch_bank(NULL, 0, page), true;
+}
+
+bool settings_log_erase(void) {
+    // The older bank first: a power cut must not leave it as the only one.
+    const uint32_t first = (s_log.bank ^ 1u) * SETTINGS_LOG_BANK_BYTES;
+    for (uint32_t at = 0; at < 2u * SETTINGS_LOG_BANK_BYTES; at += FLASH_LAYOUT_SECTOR) {
+        watchdog_update();           // worn flash can take longer than its limit for all of them
+        flash_write_begin();
+        flash_write_erase(SETTINGS_LOG_OFFSET + (first + at) % (2u * SETTINGS_LOG_BANK_BYTES), FLASH_LAYOUT_SECTOR);
+        flash_write_end();
+    }
+    settings_log_mount();
+    return !s_log.exists;
 }

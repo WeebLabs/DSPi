@@ -13,6 +13,7 @@
 #include "audio_input.h"
 #include "lg_sound_sync.h"
 #include "output_latency.h"
+#include "preset_store.h"
 #include "settings_import.h"
 #include "status_led.h"
 #include "uart_control.h"
@@ -44,11 +45,25 @@ static float in_range(float v, float lo, float hi, float dflt) {
     return v != v ? dflt : v < lo ? lo : v > hi ? hi : v;
 }
 
+// As older firmware left it: every preset in its home area, storing the input and the volume.
+static void index_defaults(void *rec) {
+    PresetIndex *p = rec;
+    for (int s = 0; s < PRESET_SLOTS; s++) {
+        p->area[s] = (uint8_t)s;
+        p->old_recall[s] = PRESET_RECALL_INPUT | PRESET_RECALL_USER_VOLUME;
+    }
+}
 static void index_check(void *rec) {
     PresetIndex *p = rec;
     if (p->last_active_slot >= PRESET_SLOTS) p->last_active_slot = 0;
     if (p->previous_slot > PRESET_SLOTS) p->previous_slot = 0;
     p->slot_occupied &= (1u << PRESET_SLOTS) - 1u;
+    for (int s = 0; s < PRESET_SLOTS; s++) {
+        if (p->area[s] >= PRESET_AREAS) p->slot_occupied &= (uint16_t)~(1u << s);
+        p->old_recall[s] &= PRESET_RECALL_ALL;
+    }
+    if (p->undo_kind > PRESET_UNDO_DELETE || p->undo_slot >= PRESET_SLOTS) p->undo_kind = PRESET_UNDO_NONE;
+    p->undo_name[PRESET_NAME_LEN - 1] = '\0';
 }
 
 static void startup_defaults(void *rec) {
@@ -84,7 +99,7 @@ static void input_names_check(void *rec) { terminate(rec, INPUT_SOURCE_NAME_SLOT
 static void board_name_check(void *rec) { terminate(rec, 1); }
 static void cs_names_check(void *rec) { terminate(rec, CS_MAX_BINDINGS); }
 
-static const void *wiring_live(void *buf) { wiring_from_live(buf); return buf; }
+static const void *wiring_live(void *buf) { wiring_device(buf); return buf; }
 
 static const void *volume_live(void *buf) { *(float *)buf = master_volume_db; return buf; }
 static void volume_defaults(void *rec) { *(float *)rec = MASTER_VOL_DEFAULT_DB; }
@@ -229,7 +244,7 @@ static void cs_auto_check(void *rec) { ((CsAutoConfig *)rec)->version = CS_AUTO_
 #define REMEMBERED (REC_KIND_REMEMBERED | REC_KIND_SILENT)
 static const RecordRow k_rows[REC_COUNT] = {
     // size and version, kind, ram, live, defaults, check, apply
-    [REC_PRESET_INDEX]   = {DS(index), REC_KIND_REMEMBERED, &device_settings.index, NULL, NULL, index_check, NULL},
+    [REC_PRESET_INDEX]   = {DS(index), REC_KIND_REMEMBERED, &device_settings.index, NULL, index_defaults, index_check, NULL},
     [REC_PRESET_NAMES]   = {DS(preset_names), 0, device_settings.preset_names, NULL, preset_names_defaults, preset_names_check, NULL},
     [REC_INPUT_NAMES]    = {DS(input_names), 0, device_settings.input_names, NULL, NULL, input_names_check, NULL},
     [REC_BOARD_NAME]     = {DS(board_name), 0, device_settings.board_name, NULL, NULL, board_name_check, NULL},
@@ -427,8 +442,9 @@ static void undo_from(uint32_t sequence) {
     (void)settings_log_write(list, n, PAGE_BUF);
 }
 
-void settings_init(uint32_t undo_sequence) {
+bool settings_init(uint32_t undo_sequence) {
     settings_log_mount();
+    const bool listed = settings_log_find(REC_PRESET_INDEX, NULL, NULL) != NULL;
     if (!settings_log_exists() && settings_import_present())
         s_read_only = !flash_stage_held() || !settings_import(PAGE_BUF, SCRATCH);
     if (undo_sequence && settings_log_exists() && flash_stage_held()) undo_from(undo_sequence);
@@ -447,4 +463,14 @@ void settings_init(uint32_t undo_sequence) {
         keep_newer_fields(&rec, SCRATCH, SETTINGS_SCRATCH_BYTES);
         (void)settings_log_write(&rec, 1, PAGE_BUF);
     }
+    return listed;
+}
+
+// The old directory first: without a log it would be imported again.
+void settings_erase(void) {
+    flash_write_begin();
+    flash_write_erase(OLD_DIR_OFFSET, FLASH_LAYOUT_SECTOR);
+    flash_write_end();
+    (void)settings_log_erase();
+    (void)settings_save(REC_BIT(REC_PRESET_INDEX) | REC_BIT(REC_PRESET_NAMES));
 }

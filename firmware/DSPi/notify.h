@@ -192,6 +192,9 @@ ParamSource notify_get_source(void);
 // Nests safely; use paired begin/end.
 void notify_begin_bulk(ParamSource src);
 void notify_end_bulk(void);
+// The state hosts know, as one struct. A new state can be built there inside a bracket: its end
+// makes the image match the live state again.
+struct WireBulkParams *notify_image(void);
 
 // Write a parameter's wire value and, if bytes differ from the shadow, push
 // a PARAM_CHANGED event.  `wire_offset` must be offsetof(WireBulkParams, ...)

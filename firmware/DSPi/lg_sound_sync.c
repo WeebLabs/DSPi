@@ -523,9 +523,8 @@ void lg_sound_sync_on_preset_loaded(void) {
     s_last_applied_vol_index = -1;
 
     /* If the new preset disabled the feature while we were presenting,
-     * demote and restore.  apply_factory_defaults() / preset_load()
-     * both run inside the preset_loading mute envelope, so no audible
-     * transition fires here regardless. */
+     * demote and restore.  This runs inside the preset_loading mute
+     * envelope, so no audible transition fires here. */
     if (!s_enabled && s_present) {
         leave_present(/*restore_host_vol=*/true);
     }

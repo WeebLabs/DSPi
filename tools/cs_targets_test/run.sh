@@ -41,7 +41,7 @@ for plat in 1 0; do
         -fno-sanitize-recover=all -DPICO_RP2350="$plat" -DDSPI_RADIO=1 \
         -I"$WORK" -I"$STORE" -I"$STORE/stubs" -I"$HERE/../radio_test/disp_stubs" -I"$FW" -I"$FW/vendor" \
         -o "$WORK/cs_targets_test_$plat" "$HERE/cs_targets_test.c" \
-        "$FW/settings_log.c" "$FW/crc32.c" "$FW/wiring_record.c" "$FW/ac3_config.c" "$FW/save_policy.c"
+        "$FW/settings_log.c" "$FW/flash_records.c" "$FW/crc32.c" "$FW/wiring_record.c" "$FW/ac3_config.c" "$FW/save_policy.c"
     "$WORK/cs_targets_test_$plat" || status=1
 done
 exit $status

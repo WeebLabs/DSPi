@@ -7,7 +7,10 @@
  */
 #include "settings_import.h"
 #include "settings_records.h"
-#include "flash_storage.h"
+#include "notify.h"              // notify_image(): work space for a preset
+#include "preset_import.h"
+#include "preset_store.h"
+#include "ac3_config.h"
 #include "lg_sound_sync.h"
 #include "wiring_record.h"
 #include "control_surfaces.h"
@@ -475,32 +478,52 @@ bool settings_import(uint8_t *page, void *scratch) {
     const DirSmall *lat = at[B_LATENCY], *ac3 = at[B_AC3];
 
     // The device comes up as it would have: with what its startup preset held, where the old
-    // modes said so. Read before anything is built in `scratch`, which this uses.
-    PresetOldDevice dev = {.lg_sound_sync = LG_SOUND_SYNC_DEFAULT_ENABLED, .master_volume_db = MASTER_VOL_DEFAULT_DB};
-    wiring_from_dir(&dev.wiring, at, size, v);
-    limiter_config_defaults(dev.limiter);
-    ac3_config_defaults(&dev.ac3);
+    // modes said so.
+    WireBulkParams *dev = notify_image();
+    memset(dev, 0, sizeof *dev);
+    dev->lg_sound_sync.enabled = LG_SOUND_SYNC_DEFAULT_ENABLED;
+    dev->master_volume.master_volume_db = MASTER_VOL_DEFAULT_DB;
+    WiringRecord wiring;
+    wiring_from_dir(&wiring, at, size, v);
+    dev->wiring.record = wiring;
+    limiter_config_defaults(dev->limiter.outputs);
+    ac3_config_defaults((Ac3Config *)&dev->ac3);
     const uint8_t slot = startup_slot(ix);
-    const bool occupied = slot < PRESET_SLOTS && ((ix->slot_occupied >> slot) & 1u);
-    const bool have_slot = occupied && preset_old_device_settings(slot, &dev);
+    const bool have_slot = slot < PRESET_SLOTS && ((ix->slot_occupied >> slot) & 1u) &&
+                           preset_old_valid(preset_area(slot), slot);
+    if (have_slot) preset_old_read(preset_area(slot), dev);
     if (!preset_wiring) {
-        wiring_from_dir(&dev.wiring, at, size, v);
-        limiter_config_defaults(dev.limiter);
-        ac3_config_defaults(&dev.ac3);
-        if (lim && lim->version == 1) memcpy(dev.limiter, lim->out, sizeof dev.limiter);
-        if (ac3 && ac3->version == 1) memcpy(&dev.ac3, ac3->value, sizeof dev.ac3);
+        dev->wiring.record = wiring;
+        limiter_config_defaults(dev->limiter.outputs);
+        ac3_config_defaults((Ac3Config *)&dev->ac3);
+        if (lim && lim->version == 1) memcpy(dev->limiter.outputs, lim->out, NUM_OUTPUT_CHANNELS * sizeof lim->out[0]);
+        if (ac3 && ac3->version == 1) memcpy(&dev->ac3, ac3->value, sizeof ac3->value);
     } else if (!have_slot) {
-        wiring_defaults(&dev.wiring);
+        wiring_defaults(&dev->wiring.record);
     }
-    if (!preset_volume && at[B_VOLUME]) memcpy(&dev.master_volume_db, at[B_VOLUME], sizeof(float));
-    else if (!preset_volume) dev.master_volume_db = MASTER_VOL_DEFAULT_DB;
+    if (!preset_volume) {
+        dev->master_volume.master_volume_db = MASTER_VOL_DEFAULT_DB;
+        if (at[B_VOLUME]) memcpy(&dev->master_volume.master_volume_db, at[B_VOLUME], sizeof(float));
+    }
+    const float master_db = dev->master_volume.master_volume_db;
+    const int16_t user_volume = (int16_t)(dev->user_volume.user_volume_db * 256.0f);
 
-    const PresetIndex index = {.last_active_slot = ix->last_active_slot,
-                               .previous_slot = at[B_PREVIOUS] ? *(const uint8_t *)at[B_PREVIOUS] : 0,
-                               .slot_occupied = ix->slot_occupied};
+    PresetIndex index;
+    settings_get(REC_PRESET_INDEX, &index);      // the defaults: nothing is stored yet
+    index.last_active_slot = ix->last_active_slot;
+    index.previous_slot = at[B_PREVIOUS] ? *(const uint8_t *)at[B_PREVIOUS] : 0;
+    index.slot_occupied = ix->slot_occupied;
+    for (uint8_t s = 0; s < PRESET_SLOTS; s++) {
+        if (preset_volume) index.old_recall[s] |= PRESET_RECALL_MASTER_VOLUME;
+        if (!preset_wiring || !((ix->slot_occupied >> s) & 1u) || !preset_old_valid(preset_area(s), s)) continue;
+        // Wired like the device, so the option stays off.
+        WiringRecord own = dev->wiring.record;
+        preset_old_wiring(preset_area(s), &own);
+        if (memcmp(&own, &dev->wiring.record, sizeof own)) index.old_recall[s] |= PRESET_RECALL_WIRING;
+    }
     const StartupConfig startup = {.preset_mode = ix->startup_mode, .preset_slot = ix->default_slot,
                                    .volume_mode = preset_volume ? STARTUP_VOLUME_LAST : STARTUP_VOLUME_FIXED,
-                                   .volume_db = dev.master_volume_db};
+                                   .volume_db = master_db};
 
     ImportWork *w = scratch;
     memset(w, 0, sizeof *w);
@@ -511,13 +534,13 @@ bool settings_import(uint8_t *page, void *scratch) {
     ADD(REC_PRESET_INDEX, &index);
     ADD(REC_STARTUP, &startup);
     ADD(REC_PRESET_NAMES, at[B_NAMES]);
-    ADD(REC_WIRING, &dev.wiring);
-    ADD(REC_LIMITER, dev.limiter);
-    ADD(REC_AC3, &dev.ac3);
-    ADD(REC_LG_SOUND_SYNC, &dev.lg_sound_sync);
-    ADD(REC_MASTER_VOLUME, &dev.master_volume_db);
-    ADD(REC_USER_VOLUME, &dev.user_volume);
-    ADD(REC_INPUT_SOURCE, &dev.input_source);
+    ADD(REC_WIRING, &dev->wiring.record);
+    ADD(REC_LIMITER, dev->limiter.outputs);
+    ADD(REC_AC3, &dev->ac3);
+    ADD(REC_LG_SOUND_SYNC, &dev->lg_sound_sync.enabled);
+    ADD(REC_MASTER_VOLUME, &master_db);
+    ADD(REC_USER_VOLUME, &user_volume);
+    ADD(REC_INPUT_SOURCE, &dev->input.source);
     if (at[B_DAC]) ADD(REC_DAC_MUTE, at[B_DAC]);
     if (at[B_UART]) ADD(REC_UART, at[B_UART]);
     if (at[B_I2C]) ADD(REC_I2C, at[B_I2C]);

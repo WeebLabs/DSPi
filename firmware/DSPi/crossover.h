@@ -90,7 +90,7 @@ extern bool output_xover_bypassed[NUM_OUTPUT_CHANNELS];
 //   type=FILTER_FLAT, freq=1000.0f, Q=0.707f, gain_db=0.0f, bypass=0
 //   channel = ch, band = XOVER_BAND_BASE + i (wire band index; critical: see
 //   spec, "Band-field normalization", to prevent live-edit misrouting).
-// Called from dsp_init_default_filters() and apply_factory_defaults().
+// Called from dsp_init_default_filters() and the sound records' defaults.
 void xover_init_default_filters(void);
 
 // Design one band: read recipe, populate sections + num_sections + bypass.

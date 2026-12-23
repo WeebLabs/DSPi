@@ -209,28 +209,22 @@ def nonfinite_floats_refused(dev, profile, chk):
         nonfinite_refused(chk, lambda: dev.pget(f"DYN.{name}"), lambda pl: dev.pset(f"DYN.{name}", pl),
                           [(NAN, "NaN"), (INF, "infinity")], name)
 
-LOUD_BYTE = 21   # WireBulkParams.global.loudness_enabled: bit 0 on, bit 1 treble off (only while on)
 
 
 @test("paged_dyn", mutating=True)
-def loudness_treble_wire_byte(dev, profile, chk):
-    """DYN.LOUDNESS_TREBLE rides bit 1 of the bulk enable byte only while loudness is on; ENABLE still reads 0 or 1."""
+def loudness_bulk_section(dev, profile, chk):
+    """The bulk loudness section carries the enable and treble switches as separate bytes, both ways."""
     require_page(dev, DYN)
     saved = {n: dev.pget(f"DYN.{n}") for n in ("LOUDNESS_ENABLE", "LOUDNESS_TREBLE")}
+    at = wire_off("loudness")
     try:
-        dev.pset("DYN.LOUDNESS_ENABLE", b"\x01"); dev.pset("DYN.LOUDNESS_TREBLE", b"\x00")
-        chk.eq(dev.pget("DYN.LOUDNESS_ENABLE"), b"\x01", "ENABLE reads exactly 1 with treble off")
         blob = bytearray(read_bulk(dev, profile))
-        chk.eq(blob[LOUD_BYTE], 3, "bulk byte, on with treble off")
-        blob[LOUD_BYTE] = 1
-        push_bulk(dev, bytes(blob))
-        chk.eq(dev.pget("DYN.LOUDNESS_TREBLE"), b"\x01", "bulk byte 1 turns treble back on")
-        dev.pset("DYN.LOUDNESS_TREBLE", b"\x00")
-        blob[LOUD_BYTE] = 0
-        push_bulk(dev, bytes(blob))
-        chk.eq(dev.pget("DYN.LOUDNESS_ENABLE"), b"\x00", "bulk byte 0 turns loudness off")
-        chk.eq(dev.pget("DYN.LOUDNESS_TREBLE"), b"\x00", "bulk byte 0 keeps the treble choice")
-        chk.eq(read_bulk(dev, profile)[LOUD_BYTE], 0, "bulk byte reads 0 while off, whatever treble")
+        for on, treble in ((1, 0), (0, 0), (0, 1), (1, 1)):
+            blob[at:at + 2] = bytes([on, treble])
+            push_bulk(dev, bytes(blob))
+            got = dev.pget("DYN.LOUDNESS_ENABLE") + dev.pget("DYN.LOUDNESS_TREBLE")
+            chk.eq(got, bytes([on, treble]), f"bulk SET of enable {on}, treble {treble}")
+            chk.eq(read_bulk(dev, profile)[at:at + 2], bytes([on, treble]), "and the bulk GET agrees")
     finally:
         for n, raw in saved.items():
             dev.pset(f"DYN.{n}", raw)

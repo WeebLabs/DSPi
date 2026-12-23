@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "config.h"
+#include "dac_hw_mute.h"
 
 // Same layout on both platforms. New fields go at the end; a pin of 0 means unset unless noted.
 typedef struct __attribute__((packed)) {
@@ -48,15 +49,32 @@ static inline uint8_t wiring_spdif_ext_pin_get(const WiringRecord *w, uint8_t i)
 
 // Input block byte: bits 1:0 S/PDIF count - 1, bit 2 S/PDIF on, bit 3 I2S on.
 uint8_t input_blocks_encode(uint8_t spdif_on, uint8_t count, uint8_t i2s_on);
-// The same from an S/PDIF 2/3/4 enable mask, as stored before directory V26 and slot V41.
+// The same from an S/PDIF 2/3/4 enable mask, as firmware before 1.1.7 stored it.
 uint8_t input_blocks_from_legacy(uint8_t mask);
 
 void wiring_defaults(void *rec);              // rec is a WiringRecord
 void wiring_check(void *rec);
-void wiring_from_live(WiringRecord *w);
-// Judges the wiring as one unit and installs it in the live globals. Boot setup or the main
-// loop's pipeline reset then reconfigures the hardware. `flags` are PIN_VALIDATE_*.
-void wiring_apply(const WiringRecord *w, uint8_t flags);
+void wiring_from_live(WiringRecord *w);       // as it runs, corrections included
+
+// The live wiring is the device's, or the active preset's own. Then the device's is kept aside.
+bool wiring_is_own(void);
+// What to store: a pin that a clash replaced keeps the value that was asked for.
+void wiring_chosen(WiringRecord *w);           // the live one
+void wiring_device(WiringRecord *w);           // the device's, live or not
+
+// Judge the wiring as one unit with `source` as the input to play, and install it in the live
+// globals. Boot setup or the main loop's pipeline reset then moves the hardware. They return the
+// input that can play. `dac_mute` is judged with it and corrected, NULL when it is not part of it.
+uint8_t wiring_use_device(const WiringRecord *w, DacHwMuteConfig *dac_mute, uint8_t source, uint8_t flags);
+// A pin that clashes falls back to the device's wiring, so the result never depends on what ran before.
+uint8_t wiring_use_own(const WiringRecord *w, DacHwMuteConfig *dac_mute, uint8_t source);
+// The wiring in use becomes the preset's own. Nothing moves.
+void wiring_make_own(void);
+void wiring_set_device_aside(const WiringRecord *w);   // while the live one is the preset's own
+// Whether the wiring has the input switched on.
+bool wiring_has_input(const WiringRecord *w, uint8_t source);
+// A change of wiring or input is accepted but not made yet.
+bool wiring_changes_queued(void);
 
 // PWM level a slot runs or is queued to run.
 uint8_t output_pwm_level_eventual(uint8_t slot);

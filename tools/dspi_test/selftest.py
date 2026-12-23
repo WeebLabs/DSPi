@@ -1158,10 +1158,9 @@ want_blocks = dict(spdif=0, count=3, i2s=1, adat=0)
 H.restore_input_blocks(dv, want_blocks)
 check(H.input_blocks(dv) == want_blocks, "restore_input_blocks then input_blocks round-trips (no ADAT built)")
 blob = bytearray(W.BULK_LEN)
-blob[H.INPUT_CONFIG_OFF + 11], blob[H.INPUT_CONFIG_OFF + 14] = 3, 0b110 + 1
-check(H.blob_input_blocks(bytes(blob)) == dict(spdif=0, count=3, i2s=1, adat=1)
-      and H.blob_input_blocks(bytes(W.BULK_LEN)) is None,
-      "blob_input_blocks decodes spdif_rx_count and input_enable_p1; 0 is absent")
+blob[W.WIRING["input_blocks"]], blob[W.WIRING["adat_input_enabled"]] = W.BLOCK_I2S | 2, 1
+check(H.blob_input_blocks(bytes(blob)) == dict(spdif=0, count=3, i2s=1, adat=1),
+      "blob_input_blocks decodes the switches and the count")
 check(H.spdif_source(0) == 1 and [H.spdif_source(i) for i in (1, 2, 3)] == [4, 5, 6],
       "spdif_source maps S/PDIF inputs 1 to 4 onto sources 1, 4, 5, 6")
 
@@ -1294,14 +1293,15 @@ except D.PagedStall:
 
 # --- WireBulkParams layout against the firmware's static asserts ---------------------------------
 _bp = (ROOT / "firmware" / "DSPi" / "bulk_params.c").read_text()
-_asserted = {m.group(1): int(m.group(2)) for m in
-             re.finditer(r"offsetof\(WireBulkParams,\s*(\w+)\)\s*==\s*(\d+)", _bp)}
+_asserted = {m.group(1): int(m.group(2)) for m in re.finditer(r"\bAT\((\w+),\s*(\d+)\)", _bp)}
 _bad = {k: (v, W.off(k)) for k, v in _asserted.items() if W.off(k) != v}
-check(_asserted and not _bad, f"wire.py offsets match bulk_params.c offsetof asserts ({_bad or len(_asserted)})")
+check(set(_asserted) | {"header"} == set(W.SECTIONS) and not _bad,
+      f"wire.py offsets match bulk_params.c ({_bad or set(_asserted) ^ set(W.SECTIONS)})")
 _tot = re.search(r"sizeof\(WireBulkParams\)\s*==\s*(\d+)", _bp)
-_pins = re.search(r"sizeof\(WirePinConfig\)\s*==\s*(\d+)", _bp)
-check(_tot and int(_tot.group(1)) == W.BULK_LEN and _pins and int(_pins.group(1)) == W.SECTIONS["pins"][1],
-      "wire.py total and pin section size match bulk_params.c")
+check(_tot and int(_tot.group(1)) == W.BULK_LEN, "wire.py total matches bulk_params.c")
+_wr = (ROOT / "firmware" / "DSPi" / "wiring_record.h").read_text()
+_fields = re.findall(r"^    uint8_t (\w+)(?:\[(\d+)\])?;", _wr[:_wr.index("} WiringRecord;")], re.M)
+check([(n, int(k or 1)) for n, k in _fields] == list(W._WIRING), "wire.py wiring fields match wiring_record.h")
 _ver = re.search(r"#define WIRE_FORMAT_VERSION\s+(\d+)",
                  (ROOT / "firmware" / "DSPi" / "bulk_params.h").read_text())
 check(_ver and int(_ver.group(1)) == W.FORMAT_VERSION, "wire.py format version matches bulk_params.h")
@@ -1309,8 +1309,6 @@ _reg = json.loads((ROOT / "Documentation" / "protocol" / "dspi_commands.json").r
 _allp = [c for pg in _reg["pages"] for c in pg["commands"]
          if pg["mnemonic"] == "STORE" and c["name"] == "ALL_PARAMS"]
 check(_allp and _allp[0]["get_len"] == W.BULK_LEN, "registry STORE.ALL_PARAMS length is wire.BULK_LEN")
-check((W.PINS_OFF, W.PINS_R_OFF, W.PWM_LEVELS_OFF) == (737, 741, 745) and H.INPUT_CONFIG_OFF == 4420,
-      "pin arrays and input config at their V38 offsets")
 check(H.PIN_FN_NAMES[H.PIN_FN_PWM_OUT] == "pwm_out" and 2 not in H.PIN_FN_NAMES,
       "pin function 13 is the PWM output and 2 stays retired")
 check(H._owner_name(H.PIN_FN_PWM_OUT, 1, None) == H._owner_name(1, 1, None) == "output1",

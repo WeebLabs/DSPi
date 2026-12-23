@@ -84,7 +84,11 @@ static void sample(uint8_t tag, uint8_t mark, void *rec) {
     memset(rec, 0, r->size);
     if (r->defaults) r->defaults(rec);
     switch (tag) {
-    case REC_PRESET_INDEX: *(PresetIndex *)rec = (PresetIndex){mark % 10, (mark + 1) % 10, mark}; break;
+    case REC_PRESET_INDEX: *(PresetIndex *)rec = (PresetIndex){
+        .last_active_slot = mark % 10, .previous_slot = (mark + 1) % 10, .slot_occupied = 1u << (mark % 10),
+        .area = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10}, .old_recall = {mark & 15}, .undo_kind = PRESET_UNDO_DELETE,
+        .undo_slot = 3, .undo_area = 9, .undo_name = {(char)('A' + mark % 20)}};
+        break;
     case REC_STARTUP: *(StartupConfig *)rec = (StartupConfig){1, mark % 10, STARTUP_VOLUME_FIXED, -(float)mark}; break;
     case REC_SAVE_TIMING: *(SaveTiming *)rec = (SaveTiming){SAVE_WHEN_SILENT, (uint8_t)(1 + mark % 60)}; break;
     case REC_USER_VOLUME: *(int16_t *)rec = (int16_t)(-16 * mark); break;
@@ -382,12 +386,12 @@ static void test_other_lengths(void) {
 // `with_preset`: wiring, limiter, decoding and volume came from the startup preset.
 static void old_device(OldDirectory *d, uint8_t version, bool with_preset) {
     g_old_slot_ok = true;
-    g_old_slot = (PresetOldDevice){.lg_sound_sync = 1, .master_volume_db = -7, .user_volume = -256 * 9,
-                                   .input_source = INPUT_SOURCE_SPDIF, .ac3 = {1, 1, 1}};
-    wiring_defaults(&g_old_slot.wiring);
-    g_old_slot.wiring.i2s_bck_pin = 19;
-    limiter_config_defaults(g_old_slot.limiter);
-    g_old_slot.limiter[2].enabled = 1;
+    g_old_slot = (WireBulkParams){.lg_sound_sync.enabled = 1, .master_volume.master_volume_db = -7,
+                                  .user_volume.user_volume_db = -9, .input.source = INPUT_SOURCE_SPDIF, .ac3 = {.enabled = 1, .drc_mode = 1, .dialnorm_mode = 1}};
+    wiring_defaults(&g_old_slot.wiring.record);
+    g_old_slot.wiring.record.i2s_bck_pin = 19;
+    limiter_config_defaults(g_old_slot.limiter.outputs);
+    g_old_slot.limiter.outputs[2].enabled = 1;
     memset(d, 0, sizeof *d);
     d->index = (DirIndex){1, 3, 4, with_preset, 0x155, with_preset, 24};
     d->volume = -12.5f;
@@ -426,7 +430,7 @@ static void check_upgraded(uint8_t v, bool p) {
     float db = p ? -7.0f : v >= 2 ? -12.5f : MASTER_VOL_DEFAULT_DB;
     CHECK(s->master_volume_db == db && s->startup.volume_db == db &&
           s->startup.volume_mode == (p ? STARTUP_VOLUME_LAST : STARTUP_VOLUME_FIXED), "V%u: volume", v);
-    CHECK(g_old_slot_asked == 4 && s->lg_sound_sync == 1 && s->user_volume == -256 * 9 &&
+    CHECK((g_old_slot_asked & (1u << 4)) && s->lg_sound_sync == 1 && s->user_volume == -256 * 9 &&
           s->input_source == INPUT_SOURCE_SPDIF, "V%u: from the startup preset", v);
     CHECK(device_settings.dac_mute.enabled == (v >= 3), "V%u: DAC mute", v);
     CHECK(s->uart.enabled == (v >= 6) && (s->i2c.address == I2C_CTRL_ADDRESS_MIN + 1) == (v >= 6), "V%u: control interfaces", v);
@@ -438,8 +442,11 @@ static void check_upgraded(uint8_t v, bool p) {
     settings_get(REC_WIRING, &w);
     CHECK(s->output_latency == (v >= 23 ? 5 : OUTPUT_LATENCY_DEFAULT) && led == (v >= 29), "V%u: small settings", v);
     CHECK(s->aux.on == (v >= 30 ? 0x20 : 0) && s->aux.level[5] == (v >= 30 ? 0x1234 : 0) && !s->aux.level[6], "V%u: aux outputs", v);
+    // Old presets always brought the input and the volume. This one is wired as the device is.
+    CHECK(s->index.old_recall[2] == (PRESET_RECALL_INPUT | PRESET_RECALL_USER_VOLUME | (p ? PRESET_RECALL_MASTER_VOLUME : 0)),
+          "V%u: options of old presets", v);
     if (p) {
-        CHECK(!memcmp(&w, &g_old_slot.wiring, sizeof w) && !memcmp(s->limiter, g_old_slot.limiter, sizeof s->limiter) &&
+        CHECK(!memcmp(&w, &g_old_slot.wiring.record, sizeof w) && !memcmp(s->limiter, g_old_slot.limiter.outputs, sizeof s->limiter) &&
               !memcmp(&ac3, &g_old_slot.ac3, sizeof ac3), "V%u: wiring, limiter and decoding of the preset", v);
     } else {
         CHECK(w.i2s_bck_pin == (v >= 4 ? 21 : PICO_I2S_BCK_PIN) && w.output_types[1] == (v >= 4 ? OUTPUT_TYPE_I2S : 0) &&

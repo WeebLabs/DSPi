@@ -39,6 +39,13 @@ typedef struct __attribute__((packed)) {
     uint8_t  last_active_slot;       // the last one a person chose
     uint8_t  previous_slot;          // slot + 1, 0 = none
     uint16_t slot_occupied;          // bit per slot
+    uint8_t  area[PRESET_SLOTS];     // flash area of each occupied slot (preset_store.h)
+    uint8_t  old_recall[PRESET_SLOTS];   // options of a preset not saved since the upgrade
+    uint8_t  undo_kind;              // PRESET_UNDO_*
+    uint8_t  undo_slot;
+    uint8_t  undo_area;              // PRESET_NO_AREA: the slot was empty
+    char     undo_name[PRESET_NAME_LEN];
+    uint32_t undo_sequence;          // of the preset in undo_area
 } PresetIndex;
 
 typedef struct __attribute__((packed)) {
@@ -86,7 +93,8 @@ extern DeviceSettings device_settings;
 
 // Boot, with the flash stage held: opens the log, upgrades an old device, loads device_settings.
 // A non-zero `undo_sequence` first takes back every device setting stored from that commit on.
-void settings_init(uint32_t undo_sequence);
+// False when the log held no preset list: it is the defaults, or an old device's.
+bool settings_init(uint32_t undo_sequence);
 
 // The stored value, or the defaults. `out` has the record's full size.
 void settings_get(uint8_t tag, void *out);
@@ -96,10 +104,12 @@ const void *settings_view(uint8_t tag);
 // False while an upgrade could not be stored: the old directory still holds the settings, so
 // nothing may be saved or erased until a later boot has read it.
 bool settings_writable(void);
+// Erases every device setting but the preset list. Flash stage held, muted, before a restart.
+void settings_erase(void);
 
 // Stores the records in `mask` as one write. Needs the flash stage and the mute bracket.
-// Unchanged records cost nothing. PRESET_OK or an error. save_policy.c is the only caller: it
-// decides when, and keeps what a failed write left over.
+// Unchanged records cost nothing. PRESET_OK or an error. While the device runs, only
+// save_policy.c calls it: it decides when, and keeps what a failed write left over.
 uint8_t settings_save(uint32_t mask);
 // The records in `mask` a save would change. Packs into the flash stage.
 uint32_t settings_changed(uint32_t mask);

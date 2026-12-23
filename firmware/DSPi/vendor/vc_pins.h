@@ -199,7 +199,7 @@ uint8_t pin_start_check_clock(uint8_t clock_pin_mode, uint8_t clock_mode);
 // ---- Restore: bulk push, preset load, factory reset, boot ----
 
 #define PIN_VALIDATE_BOOT        0x01u   // control interfaces and CS are not up yet
-#define PIN_VALIDATE_FIXED_PINS  0x02u   // IO pins are not part of this restore
+#define PIN_VALIDATE_BASE_FIRST  0x02u   // replace a pin from `base` before the factory set
 
 typedef struct {
     uint16_t substituted;      // bit n: pin function n was replaced or forced off
@@ -216,9 +216,9 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
 // restart flags; the output clock mode, rates and multipliers are the caller's.
 void pin_config_install(const PinConfig *cfg);
 
-// Validate against the live base (or the factory set with PIN_VALIDATE_BOOT), install,
-// drop a pending input switch as the result says, and note it.
-void pin_restore_apply(PinConfig *cfg, uint8_t flags, PinValidateResult *res);
+// Validate against `fallback`, install, drop a pending input switch as the result says, and note
+// it. NULL falls back to the live config, or the factory set with PIN_VALIDATE_BOOT.
+void pin_restore_apply(PinConfig *cfg, const PinConfig *fallback, uint8_t flags, PinValidateResult *res);
 
 // The substitution mask of the last restore, for SYS.PIN_STATE.
 void     pin_restore_note(const PinValidateResult *res);

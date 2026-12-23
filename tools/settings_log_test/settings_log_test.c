@@ -203,12 +203,46 @@ static void carries_unknown(void) {
     CHECK(p && len == 1000 && ver == 9 && !memcmp(p, big, 1000), "an unknown tag survives clean-up");
 }
 
+// The bank in use when both are whole, else -1. A header is its magic, then its generation.
+static int newer_of_two(void) {
+    uint32_t a[2], b[2];
+    memcpy(a, g_flash + SETTINGS_LOG_OFFSET, sizeof a);
+    memcpy(b, g_flash + SETTINGS_LOG_OFFSET + SETTINGS_LOG_BANK_BYTES, sizeof b);
+    return a[0] != b[0] ? -1 : (int32_t)(b[1] - a[1]) > 0;
+}
+
+// Right after a switch both banks are whole. A cut in the erase must not bring back the older one.
+static void erase_cuts(void) {
+    static uint8_t image[2 * SETTINGS_LOG_BANK_BYTES];
+    for (int bank = 0; bank < 2; bank++) {
+        Model now = {0};
+        LogRecord l[3];
+        fresh(0xFF);
+        do {
+            unsigned n = change(&now, l, 3);
+            settings_log_write(l, n, g_page);
+        } while (newer_of_two() != bank);
+        memcpy(image, g_flash + SETTINGS_LOG_OFFSET, sizeof image);
+        for (long cut = 0; cut < 2 * SETTINGS_LOG_BANK_BYTES / FLASH_LAYOUT_SECTOR; cut++) {
+            memcpy(g_flash + SETTINGS_LOG_OFFSET, image, sizeof image);
+            settings_log_mount();
+            g_cut = cut;
+            g_cut_bytes = 0;
+            if (!setjmp(g_power)) settings_log_erase();
+            sim_reboot();
+            settings_log_mount();
+            CHECK(!settings_log_exists() || matches(&now), "bank %d, cut %ld: older settings", bank, cut);
+        }
+    }
+}
+
 int main(void) {
     CHECK(crc32_update(0, "123456789", 9) == 0xCBF43926u, "CRC-32 check value");
     CHECK(SETTINGS_LOG_OFFSET == (PICO_RP2350 ? 3964928 : 1912832), "log offset %d", SETTINGS_LOG_OFFSET);
     basics();
     carries_unknown();
     endurance();
+    erase_cuts();
     power_cuts(0, 3, 0xFF);      // the first save, as in an upgrade
     power_cuts(0, 1, 0x5A);      // the same over garbage
     power_cuts(5, 6, 0xFF);

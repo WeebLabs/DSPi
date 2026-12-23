@@ -11,7 +11,7 @@ from ..framework import Skip, test
 from ..actions import live_param_actions
 from ..helpers import require_paged
 from .crosscut import (ADDR_KINDS, NEVER_VALID, addr_ranges, addr_valid, assert_refused, command_info,
-                       load_commands, noun_count, reply_len)
+                       load_commands, reply_len)
 
 UNSAFE_FLAGS = {"DEFERRED", "FLASH", "RESTART", "BULK", "USB_ONLY"}
 # Valid-length SETs to these carry random bytes: any value is clamped or refused (commands.md 10.5,
@@ -110,7 +110,7 @@ def stress_get_fuzz(dev, profile, chk):
     """Every non-bulk GET with random wValue and wLength: data no longer than asked, or the predicted refusal."""
     require_paged(dev)
     _doc, cmds = load_commands()
-    ranges = addr_ranges(profile, noun_count(dev))
+    ranges = addr_ranges(dev, profile)
     pc = dev.paged_commands()
     reads = [(n, c) for n, c in cmds.items() if c["get"] and "BULK" not in c["flags"]
              and c["cmd"] in pc.get(c["page"], ((), ()))[0]]
@@ -148,7 +148,7 @@ def stress_get_fuzz(dev, profile, chk):
 def stress_payload_fuzz(dev, profile, chk):
     """Rule-chosen SETs with random address, length and content: each gets the predicted result, never a crash."""
     require_paged(dev)
-    ranges = addr_ranges(profile, noun_count(dev))
+    ranges = addr_ranges(dev, profile)
     safe = _safe_cmds(dev, ranges)
     if not safe:
         raise Skip("no command passes the stress rule")

@@ -8,6 +8,7 @@
 #include "config.h"
 #include "usb_audio.h"
 #include "bulk_params.h"
+#include "preset_store.h"
 #include "transient_region.h"
 #include "rta.h"
 #include "hardware/sync.h"
@@ -91,8 +92,11 @@ static void bulk_drop(uint8_t owner) {
     restore_interrupts(save);
 }
 
-// Every external caller streams STORE.ALL_PARAMS, which reaches the analyser tail.
-bool vendor_bulk_try_acquire(CtrlSource src) { return bulk_take(bulk_owner_for(src), true); }
+// Every external caller streams STORE.ALL_PARAMS, which reaches the analyser tail. A preset save
+// that waits for the region goes first: a stream of requests could hold it off for ever.
+bool vendor_bulk_try_acquire(CtrlSource src) {
+    return !preset_request_writes() && bulk_take(bulk_owner_for(src), true);
+}
 void vendor_bulk_release(CtrlSource src) { bulk_drop(bulk_owner_for(src)); }
 
 bool transient_region_flash_acquire(void) {
@@ -156,7 +160,7 @@ bool ctrl_is_bulk_get(uint16_t wIndex, uint8_t bRequest) {
 
 // USB holds the lock from SETUP to the status ACK (vc_usb.c); the SETUP-stage
 // cleanup in tud_vendor_control_xfer_cb drops it if the host abandons a transfer.
-bool vc_bulk_usb_acquire(bool evicts) { return bulk_take(BULK_OWNER_USB, evicts); }
+bool vc_bulk_usb_acquire(bool evicts) { return !preset_request_writes() && bulk_take(BULK_OWNER_USB, evicts); }
 void vc_bulk_usb_release(void) { vendor_bulk_release(CTRL_SOURCE_USB); }
 
 // A chunk session reaches the analyser tail; an earlier USB hold may not have.
@@ -424,21 +428,9 @@ VcResult vc_bulk_chunk_set(VcCtx *c) {
     return VC_OK;
 }
 
-// The header checks bulk_params_apply() makes, so a mismatch fails the request.
+// The checks bulk_params_apply() makes, so a mismatch fails the request.
 VcResult vc_bulk_params_check(const uint8_t *buf) {
-    const WireBulkParams *p = (const WireBulkParams *)buf;
-#if PICO_RP2350
-    if (p->header.platform_id != WIRE_PLATFORM_RP2350) return VC_ERR_VALUE;
-#else
-    if (p->header.platform_id != WIRE_PLATFORM_RP2040) return VC_ERR_VALUE;
-#endif
-    if (p->header.num_channels != NUM_CHANNELS ||
-        p->header.num_input_channels != NUM_INPUT_CHANNELS ||
-        p->header.num_output_channels != NUM_OUTPUT_CHANNELS ||
-        p->header.format_version != WIRE_FORMAT_VERSION ||
-        p->header.payload_length != sizeof(WireBulkParams))
-        return VC_ERR_VALUE;
-    return VC_OK;
+    return bulk_params_check((const WireHeader *)buf) ? VC_ERR_VALUE : VC_OK;
 }
 
 // ---- USB stage hooks for VC_F_BULK commands (vc_usb.c) ----

@@ -80,7 +80,7 @@ static VcResult output_type_set(VcCtx *c) {
         __dmb();
         output_type_change_mask |= (uint8_t)(1u << slot);
     }
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, i2s_config.output_types) + slot),
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_types) + slot),
                        1, &new_type);
     return VC_OK;
 }
@@ -120,10 +120,10 @@ static VcResult output_pin_set(VcCtx *c) {
         if (status != PIN_CONFIG_SUCCESS) return vc_from_pin_status(status);
         slot_pins_commit(out_idx, new_pin, new_r);
     }
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins) + out_idx),
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pins) + out_idx),
                        1, &output_pins[out_idx]);
     if (output_pins_r[out_idx] != old_r)
-        notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins_r) + out_idx),
+        notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pins_r) + out_idx),
                            1, &output_pins_r[out_idx]);
     return VC_OK;
 }
@@ -149,7 +149,7 @@ static VcResult output_pin_r_set(VcCtx *c) {
         }
         slot_pins_commit(slot, output_pins[slot], new_r);
     }
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins_r) + slot),
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pins_r) + slot),
                        1, &output_pins_r[slot]);
     return VC_OK;
 }
@@ -175,7 +175,7 @@ static VcResult output_pwm_level_set(VcCtx *c) {
     if (level > OUTPUT_PWM_LEVEL_HIGH) return VC_ERR_VALUE;
     uint8_t cur = slot_level_eventual(slot);
     if (level == cur) {
-        notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pwm_levels) + slot), 1, &level);
+        notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pwm_levels) + slot), 1, &level);
         return VC_OK;
     }
     uint32_t f = save_and_disable_interrupts();
@@ -183,7 +183,7 @@ static VcResult output_pwm_level_set(VcCtx *c) {
     __dmb();
     pwm_level_change_mask |= (uint8_t)(1u << slot);
     restore_interrupts(f);
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pwm_levels) + slot), 1, &level);
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pwm_levels) + slot), 1, &level);
     return VC_OK;
 }
 
@@ -276,7 +276,7 @@ static VcResult output_adat_tx_enable_set(VcCtx *c) {
         adat_output_set_config(false, adat_output_pin());
     }
     uint8_t v = adat_output_config_enabled() ? 1 : 0;
-    notify_param_write(offsetof(WireBulkParams, adat_config.enabled), 1, &v);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.adat_enabled), 1, &v);
     return VC_OK;
 }
 
@@ -294,7 +294,7 @@ static VcResult output_adat_tx_pin_set(VcCtx *c) {
     if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
     if (pin != adat_output_pin()) adat_output_set_config(adat_output_config_enabled(), pin);
     uint8_t p = adat_output_pin();
-    notify_param_write(offsetof(WireBulkParams, adat_config.pin), 1, &p);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.adat_pin), 1, &p);
     return VC_OK;
 }
 

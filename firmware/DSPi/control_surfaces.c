@@ -42,7 +42,7 @@
 #include "control_surfaces_display.h"
 #include "config.h"
 #include "vc_pins.h"
-#include "flash_storage.h"
+#include "preset_store.h"
 #include "settings_records.h"
 #include "audio_input.h"
 #include "notify.h"
@@ -2232,7 +2232,7 @@ static void cs_macro_advance(uint8_t step) {
 // A whole-state replace queued behind the fade (preset load, factory reset,
 // bulk params) would overwrite anything a step dispatches before it lands.
 bool cs_state_replace_pending(void) {
-    return preset_load_pending || sound_reset_pending || bulk_params_pending;
+    return preset_request_replaces_state() || bulk_params_pending;
 }
 
 static void cs_tick_macro(void) {
@@ -2244,7 +2244,7 @@ static void cs_tick_macro(void) {
         // step's delay starts, so the delay counts from a landed preset load.
         if (s_macro_op.pending || s_macro_mop.pend_mask) return;
         // A queued save snapshots live state when it lands; later steps wait.
-        if (cs_state_replace_pending() || preset_save_pending) return;
+        if (cs_state_replace_pending() || preset_request_writes()) return;
         cs_macro_advance((uint8_t)(s_macro_step + 1));
         return;
     }

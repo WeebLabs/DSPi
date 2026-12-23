@@ -371,33 +371,29 @@ void upmix_notify_config(uint8_t p) {
     if (p >= UPMIX_NUM_PROFILES) return;
     UpmixConfigPacket k;
     upmix_config_to_packet(p, &k);
-    // Profile 0's first 44 bytes sit at the V25 upmix section, the rest of both
-    // profiles in upmix2 (bulk_params.h); packet offsets map onto both.
-    const size_t base = p ? offsetof(WireBulkParams, upmix2.p1) : offsetof(WireBulkParams, upmix);
-    const size_t ext = (p ? offsetof(WireBulkParams, upmix2.p1_ext) : offsetof(WireBulkParams, upmix2.p0_ext))
-                       - UPMIX_PACKET_V1_SIZE;
-    #define UM_NOTIFY(at, f) notify_param_write((uint16_t)((at) + offsetof(UpmixConfigPacket, f)), \
+    const size_t base = offsetof(WireBulkParams, upmix) + p * sizeof(WireUpmixProfile);
+    #define UM_NOTIFY(f) notify_param_write((uint16_t)(base + offsetof(UpmixConfigPacket, f)), \
                                                 sizeof(k.f), (const void *)&k.f)
-    UM_NOTIFY(base, enabled);
-    UM_NOTIFY(base, center_mode);
-    UM_NOTIFY(base, surround_mode);
-    UM_NOTIFY(base, presence_q1);
-    UM_NOTIFY(base, strength_pct);
-    UM_NOTIFY(base, center_width_pct);
-    UM_NOTIFY(base, corr_threshold_pct);
-    UM_NOTIFY(base, attack_ms);
-    UM_NOTIFY(base, release_ms);
-    UM_NOTIFY(base, detector_hpf_hz);
-    UM_NOTIFY(base, surround_delay_ms);
-    UM_NOTIFY(base, surround_hpf_hz);
-    UM_NOTIFY(base, surround_lpf_hz);
-    UM_NOTIFY(base, decorr_pct);
-    UM_NOTIFY(ext, src_a);
-    UM_NOTIFY(ext, src_b);
-    UM_NOTIFY(ext, active_counts);
-    UM_NOTIFY(ext, back_offset_ms);
+    UM_NOTIFY(enabled);
+    UM_NOTIFY(center_mode);
+    UM_NOTIFY(surround_mode);
+    UM_NOTIFY(presence_q1);
+    UM_NOTIFY(strength_pct);
+    UM_NOTIFY(center_width_pct);
+    UM_NOTIFY(corr_threshold_pct);
+    UM_NOTIFY(attack_ms);
+    UM_NOTIFY(release_ms);
+    UM_NOTIFY(detector_hpf_hz);
+    UM_NOTIFY(surround_delay_ms);
+    UM_NOTIFY(surround_hpf_hz);
+    UM_NOTIFY(surround_lpf_hz);
+    UM_NOTIFY(decorr_pct);
+    UM_NOTIFY(src_a);
+    UM_NOTIFY(src_b);
+    UM_NOTIFY(active_counts);
+    UM_NOTIFY(back_offset_ms);
     for (int g = 0; g < UPMIX_NUM_GEN; g++)
-        UM_NOTIFY(ext, routes[g]);
+        UM_NOTIFY(routes[g]);
     #undef UM_NOTIFY
 }
 

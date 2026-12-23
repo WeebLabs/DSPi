@@ -43,7 +43,7 @@
 - **"I need to change feature X."** Jump to [Section 5](#5-where-do-i-find-quick-index) ("Where do I find...?"), find the feature, follow the file/line, then read that subsystem in [Section 6](#6-subsystem-reference).
 - **"I'm adding a new vendor command."** Read [6.9 Control Surface](#69-control-surface) and the [Vendor Command Reference](#8-vendor-command-reference-complete). Commands are `#define`d in `config.h` and handled in `vendor_commands.c`.
 - **"I'm touching the audio path."** Read [4.2](#42-the-dsp-pipeline-passes), [6.3](#63-dsp-pipeline-core), and **especially** [Section 9](#9-concurrency--timing-rules) (slot alignment is inviolable; never change coefficients while Core 1 is mid-block).
-- **"I'm adding a persisted setting."** Read [6.10 Persistence](#610-persistence): you will touch `PresetSlot` (flash version bump) **and** `WireBulkParams` (wire version bump) **and** `bulk_params_collect/apply`.
+- **"I'm adding a persisted setting."** Read [6.10 Persistence](#610-persistence). A setting that is part of the sound goes into `WireBulkParams` and `sound_records.c`. A setting that belongs to the device goes into `settings_records.c`.
 
 **Golden rules before you commit anything in the audio path:**
 - Inter-output sample alignment is sacred. Never let the four SPDIF instances, I2S slots, and PDM drift relative to each other.
@@ -78,13 +78,19 @@ firmware/
 │   ├── lg_sound_sync.c/.h        LG TV volume/mute via SPDIF channel status
 │   ├── dac_hw_mute.c/.h          Hardware DAC mute GPIO (glitch-free resets)
 │   ├── notify.c/.h               Device->host change notifications (EP 0x83)
-│   ├── flash_storage.c/.h        Ten presets, factory defaults
+│   ├── preset_store.c/.h         Ten presets in eleven flash areas, undo, request queue, boot load
+│   ├── sound_records.c/.h        What a preset holds: one table row per group of settings
+│   ├── flash_records.c/.h        Record format shared by presets and the settings log
+│   ├── preset_import.c/.h        Reads presets of older firmware
 │   ├── settings_records.c/.h     Device-wide settings, one table row each
 │   ├── settings_log.c/.h         Append-only record store in flash
 │   ├── save_policy.c/.h          When changed settings are written
 │   ├── settings_import.c/.h      One-time upgrade from the old directory sector
-│   ├── wiring_record.c/.h        Physical wiring as one record
+│   ├── wiring_record.c/.h        Physical wiring as one record: the device's, or a preset's own
 │   ├── flash_write.c/.h          The one run-time flash write path
+│   ├── flash_layout.h            Every fixed flash region
+│   ├── restart.c/.h              Reboots on purpose, and STORE.ERASE
+│   ├── matrix_gain.h             dB to linear for matrix and output gains
 │   ├── bulk_params.c/.h          Whole-DSP-state wire format (GET/SET all params)
 │   ├── flash_clkdiv.c/.h         RP2350 QMI flash clock-divider management
 │   └── config.h                  Channel enums, platform counts, structs, REQ_* IDs
@@ -94,7 +100,7 @@ firmware/
     └── pico_spdif_rx/            SPDIF receiver (PIO BMC decode, Fs detect, C bits)
 ```
 
-**Biggest files (where the complexity lives):** `main.c` (~2155 lines), `vendor_commands.c` (~2047), `flash_storage.c` (~1941), `usb_audio.c` (~1640), `audio_pipeline.c` (~1066).
+**Biggest files (where the complexity lives):** `main.c` (~2155 lines), `vendor_commands.c` (~2047), `usb_audio.c` (~1640), `audio_pipeline.c` (~1066).
 
 Feature specs live in `Documentation/Features/*.md`; the living architecture doc is `Documentation/current_architecture.md`.
 
@@ -254,9 +260,12 @@ The rookie's lookup table. Find your topic, jump to the code.
 | I'm looking for... | Start here |
 |---|---|
 | Any host command (REQ_*) | dispatch `tud_vendor_control_xfer_cb()` `vendor_commands.c:1954`; see [Section 8](#8-vendor-command-reference-complete) |
-| Preset save / load | `preset_save()` `flash_storage.c:1301`, `preset_load()` `:1330` |
-| Factory defaults | `apply_factory_defaults()` — `flash_storage.c:1821` |
-| Whole-state GET/SET | `bulk_params_collect()` `bulk_params.c:81`, `bulk_params_apply()` `:256` |
+| Preset save / load / delete / undo | `preset_save()` `preset_store.c:253`, `preset_load()` `:331`, `preset_delete()` `:113`, `preset_undo()` `:132` |
+| Preset request queue | `preset_request()` `preset_store.c:433`, run by `preset_service()` `main.c:2950` |
+| What a preset holds | `k_sound_records[]` `sound_records.c:402` |
+| A preset's own wiring | `wiring_use_device()` `wiring_record.c:301`, `wiring_use_own()` `:307` |
+| Factory defaults | `sound_defaults()` `sound_records.c:437`, `sound_reset()` `preset_store.c:361` |
+| Whole-state GET/SET | `bulk_params_collect()` `bulk_params.c:51`, `bulk_params_apply()` `:121` |
 | Device->host notifications | `notify.c` (`notify_param_write():204`) |
 | USB descriptors | `usb_descriptors.c` |
 
@@ -275,7 +284,7 @@ flowchart TD
     A["main() :1231\nLED, set clock"] --> B["core0_init() :1023"]
     B --> C["Clock 307.2 MHz + RP2350 flash clkdiv"]
     C --> D["usb_sound_card_init()\n(SPDIF/I2S instances, tud_init)"]
-    D --> E["preset_boot_load()\n(load slot or factory defaults)"]
+    D --> E["preset_boot_load()\n(device settings, wiring, then the sound of the startup preset)"]
     E --> F["dac_hw_mute_init()"]
     F --> G["Recalc all DSP filters @ 48k + delays"]
     G --> H["Apply output types (process_type_switches)"]
@@ -491,25 +500,33 @@ Heavy or flash-touching commands set a `*_pending` flag and return immediately; 
 
 Two serialization systems, both of which you must touch when adding a persisted setting.
 
-**Device-wide settings** (`settings_records.c`, `settings_log.c`) and **ten presets** (`flash_storage.c`). `flash_layout.h` holds the flash map, `flash_write.c` is the only run-time write path, and `settings_import.c` upgrades older devices once. See "Settings Storage" in `current_architecture.md`.
+**Device-wide settings** (`settings_records.c`, `settings_log.c`) and **ten presets** (`preset_store.c`, `sound_records.c`). Both store tagged records in the format of `flash_records.c`. `flash_layout.h` holds the flash map, `flash_write.c` is the only run-time write path, and `settings_import.c` with `preset_import.c` reads what older firmware stored. See "Settings Storage" and "Presets" in `current_architecture.md`.
 
 | Function | Location | What it does |
 |---|---|---|
-| `preset_save` | `flash_storage.c:1301` | Snapshot live state -> slot (`collect_live_state():872`) |
-| `preset_load` | `flash_storage.c:1330` | Validate + apply slot (`apply_slot_to_live():1041`), or factory defaults if empty |
-| `preset_delete` | `flash_storage.c:1404` | Erase slot |
-| `preset_boot_load` | `flash_storage.c:1723` | Boot: open the settings store, apply preset/defaults |
-| `sound_reset` | `flash_storage.c:1992` | Reset the live sound. The input, the volumes and every device setting stay |
-| `apply_factory_defaults` | `flash_storage.c:1821` | Flat EQ, 0 dB preamp, stereo matrix, etc. |
-| `validate_slot` | `flash_storage.c:1284` | Magic + index + version-aware CRC |
+| `preset_save` | `preset_store.c:253` | Write the live sound to a free area, verify it, then point the slot at it |
+| `preset_load` | `preset_store.c:331` | Defaults plus the stored records, then the options (input, volumes, wiring). An empty slot gives the defaults |
+| `preset_delete` | `preset_store.c:113` | Empty the slot in the list. Nothing is erased |
+| `preset_undo` | `preset_store.c:132` | Point the slot back at what the last save or delete replaced |
+| `preset_request` | `preset_store.c:433` | Queue one of these for the main loop |
+| `preset_boot_load` | `preset_store.c:506` | Boot: open the settings store, apply the device settings and wiring, then the sound of the startup preset |
+| `rebuild_list` | `preset_store.c:166` | Make the preset list from the areas when it is missing |
+| `sound_reset` | `preset_store.c:361` | Reset the live sound. The input, the volumes and every device setting stay |
+| `sound_pack` / `sound_defaults` / `sound_apply` | `sound_records.c:435` | Live sound to wire form, defaults in wire form, wire form to live |
+| `sound_state_replaced` | `sound_records.c:444` | After the whole sound changed: filters, delays, delay lines, Core 1 mode |
 
-Master volume, the wiring, the limiter and the other device settings belong to the device and never follow a preset. `save_policy.c/.h` decides when a changed record is written. See "Save Policy" in `current_architecture.md`.
+Master volume, the wiring, the limiter and the other device settings belong to the device. A preset recalls the input, the volumes or its own wiring only when its options say so. `save_policy.c/.h` decides when a changed device record is written. See "Save Policy" in `current_architecture.md`.
 
-**Bulk param wire format** (`bulk_params.c/.h`) — the entire DSP state in one USB transfer (`WireBulkParams`, currently `WIRE_FORMAT_VERSION` = 11). `bulk_params_collect()` (`:81`) serializes live state; `bulk_params_apply()` (`:256`) deserializes with version-gated backward compatibility (older/shorter payloads are accepted, newer sections skipped). Exposed as `REQ_GET_ALL_PARAMS` (0xA0) / `REQ_SET_ALL_PARAMS` (0xA1).
+**Bulk param wire format** (`bulk_params.c/.h`). The entire live state in one transfer (`WireBulkParams`, currently `WIRE_FORMAT_VERSION` = 41, 5692 bytes), the sound first and the device part last. `bulk_params_collect()` (`:51`) serializes the live state and `bulk_params_apply()` (`:121`) applies it. A SET must have the current version and size (`bulk_params_check()`, `:71`). Presets store the same sections. Exposed as `STORE.ALL_PARAMS` and `STORE.ALL_PARAMS_CHUNK`.
 
 > **Adding a device-wide setting:** add a field at the end of its record, or a new tag and row in `settings_records.c`.
 >
-> **Adding a preset field checklist:** bump `SLOT_DATA_VERSION` and extend `PresetSlot` (+ CRC range) in `flash_storage.c`; bump `WIRE_FORMAT_VERSION` and add a `Wire*` section in `bulk_params.h`; update `collect_live_state`, `apply_slot_to_live`, `bulk_params_collect`, `bulk_params_apply`; add GET/SET vendor commands; update the notify shadow if it should emit change events.
+> **Adding a preset field checklist:**
+> 1. Add the field at the end of its section in `bulk_params.h`, raise `WIRE_FORMAT_VERSION` and update the offset asserts in `bulk_params.c`.
+> 2. Handle it in the collect, defaults and apply functions of that section in `sound_records.c`. An older preset gives it the default by itself.
+> 3. For a new section, add a tag in `sound_records.h` and a row in `k_sound_records[]`. Never reuse a tag number.
+> 4. Add the GET and SET command, and call `notify_param_write()` with the field's offset.
+> 5. Update `commands.md` section 19.
 
 ### 6.11 Pico Audio Libraries
 
@@ -564,8 +581,11 @@ All in `config.h` unless noted.
 | `OutputChannel` | `config.h:529` | Per-output enable/mute/gain/delay |
 | `Core1Mode` / `Core1EqWork` | `config.h:473` / `:495` | Dual-core dispatch |
 | `DacHwMuteConfig` | `dac_hw_mute.h:125` | DAC mute GPIO config (16 B wire-stable) |
-| `PresetSlot` / `k_rows[]` | `flash_storage.c` / `settings_records.c` | On-flash persistence |
-| `WireBulkParams` | `bulk_params.h:285` | Whole-state wire format |
+| `AreaHeader` | `preset_store.c` | Header of a preset area in flash |
+| `SoundRecord` / `k_sound_records[]` | `sound_records.h` / `sound_records.c:402` | The records of a preset |
+| `k_rows[]` | `settings_records.c` | The records of the device settings |
+| `WiringRecord` | `wiring_record.h` | Pins, output types, clocks and input switches |
+| `WireBulkParams` | `bulk_params.h` | Whole-state wire format |
 
 ---
 
@@ -719,7 +739,7 @@ Helper validators: `is_valid_gpio_pin()` `:178`, `is_pin_in_use()` `:188`, `vend
 
 These are the patterns that keep the firmware correct in real time. Violating them is how you get clicks, dropouts, or — worst — inter-slot drift.
 
-**1. The deferred-flag pattern.** USB ISR / vendor handlers must not do slow or heap work. They set a `*_pending` flag (e.g. `rate_change_pending`, `preset_load_pending`, `output_type_change_mask`) and the **main loop** does the work, usually behind `pipeline_reset_ready()`:
+**1. The deferred-flag pattern.** USB ISR / vendor handlers must not do slow or heap work. They set a `*_pending` flag (e.g. `rate_change_pending`, `bulk_params_pending`, `output_type_change_mask`) and the **main loop** does the work, usually behind `pipeline_reset_ready()`:
 
 ```c
 if (rate_change_pending && pipeline_reset_ready()) {

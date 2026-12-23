@@ -161,6 +161,7 @@ extern uint8_t pending_input_source_by;            // ParamSource of the request
 // while the input SM is the clock master
 extern volatile bool i2s_rx_pin_change_pending;
 extern volatile bool i2s_input_restart_pending;
+extern volatile bool spdif_rx_pin_change_pending;   // the active S/PDIF input moved to another pin
 
 // I2S clock mode: who owns BCK/LRCLK while I2S is the input source.
 // MASTER (default) = the device generates BCK/LRCLK and is the rate
@@ -353,17 +354,8 @@ bool input_source_request(uint8_t src, uint8_t by);
 // The same with no selectable check (main.c consumes an unselectable target as a no-op).
 // The active source cancels a pending switch rather than queueing.
 void input_source_queue(uint8_t src, uint8_t by);
-
-// Input block switches as one mask, the wire and flash encoding.
-#define INPUT_ENABLE_SPDIF  0x01u
-#define INPUT_ENABLE_I2S    0x02u
-#define INPUT_ENABLE_ADAT   0x04u
-#define INPUT_ENABLE_MASK   0x07u
-static inline uint8_t input_enable_mask(void) {
-    return (uint8_t)((spdif_rx_enabled ? INPUT_ENABLE_SPDIF : 0) |
-                     (i2s_input_enabled ? INPUT_ENABLE_I2S : 0) |
-                     (adat_input_enabled ? INPUT_ENABLE_ADAT : 0));
-}
+// After the wiring changed: asks for src, or for USB when neither it nor the active one is left.
+void input_source_settle(uint8_t src, uint8_t by);
 
 // GPIO the RX library should run on for the currently-active SPDIF source
 static inline uint8_t spdif_rx_active_pin(void) {

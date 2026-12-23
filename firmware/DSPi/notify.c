@@ -239,6 +239,8 @@ void notify_begin_bulk(ParamSource src) {
     restore_interrupts(flags);
 }
 
+WireBulkParams *notify_image(void) { return &param_shadow; }
+
 void notify_end_bulk(void) {
     uint32_t flags = save_and_disable_interrupts();
     if (notify_bulk_depth > 0) notify_bulk_depth--;

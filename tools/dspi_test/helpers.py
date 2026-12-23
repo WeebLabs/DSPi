@@ -235,7 +235,8 @@ def set_and_wait(dev, cmd, data, addr=0, *, want=None, timeout_s=2.0):
 SAVE_STATE_FMT = "<HBBII4x"
 SAVE_SOUND_CHANGED, SAVE_DEVICE_PENDING, SAVE_VALUE_PENDING = 0x0001, 0x0002, 0x0004
 SAVE_WAITS_SILENCE, SAVE_HOLD, SAVE_WRITE_FAILED = 0x0008, 0x0010, 0x0020
-SAVE_TEMPORARY = 0x0100
+SAVE_LIST_REBUILT, SAVE_TEMPORARY, SAVE_PRESET_WIRING = 0x0080, 0x0100, 0x0400
+RECALL_INPUT, RECALL_USER_VOLUME, RECALL_MASTER_VOLUME, RECALL_WIRING = 1, 2, 4, 8     # STORE.PRESET_RECALL bits
 HOLD_END, HOLD_BEGIN, HOLD_DISCARD = 0, 1, 2        # STORE.SAVE_HOLD values
 HOLD_LIMIT_S = 10.0                     # a hold not repeated for this long discards by itself
 REC_BOARD_NAME, REC_MASTER_VOLUME = 4, 6              # bit numbers of SaveState.pending
@@ -326,7 +327,6 @@ def write_route(dev, inp, out, enabled, gain_db=0.0, phase_invert=0):
 # --- Input blocks -----------------------------------------------------------------------------
 # Model and rules: Documentation/Features/input_enable_plan.md sections 2 and 4.
 
-INPUT_CONFIG_OFF = wire.off("input_config")
 SPDIF_RX_INPUTS = 4
 
 
@@ -348,13 +348,11 @@ def input_blocks(dev) -> dict:
                 i2s=dev.pget_u8("INPUT.I2S_RX_ENABLE"), adat=adat)
 
 
-def blob_input_blocks(blob) -> dict | None:
-    """input_blocks() as a bulk blob carries it (WireInputConfig V34); None when input_enable_p1 is absent."""
-    count, en_p1 = blob[INPUT_CONFIG_OFF + 11], blob[INPUT_CONFIG_OFF + 14]
-    if en_p1 == 0:
-        return None
-    en = en_p1 - 1
-    return dict(spdif=en & 1, count=count, i2s=(en >> 1) & 1, adat=(en >> 2) & 1)
+def blob_input_blocks(blob) -> dict:
+    """input_blocks() as a bulk blob's wiring section carries it."""
+    b = blob[wire.WIRING["input_blocks"]]
+    return dict(spdif=int(bool(b & wire.BLOCK_SPDIF)), count=(b & 3) + 1, i2s=int(bool(b & wire.BLOCK_I2S)),
+                adat=blob[wire.WIRING["adat_input_enabled"]])
 
 
 def restore_input_blocks(dev, saved):

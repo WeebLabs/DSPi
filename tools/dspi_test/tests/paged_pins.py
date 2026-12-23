@@ -8,8 +8,9 @@ only probed with pins it must refuse.
 import struct
 import time
 
+from .. import wire
 from ..framework import Skip, test
-from ..helpers import (INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, PIN_FN_RADIO, TYPE_I2S, TYPE_PWM, expect_stall,
+from ..helpers import (PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, PIN_FN_RADIO, TYPE_I2S, TYPE_PWM, expect_stall,
                        has_command, input_blocks, pin_claims, push_bulk, reached, read_bulk, require_paged,
                        restore_input_blocks, settle, spdif_rx_config, try_set)
 
@@ -494,8 +495,8 @@ def _pushed(dev, profile, chk, edit, check):
     finally:
         push_bulk(dev, blob0)
         chk.eq(input_blocks(dev), saved, "input blocks restored by the original blob")
-        chk.eq(read_bulk(dev, profile)[INPUT_CONFIG_OFF:INPUT_CONFIG_OFF + 16],
-               blob0[INPUT_CONFIG_OFF:INPUT_CONFIG_OFF + 16], "input config section restored")
+        chk.eq(read_bulk(dev, profile)[slice(*wire.span("wiring"))],
+               blob0[slice(*wire.span("wiring"))], "wiring section restored")
 
 
 @test("paged_pins", mutating=True)
@@ -507,9 +508,8 @@ def bulk_push_cuts_spdif_count_on_clash(dev, profile, chk):
     held = dev.pget_u8("OUTPUT.PIN", 0)
 
     def edit(b):
-        b[INPUT_CONFIG_OFF + 10] = held                                  # spdif_rx_pin_ext[2], input 4
-        b[INPUT_CONFIG_OFF + 11] = 4                                     # spdif_rx_count
-        b[INPUT_CONFIG_OFF + 14] = ((b[INPUT_CONFIG_OFF + 14] - 1) & 7 | 1) + 1   # S/PDIF bit on
+        b[wire.WIRING["spdif_rx_pin4"]] = held
+        b[wire.WIRING["input_blocks"]] |= wire.BLOCK_SPDIF | 3           # on, with four inputs
 
     def check():
         cfg = spdif_rx_config(dev)
@@ -530,8 +530,8 @@ def bulk_push_switches_i2s_off_on_clash(dev, profile, chk):
     held = dev.pget_u8("OUTPUT.PIN", 0)
 
     def edit(b):
-        b[INPUT_CONFIG_OFF + 2] = held                                   # i2s_rx_pin, pair 0
-        b[INPUT_CONFIG_OFF + 14] = ((b[INPUT_CONFIG_OFF + 14] - 1) & 7 | 2) + 1   # I2S bit on
+        b[wire.WIRING["i2s_rx_pin"]] = held                              # pair 0
+        b[wire.WIRING["input_blocks"]] |= wire.BLOCK_I2S
 
     def check():
         chk.eq(dev.pget_u8("INPUT.I2S_RX_ENABLE"), 0, "I2S block switched off")

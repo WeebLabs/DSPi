@@ -8,9 +8,10 @@ switches and the S/PDIF count are restored after the source, since a block canno
 import struct
 import time
 
+from .. import wire
 from ..device import Timeout
 from ..framework import Skip, test
-from ..helpers import (INPUT_CONFIG_OFF, TYPE_I2S, TYPE_SPDIF, bool_roundtrip, expect_result, expect_stall,
+from ..helpers import (TYPE_I2S, TYPE_SPDIF, bool_roundtrip, expect_result, expect_stall,
                        free_gpio, gpio_owners, has_command, held_by_others, input_blocks, invalid_gpios, poll_type,
                        push_bulk, read_bulk, restore_input_blocks, set_type, settle, spdif_rx_config, spdif_source,
                        try_set, wait_for)
@@ -193,7 +194,7 @@ def bulk_push_keeps_live_spdif_block(dev, profile, chk):
         if not chk.eq(_switch_source(dev, INPUT_SPDIF), INPUT_SPDIF, "switched to S/PDIF input 1"):
             return
         b = bytearray(read_bulk(dev, profile))
-        b[INPUT_CONFIG_OFF + 14] = ((b[INPUT_CONFIG_OFF + 14] - 1) & 6) + 1     # input_enable_p1, S/PDIF bit off
+        b[wire.WIRING["input_blocks"]] &= ~wire.BLOCK_SPDIF
         push_bulk(dev, bytes(b))
         chk.eq(dev.pget_u8("INPUT.SPDIF_RX_ENABLE"), 1, "S/PDIF block kept on")
         chk.eq(_source(dev), INPUT_SPDIF, "source kept")

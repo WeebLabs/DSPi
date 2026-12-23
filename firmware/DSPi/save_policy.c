@@ -10,11 +10,13 @@
 #include "limiter.h"
 #include "notify.h"
 #include "output_latency.h"
+#include "preset_store.h"
 #include "settings_log.h"
 #include "settings_records.h"
 #include "transient_region.h"
 #include "usb_audio.h"
 #include "flash_write.h"
+#include "wiring_record.h"
 
 #include "hardware/watchdog.h"
 #include "pico/platform.h"
@@ -84,6 +86,11 @@ void save_policy_restarting(void) {
     s_watch.check = watch_sum();
 }
 
+void save_policy_list_rebuilt(void) {
+    s.sticky |= SAVE_F_LIST_REBUILT;
+    s.pending |= REC_BIT(REC_PRESET_INDEX) | REC_BIT(REC_PRESET_NAMES);
+}
+
 uint32_t save_policy_boot(void) {
     uint32_t undo = 0;
     if (watchdog_enable_caused_reboot() && s_watch.magic == WATCH_MAGIC && s_watch.check == watch_sum())
@@ -116,6 +123,7 @@ static bool stored_change(uint8_t tag, ChangeOrigin by) {
 }
 
 void save_policy_changed(uint8_t tag) {
+    if (tag == REC_WIRING && wiring_is_own()) tag = REC_SOUND;   // it is part of the preset then
     if (tag >= REC_NONE || !s.on) return;
     ChangeOrigin by = save_change_origin();
     if (by != CHANGE_AUTOMATIC) s.since_change_ms = 0;
@@ -134,6 +142,8 @@ void save_policy_applied(uint8_t tag) {
     save_policy_changed(tag);
 }
 
+void save_policy_failed(uint8_t status) { s.last_result = status; }
+
 void save_policy_sound_clean(void) { s.sticky &= (uint16_t)~(SAVE_F_SOUND_CHANGED | SAVE_F_SOUND_AUTOMATIC); }
 
 // ---------------------------------------------------------------------------
@@ -147,9 +157,7 @@ static uint32_t patient(void) {
 
 // A record packed now would miss a change that is accepted but not applied yet.
 static bool changes_queued(void) {
-    return output_type_change_mask || output_pin_change_mask || pwm_level_change_mask ||
-           i2s_clock_mode_change_pending || adat_clock_mode_change_pending || bulk_params_pending ||
-           preset_load_pending || sound_reset_pending || input_source_change_pending ||
+    return wiring_changes_queued() || bulk_params_pending || preset_request_replaces_state() ||
            output_latency_change_pending() || ctrl_set_uart_pending || ctrl_set_i2c_pending ||
            dac_hw_mute_set_pending ||
            cs_requests_queued() || control_surfaces_busy();
@@ -167,7 +175,8 @@ static uint16_t flags_now(void) {
         ((s.pending && !(s.pending & ~patient())) ? SAVE_F_WAITS_SILENCE : 0) |
         (s.hold || s.discard ? SAVE_F_HOLD : 0) |   // until a discard is done
         (s.last_result != PRESET_OK ? SAVE_F_WRITE_FAILED : 0) |
-        (temporary ? SAVE_F_TEMPORARY : 0));
+        (temporary ? SAVE_F_TEMPORARY : 0) |
+        (wiring_is_own() ? SAVE_F_PRESET_WIRING : 0));
 }
 
 static uint8_t seconds_left(void) {
@@ -241,7 +250,8 @@ uint8_t save_policy_write(uint32_t extra) {
     }
     // Cleaning up drops the older values, so never while one may still be needed, nor after.
     if (!s_watch.sequence[0]) (void)settings_log_service(flash_stage_bytes);
-    bool watch = settings_changed(mask & settings_of_kind(REC_KIND_CLASHES)) != 0;
+    bool watch = settings_changed(mask & settings_of_kind(REC_KIND_CLASHES)) ||
+                 ((extra & REC_BIT(REC_PRESET_INDEX)) && wiring_is_own());
     s.last_result = settings_save(mask);
     if (s.last_result != PRESET_OK) {
         s.pending |= mask;
@@ -260,6 +270,7 @@ uint8_t save_policy_write(uint32_t extra) {
 
 bool save_policy_save_now(void) {
     if (s.hold) return false;
+    if (!s.pending) s.last_result = PRESET_OK;   // a preset that failed has to be saved again itself
     s.force = true;
     return true;
 }

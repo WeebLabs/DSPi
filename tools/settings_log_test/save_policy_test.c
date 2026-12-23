@@ -308,6 +308,34 @@ static void test_rollback(void) {
     CHECK(!strcmp(device_settings.board_name, "X"), "a name cannot crash the device");
 }
 
+// Changes to wiring that belongs to the preset are changes to the preset.
+static void test_own_wiring(void) {
+    new_device();
+    run(3000);
+    WiringRecord device;
+    settings_get(REC_WIRING, &device);
+    wiring_use_device(&device, NULL, INPUT_SOURCE_USB, PIN_VALIDATE_BOOT);
+    WiringRecord own = device;
+    own.output_pins[1] = 27;
+    wiring_use_own(&own, NULL, INPUT_SOURCE_USB);
+    CHECK(output_pins[1] == 27 && (flags() & SAVE_F_PRESET_WIRING), "plays on its own wiring");
+    output_pins[0] = 26;
+    g_source = PARAM_SRC_HOST_SET;
+    save_policy_changed(REC_WIRING);
+    CHECK((flags() & SAVE_F_SOUND_CHANGED) && !(flags() & SAVE_F_DEVICE_PENDING), "a new pin waits for Save Preset");
+    CHECK(run(5000) < 0, "and is not stored for the device");
+    save_policy_sound_clean();
+    set_board("A");
+    CHECK(run(4000) >= 0, "the device's settings still are");
+    WiringRecord stored;
+    settings_get(REC_WIRING, &stored);
+    CHECK(!memcmp(&stored, &device, sizeof stored), "with the device's own wiring untouched");
+    wiring_device(&own);
+    wiring_use_device(&own, NULL, INPUT_SOURCE_USB, 0);
+    CHECK(output_pins[0] == device.output_pins[0] && output_pins[1] == device.output_pins[1] &&
+          !(flags() & SAVE_F_PRESET_WIRING), "which returns");
+}
+
 int main(void) {
     test_origins();
     test_temporary();
@@ -316,6 +344,7 @@ int main(void) {
     test_preset_save();
     test_hold();
     test_rollback();
+    test_own_wiring();
     printf("save_policy_test (RP%s): %d checks, %d failed: %s\n", PICO_RP2350 ? "2350" : "2040", g_checks, g_fail,
            g_fail ? "FAIL" : "PASS");
     return g_fail != 0;

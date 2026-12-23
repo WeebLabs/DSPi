@@ -163,14 +163,6 @@ extern volatile bool ctrl_set_i2c_pending;
 extern I2cCtrlConfig ctrl_set_i2c_val;
 extern volatile uint8_t ctrl_i2c_last_status;
 
-extern volatile bool preset_save_pending;
-extern volatile bool preset_load_pending;
-extern volatile bool sound_reset_pending;
-extern volatile uint8_t pending_preset_load_slot;
-extern uint8_t pending_preset_load_by;
-extern volatile uint8_t pending_preset_save_slot;
-extern volatile uint16_t preset_delete_mask;
-
 extern volatile uint8_t output_type_change_mask;
 
 // BCK of the clock pair the live I2S output slots run on, or 0xFF (main.c).

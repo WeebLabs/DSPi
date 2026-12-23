@@ -11,6 +11,7 @@
 #include "dsp_pipeline.h"
 #include "crossover.h"
 #include "bulk_params.h"
+#include "matrix_gain.h"
 #include "notify.h"
 
 // The Console slider floor; both sides' tops match their Control Surfaces nouns.
@@ -52,7 +53,7 @@ void links_set_gain(uint8_t ch, float db) {
         } else {
             uint8_t out = (uint8_t)(c - CH_OUT_1);
             matrix_mixer.outputs[out].gain_db = vals[c];
-            matrix_mixer.outputs[out].gain_linear = powf(10.0f, vals[c] / 20.0f);
+            matrix_mixer.outputs[out].gain_linear = matrix_db_to_linear(vals[c]);
             link_notify(link_out_off(out, offsetof(WireOutputChannel, gain_db)), sizeof(float), &vals[c], as_sent);
         }
     }

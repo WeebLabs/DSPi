@@ -46,11 +46,11 @@ static VcResult clock_bck_pin_set(VcCtx *c) {
     if (role == 1) {
         i2s_bck_pin_slave = new_pin;
         if (active_input_source == INPUT_SOURCE_I2S && split_slave) i2s_input_restart_pending = true;
-        notify_param_write(offsetof(WireBulkParams, i2s_config.bck_pin_slave), 1, &i2s_bck_pin_slave);
+        notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_bck_pin_slave), 1, &i2s_bck_pin_slave);
     } else {
         i2s_bck_pin = new_pin;
         if (active_input_source == INPUT_SOURCE_I2S && !split_slave) i2s_input_restart_pending = true;
-        notify_param_write(offsetof(WireBulkParams, i2s_config.bck_pin), 1, &i2s_bck_pin);
+        notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_bck_pin), 1, &i2s_bck_pin);
     }
     return VC_OK;
 }
@@ -81,8 +81,7 @@ static VcResult clock_pin_mode_set(VcCtx *c) {
 
     i2s_clock_pin_mode = new_mode;
     if (live_swap && active_input_source == INPUT_SOURCE_I2S) i2s_input_restart_pending = true;
-    uint8_t wire_mode_p1 = (uint8_t)(i2s_clock_pin_mode + 1);
-    notify_param_write(offsetof(WireBulkParams, i2s_config.clock_pin_mode_p1), 1, &wire_mode_p1);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_clock_pin_mode), 1, &i2s_clock_pin_mode);
     return VC_OK;
 }
 
@@ -137,7 +136,7 @@ static VcResult clock_mck_enable_set(VcCtx *c) {
         i2s_mck_enabled = false;
     }
     uint8_t v = i2s_mck_enabled ? 1 : 0;
-    notify_param_write(offsetof(WireBulkParams, i2s_config.mck_enabled), 1, &v);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_mck_enabled), 1, &v);
     return VC_OK;
 }
 
@@ -155,7 +154,7 @@ static VcResult clock_mck_pin_set(VcCtx *c) {
     if (new_pin != i2s_mck_pin) {
         audio_i2s_mck_change_pin(new_pin);
         i2s_mck_pin = new_pin;
-        notify_param_write(offsetof(WireBulkParams, i2s_config.mck_pin), 1, &i2s_mck_pin);
+        notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_mck_pin), 1, &i2s_mck_pin);
     }
     return VC_OK;
 }
@@ -182,7 +181,7 @@ static VcResult clock_mck_mult_set(VcCtx *c) {
     i2s_mck_multiplier = mck_decode(raw);
     if (i2s_mck_enabled) audio_i2s_mck_update_frequency(audio_state.freq, i2s_mck_multiplier);
     uint8_t wire_mult = mck_encode(i2s_mck_multiplier);
-    notify_param_write(offsetof(WireBulkParams, i2s_config.mck_multiplier), 1, &wire_mult);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_mck_multiplier), 1, &wire_mult);
     return VC_OK;
 }
 

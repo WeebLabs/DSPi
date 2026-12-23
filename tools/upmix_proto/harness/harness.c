@@ -763,24 +763,22 @@ int h_migrate_check(void) {
 }
 #endif
 
-#if defined(UPMIX_PACKET_V1_SIZE) && defined(WIRE_FORMAT_VERSION)
-/* Every notify lands on the WireBulkParams field of the same name, in order. */
+#if defined(WIRE_FORMAT_VERSION) && WIRE_FORMAT_VERSION >= 41
+/* Every notify lands on the WireUpmixProfile field of the same name, in order. */
 int h_notify_check(void) {
     int bad = 0;
     for (int p = 0; p < UPMIX_NUM_PROFILES; p++) {
         uint16_t want[UPMIX_PARAM_COUNT + UPMIX_NUM_GEN], wl[UPMIX_PARAM_COUNT + UPMIX_NUM_GEN];
         int n = 0;
-        #define WB(f)  do { want[n] = (uint16_t)(p ? offsetof(WireBulkParams, upmix2.p1.f) : offsetof(WireBulkParams, upmix.f)); \
-                            wl[n++] = (uint16_t)sizeof(((WireUpmixParams *)0)->f); } while (0)
-        #define WE(f)  do { want[n] = (uint16_t)(p ? offsetof(WireBulkParams, upmix2.p1_ext.f) : offsetof(WireBulkParams, upmix2.p0_ext.f)); \
-                            wl[n++] = (uint16_t)sizeof(((WireUpmixExt *)0)->f); } while (0)
-        WB(enabled); WB(center_mode); WB(surround_mode); WB(presence_q1); WB(strength_pct);
-        WB(center_width_pct); WB(corr_threshold_pct); WB(attack_ms); WB(release_ms); WB(detector_hpf_hz);
-        WB(surround_delay_ms); WB(surround_hpf_hz); WB(surround_lpf_hz); WB(decorr_pct);
-        WE(src_a); WE(src_b); WE(active_counts); WE(back_offset_ms);
-        for (int g = 0; g < UPMIX_NUM_GEN; g++) WE(routes[g]);
-        #undef WB
-        #undef WE
+        #define WP(f)  do { want[n] = (uint16_t)(offsetof(WireBulkParams, upmix) + p * sizeof(WireUpmixProfile) \
+                                                 + offsetof(WireUpmixProfile, f)); \
+                            wl[n++] = (uint16_t)sizeof(((WireUpmixProfile *)0)->f); } while (0)
+        WP(enabled); WP(center_mode); WP(surround_mode); WP(presence_q1); WP(strength_pct);
+        WP(center_width_pct); WP(corr_threshold_pct); WP(attack_ms); WP(release_ms); WP(detector_hpf_hz);
+        WP(surround_delay_ms); WP(surround_hpf_hz); WP(surround_lpf_hz); WP(decorr_pct);
+        WP(src_a); WP(src_b); WP(active_counts); WP(back_offset_ms);
+        for (int g = 0; g < UPMIX_NUM_GEN; g++) WP(routes[g]);
+        #undef WP
         h_ntf_n = 0;
         upmix_notify_config((uint8_t)p);
         if (h_ntf_n != n) { printf("  NOTIFY FAIL: profile %d sent %d fields, want %d\n", p, h_ntf_n, n); bad++; continue; }

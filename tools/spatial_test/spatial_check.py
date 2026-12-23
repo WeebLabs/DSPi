@@ -21,7 +21,8 @@ def build(variant):
     d = tempfile.mkdtemp(prefix='spatial_h_')
     for f in os.listdir(os.path.join(HERE, 'stubs')):
         shutil.copy(os.path.join(HERE, 'stubs', f), d)
-    for f in ('spatial.c', 'spatial.h', 'bulk_params.h'):
+    for f in ('spatial.c', 'spatial.h', 'bulk_params.h', 'channel_links.h', 'limiter.h', 'wiring_record.h',
+              'dac_hw_mute.h'):
         shutil.copy(os.path.join(FW, f), d)
     shutil.copy(os.path.join(HERE, 'harness.c'), d)
     so = os.path.join(d, 'lib.so')

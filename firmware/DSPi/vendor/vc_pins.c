@@ -766,20 +766,24 @@ static void store_only(Vctx *v, uint8_t fn, uint8_t idx) {
     note(v, fn);
 }
 
-// A function with no off state: its own pin, then the default, then the base pin.
+// What replaces a pin that cannot be used, k = 0 the first choice and 1 the second.
+static PinRequest replacement(const Vctx *v, uint8_t fn, uint8_t idx, int k) {
+    const bool base_first = (v->flags & PIN_VALIDATE_BASE_FIRST) != 0;
+    return (k == 0) == base_first ? cfg_request(v->base, fn, idx) : default_request(fn, idx);
+}
+
+// A function with no off state: its own pin, then the default and the base pin.
 // If none can claim, the whole pin section falls back to the base.
 static bool claim_no_off(Vctx *v, uint8_t fn, uint8_t idx) {
     if (try_claim(v, fn, idx) == PIN_CONFIG_SUCCESS) { accept(v, fn, idx); return true; }
-    if (!(v->flags & PIN_VALIDATE_FIXED_PINS)) {
-        PinRequest cands[2] = { default_request(fn, idx), cfg_request(v->base, fn, idx) };
-        for (int k = 0; k < 2; k++) {
-            if (cands[k].pin[0] == 0xFF) continue;
-            set_request(v->cfg, &cands[k]);
-            if (try_claim(v, fn, idx) == PIN_CONFIG_SUCCESS) {
-                note(v, fn);
-                accept(v, fn, idx);
-                return true;
-            }
+    for (int k = 0; k < 2; k++) {
+        const PinRequest r = replacement(v, fn, idx, k);
+        if (r.pin[0] == 0xFF) continue;
+        set_request(v->cfg, &r);
+        if (try_claim(v, fn, idx) == PIN_CONFIG_SUCCESS) {
+            note(v, fn);
+            accept(v, fn, idx);
+            return true;
         }
     }
     v->abandon = true;
@@ -788,14 +792,14 @@ static bool claim_no_off(Vctx *v, uint8_t fn, uint8_t idx) {
 
 // A function with an enable flag keeps its chosen pin as a stored preference and is
 // switched off; moving it would drive a pin nobody chose. A pin that can never work is
-// replaced by the default, which keeps the function on if it claims.
+// replaced, which keeps the function on if the new one claims.
 static void claim_or_off(Vctx *v, uint8_t fn, uint8_t idx) {
     uint8_t s = try_claim(v, fn, idx);
     if (s == PIN_CONFIG_SUCCESS) { accept(v, fn, idx); return; }
     note(v, fn);
-    if (s == PIN_CONFIG_INVALID_PIN && default_pin(fn, idx) != 0xFF &&
-        !(v->flags & PIN_VALIDATE_FIXED_PINS)) {
-        set_pin(v->cfg, fn, idx, default_pin(fn, idx));
+    const uint8_t other = replacement(v, fn, idx, 0).pin[0];
+    if (s == PIN_CONFIG_INVALID_PIN && other != 0xFF) {
+        set_pin(v->cfg, fn, idx, other);
         if (try_claim(v, fn, idx) == PIN_CONFIG_SUCCESS) { accept(v, fn, idx); return; }
     }
     force_off(v->cfg, fn, idx);
@@ -944,7 +948,6 @@ void pin_config_validate(PinConfig *cfg, const PinConfig *base, uint8_t flags,
 // Globals and deferred flags only: the hardware follows in the caller's pipeline-reset
 // bracket, which releases every outgoing pin before it claims any.
 void pin_config_install(const PinConfig *c) {
-    extern volatile bool spdif_rx_pin_change_pending;
     const uint8_t src = active_input_source;
     const uint8_t old_eff_bck = i2s_effective_bck_pin();
 
@@ -990,10 +993,11 @@ void pin_config_install(const PinConfig *c) {
 #endif
 }
 
-void pin_restore_apply(PinConfig *cfg, uint8_t flags, PinValidateResult *res) {
+void pin_restore_apply(PinConfig *cfg, const PinConfig *fallback, uint8_t flags, PinValidateResult *res) {
     PinConfig base;
-    if (flags & PIN_VALIDATE_BOOT) pin_config_defaults(&base);
-    else                           pin_config_capture(&base);
+    if (fallback)                       base = *fallback, flags |= PIN_VALIDATE_BASE_FIRST;
+    else if (flags & PIN_VALIDATE_BOOT) pin_config_defaults(&base);
+    else                                pin_config_capture(&base);
     base.has_dac_mute = cfg->has_dac_mute;
     pin_config_validate(cfg, &base, flags, res);
     pin_config_install(cfg);

@@ -9,6 +9,7 @@
 #include "vc_pins.h"
 
 #include "hardware/sync.h"
+#include <stddef.h>
 #include <string.h>
 
 uint8_t input_blocks_encode(uint8_t spdif_on, uint8_t count, uint8_t i2s_on) {
@@ -73,7 +74,7 @@ void wiring_defaults(void *rec) {
     }
 }
 
-// Pins are judged by wiring_apply(), against everything else that claims one.
+// Pins are judged by apply(), against everything else that claims one.
 void wiring_check(void *rec) {
     WiringRecord *w = rec;
     for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
@@ -147,13 +148,13 @@ void output_pwm_levels_restore(const uint8_t levels[], const uint8_t old_types[]
     }
 }
 
-void wiring_apply(const WiringRecord *cfg, uint8_t flags) {
-    PinConfig pc;
-    pin_config_capture(&pc);
-    uint8_t old_types[NUM_SPDIF_INSTANCES];
-    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
-    if (input_source_change_pending) pc.input_source = pending_input_source;
-    if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
+static WiringRecord s_device;             // the device's wiring while the live one is a preset's own
+static bool         s_own;
+static WiringRecord s_asked, s_result;    // of the last restore, before and after corrections
+
+// `cfg` over what `pc` holds. A field the record leaves unset keeps it.
+static void overlay(PinConfig *out, const WiringRecord *cfg) {
+    PinConfig pc = *out;
     memcpy(pc.output_pins, cfg->output_pins, NUM_PIN_OUTPUTS);
     memcpy(pc.output_pins_r, cfg->output_pins_r, NUM_PIN_OUTPUTS);
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
@@ -187,20 +188,53 @@ void wiring_apply(const WiringRecord *cfg, uint8_t flags) {
     pc.adat_rx_pin = cfg->adat_input_pin;
     pc.adat_rx_enabled = (cfg->adat_input_enabled != 0);
 #endif
-    // The selected source (the preset's, already queued) and the one the
-    // device is listening to keep their blocks on through a restore.
-    pin_config_admit_source(&pc, pc.input_source);
-    if (!(flags & PIN_VALIDATE_BOOT)) pin_config_admit_source(&pc, active_input_source);
+    *out = pc;
+}
 
+bool wiring_has_input(const WiringRecord *w, uint8_t source) {
+    PinConfig pc;
+    pin_config_capture(&pc);
+    overlay(&pc, w);
+    pc.input_source = source;
+    return pin_config_source_ok(&pc);
+}
+
+static void overlay_with_input(PinConfig *pc, const WiringRecord *w, uint8_t source) {
+    overlay(pc, w);
+    pc->input_source = source;
+    pin_config_admit_source(pc, source);
+}
+
+// `fallback` takes the place of pins that clash. NULL: the live wiring, or the factory's at boot.
+static uint8_t apply(const WiringRecord *cfg, const WiringRecord *fallback, DacHwMuteConfig *dac,
+                     uint8_t source, uint8_t flags) {
+    PinConfig pc, base;
     PinValidateResult res;
-    pin_restore_apply(&pc, flags, &res);
+    pin_config_capture(&pc);
+    if (fallback) {
+        PinConfig live = pc;
+        base = pc;
+        overlay_with_input(&base, fallback, source);
+        pin_config_validate(&base, &live, flags, &res);
+    }
+    overlay_with_input(&pc, cfg, source);
+    if (dac) {
+        pc.has_dac_mute = 1;
+        pc.dac_mute_enabled = dac->enabled != 0;
+        pc.dac_mute_pin = dac->pin;
+    }
+    uint8_t old_types[NUM_SPDIF_INSTANCES];
+    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
+    pin_restore_apply(&pc, fallback ? &base : NULL, flags, &res);
+    if (dac) {
+        dac->enabled = pc.dac_mute_enabled;
+        dac->pin = pc.dac_mute_pin;
+    }
     output_pwm_levels_restore(cfg->output_pwm_levels, old_types, (flags & PIN_VALIDATE_BOOT) != 0);
     i2s_mck_multiplier = (cfg->i2s_mck_multiplier == 1) ? 256 : 128;
 
     // I2S input rate (+1 sentinel: 0 = unset, leave live value alone).
-    // No rate-change trigger here; the preset-load / bulk-apply handlers
-    // in main.c compare i2s_input_rate against audio_state.freq after the
-    // input restarts and defer the change themselves.
+    // No rate change is queued here: state_swap_end() in main.c does it after the input restarts.
     if (cfg->i2s_input_rate_p1 != 0) {
         i2s_input_rate = i2s_rate_decode((uint8_t)(cfg->i2s_input_rate_p1 - 1));
     }
@@ -210,27 +244,81 @@ void wiring_apply(const WiringRecord *cfg, uint8_t flags) {
     // and rebuilds input + output clocking atomically (pre-setting it here
     // would let intermediate restarts adopt the new role against outputs
     // still holding the old clocking).
-    if (pc.clock_mode != i2s_clock_mode) {
-        if (active_input_source == INPUT_SOURCE_I2S) {
-            pending_i2s_clock_mode = pc.clock_mode;
-            __dmb();
-            i2s_clock_mode_change_pending = true;
+    if (active_input_source != INPUT_SOURCE_I2S) {
+        i2s_clock_mode = pc.clock_mode;   // dormant/boot apply
+        i2s_clock_mode_change_pending = false;
+    } else if (pc.clock_mode != i2s_clock_mode || i2s_clock_mode_change_pending) {
+        pending_i2s_clock_mode = pc.clock_mode;
+        __dmb();
+        i2s_clock_mode_change_pending = true;
+    }
+
+    // ADAT input clock mode: dormant writes the global, live is left to the main loop as above.
+    if (cfg->adat_input_clock_mode <= 1) {
+        if (active_input_source == INPUT_SOURCE_ADAT) {
+            if (cfg->adat_input_clock_mode != adat_clock_mode || adat_clock_mode_change_pending) {
+                pending_adat_clock_mode = cfg->adat_input_clock_mode;
+                __dmb();
+                adat_clock_mode_change_pending = true;
+            }
         } else {
-            i2s_clock_mode = pc.clock_mode;   // dormant/boot apply
+            adat_clock_mode = cfg->adat_input_clock_mode;
+            adat_clock_mode_change_pending = false;
         }
     }
 
-    // ADAT input clock master/slave mode (both platforms; round-trips on RP2040).
-    // Live-vs-dormant split like i2s_clock_mode: dormant writes the global
-    // directly; live defers to the main-loop handler.
-    if (cfg->adat_input_clock_mode <= 1 &&
-        cfg->adat_input_clock_mode != adat_clock_mode) {
-        if (active_input_source == INPUT_SOURCE_ADAT) {
-            pending_adat_clock_mode = cfg->adat_input_clock_mode;
-            __dmb();
-            adat_clock_mode_change_pending = true;
-        } else {
-            adat_clock_mode = cfg->adat_input_clock_mode;   // dormant/boot apply
+    s_asked = *cfg;
+    wiring_from_live(&s_result);
+    // Accepted as asked, only made later.
+    s_result.i2s_clock_mode = pc.clock_mode;
+    s_result.adat_input_clock_mode = s_asked.adat_input_clock_mode;
+    return pin_config_source_ok(&pc) ? pc.input_source : INPUT_SOURCE_USB;
+}
+
+bool wiring_is_own(void) { return s_own; }
+
+void wiring_chosen(WiringRecord *w) {
+    static const uint8_t whole[] = {0xFF}, blocks[] = {0x03, 0x04, 0x08};   // three settings in one byte
+    wiring_from_live(w);
+    uint8_t *live = (uint8_t *)w, *asked = (uint8_t *)&s_asked, *result = (uint8_t *)&s_result;
+    for (unsigned i = 0; i < sizeof *w; i++) {
+        const bool split = i == offsetof(WiringRecord, input_blocks);
+        uint8_t edited = 0;          // bits of the settings changed since
+        for (unsigned k = 0; k < (split ? sizeof blocks : sizeof whole); k++) {
+            const uint8_t mask = split ? blocks[k] : whole[k];
+            if ((live[i] ^ result[i]) & mask) edited |= mask;
         }
+        asked[i] = (uint8_t)((asked[i] & ~edited) | (live[i] & edited));
+        result[i] = live[i];
+        live[i] = asked[i];
     }
+}
+
+void wiring_device(WiringRecord *w) {
+    if (s_own) *w = s_device;
+    else       wiring_chosen(w);
+}
+
+void wiring_set_device_aside(const WiringRecord *w) { s_device = *w; }
+
+void wiring_make_own(void) {
+    if (s_own) return;
+    wiring_chosen(&s_device);
+    s_own = true;
+}
+
+uint8_t wiring_use_device(const WiringRecord *w, DacHwMuteConfig *dac_mute, uint8_t source, uint8_t flags) {
+    const WiringRecord cfg = *w;           // can be s_device
+    s_own = false;
+    return apply(&cfg, NULL, dac_mute, source, flags);
+}
+
+uint8_t wiring_use_own(const WiringRecord *w, DacHwMuteConfig *dac_mute, uint8_t source) {
+    wiring_make_own();
+    return apply(w, &s_device, dac_mute, source, 0);
+}
+
+bool wiring_changes_queued(void) {
+    return output_type_change_mask || output_pin_change_mask || pwm_level_change_mask ||
+           i2s_clock_mode_change_pending || adat_clock_mode_change_pending || input_source_change_pending;
 }

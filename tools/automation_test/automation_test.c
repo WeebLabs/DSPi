@@ -40,8 +40,10 @@ static int g_next_preset = -1, g_next_input = -1;
 static uint8_t g_previous = 0xFF;
 static CsAutoConfig g_stored;
 
-volatile bool preset_load_pending, sound_reset_pending, bulk_params_pending, input_source_change_pending;
-volatile bool preset_save_pending;
+volatile bool bulk_params_pending, input_source_change_pending;
+static bool g_load_queued, g_save_queued;
+bool preset_request_replaces_state(void) { return g_load_queued; }
+bool preset_request_writes(void) { return g_save_queued; }
 volatile uint8_t active_input_source;
 volatile SystemStatusPacket global_status;
 uint8_t channel_band_counts[NUM_CHANNELS];
@@ -92,12 +94,12 @@ static void model_set(const CsBinding *b) {
         case CS_NOUN_PRESET_PREVIOUS:
             if (g_previous == 0xFF) return;
             g_next_preset = g_previous;
-            preset_load_pending = true;
+            g_load_queued = true;
             g_land_ms = 60;
             return;
         case CS_NOUN_PRESET:
             g_next_preset = b->value;
-            preset_load_pending = true;
+            g_load_queued = true;
             g_land_ms = 60;
             return;
         case CS_NOUN_INPUT_SOURCE:
@@ -145,7 +147,7 @@ static void run_ms(int ms) {
             if (g_next_preset >= 0) { user_preset(g_next_preset); restart_receiver(400); }
             if (g_next_input >= 0) g_val[CS_NOUN_INPUT_SOURCE][0] = (float)g_next_input;
             g_next_preset = g_next_input = -1;
-            preset_load_pending = input_source_change_pending = false;
+            g_load_queued = input_source_change_pending = false;
             g_now += (uint64_t)g_land_block_ms * 1000;
         }
         if (g_restart_ms) {
@@ -188,7 +190,7 @@ static void reset(bool boot) {
     memset(&g_stored, 0, sizeof g_stored);
     memset((void *)&global_status, 0, sizeof global_status);
     memset(s_fire_count, 0, sizeof s_fire_count);
-    preset_load_pending = sound_reset_pending = bulk_params_pending = input_source_change_pending = false;
+    g_load_queued = bulk_params_pending = input_source_change_pending = false;
     g_streaming = g_spdif_restart = g_input_restart = g_revert = false;
     g_land_ms = g_land_block_ms = g_restart_ms = g_notes = g_dispatched = 0;
     g_next_preset = g_next_input = -1;

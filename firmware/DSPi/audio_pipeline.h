@@ -46,6 +46,15 @@ void cpu0_load_idle_publish(void);
 // tearing down in the same breath.  All are main-thread only.
 // ---------------------------------------------------------------------------
 
+// The outputs are muted while it is set. The audio path clears it after preset_mute_counter
+// samples, or the prefill handshake of the active input does.
+extern volatile bool preset_loading;
+extern volatile uint32_t preset_mute_counter;
+#define PRESET_MUTE_SAMPLES  256     // about 5 ms at 48 kHz
+// Added to the DAC hardware-mute hold when it sets the counter: were the mute to end first, the
+// handshake that waits for that hold would never run. Covers the passes between the two.
+#define PRESET_MUTE_HOLD_MARGIN_MS  120u
+
 // Drive the envelope to zero for the next `samples` samples of audio without
 // touching `preset_loading` (which doubles as the input prefill-handshake
 // signal).  Refreshable: each call restarts the countdown, so a waiter calls

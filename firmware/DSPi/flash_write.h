@@ -34,6 +34,7 @@ uint32_t flash_mute_hold_samples(void);
 // Radio settings sector (radio/radio_store.h).
 const void *radio_sector_xip(void);
 int radio_sector_program(size_t len);
+void radio_sector_erase(void);
 #endif
 
 #endif // FLASH_WRITE_H

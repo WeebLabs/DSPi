@@ -22,7 +22,7 @@
 #include "dsp_svf.h"
 
 // Live configuration; vendor handlers write it and raise the pending flag,
-// the main loop recomputes + publishes.  Defaults match apply_factory_defaults.
+// the main loop recomputes + publishes.  Defaults match the sound records.
 volatile PsybassConfig psybass_config = {
     .enabled = false,
     .cutoff_hz = PSYBASS_DEFAULT_CUTOFF,

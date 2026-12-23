@@ -76,8 +76,12 @@ add_executable(DSPi
     crc32.c
     crc32.h
     flash_layout.h
-    flash_storage.c
-    flash_storage.h
+    flash_records.c
+    flash_records.h
+    preset_import.c
+    preset_import.h
+    preset_store.c
+    preset_store.h
     flash_write.c
     flash_write.h
     settings_import.c
@@ -88,6 +92,8 @@ add_executable(DSPi
     settings_log.h
     settings_records.c
     settings_records.h
+    sound_records.c
+    sound_records.h
     wiring_record.c
     wiring_record.h
     i2c_control.c

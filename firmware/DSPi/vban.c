@@ -11,7 +11,6 @@
 #include "audio_pipeline.h"
 #include "bt_audio.h"
 #include "dsp_pipeline.h"
-#include "flash_storage.h"
 #include "input_servo.h"
 #include "output_latency.h"
 #include "radio/ctrl_radio.h"

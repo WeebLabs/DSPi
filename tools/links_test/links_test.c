@@ -11,6 +11,7 @@
 #include "channel_links.h"
 #include "control_surfaces.h"
 #include "bulk_params.h"
+#include "matrix_gain.h"
 #include "notify.h"
 
 static int g_fail, g_checks;

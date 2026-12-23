@@ -11,7 +11,7 @@ import struct
 
 from .. import wire
 from ..framework import Skip, test
-from ..helpers import (BAD_GPIO, HIGHEST_GPIO, INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED,
+from ..helpers import (BAD_GPIO, HIGHEST_GPIO, PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED,
                        blob_input_blocks, expect_stall, has_command, input_blocks, pin_claims, read_bulk, read_len,
                        require_page, restore_input_blocks, spdif_rx_config, spdif_source, try_set, TYPE_I2S)
 
@@ -123,9 +123,9 @@ def input_blocks_agree(dev, profile, chk):
     chk.eq((b["spdif"], b["count"]), (cfg["enabled"], cfg["count"]),
            "SPDIF_RX_ENABLE, SPDIF_RX_COUNT == SPDIF_RX_CONFIG")
     blob = read_bulk(dev, profile)
-    chk.eq(blob_input_blocks(blob), b, "bulk spdif_rx_count and input_enable_p1 == the GETs")
+    chk.eq(blob_input_blocks(blob), b, "bulk input block switches and count == the GETs")
     src = _source(dev)
-    chk.eq(blob[INPUT_CONFIG_OFF], src, "bulk input_source == INPUT.SOURCE")
+    chk.eq(blob[wire.off("input")], src, "bulk input source == INPUT.SOURCE")
     chk.ok(_source_in_block(src, b), f"source {src} sits inside an enabled block ({b})")
     expect_stall(chk, lambda: dev.pget(RETIRED_SPDIF_RX_ENABLE, addr=1, length=1), "VC_ERR_UNKNOWN",
                  "GET of the retired 0x0323")
@@ -278,7 +278,7 @@ def i2s_rate_roundtrip(dev, profile, chk):
         chk.eq(dev.pget("INPUT.I2S_RX_RATE", length=4), orig, "rate restored")
 
 
-AC3_WIRE_OFF = wire.off("ac3")   # enabled, DRC and dialnorm modes, each plus one
+AC3_WIRE_OFF = wire.off("ac3")   # enabled, DRC and dialnorm modes
 
 
 @test("paged_input")
@@ -309,7 +309,7 @@ def decode_config_roundtrip(dev, profile, chk):
         for cfg in (bytes([0, 0, 0, 0]), bytes([1, 2, 1, 0]), bytes([1, 1, 0, 0])):
             dev.pset("INPUT.DECODE_CONFIG", cfg)
             chk.eq(dev.pget("INPUT.DECODE_CONFIG", length=4), cfg, f"GET after SET {cfg.hex()}")
-            chk.eq(read_bulk(dev, profile)[AC3_WIRE_OFF:AC3_WIRE_OFF + 3], bytes(v + 1 for v in cfg[:3]),
+            chk.eq(read_bulk(dev, profile)[AC3_WIRE_OFF:AC3_WIRE_OFF + 3], cfg[:3],
                    f"bulk ac3 section after SET {cfg.hex()}")
         want = dev.pget("INPUT.DECODE_CONFIG", length=4)
         for bad in (bytes([2, 1, 1, 0]), bytes([1, 3, 1, 0]), bytes([1, 1, 2, 0])):
@@ -373,7 +373,7 @@ def spdif_rx_count_roundtrip(dev, profile, chk):
         chk.eq(spdif_rx_config(dev)["raw"][1:3], bytes([on, n]), f"SPDIF_RX_CONFIG switch and count {what}")
         want = {i: PIN_CLAIM_ACTIVE if on and i < n else PIN_CLAIM_STORED for i in range(4)}
         chk.eq(_claim_states(dev, FN_SPDIF_RX), want, f"S/PDIF claims {what}")
-        blob = blob_input_blocks(read_bulk(dev, profile)) or {}
+        blob = blob_input_blocks(read_bulk(dev, profile))
         chk.eq((blob.get("spdif"), blob.get("count")), (on, n), f"bulk blob {what}")
     try:
         chk.eq(try_set(dev, "INPUT.SPDIF_RX_ENABLE", b"\x00"), "VC_OK", "switch the block off")
@@ -435,7 +435,7 @@ def i2s_rx_enable_roundtrip(dev, profile, chk):
         want = {p: PIN_CLAIM_ACTIVE if p < nch // 2 else PIN_CLAIM_STORED for p in range(pairs)}
         chk.eq(_claim_states(dev, FN_I2S_RX), want, f"data pins of {nch // 2} pair(s) held")
         chk.ok(PIN_CLAIM_ACTIVE in _claim_states(dev, FN_I2S_CLK).values(), "a clock pair is held")
-        chk.eq((blob_input_blocks(read_bulk(dev, profile)) or {}).get("i2s"), 1, "bulk blob I2S switch")
+        chk.eq(blob_input_blocks(read_bulk(dev, profile))["i2s"], 1, "bulk blob I2S switch")
         chk.eq(_source(dev), INPUT_USB, "the switch selects nothing")
         dev.pset_u8("INPUT.I2S_RX_ENABLE", 0)
         chk.eq(dev.pget_u8("INPUT.I2S_RX_ENABLE"), 0, "GET after switching off")

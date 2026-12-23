@@ -2,9 +2,9 @@
 
 *Last updated: 2026-12-23*
 *Target: v1.1.7-beta4, all phases*
-*Status: phase 1 is built and tested, on the host for both boards and on RP2350 hardware. Phase 2 is built (section 11.2). Phase 3 is not started. Decisions are in section 14.*
+*Status: all three phases are built and tested, on the host for both boards and on RP2350 hardware (section 11.2). RP2040 hardware tests are owed. Decisions are in section 14.*
 *Platforms: RP2040 + RP2350*
-*Replaced in phase 2: the two storage modes for wiring and master volume, whose documents are deleted, and the save and revert commands of Control Surfaces. Phase 3 replaces the storage and startup parts of `user_presets_spec.md`.*
+*Replaced in phase 2: the two storage modes for wiring and master volume, whose documents are deleted, and the save and revert commands of Control Surfaces. Phase 3 replaced the storage and startup parts of `user_presets_spec.md`.*
 
 ## 1. Summary
 
@@ -323,7 +323,7 @@ The origin follows from the transport. `CTRL_SOURCE_GPIO` alone cannot separate 
 | `STORE.ERASE` | 0x31 | SET, USB only | u8 bits (1 presets, 2 device, 4 wireless), u32 confirmation |
 | `ROUTE.STARTUP_VOLUME` | 0x51 | GET, SET | u8 mode (0 last used, 1 fixed), f32 dB |
 
-`PRESET_UNDO`, `PRESET_RECALL` and `ERASE` belong to phase 3. The others are built.
+All of them are built.
 
 `SAVE_STATE` holds u16 flags, u8 last result (0 or a preset error code), u8 seconds until the save (0xFF when it waits for silence), u32 saves since boot, u32 pending records (one bit per record number) and 4 reserved bytes. The layout is `SaveState` in `save_policy.h`.
 
@@ -336,10 +336,10 @@ The origin follows from the transport. `CTRL_SOURCE_GPIO` alone cannot separate 
 | 0x0010 | A hold is active, or its discard is not finished |
 | 0x0020 | The last write failed |
 | 0x0040 | Settings were rolled back at boot |
-| 0x0080 | The preset list was rebuilt at boot (phase 3, always 0 now) |
+| 0x0080 | The preset list was rebuilt at boot |
 | 0x0100 | `STORE.TEMPORARY` has something to show |
 | 0x0200 | An automation changed the sound |
-| 0x0400 | The active preset has its own wiring (phase 3, always 0 now) |
+| 0x0400 | The active preset has its own wiring |
 
 A new notify event 0x18 carries the flags, the seconds and the last result whenever the flags change. It needs both a push function and a `notify_peek_next_for()` case, or it is dropped silently.
 
@@ -349,7 +349,7 @@ A new notify event 0x18 carries the flags, the seconds and the last result whene
 
 ### 7.4 Bulk parameters
 
-A bulk SET carries sound only by default. Bit 0 of the header's unused flags word makes it apply the device sections as well. Importing someone else's preset then cannot rewire the board, and a backup restore can still set everything. This holds for a preset with its own wiring too: importing it leaves the option off unless the user asks for the wiring. Bit 1 reports on a GET that the wiring sections belong to the active preset, so a host does not mistake them for the device's. The wire version goes up to add the preset extras.
+A bulk SET carries sound only by default. Bit 0 of the header's unused flags word makes it apply the device sections as well. Importing someone else's preset then cannot rewire the board, and a backup restore can still set everything. This holds for a preset with its own wiring too: importing it leaves the option off unless the user asks for the wiring. The preset options in the same block tell on a GET that the wiring belongs to the active preset, so a host does not mistake it for the device's. The wire version goes up to add the preset extras.
 
 ## 8. Upgrading and downgrading
 
@@ -431,9 +431,13 @@ Today, reversing an automation takes a second one, such as "DTS stops, limiter o
 
 ### 11.2 Phases
 
-1. **Log and migration.** Add the log and the record table for device settings, replace `dir_cache` and keep today's commands and behaviour. This fixes the single-copy risk by itself. **Built 2026-12-23**, described in `current_architecture.md` "Settings Storage". `flash_storage.c` keeps the preset code until phase 3. The wiring record has its own 43-byte layout, because the bulk transfer spreads the same fields over several sections.
+1. **Log and migration.** Add the log and the record table for device settings, replace `dir_cache` and keep today's commands and behaviour. This fixes the single-copy risk by itself. **Built 2026-12-23**, described in `current_architecture.md` "Settings Storage". The preset code moved out of the old storage file in phase 3. The wiring record has its own 43-byte layout, because the bulk transfer spreads the same fields over several sections.
 2. **Device settings.** Scopes, origins, configured copies, save rules, silence detection, `SAVE_*` commands, rollback, and removal of the modes and old save commands. Console changes land with this phase. **Built 2026-12-23** in the firmware, described in `current_architecture.md` "Save Policy".
-3. **Presets.** Preset and bulk code move to the record table. Tagged format, spare area, undo, extras including own wiring, device-held dirty flag, new resets.
+3. **Presets.** Preset and bulk code move to the record table. Tagged format, spare area, undo, extras including own wiring, device-held dirty flag, new resets. **Built 2026-12-23** in the firmware, described in `current_architecture.md` "Presets" and "Bulk Parameter Transfer". The build differs from the plan in four points.
+   - While a preset has its own wiring, the device's wiring is kept in RAM as a second copy (44 bytes). Section 5.5 planned none.
+   - The options of a preset are a stored record like the others, not bits in the area header.
+   - A delete does not write flash itself. The changed list is stored by the ordinary save policy.
+   - The notification shadow is the work image for loads, resets, conversions of old presets and saves, so none of them needs a buffer of its own.
 
 All three phases ship together in v1.1.7-beta4, with the matching Console release. Each phase is built and tested on both boards before the next one starts, because every later phase depends on the log being right.
 

@@ -1,6 +1,7 @@
 /*
  * sim_device.h: the live device state behind settings_records.c, wiring_record.c and
- * save_policy.c. Include after sim_flash.h, once per test.
+ * save_policy.c. Include after sim_flash.h, once per test. SIM_REAL_PRESETS: the test links the
+ * preset store and the sound records (sim_sound.h); otherwise presets are answered from here.
  */
 #pragma once
 #include <math.h>
@@ -15,7 +16,8 @@
 #include "limiter.h"
 #include "notify.h"
 #include "output_latency.h"
-#include "flash_storage.h"
+#include "preset_import.h"
+#include "preset_store.h"
 #include "save_policy.h"
 #include "settings_records.h"
 #include "status_led.h"
@@ -54,7 +56,7 @@ bool watchdog_enable_caused_reboot(void) { return g_watchdog_reset; }
 
 // Accepted changes the main loop has not applied yet.
 volatile uint8_t output_type_change_mask, output_pin_change_mask;
-volatile bool bulk_params_pending, preset_load_pending, sound_reset_pending;
+volatile bool bulk_params_pending;
 volatile bool ctrl_set_uart_pending, ctrl_set_i2c_pending;
 bool dac_hw_mute_set_pending;
 static bool g_cs_queued;
@@ -78,15 +80,19 @@ bool cs_auto_arm_temporary(void) { return g_armed != g_armed_configured; }
 void cs_auto_arm_keep(void) { g_armed_configured = g_armed; }
 void cs_auto_arm_undo(void) { g_armed = g_armed_configured; }
 
+WireBulkParams *notify_image(void) { static WireBulkParams image; return &image; }
+#ifndef SIM_REAL_PRESETS
 // What the startup preset of an old device held.
-static PresetOldDevice g_old_slot;
+static WireBulkParams g_old_slot;
 static bool g_old_slot_ok;
 static uint8_t g_old_slot_asked;
-bool preset_old_device_settings(uint8_t slot, PresetOldDevice *d) {
-    g_old_slot_asked = slot;
-    if (g_old_slot_ok) *d = g_old_slot;
-    return g_old_slot_ok;
-}
+static bool g_replaces_state;
+bool preset_request_replaces_state(void) { return g_replaces_state; }
+const void *preset_area(uint8_t area) { return g_flash + SLOT_SECTOR_OFFSET(area); }
+bool preset_old_valid(const void *area, uint8_t slot) { (void)area; g_old_slot_asked |= (uint8_t)(1u << (slot & 7)); return g_old_slot_ok; }
+void preset_old_read(const void *area, WireBulkParams *out) { (void)area; *out = g_old_slot; }
+void preset_old_wiring(const void *area, WiringRecord *w) { (void)area; *w = g_old_slot.wiring.record; }
+#endif
 uint8_t output_latency_requested(void) { return g_latency; }
 const OutputLatencyOption *output_latency_find(uint8_t id) {
     static const OutputLatencyOption any;
@@ -121,7 +127,54 @@ static uint8_t g_adat_tx_on, g_adat_tx_pin;
 bool adat_output_config_enabled(void) { return g_adat_tx_on != 0; }
 uint8_t adat_output_pin(void) { return g_adat_tx_pin; }
 uint8_t pin_pwm_partner(uint8_t l, uint8_t r) { (void)r; return (uint8_t)(l ^ 1u); }
-// Pin arbitration has its own tests: here every pin is granted.
-void pin_config_capture(PinConfig *c) { memset(c, 0, sizeof *c); }
-void pin_config_admit_source(PinConfig *c, uint8_t s) { (void)c, (void)s; }
-void pin_restore_apply(PinConfig *c, uint8_t f, PinValidateResult *r) { (void)c, (void)f, (void)r; }
+bool adat_output_set_config(bool on, uint8_t pin) { g_adat_tx_on = on; g_adat_tx_pin = pin; return true; }
+
+// Pin arbitration has its own code and tests. Here one pin can be taken by something else, and an
+// output on it falls back as the real one does.
+static uint8_t g_taken_pin = 0xFF;
+void pin_config_capture(PinConfig *c) {
+    *c = (PinConfig){.input_source = active_input_source, .bck_pin = {i2s_bck_pin, i2s_bck_pin_slave},
+                     .clock_pin_mode = i2s_clock_pin_mode, .clock_mode = i2s_clock_mode, .mck_enabled = i2s_mck_enabled,
+                     .mck_pin = i2s_mck_pin, .spdif_rx_enabled = spdif_rx_enabled, .spdif_rx_count = spdif_rx_count,
+                     .i2s_rx_enabled = i2s_input_enabled, .i2s_rx_pairs = i2s_input_channels / 2,
+                     .adat_tx_enabled = g_adat_tx_on, .adat_tx_pin = g_adat_tx_pin,
+                     .adat_rx_enabled = adat_input_enabled, .adat_rx_pin = adat_input_pin};
+    memcpy(c->output_pins, output_pins, sizeof c->output_pins);
+    memcpy(c->output_pins_r, output_pins_r, sizeof c->output_pins_r);
+    memcpy(c->output_types, output_types, sizeof c->output_types);
+    c->spdif_rx_pin[0] = spdif_rx_pin;
+    memcpy(c->spdif_rx_pin + 1, spdif_rx_pin_ext, sizeof spdif_rx_pin_ext);
+    memcpy(c->i2s_rx_pin, i2s_rx_pin, sizeof c->i2s_rx_pin);
+}
+void pin_config_admit_source(PinConfig *c, uint8_t s) {
+    if (s == INPUT_SOURCE_I2S) c->i2s_rx_enabled = 1;
+    if (s == INPUT_SOURCE_SPDIF) c->spdif_rx_enabled = 1;
+}
+bool pin_config_source_ok(const PinConfig *c) {
+    return c->input_source == INPUT_SOURCE_I2S ? c->i2s_rx_enabled
+         : c->input_source == INPUT_SOURCE_SPDIF ? c->spdif_rx_enabled : true;
+}
+void pin_config_validate(PinConfig *c, const PinConfig *base, uint8_t f, PinValidateResult *r) {
+    (void)f;
+    *r = (PinValidateResult){0};
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) if (c->output_pins[i] == g_taken_pin) c->output_pins[i] = base->output_pins[i];
+}
+void pin_restore_apply(PinConfig *c, const PinConfig *fallback, uint8_t f, PinValidateResult *r) {
+    PinConfig live;
+    pin_config_capture(&live);
+    pin_config_validate(c, fallback ? fallback : &live, f, r);
+    memcpy(output_pins, c->output_pins, sizeof c->output_pins);
+    memcpy(output_pins_r, c->output_pins_r, sizeof c->output_pins_r);
+    memcpy(output_types, c->output_types, sizeof c->output_types);
+    spdif_rx_pin = c->spdif_rx_pin[0];
+    memcpy(spdif_rx_pin_ext, c->spdif_rx_pin + 1, sizeof spdif_rx_pin_ext);
+    memcpy(i2s_rx_pin, c->i2s_rx_pin, sizeof c->i2s_rx_pin);
+    spdif_rx_enabled = c->spdif_rx_enabled, spdif_rx_count = c->spdif_rx_count;
+    i2s_input_enabled = c->i2s_rx_enabled, i2s_input_channels = (uint8_t)(c->i2s_rx_pairs * 2);
+    i2s_bck_pin = c->bck_pin[0], i2s_bck_pin_slave = c->bck_pin[1], i2s_clock_pin_mode = c->clock_pin_mode;
+    i2s_mck_pin = c->mck_pin, i2s_mck_enabled = c->mck_enabled;
+    if (PICO_RP2350) {
+        g_adat_tx_on = c->adat_tx_enabled, g_adat_tx_pin = c->adat_tx_pin;
+        adat_input_enabled = c->adat_rx_enabled, adat_input_pin = c->adat_rx_pin;
+    }
+}

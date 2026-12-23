@@ -38,12 +38,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Default state for a fresh slot or pre-V14 slot read.  Defined here so
- * lg_sound_sync.c, flash_storage.c, and bulk_params.c all share one
- * source of truth.  This build defaults the feature ON, so LG TV users
- * get Sound Sync without any setup; a pre-V14 user preset loaded after
- * firmware update will also default to ON.  Disabling per-preset still
- * works via the vendor command + STORE.PRESET_SAVE. */
+/* On by default, so LG TV users get Sound Sync without any setup. */
 #define LG_SOUND_SYNC_DEFAULT_ENABLED  1
 
 /*
@@ -76,9 +71,7 @@ typedef struct __attribute__((packed)) {
 
 /* One-time initialisation.  Resets all RAM state to "feature off,
  * absent, no volume seen".  Does NOT load the persisted enable flag —
- * that is loaded by flash_storage.c during preset_boot_load() (the
- * per-preset apply path), which writes through lg_sound_sync_set_enabled()
- * with the source tag set to PARAM_SRC_PRESET. */
+ * preset_boot_load() applies the stored setting. */
 void lg_sound_sync_init(void);
 
 /* Main-loop tick.  Cheap when the feature is disabled or SPDIF is not
@@ -107,8 +100,7 @@ void lg_sound_sync_get_status(LgSoundSyncStatus *out);
  * handler itself thaws the cached host volume on USB transitions). */
 void lg_sound_sync_on_input_source_change(uint8_t new_source);
 
-/* Hook called by flash_storage.c immediately after a preset load
- * commits its slot data to live state.  Clears the detection streaks so
+/* Hook called by preset_load() once the preset is live.  Clears the detection streaks so
  * the next tick re-evaluates the signature against the freshly-loaded
  * `enabled` flag.  Does not push notifications — notify_push_preset_loaded()
  * + bulk_invalidated already drive the host to re-read all fields. */

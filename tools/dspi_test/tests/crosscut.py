@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..device import PagedStall
 from ..framework import Skip, test
-from ..helpers import bits, expect_stall, require_paged
+from ..helpers import bits, expect_stall, has_command, require_paged
 from ._cs import AUX_TYPES
 
 REGISTRY = Path(__file__).resolve().parents[3] / "Documentation" / "protocol" / "dspi_commands.json"
@@ -98,13 +98,21 @@ def noun_count(dev):
     return dev.pget("CS.CAPS", length=51)[3]
 
 
-def addr_ranges(profile, nouns):
+def named_sources(dev):
+    """Input sources that can have a name: seven wired ones and Bluetooth, where the image has it."""
+    if not has_command(dev, "RADIO.WL_SOURCES", "GET"):
+        return 7
+    r = dev.pget("RADIO.WL_SOURCES", length=16)
+    return 7 + (r[4 + 2] & 1)
+
+
+def addr_ranges(dev, profile):
     """kind -> (last valid wValue, [first refused wValues]) for the dispatcher-checked kinds (4.5)."""
     nc, ni, no = profile.num_channels, profile.num_input_channels, profile.num_output_channels
     simple = {"CHANNEL": nc, "INPUT": ni, "OUTPUT": no, "OUTPUT_ALL": no, "SLOT": profile.num_spdif,
-              "PIN_OUTPUT": profile.num_pin_outputs, "PRESET": 10, "SOURCE": 7, "SPDIF_RX": 4,
+              "PIN_OUTPUT": profile.num_pin_outputs, "PRESET": 10, "SOURCE": named_sources(dev), "SPDIF_RX": 4,
               "I2S_PAIR": 4 if profile.platform_id == 1 else 1, "ROLE": 2, "CS_SLOT": 16, "CS_SUB": 16,
-              "CS_MACRO": 8, "CS_PAGE": 16, "CS_NOUN": nouns}
+              "CS_MACRO": 8, "CS_PAGE": 16, "CS_NOUN": noun_count(dev)}
     out = {k: (n - 1, [n, 0x0100]) for k, n in simple.items()}
     out["NONE"] = (0, [1, 0xFFFF])
     out["CH_BAND"] = ((nc - 1) << 8, [nc << 8, 0xFF00])
@@ -299,7 +307,7 @@ def set_length_refused(dev, profile, chk):
     """Every non-bulk SET refuses one byte past its bounds each side, and 65 bytes, with VC_ERR_LENGTH; nothing changes."""
     require_paged(dev)
     _doc, cmds = load_commands()
-    ranges = addr_ranges(profile, noun_count(dev))
+    ranges = addr_ranges(dev, profile)
     tested = 0
     for name, c in cmds.items():
         if not c["set"] or "BULK" in c["flags"] or not _present(dev, c, "SET"):
@@ -324,7 +332,7 @@ def address_refused(dev, profile, chk):
     """The first wValues past each address kind's range are VC_ERR_ADDRESS both ways; the last valid one answers."""
     require_paged(dev)
     _doc, cmds = load_commands()
-    ranges = addr_ranges(profile, noun_count(dev))
+    ranges = addr_ranges(dev, profile)
     aux = _aux_live(dev)
     was_idle = _rta_idle(dev)
     try:

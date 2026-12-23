@@ -41,7 +41,6 @@
 #include "dsp_pipeline.h"
 #include "dcp_inline.h"
 #include "core1_worker.h"
-#include "flash_storage.h"
 #include "loudness.h"
 #include "crossfeed.h"
 #include "leveller.h"
@@ -106,23 +105,6 @@ volatile uint8_t pending_output_types[NUM_SPDIF_INSTANCES];     // New type per 
 volatile uint8_t output_pin_change_mask = 0;                    // Bit N = slot N has pending pin change
 // USB stream restart (alt 0 -> alt > 0) — deferred to main loop for safe pipeline re-lock
 volatile bool stream_restart_resync_pending = false;
-
-// Preset operations — deferred to main loop so that:
-//  1. Flash writes (preset_save/delete) don't run in USB IRQ context,
-//     avoiding a ~45ms interrupt blackout inside an ISR.
-//  2. preset_load can be bracketed with prepare_pipeline_reset() /
-//     complete_pipeline_reset() to drain stale consumer buffers and resync
-//     all outputs.  Without this, buffers containing audio processed with the
-//     OLD preset's parameters play out for ~24ms after the new preset is applied.
-//  3. Delay line contents from the old preset are zeroed, preventing stale audio
-//     from bleeding through when delay length changes.
-volatile bool preset_load_pending = false;
-volatile uint8_t pending_preset_load_slot = 0;
-uint8_t pending_preset_load_by = 0;        // ParamSource of the request
-volatile bool preset_save_pending = false;
-volatile uint8_t pending_preset_save_slot = 0;
-volatile uint16_t preset_delete_mask = 0;  // Bitmask of slots pending delete
-volatile bool sound_reset_pending = false;
 
 // SPSC ring buffer: xfer_cb pushes raw packets, the main loop consumes and runs
 // the DSP pipeline.  Slots are arena storage, valid only while USB owns the arena.
@@ -767,7 +749,7 @@ uint32_t usb_audio_ring_overrun_count(void) {
 }
 
 // Derive Core 1 mode from current output enable state.
-// Used by main.c and flash_storage.c for preset-load Core 1 transitions.
+// Used by main.c and sound_records.c for preset-load Core 1 transitions.
 Core1Mode derive_core1_mode(void) {
     for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
         if (matrix_mixer.outputs[out].enabled)

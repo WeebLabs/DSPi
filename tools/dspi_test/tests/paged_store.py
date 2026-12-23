@@ -64,14 +64,14 @@ def read_errors(dev, profile, chk):
     for addr in (PRESET_SLOTS, 0x100):
         expect_stall(chk, lambda: dev.pget("STORE.PRESET_NAME", addr, 32), "VC_ERR_ADDRESS",
                      f"PRESET_NAME GET slot {addr:#x}")
-    for name, n in (("STORE.DIRECTORY", 5), ("STORE.PRESET_ACTIVE", 1), ("STORE.STARTUP", 2),
+    for name, n in (("STORE.PRESET_UNDO", 2), ("STORE.PRESET_RECALL", 1), ("STORE.DIRECTORY", 5), ("STORE.PRESET_ACTIVE", 1), ("STORE.STARTUP", 2),
                     ("STORE.SAVE_POLICY", 2), ("STORE.SAVE_STATE", 16), ("STORE.TEMPORARY", 4),
                     ("STORE.ALL_PARAMS", BULK_LEN)):
         expect_stall(chk, lambda: dev.pget(name, 1, n), "VC_ERR_ADDRESS", f"{name} at wValue 1")
     for name in ("STORE.DIRECTORY", "STORE.PRESET_ACTIVE", "STORE.SAVE_STATE"):
         expect_stall(chk, lambda: dev.pset(name, b"\x00"), "VC_ERR_DIRECTION", f"SET {name}")
     for name in ("STORE.PRESET_SAVE", "STORE.PRESET_LOAD", "STORE.PRESET_DELETE", "STORE.SAVE_NOW",
-                 "STORE.SAVE_HOLD", "STORE.RESET_SOUND"):
+                 "STORE.SAVE_HOLD", "STORE.RESET_SOUND", "STORE.ERASE"):
         expect_stall(chk, lambda: dev.pget(name, 0, 1), "VC_ERR_DIRECTION", f"GET {name}")
 
 
@@ -86,7 +86,14 @@ def set_guards(dev, profile, chk):
         expect_stall(chk, lambda: dev.pset(name, b"", PRESET_SLOTS), "VC_ERR_ADDRESS", f"{name} slot 10")
         expect_stall(chk, lambda: dev.pset(name, b"", 0xFF), "VC_ERR_ADDRESS", f"{name} slot 255")
         expect_stall(chk, lambda: dev.pset(name, b"\x00", 0), "VC_ERR_LENGTH", f"{name} with a payload")
-    for name in ("STORE.RESET_SOUND", "STORE.SAVE_NOW"):
+    recall = dev.pget("STORE.PRESET_RECALL", length=1)
+    expect_stall(chk, lambda: dev.pset("STORE.PRESET_RECALL", b"\x10"), "VC_ERR_VALUE", "PRESET_RECALL bit 4")
+    chk.eq(dev.pget("STORE.PRESET_RECALL", length=1), recall, "refused PRESET_RECALL changes nothing")
+    # The confirmation is wrong in every one of these, so none can erase anything.
+    for what in (0, 1, 7, 8):
+        expect_stall(chk, lambda: dev.pset("STORE.ERASE", bytes([what, 0, 0, 0, 0])), "VC_ERR_VALUE", f"ERASE {what}")
+    expect_stall(chk, lambda: dev.pset("STORE.ERASE", b"\x01"), "VC_ERR_LENGTH", "ERASE without a confirmation")
+    for name in ("STORE.RESET_SOUND", "STORE.SAVE_NOW", "STORE.PRESET_UNDO"):
         expect_stall(chk, lambda: dev.pset(name, b"\x00"), "VC_ERR_LENGTH", f"{name} with a payload")
     expect_stall(chk, lambda: dev.pset("STORE.PRESET_NAME", b"x", PRESET_SLOTS), "VC_ERR_ADDRESS",
                  "PRESET_NAME SET slot 10")
@@ -275,6 +282,46 @@ def preset_lifecycle(dev, profile, chk):
             dev.wait_ready()
     chk.ok(reached(lambda: dev.pget_ready("STORE.PRESET_ACTIVE", length=1)[0], orig_active, tolerate=()),
            "original slot active again")
+
+
+@test("paged_store", mutating=True, flash=True)
+def preset_undo(dev, profile, chk):
+    """PRESET_UNDO takes back a delete and an overwrite of a scratch slot, name and sound included, once each."""
+    require_page(dev, STORE)
+    scratch = _scratch_slot(dev)
+    if scratch is None:
+        raise Skip("every preset slot is occupied; no scratch slot to use")
+    live, orig_active = _bulk(dev), dev.pget("STORE.PRESET_ACTIVE", length=1)[0]
+    undo = lambda: dev.pget_ready("STORE.PRESET_UNDO", length=2)  # noqa: E731
+    bass = lambda: round(dev.pget_f32("DYN.TONE_BASS"), 2)  # noqa: E731
+    name = lambda: dev.pget_ready("STORE.PRESET_NAME", scratch, 32).split(b"\0", 1)[0]  # noqa: E731
+    try:
+        dev.pset_f32("DYN.TONE_BASS", -1.0)
+        dev.pset("STORE.PRESET_SAVE", b"", scratch)
+        chk.ok(reached(undo, bytes([1, scratch]), tolerate=()), "a save can be undone")
+        dev.pset("STORE.PRESET_NAME", b"QA Undo", scratch)
+        dev.pset_f32("DYN.TONE_BASS", -2.0)
+        dev.pset("STORE.PRESET_SAVE", b"", scratch)
+        settle(dev)
+        dev.pset("STORE.PRESET_UNDO")
+        chk.ok(reached(undo, bytes([0]) + undo()[1:], tolerate=()), "there is one step of undo")
+        chk.ok(reached(bass, -1.0, tolerate=()), "undoing the save of the active preset plays the old one")
+        expect_stall(chk, lambda: dev.pset("STORE.PRESET_UNDO"), "VC_ERR_STATE", "nothing left to undo")
+
+        dev.pset("STORE.PRESET_DELETE", b"", scratch)
+        chk.ok(reached(undo, bytes([2, scratch]), tolerate=()), "a delete can be undone")
+        chk.eq((_occupied(dev, scratch), name()), (0, b""), "slot and name are gone")
+        chk.eq(bass(), 0.0, "deleting the active preset plays the defaults")
+        dev.pset("STORE.PRESET_UNDO")
+        chk.ok(reached(lambda: _occupied(dev, scratch), 1, tolerate=()), "the preset is back")
+        chk.ok(reached(bass, -1.0, tolerate=()), "with its sound")
+        chk.eq(name(), b"QA Undo", "and its name")
+    finally:
+        dev.pset("STORE.PRESET_LOAD", b"", orig_active)
+        dev.wait_ready()
+        _drop_scratch(dev, scratch)
+        dev.pset("STORE.ALL_PARAMS", wire.device_blob(live))
+        settle(dev)
 
 
 @test("paged_store", mutating=True, flash=True)

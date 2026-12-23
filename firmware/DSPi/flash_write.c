@@ -2,10 +2,9 @@
  * flash_write.c: see flash_write.h.
  */
 #include "flash_write.h"
-#include "audio_pipeline.h"      // output-ring stall bracket
+#include "audio_pipeline.h"      // output-ring stall bracket, preset_loading, preset_mute_counter
 #include "dac_hw_mute.h"
 #include "flash_clkdiv.h"
-#include "flash_storage.h"       // preset_loading, preset_mute_counter
 #include "transient_region.h"
 #include "usb_audio.h"
 #include "usb_feedback_controller.h"
@@ -186,6 +185,12 @@ _Static_assert(TRANSIENT_RADIO_STAGE_BYTES % FLASH_LAYOUT_PAGE == 0 &&
                TRANSIENT_RADIO_STAGE_BYTES <= FLASH_STAGE_BYTES, "radio stage is whole pages of the stage");
 
 const void *radio_sector_xip(void) { return flash_read_ptr(RADIO_SECTOR_OFFSET); }
+
+void radio_sector_erase(void) {
+    flash_write_begin();
+    flash_write_erase(RADIO_SECTOR_OFFSET, FLASH_LAYOUT_SECTOR);
+    flash_write_end();
+}
 
 // The caller built the record in the stage, holds the region as FLASH and brackets this like
 // any flash write.

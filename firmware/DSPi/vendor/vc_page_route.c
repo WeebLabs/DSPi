@@ -11,6 +11,7 @@
 #include "dsp_pipeline.h"
 #include "settings_records.h"
 #include "bulk_params.h"
+#include "matrix_gain.h"
 #include "notify.h"
 #include "core1_worker.h"
 #include "channel_links.h"
@@ -36,7 +37,7 @@ static VcResult route_matrix_set(VcCtx *c) {
     xp->enabled = enabled;
     xp->phase_invert = phase;
     xp->gain_db = gain_db;
-    xp->gain_linear = powf(10.0f, gain_db / 20.0f);
+    xp->gain_linear = matrix_db_to_linear(gain_db);
 
     WireCrosspoint wxp;
     memset(&wxp, 0, sizeof(wxp));

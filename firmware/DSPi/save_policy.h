@@ -34,7 +34,11 @@ bool save_policy_pending(uint32_t mask);   // any of these records waits to be s
 void save_policy_muted(void);
 // The active preset was saved or loaded, so its sound has no unsaved changes.
 void save_policy_sound_clean(void);
+// A preset could not be stored. Reported until a save works.
+void save_policy_failed(uint8_t status);
 
+// Boot: the preset list was rebuilt from the presets.
+void save_policy_list_rebuilt(void);
 // Boot. The commit to undo when a save made the device crash, else 0; before settings_init().
 uint32_t save_policy_boot(void);
 // Changes count from here on.
@@ -61,7 +65,7 @@ enum {
     SAVE_F_LIST_REBUILT    = 0x0080,       // the preset list, at boot
     SAVE_F_TEMPORARY       = 0x0100,       // STORE.TEMPORARY has something to show
     SAVE_F_SOUND_AUTOMATIC = 0x0200,       // an automation changed the sound
-    SAVE_F_PRESET_WIRING   = 0x0400,
+    SAVE_F_PRESET_WIRING   = 0x0400,       // the live wiring is the active preset's own
 };
 typedef struct __attribute__((packed)) {   // STORE.SAVE_STATE
     uint16_t flags;

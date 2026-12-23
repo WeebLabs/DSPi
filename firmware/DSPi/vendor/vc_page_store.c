@@ -8,33 +8,47 @@
 #include "vc_internal.h"
 #include "config.h"
 #include "usb_audio.h"
-#include "flash_storage.h"
+#include "preset_store.h"
+#include "restart.h"
 #include "settings_records.h"
 #include "bulk_params.h"
 #include "notify.h"
 #include "save_policy.h"
 #include "hardware/sync.h"
 
-_Static_assert(sizeof(WireBulkParams) == 6224, "STORE.ALL_PARAMS GET_LEN in pages/store.def");
+_Static_assert(sizeof(WireBulkParams) == 5692, "STORE.ALL_PARAMS GET_LEN in pages/store.def");
 
-static VcResult store_preset_save_set(VcCtx *c) {
-    pending_preset_save_slot = (uint8_t)c->addr;
-    preset_save_pending = true;
-    __dmb();
-    return VC_OK;
+static VcResult request(PresetOp op, uint16_t slot) {
+    return preset_request(op, (uint8_t)slot) ? VC_OK : VC_ERR_BUSY;
 }
-
+static VcResult store_preset_save_set(VcCtx *c) { return request(PRESET_OP_SAVE, c->addr); }
 static VcResult store_preset_load_set(VcCtx *c) {
-    pending_preset_load_slot = (uint8_t)c->addr;
-    pending_preset_load_by = (uint8_t)notify_get_source();
-    preset_load_pending = true;
-    __dmb();
+    return preset_loadable((uint8_t)c->addr) ? request(PRESET_OP_LOAD, c->addr) : VC_ERR_STATE;
+}
+static VcResult store_preset_delete_set(VcCtx *c) { return request(PRESET_OP_DELETE, c->addr); }
+
+static VcResult store_preset_undo_get(VcCtx *c) {
+    vc_out_u8(c, 0, device_settings.index.undo_kind);
+    vc_out_u8(c, 1, device_settings.index.undo_slot);
     return VC_OK;
 }
 
-static VcResult store_preset_delete_set(VcCtx *c) {
-    preset_delete_mask |= (uint16_t)(1u << c->addr);
-    __dmb();
+static VcResult store_preset_undo_set(VcCtx *c) {
+    (void)c;
+    if (device_settings.index.undo_kind == PRESET_UNDO_NONE) return VC_ERR_STATE;
+    return request(PRESET_OP_UNDO, 0);
+}
+
+static VcResult store_preset_recall_get(VcCtx *c) {
+    vc_out_u8(c, 0, preset_recall());
+    return VC_OK;
+}
+
+static VcResult store_preset_recall_set(VcCtx *c) {
+    uint8_t v = vc_in_u8(c, 0);
+    if (v & ~PRESET_RECALL_ALL) return VC_ERR_VALUE;
+    if (!preset_set_recall(v)) return VC_ERR_BUSY;
+    notify_param_write(offsetof(WireBulkParams, preset.recall), 1, &v);
     return VC_OK;
 }
 
@@ -124,7 +138,16 @@ static VcResult store_temporary_set(VcCtx *c) {
 
 static VcResult store_reset_sound_set(VcCtx *c) {
     (void)c;
-    sound_reset_pending = true;
+    return request(PRESET_OP_RESET_SOUND, 0);
+}
+
+#define ERASE_CONFIRM  0x45524153u   // "ERAS"
+
+static VcResult store_erase_set(VcCtx *c) {
+    uint8_t what = vc_in_u8(c, 0);
+    if (!what || (what & ~(RESTART_ERASE_PRESETS | RESTART_ERASE_DEVICE | RESTART_ERASE_WIRELESS)) ||
+        vc_in_u32(c, 1) != ERASE_CONFIRM) return VC_ERR_VALUE;
+    restart_erase(what);
     return VC_OK;
 }
 

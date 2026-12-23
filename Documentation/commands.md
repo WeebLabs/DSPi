@@ -106,7 +106,7 @@ A STALL is an answer, not a fault. Retrying the same request gives the same answ
 - **GET replies** are at most 256 bytes (`SYS.PROTOCOL_INFO` bytes 10 and 11), except for the bulk commands. A fixed-length reply always has the length in the "GET bytes" column. A `var` reply has the length the command describes.
 - **Truncation.** The device sends at most `wLength` bytes. A shorter `wLength` gets a prefix of the same reply (for example 6 bytes of `SYS.PROTOCOL_INFO` return `44 53 50 69 01 00`). A longer `wLength` gets the whole reply and a short packet, which is how a host learns the length of a `var` reply. Ask for the length you know.
 - **Long data** is read in pieces addressed by a byte offset in `wValue`. `MEAS.RTA_BINS` returns at most 256 bytes per request, and `STORE.ALL_PARAMS_CHUNK` moves the bulk structure in pieces.
-- **Bulk commands** (`BULK` flag) use the 6224-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
+- **Bulk commands** (`BULK` flag) use the 5692-byte bulk buffer instead of the 64-byte receive buffer and the 256-byte reply buffer. They are `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. Only one transport can hold the bulk buffer at a time. A request that finds it held answers `VC_ERR_BUSY`.
 
 ### 1.5 Result codes and `SYS.LAST_RESULT`
 
@@ -437,7 +437,7 @@ The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F`
 | Page | Mnemonic | Revision | Commands | Description |
 |---|---|---|---|---|
 | 0x01 | `SYS` | 3 | 20 | Discovery, identity, device name, last result, bootloader, system and stream telemetry |
-| 0x02 | `STORE` | 2 | 15 | Preset slots, startup, saving, sound reset, bulk parameters |
+| 0x02 | `STORE` | 3 | 18 | Preset slots, startup, saving, sound reset, bulk parameters |
 | 0x03 | `INPUT` | 3 | 25 | Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode |
 | 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 2 | 13 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
@@ -613,19 +613,22 @@ The preset store, the startup preset, how device settings are saved, the sound r
 | Cmd | Name | Dir | wValue | GET bytes | SET bytes | Flags | Notes |
 |---|---|---|---|---|---|---|---|
 | 0x10 | `PRESET_SAVE` | S0 | preset slot | - | 0 | DEFERRED, FLASH, RESTART | Save the live state to a slot and make it active |
-| 0x11 | `PRESET_LOAD` | S0 | preset slot | - | 0 | DEFERRED, RESTART | Load a slot; an empty slot loads factory defaults |
-| 0x12 | `PRESET_DELETE` | S0 | preset slot | - | 0 | DEFERRED, FLASH, RESTART | Erase a slot |
+| 0x11 | `PRESET_LOAD` | S0 | preset slot | - | 0 | DEFERRED, RESTART | Load a slot; an empty slot loads the defaults |
+| 0x12 | `PRESET_DELETE` | S0 | preset slot | - | 0 | DEFERRED, RESTART | Empty a slot; PRESET_UNDO brings it back |
 | 0x13 | `PRESET_NAME` | G, S | preset slot | 32 | 1-32 |  | Slot name, NUL padded; a SET keeps at most 31 bytes |
 | 0x14 | `PRESET_ACTIVE` | G | none | 1 | - |  | Active slot |
 | 0x15 | `DIRECTORY` | G | none | 5 | - |  | Occupied mask u16, startup mode, startup slot, active slot |
 | 0x16 | `STARTUP` | G, S | none | 2 | 2 |  | Preset at power on: u8 mode (0 fixed slot, 1 last used), u8 slot for mode 0 |
+| 0x17 | `PRESET_UNDO` | G, S0 | none | 2 | 0 | DEFERRED, RESTART | GET: what can be undone, u8 kind (0 nothing, 1 a save, 2 a delete), u8 slot. SET: undo it; VC_ERR_STATE when there is nothing |
+| 0x18 | `PRESET_RECALL` | G, S | none | 1 | 1 | DEFERRED, RESTART | What the live preset stores besides the sound: 1 input, 2 listening volume, 4 master volume, 8 its own wiring |
 | 0x20 | `SAVE_POLICY` | G, S | none | 2 | 2 |  | When device settings are saved: u8 mode (0 after a delay, 1 when silent), u8 seconds 1 to 60 |
 | 0x21 | `SAVE_STATE` | G | none | 16 | - |  | u16 flags, u8 last result, u8 seconds until the save (0xFF: silence), u32 saves, u32 pending records, 4 reserved |
 | 0x22 | `SAVE_NOW` | S0 | none | - | 0 | DEFERRED, FLASH, RESTART | Save everything pending without waiting; VC_ERR_STATE during a hold |
 | 0x23 | `SAVE_HOLD` | S | none | - | 1 | DEFERRED, FLASH, RESTART | 0 ends the hold and saves, 1 holds every save for 10 s, 2 ends it and puts the stored settings back |
 | 0x24 | `TEMPORARY` | G, S | none | 4 | 1 |  | GET: u16 limiter outputs, u8 others (1 latency, 2 LG Sound Sync, 4 automation arm), u8 1 when an automation made any. SET: 1 keep, 2 undo |
 | 0x30 | `RESET_SOUND` | S0 | none | - | 0 | DEFERRED, RESTART | Reset the live sound to its defaults; nothing is stored until PRESET_SAVE |
-| 0x40 | `ALL_PARAMS` | G, S | none | 6224 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V40; a SET must be the whole struct and applies the device sections only with header flag bit 0 |
+| 0x31 | `ERASE` | S | none | - | 5 | USB_ONLY, DEFERRED, FLASH, RESTART | Erase and restart: u8 what (1 presets, 2 device settings, 4 wireless settings), u32 0x45524153 to confirm |
+| 0x40 | `ALL_PARAMS` | G, S | none | 5692 | bulk | BULK, DEFERRED, RESTART | WireBulkParams V41; a SET must be the whole struct and applies the device sections only with header flag bit 0 |
 | 0x41 | `ALL_PARAMS_CHUNK` | G, S | byte offset | var | bulk | USB_ONLY, BULK, DEFERRED, RESTART | WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order |
 
 <!-- VC:END STORE -->
@@ -635,11 +638,28 @@ The preset store, the startup preset, how device settings are saved, the sound r
 There are 10 preset slots, 0 to 9. A preset is always active, and there is no "no preset" state. Loading a slot that has never been saved applies factory defaults.
 
 - `STORE.PRESET_SAVE` saves the live state into the slot and makes it the active slot. It writes the slot and the preset list.
-- `STORE.PRESET_LOAD` loads the slot into the live state under a muted, synchronized restart of every output, zeroes the delay lines, and sends notifications `PRESET_LOADED` (`0x04`) and `BULK_INVALIDATED` (`0x03`). Confirm with `STORE.PRESET_ACTIVE`.
-- `STORE.PRESET_DELETE` erases the slot and clears its name. If the deleted slot is the active one, it stays selected and the live sound returns to the defaults at once.
+- `STORE.PRESET_LOAD` is `VC_ERR_STATE` for a damaged preset. Otherwise it loads the slot into the live state under a muted, synchronized restart of every output, zeroes the delay lines, and sends notifications `PRESET_LOADED` (`0x04`) and `BULK_INVALIDATED` (`0x03`). Confirm with `STORE.PRESET_ACTIVE`.
+- `STORE.PRESET_DELETE` empties the slot and clears its name. If the deleted slot is the active one, it stays selected and the live sound returns to the defaults at once.
 - `STORE.PRESET_NAME` reads or sets a slot name (32 bytes, a SET keeps at most 31). Names are kept apart from the slots, so naming an empty slot is allowed.
 
-A preset holds the sound. That is every EQ, crossover, routing, gain, delay, channel name, channel link, dynamics and effects setting, plus the selected input and the user volume. Everything else belongs to the device, and a preset load leaves it alone. Device settings are the wiring (output types, every pin, PWM levels, I2S clocks and rate, ADAT, MCK), the output limiter, the AC-3 decode settings, LG Sound Sync, the master volume, the output latency, the DAC hardware mute, the control transports, the names and Control Surfaces.
+Saves, loads, deletes, undos and sound resets run in the order they arrive. Up to 14 can wait, and one more is `VC_ERR_BUSY`.
+
+A preset holds the sound. That is every EQ, crossover, routing, gain, delay, channel name, channel link, dynamics and effects setting. Everything else belongs to the device, and a preset load leaves it alone. Device settings are the wiring (output types, every pin, PWM levels, I2S clocks and rate, ADAT, MCK), the output limiter, the AC-3 decode settings, LG Sound Sync, the master volume, the output latency, the DAC hardware mute, the control transports, the names and Control Surfaces.
+
+**What else a preset stores.** Each preset can also hold up to four things that normally belong to the device. `STORE.PRESET_RECALL` (1 byte) reads and sets this for the active preset.
+
+| Bit | A load of this preset also brings back |
+|---|---|
+| `0x01` | The selected input |
+| `0x02` | The listening volume (`ROUTE.USER_VOLUME`) |
+| `0x04` | The master volume |
+| `0x08` | The wiring: every pin, output type, clock and input switch. The DAC hardware mute stays a device setting |
+
+The choice is part of the preset. A SET marks the preset as changed, and `STORE.PRESET_SAVE` stores it with the values that are live then. Another bit is `VC_ERR_VALUE`. A new preset and the factory defaults have all four off. Presets from firmware before 1.1.7-beta4 have the input and the listening volume on, as those presets always recalled them. At power on the startup preset brings only its sound and its own wiring. The input and the volumes start as last used, or at the volume that `ROUTE.STARTUP_VOLUME` fixes.
+
+While the active preset has bit `0x08`, the wiring commands change the wiring of that preset. They need `STORE.PRESET_SAVE` to be kept, and the device's own wiring stays stored untouched. Flag `0x0400` of `STORE.SAVE_STATE` says so. Loading a preset without the bit, or clearing the bit, puts the device's wiring back. A SET is `VC_ERR_BUSY` while an earlier wiring change is still being made. A pin of the preset that another function of the device uses now, such as a control or a radio, falls back to the device's wiring.
+
+**Undo.** `STORE.PRESET_UNDO` GET (2 bytes) says what the last save or delete replaced. Byte 0 is 0 nothing, 1 a save, 2 a delete. Byte 1 is the slot. An empty SET puts it back and is `VC_ERR_STATE` when there is nothing to undo. A deleted preset comes back with its name. Undoing the first save into a slot empties the slot. When the slot is the active one, the preset put back is also loaded. There is one step of undo. It survives a power cycle, and the next save or delete replaces it.
 
 Sound changes are lost at power off until `STORE.PRESET_SAVE`. Device settings save themselves (section 7.4).
 
@@ -660,7 +680,9 @@ See `Features/user_presets_spec.md`.
 
 ### 7.3 Reset sound
 
-`STORE.RESET_SOUND` puts the live sound back to the firmware defaults under a muted, synchronized restart. It stores nothing. Presets, slot names, the active slot, the selected input and every device setting stay as they are. The host receives one `BULK_INVALIDATED` notification with source 4. To keep the result, save it to a preset. To remove stored presets, delete the slots.
+`STORE.RESET_SOUND` puts the live sound back to the firmware defaults under a muted, synchronized restart. It stores nothing. Presets, slot names, the active slot, the selected input and every device setting stay as they are. The host receives one `BULK_INVALIDATED` notification with source 4. To keep the result, save it to a preset. To remove everything that is stored, use `STORE.ERASE`.
+
+`STORE.ERASE` (5 bytes, USB only) erases what is stored and restarts the device. Byte 0 says what. Bit 0 is the presets, bit 1 is the device settings with Control Surfaces, and bit 2 is the Wi-Fi settings and the Bluetooth pairings. Bytes 1 to 4 are the confirmation `0x45524153` as a little-endian u32. No bit, another bit or another confirmation is `VC_ERR_VALUE`. It cannot be undone.
 
 ### 7.4 Saving device settings
 
@@ -682,7 +704,7 @@ Who makes a change decides whether it is stored. A change over USB, UART, I2C, W
 | Offset | Type | Field |
 |---|---|---|
 | 0 | u16 | Flags, below |
-| 2 | u8 | Result of the last save: 0 success, 3 CRC, 4 flash write failed, 5 busy |
+| 2 | u8 | Result of the last save, a preset save included: 0 success, 3 CRC, 4 flash write failed, 5 busy |
 | 3 | u8 | Seconds until the save, `0xFF` when it waits for silence |
 | 4 | u32 | Saves since boot |
 | 8 | u32 | Pending records, bit n = record n (`firmware/DSPi/settings_records.h`) |
@@ -697,12 +719,14 @@ Who makes a change decides whether it is stored. A change over USB, UART, I2C, W
 | `0x0010` | A hold is running, or its discard is not finished |
 | `0x0020` | The last write failed. The changes are kept and tried again after the next change or `STORE.SAVE_NOW` |
 | `0x0040` | At boot, the last save was undone because the device crashed after it |
+| `0x0080` | At boot, the preset list was missing or damaged and was rebuilt from the stored presets |
 | `0x0100` | Something is live that will not be kept. `STORE.TEMPORARY` lists it |
 | `0x0200` | An automation changed the sound since the preset was loaded or saved |
+| `0x0400` | The active preset has its own wiring, so wiring changes belong to the preset |
 
-Flags `0x0080` and `0x0400` are not set by this firmware. Every change of the flags sends notification `SAVE_STATE` (`0x18`).
+Every change of the flags sends notification `SAVE_STATE` (`0x18`).
 
-`STORE.SAVE_NOW` saves everything pending without waiting. It is `VC_ERR_STATE` during a hold.
+`STORE.SAVE_NOW` saves everything pending without waiting. It is `VC_ERR_STATE` during a hold. With nothing pending it clears a failure that a preset save left. The preset itself has to be saved again.
 
 `STORE.SAVE_HOLD` (1 byte) lets a host try changes that must not be stored yet, such as a wiring wizard.
 
@@ -2336,23 +2360,23 @@ Bench and diagnostic commands with no stability promise. Release firmware builds
 
 *Updated 2026-12-23.*
 
-`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 6224 bytes at wire format version 40, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
+`STORE.ALL_PARAMS` moves the whole live DSP and IO state in one `WireBulkParams` structure. It is 5692 bytes at wire format version 41, the same size on both platforms. A host reads it at connect to build its picture of the device, and writes it to restore a saved state in one step. `STORE.ALL_PARAMS_CHUNK` moves the same structure in pieces.
 
 ### 19.1 `STORE.ALL_PARAMS`
 
-**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 6224)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
+**GET.** `wValue` 0. The device collects the live state when the request arrives and returns `min(wLength, 5692)` bytes. Over USB the reply goes out in 64-byte packets from the bulk buffer, so the host's USB layer must accept a multi-packet control read. A host that already has the header can use `payload_length` (offset 6) as the length.
 
-**SET.** `wValue` 0, exactly 6224 bytes. The device checks the request in two steps.
+**SET.** `wValue` 0, exactly 5692 bytes. The device checks the request in two steps.
 
 | When | Check | Result |
 |---|---|---|
-| SETUP | Length is not 6224 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
+| SETUP | Length is not 5692 | `VC_ERR_LENGTH`. On UART and I2C a length the transport cannot buffer is status `0x06` |
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is still pending | `VC_ERR_BUSY` (UART and I2C: status `0x04`) |
-| After the data | `format_version` is not 40, `payload_length` is not 6224, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
+| After the data | `format_version` is not 41, `payload_length` is not 5692, `platform_id` or any channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
 Then the main loop applies the structure under a muted, synchronized restart of every output, and sends one `BULK_INVALIDATED` notification with source 2. The bulk SET does not check float values and stores them as sent.
 
-- **It applies the sound, and the device settings only on request.** Bit 0 of the header `flags` (section 19.4) also applies the device sections. They are the output types, every pin, the inputs and their clocks, both volumes, the DAC hardware mute, the limiter, the decode settings and LG Sound Sync. Without the bit those sections are ignored.
+- **It applies the sound, and the device settings only on request.** Bit 0 of the header `flags` (section 19.4) also applies the device sections. They are the preset options, the wiring, the selected input, both volumes, the DAC hardware mute, the limiter, the decode settings and LG Sound Sync, from offset 5472 to the end. When the preset options have the own wiring bit, the wiring becomes the active preset's own and the device's stays as it is. Without the bit those sections are ignored.
 - **The sound is not stored.** Save it to a preset to keep it. Device settings applied with bit 0 save themselves (section 7.4).
 - **PWM wins over low latency.** If the applied structure leaves any slot PWM, a latency request below 3 ms runs as 3 ms (section 9.2).
 - **There is no version tolerance.** A host must send exactly the version the device reports in the header of its own GET.
@@ -2366,11 +2390,11 @@ WinUSB limits a control transfer to 4096 bytes, so USB hosts on Windows move the
 
 **Reading in chunks.** A GET at offset 0 takes the bulk buffer and snapshots the whole state. Later GETs read that snapshot at any offset. The session ends when a chunk that reaches the end of the structure completes, or when any other USB vendor request arrives.
 
-**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 6224, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
+**Writing in chunks.** Chunks must arrive in order. Offset 0 opens the session and takes the bulk buffer. Each later chunk must start where the previous one ended. When the received count reaches 5692, the header is checked as for `STORE.ALL_PARAMS` and the apply is queued. Any other USB vendor request closes the session and discards what was received.
 
 | Refusal | Result |
 |---|---|
-| Offset at or past 6224 | `VC_ERR_ADDRESS` |
+| Offset at or past 5692 | `VC_ERR_ADDRESS` |
 | A SET chunk that runs past the end, or a zero-length chunk | `VC_ERR_LENGTH` |
 | A chunk with no open session, or a SET chunk at the wrong offset | `VC_ERR_STATE`. Restart at offset 0 (a SET refused for its offset keeps the session, so the right offset can be resent) |
 | The bulk buffer is held elsewhere when offset 0 arrives | `VC_ERR_BUSY` |
@@ -2380,54 +2404,77 @@ Spec: `Features/bulk_params_chunking.md`.
 
 ### 19.3 `WireBulkParams` layout
 
-Offsets are bytes from the start of the structure. Arrays are sized for RP2350 on both platforms. Rows sized `[16]` (delays, EQ, channel names, crossovers) are indexed by channel (section 4.1). On RP2040 rows 0 and 1 are inputs, rows 2 to 5 are outputs and rows 6 to 15 are zero. Crosspoints always use the `[8][8]` stride. The authoritative layout is `firmware/DSPi/bulk_params.h`, whose offsets `bulk_params.c` pins with static asserts.
+Offsets are bytes from the start of the structure. Arrays are sized for RP2350 on both platforms. Rows sized `[16]` (delays, EQ, channel names) are indexed by channel (section 4.1). On RP2040 rows 0 and 1 are inputs, rows 2 to 5 are outputs and rows 6 to 15 are zero. Crosspoints always use the `[8][8]` stride. The authoritative layout is `firmware/DSPi/bulk_params.h`, whose offsets `bulk_params.c` pins with static asserts.
+
+The sound sections come first.
 
 | Offset | Size | Section | Contents |
 |---:|---:|---|---|
 | 0 | 16 | `header` | `WireHeader` (19.4) |
-| 16 | 16 | `global` | f32 preamp_gain_db (legacy baseline, `preamp` overrides it); u8 bypass; u8 loudness_enabled (bit 0 on; bit 1 treble off, set only while on); u16 loudness_output_mask; f32 loudness_ref_spl; f32 loudness_intensity_pct |
+| 16 | 4 | `bypass` | u8 bypass, the master EQ bypass; u8[3] reserved |
+| 20 | 12 | `loudness` | u8 enabled; u8 treble (1 compensates the treble too); u16 output_mask; f32 ref_spl; f32 intensity_pct |
 | 32 | 16 | `crossfeed` | u8 enabled; u8 preset; u8 itd_enabled; u8 output_pair_mask; f32 custom_fc; f32 custom_feed_db; u32 reserved |
-| 48 | 16 | `legacy` | Retired. Zero on GET, ignored on SET |
-| 64 | 64 | `delays` | f32 delay_ms[16], by channel |
-| 128 | 512 | `crosspoints` | `[8][8]`, input-major, 8 bytes each: u8 enabled; u8 phase_invert; u8[2] reserved; f32 gain_db |
-| 640 | 96 | `outputs` | `[8]`, 12 bytes each: u8 enabled; u8 mute; u8[2] reserved; f32 gain_db; f32 delay_ms |
-| 736 | 16 | `pins` | u8 num_pin_outputs (2 or 4); u8 pins[4] (a PWM slot's left pin); u8 pins_r[4] (PWM right pins, stored for every slot); u8 pwm_levels[4] (0 Low, 1 Medium, 2 High; above 2 applies High); u8[3] reserved |
+| 48 | 512 | `crosspoints` | `[8][8]`, input-major, 8 bytes each: u8 enabled; u8 phase_invert; u8[2] reserved; f32 gain_db |
+| 560 | 96 | `outputs` | `[8]`, 12 bytes each: u8 enabled; u8 mute; u8[2] reserved; f32 gain_db; f32 delay_ms |
+| 656 | 64 | `delays` | f32 delay_ms[16], by channel. The output rows repeat `outputs`, which wins on a SET |
+| 720 | 32 | `preamp` | f32 preamp_db[8], by input channel |
 | 752 | 3072 | `eq` | `WireBandParams[16][12]`, channel-major (19.5) |
-| 3824 | 512 | `channel_names` | char[16][32], NUL padded |
-| 4336 | 16 | `i2s_config` | u8 output_types[4] (0 S/PDIF, 1 I2S, 2 PWM; above 2 applies S/PDIF); u8 bck_pin; u8 mck_pin; u8 mck_enabled; u8 mck_multiplier (0 128x, 1 256x); u8 clock_pin_mode_p1 (0 absent, 1 unified, 2 split); u8 bck_pin_slave (0 absent); u8[6] reserved |
-| 4352 | 20 | `leveller` | u8 enabled; u8 speed; u8 lookahead; u8 reserved; f32 amount; f32 max_gain_db; f32 gate_threshold_db; u8 detector_mask; u8 apply_mask; u8[2] reserved |
-| 4372 | 32 | `preamp` | f32 preamp_db[8], by input channel |
-| 4404 | 16 | `master_volume` | f32 master_volume_db (-128 is mute); u8[12] reserved |
-| 4420 | 16 | `input_config` | u8 input_source; u8 spdif_rx_pin; u8 i2s_rx_pin; u8 i2s_input_rate (0 44.1k, 1 48k, 2 96k); u8 i2s_input_channels (0 absent); u8 i2s_rx_pin_ext[3]; u8 spdif_rx_pin_ext[3]; u8 spdif_rx_count (1..4, 0 absent); u8 i2s_clock_mode; u8 adat_input_pin (0 absent); u8 input_enable_p1 (bit 0 S/PDIF, bit 1 I2S, bit 2 ADAT, plus one, 0 absent); u8 adat_clock_mode_p1 |
-| 4436 | 16 | `lg_sound_sync` | u8 enabled; u8 present; u8 volume; u8 muted; u8[12] reserved. A SET honours only `enabled` |
-| 4452 | 16 | `user_volume` | f32 user_volume_db; u8 user_mute; u8[11] reserved |
-| 4468 | 16 | `dac_hw_mute` | u8 enabled; u8 active_low; u8 pin; u8 reserved; u16 hold_ms; u16 release_ms; u8[8] reserved |
-| 4484 | 1024 | `crossovers` | `WireBandParams[16][4]`, channel-major. Columns are bands 20 to 23. Input rows are zero on GET and skipped on SET |
-| 5508 | 8 | `adat_config` | u8 enabled; u8 pin (0 selects the default on SET); u8[6] reserved. Zero on RP2040 |
-| 5516 | 24 | `psybass` | u8 enabled; u8 reserved; u16 output_mask; f32 cutoff_hz; f32 harmonics_db; f32 drive_db; f32 character_pct; f32 original_db |
-| 5540 | 44 | `upmix` | Profile 0, the `FX.UPMIX_CONFIG` layout. Zero on RP2040 |
-| 5584 | 36 | `subharm` | u8 enabled; u8 reserved; u16 output_mask; f32 low_db; f32 high_db; f32 boost_db; f32 top_db; f32 select_depth; f32 select_hold_ms; f32 ceiling_db; u8 select_mode; u8 link_pairs; u8[2] reserved |
-| 5620 | 48 | `tube` | u8 enabled; u8 tube_type; u8 rectifier; u8 xfmr_enabled; u16 output_mask; u8[2] reserved; f32 drive_db; f32 bias_pct; f32 asym_db; f32 hardness_pct; f32 sag_pct; f32 xfmr_damping; f32 xfmr_res_hz; f32 mix_pct; f32 trim_db; f32 reserved |
-| 5668 | 96 | `limiter` | `[8]`, 12 bytes each: u8 enabled; u8 link_group (0 unlinked, 1 to 4); u8[2] reserved; f32 threshold_db; f32 release_ms |
-| 5764 | 116 | `upmix2` | Profile 0 in the `FX.UPMIX_CONFIG_EXT` layout (36 bytes), then profile 1 in the `FX.UPMIX_CONFIG` (44) and `FX.UPMIX_CONFIG_EXT` (36) layouts. Zero on RP2040 |
-| 5880 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6). Both platforms |
-| 5912 | 8 | `ac3` | u8 enabled_p1; u8 drc_mode_p1; u8 dialnorm_mode_p1, each the `INPUT.DECODE_CONFIG` value plus one; u8[5] reserved. Applied only with header flag bit 0. Both platforms |
-| 5920 | 288 | `links` | 12 records of 24 bytes, each a `LINK.ENTRY` (section 17b). A record that fails the `LINK.ENTRY` checks, or claims a setting an earlier record holds, loads as empty. Both platforms |
-| 6208 | 16 | `tone` | u8 enabled; u8 reserved; u16 output_mask; f32 bass_db; f32 treble_db; f32 tilt_db. On a SET a non-finite knob becomes 0 and the rest are clamped to -12..12. Both platforms |
+| 3824 | 512 | `crossovers` | `WireBandParams[8][4]`, by output. Columns are bands 20 to 23 |
+| 4336 | 512 | `channel_names` | char[16][32], NUL padded |
+| 4848 | 20 | `leveller` | u8 enabled; u8 speed; u8 lookahead; u8 reserved; f32 amount; f32 max_gain_db; f32 gate_threshold_db; u8 detector_mask; u8 apply_mask; u8[2] reserved |
+| 4868 | 24 | `psybass` | u8 enabled; u8 reserved; u16 output_mask; f32 cutoff_hz; f32 harmonics_db; f32 drive_db; f32 character_pct; f32 original_db |
+| 4892 | 36 | `subharm` | u8 enabled; u8 reserved; u16 output_mask; f32 low_db; f32 high_db; f32 boost_db; f32 top_db; f32 select_depth; f32 select_hold_ms; f32 ceiling_db; u8 select_mode; u8 link_pairs; u8[2] reserved |
+| 4928 | 48 | `tube` | u8 enabled; u8 tube_type; u8 rectifier; u8 xfmr_enabled; u16 output_mask; u8[2] reserved; f32 drive_db; f32 bias_pct; f32 asym_db; f32 hardness_pct; f32 sag_pct; f32 xfmr_damping; f32 xfmr_res_hz; f32 mix_pct; f32 trim_db; f32 reserved |
+| 4976 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6) |
+| 5008 | 160 | `upmix` | Two profiles of 80 bytes. Each is the `FX.UPMIX_CONFIG` layout (44 bytes) followed by the `FX.UPMIX_CONFIG_EXT` layout (36 bytes). Zero on RP2040 |
+| 5168 | 288 | `links` | 12 records of 24 bytes, each a `LINK.ENTRY` (section 17b). A record that fails the `LINK.ENTRY` checks, or claims a setting an earlier record holds, loads as empty |
+| 5456 | 16 | `tone` | u8 enabled; u8 reserved; u16 output_mask; f32 bass_db; f32 treble_db; f32 tilt_db. On a SET a non-finite knob becomes 0 and the rest are clamped to -12..12 |
 
-Fields named `*_p1` hold the value plus one, so 0 means "absent, keep the live value" on a SET.
+The rest applies only with header flag bit 0.
+
+| Offset | Size | Section | Contents |
+|---:|---:|---|---|
+| 5472 | 4 | `preset` | u8 recall, the `STORE.PRESET_RECALL` bits (section 7.1); u8[3] reserved |
+| 5476 | 44 | `wiring` | The live wiring, below |
+| 5520 | 4 | `input` | u8 source; u8[3] reserved |
+| 5524 | 16 | `master_volume` | f32 master_volume_db (-128 is mute); u8[12] reserved |
+| 5540 | 16 | `user_volume` | f32 user_volume_db; u8 user_mute; u8[11] reserved |
+| 5556 | 16 | `lg_sound_sync` | u8 enabled; u8 present; u8 volume; u8 muted; u8[12] reserved. A SET honours only `enabled` |
+| 5572 | 16 | `dac_hw_mute` | u8 enabled; u8 active_low; u8 pin; u8 reserved; u16 hold_ms; u16 release_ms; u8[8] reserved |
+| 5588 | 96 | `limiter` | `[8]`, 12 bytes each: u8 enabled; u8 link_group (0 unlinked, 1 to 4); u8[2] reserved; f32 threshold_db; f32 release_ms |
+| 5684 | 8 | `ac3` | u8 enabled; u8 drc_mode; u8 dialnorm_mode, as `INPUT.DECODE_CONFIG`; u8[5] reserved |
+
+The `wiring` section is `WiringRecord` in `firmware/DSPi/wiring_record.h`, one byte per field unless noted. A pin of 0 means unset, and the device then uses its default.
+
+| Offset | Field |
+|---:|---|
+| 0 | output_pins[8], the pin of each output slot (a PWM slot's left pin), 0 past the board's slots |
+| 8 | output_types[4]: 0 S/PDIF, 1 I2S, 2 PWM |
+| 12 | i2s_bck_pin, i2s_mck_pin, i2s_mck_enabled, i2s_mck_multiplier (0 128x, 1 256x) |
+| 16 | spdif_rx_pin (S/PDIF input 1), i2s_rx_pin (pair 0) |
+| 18 | i2s_input_rate_p1 (1 44.1k, 2 48k, 3 96k, 0 unset), i2s_input_channels (2, 4, 6 or 8, 0 unset) |
+| 20 | i2s_rx_pin_ext[3], pairs 1 to 3 |
+| 23 | adat_enabled, adat_pin (the ADAT output) |
+| 25 | input_blocks: bits 0 and 1 the S/PDIF input count less one, bit 2 S/PDIF on, bit 3 I2S on |
+| 26 | spdif_rx_pin_ext[2], S/PDIF inputs 2 and 3 |
+| 28 | i2s_clock_mode (0 master, 1 slave), i2s_clock_pin_mode (0 unified, 1 split), i2s_bck_pin_slave |
+| 31 | adat_input_pin (0xFF unset), adat_input_enabled, adat_input_clock_mode (0 master, 1 slave) |
+| 34 | spdif_rx_pin4, S/PDIF input 4 |
+| 35 | output_pins_r[4], the PWM right pins |
+| 39 | output_pwm_levels[4]: 0 Low, 1 Medium, 2 High |
+| 43 | reserved |
 
 ### 19.4 `WireHeader` (16 bytes)
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `format_version` (40). A SET must match |
+| 0 | u8 | `format_version` (41). A SET must match |
 | 1 | u8 | `platform_id`: 0 RP2040, 1 RP2350. A SET must match the device |
 | 2 | u8 | `num_channels` (6 or 16). A SET must match |
 | 3 | u8 | `num_output_channels` (4 or 8). A SET must match |
 | 4 | u8 | `num_input_channels` (2 or 8). A SET must match |
 | 5 | u8 | `max_bands` (12) |
-| 6 | u16 | `payload_length` (6224). A SET must match |
+| 6 | u16 | `payload_length` (5692). A SET must match |
 | 8 | u16 | Firmware major (GET only) |
 | 10 | u16 | Firmware minor (GET only) |
 | 12 | u32 | `flags`. On a SET, bit 0 applies the device sections as well as the sound (19.1). A GET returns 0 |
@@ -2457,7 +2504,7 @@ The commands below write flash, rewrite much of the live state, reconfigure phys
 
 **The deferred pattern.** The handler validates the request, records it in a pending flag or a pending slot, and returns `VC_OK`. The main loop does the work. Operations that restart the outputs also wait until any DAC hardware mute hold has elapsed. Between "accepted" and "applied" there is a busy window (section 1.6).
 
-**The flash bracket.** Flash is erased and programmed one 4 KB sector at a time. Each sector stops core 1 and masks interrupts for the erase and program, about 45 ms, so USB control transfers are not serviced. The preset slots have their own sectors, two per slot on RP2350 and one on RP2040. Device settings, the preset names and the list of used slots are records in a settings log of 128 KB, which spreads its writes over many sectors.
+**The flash bracket.** Flash is erased and programmed one 4 KB sector at a time. Each sector stops core 1 and masks interrupts for the erase and program, about 45 ms, so USB control transfers are not serviced. The presets have eleven areas for ten slots, two sectors each on RP2350 and one on RP2040. A save goes to the free one, so the old preset stays whole until the new one is written. Device settings, the preset names and the list of used slots are records in a settings log of 128 KB, which spreads its writes over many sectors.
 
 **The muted, synchronized restart.** Any change that could disturb output timing is bracketed by a soft mute of about 5 ms and ends by restarting every output slot together. This is how the device keeps all S/PDIF instances and the I2S slots sample-aligned across the change. A host must never try to reconfigure a subset of slots by some other route to avoid the mute.
 
@@ -2471,14 +2518,14 @@ The device saves its own settings, in one write per burst of changes, inside the
 
 ### 20.4 Preset operations
 
-- `STORE.PRESET_SAVE` collects the live state, writes the slot, then the preset list and any device settings that are waiting.
+- `STORE.PRESET_SAVE` collects the live state, writes it to the free area, then stores the preset list and any device settings that are waiting. Power lost at any point leaves either the old preset or the new one.
 - `STORE.PRESET_LOAD` is a read and a full muted restart, not a slot write. It drains, mutes, suspends the receivers, reads the slot (or applies factory defaults for an empty slot), recomputes filters and delays, zeroes every delay line so audio from the previous preset cannot bleed through, re-derives the core 1 mode, restarts all slots, and restarts the receivers. It then sends `PRESET_LOADED` and `BULK_INVALIDATED`. The active slot is remembered with the next save.
-- `STORE.PRESET_DELETE` erases the slot and clears its occupancy bit and name.
+- `STORE.PRESET_DELETE` removes the slot from the preset list and clears its name. The preset itself stays in its area for `STORE.PRESET_UNDO`.
 - `STORE.PRESET_NAME` and `STORE.STARTUP` take effect at once and save themselves like any device setting.
 
 ### 20.5 Pin moves
 
-`OUTPUT.PIN`, `OUTPUT.PIN_R`, `INPUT.SPDIF_RX_PIN`, `INPUT.I2S_RX_PIN`, `INPUT.ADAT_RX_PIN`, `OUTPUT.ADAT_TX_PIN`, `CLOCK.I2S_BCK_PIN` and `CLOCK.MCK_PIN` are part of the wiring, which saves itself. An output slot pin moves inside the synchronized restart of every slot. An input pin moves by restarting that receiver, with a brief silence.
+`OUTPUT.PIN`, `OUTPUT.PIN_R`, `INPUT.SPDIF_RX_PIN`, `INPUT.I2S_RX_PIN`, `INPUT.ADAT_RX_PIN`, `OUTPUT.ADAT_TX_PIN`, `CLOCK.I2S_BCK_PIN` and `CLOCK.MCK_PIN` are part of the wiring, which saves itself, or which belongs to the active preset when that has its own wiring (section 7.1). An output slot pin moves inside the synchronized restart of every slot. An input pin moves by restarting that receiver, with a brief silence.
 
 ### 20.6 Output configuration
 
@@ -2493,7 +2540,7 @@ The device saves its own settings, in one write per burst of changes, inside the
 | Kind | Commands |
 |---|---|
 | Sound. Lost at power off unless saved to a preset | EQ, routing, gains, delays, channel names and links, leveller, loudness, tone, effects, and `STORE.RESET_SOUND` |
-| Device settings. Save themselves | Every pin, type, level and clock command, the limiter, the decode settings, the output latency, the DAC hardware mute, LG Sound Sync, every device-wide name, `STORE.STARTUP`, `ROUTE.STARTUP_VOLUME`, the transports, the LED and Control Surfaces |
+| Device settings. Save themselves, the wiring only while the active preset has none of its own | Every pin, type, level and clock command, the limiter, the decode settings, the output latency, the DAC hardware mute, LG Sound Sync, every device-wide name, `STORE.STARTUP`, `ROUTE.STARTUP_VOLUME`, the transports, the LED and Control Surfaces |
 | Remembered values. Save themselves in silence | The active preset, `ROUTE.MASTER_VOLUME`, `ROUTE.USER_VOLUME`, `INPUT.SOURCE`, the aux output states |
 | Never stored | The analyser, the signal generator, `FX.SUBHARM_SOLO`, `ROUTE.USER_MUTE` |
 
@@ -2563,7 +2610,7 @@ The UART and the I2C target carry exactly the same commands as USB. A client bui
 
 - **Status byte.** Every response starts with one status byte. `0x00` is success. `0x01` to `0x07` are transport conditions, and the command did not run. They are `0x01` busy, `0x04` bulk buffer held, `0x05` CRC error, `0x06` payload too large and `0x07` bad frame. `0x10` and up is the command's own result code (section 1.5), the same one a USB host reads from `SYS.LAST_RESULT`. Any non-zero status is a failure. Only `0x01`, `0x04` and `0x17` are worth retrying unchanged. Codes `0x02` and `0x03` are never sent by firmware 1.1.7, and old firmware answers the `SYS.PROTOCOL_INFO` probe with `0x02`.
 - **Sizes.** SET payloads are at most 64 bytes and GET replies at most 256 bytes, delivered whole, except `STORE.ALL_PARAMS`, which streams through the bulk buffer. A GET's `wLength` caps the reply as on USB, but `wLength` 0 means "the whole reply".
-- **USB only.** A few requests answer `VC_ERR_BLOCKED` (`0x16`) on UART and I2C. They are the `XPORT.UART_CONFIG` and `XPORT.I2C_CONFIG` SETs, both directions of `STORE.ALL_PARAMS_CHUNK` and `MEAS.RTA_BANDS_ALL`. `SYS.COMMAND_INFO` flag bits 0 and 1 mark them.
+- **USB only.** A few requests answer `VC_ERR_BLOCKED` (`0x16`) on UART and I2C. They are the `XPORT.UART_CONFIG` and `XPORT.I2C_CONFIG` SETs, both directions of `STORE.ALL_PARAMS_CHUNK`, `STORE.ERASE` and `MEAS.RTA_BANDS_ALL`. `SYS.COMMAND_INFO` flag bits 0 and 1 mark them.
 - **Bootloader.** `SYS.ENTER_BOOTLOADER` reboots once the response frame has gone out.
 - **`SYS.LAST_RESULT`** is kept per transport, so a UART client reads its own.
 
@@ -2576,6 +2623,8 @@ Every setting that can be written can be read back with the same command, by rul
 | Write | Readback |
 |---|---|
 | `STORE.PRESET_SAVE`, `STORE.PRESET_DELETE` | `STORE.DIRECTORY` (occupancy, active slot) |
+| `STORE.PRESET_UNDO` | `STORE.PRESET_UNDO` and `STORE.DIRECTORY`, then `STORE.ALL_PARAMS` on `BULK_INVALIDATED` |
+| `STORE.ERASE` | The device restarts |
 | `STORE.PRESET_LOAD` | `STORE.PRESET_ACTIVE`, then `STORE.ALL_PARAMS` on `BULK_INVALIDATED` |
 | `STORE.SAVE_NOW`, `STORE.SAVE_HOLD` | `STORE.SAVE_STATE`, or notification `SAVE_STATE` |
 | `STORE.RESET_SOUND` | `STORE.ALL_PARAMS` on `BULK_INVALIDATED` |
@@ -2737,6 +2786,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | EQ_BYPASS | [`FILTER.EQ_BYPASS`](#11-filter-0x06) | `0x0612` |  |
 | EQ_PROF | [`DIAG.EQ_PROF`](#18-diag-0xf0) | `0xF040` | `DSPI_EQ_PROF` |
 | EQ_PROF_RESET_MIN | [`DIAG.EQ_PROF_RESET_MIN`](#18-diag-0xf0) | `0xF041` | `DSPI_EQ_PROF` |
+| ERASE | [`STORE.ERASE`](#7-store-0x02) | `0x0231` |  |
 | EXT_STATUS | [`CS.EXT_STATUS`](#15-cs-0x0a) | `0x0A13` |  |
 | FW_VERSION | [`RADIO.FW_VERSION`](#17a-radio-0x0d) | `0x0D11` | `DSPI_RADIO` |
 | I2C_CONFIG | [`XPORT.I2C_CONFIG`](#16-xport-0x0b) | `0x0B11` |  |
@@ -2822,7 +2872,9 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | PRESET_DELETE | [`STORE.PRESET_DELETE`](#7-store-0x02) | `0x0212` |  |
 | PRESET_LOAD | [`STORE.PRESET_LOAD`](#7-store-0x02) | `0x0211` |  |
 | PRESET_NAME | [`STORE.PRESET_NAME`](#7-store-0x02) | `0x0213` |  |
+| PRESET_RECALL | [`STORE.PRESET_RECALL`](#7-store-0x02) | `0x0218` |  |
 | PRESET_SAVE | [`STORE.PRESET_SAVE`](#7-store-0x02) | `0x0210` |  |
+| PRESET_UNDO | [`STORE.PRESET_UNDO`](#7-store-0x02) | `0x0217` |  |
 | PROTOCOL_INFO | [`SYS.PROTOCOL_INFO`](#6-sys-0x01) | `0x0110` |  |
 | PSYBASS_CHARACTER | [`FX.PSYBASS_CHARACTER`](#13-fx-0x08) | `0x0844` |  |
 | PSYBASS_CUTOFF | [`FX.PSYBASS_CUTOFF`](#13-fx-0x08) | `0x0841` |  |

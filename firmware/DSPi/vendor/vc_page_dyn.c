@@ -164,8 +164,8 @@ static VcResult dyn_loud_enable_get(VcCtx *c) {
 static VcResult dyn_loud_enable_set(VcCtx *c) {
     loudness_enabled = (vc_in_u8(c, 0) != 0);
     loudness_recompute_pending = true;
-    uint8_t v = loudness_wire_enable(loudness_enabled, loudness_treble_enabled);
-    notify_param_write(offsetof(WireBulkParams, global.loudness_enabled), 1, &v);
+    uint8_t v = loudness_enabled ? 1 : 0;
+    notify_param_write(offsetof(WireBulkParams, loudness.enabled), 1, &v);
     return VC_OK;
 }
 
@@ -174,12 +174,11 @@ static VcResult dyn_loud_treble_get(VcCtx *c) {
     return VC_OK;
 }
 
-// The wire carries this as bit 1 of global.loudness_enabled, so that byte is what changes.
 static VcResult dyn_loud_treble_set(VcCtx *c) {
     loudness_treble_enabled = (vc_in_u8(c, 0) != 0);
     loudness_recompute_pending = true;
-    uint8_t v = loudness_wire_enable(loudness_enabled, loudness_treble_enabled);
-    notify_param_write(offsetof(WireBulkParams, global.loudness_enabled), 1, &v);
+    uint8_t v = loudness_treble_enabled ? 1 : 0;
+    notify_param_write(offsetof(WireBulkParams, loudness.treble), 1, &v);
     return VC_OK;
 }
 
@@ -194,7 +193,7 @@ static VcResult dyn_loud_ref_set(VcCtx *c) {
     float val = vc_clampf(raw, LOUDNESS_REF_SPL_MIN, LOUDNESS_REF_SPL_MAX);
     loudness_ref_spl = val;
     loudness_recompute_pending = true;
-    notify_param_write(offsetof(WireBulkParams, global.loudness_ref_spl), sizeof(float), &val);
+    notify_param_write(offsetof(WireBulkParams, loudness.ref_spl), sizeof(float), &val);
     return VC_OK;
 }
 
@@ -209,7 +208,7 @@ static VcResult dyn_loud_intensity_set(VcCtx *c) {
     float val = vc_clampf(raw, LOUDNESS_INTENSITY_MIN, LOUDNESS_INTENSITY_MAX);
     loudness_intensity_pct = val;
     loudness_recompute_pending = true;
-    notify_param_write(offsetof(WireBulkParams, global.loudness_intensity_pct), sizeof(float), &val);
+    notify_param_write(offsetof(WireBulkParams, loudness.intensity_pct), sizeof(float), &val);
     return VC_OK;
 }
 
@@ -222,7 +221,7 @@ static VcResult dyn_loud_mask_get(VcCtx *c) {
 static VcResult dyn_loud_mask_set(VcCtx *c) {
     loudness_output_mask = vc_in_u16(c, 0);
     uint16_t m = loudness_output_mask;
-    notify_param_write(offsetof(WireBulkParams, global.loudness_output_mask), 2, (const uint8_t *)&m);
+    notify_param_write(offsetof(WireBulkParams, loudness.output_mask), 2, (const uint8_t *)&m);
     return VC_OK;
 }
 

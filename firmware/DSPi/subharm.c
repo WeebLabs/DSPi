@@ -17,7 +17,7 @@
 #include "siggen.h"      // siggen_raw_mask: RAW outputs bypass the effect
 
 // Live configuration; vendor handlers write it and raise the pending flag,
-// the main loop recomputes + publishes.  Defaults match apply_factory_defaults.
+// the main loop recomputes + publishes.  Defaults match the sound records.
 volatile SubharmConfig subharm_config = {
     .enabled = false,
     .low_db = SUBHARM_DEFAULT_LOW,

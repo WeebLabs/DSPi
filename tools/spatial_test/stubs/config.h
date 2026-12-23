@@ -15,3 +15,5 @@
 #endif
 #define AUDIO_BUFFER_SAMPLES 192
 #define DSP_TIME_CRITICAL
+#define NUM_CHANNELS (PICO_RP2350 ? 16 : 6)   /* channel_links.h, through bulk_params.h */
+#define MAX_BANDS 12

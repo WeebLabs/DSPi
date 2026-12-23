@@ -39,7 +39,9 @@
 #include "crossover.h"
 #include "channel_links.h"
 #include "flash_clkdiv.h"
-#include "flash_storage.h"
+#include "preset_store.h"
+#include "flash_write.h"
+#include "sound_records.h"
 #include "restart.h"
 #include "save_policy.h"
 #include "settings_records.h"
@@ -581,11 +583,11 @@ static bool pwm_target_valid(int slot, const uint8_t target_types[]) {
 
 // The effective value of a slot setting the firmware changed after the host was told another.
 static void notify_slot_type(int i, uint8_t type) {
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, i2s_config.output_types) + i), 1, &type);
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_types) + i), 1, &type);
 }
 static void notify_slot_pins(int i) {
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins) + i), 1, &output_pins[i]);
-    notify_param_write((uint16_t)(offsetof(WireBulkParams, pins.pins_r) + i), 1, &output_pins_r[i]);
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pins) + i), 1, &output_pins[i]);
+    notify_param_write((uint16_t)(offsetof(WireBulkParams, wiring.record.output_pins_r) + i), 1, &output_pins_r[i]);
 }
 
 // Queued PWM levels take effect at once. Only while every PWM slot is stopped for a restart.
@@ -2440,7 +2442,7 @@ void core0_init() {
 #endif
 
     // Baseline the notification shadow from the fully-initialised live state.
-    // Must come after preset_boot_load() / apply_factory_defaults() so any
+    // Must come after preset_boot_load() so any
     // subsequent param_write call sees a truthful baseline and only emits
     // notifications on real changes.
     notify_init();
@@ -2493,8 +2495,7 @@ static void eq_band_apply(EqParamPacket p, uint16_t qpx) {
         wbp.q       = p.Q;
         wbp.gain_db = p.gain_db;
         uint16_t off = (uint16_t)(offsetof(WireBulkParams, crossovers)
-            + offsetof(WireCrossoverConfig, bands)
-            + ((uint16_t)p.channel * WIRE_MAX_XOVER_BANDS + local) * sizeof(WireBandParams));
+            + ((uint16_t)(p.channel - CH_OUT_1) * WIRE_MAX_XOVER_BANDS + local) * sizeof(WireBandParams));
         notify_param_write(off, sizeof(WireBandParams), &wbp);
     } else {
         // Store the LT target Qp before filter_recipes so it is in
@@ -2872,6 +2873,12 @@ static StateSwap state_swap_begin(void) {
 }
 
 static void state_swap_end(const StateSwap *w) {
+#if PICO_RP2350
+    // The ADAT receiver ran on. It lets go of its pin before an output may take it; its restart
+    // handler, or the switch handler, does the rest.
+    if (active_input_source == INPUT_SOURCE_ADAT && (adat_input_restart_pending || input_source_change_pending) &&
+        adat_input_get_state() != ADAT_INPUT_INACTIVE) adat_input_stop();
+#endif
     // Moves the outputs to the new wiring in one transition, or restarts them as they are. With
     // S/PDIF or wireless input the rings play on, muted, until the lock handshake restarts them.
     if (!apply_restored_outputs(w->old_types)) {
@@ -2881,7 +2888,10 @@ static void state_swap_end(const StateSwap *w) {
             complete_pipeline_reset();
     }
     if (input_source_change_pending) return;   // the switch handler starts the receiver
-    if (w->spdif && input_source_is_spdif(active_input_source)) spdif_input_start();
+    if (w->spdif && input_source_is_spdif(active_input_source)) {
+        spdif_input_start();
+        spdif_rx_pin_change_pending = false;   // this start used the new pin
+    }
     if (w->i2s && active_input_source == INPUT_SOURCE_I2S) {
         i2s_input_start(i2s_input_should_be_master());
         // This start used the new pins and channel count already.
@@ -2920,7 +2930,14 @@ static void device_settings_discard(void) {
     if (dac_differs) dac_hw_mute_init(NULL);
     WiringRecord wiring;
     settings_get(REC_WIRING, &wiring);
-    wiring_apply(&wiring, 0);
+    preset_wiring_revert();
+    if (wiring_is_own()) {
+        wiring_set_device_aside(&wiring);
+    } else {
+        const uint8_t now = active_input_source;
+        const uint8_t source = wiring_use_device(&wiring, NULL, now, 0);
+        input_source_settle(source, source == now ? INPUT_REQ_RESTATE : INPUT_REQ_HAND);
+    }
     if (uart_differs) ctrl_uart_last_status = uart_ctrl_apply(&device_settings.uart);
     if (i2c_differs) ctrl_i2c_last_status = i2c_ctrl_apply(&device_settings.i2c);
     if (dac_differs) (void)dac_hw_mute_set_config(&device_settings.dac_mute);
@@ -2928,6 +2945,53 @@ static void device_settings_discard(void) {
     notify_end_bulk();
     save_policy_discarded();
     state_swap_end(&w);
+}
+
+// Runs the preset request that waits next, if any. An edit of the list alone needs no mute.
+static void preset_service(void) {
+    PresetRequest rq;
+    if (!preset_request_next(&rq)) return;
+    if (rq.op == PRESET_OP_SAVE) {
+        if (!transient_region_flash_acquire()) return;   // busy: it waits with the audio playing
+        preset_request_take(&rq);
+        prepare_flash_write_operation();
+        uint8_t status = preset_save(rq.slot);
+        transient_region_flash_release();
+        complete_flash_write_operation_full();
+        if (status != PRESET_OK) save_policy_failed(status);
+        return;
+    }
+    const bool swap = preset_request_replaces_sound(&rq);
+    if (swap && !pipeline_reset_ready()) return;
+    preset_request_take(&rq);
+    StateSwap w;
+    if (swap) {
+        // The generator is a passing state, so a new sound always silences it.
+        siggen_stop_immediate(SIGGEN_STOP_PRESET);
+        rta_restart();
+        w = state_swap_begin();
+    }
+    notify_set_source(rq.by);        // an automation's load is not remembered
+    switch (rq.op) {
+        case PRESET_OP_DELETE:      preset_delete(rq.slot); break;
+        case PRESET_OP_UNDO:        preset_undo(); break;
+        case PRESET_OP_RESET_SOUND: sound_reset(); break;
+        default:                    (void)preset_load(rq.slot); break;
+    }
+    notify_set_source(PARAM_SRC_UNKNOWN);
+    if (swap) state_swap_end(&w);
+}
+
+static void erase_service(void) {
+    const uint8_t what = restart_erase_due();
+    if (!what || !transient_region_flash_acquire()) return;
+    prepare_flash_write_operation();
+    if (what & RESTART_ERASE_PRESETS) presets_erase();
+    if (what & RESTART_ERASE_DEVICE) settings_erase();
+#if DSPI_RADIO
+    if (what & RESTART_ERASE_WIRELESS) radio_sector_erase();
+#endif
+    restart_erased();
 }
 
 static void cs_result(uint8_t where, uint8_t status) {
@@ -3310,100 +3374,14 @@ int main(void) {
             }
         }
 
-        // Handle deferred preset operations.
-        // These were moved out of the USB IRQ to avoid:
-        //  - 45ms interrupt blackout from flash writes inside an ISR
-        //  - Missing pipeline reset after preset_load (stale consumer buffers
-        //    with old DSP parameters would play out for ~24ms)
-        //  - Delay line bleed-through when delay length changes between presets
+        // Preset operations, one per pass.
         {
-            extern volatile bool preset_load_pending;
-            extern volatile bool preset_save_pending;
-            extern volatile uint8_t pending_preset_load_slot;
-            extern volatile uint8_t pending_preset_save_slot;
-
-            // A pre-current slot needs the flash stage: the region is taken before the
-            // gate and held until the load, so a busy region waits unmuted.
-            static bool preset_load_region_held = false;
-            if (!preset_load_pending && preset_load_region_held) {
-                transient_region_flash_release();
-                preset_load_region_held = false;
-            }
-            bool load_needs_region = preset_load_pending && !preset_load_region_held &&
-                                     preset_load_needs_stage(pending_preset_load_slot);
-            if (load_needs_region) preset_load_region_held = transient_region_flash_acquire();
-            if (preset_load_pending && (preset_load_region_held || !load_needs_region) &&
-                pipeline_reset_ready()) {
-                preset_load_pending = false;
-                __dmb();
-                // Generator state is strictly transient: a preset load always
-                // silences it (audio is already muted here, so no fade).
-                siggen_stop_immediate(SIGGEN_STOP_PRESET);
-                rta_restart();
-
+            if (preset_wiring_due() && pipeline_reset_ready()) {
                 StateSwap w = state_swap_begin();
-                notify_set_source(pending_preset_load_by);   // an automation's load is not remembered
-                uint8_t load_status = preset_load(pending_preset_load_slot);
-                notify_set_source(PARAM_SRC_UNKNOWN);
-                if (preset_load_region_held) transient_region_flash_release();
-                preset_load_region_held = false;
-                // The slot changed after the check above: nothing was applied, so it retries.
-                if (load_status == PRESET_ERR_BUSY) preset_load_pending = true;
+                preset_wiring_settle();
                 state_swap_end(&w);
             }
-
-            if (preset_save_pending && transient_region_flash_acquire()) {
-                preset_save_pending = false;
-                __dmb();
-
-                // Even though save does not modify DSP parameters, it performs
-                // two flash writes (slot + index), each with long interrupt
-                // blackout.  Always do a full post-write resync so outputs
-                // cannot remain in a skewed/underfilled state.
-                prepare_flash_write_operation();
-                uint8_t status = preset_save(pending_preset_save_slot);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-                if (status != PRESET_OK) {
-                    printf("preset_save failed: slot=%u err=%u\n",
-                           (unsigned)pending_preset_save_slot, (unsigned)status);
-                }
-            }
-
-            extern volatile uint16_t preset_delete_mask;
-            if (preset_delete_mask) {
-                // Atomically snapshot and clear the mask so new deletes
-                // arriving during processing are captured in the next pass.
-                uint32_t flags = save_and_disable_interrupts();
-                uint16_t mask = preset_delete_mask;
-                preset_delete_mask = 0;
-                restore_interrupts(flags);
-
-                // Single prepare/complete bracket around all deletes —
-                // each preset_delete() does its own flash erase internally.
-                // The erase needs no stage; when the region is busy the
-                // index stays pending and the save service writes it.
-                bool dir_held = transient_region_flash_acquire();
-                prepare_flash_write_operation();
-                for (int slot = 0; slot < PRESET_SLOTS; slot++) {
-                    if (mask & (1u << slot)) {
-                        preset_delete(slot);
-                    }
-                }
-                if (dir_held) transient_region_flash_release();
-
-                complete_flash_write_operation_full();
-            }
-
-            if (sound_reset_pending && pipeline_reset_ready()) {
-                sound_reset_pending = false;
-                siggen_stop_immediate(SIGGEN_STOP_PRESET);
-                rta_restart();
-                StateSwap w = state_swap_begin();
-                sound_reset();
-                state_swap_end(&w);
-            }
-
+            preset_service();
             if (save_policy_discard_due() && pipeline_reset_ready()) device_settings_discard();
         }
 
@@ -3465,7 +3443,9 @@ int main(void) {
         }
 
         // Handle bulk parameter SET (deferred from USB IRQ)
-        if (bulk_params_pending && pipeline_reset_ready()) {
+        // It judges and stores the live wiring, so changes already accepted go first.
+        if (bulk_params_pending && !preset_request_before_bulk() && !wiring_changes_queued() &&
+            pipeline_reset_ready()) {
             StateSwap w = state_swap_begin();
             int err = bulk_params_apply(&transient_region.bulk);
             // The flag guards bulk_param_buf against a new acquire, so it drops
@@ -3497,7 +3477,7 @@ int main(void) {
                     i2s_clock_mode = pending_i2s_clock_mode;
                     uint8_t wire_mode = i2s_clock_mode;
                     notify_param_write(offsetof(WireBulkParams,
-                                                input_config.i2s_clock_mode),
+                                                wiring.record.i2s_clock_mode),
                                        1, &wire_mode);
                 }
             } else if (pending_i2s_clock_mode == i2s_clock_mode) {
@@ -3550,7 +3530,7 @@ int main(void) {
                 // Notify at apply time (mirrors the input-source pattern).
                 uint8_t wire_mode = i2s_clock_mode;
                 notify_param_write(offsetof(WireBulkParams,
-                                            input_config.i2s_clock_mode),
+                                            wiring.record.i2s_clock_mode),
                                    1, &wire_mode);
             }
         }
@@ -3568,10 +3548,10 @@ int main(void) {
                 adat_clock_mode_change_pending = false;
                 __dmb();
                 adat_clock_mode = pending_adat_clock_mode;
-                uint8_t wire_mode_p1 = (uint8_t)(adat_clock_mode + 1);
+                uint8_t wire_mode = adat_clock_mode;
                 notify_param_write(offsetof(WireBulkParams,
-                                            input_config.adat_clock_mode_p1),
-                                   1, &wire_mode_p1);
+                                            wiring.record.adat_input_clock_mode),
+                                   1, &wire_mode);
             } else if (pipeline_reset_ready()) {
                 adat_clock_mode_change_pending = false;
                 __dmb();
@@ -3595,10 +3575,10 @@ int main(void) {
                 // The ADAT main-loop block owns drain/prefill/enable and the
                 // DAC-mute release (preset_loading is set).
 
-                uint8_t wire_mode_p1 = (uint8_t)(adat_clock_mode + 1);
+                uint8_t wire_mode = adat_clock_mode;
                 notify_param_write(offsetof(WireBulkParams,
-                                            input_config.adat_clock_mode_p1),
-                                   1, &wire_mode_p1);
+                                            wiring.record.adat_input_clock_mode),
+                                   1, &wire_mode);
 #endif
             }
         }
@@ -3890,7 +3870,7 @@ int main(void) {
                 // Source tag carries through from the SET dispatcher if
                 // this came from INPUT.SOURCE.
                 uint8_t wire_src = (uint8_t)active_input_source;
-                notify_param_write(offsetof(WireBulkParams, input_config.input_source),
+                notify_param_write(offsetof(WireBulkParams, input.source),
                                    1, &wire_src);
                 // The active input channel count can change with the source
                 // (USB alt count / I2S count / stereo for S/PDIF).  Push the
@@ -3907,7 +3887,6 @@ int main(void) {
         // preset load) while that input is the live source; restart picks up
         // the new GPIO via spdif_rx_active_pin(). RX library teardown is too
         // heavy for USB ISR context, so we run stop/start here.
-        extern volatile bool spdif_rx_pin_change_pending;
         if (spdif_rx_pin_change_pending) {
             spdif_rx_pin_change_pending = false;
             if (input_source_is_spdif(active_input_source) &&
@@ -3931,8 +3910,7 @@ int main(void) {
         if (adat_input_restart_pending) {
             adat_input_restart_pending = false;
 #if PICO_RP2350
-            if (active_input_source == INPUT_SOURCE_ADAT &&
-                adat_input_get_state() != ADAT_INPUT_INACTIVE) {
+            if (active_input_source == INPUT_SOURCE_ADAT) {
                 // Fade first, for the same reason as the SPDIF pin swap
                 // above: stopping the receiver removes the producer.
                 pipeline_settle_to_silence();
@@ -3964,6 +3942,7 @@ int main(void) {
 
         // After everything that applies a change, so a save can use the mute it opened.
         save_service();
+        erase_service();
         restart_service();
 
         LOOP_PROF(LP_DELIVERY_END);

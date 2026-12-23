@@ -221,8 +221,6 @@ int main(void) {
     CHECK(matches(current_loudness_coeffs, 10, 87, 200, 96000), "treble off: differs from bass-only model");
     double g12 = kernel_gain_db(current_loudness_coeffs, 12500, 96000, NULL);
     CHECK(fabs(g12 - model_db(12500, 10, 87, 200, 96000)) < 0.2, "treble off: kernel 12.5 kHz gain %.3f dB", g12);
-    CHECK(loudness_wire_enable(false, false) == 0 && loudness_wire_enable(true, true) == 1 &&
-          loudness_wire_enable(true, false) == 3, "wire enable byte encoding");
     model_treble = true;
 
     fw.en = true; fw.treble = true; fw.idx = 30; fw.spl = 87; fw.inten = 100; fw.rate = 48000;

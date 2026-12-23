@@ -18,7 +18,7 @@
 
 #include "control_surfaces_display.h"
 #include "config.h"
-#include "flash_storage.h"
+#include "preset_store.h"
 #include "settings_records.h"
 #include "usb_audio.h"
 #include "audio_input.h"

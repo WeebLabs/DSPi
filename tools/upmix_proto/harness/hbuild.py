@@ -28,7 +28,7 @@ def tree_sources():
 
 
 def head_bulk(rev='HEAD'):
-    """bulk_params.h as committed at rev (self-contained, so it builds on the host)."""
+    """bulk_params.h as committed at rev."""
     return subprocess.check_output(['git', '-C', REPO, 'show', '%s:firmware/DSPi/bulk_params.h' % rev]).decode()
 
 
@@ -45,6 +45,8 @@ def build(src_c, src_h, new, bulk_h=None):
     open(os.path.join(d, 'upmix.h'), 'w').write(src_h)
     if bulk_h is not None:   # the real wire layout instead of the offset stub
         open(os.path.join(d, 'bulk_params.h'), 'w').write(bulk_h)
+        for f in ('channel_links.h', 'limiter.h', 'wiring_record.h', 'dac_hw_mute.h'):   # what it includes
+            shutil.copy(os.path.join(FW, f), d)
     shutil.copy(os.path.join(HERE, 'harness.c'), d)
     so = os.path.join(d, 'libupmix.so')
     # No FMA contraction, so the host result is comparable operation for operation.

@@ -21,8 +21,6 @@
 #include "ac3_config.h"
 #include "hardware/sync.h"
 
-extern volatile bool spdif_rx_pin_change_pending;
-
 // ---- Source ----
 
 static VcResult input_source_get(VcCtx *c) {
@@ -111,8 +109,9 @@ static VcResult input_spdif_rx_pin_set(VcCtx *c) {
         spdif_index_for_source(active_input_source) == index)
         spdif_rx_pin_change_pending = true;
     uint16_t off = (index == 0)
-        ? (uint16_t)offsetof(WireBulkParams, input_config.spdif_rx_pin)
-        : (uint16_t)(offsetof(WireBulkParams, input_config.spdif_rx_pin_ext) + (index - 1));
+        ? (uint16_t)offsetof(WireBulkParams, wiring.record.spdif_rx_pin)
+        : (index == 3) ? (uint16_t)offsetof(WireBulkParams, wiring.record.spdif_rx_pin4)
+        : (uint16_t)(offsetof(WireBulkParams, wiring.record.spdif_rx_pin_ext) + (index - 1));
     notify_param_write(off, 1, &new_pin);
     return VC_OK;
 }
@@ -132,9 +131,9 @@ static bool spdif_cut_allowed(uint8_t enabled, uint8_t count) {
     return true;
 }
 
-static void notify_input_enable(void) {
-    uint8_t enc = (uint8_t)(input_enable_mask() + 1);   // wire field is the mask plus one
-    notify_param_write(offsetof(WireBulkParams, input_config.input_enable_p1), 1, &enc);
+static void notify_input_blocks(void) {
+    uint8_t v = input_blocks_encode(spdif_rx_enabled, spdif_rx_count, i2s_input_enabled);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.input_blocks), 1, &v);
 }
 
 // One path for both S/PDIF block SETs: cut check, all-or-nothing pin check, install.
@@ -143,13 +142,9 @@ static VcResult spdif_block_set(uint8_t enabled, uint8_t count) {
     if (!spdif_cut_allowed(enabled, count)) return VC_ERR_STATE;
     uint8_t st = pin_start_check_spdif_rx(enabled, count);
     if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
-    bool en_changed = enabled != spdif_rx_enabled;
-    bool count_changed = count != spdif_rx_count;
     spdif_rx_enabled = enabled;
     spdif_rx_count = count;
-    if (count_changed)
-        notify_param_write(offsetof(WireBulkParams, input_config.spdif_rx_count), 1, &spdif_rx_count);
-    if (en_changed) notify_input_enable();
+    notify_input_blocks();
     return VC_OK;
 }
 
@@ -230,8 +225,8 @@ static VcResult input_i2s_rx_pin_set(VcCtx *c) {
             i2s_input_restart_pending = true;
     }
     uint16_t off = (pair == 0)
-        ? (uint16_t)offsetof(WireBulkParams, input_config.i2s_rx_pin)
-        : (uint16_t)(offsetof(WireBulkParams, input_config.i2s_rx_pin_ext) + (pair - 1));
+        ? (uint16_t)offsetof(WireBulkParams, wiring.record.i2s_rx_pin)
+        : (uint16_t)(offsetof(WireBulkParams, wiring.record.i2s_rx_pin_ext) + (pair - 1));
     notify_param_write(off, 1, &i2s_rx_pin[pair]);
     return VC_OK;
 }
@@ -259,7 +254,7 @@ static VcResult input_i2s_rx_channels_set(VcCtx *c) {
             i2s_input_restart_pending = true;
             notify_push_input_format(active_input_channel_count());
         }
-        notify_param_write(offsetof(WireBulkParams, input_config.i2s_input_channels),
+        notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_input_channels),
                            1, &i2s_input_channels);
     }
     return VC_OK;
@@ -279,7 +274,7 @@ static VcResult input_i2s_rx_enable_set(VcCtx *c) {
     uint8_t st = pin_start_check_i2s_rx(v, (uint8_t)(i2s_input_channels / 2));
     if (st != PIN_CONFIG_SUCCESS) return vc_from_pin_status(st);
     i2s_input_enabled = v;
-    notify_input_enable();
+    notify_input_blocks();
     return VC_OK;
 }
 
@@ -294,8 +289,8 @@ static VcResult input_i2s_rx_rate_set(VcCtx *c) {
     uint32_t rate = vc_in_u32(c, 0);
     if (rate != 44100 && rate != 48000 && rate != 96000) return VC_ERR_VALUE;
     i2s_input_rate = rate;
-    uint8_t enc = i2s_rate_encode(rate);
-    notify_param_write(offsetof(WireBulkParams, input_config.i2s_input_rate), 1, &enc);
+    uint8_t enc = (uint8_t)(i2s_rate_encode(rate) + 1);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.i2s_input_rate_p1), 1, &enc);
     bool rate_authority_active =
         (active_input_source == INPUT_SOURCE_I2S && !i2s_slave_mode_active()) ||
         (active_input_source == INPUT_SOURCE_ADAT && adat_clock_mode == ADAT_CLOCK_MODE_MASTER);
@@ -329,7 +324,7 @@ static VcResult input_adat_rx_enable_set(VcCtx *c) {
         if (source_live(INPUT_SOURCE_ADAT)) return VC_ERR_STATE;
         adat_input_enabled = 0;
     }
-    notify_input_enable();
+    notify_param_write(offsetof(WireBulkParams, wiring.record.adat_input_enabled), 1, &adat_input_enabled);
     return VC_OK;
 }
 
@@ -353,8 +348,7 @@ static VcResult input_adat_rx_pin_set(VcCtx *c) {
         adat_input_pin = pin;
         if (active_input_source == INPUT_SOURCE_ADAT) adat_input_restart_pending = true;
     }
-    uint8_t wire_pin = (adat_input_pin == 0xFF) ? 0 : adat_input_pin;   // wire 0 = unset
-    notify_param_write(offsetof(WireBulkParams, input_config.adat_input_pin), 1, &wire_pin);
+    notify_param_write(offsetof(WireBulkParams, wiring.record.adat_input_pin), 1, &adat_input_pin);
     return VC_OK;
 }
 
@@ -422,12 +416,9 @@ static VcResult input_decode_config_set(VcCtx *c) {
     Ac3Config cfg = { vc_in_u8(c, 0), vc_in_u8(c, 1), vc_in_u8(c, 2) };
     if (ac3_config_sanitize(&cfg)) return VC_ERR_VALUE;
     ac3_config = cfg;
-    // The wire fields are the values plus one (bulk_params.h WireAc3Params).
-    uint8_t enc[3] = { (uint8_t)(cfg.enabled + 1), (uint8_t)(cfg.drc_mode + 1),
-                       (uint8_t)(cfg.dialnorm_mode + 1) };
-    notify_param_write(offsetof(WireBulkParams, ac3.enabled_p1), 1, &enc[0]);
-    notify_param_write(offsetof(WireBulkParams, ac3.drc_mode_p1), 1, &enc[1]);
-    notify_param_write(offsetof(WireBulkParams, ac3.dialnorm_mode_p1), 1, &enc[2]);
+    notify_param_write(offsetof(WireBulkParams, ac3.enabled), 1, &cfg.enabled);
+    notify_param_write(offsetof(WireBulkParams, ac3.drc_mode), 1, &cfg.drc_mode);
+    notify_param_write(offsetof(WireBulkParams, ac3.dialnorm_mode), 1, &cfg.dialnorm_mode);
     return VC_OK;
 }
 

@@ -21,7 +21,6 @@
 #include "crossfeed.h"
 #include "spatial.h"
 #include "leveller.h"
-#include "flash_storage.h"
 #include "core1_worker.h"
 #include "siggen.h"
 #include "rta.h"
@@ -166,6 +165,8 @@ static int32_t vol_mul_master_prev_q15 = 0;
 // `sample_count` each call, giving a time-based transition that is consistent
 // across 44.1/48/96 kHz.
 #define PRESET_MUTE_TRANSITION_MS 8u
+volatile bool preset_loading = false;
+volatile uint32_t preset_mute_counter = 0;
 static float preset_mute_smooth_gain = 1.0f;  // 1.0 = full level, 0.0 = muted
 
 // Second, independent mute request used by the pipeline-reset fade-out
@@ -1400,7 +1401,6 @@ static bool output_rings_pre_give(uint32_t frames) {
         // An episode is an underrun only if a producer owed audio throughout.
         // Any part in a mute window or a closed USB stream excuses it: a host
         // stops sending a few ms before it selects alt 0.
-        extern volatile bool preset_loading;
         bool owed = !preset_loading &&
             (active_input_source != INPUT_SOURCE_USB || usb_audio_alt_set != 0 || siggen_running);
         if (!owed) output_rings_dry = RINGS_DRY_EXCUSED;

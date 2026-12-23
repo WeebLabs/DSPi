@@ -136,6 +136,12 @@ bool input_source_request(uint8_t src, uint8_t by) {
     return true;
 }
 
+void input_source_settle(uint8_t src, uint8_t by) {
+    if (input_source_request(src, by)) return;
+    if (!input_source_change_pending && !input_source_selectable(active_input_source))
+        input_source_queue(INPUT_SOURCE_USB, by);
+}
+
 _Static_assert(INPUT_SOURCE_LAST < 16, "INPUT.SOURCES masks are u16");
 uint32_t input_sources_masks(void) {
     uint32_t valid = 0, selectable = 0;

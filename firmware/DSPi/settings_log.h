@@ -9,15 +9,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "flash_layout.h"
+#include "flash_records.h"
 
 #define SETTINGS_LOG_MAX_TAGS  64   // tags are 1..63
-
-typedef struct {
-    uint8_t     tag;
-    uint8_t     version;
-    uint16_t    len;
-    const void *data;      // RAM or flash
-} LogRecord;
 
 // Reads both banks and picks the newest valid one. Reads flash only.
 void settings_log_mount(void);
@@ -40,5 +34,8 @@ bool settings_log_write(const LogRecord *list, unsigned count, uint8_t *page);
 // is allowed, but not while a save may still be undone: a clean-up drops the older values.
 // False when nothing was due.
 bool settings_log_service(uint8_t *page);
+
+// Forgets everything. Takes over a second.
+bool settings_log_erase(void);
 
 #endif // SETTINGS_LOG_H
