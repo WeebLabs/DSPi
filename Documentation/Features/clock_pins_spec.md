@@ -1,6 +1,6 @@
 # I2S Clock-Pin Mode Specification (Unified / Split BCK+LRCLK Pairs)
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7). 2026-07-10: initial version*
+*Last updated: 2026-12-23 (both settings save themselves). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7). 2026-07-10: initial version*
 
 This document specifies the I2S clock-pin mode feature: what it does, the
 complete host-facing control surface (vendor commands, validation rules,
@@ -183,14 +183,10 @@ bulk snapshot, `clock_pin_mode_p1 != 0` still marks firmware with the feature.
 
 ## 6. Persistence
 
-Both settings are part of the physical IO block and follow the existing
-**output-config mode** selection (`STORE.OUTPUT_CONFIG_MODE`):
-
-- WITH_PRESET (default): saved into the active preset by `STORE.PRESET_SAVE`
-  and restored on preset load, with the device-global directory value as the
-  baseline for presets that predate the fields.
-- INDEPENDENT: the live values survive preset loads; snapshot them
-  device-globally with `STORE.OUTPUT_CONFIG_SAVE`; restored at boot.
+Both settings belong to the device, in its wiring record. They save themselves
+(see "Saving device settings" in `../commands.md`) and are restored at boot. A
+preset load never touches them. The formats below are those of firmware before
+1.1.7-beta4, which the first boot converts.
 
 Formats:
 
@@ -220,8 +216,7 @@ broken clock pair.
 2. SET `CLOCK.I2S_CLOCK_PIN_MODE` to 1. Handle `VC_ERR_PIN_IN_USE` by prompting the
    user to free the conflicting pin or choose another pair; handle
    `VC_ERR_STATE` by offering to temporarily switch I2S output slots to SPDIF.
-3. Persist: `STORE.PRESET_SAVE` (WITH_PRESET) or `STORE.OUTPUT_CONFIG_SAVE`
-   (INDEPENDENT), as for any IO change.
+3. Nothing else is needed. The change saves itself.
 
 ### UI guidance
 

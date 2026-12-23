@@ -1,6 +1,6 @@
 # I2S Input Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (pin and rate are device settings that save themselves). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 **Firmware version:** introduced 2026-06-11 (wire format V12, preset slot V17)
 **Audience:** host application developers integrating I2S input support, plus firmware maintainers. Everything an app needs (commands, payloads, sequences, notifications, persistence, edge cases) is in this document; firmware internals are summarized at the end with pointers into the source.
@@ -316,22 +316,17 @@ All four bytes reflect live state. `i2s_input_rate` uses the enum encoding, not 
 
 | Item | PresetSlot (V17) | Device-global block (`FlashOutputConfig`) | Applied by |
 |---|---|---|---|
-| `input_source` | yes (V13+) | no | preset load (deferred switch) |
-| `i2s_rx_pin` | yes (V17+, 0 = unset) | yes (claimed reserved byte, 0 = unset) | output-config mode rules |
-| `i2s_input_rate` | yes (V17+, enum) | yes (stored +1, 0 = unset) | output-config mode rules |
+| `input_source` | yes (V13+) | no | preset load (deferred switch), and remembered by the device |
+| `i2s_rx_pin` | yes (V17+, 0 = unset) | yes (claimed reserved byte, 0 = unset) | boot, from the wiring record |
+| `i2s_input_rate` | yes (V17+, enum) | yes (stored +1, 0 = unset) | boot, from the wiring record |
 
-The I2S pin and rate follow the existing **output-config mode** (`STORE.OUTPUT_CONFIG_MODE`):
-
-- **With-preset mode:** `STORE.PRESET_SAVE` captures the live pin/rate into the slot; preset load restores them.
-- **Independent mode:** presets do not touch them; `STORE.OUTPUT_CONFIG_SAVE` persists the live values device-globally and boot restores them.
-
-Vendor SETs (`INPUT.I2S_RX_RATE`, `INPUT.I2S_RX_PIN`) are always RAM-live only; nothing hits flash until the user saves a preset or the output config. Apps should surface this the same way they do for output pins.
+The I2S pin and rate belong to the device. A change takes effect at once and saves itself (see "Saving device settings" in `../commands.md`). A preset load never touches them. The table shows the formats of firmware before 1.1.7-beta4, which the first boot converts.
 
 ### 6.2 Flash format details
 
 - `SLOT_DATA_VERSION` is now **17**: `i2s_rx_pin` and `i2s_input_rate` are appended after the V16 crossover block (struct grows 2 bytes). Older slots remain CRC-valid via the per-version size table; V16-and-older slots simply leave the live pin/rate alone on load.
 - The device-global `FlashOutputConfig` stores the rate as **encoding + 1** so that directories written by older firmware (zeros in reserved bytes) read as "unset" instead of 44.1 kHz. Slot storage uses the plain enum because reads are gated on `version >= 17`.
-- Factory reset returns the I2S pin/rate to defaults (GPIO 4, 48 kHz) per the normal factory-defaults flow, and queues the standard deferred switch to USB, which stops the input and applies the retained USB rate.
+- `STORE.RESET_SOUND` leaves the I2S pin, rate and the selected input alone.
 
 ### 6.3 Loading a preset that selects I2S
 
@@ -373,7 +368,7 @@ The firmware guarantees the left/right word framing of the input can never silen
 | SET BCK pin while an output slot is I2S | STALL with `VC_ERR_STATE` (pre-existing rule) |
 | SET BCK pin while I2S input active, no I2S outputs | Accepted; input restarts on new pins |
 | Output type switched while I2S input active | Input suspends and restarts with re-elected clock role automatically |
-| Preset save/load, factory reset, bulk apply while I2S active | Input suspended across the flash blackout / state swap and restarted after, same as SPDIF RX |
+| Preset save/load, sound reset, bulk apply while I2S active | Input suspended across the flash blackout / state swap and restarted after, same as SPDIF RX |
 | Source pin floating (nothing connected) | Undefined samples (often noise); use peak meters to detect |
 | Output pins changed (`OUTPUT.PIN`) while I2S input active | No input restart needed; firmware re-phases automatically |
 | Windows volume slider / mute while on I2S | No audible effect (matches SPDIF policy); use user/master volume commands |
@@ -391,7 +386,7 @@ App developers can stop reading here. Full detail lives in `Documentation/curren
 - **Capture path:** IRQ-less two-channel DMA ring (data channel with write-address wrap chained to a reload channel that re-triggers it). `i2s_input_poll()` in the main loop converts and feeds `process_input_block()`, capped at 192 frames per call. 4 KB ring on RP2040, 8 KB on RP2350.
 - **Slave resync invariant:** `complete_pipeline_reset()` and `enable_outputs_in_sync()` end with `i2s_input_resync()`, because restarting the I2S TX clock master resets LRCLK phase under a running slave input. Any new code path that restarts the TX master must go through those functions.
 - **Rate handling:** `i2s_input_rate` global; applied via the standard `pending_rate` / `rate_change_pending` deferral. `perform_rate_change()` now also updates `audio_state.freq` (fixing a pre-existing stale-rate defect on SPDIF-driven changes) and brackets the input with stop/restart.
-- **Suspension sites** mirror SPDIF RX: rate change, type switches, flash-write brackets (`resume_i2s_after_flash()`), preset load, factory reset, bulk apply, input switch, plus the deferred hot-swap handler for data-pin/BCK changes.
+- **Suspension sites** mirror SPDIF RX: rate change, type switches, flash-write brackets (`resume_i2s_after_flash()`), preset load, sound reset, bulk apply, input switch, plus the deferred hot-swap handler for data-pin/BCK changes.
 
 ### Hardware test matrix
 

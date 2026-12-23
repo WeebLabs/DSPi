@@ -10,6 +10,8 @@
 #include "flash_write.h"
 #include "i2c_control.h"
 #include "limiter.h"
+#include "audio_input.h"
+#include "lg_sound_sync.h"
 #include "output_latency.h"
 #include "settings_import.h"
 #include "status_led.h"
@@ -26,30 +28,49 @@ DeviceSettings device_settings;
 typedef struct {
     uint16_t size;
     uint8_t  version;                  // raised only when a layout cannot be extended
-    void    *ram;                      // live copy in device_settings, else NULL
-    const void *(*live)(void *buf);    // rows without `ram`: the live value, packed into buf if need be
+    uint8_t  kind;                     // REC_KIND_*
+    void    *ram;                      // in device_settings: what a save stores, else NULL
+    const void *(*live)(void *buf);    // the live value, packed into buf if need be
     void   (*defaults)(void *rec);     // NULL: all zeros
     void   (*check)(void *rec);        // replaces every bad value
+    void   (*apply)(const void *rec);  // makes it live, NULL when main.c does that itself
 } RecordRow;
 
 // ---------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------
 
-static void index_defaults(void *rec) {
-    *(PresetIndex *)rec = (PresetIndex){.startup_mode = PRESET_STARTUP_SPECIFIED,
-                                        .output_config_mode = OUTPUT_CONFIG_MODE_WITH_PRESET,
-                                        .master_volume_mode = MASTER_VOLUME_MODE_INDEPENDENT};
+static float in_range(float v, float lo, float hi, float dflt) {
+    return v != v ? dflt : v < lo ? lo : v > hi ? hi : v;
 }
+
 static void index_check(void *rec) {
     PresetIndex *p = rec;
-    if (p->startup_mode > PRESET_STARTUP_LAST_ACTIVE) p->startup_mode = PRESET_STARTUP_SPECIFIED;
-    if (p->default_slot >= PRESET_SLOTS) p->default_slot = 0;
-    if (p->last_active_slot >= PRESET_SLOTS) p->last_active_slot = p->default_slot;
+    if (p->last_active_slot >= PRESET_SLOTS) p->last_active_slot = 0;
     if (p->previous_slot > PRESET_SLOTS) p->previous_slot = 0;
     p->slot_occupied &= (1u << PRESET_SLOTS) - 1u;
-    if (p->output_config_mode > OUTPUT_CONFIG_MODE_WITH_PRESET) p->output_config_mode = OUTPUT_CONFIG_MODE_INDEPENDENT;
-    if (p->master_volume_mode > MASTER_VOLUME_MODE_WITH_PRESET) p->master_volume_mode = MASTER_VOLUME_MODE_INDEPENDENT;
+}
+
+static void startup_defaults(void *rec) {
+    *(StartupConfig *)rec = (StartupConfig){.preset_mode = PRESET_STARTUP_LAST_ACTIVE,
+                                            .volume_mode = STARTUP_VOLUME_LAST,
+                                            .volume_db = MASTER_VOL_DEFAULT_DB};
+}
+static void startup_check(void *rec) {
+    StartupConfig *p = rec;
+    float db = p->volume_db;
+    if (p->preset_mode > PRESET_STARTUP_LAST_ACTIVE) p->preset_mode = PRESET_STARTUP_LAST_ACTIVE;
+    if (p->preset_slot >= PRESET_SLOTS) p->preset_slot = 0;
+    if (p->volume_mode > STARTUP_VOLUME_FIXED) p->volume_mode = STARTUP_VOLUME_LAST;
+    p->volume_db = in_range(db, MASTER_VOL_MUTE_DB, MASTER_VOL_MAX_DB, MASTER_VOL_DEFAULT_DB);
+}
+
+static void timing_defaults(void *rec) {
+    *(SaveTiming *)rec = (SaveTiming){.mode = SAVE_AFTER_DELAY, .seconds = 3};
+}
+static void timing_check(void *rec) {
+    const SaveTiming *t = rec;
+    if (t->mode > SAVE_WHEN_SILENT || t->seconds < 1 || t->seconds > 60) timing_defaults(rec);
 }
 
 _Static_assert(PRESET_NAME_LEN == 32 && INPUT_SOURCE_NAME_LEN == 32 && DEVICE_NAME_LEN == 32 &&
@@ -68,8 +89,26 @@ static const void *wiring_live(void *buf) { wiring_from_live(buf); return buf; }
 static const void *volume_live(void *buf) { *(float *)buf = master_volume_db; return buf; }
 static void volume_defaults(void *rec) { *(float *)rec = MASTER_VOL_DEFAULT_DB; }
 static void volume_check(void *rec) {
-    if (!isfinite(*(float *)rec)) volume_defaults(rec);
+    float *v = rec;
+    *v = in_range(*v, MASTER_VOL_MUTE_DB, MASTER_VOL_MAX_DB, MASTER_VOL_DEFAULT_DB);
 }
+
+static const void *user_volume_live(void *buf) { *(int16_t *)buf = audio_state.volume; return buf; }
+static void user_volume_check(void *rec) {
+    int16_t *v = rec;
+    if (*v > 0) *v = 0;
+    if (*v < -(CENTER_VOLUME_INDEX * 256)) *v = -(CENTER_VOLUME_INDEX * 256);
+}
+
+static const void *input_source_live(void *buf) { *(uint8_t *)buf = active_input_source; return buf; }
+static void input_source_check(void *rec) {
+    if (!input_source_valid(*(uint8_t *)rec)) *(uint8_t *)rec = INPUT_SOURCE_USB;
+}
+
+static const void *lg_live(void *buf) { *(uint8_t *)buf = lg_sound_sync_get_enabled() ? 1 : 0; return buf; }
+static void lg_defaults(void *rec) { *(uint8_t *)rec = LG_SOUND_SYNC_DEFAULT_ENABLED ? 1 : 0; }
+static void lg_check(void *rec) { *(uint8_t *)rec = *(uint8_t *)rec != 0; }
+static void lg_apply(const void *rec) { lg_sound_sync_set_enabled(*(const uint8_t *)rec != 0); }
 
 // The common PCM5102A wiring, switched off.
 static void dac_mute_defaults(void *rec) {
@@ -83,7 +122,6 @@ static void dac_mute_check(void *rec) {
 }
 
 // The control interfaces' pins are judged when they come up.
-static const void *uart_live(void *buf) { (void)uart_ctrl_live_config(buf); return buf; }
 static void uart_defaults(void *rec) {
     *(UartCtrlConfig *)rec = (UartCtrlConfig){.tx_pin = UART_CTRL_DEFAULT_TX_PIN,
                                               .rx_pin = UART_CTRL_DEFAULT_RX_PIN,
@@ -95,7 +133,6 @@ static void uart_check(void *rec) {
         u->baud < UART_CTRL_BAUD_MIN || u->baud > UART_CTRL_BAUD_MAX) uart_defaults(rec);
     if (u->notify_enable > 1) u->notify_enable = 0;
 }
-static const void *i2c_live(void *buf) { (void)i2c_ctrl_live_config(buf); return buf; }
 static void i2c_defaults(void *rec) {
     *(I2cCtrlConfig *)rec = (I2cCtrlConfig){.sda_pin = I2C_CTRL_DEFAULT_SDA_PIN,
                                             .scl_pin = I2C_CTRL_DEFAULT_SCL_PIN,
@@ -107,39 +144,18 @@ static void i2c_check(void *rec) {
         i->address < I2C_CTRL_ADDRESS_MIN || i->address > I2C_CTRL_ADDRESS_MAX) i2c_defaults(rec);
 }
 
-static const void *limiter_live(void *buf) {
-    WireLimiterOutput *o = buf;
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++)
-        o[k] = (WireLimiterOutput){.enabled = limiter_config[k].enabled ? 1 : 0,
-                                   .link_group = limiter_config[k].link_group,
-                                   .threshold_db = limiter_config[k].threshold_db,
-                                   .release_ms = limiter_config[k].release_ms};
-    return buf;
-}
-static void limiter_defaults(void *rec) {
-    WireLimiterOutput *o = rec;
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++)
-        o[k] = (WireLimiterOutput){.threshold_db = LIMITER_DEFAULT_THRESHOLD,
-                                   .release_ms = LIMITER_DEFAULT_RELEASE};
-}
-static float in_range(float v, float lo, float hi, float dflt) {
-    return v != v ? dflt : v < lo ? lo : v > hi ? hi : v;
-}
-static void limiter_check(void *rec) {
-    WireLimiterOutput *o = rec;
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        o[k].enabled = o[k].enabled != 0;
-        if (o[k].link_group > LIMITER_LINK_GROUP_MAX) o[k].link_group = 0;
-        o[k].threshold_db = in_range(o[k].threshold_db, LIMITER_THRESHOLD_MIN, LIMITER_THRESHOLD_MAX,
-                                     LIMITER_DEFAULT_THRESHOLD);
-        o[k].release_ms = in_range(o[k].release_ms, LIMITER_RELEASE_MIN, LIMITER_RELEASE_MAX,
-                                   LIMITER_DEFAULT_RELEASE);
-    }
+static const void *limiter_live(void *buf) { (void)buf; return limiter_config; }
+static void limiter_defaults(void *rec) { limiter_config_defaults(rec); }
+static void limiter_check(void *rec) { limiter_config_check(rec); }
+static void limiter_apply(const void *rec) {
+    memcpy(limiter_config, rec, sizeof limiter_config);
+    limiter_update_pending = true;
 }
 
 static const void *ac3_live(void *buf) { (void)buf; return &ac3_config; }
 static void ac3_defaults(void *rec) { ac3_config_defaults(rec); }
 static void ac3_check(void *rec) { (void)ac3_config_sanitize(rec); }
+static void ac3_apply(const void *rec) { ac3_config = *(const Ac3Config *)rec; }
 
 static const void *latency_live(void *buf) { *(uint8_t *)buf = output_latency_requested(); return buf; }
 static void latency_defaults(void *rec) { *(uint8_t *)rec = OUTPUT_LATENCY_DEFAULT; }
@@ -151,6 +167,7 @@ static const void *led_live(void *buf) { *(uint8_t *)buf = status_led_mode(); re
 static void led_check(void *rec) {
     if (*(uint8_t *)rec > STATUS_LED_OFF) *(uint8_t *)rec = STATUS_LED_BLINK;
 }
+static void led_apply(const void *rec) { status_led_set(*(const uint8_t *)rec); }
 
 // Control Surfaces entries get a shallow check here; the engine judges each one as it loads.
 // The layout byte is always the current one: LogRecord.version tells layouts apart.
@@ -203,31 +220,44 @@ static void cs_display_check(void *rec) {
     }
 }
 
-static const void *cs_auto_live(void *buf) { (void)buf; return cs_auto_config(); }
+static const void *cs_auto_live(void *buf) { cs_auto_to_store(buf); return buf; }
+// Judged when an aux output comes up with its value.
+static void aux_check(void *rec) { (void)rec; }
 static void cs_auto_check(void *rec) { ((CsAutoConfig *)rec)->version = CS_AUTO_CONFIG_VERSION; }
 
+#define DS(field)  sizeof device_settings.field, 1
+#define REMEMBERED (REC_KIND_REMEMBERED | REC_KIND_SILENT)
 static const RecordRow k_rows[REC_COUNT] = {
-    [REC_PRESET_INDEX]   = {sizeof(PresetIndex), 1, &device_settings.index, NULL, index_defaults, index_check},
-    [REC_PRESET_NAMES]   = {sizeof device_settings.preset_names, 1, device_settings.preset_names, NULL, preset_names_defaults, preset_names_check},
-    [REC_INPUT_NAMES]    = {sizeof device_settings.input_names, 1, device_settings.input_names, NULL, NULL, input_names_check},
-    [REC_BOARD_NAME]     = {sizeof device_settings.board_name, 1, device_settings.board_name, NULL, NULL, board_name_check},
-    [REC_WIRING]         = {sizeof(WiringRecord), 1, NULL, wiring_live, wiring_defaults, wiring_check},
-    [REC_MASTER_VOLUME]  = {sizeof(float), 1, NULL, volume_live, volume_defaults, volume_check},
-    [REC_DAC_MUTE]       = {sizeof(DacHwMuteConfig), 1, &device_settings.dac_mute, NULL, dac_mute_defaults, dac_mute_check},
-    [REC_UART]           = {sizeof(UartCtrlConfig), 1, NULL, uart_live, uart_defaults, uart_check},
-    [REC_I2C]            = {sizeof(I2cCtrlConfig), 1, NULL, i2c_live, i2c_defaults, i2c_check},
-    [REC_LIMITER]        = {NUM_OUTPUT_CHANNELS * sizeof(WireLimiterOutput), 1, NULL, limiter_live, limiter_defaults, limiter_check},
-    [REC_AC3]            = {sizeof(Ac3Config), 1, NULL, ac3_live, ac3_defaults, ac3_check},
-    [REC_OUTPUT_LATENCY] = {1, 1, NULL, latency_live, latency_defaults, latency_check},
-    [REC_STATUS_LED]     = {1, 1, NULL, led_live, NULL, led_check},
-    [REC_CS_BINDINGS]    = {sizeof(CsFlashConfig), 1, NULL, cs_bindings_live, NULL, cs_bindings_check},
-    [REC_CS_NAMES]       = {CS_MAX_BINDINGS * CS_NAME_LEN, 1, NULL, cs_names_live, NULL, cs_names_check},
-    [REC_CS_IR]          = {sizeof(CsIrConfig), 1, NULL, cs_ir_live, NULL, cs_ir_check},
-    [REC_CS_MACROS]      = {sizeof(CsMacroConfig), 1, NULL, cs_macros_live, NULL, cs_macros_check},
-    [REC_CS_DISPLAY]     = {sizeof(CsDisplayFlash), 1, NULL, cs_display_rec_live, NULL, cs_display_check},
-    [REC_CS_AUTO]        = {sizeof(CsAutoConfig), 1, NULL, cs_auto_live, NULL, cs_auto_check},
+    // size and version, kind, ram, live, defaults, check, apply
+    [REC_PRESET_INDEX]   = {DS(index), REC_KIND_REMEMBERED, &device_settings.index, NULL, NULL, index_check, NULL},
+    [REC_PRESET_NAMES]   = {DS(preset_names), 0, device_settings.preset_names, NULL, preset_names_defaults, preset_names_check, NULL},
+    [REC_INPUT_NAMES]    = {DS(input_names), 0, device_settings.input_names, NULL, NULL, input_names_check, NULL},
+    [REC_BOARD_NAME]     = {DS(board_name), 0, device_settings.board_name, NULL, NULL, board_name_check, NULL},
+    [REC_WIRING]         = {sizeof(WiringRecord), 1, REC_KIND_CLASHES, NULL, wiring_live, wiring_defaults, wiring_check, NULL},
+    [REC_MASTER_VOLUME]  = {DS(master_volume_db), REMEMBERED, &device_settings.master_volume_db, volume_live, volume_defaults, volume_check, NULL},
+    [REC_DAC_MUTE]       = {DS(dac_mute), REC_KIND_CLASHES, &device_settings.dac_mute, NULL, dac_mute_defaults, dac_mute_check, NULL},
+    [REC_UART]           = {DS(uart), REC_KIND_CLASHES, &device_settings.uart, NULL, uart_defaults, uart_check, NULL},
+    [REC_I2C]            = {DS(i2c), REC_KIND_CLASHES, &device_settings.i2c, NULL, i2c_defaults, i2c_check, NULL},
+    [REC_LIMITER]        = {DS(limiter), REC_KIND_SILENT, device_settings.limiter, limiter_live, limiter_defaults, limiter_check, limiter_apply},
+    [REC_AC3]            = {sizeof(Ac3Config), 1, REC_KIND_CLASHES, NULL, ac3_live, ac3_defaults, ac3_check, ac3_apply},
+    [REC_OUTPUT_LATENCY] = {DS(output_latency), REC_KIND_CLASHES, &device_settings.output_latency, latency_live, latency_defaults, latency_check, NULL},
+    [REC_STATUS_LED]     = {1, 1, 0, NULL, led_live, NULL, led_check, led_apply},
+    [REC_CS_BINDINGS]    = {sizeof(CsFlashConfig), 1, REC_KIND_CLASHES, NULL, cs_bindings_live, NULL, cs_bindings_check, NULL},
+    [REC_CS_NAMES]       = {CS_MAX_BINDINGS * CS_NAME_LEN, 1, 0, NULL, cs_names_live, NULL, cs_names_check, NULL},
+    [REC_CS_IR]          = {sizeof(CsIrConfig), 1, REC_KIND_CLASHES, NULL, cs_ir_live, NULL, cs_ir_check, NULL},
+    [REC_CS_MACROS]      = {sizeof(CsMacroConfig), 1, REC_KIND_CLASHES, NULL, cs_macros_live, NULL, cs_macros_check, NULL},
+    [REC_CS_DISPLAY]     = {sizeof(CsDisplayFlash), 1, REC_KIND_CLASHES, NULL, cs_display_rec_live, NULL, cs_display_check, NULL},
+    [REC_CS_AUTO]        = {sizeof(CsAutoConfig), 1, REC_KIND_CLASHES, NULL, cs_auto_live, NULL, cs_auto_check, NULL},
+    [REC_STARTUP]        = {DS(startup), 0, &device_settings.startup, NULL, startup_defaults, startup_check, NULL},
+    [REC_USER_VOLUME]    = {DS(user_volume), REMEMBERED, &device_settings.user_volume, user_volume_live, NULL, user_volume_check, NULL},
+    [REC_INPUT_SOURCE]   = {DS(input_source), REMEMBERED, &device_settings.input_source, input_source_live, NULL, input_source_check, NULL},
+    [REC_LG_SOUND_SYNC]  = {DS(lg_sound_sync), 0, &device_settings.lg_sound_sync, lg_live, lg_defaults, lg_check, lg_apply},
+    [REC_AUX_STATES]     = {DS(aux), REMEMBERED, &device_settings.aux, NULL, NULL, aux_check, NULL},
+    [REC_SAVE_TIMING]    = {DS(timing), 0, &device_settings.timing, NULL, timing_defaults, timing_check, NULL},
 };
-_Static_assert(REC_COUNT <= 32, "save masks are 32 bits");
+#undef DS
+#undef REMEMBERED
+_Static_assert((int)REC_COUNT <= 32 && (int)REC_COUNT < (int)REC_SOUND, "save masks are 32 bits");
 
 // ---------------------------------------------------------------------------
 // Reading
@@ -266,9 +296,6 @@ const void *settings_view(uint8_t tag) {
 #define PAGE_BUF  (flash_stage_bytes)
 #define SCRATCH   (flash_stage_bytes + FLASH_LAYOUT_PAGE)
 
-static uint32_t s_unsaved;       // records the next save includes
-static uint32_t s_ram_rows;      // records whose live copy is in device_settings
-static bool     s_due;
 static bool     s_read_only;     // an upgrade failed: a save now would hide the old settings
 
 void settings_record(LogRecord *r, uint8_t tag, const void *data) {
@@ -294,9 +321,18 @@ static void keep_newer_fields(LogRecord *r, uint8_t *buf, uint32_t room) {
     r->len = len;
 }
 
+static const void *value_to_store(uint8_t tag, void *buf) {
+    const RecordRow *r = &k_rows[tag];
+    return r->ram ? r->ram : r->live(buf);
+}
+
+uint32_t settings_changed(uint32_t mask) {
+    for (uint8_t tag = 1; tag < REC_COUNT; tag++)
+        if ((mask & REC_BIT(tag)) && !differs(tag, value_to_store(tag, SCRATCH))) mask &= ~REC_BIT(tag);
+    return mask;
+}
+
 uint8_t settings_save(uint32_t mask) {
-    s_unsaved |= mask;
-    s_due = false;
     LogRecord list[REC_COUNT];
     unsigned n = 0;
     uint32_t used = 0;
@@ -304,9 +340,8 @@ uint8_t settings_save(uint32_t mask) {
     // Reading and checking flash between the write windows can take longer than the rings hold.
     output_rings_stall_begin();
     for (uint8_t tag = 1; ok && tag < REC_COUNT; tag++) {
-        const RecordRow *r = &k_rows[tag];
-        if (!(s_unsaved & REC_BIT(tag))) continue;
-        const void *live = r->ram ? r->ram : r->live(SCRATCH + used);
+        if (!(mask & REC_BIT(tag))) continue;
+        const void *live = value_to_store(tag, SCRATCH + used);
         if (!differs(tag, live)) continue;
         settings_record(&list[n], tag, live);
         keep_newer_fields(&list[n], SCRATCH + used, SETTINGS_SCRATCH_BYTES - used);
@@ -314,38 +349,93 @@ uint8_t settings_save(uint32_t mask) {
         n++;
     }
     ok = ok && settings_log_write(list, n, PAGE_BUF);
-    s_unsaved &= ok ? 0 : s_ram_rows;
-    if (ok && n) (void)settings_log_service(PAGE_BUF);
     output_rings_stall_end();
     if (!ok) printf("settings: save failed\n");
     return ok ? PRESET_OK : PRESET_ERR_FLASH_WRITE;
 }
 
-void settings_defer(uint32_t mask) {
-    s_unsaved |= mask & s_ram_rows;
-    s_due = false;
+uint32_t settings_of_kind(uint8_t kind) {
+    uint32_t mask = 0;
     for (uint8_t tag = 1; tag < REC_COUNT; tag++)
-        if ((s_unsaved & REC_BIT(tag)) && differs(tag, k_rows[tag].ram)) s_due = true;
+        if (k_rows[tag].kind & kind) mask |= REC_BIT(tag);
+    return mask;
 }
 
-bool settings_pending(void) { return s_due; }
+// ---------------------------------------------------------------------------
+// Configured copies
+// ---------------------------------------------------------------------------
 
-void settings_save_or_defer(uint32_t mask) {
-    if (transient_region_flash_holds()) (void)settings_save(mask);
-    else settings_defer(mask);
+static uint32_t s_pack[1];   // the packed copies are at most a float
+
+static const void *copied_live(uint8_t tag) {
+    const RecordRow *r = &k_rows[tag];
+    return r->ram && r->live ? r->live(s_pack) : NULL;
 }
 
-void settings_init(void) {
+void settings_capture(uint8_t tag) {
+    const void *live = copied_live(tag);
+    if (live) memcpy(k_rows[tag].ram, live, k_rows[tag].size);
+}
+
+bool settings_temporary(uint8_t tag) {
+    const void *live = copied_live(tag);
+    return live && memcmp(k_rows[tag].ram, live, k_rows[tag].size) != 0;
+}
+
+void settings_reapply(uint8_t tag) {
+    const RecordRow *r = &k_rows[tag];
+    if (r->apply && r->ram) r->apply(r->ram);
+}
+
+void settings_reload(uint8_t tag) {
+    const RecordRow *r = &k_rows[tag];
+    if (r->ram) settings_get(tag, r->ram);
+    if (r->ram || !r->apply) {
+        settings_reapply(tag);
+    } else {
+        _Static_assert(sizeof(Ac3Config) <= sizeof s_pack, "rows applied without a copy fit here");
+        settings_get(tag, s_pack);
+        r->apply(s_pack);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+// Stores again what every clash-prone record held before the commit `sequence`.
+static void undo_from(uint32_t sequence) {
+    LogRecord list[REC_COUNT];
+    unsigned n = 0;
+    uint32_t used = 0;
+    for (uint8_t tag = 1; tag < REC_COUNT; tag++) {
+        LogRecord *r = &list[n];
+        uint16_t len;
+        const void *now = settings_log_find(tag, &len, NULL);
+        if (!(k_rows[tag].kind & REC_KIND_CLASHES) || !now) continue;
+        if (!settings_log_before(tag, sequence, r) || r->data == now) continue;
+        if (!r->data) {                              // first stored by that save
+            uint8_t *rec = SCRATCH + used;
+            memset(rec, 0, k_rows[tag].size);
+            if (k_rows[tag].defaults) k_rows[tag].defaults(rec);
+            k_rows[tag].check(rec);
+            settings_record(r, tag, rec);
+            used += (k_rows[tag].size + 3u) & ~3u;
+        }
+        n++;
+    }
+    (void)settings_log_write(list, n, PAGE_BUF);
+}
+
+void settings_init(uint32_t undo_sequence) {
     settings_log_mount();
     if (!settings_log_exists() && settings_import_present())
         s_read_only = !flash_stage_held() || !settings_import(PAGE_BUF, SCRATCH);
+    if (undo_sequence && settings_log_exists() && flash_stage_held()) undo_from(undo_sequence);
 
     for (uint8_t tag = 1; tag < REC_COUNT; tag++) {
         const RecordRow *r = &k_rows[tag];
-        if (r->ram) {
-            s_ram_rows |= REC_BIT(tag);
-            settings_get(tag, r->ram);
-        }
+        if (r->ram) settings_get(tag, r->ram);
         // settings_view() hands out flash, so a short or damaged record is repaired there.
         uint16_t len;
         const uint8_t *p = stored(tag, &len);

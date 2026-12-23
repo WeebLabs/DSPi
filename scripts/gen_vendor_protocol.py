@@ -69,6 +69,7 @@ DOCS_MARKERS = (DOCS_PAGES_MARKER, DOCS_INDEX_MARKER) + GUIDE_MARKERS
 
 UPPER_IDENT = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 C_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+REC_IDENT = re.compile(r"REC_[A-Z0-9_]+\Z")
 IDENT_TOK = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 NUM_TOK = re.compile(r"[0-9][A-Za-z0-9_]*")
 NUMBER = re.compile(r"(0[xX][0-9A-Fa-f]+|0|[1-9][0-9]*)\Z")
@@ -225,6 +226,15 @@ def _flags(arg, path, line):
     return [f for f in FLAGS if f in names]
 
 
+def _saves(arg, has_set, path, line):
+    """The SAVES column is checked and not emitted: when a value is stored is not part of the wire contract."""
+    tok = _one(arg, "SAVES", path, line)
+    if tok[0] != "IDENT" or not REC_IDENT.match(tok[1]):
+        raise ValueError("%s:%d: SAVES %r must be a REC_* name (settings_records.h)" % (path, tok[2], tok[1]))
+    if (tok[1] == "REC_NO_SET") == has_set:
+        raise ValueError("%s:%d: SAVES must be REC_NO_SET exactly when there is no SET" % (path, tok[2]))
+
+
 def _parse_cmd(args, page_no, path, line):
     cmd = _ranged(args[0], "command number", 0x10, 0xFF, path, line)
     name = _upper_ident(args[1], "command name", path, line)
@@ -238,12 +248,13 @@ def _parse_cmd(args, page_no, path, line):
     set_min = _ranged(args[6], "SET_MIN", 0, MAX_SET_PAYLOAD, path, line)
     set_max = _ranged(args[7], "SET_MAX", 0, MAX_SET_PAYLOAD, path, line)
     flags = _flags(args[8], path, line)
-    at = _one(args[9], "ARG", path, line)
+    _saves(args[9], set_fn is not None, path, line)
+    at = _one(args[10], "ARG", path, line)
     if at[0] == "IDENT":
         arg = at[1]
     else:
-        arg = str(_ranged(args[9], "ARG", 0, 255, path, line))
-    doc = _string(args[10], "doc string", path, line)
+        arg = str(_ranged(args[10], "ARG", 0, 255, path, line))
+    doc = _string(args[11], "doc string", path, line)
 
     errs = []
     where = "%s:%d: %s" % (path, line, name)
@@ -298,7 +309,7 @@ def _split_call(toks, k, path):
     raise DefError(["%s:%d: macro call never closed" % (path, open_line)])
 
 
-ARITY = {"VC_PAGE": 4, "VC_CMD": 11}
+ARITY = {"VC_PAGE": 4, "VC_CMD": 12}
 
 
 def parse_def_text(text, path):
@@ -633,6 +644,22 @@ RETIRED_TEXT = {
     "GET_PREAMP": "Read `ROUTE.PREAMP` (`0x0540`) with `wValue` 0. 1.1.6 returned input channel 0",
     "SAVE_PARAMS": "Read `STORE.PRESET_ACTIVE` (`0x0214`), then send `STORE.PRESET_SAVE` (`0x0210`) "
                    "with `wValue` = that slot",
+    "SAVE_OUTPUT_CONFIG": "None needed. Wiring, limiter and decode settings save themselves. "
+                          "`STORE.SAVE_NOW` (`0x0222`) writes whatever is still waiting",
+    "SET_OUTPUT_CONFIG_MODE": "None. Wiring, limiter and decode settings always belong to the device, "
+                              "and a preset load leaves them alone",
+    "GET_OUTPUT_CONFIG_MODE": "None. Assume the old mode 0 (independent)",
+    "SET_MASTER_VOLUME_MODE": "None. A preset load never changes the master volume. "
+                              "`ROUTE.STARTUP_VOLUME` (`0x0551`) sets the volume at power on",
+    "GET_MASTER_VOLUME_MODE": "None. Assume the old mode 0 (independent)",
+    "SAVE_MASTER_VOLUME": "None needed. The device remembers the volume. For a fixed level at power on write "
+                          "`ROUTE.STARTUP_VOLUME` (`0x0551`): u8 1, then f32 dB",
+    "GET_SAVED_MASTER_VOLUME": "Read `ROUTE.STARTUP_VOLUME` (`0x0551`). Bytes 1 to 4 are the fixed level, f32 dB, "
+                               "used when byte 0 is 1",
+    "CS_SAVE": "None needed. Control Surfaces settings save themselves. "
+               "`STORE.SAVE_NOW` (`0x0222`) writes whatever is still waiting",
+    "CS_REVERT": "Send `STORE.SAVE_HOLD` (`0x0223`) with 1 before the edits, then 2 to put the stored settings "
+                 "back. It covers every device setting, not only Control Surfaces",
     "GET_USB_ERROR_STATS": "None. Its six counters always read 0. Live USB health is in "
                            "`SYS.USB_AUDIO_STATUS` and `SYS.PIPELINE_STATS`",
     "RESET_USB_ERROR_STATS": "None. It did nothing. `SYS.STATS_RESET` resets the watermarks",

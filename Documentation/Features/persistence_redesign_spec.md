@@ -2,9 +2,9 @@
 
 *Last updated: 2026-12-23*
 *Target: v1.1.7-beta4, all phases*
-*Status: phase 1 is built and tested, on the host for both boards and on RP2350 hardware (section 11.2). Phases 2 and 3 are not started. Decisions are in section 14.*
+*Status: phase 1 is built and tested, on the host for both boards and on RP2350 hardware. Phase 2 is built (section 11.2). Phase 3 is not started. Decisions are in section 14.*
 *Platforms: RP2040 + RP2350*
-*Would replace: `master_volume_independent_load.md`, `output_config_independent_load.md`, the storage and startup parts of `user_presets_spec.md`, and the `CS.SAVE` / `CS.REVERT` model in the Control Surfaces specs.*
+*Replaced in phase 2: the two storage modes for wiring and master volume, whose documents are deleted, and the save and revert commands of Control Surfaces. Phase 3 replaces the storage and startup parts of `user_presets_spec.md`.*
 
 ## 1. Summary
 
@@ -130,10 +130,9 @@ All pending changes are written together, so a run of edits costs one interrupti
 
 ### 4.3 What "silent" means
 
-Either condition must hold for 2 seconds.
+No enabled output has played a sample above -70 dBFS for 2 seconds. The level is measured at the outputs after volume and mute, so a muted device meets this by itself.
 
-- **Nothing audible is leaving the device.** Every enabled output is below -70 dBFS. A muted device meets this by itself, because the level is measured at the outputs after volume and mute.
-- **No audio is arriving.** `pipeline_input_is_live()` is false, which covers a stopped USB stream, a lost S/PDIF signal and a paused phone.
+The same test covers "no audio is arriving". A stopped USB stream, a lost S/PDIF signal and a paused phone deliver no audio blocks, so no block is above the threshold. There is no separate test for it.
 
 Further rules:
 
@@ -170,7 +169,7 @@ If the 8 second watchdog resets the device within 60 seconds of a device-setting
 
 Saving a preset that has its own wiring is covered too. The previous version of the preset comes back from its undo copy.
 
-This has limits. The watchdog starts after `core0_init()`, so a hang during startup is not covered, and pulling the power clears the RAM copy. Phase 2 should check whether the watchdog can start earlier.
+This has limits. The watchdog starts after `core0_init()`, so a hang during startup is not covered, and pulling the power clears the RAM copy. Phase 2 looked at starting the watchdog earlier and left it where it is. The longest legitimate startup steps are not bounded well enough to put a reset behind them.
 
 ## 5. Presets
 
@@ -319,14 +318,30 @@ The origin follows from the transport. `CTRL_SOURCE_GPIO` alone cannot separate 
 | `STORE.SAVE_STATE` | 0x21 | GET | 16 bytes, below |
 | `STORE.SAVE_NOW` | 0x22 | SET | Empty |
 | `STORE.SAVE_HOLD` | 0x23 | SET | u8 0 save, 1 hold, 2 discard |
-| `STORE.TEMPORARY` | 0x24 | GET, SET | GET: u16 limiter outputs, u8 bits (1 latency, 2 LG Sound Sync, 4 automation arm switch), u8 bit 0 set when an automation made any of them. SET: u8 1 keep all, 2 undo all |
+| `STORE.TEMPORARY` | 0x24 | GET, SET | GET: u16 limiter outputs, u8 bits (1 latency, 2 LG Sound Sync, 4 automation arm switch), u8 1 when an automation made any of them. SET: u8 1 keep all, 2 undo all |
 | `STORE.RESET_SOUND` | 0x30 | SET | Empty. Takes over the ID of `FACTORY_RESET` |
 | `STORE.ERASE` | 0x31 | SET, USB only | u8 bits (1 presets, 2 device, 4 wireless), u32 confirmation |
 | `ROUTE.STARTUP_VOLUME` | 0x51 | GET, SET | u8 mode (0 last used, 1 fixed), f32 dB |
 
-`SAVE_STATE` holds u16 flags, u8 last result, u8 seconds until the save (0xFF when waiting for silence), u32 save count, u32 pending tag bits and 4 reserved bytes. The flags are preset dirty, device change pending, remembered value pending, waiting for silence, hold active, last write failed, settings rolled back at boot, preset list rebuilt at boot, temporary device changes present, automatic sound change present and preset wiring in use.
+`PRESET_UNDO`, `PRESET_RECALL` and `ERASE` belong to phase 3. The others are built.
 
-A new notify event 0x18 carries the flags when they change. It needs both a push function and a `notify_peek_next_for()` case, or it is dropped silently.
+`SAVE_STATE` holds u16 flags, u8 last result (0 or a preset error code), u8 seconds until the save (0xFF when it waits for silence), u32 saves since boot, u32 pending records (one bit per record number) and 4 reserved bytes. The layout is `SaveState` in `save_policy.h`.
+
+| Flag | Meaning |
+|---|---|
+| 0x0001 | The preset has unsaved changes |
+| 0x0002 | A device setting waits to be saved |
+| 0x0004 | A remembered value waits to be saved |
+| 0x0008 | What is left waits for silence |
+| 0x0010 | A hold is active, or its discard is not finished |
+| 0x0020 | The last write failed |
+| 0x0040 | Settings were rolled back at boot |
+| 0x0080 | The preset list was rebuilt at boot (phase 3, always 0 now) |
+| 0x0100 | `STORE.TEMPORARY` has something to show |
+| 0x0200 | An automation changed the sound |
+| 0x0400 | The active preset has its own wiring (phase 3, always 0 now) |
+
+A new notify event 0x18 carries the flags, the seconds and the last result whenever the flags change. It needs both a push function and a `notify_peek_next_for()` case, or it is dropped silently.
 
 ### 7.3 Removed commands
 
@@ -417,7 +432,7 @@ Today, reversing an automation takes a second one, such as "DTS stops, limiter o
 ### 11.2 Phases
 
 1. **Log and migration.** Add the log and the record table for device settings, replace `dir_cache` and keep today's commands and behaviour. This fixes the single-copy risk by itself. **Built 2026-12-23**, described in `current_architecture.md` "Settings Storage". `flash_storage.c` keeps the preset code until phase 3. The wiring record has its own 43-byte layout, because the bulk transfer spreads the same fields over several sections.
-2. **Device settings.** Scopes, origins, configured copies, save rules, silence detection, `SAVE_*` commands, rollback, and removal of the modes and old save commands. Console changes land with this phase.
+2. **Device settings.** Scopes, origins, configured copies, save rules, silence detection, `SAVE_*` commands, rollback, and removal of the modes and old save commands. Console changes land with this phase. **Built 2026-12-23** in the firmware, described in `current_architecture.md` "Save Policy".
 3. **Presets.** Preset and bulk code move to the record table. Tagged format, spare area, undo, extras including own wiring, device-held dirty flag, new resets.
 
 All three phases ship together in v1.1.7-beta4, with the matching Console release. Each phase is built and tested on both boards before the next one starts, because every later phase depends on the log being right.

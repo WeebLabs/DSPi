@@ -22,7 +22,7 @@ import time
 from .device import DspiDevice, PagedStall, Stall, Disconnected
 from .helpers import free_gpio, wait_for
 from .profile import build_profile
-from . import lifecycle
+from . import lifecycle, wire
 
 
 def seq(dev):
@@ -87,7 +87,7 @@ def main(argv=None):
     snap = lifecycle.capture(dev, profile)
 
     def op_bulk():
-        dev.pset("STORE.ALL_PARAMS", snap.bulk)
+        dev.pset("STORE.ALL_PARAMS", wire.device_blob(snap.bulk))
 
     def op_type_switch():
         cur = dev.pget_u8("OUTPUT.TYPE", 0)
@@ -107,7 +107,7 @@ def main(argv=None):
 
     def op_dac_config():
         cfg = bytearray(snap.dac_mute_cfg)
-        # Toggle hold_ms between two valid values to force a real directory write.
+        # Toggle hold_ms between two valid values to make a real change to save.
         h = struct.unpack_from("<H", cfg, 4)[0]
         struct.pack_into("<H", cfg, 4, 5 if h != 5 else 7)
         if cfg[0] == 0:

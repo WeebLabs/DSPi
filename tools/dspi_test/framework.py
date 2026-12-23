@@ -1,5 +1,5 @@
 """
-framework.py — test registry, the Check assertion helper, the serial Runner,
+framework.py: test registry, the Check assertion helper, the serial Runner,
 and report emission (console + Markdown + JSON).
 
 Design notes:
@@ -11,18 +11,20 @@ Design notes:
   * Liveness: after every test flagged `mutating=True`, the runner pings
     SYS.PLATFORM.  A dead device turns the result into a hard failure and aborts
     the run (a crash must not be silently swallowed by later tests).
-  * Flash budget: each test declares `flash` (erase-cycle cost).  Flash tests are
-    skipped unless `--allow-flash`, and the runner enforces a hard cap.
+  * Flash budget: `flash=True` marks a test whose purpose is a save. Those are
+    skipped unless `--allow-flash`, and once the device has made `flash_cap` saves.
+    The count is the device's own, since any setting a test changes saves itself.
 """
 
 from __future__ import annotations
 
 import json
+import struct
 import time
 import traceback
 from dataclasses import dataclass, field
 
-from .device import DspiDevice, Disconnected, Stall
+from .device import DspiDevice, Disconnected, ProtocolError, Stall, Timeout
 
 
 # --- Skip control flow ------------------------------------------------------
@@ -102,8 +104,7 @@ class TestCase:
     group: str
     fn: object
     mutating: bool = False
-    flash: int = 0           # erase-cycle cost
-    needs: str | None = None  # capability gate: 'flash' | 'factory_reset' | None
+    flash: bool = False      # writes flash on purpose: needs --allow-flash
     doc: str = ""
 
 
@@ -120,31 +121,28 @@ def catalog_markdown(cases=None) -> str:
     groups: dict[str, list] = {}
     for tc in cases:
         groups.setdefault(tc.group, []).append(tc)
-    lines = ["# DSPi Control-Plane QA — Test Catalog", "",
+    lines = ["# DSPi Control-Plane QA: Test Catalog", "",
              f"*{len(cases)} tests across {len(groups)} groups. Generated from test metadata.*", ""]
     for g in sorted(groups):
         lines += [f"## {g}", "", "| Test | Tags | What it checks |", "|---|---|---|"]
         for tc in groups[g]:
             tags = []
             if tc.flash:
-                tags.append(f"flash×{tc.flash}")
-            if tc.needs == "factory_reset":
-                tags.append("factory-reset")
+                tags.append("flash")
             if tc.mutating:
                 tags.append("mutating")
             doc = (tc.doc or "").replace("|", "\\|")
-            lines.append(f"| `{tc.name}` | {', '.join(tags) or '—'} | {doc} |")
+            lines.append(f"| `{tc.name}` | {', '.join(tags) or 'none'} | {doc} |")
         lines.append("")
     return "\n".join(lines)
 
 
-def test(group: str, mutating: bool = False, flash: int = 0, needs: str | None = None):
+def test(group: str, mutating: bool = False, flash: bool = False):
     """Decorator registering a test function `fn(dev, profile, chk)`."""
     def deco(fn):
         REGISTRY.append(TestCase(
             name=fn.__name__, group=group, fn=fn,
             mutating=mutating, flash=flash,
-            needs=needs if needs else ("flash" if flash else None),
             doc=(fn.__doc__ or "").strip().split("\n")[0]))
         return fn
     return deco
@@ -162,30 +160,45 @@ class Result:
     duration_ms: float = 0.0
 
 
+def device_saves(dev) -> int | None:
+    """STORE.SAVE_STATE.saves, which restarts at 0 on a reboot; None when it cannot be read."""
+    try:
+        return struct.unpack_from("<I", dev.pget_ready("STORE.SAVE_STATE", length=16), 4)[0]
+    except (Stall, Disconnected, Timeout, ProtocolError, OSError, KeyError):
+        return None
+
+
 class Runner:
-    DEFAULT_FLASH_CAP = 30
+    DEFAULT_FLASH_CAP = 300
 
     def __init__(self, dev: DspiDevice, profile, *, allow_flash=False,
-                 allow_factory_reset=False, flash_cap=None, verbose=True):
+                 flash_cap=None, verbose=True):
         self.dev = dev
         self.profile = profile
         self.allow_flash = allow_flash
-        self.allow_factory_reset = allow_factory_reset
         self.flash_cap = flash_cap if flash_cap is not None else self.DEFAULT_FLASH_CAP
         self.verbose = verbose
         self.results: list[Result] = []
         self.flash_used = 0
+        self._saves = device_saves(dev)
         self.aborted = False
         self.abort_reason = ""
 
     def _gate(self, tc: TestCase) -> str | None:
-        if tc.needs == "factory_reset" and not self.allow_factory_reset:
-            return "needs --allow-factory-reset"
-        if tc.needs == "flash" and not self.allow_flash:
+        if tc.flash and not self.allow_flash:
             return "needs --allow-flash"
-        if tc.flash and self.flash_used + tc.flash > self.flash_cap:
-            return f"flash budget exhausted ({self.flash_used}+{tc.flash} > {self.flash_cap})"
+        if tc.flash and self.flash_used >= self.flash_cap:
+            return f"flash budget exhausted ({self.flash_used} saves, cap {self.flash_cap})"
         return None
+
+    def count_saves(self):
+        """Add the saves the device made since the last call."""
+        now = device_saves(self.dev)
+        if now is None:
+            return
+        last = now if self._saves is None else self._saves
+        self.flash_used += now - last if now >= last else now
+        self._saves = now
 
     def run(self, cases: list[TestCase]):
         for tc in cases:
@@ -232,9 +245,6 @@ class Runner:
             CURRENT_TEST = None
         dur = (time.monotonic() - t0) * 1000.0
 
-        if status == "PASS" and tc.flash:
-            self.flash_used += tc.flash
-
         # Liveness sentinel after any mutating test.  Use the tolerant poll so a
         # transient deferred-reset busy window is not mistaken for a crash; only
         # a device that never recovers within the window aborts the run.
@@ -244,6 +254,9 @@ class Runner:
                 detail = (detail + " | " if detail else "") + "DEVICE UNRESPONSIVE after test (liveness poll timed out)"
                 self.aborted = True
                 self.abort_reason = f"{tc.name}: device unresponsive after mutating test"
+
+        if not self.aborted:
+            self.count_saves()
 
         notes = list(chk.notes)
         reenum_delta = self.dev.reenumerations - reenum_before
@@ -296,7 +309,7 @@ class Runner:
             lines.append(f"*Generated: {timestamp}*  ")
         lines += [
             f"*Device: {self.profile.summary()}*  ",
-            f"*Transfers: {self.dev.gets} GET / {self.dev.sets} SET · flash erases used: {self.flash_used}"
+            f"*Transfers: {self.dev.gets} GET / {self.dev.sets} SET · flash saves: {self.flash_used}"
             + (f" · USB re-enumerations: {self.dev.reenumerations}" if self.dev.reenumerations else "") + "*",
             "",
             f"**{c['PASS']}/{total} PASS** · {c['FAIL']} FAIL · {c['ERROR']} ERROR · {c['SKIP']} SKIP",

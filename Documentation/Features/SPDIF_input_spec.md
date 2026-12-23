@@ -1,6 +1,6 @@
 # S/PDIF Input Specification
 
-*Last updated: 2026-11-16 (sections 1, 2, 4, 9, 12, 13 and the command summary: host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (pins are device settings that save themselves). Previously 2026-11-16 (sections 1, 2, 4, 9, 12, 13 and the command summary: host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -554,7 +554,7 @@ There is no `PIN_CONFIG_OUTPUT_ACTIVE` style refusal: the pin is **hot-swappable
 
 #### Persistence
 
-The update is **RAM-only**. It is not written to flash until a preset save (`STORE.PRESET_SAVE`), which captures it slot-scoped (and, under `output_config_mode = INDEPENDENT`, into the device-global directory baseline, also written by `STORE.OUTPUT_CONFIG_SAVE`). This replaces the previous behavior where the pin was written to the preset directory immediately.
+The pin is a device setting. It takes effect at once and saves itself (see "Saving device settings" in `../commands.md`). A preset never moves it.
 
 #### Validation logic (`vc_page_input.c`)
 
@@ -1051,13 +1051,13 @@ The pin **can** be changed while the S/PDIF input is active. `INPUT.SPDIF_RX_PIN
 
 ### Persistence
 
-Pin and enable changes are RAM-only until a preset save, `STORE.PRESET_SAVE` (slot-scoped, plus a device-global directory baseline under `output_config_mode = INDEPENDENT`). On first boot the defaults are GPIO 5 / 20 / 21 / 22 for inputs 1 / 2 / 3 / 4, with inputs 2..4 disabled. See section 10.
+Pin and enable changes are device settings that save themselves. On first boot the defaults are GPIO 5 / 20 / 21 / 22 for inputs 1 / 2 / 3 / 4, with inputs 2..4 disabled. See section 10.
 
 ---
 
 ## 10. Preset Integration
 
-The physical IO config (output pins/types, I2S clocks, and all S/PDIF RX pins/enables) travels through the `output_config_mode` mechanism. In `OUTPUT_CONFIG_MODE_WITH_PRESET` (the default) it lives in each preset slot; in `OUTPUT_CONFIG_MODE_INDEPENDENT` it is a device-global block in the directory, applied at boot. A single snapshot/apply path (`io_config_from_slot` / `io_config_from_live` / `io_config_apply` in `flash_storage.c`) serves both sources so they cannot diverge. The **input source** selection (USB vs S/PDIF vs I2S) is always per-preset, not part of that block.
+The physical IO config (output pins and types, I2S clocks, and all S/PDIF RX pins and switches) belongs to the device, in one wiring record. A preset load leaves it alone. The **input source** selection (USB, S/PDIF, I2S) is part of the preset, and the device also remembers the last choice. The `PresetSlot` pin fields below are still written, and only the upgrade from older firmware reads them.
 
 ### Flash storage (SLOT_DATA_VERSION = 35)
 
@@ -1078,13 +1078,14 @@ uint8_t spdif_rx_pin4;           // SPDIF RX 4 GPIO (V35 tail-append; 0 = unset 
 
 | Action | Behavior |
 |--------|----------|
-| **Save preset** | Current `active_input_source` and the live pins/enable mask are captured into the slot |
-| **Load preset** | Input source switch is deferred (via `input_source_selectable()`); pins/enables applied through `io_config_apply()`, with a hot-swap if the active input's pin changed |
-| **Factory reset / boot with no preset** | USB input; pins 5/20/21/22; optional S/PDIF inputs disabled |
+| **Save preset** | Current `active_input_source` is captured into the slot |
+| **Load preset** | Input source switch is deferred (via `input_source_selectable()`); pins and enables stay as they are |
+| **`STORE.RESET_SOUND`** | Input, pins and enables stay as they are |
+| **New device** | USB input; pins 5/20/21/22; optional S/PDIF inputs disabled |
 
-### Device-global IO config (INDEPENDENT mode) and directory V16
+### Directory V16 (firmware before 1.1.7-beta4)
 
-Under INDEPENDENT mode the IO config lives in the `FlashOutputConfig` block inside the directory. `spdif_rx_enabled_ext` + `spdif_rx_pin_ext[2]` were appended at directory V12 (25 -> 28 bytes) and `spdif_rx_pin4` at directory **V16** (34 -> 35 bytes, `DIR_VERSION_CURRENT = 16`). Input 4's pin is a tail byte rather than a third `spdif_rx_pin_ext` entry because the frozen `FlashOutputConfig_v11..v15` structs are strict prefixes that the older migrations copy forward; `cfg_spdif_ext_pin()` / `cfg_spdif_ext_pin_get()` in `flash_storage.c` index the split storage as one array. Older directories are read through their frozen structs and migrated forward, defaulting the optional inputs to disabled with pins 20/21/22.
+Older firmware could keep the IO config in a `FlashOutputConfig` block inside the directory, which the first boot of newer firmware converts. `spdif_rx_enabled_ext` + `spdif_rx_pin_ext[2]` were appended at directory V12 (25 -> 28 bytes) and `spdif_rx_pin4` at directory **V16** (34 -> 35 bytes, `DIR_VERSION_CURRENT = 16`). Input 4's pin is a tail byte rather than a third `spdif_rx_pin_ext` entry because the frozen `FlashOutputConfig_v11..v15` structs are strict prefixes that the older migrations copy forward; `cfg_spdif_ext_pin()` / `cfg_spdif_ext_pin_get()` in `flash_storage.c` index the split storage as one array. Older directories are read through their frozen structs and migrated forward, defaulting the optional inputs to disabled with pins 20/21/22.
 
 ### Wire format (WIRE_FORMAT_VERSION = 28)
 

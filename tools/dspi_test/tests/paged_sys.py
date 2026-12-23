@@ -1,7 +1,7 @@
 """
 Native paged tests for the SYS page (plan sections 5.1 and 6.1): discovery, identity, device name and
 telemetry. Every test SKIPs on firmware without the paged dispatcher or the command it covers.
-ENTER_BOOTLOADER is never sent, in either direction. The device name test writes flash.
+ENTER_BOOTLOADER is never sent, in either direction.
 Registry comparisons use Documentation/protocol/dspi_commands.json.
 """
 
@@ -13,7 +13,7 @@ from ..helpers import bits, expect_stall, has_command, registry, require_paged
 
 SYS = 0x01
 UNUSED_PAGE = 0xDF          # inside the reserved 0x80-0xDF block, never allocated
-NEVER_SEND = {"ENTER_BOOTLOADER", "FACTORY_RESET", "PRESET_SAVE", "PRESET_LOAD", "PRESET_DELETE"}
+NEVER_SEND = {"ENTER_BOOTLOADER", "PRESET_SAVE", "PRESET_LOAD", "PRESET_DELETE"}
 
 
 def _sys_page(reg):
@@ -367,7 +367,7 @@ def stats_reset(dev, profile, chk):
             chk.ok(mn <= mx or (mn, mx) == (100, 0), f"spdif[{i}] watermarks coherent after reset ({mn}/{mx})")
 
 
-@test("paged_sys", mutating=True, flash=6)
+@test("paged_sys", mutating=True, flash=True)
 def device_name_roundtrip(dev, profile, chk):
     """SYS.DEVICE_NAME round-trips, keeps 31 bytes, refuses bad sizes and wValue."""
     _need(dev, "SYS.DEVICE_NAME")

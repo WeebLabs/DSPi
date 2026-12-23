@@ -376,12 +376,21 @@ for label, names in (("default", base), ("override", both)):
 # --------------------------------------------------------------------------
 
 class GlitchDev:
-    """Serves the two counters; `bump` adds to them on each measurement."""
+    """Serves the two counters; `bump` adds to them on each measurement. `pending` is one unsaved setting."""
 
     def __init__(self, bump=(0, 0), available=True, bump_times=99):
         self.c = [0, 0]
         self.bump, self.available, self.bump_times = bump, available, bump_times
         self.calls = 0
+        self.pending = 0
+
+    def pget_ready(self, cmd, addr=0, length=None):
+        assert cmd == "STORE.SAVE_STATE", cmd
+        return struct.pack("<HBBII4x", 0, 0, 0, 0, self.pending)
+
+    def pset(self, cmd, data=b"", addr=0):
+        assert cmd == "STORE.SAVE_NOW", cmd
+        self.pending = 0
 
     def pget(self, cmd, addr=0, length=None):
         assert cmd == "DIAG.LOOPBACK_STATS", cmd
@@ -390,6 +399,7 @@ class GlitchDev:
         return struct.pack("<II", *self.c)
 
     def measure(self):
+        assert not self.pending, "a capture started with a save still to come"
         self.calls += 1
         if self.calls <= self.bump_times:
             self.c[0] += self.bump[0]
@@ -401,6 +411,9 @@ print("19. clean capture runs once, no retry")
 d = GlitchDev(bump=(0, 0))
 check(L._capture(d, d.measure) == "result", "returns the measurement")
 check(d.calls == 1, f"no needless retry (calls={d.calls})")
+
+d.pending = 1 << 10
+check(L._capture(d, d.measure) == "result" and not d.pending, "a pending setting is stored before the capture")
 
 print("20. a transient glitch is retried and the clean result returned")
 d = GlitchDev(bump=(3, 1), bump_times=1)      # only the first attempt glitches
@@ -635,8 +648,13 @@ class FakePagedFirmware:
         self.paged_hits = 0
         self.last = (0, 0, 0, 0)
         self.corrupt_last = False
-        self.cs_busy = False
         self.clips = 0x05
+        self.bulk_flags = []
+        self.clock = time.monotonic
+        self.silent = True          # nothing plays, so a save need not wait out the delay
+        self.saves = self.pending = 0
+        self.saved = {}             # record -> stored bytes
+        self.changed_at = self.hold_at = None
         self._build()
 
     # -- table ---------------------------------------------------------------
@@ -678,6 +696,69 @@ class FakePagedFirmware:
     def _ro(self, name, value, addrs=_NONE):
         return self.add(name, len(value), None, addrs, get=lambda c, a: value)
 
+    # -- saving (firmware/DSPi/save_policy.c) -------------------------------------
+    RECORDS = {"SYS.DEVICE_NAME": 4, "ROUTE.MASTER_VOLUME": 6, "ROUTE.STARTUP_VOLUME": 20, "STORE.SAVE_POLICY": 24}
+    VALUES = 1 << 6                 # remembered, and saved in silence only
+
+    def _record_live(self, tag):
+        return self.stored(next(n for n, t in self.RECORDS.items() if t == tag))
+
+    def _save(self):
+        tags = [t for t in self.saved if self.pending >> t & 1 and self._record_live(t) != self.saved[t]]
+        self.saves += bool(tags)
+        self.saved.update((t, self._record_live(t)) for t in tags)
+        self.pending = 0
+
+    def _discard(self):
+        self.hold_at = None
+        for n, t in self.RECORDS.items():
+            if self.pending >> t & 1 and not self.VALUES >> t & 1:
+                self.put(n, self.saved[t])
+        self.pending &= self.VALUES
+
+    def _tick(self):
+        now = self.clock()
+        if self.hold_at is not None:
+            if now - self.hold_at >= 10:
+                self._discard()
+        elif self.pending:
+            since = now - self.changed_at
+            seconds = self.stored("STORE.SAVE_POLICY")[1]
+            if (self.silent and since >= 1) or (self.pending & ~self.VALUES and since >= seconds):
+                self._save()
+
+    def _save_state(self, c, a):
+        held, p = self.hold_at is not None, self.pending
+        waits = bool(p) and not p & ~self.VALUES
+        flags = (2 * bool(p & ~self.VALUES) | 4 * bool(p & self.VALUES) | 8 * waits | 0x10 * held)
+        left = 0 if not p else 0xFF if held or waits else max(
+            0, int(self.stored("STORE.SAVE_POLICY")[1] - (self.clock() - self.changed_at) + 0.999))
+        return struct.pack("<HBBII4x", flags, 0, left, self.saves, p)
+
+    def _save_now(self, c, a, d):
+        if self.hold_at is not None:
+            return _VC["VC_ERR_STATE"]
+        self._save()
+        return 0
+
+    def _save_hold(self, c, a, d):
+        if d[0] > 2:
+            return _VC["VC_ERR_VALUE"]
+        if d[0] == 1:
+            self.hold_at = self.clock()
+        elif self.hold_at is not None:
+            if d[0] == 2:
+                self._discard()
+            else:
+                self.hold_at = None
+                self._save()
+        return 0
+
+    def _bulk_set(self, c, a, d):
+        self.bulk_flags.append(struct.unpack_from("<I", d, W.HEADER_FLAGS_OFF)[0])
+        self.store[(c.cid, a)] = W.device_blob(d, False)
+        return 0
+
     def _build(self):
         for n in ("SYS.PROTOCOL_INFO", "SYS.PAGE_LIST", "SYS.PAGE_COMMANDS", "SYS.COMMAND_INFO", "SYS.LAST_RESULT"):
             self.add(n, get=getattr(self, "_" + n.split(".")[1].lower()))
@@ -710,14 +791,26 @@ class FakePagedFirmware:
             self.store[(c.cid, a)] = (bytes(d[:31]) if d[0] else b"").ljust(32, b"\0")
             return 0
         self.add("SYS.DEVICE_NAME", 32, (1, 32), _NONE, None, device_name)
-        self.add("STORE.ALL_PARAMS", W.BULK_LEN, (1, W.BULK_LEN), _NONE, None,
-                 lambda c, a, d: self.store.__setitem__((c.cid, a), bytes(d)) or 0)
+        self.add("STORE.ALL_PARAMS", W.BULK_LEN, (1, W.BULK_LEN), _NONE, None, self._bulk_set)
         self._act("STORE.PRESET_SAVE", range(10))
         self._ro("STORE.PRESET_ACTIVE", b"\x02")
-        self._ro("STORE.DIRECTORY", bytes([0x05, 0, 1, 3, 2, 1, 0]))
+        self._ro("STORE.DIRECTORY", bytes([0x05, 0, 1, 3, 2]))
         self._rw("STORE.STARTUP", 2)
         self.put("STORE.STARTUP", b"\x01\x03")
-        self._act("STORE.OUTPUT_CONFIG_SAVE")
+        self._rw("STORE.SAVE_POLICY", 2, check=lambda a, d:
+                 0 if d[0] <= 1 and 1 <= d[1] <= 60 else _VC["VC_ERR_VALUE"])
+        self.put("STORE.SAVE_POLICY", b"\x00\x03")
+        self.add("STORE.SAVE_STATE", 16, None, _NONE, self._save_state)
+        self.add("STORE.SAVE_NOW", None, (0, 0), _NONE, None, self._save_now)
+        self.add("STORE.SAVE_HOLD", None, (1, 1), _NONE, None, self._save_hold)
+        self.add("STORE.TEMPORARY", 4, (1, 1), _NONE, None,
+                 lambda c, a, d: 0 if d[0] in (1, 2) else _VC["VC_ERR_VALUE"])
+        self._act("STORE.RESET_SOUND")
+        for n in ("ROUTE.MASTER_VOLUME", "ROUTE.USER_VOLUME"):
+            self._rw(n, 4)
+        self._rw("ROUTE.USER_MUTE", 1)
+        self._rw("ROUTE.STARTUP_VOLUME", 5, check=lambda a, d:
+                 0 if d[0] <= 1 and -128.0 <= struct.unpack("<f", d[1:])[0] <= 0.0 else _VC["VC_ERR_VALUE"])
         self._ro("INPUT.STATUS", struct.pack("<BBHIi", 1, 2, 0, 47999123, -250))
         self._rw("INPUT.SPDIF_RX_PIN", 1, range(4))
 
@@ -766,7 +859,6 @@ class FakePagedFirmware:
         self.add("MEAS.CLIP_CLEAR", None, (0, 0), _NONE, None, clip_clear)
         for n in ("RTA_START", "RTA_STOP", "RTA_RESET"):
             self._act("MEAS." + n)
-        self._act("CS.SAVE", check=lambda a, d: _VC["VC_ERR_BUSY"] if self.cs_busy else 0)
         self._ro("CS.CAPS", bytes(range(51)))
         self._ro("CS.NOUN_DESC", bytes(12), range(81))
         self._ro("CS.DISPLAY_CAPS", bytes([16, 9, 0, 0]))
@@ -782,7 +874,7 @@ class FakePagedFirmware:
         return b"DSPi" + struct.pack("<BBBBHHI", 1, 0, len(self._pages()), 0, 64, 256, 0)
 
     def _page_list(self, c, a):
-        return b"".join(bytes([p, 2 if p == 1 else 1]) for p in self._pages())   # SYS is at revision 2
+        return b"".join(bytes([p, {1: 3, 2: 2, 5: 2, 10: 4}.get(p, 1)]) for p in self._pages())
 
     def _page_commands(self, c, a):
         if a not in self._pages():
@@ -832,7 +924,7 @@ class FakePagedFirmware:
                          "set_min": (c.srange or (0, 0))[0], "set_max": (c.srange or (0, 0))[1],
                          "flags": [], "arg": "0", "build": None, "doc": ""})
         real = json.loads((ROOT / D.REGISTRY_REL).read_text())
-        sys_pg = {"page": 1, "mnemonic": "SYS", "revision": 2, "doc": "", "commands": cmds}
+        sys_pg = {"page": 1, "mnemonic": "SYS", "revision": 3, "doc": "", "commands": cmds}
         return {"protocol": {"major": 1, "minor": 0},
                 "pages": [sys_pg] + [p for p in real["pages"] if p["page"] != 1]}
 
@@ -864,6 +956,7 @@ class FakePagedFirmware:
             raise _usbcore.USBError("Pipe error", errno=32)
         cid = (page << 8) | req
         cmd = self.cmds.get(cid)
+        self._tick()
         res, reply = 0, None
         if cmd is None:
             res = _VC["VC_ERR_UNKNOWN"]
@@ -880,7 +973,13 @@ class FakePagedFirmware:
             if reply is None:
                 res = _VC["VC_ERR_ADDRESS"]
         else:
+            tag = self.RECORDS.get(cmd.name)
+            was = self.stored(cmd.name) if tag else b""
             res = cmd.set(cmd, wvalue, bytes(data_or_len))
+            if tag and not res:
+                self.saved.setdefault(tag, was)
+                self.pending |= 1 << tag
+                self.changed_at = self.clock()
         if cid != D.SYS_LAST_RESULT:
             self.last = (cid, 1 if is_get else 0, res, wvalue)
         if res:
@@ -1081,11 +1180,10 @@ check(lv["peaks"][:3] == [100, 200, 300] and (lv["cpu0_load"], lv["cpu1_load"], 
       lv["active_input_channels"]) == (41, 7, 5, 2), "levels decodes MEAS.LEVELS")
 
 fw, dv = _paged_dev()
-for name, n in (("STORE.OUTPUT_CONFIG_MODE", 1), ("ROUTE.MASTER_VOLUME_MODE", 1), ("ROUTE.MASTER_VOLUME", 4),
-                ("ROUTE.USER_VOLUME", 4), ("ROUTE.USER_MUTE", 1), ("INPUT.SOURCE", 1), ("CLOCK.MCK_ENABLE", 1),
+for name, n in (("INPUT.SOURCE", 1), ("CLOCK.MCK_ENABLE", 1),
                 ("CLOCK.MCK_PIN", 1), ("INPUT.LG_SOUND_SYNC_ENABLE", 1), ("OUTPUT.DAC_MUTE_CONFIG", 16)):
     fw._rw(name, n)
-fw._ro("ROUTE.MASTER_VOLUME_SAVED", struct.pack("<f", -20.0))
+fw.put("ROUTE.STARTUP_VOLUME", struct.pack("<Bf", 1, -20.0))
 fw._rw("CLOCK.I2S_BCK_PIN", 1, range(2))
 fw._rw("OUTPUT.TYPE", 1, range(4))
 fw._rw("ROUTE.CHANNEL_NAME", 32, range(16))
@@ -1093,19 +1191,24 @@ fw.put("ROUTE.USER_VOLUME", struct.pack("<f", -12.0))
 fw.put("INPUT.SPDIF_RX_PIN", b"\x05", 0)
 fw.put("OUTPUT.TYPE", b"\x01", 2)
 fw.put("ROUTE.CHANNEL_NAME", b"Out 8".ljust(32, b"\0"), 15)
-fw.put("STORE.ALL_PARAMS", (bytes(range(256)) * 25)[:W.BULK_LEN])
+_bulk = bytearray((bytes(range(256)) * 25)[:W.BULK_LEN])
+_bulk[W.HEADER_FLAGS_OFF:W.HEADER_FLAGS_OFF + 4] = bytes(4)
+fw.put("STORE.ALL_PARAMS", _bulk)
 prof = _NS(bulk_payload_len=W.BULK_LEN, num_pin_outputs=4, num_spdif=4, num_channels=16)
 snap = LC.capture(dv, prof)
 check(len(snap.bulk) == W.BULK_LEN and snap.bulk[:4] == bytes([0, 1, 2, 3]), "capture reads STORE.ALL_PARAMS")
 check((snap.directory, snap.startup, snap.active_slot, snap.occupied_mask)
-      == (bytes([5, 0, 1, 3, 2, 1, 0]), bytes([1, 3, 2]), 2, 5), "capture: directory, 3-byte startup, active slot")
-check((snap.user_vol, snap.saved_mv, snap.spdif_rx_pin, snap.output_pins, snap.output_types, snap.sample_rate)
-      == (-12.0, -20.0, 5, [6, 7, 8, 9], [0, 0, 1, 0], 48000), "capture: scalars, pins, types, sample rate")
+      == (bytes([5, 0, 1, 3, 2]), bytes([1, 3, 2]), 2, 5), "capture: directory, 3-byte startup, active slot")
+check((snap.user_vol, snap.startup_volume, snap.save_policy, snap.spdif_rx_pin, snap.output_pins, snap.output_types, snap.sample_rate)
+      == (-12.0, struct.pack("<Bf", 1, -20.0), b"\0\x03", 5, [6, 7, 8, 9], [0, 0, 1, 0], 48000), "capture: scalars, pins, types, sample rate")
 check(snap.channel_names[15][:5] == b"Out 8" and len(snap.channel_names) == 16, "capture: channel names")
 fw.put("STORE.ALL_PARAMS", bytes(W.BULK_LEN))
 left = _busy_first(fw, "STORE.ALL_PARAMS", 2)
 LC.restore_live(dv, snap, settle_s=0)
 check(left[0] == 0 and LC.diff_bulk(dv, snap, prof) == [], "restore_live retries VC_ERR_BUSY; diff_bulk is empty after")
+check(fw.bulk_flags[-1] == W.FLAG_DEVICE, "restore_live asks for the device sections too")
+LC.push_bulk(dv, W.device_blob(snap.bulk), settle_s=0, device=False)
+check(fw.bulk_flags[-1] == 0, "push_bulk(device=False) clears the flag")
 fw.put("STORE.ALL_PARAMS", bytes(W.BULK_LEN))
 check(len(LC.diff_bulk(dv, snap, prof)) == sum(1 for x in snap.bulk if x), "diff_bulk lists every changed byte")
 c = fw.cmds[fw._id("STORE.ALL_PARAMS")]
@@ -1115,6 +1218,64 @@ try:
     check(False, "a refused bulk restore must raise")
 except D.PagedStall as s:
     check(s.result_name == "VC_ERR_VALUE", "restore_live raises a refused bulk SET")
+
+print("P5. the saving tests and the save count, on a clock that only sleep() moves")
+from tools.dspi_test import framework as FW
+from tools.dspi_test.tests import paged_route as PR, saving as SV
+
+
+class _Clock:
+    """Stands in for the time module; every call costs a little, so a poll without a sleep still ends."""
+
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        self.now += 0.0005
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+prof = _NS(num_input_channels=8, num_output_channels=8, num_pin_outputs=4, num_spdif=4)
+clk = _Clock()
+SV.time = H.time = clk
+for silent in (True, False):
+    for fn in (SV.save_policy_roundtrip, SV.save_state_shape, SV.setting_saves_itself, SV.save_now_stores_at_once,
+               SV.unchanged_value_writes_nothing, SV.volume_saves_in_silence, SV.hold_keeps_and_ends,
+               SV.hold_expires, PR.startup_volume_roundtrip):
+        if fn is SV.volume_saves_in_silence and not silent:
+            continue                # the fake does not turn a mute into silence
+        fw, dv = _paged_dev()
+        fw.clock, fw.silent = clk.monotonic, silent
+        dv.pset("SYS.DEVICE_NAME", b"Mine")
+        fw._save()
+        c = Check()
+        fn(dv, prof, c)
+        check(not c.failures, f"{fn.__name__} passes, {'silent' if silent else 'playing'} ({c.failures[:2]})")
+        fw._save()
+        check(dv.pget("SYS.DEVICE_NAME").rstrip(b"\0") == b"Mine" and fw.stored("STORE.SAVE_POLICY") == b"\0\x03"
+              and fw.hold_at is None, f"{fn.__name__} leaves name and policy as found, no hold")
+SV.time = H.time = time
+
+fw, dv = _paged_dev()
+fw.saves = 40
+run = FW.Runner(dv, prof, allow_flash=True, flash_cap=3, verbose=False)
+
+
+def _saves(n, status="PASS"):
+    def t(dev, profile, chk):
+        fw.saves = n
+        if status == "SKIP":
+            raise _Skip("x")
+    return FW.TestCase(f"t{n}", "g", t, flash=True)
+
+
+run.run([_saves(41), _saves(42, "SKIP"), _saves(2), _saves(9)])
+check(run.flash_used == 4 and [r.status for r in run.results] == ["PASS", "SKIP", "PASS", "SKIP"],
+      f"the runner counts the device's saves, across a reboot too, and stops flash tests at the cap ({run.flash_used})")
+check(FW.Runner(_paged_dev(paged=False)[1], prof)._saves is None, "an unreadable save count is None")
 
 fw, dv = _paged_dev()
 prof = _NS(num_input_channels=8, num_output_channels=8, num_channels=16, band_ceiling=10)

@@ -11,6 +11,8 @@
 #include "flash_storage.h"
 #include "settings_records.h"
 #include "bulk_params.h"
+#include "notify.h"
+#include "save_policy.h"
 #include "hardware/sync.h"
 
 _Static_assert(sizeof(WireBulkParams) == 6224, "STORE.ALL_PARAMS GET_LEN in pages/store.def");
@@ -24,6 +26,7 @@ static VcResult store_preset_save_set(VcCtx *c) {
 
 static VcResult store_preset_load_set(VcCtx *c) {
     pending_preset_load_slot = (uint8_t)c->addr;
+    pending_preset_load_by = (uint8_t)notify_get_source();
     preset_load_pending = true;
     __dmb();
     return VC_OK;
@@ -43,73 +46,85 @@ static VcResult store_preset_name_get(VcCtx *c) {
 }
 
 static VcResult store_preset_name_set(VcCtx *c) {
-    memset(flash_set_name_buf, 0, PRESET_NAME_LEN);
-    size_t copy_len = c->in_len < (PRESET_NAME_LEN - 1) ? c->in_len : (PRESET_NAME_LEN - 1);
-    memcpy(flash_set_name_buf, c->in, copy_len);
-    flash_set_name_slot = (uint8_t)c->addr;
-    __dmb();
-    flash_set_name_pending = true;
-    return VC_OK;
+    char name[PRESET_NAME_LEN] = {0};
+    memcpy(name, c->in, c->in_len < PRESET_NAME_LEN - 1 ? c->in_len : PRESET_NAME_LEN - 1);
+    return preset_set_name((uint8_t)c->addr, name) == PRESET_OK ? VC_OK : VC_ERR_ADDRESS;
 }
 
 static VcResult store_preset_active_get(VcCtx *c) {
-    c->out[0] = device_settings.index.last_active_slot;
+    c->out[0] = preset_active();
     return VC_OK;
 }
 
 static VcResult store_directory_get(VcCtx *c) {
-    const PresetIndex *ix = &device_settings.index;
-    vc_out_u16(c, 0, ix->slot_occupied);
-    c->out[2] = ix->startup_mode;
-    c->out[3] = ix->default_slot;
-    c->out[4] = ix->last_active_slot;
-    c->out[5] = ix->output_config_mode;
-    c->out[6] = ix->master_volume_mode;
+    vc_out_u16(c, 0, device_settings.index.slot_occupied);
+    c->out[2] = device_settings.startup.preset_mode;
+    c->out[3] = device_settings.startup.preset_slot;
+    c->out[4] = preset_active();
     return VC_OK;
 }
 
 static VcResult store_startup_get(VcCtx *c) {
-    c->out[0] = device_settings.index.startup_mode;
-    c->out[1] = device_settings.index.default_slot;
+    c->out[0] = device_settings.startup.preset_mode;
+    c->out[1] = device_settings.startup.preset_slot;
     return VC_OK;
 }
 
-// preset_set_startup() on the main loop refuses the same values.
 static VcResult store_startup_set(VcCtx *c) {
     uint8_t mode = vc_in_u8(c, 0), slot = vc_in_u8(c, 1);
     if (mode > PRESET_STARTUP_LAST_ACTIVE || slot >= PRESET_SLOTS) return VC_ERR_VALUE;
-    flash_set_startup_mode = mode;
-    flash_set_startup_slot = slot;
-    __dmb();
-    flash_set_startup_pending = true;
+    device_settings.startup.preset_mode = mode;
+    device_settings.startup.preset_slot = slot;
     return VC_OK;
 }
 
-static VcResult store_output_config_mode_get(VcCtx *c) {
-    c->out[0] = device_settings.index.output_config_mode;
+// ---- Saving ----
+
+static VcResult store_save_policy_get(VcCtx *c) {
+    memcpy(c->out, &device_settings.timing, sizeof(SaveTiming));
     return VC_OK;
 }
 
-static VcResult store_output_config_mode_set(VcCtx *c) {
-    uint8_t m = vc_in_u8(c, 0);
-    if (m > OUTPUT_CONFIG_MODE_WITH_PRESET) m = OUTPUT_CONFIG_MODE_INDEPENDENT;
-    flash_set_output_config_mode_val = m;
-    __dmb();
-    flash_set_output_config_mode_pending = true;
+static VcResult store_save_policy_set(VcCtx *c) {
+    SaveTiming t = {.mode = vc_in_u8(c, 0), .seconds = vc_in_u8(c, 1)};
+    if (t.mode > SAVE_WHEN_SILENT || t.seconds < 1 || t.seconds > 60) return VC_ERR_VALUE;
+    device_settings.timing = t;
     return VC_OK;
 }
 
-static VcResult store_output_config_save_set(VcCtx *c) {
+static VcResult store_save_state_get(VcCtx *c) {
+    save_policy_state((SaveState *)c->out);
+    return VC_OK;
+}
+
+static VcResult store_save_now_set(VcCtx *c) {
     (void)c;
-    flash_save_output_config_pending = true;
-    __dmb();
+    return save_policy_save_now() ? VC_OK : VC_ERR_STATE;
+}
+
+static VcResult store_save_hold_set(VcCtx *c) {
+    uint8_t op = vc_in_u8(c, 0);
+    if (op > SAVE_HOLD_DISCARD) return VC_ERR_VALUE;
+    save_policy_hold(op);
     return VC_OK;
 }
 
-static VcResult store_factory_reset_set(VcCtx *c) {
+static VcResult store_temporary_get(VcCtx *c) {
+    save_policy_temporary((TemporaryState *)c->out);
+    return VC_OK;
+}
+
+static VcResult store_temporary_set(VcCtx *c) {
+    switch (vc_in_u8(c, 0)) {
+        case 1: save_policy_temporary_keep(); return VC_OK;
+        case 2: save_policy_temporary_undo(); return VC_OK;
+        default: return VC_ERR_VALUE;
+    }
+}
+
+static VcResult store_reset_sound_set(VcCtx *c) {
     (void)c;
-    factory_reset_pending = true;
-    __dmb();
+    sound_reset_pending = true;
     return VC_OK;
 }
 

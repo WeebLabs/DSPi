@@ -21,10 +21,9 @@ static uint32_t rnd(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 17; g_se
 #define MAX_REC 1060
 static void boot(void) {
     sim_reboot();
-    s_unsaved = 0;
-    s_due = s_read_only = false;
+    s_read_only = false;
     memset(&device_settings, 0xEE, sizeof device_settings);
-    settings_init();
+    settings_init(0);
 }
 static void new_device(void) {
     memset(g_flash, 0xFF, sizeof g_flash);
@@ -32,13 +31,10 @@ static void new_device(void) {
     boot();
 }
 
-// Live copies this test can set directly; the packed ones are set by set_live().
+// Where a save takes the value from. The wiring is packed from globals: set_live().
 static void *live_ptr(uint8_t tag) {
     switch (tag) {
-    case REC_UART: return &g_uart;
-    case REC_I2C: return &g_i2c;
     case REC_AC3: return &ac3_config;
-    case REC_OUTPUT_LATENCY: return &g_latency;
     case REC_STATUS_LED: return &g_led;
     case REC_CS_BINDINGS: return &g_cs;
     case REC_CS_NAMES: return g_cs_names;
@@ -78,16 +74,7 @@ static void set_wiring(const WiringRecord *w) {
 }
 static void set_live(uint8_t tag, const void *rec) {
     if (tag == REC_WIRING) set_wiring(rec);
-    else if (tag == REC_MASTER_VOLUME) master_volume_db = *(const float *)rec;
-    else if (tag == REC_LIMITER) {
-        const WireLimiterOutput *o = rec;
-        for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-            limiter_config[k].enabled = o[k].enabled;
-            limiter_config[k].link_group = o[k].link_group;
-            limiter_config[k].threshold_db = o[k].threshold_db;
-            limiter_config[k].release_ms = o[k].release_ms;
-        }
-    } else memcpy(live_ptr(tag), rec, k_rows[tag].size);
+    else memcpy(live_ptr(tag), rec, k_rows[tag].size);
 }
 
 // A value the row's own check accepts, different for every `mark`.
@@ -97,7 +84,13 @@ static void sample(uint8_t tag, uint8_t mark, void *rec) {
     memset(rec, 0, r->size);
     if (r->defaults) r->defaults(rec);
     switch (tag) {
-    case REC_PRESET_INDEX: *(PresetIndex *)rec = (PresetIndex){1, mark % 10, (mark + 1) % 10, 3, mark, 0, 1}; break;
+    case REC_PRESET_INDEX: *(PresetIndex *)rec = (PresetIndex){mark % 10, (mark + 1) % 10, mark}; break;
+    case REC_STARTUP: *(StartupConfig *)rec = (StartupConfig){1, mark % 10, STARTUP_VOLUME_FIXED, -(float)mark}; break;
+    case REC_SAVE_TIMING: *(SaveTiming *)rec = (SaveTiming){SAVE_WHEN_SILENT, (uint8_t)(1 + mark % 60)}; break;
+    case REC_USER_VOLUME: *(int16_t *)rec = (int16_t)(-16 * mark); break;
+    case REC_INPUT_SOURCE: *b = mark % 3; break;
+    case REC_LG_SOUND_SYNC: *b = mark & 1; break;
+    case REC_AUX_STATES: ((AuxStates *)rec)->on = mark; ((AuxStates *)rec)->level[CS_MAX_BINDINGS - 1] = mark; break;
     case REC_WIRING: {
         // Every byte distinct where the field allows it, so a field that is not packed shows.
         WiringRecord *w = rec;
@@ -124,8 +117,8 @@ static void sample(uint8_t tag, uint8_t mark, void *rec) {
     case REC_I2C: ((I2cCtrlConfig *)rec)->address = (uint8_t)(I2C_CTRL_ADDRESS_MIN + mark % 64); break;
     case REC_LIMITER:
         for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++)
-            ((WireLimiterOutput *)rec)[k] = (WireLimiterOutput){.enabled = 1, .link_group = 1,
-                .threshold_db = -(float)(1 + (mark + k) % 10), .release_ms = 100.0f + mark};
+            ((LimiterOutputConfig *)rec)[k] = (LimiterOutputConfig){.enabled = 1, .link_group = k < 2,   // a group shares its settings
+                .threshold_db = -(float)(1 + (mark + k / 2) % 10), .release_ms = 100.0f + mark};
         break;
     case REC_AC3: ((Ac3Config *)rec)->drc_mode = mark % 3; ((Ac3Config *)rec)->dialnorm_mode = mark & 1; break;
     case REC_OUTPUT_LATENCY: *b = (uint8_t)(1 + mark % 7); break;
@@ -165,7 +158,7 @@ static void test_rows(void) {
     new_device();
     for (uint8_t t = 1; t < REC_COUNT; t++) {
         const RecordRow *r = &k_rows[t];
-        CHECK(r->size && r->size <= MAX_REC && r->version && r->check && !r->ram == !!r->live, "record %u: a whole row", t);
+        CHECK(r->size && r->size <= MAX_REC && r->version && r->check && (r->ram || r->live), "record %u: a whole row", t);
         CHECK(sizeof(WiringRecord) == 43 && r->size + 8u <= SETTINGS_SCRATCH_BYTES, "record %u: fits the scratch", t);
         settings_get(t, a);
         memcpy(b, a, sizeof b);
@@ -201,9 +194,10 @@ static void test_new_device(void) {
     long ops = g_ops;
     boot();
     CHECK(g_ops == ops, "a new device writes nothing at boot");
-    CHECK(!settings_log_exists() && !settings_pending(), "and has nothing stored or owed");
+    CHECK(!settings_log_exists(), "and has nothing stored");
     CHECK(!strcmp(device_settings.preset_names[0], "Default") && !device_settings.preset_names[1][0] &&
-          device_settings.index.output_config_mode == OUTPUT_CONFIG_MODE_WITH_PRESET &&
+          device_settings.startup.preset_mode == PRESET_STARTUP_LAST_ACTIVE &&
+          device_settings.startup.volume_mode == STARTUP_VOLUME_LAST && device_settings.timing.seconds == 3 &&
           !device_settings.dac_mute.enabled && device_settings.dac_mute.pin == DAC_HW_MUTE_DEFAULT_PIN,
           "factory settings");
     static const uint8_t zeros[MAX_REC];
@@ -240,45 +234,92 @@ static void test_save_power_cuts(void) {
     CHECK(old_state && new_state, "both outcomes were seen");
 }
 
-static void test_save_rules(void) {
+static void test_refusals(void) {
     new_device();
     set_all(1);
     (void)settings_save(ALL_RECORDS);
-
-    // Deferred changes: owed only while they differ, and any save takes them along.
-    settings_defer(REC_BIT(REC_DAC_MUTE));
-    CHECK(!settings_pending(), "an unchanged record is not owed");
-    device_settings.dac_mute.pin = 9;
-    settings_defer(REC_BIT(REC_DAC_MUTE));
-    CHECK(settings_pending(), "a changed one is");
-    CHECK(settings_save(REC_BIT(REC_STATUS_LED)) == PRESET_OK && !settings_pending(), "the next save takes it");
-    boot();
-    CHECK(device_settings.dac_mute.pin == 9, "and stores it");
-    master_volume_db = -40;
-    settings_defer(REC_BIT(REC_MASTER_VOLUME));
-    CHECK(!settings_pending(), "live values are not deferred");
-
-    // A failed write reports itself. RAM records join the next save, live ones do not.
+    CHECK(settings_changed(ALL_RECORDS) == 0, "nothing differs right after a save");
     device_settings.dac_mute.pin = 10;
+    g_led ^= 1;
+    CHECK(settings_changed(ALL_RECORDS) == (REC_BIT(REC_DAC_MUTE) | REC_BIT(REC_STATUS_LED)), "only what changed does");
     g_bad_programs = 1000;
-    CHECK(settings_save(REC_BIT(REC_DAC_MUTE) | REC_BIT(REC_MASTER_VOLUME)) == PRESET_ERR_FLASH_WRITE, "a failed write says so");
+    CHECK(settings_save(REC_BIT(REC_DAC_MUTE)) == PRESET_ERR_FLASH_WRITE, "a failed write says so");
     g_bad_programs = 0;
-    CHECK(settings_save(REC_BIT(REC_STATUS_LED)) == PRESET_OK, "the next save works");
+    CHECK(settings_save(REC_BIT(REC_DAC_MUTE)) == PRESET_OK, "the next save works");
     boot();
-    float db;
-    settings_get(REC_MASTER_VOLUME, &db);
-    CHECK(device_settings.dac_mute.pin == 10 && db == -0.5f, "it stored the RAM record, not the volume");
-
+    CHECK(device_settings.dac_mute.pin == 10, "and stores the value");
     g_stage_held = false;
     device_settings.dac_mute.pin = 11;
     long ops = g_ops;
     CHECK(settings_save(REC_BIT(REC_DAC_MUTE)) != PRESET_OK && g_ops == ops, "no stage, no write");
-    settings_save_or_defer(REC_BIT(REC_DAC_MUTE));
-    CHECK(settings_pending() && g_ops == ops, "without the stage it waits");
     g_stage_held = true;
-    CHECK(settings_save(0) == PRESET_OK && !settings_pending(), "then it is stored");
+}
+
+// Every row with a configured copy: the live value can leave it and come back.
+static void test_copies(void) {
+    static uint32_t rec[MAX_REC / 4];
+    int copies = 0;
+    new_device();
+    for (uint8_t t = 1; t < REC_COUNT; t++) {
+        const RecordRow *r = &k_rows[t];
+        CHECK(settings_temporary(t) == false || (r->ram && r->live), "record %u: only copies can be temporary", t);
+        if (!r->ram || !r->live) continue;
+        copies++;
+        settings_capture(t);
+        CHECK(!settings_temporary(t), "record %u: captured", t);
+        sample(t, 5, rec);
+        memcpy(r->ram, rec, r->size);
+        CHECK(settings_temporary(t), "record %u: the live value differs", t);
+        if (r->apply) {
+            settings_reapply(t);
+            CHECK(!settings_temporary(t) && !memcmp(r->ram, rec, r->size), "record %u: live again", t);
+        } else {
+            settings_capture(t);
+            CHECK(!settings_temporary(t) && memcmp(r->ram, rec, r->size), "record %u: the copy followed", t);
+        }
+    }
+    CHECK(copies == 6, "%d rows with a copy", copies);
+
+    // A discarded hold goes back to flash, wherever the row keeps its value.
+    set_all(3);
+    (void)settings_save(ALL_RECORDS);
+    device_settings.timing.seconds = 50;
+    ac3_config.drc_mode = 2;
+    g_led = 2;
+    device_settings.limiter[0].release_ms = 500;
+    memcpy(limiter_config, device_settings.limiter, sizeof limiter_config);
+    settings_reload(REC_SAVE_TIMING), settings_reload(REC_AC3), settings_reload(REC_STATUS_LED), settings_reload(REC_LIMITER);
+    CHECK(settings_changed(ALL_RECORDS) == 0 && limiter_config[0].release_ms == 103.0f, "stored values are back");
+}
+
+// A save that crashed the device is taken back, and only what can cause a crash.
+static void test_undo(void) {
+    new_device();
+    set_all(1);
+    (void)settings_save(ALL_RECORDS);
+    device_settings.uart.enabled = 1;
+    strcpy(device_settings.board_name, "Kept");
+    uint32_t first = settings_log_sequence() + 1;
+    (void)settings_save(REC_BIT(REC_UART) | REC_BIT(REC_BOARD_NAME));
+    device_settings.i2c.enabled = 1;
+    (void)settings_save(REC_BIT(REC_I2C));
+    device_settings.master_volume_db = -33;
+    (void)settings_save(REC_BIT(REC_MASTER_VOLUME));
+    sim_reboot();
+    settings_init(first);
+    CHECK(!device_settings.uart.enabled && !device_settings.i2c.enabled, "interfaces are off again");
+    CHECK(!strcmp(device_settings.board_name, "Kept") && device_settings.master_volume_db == -33, "the rest stays");
     boot();
-    CHECK(device_settings.dac_mute.pin == 11, "with the new value");
+    CHECK(!device_settings.uart.enabled && !strcmp(device_settings.board_name, "Kept"), "for good");
+
+    // First stored by the bad save: back to the defaults.
+    new_device();
+    device_settings.uart.enabled = 1;
+    (void)settings_save(REC_BIT(REC_UART));
+    first = settings_log_sequence();
+    sim_reboot();
+    settings_init(first);
+    CHECK(!device_settings.uart.enabled, "a first save is undone to the defaults");
 }
 
 // Records longer, shorter, newer or damaged compared to what this firmware writes.
@@ -338,9 +379,17 @@ static void test_other_lengths(void) {
 
 // ---- Upgrade --------------------------------------------------------------------------------------
 
-static void old_device(OldDirectory *d, uint8_t version) {
+// `with_preset`: wiring, limiter, decoding and volume came from the startup preset.
+static void old_device(OldDirectory *d, uint8_t version, bool with_preset) {
+    g_old_slot_ok = true;
+    g_old_slot = (PresetOldDevice){.lg_sound_sync = 1, .master_volume_db = -7, .user_volume = -256 * 9,
+                                   .input_source = INPUT_SOURCE_SPDIF, .ac3 = {1, 1, 1}};
+    wiring_defaults(&g_old_slot.wiring);
+    g_old_slot.wiring.i2s_bck_pin = 19;
+    limiter_config_defaults(g_old_slot.limiter);
+    g_old_slot.limiter[2].enabled = 1;
     memset(d, 0, sizeof *d);
-    d->index = (DirIndex){1, 3, 4, 0, 0x155, 1, 24};
+    d->index = (DirIndex){1, 3, 4, with_preset, 0x155, with_preset, 24};
     d->volume = -12.5f;
     strcpy(d->names[2], "Two");
     d->dac = (DacHwMuteConfig){.enabled = 1, .active_low = 1, .pin = 7, .hold_ms = DAC_HW_MUTE_HOLD_MS_MIN};
@@ -352,7 +401,7 @@ static void old_device(OldDirectory *d, uint8_t version) {
     d->i2c = (I2cCtrlConfig){.sda_pin = 2, .scl_pin = 3, .address = I2C_CTRL_ADDRESS_MIN + 1};
     strcpy(d->cs_names[4], "Knob");
     d->limiter.version = 1;
-    d->limiter.out[1] = (WireLimiterOutput){.enabled = 1, .threshold_db = -3, .release_ms = 200};
+    d->limiter.out[1] = (LimiterOutputConfig){.enabled = 1, .threshold_db = -3, .release_ms = 200};
     d->latency = (DirSmall){1, {5, 0, 0}};
     d->ac3 = (DirSmall){1, {1, 2, 0}};
     strcpy(d->input_names[1], "TV");
@@ -362,39 +411,46 @@ static void old_device(OldDirectory *d, uint8_t version) {
     d->led[0] = 1;
     d->previous[0] = 6;
     d->cs_macros_v30.macros[2].step_count = 3;
+    d->cs_config_v30.bindings[5] = (CsBinding){.type = CS_TYPE_AUX_PWM, .gpio = {15, 0xFF}, .value = 0x1234,
+                                               .extras = CS_AUX_X_BOOT_SAVED | CS_AUX_X_BOOT_ON};
+    d->cs_config_v30.bindings[6] = (CsBinding){.type = CS_TYPE_AUX_OUT, .gpio = {14, 0xFF}, .value = 0x99,
+                                               .extras = CS_AUX_X_BOOT_ON};
     d->autos.triggers[7].hold_off = 11;
 }
 
-static void check_upgraded(uint8_t v) {
-    const PresetIndex *ix = &device_settings.index;
-    CHECK(settings_log_exists() && ix->startup_mode == 1 && ix->default_slot == 3 && ix->last_active_slot == 4 &&
-          ix->slot_occupied == 0x155 && ix->previous_slot == (v == 31 ? 6 : 0) && ix->master_volume_mode == 1 &&
-          !strcmp(device_settings.preset_names[2], "Two"), "V%u: presets", v);
-    float db;
-    settings_get(REC_MASTER_VOLUME, &db);
-    CHECK(db == (v >= 2 ? -12.5f : MASTER_VOL_DEFAULT_DB), "V%u: volume", v);
+static void check_upgraded(uint8_t v, bool p) {
+    const DeviceSettings *s = &device_settings;
+    CHECK(settings_log_exists() && s->startup.preset_mode == 1 && s->startup.preset_slot == 3 &&
+          s->index.last_active_slot == 4 && s->index.slot_occupied == 0x155 &&
+          s->index.previous_slot == (v == 31 ? 6 : 0) && !strcmp(s->preset_names[2], "Two"), "V%u: presets", v);
+    float db = p ? -7.0f : v >= 2 ? -12.5f : MASTER_VOL_DEFAULT_DB;
+    CHECK(s->master_volume_db == db && s->startup.volume_db == db &&
+          s->startup.volume_mode == (p ? STARTUP_VOLUME_LAST : STARTUP_VOLUME_FIXED), "V%u: volume", v);
+    CHECK(g_old_slot_asked == 4 && s->lg_sound_sync == 1 && s->user_volume == -256 * 9 &&
+          s->input_source == INPUT_SOURCE_SPDIF, "V%u: from the startup preset", v);
     CHECK(device_settings.dac_mute.enabled == (v >= 3), "V%u: DAC mute", v);
-    WiringRecord w;
-    settings_get(REC_WIRING, &w);
-    CHECK(w.i2s_bck_pin == (v >= 4 ? 21 : PICO_I2S_BCK_PIN) && w.output_types[1] == (v >= 4 ? OUTPUT_TYPE_I2S : 0) &&
-          w.adat_input_pin == 0xFF, "V%u: wiring", v);
-    CHECK(w.spdif_rx_pin == (v == 2 || v == 3 ? 24 : PICO_SPDIF_RX_PIN_DEFAULT), "V%u: S/PDIF pin", v);
-    CHECK(w.input_blocks == input_blocks_encode(1, v >= 12 ? 3 : 1, 0), "V%u: S/PDIF inputs", v);
-    CHECK(w.output_pins_r[1] == (v >= 28 ? 41 : w.output_pins[1] ^ 1), "V%u: PWM pins", v);
-    UartCtrlConfig u;
-    I2cCtrlConfig i;
-    settings_get(REC_UART, &u);
-    settings_get(REC_I2C, &i);
-    CHECK(u.enabled == (v >= 6) && (i.address == I2C_CTRL_ADDRESS_MIN + 1) == (v >= 6), "V%u: control interfaces", v);
-    WireLimiterOutput lim[NUM_OUTPUT_CHANNELS];
-    settings_get(REC_LIMITER, lim);
-    CHECK(lim[1].enabled == (v >= 22) && lim[0].threshold_db == (v >= 22 ? 0.0f : LIMITER_DEFAULT_THRESHOLD), "V%u: limiter", v);
-    uint8_t lat, led;
+    CHECK(s->uart.enabled == (v >= 6) && (s->i2c.address == I2C_CTRL_ADDRESS_MIN + 1) == (v >= 6), "V%u: control interfaces", v);
+    uint8_t led;
     Ac3Config ac3;
-    settings_get(REC_OUTPUT_LATENCY, &lat);
+    WiringRecord w;
     settings_get(REC_STATUS_LED, &led);
     settings_get(REC_AC3, &ac3);
-    CHECK(lat == (v >= 23 ? 5 : OUTPUT_LATENCY_DEFAULT) && led == (v >= 29) && (ac3.drc_mode == 2) == (v >= 27), "V%u: small settings", v);
+    settings_get(REC_WIRING, &w);
+    CHECK(s->output_latency == (v >= 23 ? 5 : OUTPUT_LATENCY_DEFAULT) && led == (v >= 29), "V%u: small settings", v);
+    CHECK(s->aux.on == (v >= 30 ? 0x20 : 0) && s->aux.level[5] == (v >= 30 ? 0x1234 : 0) && !s->aux.level[6], "V%u: aux outputs", v);
+    if (p) {
+        CHECK(!memcmp(&w, &g_old_slot.wiring, sizeof w) && !memcmp(s->limiter, g_old_slot.limiter, sizeof s->limiter) &&
+              !memcmp(&ac3, &g_old_slot.ac3, sizeof ac3), "V%u: wiring, limiter and decoding of the preset", v);
+    } else {
+        CHECK(w.i2s_bck_pin == (v >= 4 ? 21 : PICO_I2S_BCK_PIN) && w.output_types[1] == (v >= 4 ? OUTPUT_TYPE_I2S : 0) &&
+              w.adat_input_pin == 0xFF, "V%u: wiring", v);
+        CHECK(w.spdif_rx_pin == (v == 2 || v == 3 ? 24 : PICO_SPDIF_RX_PIN_DEFAULT), "V%u: S/PDIF pin", v);
+        CHECK(w.input_blocks == input_blocks_encode(1, v >= 12 ? 3 : 1, 0), "V%u: S/PDIF inputs", v);
+        CHECK(w.output_pins_r[1] == (v >= 28 ? 41 : w.output_pins[1] ^ 1), "V%u: PWM pins", v);
+        CHECK(s->limiter[1].enabled == (v >= 22) &&
+              s->limiter[0].threshold_db == (v >= 22 ? 0.0f : LIMITER_DEFAULT_THRESHOLD), "V%u: limiter", v);
+        CHECK((ac3.drc_mode == 2) == (v >= 27), "V%u: decoding", v);
+    }
     CHECK(!strcmp(device_settings.input_names[1], v >= 24 ? "TV" : "") &&
           !strcmp(device_settings.board_name, v >= 25 ? "Lounge" : ""), "V%u: names", v);
     CHECK(!strcmp((const char *)settings_view(REC_CS_NAMES) + 4 * CS_NAME_LEN, v >= 10 ? "Knob" : ""), "V%u: control names", v);
@@ -405,34 +461,49 @@ static void check_upgraded(uint8_t v) {
 static void test_upgrade(void) {
     static OldDirectory d;
     static uint8_t image[sizeof g_flash], dir[FLASH_LAYOUT_SECTOR];
-    for (uint8_t v = 1; v <= 31; v++) {
+    for (unsigned run = 2; run <= 63; run++) {
+        const uint8_t v = (uint8_t)(run / 2);
+        const bool p = run & 1;
         memset(g_flash, 0xFF, sizeof g_flash);
-        old_device(&d, v);
+        old_device(&d, v, p);
         CHECK(old_directory_store(&d, v), "V%u: the length that version had", v);
         memcpy(dir, g_flash + OLD_DIR_OFFSET, sizeof dir);
         memcpy(image, g_flash, sizeof image);
         boot();
-        check_upgraded(v);
+        check_upgraded(v, p);
         long ops = g_ops;
         boot();
-        check_upgraded(v);
+        check_upgraded(v, p);
         CHECK(g_ops == ops, "V%u: upgraded once", v);
 
         // Power fails at every step: the next boot finishes the job from the untouched directory.
         for (long cut = 0; cut < 100; cut++) {
             memcpy(g_flash, image, sizeof image);
             sim_reboot();
-            s_unsaved = 0, s_due = s_read_only = false;
+            s_read_only = false;
             g_cut = cut, g_cut_bytes = (uint32_t)(cut * 37 % 257);
             bool finished = false;
-            if (!setjmp(g_power)) { settings_init(); finished = true; }
+            if (!setjmp(g_power)) { settings_init(0); finished = true; }
             boot();
-            check_upgraded(v);
+            check_upgraded(v, p);
             CHECK(!memcmp(dir, g_flash + OLD_DIR_OFFSET, sizeof dir), "V%u: the old directory stays", v);
             if (finished) break;
             CHECK(cut < 99, "V%u: the upgrade ends", v);
         }
     }
+    // A startup preset that cannot be read: the factory wiring, as the old firmware would have had.
+    memset(g_flash, 0xFF, sizeof g_flash);
+    old_device(&d, 31, true);
+    old_directory_store(&d, 31);
+    g_old_slot_ok = false;
+    boot();
+    WiringRecord w, want;
+    settings_get(REC_WIRING, &w);
+    wiring_defaults(&want);
+    CHECK(!memcmp(&w, &want, sizeof w) && device_settings.master_volume_db == MASTER_VOL_DEFAULT_DB &&
+          !device_settings.limiter[1].enabled, "a damaged startup preset");
+    old_device(&d, 31, false);
+
     // Unreadable directories count as none.
     old_directory_store(&d, 31);
     g_flash[OLD_DIR_OFFSET + 200] ^= 1;
@@ -443,7 +514,7 @@ static void test_upgrade(void) {
 
     // A damaged automation block costs only the automations.
     memset(g_flash, 0xFF, sizeof g_flash);
-    old_device(&d, 31);
+    old_device(&d, 31, false);
     old_directory_store(&d, 31);
     g_flash[OLD_DIR_OFFSET + k_dir_bytes[31] + 20] ^= 1;
     boot();
@@ -454,32 +525,34 @@ static void test_upgrade(void) {
     memset(g_flash, 0xFF, sizeof g_flash);
     old_directory_store(&d, 31);
     sim_reboot();
-    s_unsaved = 0, s_due = s_read_only = false;
+    s_read_only = false;
     g_bad_programs = 1000;
-    settings_init();
+    settings_init(0);
     g_bad_programs = 0;
     CHECK(settings_save(ALL_RECORDS) == PRESET_ERR_FLASH_WRITE && !settings_log_exists(), "no save after a failed upgrade");
     CHECK(!settings_writable(), "and presets are told so");
     boot();
-    check_upgraded(31);
+    check_upgraded(31, false);
     CHECK(settings_writable(), "until a boot stores it");
 
     // One refused header program is retried within the same boot.
     memset(g_flash, 0xFF, sizeof g_flash);
     old_directory_store(&d, 31);
     sim_reboot();
-    s_unsaved = 0, s_due = s_read_only = false;
+    s_read_only = false;
     g_bad_at = SETTINGS_LOG_OFFSET;
-    settings_init();
+    settings_init(0);
     CHECK(!g_bad_at && settings_writable(), "a bad header program is retried");
-    check_upgraded(31);
+    check_upgraded(31, false);
 }
 
 int main(void) {
     test_rows();
     test_new_device();
     test_save_power_cuts();
-    test_save_rules();
+    test_refusals();
+    test_copies();
+    test_undo();
     test_other_lengths();
     test_upgrade();
     printf("settings_records_test (RP%s): %d checks, %d failed: %s\n", PICO_RP2350 ? "2350" : "2040", g_checks, g_fail,

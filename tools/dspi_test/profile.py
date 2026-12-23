@@ -13,8 +13,7 @@ from .device import DspiDevice, Stall
 
 PLATFORM_NAMES = {0: "RP2040", 1: "RP2350"}
 
-# Documented factory pin defaults per platform (used ONLY to verify a
-# factory-reset; live tests always read current pins via OUTPUT.PIN).
+# Documented default pins per platform. Live tests read the current pins via OUTPUT.PIN.
 DEFAULT_OUTPUT_PINS = {
     1: [6, 7, 8, 9],       # RP2350: SPDIF1-4
     0: [6, 7],             # RP2040: SPDIF1-2

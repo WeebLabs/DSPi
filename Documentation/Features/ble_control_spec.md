@@ -1,6 +1,6 @@
 # BLE Control Transport
 
-*Last updated: 2026-12-17 (BLE control stops while a Wi-Fi audio stream plays, in AirPlay builds with Wi-Fi control on: section 4.5)*
+*Last updated: 2026-12-23 (`STORE.RESET_SOUND`). Previously 2026-12-17 (BLE control stops while a Wi-Fi audio stream plays, in AirPlay builds with Wi-Fi control on: section 4.5)*
 *Status: implemented. Hardware-tested on RP2040 (Pico W) with one macOS central only. That includes the request notification gate (7.5), the 2 s reassembly timeout (9.4) and the 30 s idle disconnect (4.4), run on 2026-12-13. See section 15.*
 *Platforms: radio builds, RP2040 (Pico W) and RP2350 (Pico 2 W)*
 
@@ -72,7 +72,7 @@ The SET replaces all three bits and the port. To change only the BLE bit, read t
 | Event | Effect on BLE control |
 |---|---|
 | Reboot, firmware update | Setting, token and BLE address kept |
-| `STORE.FACTORY_RESET` | Radio settings are not touched: BLE stays as it was |
+| `STORE.RESET_SOUND` | Radio settings are not touched: BLE stays as it was |
 | `RADIO.WIFI_FORGET` scope 0 (Wi-Fi network) or 2 (Bluetooth pairings) | BLE setting and address kept |
 | `RADIO.WIFI_FORGET` scope 1 (every radio setting) | BLE off, open mode on, token removed, BLE address erased. The next enable creates a new address |
 
@@ -627,7 +627,7 @@ UDP and BLE use the same bulk buffer. While a UDP or USB transfer holds it, a BL
 |---|---|
 | `RADIO.TELEMETRY` SET | 250 ms interval floor (section 12.2) |
 | `RADIO.WIFI_ENABLE` 0 | Leaves the Wi-Fi network only. The BLE link is not affected |
-| `STORE.FACTORY_RESET`, preset load and save, flash writes | Allowed. Radio settings are kept. The radio is paused briefly during the flash write, which can delay the reply. Not yet exercised over BLE |
+| `STORE.RESET_SOUND`, preset load and save, flash writes | Allowed. Radio settings are kept. The radio is paused briefly during the flash write, which can delay the reply. Not yet exercised over BLE |
 
 Every other command behaves exactly as over UDP.
 

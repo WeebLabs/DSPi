@@ -1,7 +1,7 @@
 """
-Channel names, the STORE.ALL_PARAMS header and live apply, and how a preset load treats live IO and the limiter
-under each STORE.OUTPUT_CONFIG_MODE. Flash tests (--allow-flash) use one scratch slot, delete it even when a
-step fails, and push the pre-test live state back.
+Channel names, the STORE.ALL_PARAMS header and live apply, and what a preset load changes and leaves alone.
+Flash tests (--allow-flash) use one scratch slot, delete it even when a step fails, and push the pre-test
+live state back.
 """
 
 import struct
@@ -14,7 +14,7 @@ PRESET_SLOTS = 10
 
 
 def _occupied(dev):
-    return struct.unpack_from("<H", dev.pget_ready("STORE.DIRECTORY", length=7))[0]
+    return struct.unpack_from("<H", dev.pget_ready("STORE.DIRECTORY", length=5))[0]
 
 
 def _scratch_slot(dev):
@@ -47,16 +47,6 @@ def _run_all(*steps):
             first = first or e
     if first is not None:
         raise first
-
-
-def _mode(dev):
-    return dev.pget_ready("STORE.OUTPUT_CONFIG_MODE", length=1)[0]
-
-
-def _set_mode(dev, mode):
-    dev.pset_u8("STORE.OUTPUT_CONFIG_MODE", mode)
-    settle(dev)
-    return wait_for(lambda: _mode(dev), mode)
 
 
 def _load(dev, slot):
@@ -133,61 +123,59 @@ def bulk_roundtrip_apply(dev, profile, chk):
 
 # --- Flash-gated ------------------------------------------------------------
 
-def _mode_isolation(dev, profile, chk, what, get, put, slot_val, live_val):
-    """Save `slot_val` into a scratch preset, then load it in mode 0 (live `live_val` must survive) and in
-    mode 1 (the slot's value must apply). Cleans up the scratch slot, the mode and the live state."""
+@test("presets", mutating=True, flash=True)
+def preset_load_keeps_device_settings(dev, profile, chk):
+    """A preset load applies the slot's sound and listening volume, and leaves wiring, limiter, decode config,
+    LG Sound Sync and master volume alone."""
     scratch = _scratch_slot(dev)
     if scratch is None:
-        chk.note(f"all preset slots occupied, skipping {what} isolation test")
+        chk.note("all preset slots occupied, skipping the preset load test")
         return
+    out = profile.num_output_channels - 1
+
+    def num(cmd, addr=0):
+        return (lambda: round(dev.pget_f32(cmd, addr), 3)), (lambda v: dev.pset_f32(cmd, v, addr))
+
+    def raw(cmd):
+        return (lambda: bytes(dev.pget(cmd))), (lambda v: dev.pset(cmd, v))
+    mult = dev.pget("CLOCK.MCK_MULTIPLIER")
+    lg = dev.pget("INPUT.LG_SOUND_SYNC_ENABLE")
+    # name, (get, put), value in the slot, live value before the load. The MCK marker is inert while MCK is off.
+    device = [("MCK multiplier", raw("CLOCK.MCK_MULTIPLIER"), bytes([1 - mult[0]]), mult),
+              ("limiter threshold", num("DYN.LIMITER_THRESHOLD", out), -17.0, -5.0),
+              ("LG Sound Sync enable", raw("INPUT.LG_SOUND_SYNC_ENABLE"), bytes([1 - lg[0]]), lg),
+              ("master volume", num("ROUTE.MASTER_VOLUME"), -41.0, -47.0)]
+    if has_command(dev, "INPUT.DECODE_CONFIG"):
+        device.append(("decode config", raw("INPUT.DECODE_CONFIG"), bytes([0, 2, 0, 0]), bytes([1, 1, 1, 0])))
+    sound = [("output gain", num("ROUTE.OUTPUT_GAIN", out), -9.25, -3.5)]
+    if dev.pget_u8("INPUT.SOURCE") == 0:        # on S/PDIF a TV may own the listening volume
+        sound.append(("listening volume", num("ROUTE.USER_VOLUME"), -23.0, -29.0))
     live = read_bulk(dev, profile)
-    orig_mode = _mode(dev)
     orig_active = dev.pget_u8("STORE.PRESET_ACTIVE")
     saved = False
     try:
-        put(slot_val)
-        saved = True
+        for _what, (_get, put), slot_val, _live_val in device + sound:
+            put(slot_val)
+        settle(dev)
         dev.pset("STORE.PRESET_SAVE", b"", scratch)
+        saved = True
         chk.eq(wait_for(lambda: _slot_used(dev, scratch), 1), 1, "scratch preset saved")
-
-        chk.eq(_set_mode(dev, 0), 0, "mode 0 (independent)")
-        put(live_val)
+        for what, (get, put), _slot_val, live_val in device + sound:
+            put(live_val)
+            chk.eq(wait_for(get, live_val), live_val, f"live {what} set")
         _load(dev, scratch)
-        chk.eq(get(), live_val, f"independent: preset load left the live {what} unchanged")
-
-        chk.eq(_set_mode(dev, 1), 1, "mode 1 (with preset)")
-        put(live_val)
-        _load(dev, scratch)
-        chk.eq(wait_for(get, slot_val), slot_val, f"with-preset: preset load applied the slot's {what}")
+        for what, (get, _put), slot_val, _live_val in sound:
+            chk.eq(wait_for(get, slot_val), slot_val, f"the load applied the slot's {what}")
+        for what, (get, _put), _slot_val, live_val in device:
+            chk.eq(get(), live_val, f"the load left the {what} alone")
     finally:
         # Reload the original slot so the scratch is no longer active, then drop it and push the live state.
-        _run_all(lambda: _set_mode(dev, orig_mode),
-                 lambda: _load(dev, orig_active),
+        _run_all(lambda: _load(dev, orig_active),
                  lambda: _drop_scratch(dev, scratch) if saved else None,
                  lambda: push_bulk(dev, live))
 
 
-@test("presets", mutating=True, flash=10)
-def output_config_independent_isolation(dev, profile, chk):
-    """A preset load leaves live IO alone in INDEPENDENT mode and applies the slot's IO in WITH_PRESET mode.
-    The marker is CLOCK.MCK_MULTIPLIER: part of the IO config but inert while MCK is off."""
-    mult = dev.pget_u8("CLOCK.MCK_MULTIPLIER")
-    _mode_isolation(dev, profile, chk, "MCK multiplier",
-                    lambda: dev.pget_u8("CLOCK.MCK_MULTIPLIER"),
-                    lambda v: dev.pset_u8("CLOCK.MCK_MULTIPLIER", v), 1 - mult, mult)
-
-
-@test("presets", mutating=True, flash=10)
-def limiter_follows_output_config_mode(dev, profile, chk):
-    """The output limiter follows STORE.OUTPUT_CONFIG_MODE across a preset load, like the IO config.
-    The marker is the last output's DYN.LIMITER_THRESHOLD with its limiter off; OUTPUT_CONFIG_SAVE is never sent."""
-    out = profile.num_output_channels - 1
-    _mode_isolation(dev, profile, chk, "limiter threshold",
-                    lambda: round(dev.pget_f32("DYN.LIMITER_THRESHOLD", out), 3),
-                    lambda v: dev.pset_f32("DYN.LIMITER_THRESHOLD", v, out), -17.0, -5.0)
-
-
-@test("presets", mutating=True, flash=4)
+@test("presets", mutating=True, flash=True)
 def upmix_profiles_persist(dev, profile, chk):
     """Both upmixer profiles, routes included, survive a preset save and load (slot V42)."""
     if profile.platform_id != 1:
@@ -225,8 +213,7 @@ def upmix_profiles_persist(dev, profile, chk):
                  lambda: push_bulk(dev, live))
 
 
-
-@test("presets", mutating=True, flash=4)
+@test("presets", mutating=True, flash=True)
 def spatial_persists(dev, profile, chk):
     """The spatializer config survives a preset save and load (slot V43) and travels in STORE.ALL_PARAMS (wire V36)."""
     scratch = _scratch_slot(dev)
@@ -252,40 +239,6 @@ def spatial_persists(dev, profile, chk):
         chk.ok(image() != want, "live config changed before the load")
         _load(dev, scratch)
         chk.eq(image(), want, "the spatializer config comes back from the preset")
-    finally:
-        _run_all(lambda: _load(dev, orig_active),
-                 lambda: _drop_scratch(dev, scratch) if saved else None,
-                 lambda: push_bulk(dev, live))
-
-
-@test("presets", mutating=True, flash=4)
-def decode_config_persists(dev, profile, chk):
-    """In with-preset mode the AC-3 / DTS decode settings survive a preset save and load (slot V44)."""
-    if not has_command(dev, "INPUT.DECODE_CONFIG"):
-        chk.note("no INPUT.DECODE_CONFIG on this firmware, skipping")
-        return
-    if dev.pget_u8("STORE.OUTPUT_CONFIG_MODE") != 1:
-        chk.note("output config mode is independent: presets do not carry the decode settings, skipping")
-        return
-    scratch = _scratch_slot(dev)
-    if scratch is None:
-        chk.note("all preset slots occupied, skipping the decode settings persistence test")
-        return
-    live = read_bulk(dev, profile)
-    orig_active = dev.pget_u8("STORE.PRESET_ACTIVE")
-    image = lambda: bytes(dev.pget("INPUT.DECODE_CONFIG", length=4))
-    saved = False
-    try:
-        want = bytes([0, 2, 0, 0])
-        dev.pset("INPUT.DECODE_CONFIG", want)
-        chk.eq(image(), want, "decode config set")
-        dev.pset("STORE.PRESET_SAVE", b"", scratch)
-        saved = True
-        chk.eq(wait_for(lambda: _slot_used(dev, scratch), 1), 1, "scratch preset saved")
-        dev.pset("INPUT.DECODE_CONFIG", bytes([1, 1, 1, 0]))
-        chk.ok(image() != want, "live config changed before the load")
-        _load(dev, scratch)
-        chk.eq(image(), want, "the decode config comes back from the preset")
     finally:
         _run_all(lambda: _load(dev, orig_active),
                  lambda: _drop_scratch(dev, scratch) if saved else None,

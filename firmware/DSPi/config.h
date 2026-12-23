@@ -107,28 +107,6 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define MASTER_VOL_MAX_DB           (0.0f)     // Unity gain (no attenuation)
 #define MASTER_VOL_DEFAULT_DB       (-20.0f)   // Power-on / fresh-device default
 
-// Master Volume Persistence Modes
-// Mode 0 (default): master volume is independent of presets. ROUTE.MASTER_VOLUME_SAVE
-//   stores it as a settings record; it's applied at boot and on factory reset.
-//   Preset save/load does not touch it.
-// Mode 1: master volume is part of the preset. Saved with the preset, restored on
-//   preset load.
-#define MASTER_VOLUME_MODE_INDEPENDENT   0
-#define MASTER_VOLUME_MODE_WITH_PRESET   1
-
-// Output (Physical IO) Configuration Persistence Modes
-// Governs the device's physical IO/routing: output pins, output types (SPDIF/I2S),
-// I2S MCK/BCK, and the SPDIF RX pin.  Same 0/1 convention as the master-volume
-// modes, so the old include_pins byte (default 1) maps straight onto it.
-// Mode 1 (WITH_PRESET, default): IO config travels with presets, stored in each
-//   slot and applied on load.
-// Mode 0 (INDEPENDENT): IO config is device-global.  STORE.OUTPUT_CONFIG_SAVE stores
-//   it as a settings record; it is applied at boot and preset load/factory reset never
-//   touch it.  Mirrors the master-volume independent mode.
-#define OUTPUT_CONFIG_MODE_INDEPENDENT   0
-#define OUTPUT_CONFIG_MODE_WITH_PRESET   1
-
-
 // UART control interface configuration.  Fixed 8N1 framing (the wire CRC16
 // covers integrity, so parity adds nothing); only the baud rate is
 // configurable.  Stored device-level (settings_records.h).

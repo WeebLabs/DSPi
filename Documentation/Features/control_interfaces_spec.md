@@ -1,6 +1,6 @@
 # External Control Interfaces (UART and I2C Target)
 
-*Last updated: 2026-11-30 (bulk blob 6292 bytes at wire V37). Previously 2026-11-23 (bulk blob 6284 bytes at wire V36). Previously 2026-11-22 (bulk blob 6252 bytes at wire V35). Previously 2026-11-17 (`DIAG.CLOCK_DIAG` no longer USB only), 2026-11-16 (paged vendor protocol, firmware 1.1.7)*
+*Last updated: 2026-12-23 (which commands write flash). Previously 2026-11-30 (bulk blob 6292 bytes at wire V37). Previously 2026-11-23 (bulk blob 6284 bytes at wire V36). Previously 2026-11-22 (bulk blob 6252 bytes at wire V35). Previously 2026-11-17 (`DIAG.CLOCK_DIAG` no longer USB only), 2026-11-16 (paged vendor protocol, firmware 1.1.7)*
 
 *Transport framing version: 1. Command protocol: paged, major version 1.*
 
@@ -88,7 +88,7 @@ The device itself is the authority. `SYS.COMMAND_INFO` reports a command's flags
 
 ### 1.4 Ship state
 
-Both interfaces ship **disabled**. A fresh device, or one after a factory reset, has no UART or I2C control activity and holds none of their pins. A one-time USB setup enables and pins each interface, and the choice persists across reboots and factory resets.
+Both interfaces ship **disabled**. A fresh device has no UART or I2C control activity and holds none of their pins. A one-time USB setup enables and pins each interface, and the choice persists across reboots and a sound reset.
 
 ---
 
@@ -396,7 +396,7 @@ A GET's `wLength` caps the reply exactly as on USB. A reply longer than `wLength
 
 ### 5.3 Flash blackout
 
-Any command that writes flash (preset save, load and delete, device-level saves, an interface config apply) causes an interrupt blackout of about 45 ms per sector. `SYS.COMMAND_INFO` marks these commands with the `FLASH` flag. `STORE.FACTORY_RESET` and a bulk SET of `STORE.ALL_PARAMS` write no flash. They change only the live state, under a muted output restart.
+Every flash write causes an interrupt blackout of about 45 ms per sector. `SYS.COMMAND_INFO` marks the commands that write flash as part of their own work, such as a preset save, with the `FLASH` flag. Device settings save themselves some time after the change (see "Saving device settings" in `../commands.md`), so a write can also come without a command. `STORE.RESET_SOUND` and a bulk SET of `STORE.ALL_PARAMS` write no flash. They change only the live state, under a muted output restart.
 
 - **UART.** Bytes that arrive during the blackout can be lost.
 - **I2C.** A transaction in progress stalls until it ends.
@@ -413,9 +413,9 @@ Use timeouts of a few hundred milliseconds and retry. Do not send a request imme
 
 Reconfiguring an interface tears it down before validating the new pins, so moving it from one valid pin pair to another never collides with itself.
 
-### 5.5 Factory reset
+### 5.5 Sound reset
 
-Interface configs are device-level and survive a factory reset. To return an interface to its disabled default, write a disabled config over USB.
+Interface configs are device settings and survive a sound reset. To return an interface to its disabled default, write a disabled config over USB.
 
 ---
 

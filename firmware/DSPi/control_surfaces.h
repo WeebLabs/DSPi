@@ -4,9 +4,8 @@
  * A Control Surface binding attaches one physical component (push button,
  * toggle switch, potentiometer, rotary encoder, LED, PWM-dimmed LED) to one
  * firmware parameter (a "noun") through one operation (an "action").
- * Bindings are configured through the CS page (CS.BINDING, CS.SAVE), persisted
- * device-global (settings_records.h), and processed by a 1 kHz
- * main-loop tick.
+ * Bindings are configured through the CS page (CS.BINDING), save themselves
+ * (save_policy.h), and are processed by a 1 kHz main-loop tick.
  *
  * Every control action is applied by dispatching the SAME paged vendor
  * command a host would send, through vc_set() with CTRL_SOURCE_GPIO.
@@ -33,9 +32,7 @@
  * Caps v3 adds the IR remote component: one CS_TYPE_IR binding holds the
  * receiver GPIO and up to CS_MAX_IR_COMMANDS learned remote buttons live in
  * a separate command table (CS.IR_CMD and CS.IR_LEARN_*), each dispatching through
- * the same noun/action machinery as a physical button.  Binding, IR command
- * and slot-name SETs are apply-live-only previews; CS.SAVE persists the
- * whole live config and CS.REVERT reloads the stored one.
+ * the same noun/action machinery as a physical button.
  *
  * Caps v4 adds the stereo upmixer, psychoacoustic bass, output delay, and
  * preset-reload nouns, plus the CS_UNIT_MS unit (8.8 milliseconds) the
@@ -312,7 +309,7 @@ typedef enum {
     CS_NOUN_SPDIF_FORMAT   = 107, // enum, read-only: IEC61937_FORMAT_* of the active S/PDIF input
     CS_NOUN_BT_CONNECTED   = 108, // bool, read-only: a phone is connected
     CS_NOUN_PRESET_PREVIOUS = 109, // trigger (load the last preset that differs from the active one)
-    CS_NOUN_AUTOMATION_ARM = 110, // bool: 0 stops every automation; stored by CS.SAVE
+    CS_NOUN_AUTOMATION_ARM = 110, // bool: 0 stops every automation
     CS_NOUN_TONE           = 111, // bool (tone controls enable)
     CS_NOUN_TONE_BASS      = 112, // continuous dB, -12..+12
     CS_NOUN_TONE_TREBLE    = 113, // continuous dB, -12..+12
@@ -493,9 +490,7 @@ typedef enum {
 // so external MCUs and apps on other hosts can read what each control is
 // for.  Same 32-byte convention as preset and channel names.  Names are
 // slot metadata, independent of the binding: they survive binding changes
-// and slot clears, and may be set before a binding exists.  Like bindings
-// and IR commands, a name SET is an apply-live-only preview; CS.SAVE
-// persists and CS.REVERT restores the stored names.
+// and slot clears, and may be set before a binding exists.
 #define CS_NAME_LEN      32
 
 // Display page label field: 18 characters and a NUL.
@@ -512,8 +507,8 @@ typedef enum {
 // the flags below.  noun / action / event / targets / index / step / range
 // must be 0.  The live on/off flag and level are runtime values in RAM.
 #define CS_AUX_X_BOOT_ON    0x01  // boot with the output on (else off)
-#define CS_AUX_X_BOOT_SAVED 0x02  // CS.SAVE folds the live on/off flag and
-                                  // level into BOOT_ON / value before writing
+#define CS_AUX_X_BOOT_SAVED 0x02  // boot as a person last left it (AuxStates);
+                                  // BOOT_ON and value are then unused
 #define CS_AUX_X_LINEAR     0x04  // AUX_PWM: linear duty instead of the squared
                                   // perceptual curve (fans, heaters)
 #define CS_AUX_X_MASK       0x07
@@ -785,13 +780,13 @@ typedef struct __attribute__((packed)) {
 } CsNounDesc;              // 12 bytes
 
 // CS.STATUS reply.  last_status / last_slot report the most
-// recent deferred SET of any CS kind (binding, name, IR command, save,
-// revert); IR command slots are reported as 0x80 | sub-slot.
+// recent deferred SET of any CS kind (binding, name, IR command);
+// IR command slots are reported as 0x80 | sub-slot.
 typedef struct __attribute__((packed)) {
     uint8_t  last_status;  // result of the most recent deferred CS SET
     uint8_t  last_slot;    // slot that SET targeted (0x80 | n = IR sub-slot)
     uint8_t  max_bindings; // CS_MAX_BINDINGS
-    uint8_t  dirty;        // 1 = live config differs from flash (unsaved preview)
+    uint8_t  dirty;        // 1 = changes wait to be saved
     uint16_t active_mask;  // bit N = binding N live
     uint8_t  slot_status[CS_MAX_BINDINGS];  // per-slot apply status
     // v3 additions (widened to 16 IR sub-slots at caps v6)
@@ -818,7 +813,6 @@ typedef struct __attribute__((packed)) {
                                         // this GPIO+event pair
 #define CS_STATUS_BUSY            0x1B  // a previous SET is still queued for
                                         // apply, or a revert is running; retry
-#define CS_STATUS_FLASH_ERROR     0x1C  // flash write failed (CS.SAVE)
 #define CS_STATUS_IR_IN_USE       0x1D  // another slot already holds the IR
                                         // component (one receiver per device)
 #define CS_STATUS_NO_IR           0x1E  // IR command/learn needs a live
@@ -868,7 +862,7 @@ void control_surfaces_add_pin_claims(struct PinState *st);
 struct PinAvail;
 void control_surfaces_pin_avail(uint8_t slot, uint8_t type, struct PinAvail *out);
 
-// Live config (the persistence source for CS.SAVE) and read-only
+// Live config (what a save stores) and read-only
 // accessors for the vendor GET handlers.
 const CsFlashConfig *control_surfaces_config(void);
 const CsIrConfig *control_surfaces_ir_config(void);
@@ -877,8 +871,7 @@ const CsBinding *control_surfaces_get_binding(uint8_t slot);  // NULL if bad slo
 const IrCommand *control_surfaces_get_ir_cmd(uint8_t sub);    // NULL if bad sub-slot
 const char *control_surfaces_get_name(uint8_t slot);          // NULL if bad slot
 
-// Update one live slot name (copied, NUL termination guaranteed).  Live-only,
-// like apply_binding; the caller marks the config dirty.  Returns
+// Update one live slot name (copied, NUL termination guaranteed).  Returns
 // PIN_CONFIG_SUCCESS or CS_STATUS_INVALID_SLOT.
 uint8_t control_surfaces_apply_name(uint8_t slot, const char *name);
 void control_surfaces_get_status(CsStatusPacket *out);
@@ -886,14 +879,13 @@ const CsCapsHeader *control_surfaces_caps_header(void);
 const CsNounDesc *control_surfaces_noun_desc(uint8_t noun);   // NULL if bad noun
 
 // Validate and apply one IR command (protocol CS_IR_PROTO_NONE clears the
-// sub-slot).  Live-only, like apply_binding; the caller marks the config
-// dirty.  Commands may be set before the IR component exists; they activate
-// when it comes up.  Returns PIN_CONFIG_* / CS_STATUS_*.
+// sub-slot).  Commands may be set before the IR component exists; they
+// activate when it comes up.  Returns PIN_CONFIG_* / CS_STATUS_*.
 uint8_t control_surfaces_apply_ir_cmd(uint8_t sub, const IrCommand *c);
 
 // Validate and apply a macro header (name + step_count) or one step (all-zero
-// clears it).  Live-only previews; the caller marks the config dirty.  Steps
-// are also re-validated at fire time, so a torn edit skips, never faults.
+// clears it).  Steps are also re-validated at fire time, so a torn edit
+// skips, never faults.
 uint8_t control_surfaces_apply_macro_header(uint8_t idx, const CsMacroHeaderWire *h);
 uint8_t control_surfaces_apply_macro_step(uint8_t idx, uint8_t step,
                                           const CsMacroStep *s);
@@ -910,17 +902,16 @@ bool control_surfaces_macro_stores_usb_only(uint8_t idx);
 void    control_surfaces_macro_cancel(void);
 
 // Validate and apply the display config / one page (all-zero page clears the
-// slot).  Live-only previews under the shared dirty flag; CS.SAVE
-// persists, CS.REVERT restores.  Returns PIN_CONFIG_* / CS_STATUS_*.
+// slot).  Returns PIN_CONFIG_* / CS_STATUS_*.
 uint8_t control_surfaces_apply_display_cfg(const CsDisplayCfg *c);
 uint8_t control_surfaces_apply_display_page(uint8_t idx, const CsDisplayPage *p);
 
-// Live display config (persistence source for CS.SAVE) and GET accessors.
+// Live display config (what a save stores) and GET accessors.
 const CsDisplayFlash *control_surfaces_display_flash(void);
 const CsDisplayPage *control_surfaces_get_display_page(uint8_t idx);  // NULL if bad
 void control_surfaces_get_display_status(CsDisplayStatus *out);
 
-// Live tables (persistence sources for CS.SAVE) and read-only accessors
+// Live tables (what a save stores) and read-only accessors
 // for the vendor GET handlers.
 const CsMacroConfig *control_surfaces_macro_config(void);
 const CsMacro *control_surfaces_get_macro(uint8_t idx);   // NULL if bad index
@@ -938,25 +929,24 @@ uint8_t  control_surfaces_aux_state(uint8_t slot);        // 0 if not an aux
 uint16_t control_surfaces_aux_level(uint8_t slot);        // 8.8 percent; 0 if not an aux
 bool     control_surfaces_set_aux_state(uint8_t slot, uint8_t state);
 bool     control_surfaces_set_aux_level(uint8_t slot, uint16_t level_q8);  // clamps to 100 %
-// Call immediately before CS.SAVE persists: folds the live on/off flag
-// and level into the boot fields of every CS_AUX_X_BOOT_SAVED slot.
-void control_surfaces_aux_prepare_save(void);
+// Stores the live value of an output that restores it at power on. For the setter of a person's
+// change, never an automation's.
+void control_surfaces_aux_remember(uint8_t slot);
 
-// Start re-applying the persisted config, discarding
-// the live preview, as a background job (bg_job.h). Per-slot failures land in
-// slot_status exactly as at boot; on completion the dirty flag clears and
-// cs_last_status reads SUCCESS. Main-loop only (releases and reclaims GPIOs).
+// Start re-applying the stored config over the live one as a background job (bg_job.h), for a
+// discarded STORE.SAVE_HOLD. Every control's pins are free when this returns. Per-slot failures land in slot_status exactly as at boot. Main loop
+// only (releases and reclaims GPIOs).
 void control_surfaces_revert_begin(void);
+
+// True while a SET waits for the main loop to apply it.
+bool cs_requests_queued(void);
+// True while a macro an automation started dispatches a command.
+bool cs_dispatch_is_automatic(void);
 
 // True while a revert runs: applies, aux writes, macro fire and IR learn refuse
 // (CS_STATUS_BUSY or false); reads answer with the reverted or pre-revert state,
 // never a torn one (current_architecture.md, Control Surfaces).
 bool control_surfaces_busy(void);
-
-// Preview dirty flag: set when a live apply diverges from flash, cleared by
-// save (main.c, around the flash write) and by a revert's completion.
-bool control_surfaces_dirty(void);
-void control_surfaces_set_dirty(bool dirty);
 
 // Learn result snapshot for CS.IR_LEARN_STATUS:
 // {state, protocol, 0, 0, code_le32}, 8 bytes.
@@ -971,8 +961,7 @@ extern CsBinding        cs_set_binding_val;
 extern volatile uint8_t cs_last_status;
 extern volatile uint8_t cs_last_slot;
 
-// Deferred slot-name SET (CS.SLOT_NAME); live-only preview like the
-// binding SET, consumed in the main loop for the shared status channel.
+// Deferred slot-name SET (CS.SLOT_NAME), consumed in the main loop for the shared status channel.
 extern volatile bool    cs_set_name_pending;
 extern uint8_t          cs_set_name_slot;
 extern char             cs_set_name_val[CS_NAME_LEN];
@@ -1010,13 +999,6 @@ extern volatile bool    cs_set_auto_pending;
 extern uint8_t          cs_set_auto_slot;
 extern bool             cs_set_auto_usb;
 extern CsAutoTrigger    cs_set_auto_val;
-
-// Deferred save / revert (CS.SAVE / CS.REVERT).  Save persists the
-// whole live CS config (bindings + IR commands + slot names + macros +
-// display + automations) in one write; revert re-applies the
-// stored config.  Results land in cs_last_status (cs_last_slot = 0xFF).
-extern volatile bool    cs_save_pending;
-extern volatile bool    cs_revert_pending;
 
 // Learn control (CS.IR_LEARN_ARM / CS.IR_LEARN_CANCEL): op 1 = arm, anything else = cancel.
 // Direct call; every dispatch transport runs on the core0 main loop.

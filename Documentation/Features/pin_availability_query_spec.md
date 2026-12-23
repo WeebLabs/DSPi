@@ -695,7 +695,7 @@ last one. A difference bumps the counter.
 
 This catches every cause with no per-site code. That includes pin SETs,
 enable and mode changes, queued changes, deferred applies, preset load,
-bulk apply, factory reset and a Control Surfaces revert.
+bulk apply and a discarded save hold.
 
 ### 9.2 The notification
 

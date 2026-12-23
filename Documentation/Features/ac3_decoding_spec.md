@@ -1,6 +1,6 @@
 # DSPi AC-3 and DTS Core Decoding Specification
 
-*Version 1.2, 2026-11-30 (last updated 2026-11-30: the core 0 load includes the decode share; output latency options below 4 ms run as 4 ms while a bitstream decodes). Firmware 1.1.7 and later: wire format V37, preset slot V44, directory V27, paged commands `INPUT.DECODE_CONFIG` (0x0360) and `INPUT.SPDIF_RX_BITSTREAM_STATUS` (0x0328), notify event 0x0E. Version 1.2 moves the feature onto the paged vendor protocol of 1.1.7 and the 1.1.7 persistence versions; byte layouts are unchanged, and a SET with an out-of-range field is now refused rather than defaulted. Version 1.1 adds DTS core decoding (section 1.1) with no change to any byte layout, command or persisted field: the existing settings and status fields cover it. Decoding is RP2350 only; RP2040 detects and mutes bitstreams (raw DTS CD included since 1.1) and round-trips the settings. Hardware-untested with a real AC-3 or DTS source at the time of writing (host-verified bit-exact against upstream liba52 and libdca, and compared with ffmpeg).*
+*Version 1.2, 2026-11-30 (last updated 2026-12-23: the settings belong to the device and save themselves. Previously 2026-11-30: the core 0 load includes the decode share; output latency options below 4 ms run as 4 ms while a bitstream decodes). Firmware 1.1.7 and later: wire format V37, preset slot V44, directory V27, paged commands `INPUT.DECODE_CONFIG` (0x0360) and `INPUT.SPDIF_RX_BITSTREAM_STATUS` (0x0328), notify event 0x0E. Version 1.2 moves the feature onto the paged vendor protocol of 1.1.7 and the 1.1.7 persistence versions; byte layouts are unchanged, and a SET with an out-of-range field is now refused rather than defaulted. Version 1.1 adds DTS core decoding (section 1.1) with no change to any byte layout, command or persisted field: the existing settings and status fields cover it. Decoding is RP2350 only; RP2040 detects and mutes bitstreams (raw DTS CD included since 1.1) and round-trips the settings. Hardware-untested with a real AC-3 or DTS source at the time of writing (host-verified bit-exact against upstream liba52 and libdca, and compared with ffmpeg).*
 
 This document contains what an application developer needs to integrate AC-3 and DTS core decoding: the concept, the signal path, every command byte layout, the status packet, the notify event, persistence behaviour and recommended UX. The firmware design is in `Documentation/current_architecture.md` under "IEC 61937 Bitstream Detection", "AC-3 Decoding" and "DTS Core Decoding"; the engineering history is in `ac3_dts_decoding_plan.md`.
 
@@ -55,7 +55,7 @@ DTS joint intensity coding is decoded, and so is sum/difference coding (the SUMF
 
 ## 2. Settings
 
-Three settings, one command. All are per-device settings that follow `output_config_mode` (section 5).
+Three settings, one command. All belong to the device and save themselves (section 5).
 
 | Setting | Values | Default | Meaning |
 |---|---|---|---|
@@ -145,22 +145,15 @@ offset  size  field               encoding
 6287    5     reserved            0
 ```
 
-Every field is stored plus one so that an all-zero section leaves the live settings alone (0 = absent). On apply the section follows `output_config_mode`: it is applied only when the push applies pins (with-preset mode), exactly like the output limiter section. Out-of-range values take the defaults.
+Every field is stored plus one so that an all-zero section leaves the live settings alone (0 = absent). The section applies only when the header sets the device flag (`WIRE_FLAG_DEVICE`), exactly like the output limiter section. Out-of-range values take the defaults.
 
 `NOTIFY_EVT_PARAM_CHANGED` events for these settings carry the offsets above with size 1.
 
 ## 5. Persistence
 
-The settings are stored in two places and sourced by `output_config_mode`, the same rule the output limiter follows:
+The settings belong to the device. A change takes effect at once and saves itself (see "Saving device settings" in `../commands.md`). A preset load, a preset delete and `STORE.RESET_SOUND` leave them alone.
 
-| Mode | Loads from | Saves to |
-|---|---|---|
-| With preset (1) | the preset slot (V44+; older slots give the defaults) on every load; defaults on an empty slot or factory reset | `STORE.PRESET_SAVE` writes the live settings into the slot |
-| Independent (0) | the directory block at boot only; preset load, active-slot delete and factory reset leave the live settings alone | `STORE.OUTPUT_CONFIG_SAVE` (0x0221) snapshots the live settings into the directory |
-
-A preset save always stores the live settings in the slot whatever the mode, so a later switch to with-preset mode sees them.
-
-Directory V27 appends a 4-byte block (`version`, `enabled`, `drc_mode`, `dialnorm_mode`) after the board name; a V25 or V26 directory migrates by a prefix copy and the new block reads as "never saved", which seeds the defaults, and every older directory version migrates to the defaults too. Preset slot V44 appends 3 bytes after the spatializer section; V21 to V39 and V41 to V43 slots still load with the defaults. V40 slots, written only by pre-release builds of this feature, are rejected like any unknown version.
+Older firmware kept them in the preset directory (V27) or in the preset slot (V44). The first boot of newer firmware takes them over from there, and a device that never stored them starts with the defaults. V40 slots, written only by pre-release builds of this feature, are rejected like any unknown version.
 
 ## 6. Notify events
 

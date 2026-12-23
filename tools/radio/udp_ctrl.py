@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.dspi_test.device import (UDP_GET, UDP_IN_USE, UDP_PORT_DEFAULT, UDP_SET, DspiDevice,  # noqa: E402
                                     PagedStall, Timeout, UdpDspiDevice, UdpLink, UdpStall, discover,
                                     load_registry, udp_name)
+from tools.dspi_test.wire import device_blob  # noqa: E402
 
 CTRL_CONFIG, CTRL_TOKEN, CTRL_STATUS, CTRL_HOLDER = 0x0D40, 0x0D41, 0x0D42, 0x0D46
 TELEMETRY = 0x0D47                        # RADIO.TELEMETRY: subscribe SET, state GET
@@ -474,7 +475,7 @@ def cmd_bulk(a):
     print(f"STORE.ALL_PARAMS {n} B: UDP chunks {len(via_udp)} B in {1000 * t_udp:.1f} ms, USB {len(via_usb)} B "
           f"in {1000 * t_usb:.1f} ms, identical {via_udp == via_usb}")
     t = time.monotonic()
-    dev.pset("STORE.ALL_PARAMS", via_udp)
+    dev.pset("STORE.ALL_PARAMS", device_blob(via_udp))
     t_set = time.monotonic() - t
     time.sleep(0.6)
     usbdev.wait_ready()

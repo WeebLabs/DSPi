@@ -4,6 +4,7 @@
  */
 
 #include "vc_core.h"
+#include "save_policy.h"
 #include "vc_pins.h"
 #include "config.h"
 #include "usb_audio.h"
@@ -38,8 +39,10 @@ static VcResult input_source_set(VcCtx *c) {
 #endif
     // The active source is requested too: it is a choice by hand, and it cancels a switch still pending.
     // An enabled block already holds its pins, so a switch needs no pin check.
-    if (input_source_request(src, INPUT_REQ_HAND) || src == active_input_source) return VC_OK;
-    return VC_ERR_STATE;
+    if (!input_source_request(src, INPUT_REQ_HAND) && src != active_input_source) return VC_ERR_STATE;
+    // An automation may have switched here: chosen by hand it is remembered. No switch follows.
+    if (src == active_input_source) save_policy_applied(REC_INPUT_SOURCE);
+    return VC_OK;
 }
 
 static VcResult input_status_get(VcCtx *c) {
@@ -65,7 +68,7 @@ static VcResult input_source_name_get_h(VcCtx *c) {
 }
 
 static VcResult input_source_name_set_h(VcCtx *c) {
-    if (!input_source_name_stage((uint8_t)c->addr, c->in, c->in_len, vc_param_src(c->src)))
+    if (!input_source_name_set((uint8_t)c->addr, c->in, c->in_len))
         return VC_ERR_ADDRESS;
     return VC_OK;
 }
@@ -392,9 +395,9 @@ static VcResult input_lg_enable_get(VcCtx *c) {
     return VC_OK;
 }
 
-// Persisted with the preset, like the other per-preset toggles.
 static VcResult input_lg_enable_set(VcCtx *c) {
     lg_sound_sync_set_enabled(vc_in_u8(c, 0) != 0);
+    save_policy_applied(REC_LG_SOUND_SYNC);
     return VC_OK;
 }
 
@@ -414,7 +417,6 @@ static VcResult input_decode_config_get(VcCtx *c) {
     return VC_OK;
 }
 
-// Immediate, persisted by preset save or OUTPUT_CONFIG_SAVE (output_config_mode).
 // RP2040 stores and round-trips the settings without decoding.
 static VcResult input_decode_config_set(VcCtx *c) {
     Ac3Config cfg = { vc_in_u8(c, 0), vc_in_u8(c, 1), vc_in_u8(c, 2) };

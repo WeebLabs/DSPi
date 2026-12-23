@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -131,10 +131,9 @@ seeds pages 0-3 as volume (LARGE), preset, input source and sample rate,
 fills in any unset timing defaults (overlay hold 2 s, dwell 3 s, edit timeout
 10 s), and sets `CS_DCFG_EDIT_GATED`, so arm-before-edit is the out-of-box
 behaviour (s3.3). Seeding deliberately does *not* mark the CS config dirty:
-it is deterministic, so boot and revert reproduce the same live state instead
-of showing an unsaved preview forever. Every seeded page is editable or
-clearable like any other page, and a `CS.SAVE` after any host edit
-persists the seeded state with it.
+it is deterministic, so every boot reproduces the same live state. Every seeded
+page is editable or clearable like any other page, and the first host edit
+saves the seeded state with it.
 
 ### 1.4 Modes and the event overlay
 
@@ -252,7 +251,7 @@ All-zero clears the slot.
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
 |---|---|---|---|---|---|---|
-| `CS.DISPLAY_CONFIG` | 0x0A | 0x70 | GET, SET | none (0) | GET 12, SET 12 | `CsDisplayCfg`. GET reads the live record, SET stages a preview |
+| `CS.DISPLAY_CONFIG` | 0x0A | 0x70 | GET, SET | none (0) | GET 12, SET 12 | `CsDisplayCfg`. GET reads the live record, SET is deferred |
 | `CS.DISPLAY_CAPS` | 0x0A | 0x71 | GET | none (0) | GET 4 | `{max_pages, model_count, reserved[2]}` |
 | `CS.DISPLAY_PAGE` | 0x0A | 0x74 | GET, SET | page 0-15 | GET 24, SET 24 | `CsDisplayPage`. All-zero clears |
 | `CS.DISPLAY_STATUS` | 0x0A | 0x73 | GET | none (0) | GET 8 | `CsDisplayStatus` |
@@ -267,9 +266,9 @@ error-backoff), `current_page` (0xFF = none or a synthesized overlay),
 `flags` (bit0 overlay showing, bit1 edit armed), `model`, `nak_count`
 (uint16, saturating count of I2C aborts), `reserved[2]`.
 
-All SETs are deferred single-deep handoffs in the established shape,
-apply-live-only previews under the shared dirty flag; `CS.SAVE` /
-`CS.REVERT` cover the display config and pages. `cs_last_slot` tags:
+All SETs are deferred single-deep handoffs in the established shape. Every
+change saves itself (see "Saving device settings" in `../commands.md`).
+`cs_last_slot` tags:
 `0x50` bare for the config, `0x50 | page` for a page (0x50 = display
 namespace, distinct from 0x60 macros). New status codes:
 `CS_STATUS_DISPLAY_IN_USE` 0x22, `CS_STATUS_PIN_NOT_I2C` 0x23,
@@ -798,16 +797,17 @@ recommended pairing. The driver enables the internal pull-ups, but they are
 not sufficient for I2C at 400 kHz with module capacitance; external
 2.2-4.7 k pull-ups to 3.3 V are assumed and documented, not enforced.
 
-## 8. Persistence (directory V19)
+## 8. Persistence
 
 `CsDisplayFlash` (version + reserved[3] + `CsDisplayCfg` 12 B +
-16 pages of 4 B = 80 B at V19, 24 B pages and 400 B since V30) joins the directory as one versioned blob
+16 pages of 4 B = 80 B at V19, 24 B pages and 400 B since V30) is one versioned blob. Since 1.1.7-beta4 it is a settings record.
+Before that it was part of the directory,
 appended after `cs_macros`; the V18 prefix stays byte-identical (frozen
 `PresetDirectory_v18` snapshot plus `_Static_assert`s), so the V18->V19
 migration is a prefix copy with the new blob zero-filled. A migrated device
 shows nothing until configured: the display feature is idle and page seeding
 (s1.3) happens only when a display binding is first applied, never at
-migration. `dir_sanitize_cs_display()` resets the whole blob on an
+migration. The check on load resets the whole blob on an
 implausible version or dirty reserved bytes, clamps `mode` and `home_page`,
 and clears any page carrying unknown flag bits; noun validity is
 platform-dependent and checked at apply/render time. `CsDisplayCfg.scroll_step`
@@ -819,11 +819,9 @@ is cleared alone; the rest of the config and the other pages stay. If it was
 the home page, `home_page` moves to the first page left, or to 0 when none is
 left (attach then seeds the default pages there, s1.3), so the display never
 comes up blank. A targeted page with no channels is the exception: it stays,
-because the V30 conversion keeps such pages for the user to fix. The directory copy keeps the old page until the next
-`CS.SAVE` writes the live set. The display binding
-itself lives in the ordinary binding table as today, and `preset_set_cs_all`
-persists the blob in the same single directory write as bindings, names, IR
-commands and macros.
+because the V30 conversion keeps such pages for the user to fix. The stored copy keeps the old page until the next
+display edit is saved. The display binding itself lives in the ordinary binding
+table, and the display config and pages are a settings record of their own.
 
 ## 9. Budget
 
@@ -831,7 +829,7 @@ commands and macros.
 |---|---|
 | RAM | ~1070 B BSS on both platforms: ~690 B in the display module (400 B live blob, 128 B TX ring, 2 x 22 B last-transmitted line buffers, 64 B poll cache, driver state) plus the engine-side PAGE_VALUE keys (16 binding + 16 IR) and the 2-entry multi-channel IR context pool |
 | Flash | ~12 KB: per-model drivers and init scripts, the ~480 B font table, the noun label table, plus the `dir_cache` mirror of the 400 B blob |
-| Directory | 400 B of the 3455 B V30 directory, in a 4096-byte sector |
+| Flash | 400 B settings record |
 | Main loop | a few microseconds per tick while redrawing; zero when idle |
 
 ## 10. Validation summary

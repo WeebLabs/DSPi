@@ -182,6 +182,10 @@ void dac_hw_mute_init(const DacHwMuteConfig *cfg);
  * deferred to the main loop).  No need for explicit interlock. */
 uint8_t dac_hw_mute_set_config(const DacHwMuteConfig *cfg);
 
+/* A config OUTPUT.DAC_MUTE_CONFIG queued for the main loop. */
+extern bool dac_hw_mute_set_pending;
+extern DacHwMuteConfig dac_hw_mute_set_val;
+
 /* Timing and polarity ranges of an enabled config (a disabled one has none). */
 bool dac_hw_mute_scalars_valid(const DacHwMuteConfig *cfg);
 
@@ -190,13 +194,9 @@ bool dac_hw_mute_scalars_valid(const DacHwMuteConfig *cfg);
  * enabled.  Returns PIN_CONFIG_*. */
 uint8_t dac_hw_mute_validate(const DacHwMuteConfig *cfg);
 
-/* Apply + persist + notify with no validation.  For the restore paths, whose
+/* Apply, mark for saving and notify, with no validation.  For the restore paths, whose
  * unit validator (pin_config_validate) has already judged the config. */
 void dac_hw_mute_commit(const DacHwMuteConfig *cfg);
-
-/* dac_hw_mute_commit() without the flash write, for bulk_params_apply(),
- * which defers the persist (settings_defer) until its payload is read. */
-void dac_hw_mute_apply_live(const DacHwMuteConfig *cfg);
 
 /* Snapshot the current live config into *out.  Used by
  * OUTPUT.DAC_MUTE_CONFIG GET and bulk_params_collect().  Always

@@ -148,6 +148,28 @@ const void *settings_log_find(uint8_t tag, uint16_t *len, uint8_t *version) {
     return r + 1;
 }
 
+uint32_t settings_log_sequence(void) { return s_log.sequence; }
+
+bool settings_log_before(uint8_t tag, uint32_t sequence, LogRecord *r) {
+    r->data = NULL;
+    if (!s_log.exists) return false;
+    bool known = s_log.generation == 1;      // nothing was ever cleaned up
+    for (uint32_t page = 1; page < s_log.next_page;) {
+        uint32_t n = commit_pages(s_log.bank, page);
+        const uint8_t *base = bank_ptr(s_log.bank) + page * PAGE;
+        const CommitHeader *h = (const CommitHeader *)(const void *)base;
+        page += n ? n : 1u;
+        if (!n || (int32_t)(h->sequence - sequence) >= 0) continue;
+        known = true;
+        for (uint32_t at = sizeof *h; at < sizeof *h + h->len;) {
+            const RecordHeader *rh = (const RecordHeader *)(const void *)(base + at);
+            if (rh->tag == tag) *r = (LogRecord){tag, rh->version, rh->len, rh + 1};
+            at += sizeof *rh + padded(rh->len);
+        }
+    }
+    return known;
+}
+
 // Record i of a commit: from `list`, or every stored record when there is none.
 static bool record_at(const LogRecord *list, unsigned count, unsigned *i, LogRecord *r) {
     if (list) {

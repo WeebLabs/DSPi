@@ -1,6 +1,6 @@
 # User Presets Specification
 
-*Last updated: 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7; delete behavior, IO config mode and result codes corrected)*
+*Last updated: 2026-12-23 (presets no longer carry wiring, limiter, AC-3, LG Sound Sync or master volume; `STORE.RESET_SOUND`; 5-byte directory; startup and names save themselves). Previously 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7; delete behavior, IO config mode and result codes corrected)*
 
 ## Overview
 
@@ -22,13 +22,11 @@ The slot that was most recently loaded or saved. Tracked in the preset directory
 
 ### Preset Directory
 
-A metadata sector in flash that stores:
+Device settings, kept in the settings log and not in a preset:
 - Which slots are occupied (bitmask)
 - The name of each slot (32 bytes each)
 - Startup configuration (mode + default slot)
 - Which slot was last active
-- Whether the IO configuration (pins, output types) follows presets (`output_config_mode`)
-- The master volume persistence mode
 
 ### Channel Names
 
@@ -36,9 +34,9 @@ Per-channel user-configurable names stored in the live `channel_names[NUM_CHANNE
 
 **Storage lifecycle:**
 - **Live state:** The `channel_names` array in `usb_audio.c` holds the current names. Individual names can be read/written via the vendor command `ROUTE.CHANNEL_NAME`. Changes are immediate in the live array but are NOT automatically persisted to flash.
-- **Preset persistence:** When a preset is saved (`STORE.PRESET_SAVE`), the current `channel_names` array is copied into the `PresetSlot.channel_names` field. When loaded, names are restored from the slot. Channel names are always included in preset save/load. There is no opt-out flag (unlike pin config).
+- **Preset persistence:** When a preset is saved (`STORE.PRESET_SAVE`), the current `channel_names` array is copied into the `PresetSlot.channel_names` field. When loaded, names are restored from the slot. Channel names are always included in preset save/load.
 - **Bulk transfer:** Channel names are included in the `WireChannelNames` section of `WireBulkParams`, both for `STORE.ALL_PARAMS` GET and SET. The host receives and can modify channel names as part of the full state transfer.
-- **Factory defaults:** When factory defaults are applied (empty slot load, factory reset, or first boot), all channels receive their default names via `get_default_channel_name()`.
+- **Factory defaults:** When factory defaults are applied (empty slot load, sound reset, or first boot), all channels receive their default names via `get_default_channel_name()`.
 
 **Default names by channel index:**
 
@@ -67,7 +65,7 @@ Controls which preset loads on boot:
 | Specified Default | 0 | Always loads the slot identified by `default_slot` |
 | Last Active | 1 | Loads whichever slot was most recently loaded or saved |
 
-The default mode is **Specified Default** with `default_slot = 0`.
+The default mode on a new device is **Last Active** (Specified Default before 1.1.7-beta4). An upgraded device keeps its stored mode.
 
 If the target slot is empty or corrupt at boot, the device applies factory defaults while keeping the slot selected.
 
@@ -78,9 +76,9 @@ These are two distinct naming systems:
 | | Slot Names (Preset Names) | Channel Names |
 |---|---|---|
 | **What they name** | Preset slots (0-9) | Audio channels (0 to NUM_CHANNELS-1) |
-| **Where stored** | Preset Directory sector (flash metadata) | PresetSlot data (flash slot data) |
+| **Where stored** | Settings log (device setting) | PresetSlot data (flash slot data) |
 | **Command** | `STORE.PRESET_NAME`, wValue=slot | `ROUTE.CHANNEL_NAME`, wValue=channel |
-| **Persistence** | Deferred flash write after each SET | Live in RAM only; persisted via `STORE.PRESET_SAVE` |
+| **Persistence** | Saves itself after each SET | Live in RAM only; persisted via `STORE.PRESET_SAVE` |
 | **Per-preset?** | No — slot names are global | Yes — each preset stores its own channel names |
 | **Affected by load** | No | Yes — names change when a preset is loaded |
 | **Affected by save** | No | Yes — current names are captured in the saved slot |
@@ -118,8 +116,10 @@ Each preset stores the following parameters:
 | Loudness | Enabled flag, reference SPL, intensity percentage | |
 | Crossfeed | Enabled, preset index, ITD enabled, custom frequency, custom feed level | |
 | Matrix Mixer | All crosspoint routes (enabled, phase, gain) + all output states (enabled, mute, gain, delay) | |
-| Pin Config | GPIO assignments for all outputs | Only restored in with-preset IO mode (`output_config_mode` 1) |
+| Input | The selected input source | Slots with version 13 and later |
 | Channel Names | Per-channel 32-byte NUL-terminated names | Default names for slots with version < 8 |
+
+Pins, output types, clocks, inputs, the output limiter, AC-3 decode settings, LG Sound Sync and master volume belong to the device. A preset load never changes them. They save themselves (see "Saving device settings" in `../commands.md`).
 
 ## Vendor Commands
 
@@ -136,18 +136,16 @@ All preset commands are on the `STORE` page (0x02) of the paged protocol (see `.
 | `STORE.PRESET_DELETE` | 0x02 | 0x12 | SET (zero-length) | slot 0-9 | SET 0 | Delete (erase) a preset slot |
 | `STORE.PRESET_NAME` | 0x02 | 0x13 | GET, SET | slot 0-9 | GET 32, SET 1-32 | Slot name |
 | `STORE.PRESET_ACTIVE` | 0x02 | 0x14 | GET | none (0) | GET 1 | Active slot index |
-| `STORE.DIRECTORY` | 0x02 | 0x15 | GET | none (0) | GET 7 | Directory summary |
+| `STORE.DIRECTORY` | 0x02 | 0x15 | GET | none (0) | GET 5 | Directory summary |
 | `STORE.STARTUP` | 0x02 | 0x16 | GET, SET | none (0) | GET 2, SET 2 | Startup configuration |
-| `STORE.OUTPUT_CONFIG_MODE` | 0x02 | 0x20 | GET, SET | none (0) | GET 1, SET 1 | IO config persistence mode (formerly the pin-inclusion flag) |
-| `STORE.OUTPUT_CONFIG_SAVE` | 0x02 | 0x21 | SET (zero-length) | none (0) | SET 0 | Persist the live IO config (see `output_config_independent_load.md`) |
-| `STORE.FACTORY_RESET` | 0x02 | 0x30 | SET (zero-length) | none (0) | SET 0 | Reset live state to factory defaults |
+| `STORE.RESET_SOUND` | 0x02 | 0x30 | SET (zero-length) | none (0) | SET 0 | Reset the live sound to its defaults |
 | `ROUTE.CHANNEL_NAME` | 0x05 | 0x31 | GET, SET | channel 0 to NUM_CHANNELS-1 | GET 32, SET 1-32 | Channel name |
 | `STORE.ALL_PARAMS` | 0x02 | 0x40 | GET, SET | none (0) | GET 6292, SET 6292 | Complete DSP state (multi-packet). 6292 bytes at wire V37 |
 | `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | GET, SET | byte offset | GET var, SET var | The same state in pieces, USB only (see `bulk_params_chunking.md`) |
 
 ### Result Codes
 
-Save, load, delete, the name and startup writes, and factory reset are deferred. The SET is validated at once and queued for the main loop. ACK means the request passed validation and was queued (`VC_OK`). It does not mean the flash write or the load has finished. A rejected SET STALLs, and the reason is readable from `SYS.LAST_RESULT` (UART and I2C return the code in the response status byte).
+Save, load, delete and the sound reset are deferred. The SET is validated at once and queued for the main loop. ACK means the request passed validation and was queued (`VC_OK`). It does not mean the flash write or the load has finished. A rejected SET STALLs, and the reason is readable from `SYS.LAST_RESULT` (UART and I2C return the code in the response status byte).
 
 | Code | Name | When |
 |------|------|------|
@@ -179,7 +177,7 @@ Save the current live DSP state into a preset slot.
 3. The main loop snapshots all current live DSP parameters into a `PresetSlot` structure
 4. Computes CRC32 over the data section
 5. Erases and programs the flash sector for the given slot
-6. Updates the preset directory: marks slot as occupied, sets `last_active_slot`
+6. Updates the preset index: marks slot as occupied, sets `last_active_slot`
 
 **Notes:**
 - Saving to an occupied slot overwrites it without confirmation
@@ -221,12 +219,12 @@ Load a preset slot into the live DSP state.
 1. Validates the slot index. A bad slot STALLs with `VC_ERR_ADDRESS`
 2. Queues the load and ACKs. The main loop then does the rest
 3. Engages audio mute (~5 ms / 256 samples at 48 kHz) to prevent clicks
-4. If the slot is occupied: reads and validates the slot data from flash (CRC check), applies user data to live state. In with-preset IO mode (`STORE.OUTPUT_CONFIG_MODE` 1), restores pin configuration (with validation)
+4. If the slot is occupied: reads and validates the slot data from flash (CRC check), applies user data to live state.
 5. If the slot is empty (unconfigured): applies factory defaults to live state
 6. Recalculates all filter coefficients for the current sample rate
 7. Updates delay sample counts
 8. Triggers loudness and crossfeed recomputation
-9. Updates `last_active_slot` in the directory
+9. Updates `last_active_slot`, which saves itself
 10. Audio resumes after the mute period, and the device pushes `NOTIFY_EVT_PRESET_LOADED` then `NOTIFY_EVT_BULK_INVALIDATED`
 
 **Notes:**
@@ -260,9 +258,9 @@ Delete a preset slot, erasing its flash sector and marking it as unoccupied.
 
 **Behavior:**
 1. Erases the flash sector for the given slot
-2. Clears the occupied bit and the slot name in the directory
+2. Clears the occupied bit and the slot name
 3. The active slot selection is unchanged. If the deleted slot was active, it remains selected
-4. If the deleted slot was the active slot, the live state is reset to factory defaults, as loading an empty slot would do (master volume and IO config follow their persistence modes). Deleting any other slot leaves the live state alone
+4. If the deleted slot was the active slot, the live state is reset to factory defaults, as loading an empty slot would do (device settings stay as they are). Deleting any other slot leaves the live state alone
 
 **Notes:**
 - Deleting a slot also clears its name.
@@ -319,13 +317,12 @@ Set the name of a preset slot.
 
 **Behavior:**
 1. Stages the name and ACKs
-2. The main loop copies the name into the directory cache and writes the updated directory to flash
+2. The name takes effect at once and saves itself
 3. The slot does not need to be occupied
 
 **Notes:**
 - To clear a name, send a 32-byte buffer containing a single NUL byte followed by 31 zero bytes
-- Names are stored in the directory sector, not in the preset slot itself
-- Setting a name triggers a deferred directory flash write
+- Names are device settings, not part of the preset slot itself
 
 **Example (C/libusb):**
 ```c
@@ -352,9 +349,9 @@ Get a summary of the entire preset directory.
 **bRequest:** `0x15`
 **wValue:** 0
 **wIndex:** `0x0202`
-**wLength:** 7 (a shorter request gets the leading bytes)
+**wLength:** 5 (a shorter request gets the leading bytes)
 
-**Response:** 7 bytes:
+**Response:** 5 bytes:
 
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
@@ -362,8 +359,6 @@ Get a summary of the entire preset directory.
 | 2 | 1 | `startup_mode` | 0 = specified default, 1 = last active |
 | 3 | 1 | `default_slot` | Slot loaded in "specified default" mode (0-9) |
 | 4 | 1 | `last_active` | Last loaded/saved slot (always 0-9) |
-| 5 | 1 | `output_config_mode` | IO config persistence: 0 = independent, 1 = with preset (formerly `include_pins`) |
-| 6 | 1 | `master_volume_mode` | 0 = independent, 1 = with preset (see `master_volume_spec.md`) |
 
 **Notes:**
 - This is the most efficient way to query the overall state of the preset system
@@ -372,8 +367,8 @@ Get a summary of the entire preset directory.
 
 **Example (C/libusb):**
 ```c
-uint8_t dir[7];
-libusb_control_transfer(handle, 0xC1, 0x15, 0, 0x0202, dir, 7, 1000);
+uint8_t dir[5];
+libusb_control_transfer(handle, 0xC1, 0x15, 0, 0x0202, dir, 5, 1000);
 
 uint16_t occupied = dir[0] | (dir[1] << 8);
 for (int i = 0; i < 10; i++) {
@@ -384,7 +379,6 @@ for (int i = 0; i < 10; i++) {
 printf("Startup mode: %s\n", dir[2] ? "last active" : "specified default");
 printf("Default slot: %d\n", dir[3]);
 printf("Last active: %d\n", dir[4]);
-printf("IO config with preset: %s\n", dir[5] ? "yes" : "no");
 ```
 
 ---
@@ -409,14 +403,13 @@ Configure the startup behavior.
 
 **Behavior:**
 1. Validates both values. A mode above 1 or a slot above 9 STALLs with `VC_ERR_VALUE`, and a payload other than 2 bytes with `VC_ERR_LENGTH`
-2. Queues the change and ACKs
-3. The main loop updates the directory and writes it to flash
+2. Stores the values, which save themselves
 
 **Notes:**
 - The `default_slot` value is always stored, even when `startup_mode` is "last active" (it serves as a fallback)
 - Setting `startup_mode = 0` and `default_slot = 3` means: "always boot with slot 3"
 - Setting `startup_mode = 1` means: "boot with whatever was last used"
-- **Default behavior** on a fresh device: `startup_mode = 0`, `default_slot = 0` (load slot 0 on boot)
+- **Default behavior** on a fresh device: `startup_mode = 1` (last active), which starts with slot 0
 
 ---
 
@@ -439,26 +432,6 @@ Get the current startup configuration.
 | 1 | 1 | `default_slot` |
 
 The last active slot, which firmware 1.1.6 appended as a third byte, is byte 4 of `STORE.DIRECTORY`.
-
----
-
-### `STORE.OUTPUT_CONFIG_MODE`
-
-Set or get whether the physical IO configuration (output pins, output types, I2S MCK/BCK, S/PDIF RX pin, limiter settings) follows each preset or is stored on the device independently. This replaces the pin-inclusion flag of earlier firmware. The full model is in `output_config_independent_load.md`.
-
-**bmRequestType:** `0x41` for SET, `0xC1` for GET
-**bRequest:** `0x20`
-**wValue:** 0
-**wIndex:** `0x0202`
-**wLength:** 1
-
-**Payload / response:** 1 byte: `0` = independent (the IO config is a device-level setting, applied at boot only), `1` = with preset (default). A SET value above 1 stores 0.
-
-**Notes:**
-- Pin data is always stored in the preset for completeness, but only restored on load in with-preset mode
-- The mode also gates pin application during `STORE.ALL_PARAMS` SET bulk parameter transfers
-- In independent mode, `STORE.OUTPUT_CONFIG_SAVE` persists the live IO config to the device
-- The mode is persisted in the directory (survives power cycles) and is byte 5 of `STORE.DIRECTORY`
 
 ---
 
@@ -580,7 +553,7 @@ Read the complete live DSP state in a single transfer. This is a multi-packet US
 **Notes:**
 - All multi-byte fields are little-endian. All float fields are IEEE 754 single-precision at 4-byte-aligned offsets.
 - Arrays are sized at platform maximums (RP2350: 11 channels, 9 outputs). Entries beyond the platform's actual count are zero-padded. Use `header.num_channels` and `header.num_output_channels` to determine valid entries.
-- Pin configuration is always included in GET regardless of the IO config mode.
+- Pin configuration is always included in GET.
 - This is the preferred method for reading back parameters after a preset load or on app startup.
 - Windows hosts cannot move more than 4096 bytes in one control transfer and use `STORE.ALL_PARAMS_CHUNK` (see `bulk_params_chunking.md`).
 
@@ -625,7 +598,7 @@ Apply a complete DSP state in a single transfer. This is a multi-packet USB cont
    a. Waits for Core 1 EQ worker to finish current work (if active)
    b. Engages audio mute (~5 ms / 256 samples at 48 kHz)
    c. Applies all parameters to live state
-   d. In with-preset IO mode, applies pin configuration (with validation)
+   d. With `WIRE_FLAG_DEVICE` (bit 0) set in the header flags, applies the device sections, pins included (with validation)
    e. Recalculates all filter coefficients for the current sample rate
    f. Updates delay sample counts
    g. Triggers loudness and crossfeed recomputation
@@ -633,9 +606,9 @@ Apply a complete DSP state in a single transfer. This is a multi-packet USB cont
 **Notes:**
 - The `platform_id` field must match the device's platform (RP2040=0, RP2350=1)
 - The `num_channels` and `num_output_channels` fields must match the device's configuration
-- Pin application is gated by `STORE.OUTPUT_CONFIG_MODE` (same as preset load)
+- Without the device flag only the sound changes. A backup restore sets it, an imported preset does not
 - Floats are stored as sent. The bulk SET does not apply the finite-value checks of the single-parameter commands
-- This command does NOT save to flash. To persist, read `STORE.PRESET_ACTIVE` and follow with `STORE.PRESET_SAVE` to that slot. The 1.1.6 save-params opcode (0x51) is retired
+- This command does NOT save the sound to flash. Device settings it changes save themselves. To store the sound, read `STORE.PRESET_ACTIVE` and follow with `STORE.PRESET_SAVE` to that slot. The 1.1.6 save-params opcode (0x51) is retired
 - This command does NOT change the active preset slot
 
 **Example (C/libusb):**
@@ -663,8 +636,8 @@ Earlier firmware had flash storage commands outside the preset set. Firmware 1.1
 | 1.1.6 opcode | 1.1.7 | Behavior |
 |---------------|------|--------------|
 | `0x51` (save params) | Retired | Read `STORE.PRESET_ACTIVE`, then `STORE.PRESET_SAVE` to that slot |
-| `0x52` | `STORE.OUTPUT_CONFIG_SAVE` | Persists the live IO config. The old load-params meaning of 0x52 was retired before 1.1.6. Use `STORE.PRESET_LOAD` on the active slot to reload it |
-| `0x53` | `STORE.FACTORY_RESET` | Resets live state to factory defaults. Active slot unchanged. Does NOT erase any preset slots |
+| `0x52` (save IO config) | Retired | Wiring saves itself |
+| `0x53` | `STORE.RESET_SOUND` | Resets the live sound to its defaults. Device settings and the active slot stay as they are. Does NOT erase any preset slots |
 
 ## Firmware Migration
 
@@ -766,7 +739,7 @@ There is no dedicated copy command. To copy preset A to preset B:
 
 ```
 STORE.PRESET_NAME SET with slot index and new name
-// No need to load or save the preset; names are stored in the directory
+// No need to load or save the preset; the name saves itself
 ```
 
 ### Renaming a Channel
@@ -1026,11 +999,9 @@ for (int ch = 0; ch < num_ch; ch++) {
 | Delete empty slot | Succeeds silently (erase + clear bit is idempotent) |
 | Boot with specified default slot empty | Applies factory defaults, slot remains selected |
 | Boot with last active slot empty | Applies factory defaults, slot remains selected |
-| Boot with corrupt directory | Attempts legacy migration, then factory defaults with slot 0 |
-| Set name on empty slot | Succeeds (name stored in directory, independent of slot data) |
-| Factory reset | Live state reset to defaults, all presets remain intact, active slot unchanged |
-| IO config mode 0 (independent) | Pin data stored in preset but NOT applied on load |
-| IO config mode 1 (with preset, default) | Pin data validated and applied on load |
+| Boot with a damaged settings log | The newest intact commit is used |
+| Set name on empty slot | Succeeds (name is a device setting, independent of slot data) |
+| Sound reset | Live sound reset to defaults, device settings and all presets remain intact, active slot unchanged |
 | Flash write fails | Live state unchanged. The request was already ACKed when queued, so the failure does not reach the host |
 | Audio playing during preset load | Brief mute (~5 ms), then new preset takes effect |
 | Set channel name without saving | Name is live in RAM but lost on reboot; persist with `STORE.PRESET_SAVE` |
@@ -1039,17 +1010,17 @@ for (int ch = 0; ch < num_ch; ch++) {
 | Channel name via bulk SET | NUL enforced at position 31 after copy |
 | GET channel name with invalid index | STALL with `VC_ERR_ADDRESS` |
 | SET channel name with invalid index | STALL with `VC_ERR_ADDRESS`, nothing stored |
-| Factory reset | Channel names reset to defaults |
+| Sound reset | Channel names reset to defaults |
 
 ## Flash Details
 
 ### Sector Layout
 
-12 sectors (48 KB) reserved at the end of flash:
+The table shows the preset sectors of firmware before 1.1.7. The current flash map, the settings log and the save rules are in `../current_architecture.md`, sections "Flash Storage", "Settings Storage" and "Save Policy".
 
 | Sector | Flash Offset (RP2040, 2MB) | Flash Offset (RP2350, 4MB) | Content |
 |--------|----------------------------|----------------------------|---------|
-| 0 | `0x1F4000` | `0x3F4000` | Preset Directory |
+| 0 | `0x1F4000` | `0x3F4000` | Preset Directory (read only by the upgrade) |
 | 1 | `0x1F5000` | `0x3F5000` | Preset Slot 0 |
 | 2 | `0x1F6000` | `0x3F6000` | Preset Slot 1 |
 | 3 | `0x1F7000` | `0x3F7000` | Preset Slot 2 |
@@ -1074,13 +1045,13 @@ for (int ch = 0; ch < num_ch; ch++) {
 - Interrupts are disabled during flash erase/program (typically ~1-2 ms)
 - Audio output may briefly stall during this period (handled by the SPDIF buffer pool)
 - A verification read-back after write checks that the magic number survived
-- The directory is cached in RAM to minimize flash reads during normal operation
+- Device settings are held in RAM and written to the settings log
 
 ## RAM Impact
 
 | Component | Size | Notes |
 |-----------|------|-------|
-| `dir_cache` (PresetDirectory) | ~340 bytes | Cached in BSS, loaded once at boot |
+| `device_settings` | 632 bytes | The RAM copy of the settings log records |
 | `flash_stage` (flash staging buffer) | 4 KB (RP2040) / 8 KB (RP2350) | Page-aligned; `preset_save()` builds its slot here in place (separate `slot_buf` removed 2026-09-22) |
 | `channel_names` | 224 B (RP2040) / 352 B (RP2350) | Live channel name array |
 | `bulk_param_buf` | `sizeof(WireBulkParams)` (6,252 B at V35) | Shared GET/SET buffer (includes channel names section) |

@@ -1,6 +1,6 @@
 # Volume Leveller Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (`STORE.RESET_SOUND`). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -503,7 +503,7 @@ In all cases, `leveller_update_pending` and `leveller_reset_pending` are set to 
 
 ### Factory defaults
 
-Applied when loading an empty slot, on factory reset (`STORE.FACTORY_RESET`), or when loading a pre-V10 slot:
+Applied when loading an empty slot, on a sound reset (`STORE.RESET_SOUND`), or when loading a pre-V10 slot:
 
 | Parameter | Default value |
 |-----------|---------------|

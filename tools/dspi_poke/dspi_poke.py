@@ -642,7 +642,7 @@ TROUBLESHOOTING
       Another host (the Console, say) sent a request in between.  Retry.
 
 SAFETY
-  These transfers hit live state.  STORE.FACTORY_RESET really resets, and
+  These transfers hit live state.  STORE.RESET_SOUND really resets, and
   SYS.ENTER_BOOTLOADER really reboots into BOOTSEL.  Commands flagged FLASH
   write flash.  A wrong value at audio rate may click, but does no damage.
 """

@@ -1,9 +1,8 @@
 /*
  * ac3_config.h; user settings for AC-3 decoding on the S/PDIF input.
  *
- * Both platforms hold the config so it round-trips through presets and the
- * wire; only RP2350 decodes.  Sourced by output_config_mode like the output
- * limiter (slot in WITH_PRESET, device record at boot in INDEPENDENT).  See
+ * A device setting (settings_records.h). Both platforms hold it so it
+ * round-trips over the wire; only RP2350 decodes.  See
  * Documentation/Features/ac3_decoding_spec.md.
  */
 

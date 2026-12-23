@@ -60,7 +60,7 @@ def _device_name(dev):
     return dev.pget_ready("SYS.DEVICE_NAME", length=32)
 
 
-@test("identity", mutating=True, flash=5)
+@test("identity", mutating=True, flash=True)
 def device_name_roundtrip(dev, profile, chk):
     """SYS.DEVICE_NAME is device-wide: it survives a preset load, and a leading NUL clears it to all zeros."""
     orig = _device_name(dev)
@@ -69,11 +69,10 @@ def device_name_roundtrip(dev, profile, chk):
         dev.pset("SYS.DEVICE_NAME", b"QA Board")
         chk.eq(_device_name(dev).split(b"\x00", 1)[0], b"QA Board", "name round-trip")
 
-        directory = dev.pget("STORE.DIRECTORY", length=7)
+        directory = dev.pget("STORE.DIRECTORY", length=5)
         occupied = directory[0] | (directory[1] << 8)
         active = dev.pget_u8("STORE.PRESET_ACTIVE")
         if occupied & (1 << active):
-            settle(dev)          # the name's own flash write must finish before the load
             dev.pset("STORE.PRESET_LOAD", addr=active)
             settle(dev)
             got = wait_for(lambda: _device_name(dev).split(b"\x00", 1)[0], b"QA Board")

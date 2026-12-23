@@ -15,7 +15,6 @@ from ..helpers import (INPUT_CONFIG_OFF, PIN_CLAIM_ACTIVE, PIN_FN_PWM_OUT, PIN_F
 
 F_IN_USE, F_PAIR_PLUS1, F_UNASSIGNED, F_START_OK = 0x01, 0x02, 0x04, 0x08
 FN_SPDIF_RX, FN_I2S_RX = 7, 8
-OUTPUT_CONFIG_WITH_PRESET = 1
 
 
 def _require(dev):
@@ -478,9 +477,7 @@ def availability_follows_input_blocks(dev, profile, chk):
 
 
 def _require_bulk_pins(dev):
-    """Skip unless a bulk SET applies the pin and input fields (output-config mode WITH_PRESET) on USB."""
-    if dev.pget_u8("STORE.OUTPUT_CONFIG_MODE") != OUTPUT_CONFIG_WITH_PRESET:
-        raise Skip("output-config mode is not WITH_PRESET: a bulk SET leaves the input fields live")
+    """Skip unless USB is the input source, so the input blocks may change freely."""
     if dev.pget_u8("INPUT.SOURCE") != 0:
         raise Skip("input source is not USB")
 

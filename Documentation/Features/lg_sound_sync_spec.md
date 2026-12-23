@@ -1,5 +1,7 @@
 # LG Sound Sync (Optical) — Specification & Implementation Plan
 
+*Last updated: 2026-12-23 (the enable flag moved from the preset to the device, section 8; the build plan in sections 10 and later is history)*
+
 *Status: implemented (`firmware/DSPi/lg_sound_sync.c`, vendor commands `INPUT.LG_SOUND_SYNC_ENABLE` and `INPUT.LG_SOUND_SYNC_STATUS`, bulk section `lg_sound_sync`). Written 2026-05-08 as the design and implementation plan; the plan wording ("DSPi will...") is kept as written. Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7, sections 7.1, 7.4 and 8.1). The opcode numbers 0xE6 to 0xE8 in the implementation history (sections 4.2, 10 and 11) are those of firmware 1.1.6.*
 
 ## 1. Overview
@@ -204,7 +206,7 @@ void lg_sound_sync_init(void);
 void lg_sound_sync_tick(void);            // Called from main loop ~every iteration
 
 // Vendor command surface.
-void lg_sound_sync_set_enabled(bool en);  // Persists to directory + applies live
+void lg_sound_sync_set_enabled(bool en);  // Applies live; the save policy stores it
 bool lg_sound_sync_get_enabled(void);
 void lg_sound_sync_get_status(LgSoundSyncStatus *out);
 
@@ -223,7 +225,7 @@ It does **not** own:
 
 - The SPDIF channel-status buffer (lives in the library, accessed via `spdif_input_get_channel_status()`).
 - The vol_mul / loudness multipliers (live in `usb_audio.c`, written via the new `apply_vol_index_to_audio()` helper — see §5.4).
-- The flash-backed enable flag (lives in `PresetDirectory` in `flash_storage.c`; the module reads/writes via the directory API).
+- The stored enable flag, which is a row in the record table of `settings_records.c`.
 
 ### 4.2 Integration seams
 
@@ -494,7 +496,7 @@ So: a Sound Sync write to `vol_mul` is consumed at the next packet boundary, fad
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
 |---|---|---|---|---|---|---|
-| `INPUT.LG_SOUND_SYNC_ENABLE` | 0x03 | 0x50 | GET, SET | none (0) | GET 1, SET 1 | 0 off, any non-zero value on. Live state only, persisted with the preset (section 8) |
+| `INPUT.LG_SOUND_SYNC_ENABLE` | 0x03 | 0x50 | GET, SET | none (0) | GET 1, SET 1 | 0 off, any non-zero value on. Takes effect at once and saves itself (section 8) |
 | `INPUT.LG_SOUND_SYNC_STATUS` | 0x03 | 0x51 | GET | none (0) | GET 16 | `LgSoundSyncStatus` |
 
 The commands sit in the LG block of the INPUT page, beside the S/PDIF receiver commands. In firmware 1.1.6 they were opcodes 0xE6 (SET enable), 0xE7 (GET enable) and 0xE8 (GET status). A SET payload other than exactly 1 byte, or a non-zero `wValue`, STALLs with `VC_ERR_LENGTH` or `VC_ERR_ADDRESS` (readable from `SYS.LAST_RESULT`).
@@ -539,7 +541,7 @@ When `present` flips to 1 and the same poll also produces a `volume` change (the
 
 | Command | Effect |
 |---------|--------|
-| `INPUT.LG_SOUND_SYNC_ENABLE` SET (1 byte payload) | Updates the live `lg_sound_sync_enabled` flag immediately. **No flash write fires.** The value persists only when the user saves the active preset (matches loudness/crossfeed/leveller toggle semantics). If transitioning enabled→disabled while PRESENT, demotes to ABSENT and restores host volume. If transitioning disabled→enabled while on SPDIF and locked, begins polling on next tick. Pushes a PARAM_CHANGED on the `enabled` offset. |
+| `INPUT.LG_SOUND_SYNC_ENABLE` SET (1 byte payload) | Updates the live `lg_sound_sync_enabled` flag immediately. The value is a device setting and saves itself (section 8). If transitioning enabled→disabled while PRESENT, demotes to ABSENT and restores host volume. If transitioning disabled→enabled while on SPDIF and locked, begins polling on next tick. Pushes a PARAM_CHANGED on the `enabled` offset. |
 | `INPUT.LG_SOUND_SYNC_ENABLE` GET | Returns 1 byte of the live flag. |
 | `INPUT.LG_SOUND_SYNC_STATUS` GET | Returns the 16-byte `LgSoundSyncStatus` struct (the WireLgSoundSync section minus the bulk-only positioning). |
 
@@ -549,21 +551,13 @@ When `present` flips to 1 and the same poll also produces a `volume` change (the
 
 ### 8.1 Storage location
 
-The `lg_sound_sync_enabled` flag is **per-preset**. It lives in `PresetSlot` alongside other per-preset behavior settings (loudness enable, crossfeed config, leveller config, channel names, EQ bands, …). The flag follows the same lifecycle as those settings:
+The enable flag belongs to the **device**, because it describes the TV that is connected. It has its own settings record. A SET takes effect at once and saves itself (see "Saving device settings" in `../commands.md`). A change by an automation is temporary. A preset load, a preset delete and `STORE.RESET_SOUND` leave it alone. A bulk SET applies it only with the device flag.
 
-- Live state is the source of truth — a single global `bool lg_sound_sync_enabled` in `usb_audio.c` (or the module — see §10).
-- A vendor SET (`INPUT.LG_SOUND_SYNC_ENABLE`) writes live state immediately. No flash write fires.
-- On a preset save (`STORE.PRESET_SAVE`), the live value is captured into the active `PresetSlot` and written to its sector.
-- On a preset load (`STORE.PRESET_LOAD`), the slot's stored value is restored to live state. `apply_factory_defaults()` resets it to the firmware default.
-- Bulk SET (`STORE.ALL_PARAMS`) writes the wire `enabled` byte directly to live state, same as any other live-write parameter.
+The default is **off**.
 
-**Why per-preset?** Different listening profiles legitimately want different Sound Sync behavior. A "Headphone" preset selected on a different output may not want the TV remote to drive its level; a "Mastering" preset may want a known-fixed volume independent of TV state; a "TV Listening" preset wants Sound Sync on. Putting the flag in the preset matches every other "what does the audio path do here" toggle in the firmware (loudness, leveller, crossfeed, master EQ bypass).
+### 8.2 Older firmware
 
-The default for a fresh slot or a legacy slot pre-V13 is **off** — non-LG users see no behavior change after FW update, and existing presets continue to behave as they always have until the user explicitly toggles Sound Sync on and re-saves.
-
-### 8.2 Slot schema bump
-
-`PresetSlot` gets a new byte. `SLOT_DATA_VERSION` bumps (currently 12 → 13; verify against `flash_storage.h` at implementation time — if any other in-flight feature has already bumped it, take the next number). The slot reader treats a slot whose stored version is < 13 as having `lg_sound_sync_enabled = 0` (firmware default), so existing user presets load cleanly without re-saving.
+Before 1.1.7-beta4 the flag was a byte in each preset slot (slot V14). The first boot of newer firmware takes it from the startup preset.
 
 ### 8.3 Wire-format bump
 
@@ -574,8 +568,7 @@ The default for a fresh slot or a legacy slot pre-V13 is **off** — non-LG user
 `LG_SOUND_SYNC_DEFAULT_ENABLED` = `0` (defined in `config.h`). Used by:
 
 - Power-on initialization (until `preset_boot_load` overwrites it).
-- `apply_factory_defaults()` for the live state.
-- Slot read fallback for pre-V13 stored slots.
+- A device that never stored the setting.
 - Bulk-params collect when called before `lg_sound_sync_init()` runs (defensive).
 
 ### 8.5 What is *not* persisted
@@ -589,7 +582,7 @@ The default for a fresh slot or a legacy slot pre-V13 is **off** — non-LG user
 
 ### 9.1 Boot
 
-1. `flash_storage_init()` reads the directory, populates `lg_sound_sync_enabled` from the directory byte (default 0 if directory pre-V8).
+1. `preset_boot_load()` applies the stored enable flag with the other device settings.
 2. `lg_sound_sync_init()` resets all RAM state: streaks=0, present=false, last_volume=0xFF, last_muted=false, last_applied_vol_index=-1, last_poll_us=0.
 3. Main loop begins calling `lg_sound_sync_tick()` once per iteration.
 
@@ -604,24 +597,19 @@ When `spdif_input_get_state() != SPDIF_INPUT_LOCKED`, the tick routine bumps `ab
 
 ### 9.4 Flash-write blackouts
 
-`prepare_flash_write_operation()` (`main.c:681`) tears down SPDIF RX before flash writes. While the RX is down, `spdif_input_get_state()` returns `SPDIF_INPUT_INACTIVE` and our tick treats that the same as not-locked — bumps `absent_streak`. For the typical preset save (one write, ~50 ms blackout) we never reach the 500 ms absent threshold, so present persists across the write. For longer write sequences (factory reset, multi-sector preset save) we do demote to absent, vol_mul restores to host-cached, and on RX restart Sound Sync re-detects within ~150 ms.
+`prepare_flash_write_operation()` (`main.c:681`) tears down SPDIF RX before flash writes. While the RX is down, `spdif_input_get_state()` returns `SPDIF_INPUT_INACTIVE` and our tick treats that the same as not-locked — bumps `absent_streak`. For the typical preset save (one write, ~50 ms blackout) we never reach the 500 ms absent threshold, so present persists across the write. For longer write sequences (multi-sector preset save) we do demote to absent, vol_mul restores to host-cached, and on RX restart Sound Sync re-detects within ~150 ms.
 
 The pipeline's `preset_loading` flag mutes audio across the blackout, so the user doesn't hear the volume transition.
 
 ### 9.5 Preset load
 
-Preset load restores `lg_sound_sync_enabled` from the loaded slot. The mute envelope (`preset_loading`) is already in effect across the load, so any consequent vol_mul ramp is inaudible. After the load completes:
+A preset load does not change the enable flag. It resets the streaks, so with Sound Sync active the module detects the TV again from scratch. About 150 ms after the mute envelope opens, the TV drives the level again if the signature is still on the wire.
 
-- If the loaded slot has `enabled=0`: the next tick (within ~50 ms) demotes to absent and restores `vol_mul` to the cached USB host value via `restore_host_volume_to_audio_path()`.
-- If the loaded slot has `enabled=1` and the preset was saved while Sound Sync was active: the module needs to re-detect from scratch on the new tick stream. There is no shortcut; the streaks reset on every preset load. ~150 ms after the mute envelope opens, vol_mul resumes TV-driven control if the signature is still on the wire.
+The streak reset is intentional. The TV may have changed state during the transition, and detecting it again from CS is the only correct source.
 
-The streak reset is intentional. Stored `volume`/`muted` from the old preset are not authoritative because the TV may have changed state during the preset transition, and re-detecting from CS is the only correct source.
+### 9.6 Sound reset
 
-`notify_push_preset_loaded()` already drives the host to re-read `WireBulkParams`, so the host sees the new `enabled` value automatically. No per-field PARAM_CHANGED is needed during preset load — the bulk invalidate covers it (per the existing notify v2 protocol).
-
-### 9.6 Factory reset
-
-`apply_factory_defaults()` writes `LG_SOUND_SYNC_DEFAULT_ENABLED` (= 0) to live state and resets the streaks. The active slot's stored value is **not** rewritten — the policy "factory reset keeps the active slot unchanged" (per the User Preset System memory entry) is preserved. If the user wants the change persisted, they save the preset.
+`STORE.RESET_SOUND` leaves the enable flag alone.
 
 ---
 
@@ -748,11 +736,9 @@ If another in-flight branch has already bumped either version when this work mer
 | Disable feature via vendor command while Sound Sync active                                                                          | Within one tick (~50 ms) DSPi present=0; vol_mul restored; volume/muted retain last-known values.         |
 | Switch DSPi input to USB while Sound Sync active                                                                                    | DSPi present=0 immediately; vol_mul thawed to USB host slider value.                                      |
 | Switch back to SPDIF                                                                                                                | Sound Sync re-detected within ~150 ms after SPDIF lock; vol_mul resumes TV-driven control.                |
-| Save preset while Sound Sync active                                                                                                 | Audio mutes during write (preset_loading); current live `enabled=1` is captured into the slot; on resume, vol_mul re-applied within ~150 ms; no slot drift. |
-| Load preset whose stored `enabled=0` while Sound Sync was active                                                                    | After preset_loading mute clears, next tick demotes to ABSENT and restores host-cached vol_mul. ~50 ms.   |
-| Load preset whose stored `enabled=1` while Sound Sync was inactive                                                                  | Streaks reset; tick re-detects from CS over ~150 ms; vol_mul takes over once present_streak crosses threshold. |
-| Load preset pre-V13 (stored before this feature shipped)                                                                            | Slot reader returns `enabled=0` (firmware default); behaves as if the user has never enabled Sound Sync.  |
-| Factory reset                                                                                                                       | Live `lg_sound_sync_enabled` is reset to `LG_SOUND_SYNC_DEFAULT_ENABLED` (= 0). The active slot's stored value is **not** rewritten — user must save the preset to persist the reset value. |
+| Save preset while Sound Sync active | Audio mutes during the write. On resume, vol_mul is applied again within ~150 ms, with no slot drift. The enable flag is not part of the preset. |
+| Load any preset | The enable flag stays as it is. Streaks reset, and an active Sound Sync is detected again over ~150 ms. |
+| `STORE.RESET_SOUND` | The enable flag stays as it is. |
 | Connect a non-LG SPDIF source (CD player, computer)                                                                                 | DSPi present=0 indefinitely. vol_mul follows USB-cached / OS slider as today. No false detection.         |
 
 ### 13.3 Regression

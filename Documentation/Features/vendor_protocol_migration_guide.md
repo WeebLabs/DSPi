@@ -1,6 +1,6 @@
 # DSPi Host Migration Guide: Firmware 1.1.6 to 1.1.7
 
-*Last updated: 2026-12-21*
+*Last updated: 2026-12-23 (device settings save themselves, new in 1.1.7-beta4). Previously 2026-12-21*
 
 This guide is for the maintainers of every program that talks to a DSPi over its control protocol. That includes DSPi Console on every platform, DSPi Link and its bridges, DSPi Terminal, test scripts and third-party controllers such as an ESP32 front panel on UART. It tells you, for every 1.1.6 opcode, what to send to firmware 1.1.7 instead and exactly what comes back. You can port a host from this guide alone, without reading firmware source.
 
@@ -26,6 +26,8 @@ Porting a host comes down to seven changes.
 6. **Re-check every reply length.** Most replies kept their 1.1.6 bytes exactly. A few changed or split. Section 7 lists every reply length and says which ones changed.
 7. **Regenerate the bulk struct.** `WireBulkParams` changed from version 32 and 6136 bytes to version 40 and 6224 bytes, and most section offsets moved. A bulk SET must match the version and length exactly (section 9).
 
+1.1.7-beta4 changed how settings are stored. Every device setting now saves itself, so the 1.1.6 save commands have no successor. A preset holds the sound and the input, and never the wiring, the limiter, the decode settings, LG Sound Sync or the master volume. `STORE.SAVE_STATE` shows what still waits to be saved, and `STORE.SAVE_NOW` writes it at once. The rules are in `Documentation/commands.md`, "Saving device settings".
+
 What did not change is just as important. The notification packets and endpoint, the USB audio class, the descriptors, the VID and PID, the interface numbers and the UART and I2C frame formats are all the same as in 1.1.6.
 
 ---
@@ -41,7 +43,7 @@ Read the TL;DR and section 2 whatever you maintain. Then follow your row.
 | A bridge or hub that forwards requests (DSPi Link, a TCP gateway) | 3, 4, 5.1 to 5.3, 6.1, 11 for each transport you carry, 12 | 6.2, 7 |
 | A tool author generating constants or policy tables | 4.7, 6.1, 7.1, 12.1 | everything else as needed |
 
-A bridge that passes `wIndex` through untouched keeps working at the wire level. What breaks is any table, policy, router, cache, bulk handler or analyser arbitration keyed on `bRequest` alone. Key them on the pair `(page, command)`, or on the 16-bit command ID `(page << 8) | command`. A 1.1.6 policy table indexed by the new command byte gives wrong classes, not just missing ones. For example `SYS.ENTER_BOOTLOADER` (`0x0130`) and `STORE.FACTORY_RESET` (`0x0230`) both have command `0x30`, which in 1.1.6 was `SET_PSYBASS`, an ordinary DSP write.
+A bridge that passes `wIndex` through untouched keeps working at the wire level. What breaks is any table, policy, router, cache, bulk handler or analyser arbitration keyed on `bRequest` alone. Key them on the pair `(page, command)`, or on the 16-bit command ID `(page << 8) | command`. A 1.1.6 policy table indexed by the new command byte gives wrong classes, not just missing ones. For example `SYS.ENTER_BOOTLOADER` (`0x0130`) and `STORE.RESET_SOUND` (`0x0230`) both have command `0x30`, which in 1.1.6 was `SET_PSYBASS`, an ordinary DSP write.
 
 The host appendices in section 13 cover the ESP32 front panel, DSPi Console for macOS, DSPi Link and DSPi Terminal. Other hosts, for example DSPi Console on Windows, follow sections 11 and 12.
 
@@ -182,11 +184,11 @@ Firmware 1.1.6 ignores `wIndex`. If a 1.1.7 host sends a paged request to it, th
 
 | 1.1.7 GET | On 1.1.6 it runs | Effect on a 1.1.6 device |
 |---|---|---|
-| `ROUTE.MASTER_VOLUME_SAVED` (`0x0553`), `CS.MACRO` (`0x0A53`) | `0x53` `FACTORY_RESET` | Resets the live state to factory defaults |
+| `CS.MACRO` (`0x0A53`) | `0x53` `FACTORY_RESET` | Resets the live state to factory defaults |
 | `FX.UPMIX_SURROUND_MODE` (`0x0892`) | `0x92` `PRESET_DELETE`, slot 0 | Erases preset 0 |
 | `FX.UPMIX_CENTER_MODE` (`0x0891`) | `0x91` `PRESET_LOAD`, slot 0 | Replaces the live state with preset 0 |
 | `FX.UPMIX_ENABLE` (`0x0890`) | `0x90` `PRESET_SAVE`, slot 0 | Overwrites preset 0 |
-| `ROUTE.MASTER_VOLUME_MODE` (`0x0551`), `INPUT.LG_SOUND_SYNC_STATUS` (`0x0351`), `CS.MACRO_HEADER` (`0x0A51`) | `0x51` `SAVE_PARAMS` | Saves the live state over the active preset (flash write) |
+| `ROUTE.STARTUP_VOLUME` (`0x0551`), `INPUT.LG_SOUND_SYNC_STATUS` (`0x0351`), `CS.MACRO_HEADER` (`0x0A51`) | `0x51` `SAVE_PARAMS` | Saves the live state over the active preset (flash write) |
 | `FX.UPMIX_PRESENCE` (`0x089D`) | `0x9D` `CS_SAVE` | Saves the Control Surfaces configuration (flash write) |
 | `FX.SUBHARM_MASK` (`0x0825`), `DYN.LEVELLER_GATE` (`0x0725`), `MEAS.RTA_STATUS` (`0x0925`) | `0x25` `CS_MACRO_FIRE`, macro 0 | Runs Control Surfaces macro 0 |
 | `FX.TUBE_RECTIFIER` (`0x0868`) | `0x68` `SET_ADAT_INPUT_ENABLE` | Disables the ADAT input (RP2350) |
@@ -449,7 +451,7 @@ Some commands used the old bytes differently, so their old byte maps to a differ
 | `0x03`, `0x04` | `PRESET_ERR_CRC`, `PRESET_ERR_FLASH_WRITE` | None. 1.1.6 never returned them from the command, because the work happens later in the main loop |
 | `0x05` | `PRESET_ERR_BUSY` (new in 1.1.7) | None. A preset load that must wait for the flash stage is retried by the main loop; the code never reaches a host |
 
-`FLASH_OK` (`0x51` `SAVE_PARAMS`, `0x53` `FACTORY_RESET`). Always `0x00` in 1.1.6. `STORE.FACTORY_RESET` succeeds with `VC_OK`. `SAVE_PARAMS` is retired (6.7).
+`FLASH_OK` (`0x51` `SAVE_PARAMS`, `0x53` `FACTORY_RESET`). Always `0x00` in 1.1.6. `STORE.RESET_SOUND` succeeds with `VC_OK`. `SAVE_PARAMS` is retired (6.7).
 
 The acknowledge byte `0x01` (`RTA_CONTROL`, `CS_MACRO_FIRE`, `CS_IR_LEARN`, `CS_SAVE`, `CS_REVERT`, `SIGGEN_CONTROL`, `RESET_BUFFER_STATS`, `ENTER_BOOTLOADER`). 1.1.6 answered `0x01` on success and STALLed every refusal. 1.1.7 ACKs success and STALLs a refusal, now with a result code.
 
@@ -487,8 +489,8 @@ Every SET payload length and every GET reply length is listed per command in the
 | Command | Cause | What to do |
 |---|---|---|
 | `FILTER.BAND`, `FILTER.BAND_BYPASS` | An earlier band write has not been applied yet. There is one pending slot for both commands | Wait 1 to 2 ms and resend. Nothing was lost. 1.1.6 overwrote the pending write silently |
-| `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`, `CS.SAVE`, `CS.REVERT` | A request of the same kind is still queued | Poll `CS.STATUS` until byte 0 leaves `0x16` (pending), then resend |
-| `CS.MACRO_FIRE`, `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.AUX_STATE` and `CS.AUX_LEVEL` SETs | A Control Surfaces revert is running | Wait for the revert to finish (`CS.STATUS`) |
+| `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE` | A request of the same kind is still queued | Poll `CS.STATUS` until byte 0 leaves `0x16` (pending), then resend |
+| `CS.MACRO_FIRE`, `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.AUX_STATE` and `CS.AUX_LEVEL` SETs | The stored settings are being put back after a discarded save hold | Wait a moment and resend |
 | `STORE.ALL_PARAMS`, `STORE.ALL_PARAMS_CHUNK`, `MEAS.RTA_BANDS_ALL` | Another transport holds the bulk buffer, or a bulk apply is pending. This is `VC_ERR_BUSY` on USB only. Over UART and I2C the same condition is transport status `0x04` (11.5), and the other two commands are USB only | Retry after a short wait |
 
 **Do not retry every refusal.** The flash busy window shows up as a timeout, not as a STALL. A client that treats every STALL, or every non-zero UART or I2C status, as "busy, try again" is slow and still never learns what went wrong. Read the reason first, from `SYS.LAST_RESULT` on USB or the status byte on UART and I2C. Retry unchanged only on `VC_ERR_BUSY`, and on UART and I2C also on status `0x01` and `0x04` (11.5). Over UART and I2C the device retries these three conditions itself for 50 ms before it answers with them, except a bulk SET refused at its header. A UART or I2C client that still gets one is facing a longer hold, such as a flash write, and gains nothing by resending at once.
@@ -666,8 +668,8 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x4E | `UPMIX_GET_STATUS` | R | any | same | `FX.UPMIX_STATUS` (RP2350 only) | `0x0881` | G | `0` | - | 32 |
 | 0x50 | [`GET_STATUS`](#63-get_status-0x50) | R | any | custom | `MEAS.LEVELS` G, `SYS.SYSTEM_STATUS` G, `SYS.SPDIF_TX_STATS` G, `SYS.USB_AUDIO_STATUS` G, `SYS.PIPELINE_STATS` G, `INPUT.STATUS` G, `DIAG.LOOPBACK_STATS` (DSPI_LOOPBACK) G | `0x0910`, `0x0140`, `0x0145`, `0x0141`, `0x0143`, `0x0311`, `0xF020` | - | see recipe | [see recipe](#63-get_status-0x50) | see recipe |
 | 0x51 | `SAVE_PARAMS` | W-as-R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
-| 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | any | action | `STORE.OUTPUT_CONFIG_SAVE` | `0x0221` | S0 | `0` | none | 0 |
-| 0x53 | `FACTORY_RESET` | W-as-R | any | action | `STORE.FACTORY_RESET` | `0x0230` | S0 | `0` | none | 0 |
+| 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0x53 | `FACTORY_RESET` | W-as-R | any | action | `STORE.RESET_SOUND` | `0x0230` | S0 | `0` | none | 0 |
 | 0x54 | `SET_INPUT_SOURCE_NAME` | W | any | folded | `INPUT.SOURCE_NAME` | `0x0312` | S | `old` | unchanged | 1-32 |
 | 0x55 | `GET_INPUT_SOURCE_NAME` | R | any | folded | `INPUT.SOURCE_NAME` | `0x0312` | G | `old` | - | 32 |
 | 0x56 | `SET_DEVICE_NAME` | W | any | folded | `SYS.DEVICE_NAME` | `0x0124` | S | `0` | unchanged | 1-32 |
@@ -747,16 +749,16 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0x92 | `PRESET_DELETE` | W-as-R | any | action | `STORE.PRESET_DELETE` | `0x0212` | S0 | `old & 0xFF` | none | 0 |
 | 0x93 | `PRESET_GET_NAME` | R | any | folded | `STORE.PRESET_NAME` | `0x0213` | G | `old & 0xFF` | - | 32 |
 | 0x94 | `PRESET_SET_NAME` | W | any | folded | `STORE.PRESET_NAME` | `0x0213` | S | `old` | unchanged | 1-32 |
-| 0x95 | `PRESET_GET_DIR` | R | any | same | `STORE.DIRECTORY` | `0x0215` | G | `0` | - | 7 |
+| 0x95 | `PRESET_GET_DIR` | R | any | reshaped | `STORE.DIRECTORY` | `0x0215` | G | `0` | new layout | 5 |
 | 0x96 | `PRESET_SET_STARTUP` | W | any | same | `STORE.STARTUP` | `0x0216` | S | `0` | unchanged | 2 |
 | 0x97 | [`PRESET_GET_STARTUP`](#preset_get_startup-0x97) | R | any | custom | `STORE.STARTUP` G, `STORE.DIRECTORY` G | `0x0216`, `0x0215` | - | see recipe | [see recipe](#preset_get_startup-0x97) | see recipe |
-| 0x98 | `SET_OUTPUT_CONFIG_MODE` | W | any | folded | `STORE.OUTPUT_CONFIG_MODE` | `0x0220` | S | `0` | unchanged | 1 |
-| 0x99 | `GET_OUTPUT_CONFIG_MODE` | R | any | folded | `STORE.OUTPUT_CONFIG_MODE` | `0x0220` | G | `0` | - | 1 |
+| 0x98 | `SET_OUTPUT_CONFIG_MODE` | W | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0x99 | `GET_OUTPUT_CONFIG_MODE` | R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
 | 0x9A | `PRESET_GET_ACTIVE` | R | any | same | `STORE.PRESET_ACTIVE` | `0x0214` | G | `0` | - | 1 |
 | 0x9B | `SET_CHANNEL_NAME` | W | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | S | `old` | unchanged | 1-32 |
 | 0x9C | `GET_CHANNEL_NAME` | R | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | G | `old` | - | 32 |
-| 0x9D | `CS_SAVE` | W-as-R | any | action | `CS.SAVE` | `0x0A18` | S0 | `0` | none | 0 |
-| 0x9E | `CS_REVERT` | W-as-R | any | action | `CS.REVERT` | `0x0A19` | S0 | `0` | none | 0 |
+| 0x9D | `CS_SAVE` | W-as-R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0x9E | `CS_REVERT` | W-as-R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
 | 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6224 |
 | 0xA1 | [`SET_ALL_PARAMS`](#set_all_params-0xa1) | W | any | custom | `STORE.ALL_PARAMS` S | `0x0240` | - | see recipe | [see recipe](#set_all_params-0xa1) | see recipe |
 | 0xA2 | `GET_ALL_PARAMS_CHUNK` | R | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | G | `old` | - | var |
@@ -811,10 +813,10 @@ A row whose New command is `none` and whose Payload says "1.1.6 STALLed it" or "
 | 0xD1 | `GET_PREAMP_CH` | R | any | folded | `ROUTE.PREAMP` | `0x0540` | G | `old` | - | 4 |
 | 0xD2 | `SET_MASTER_VOLUME` | W | any | folded | `ROUTE.MASTER_VOLUME` | `0x0550` | S | `0` | unchanged | 4 |
 | 0xD3 | `GET_MASTER_VOLUME` | R | any | folded | `ROUTE.MASTER_VOLUME` | `0x0550` | G | `0` | - | 4 |
-| 0xD4 | `SET_MASTER_VOLUME_MODE` | W | any | folded | `ROUTE.MASTER_VOLUME_MODE` | `0x0551` | S | `0` | unchanged | 1 |
-| 0xD5 | `GET_MASTER_VOLUME_MODE` | R | any | folded | `ROUTE.MASTER_VOLUME_MODE` | `0x0551` | G | `0` | - | 1 |
-| 0xD6 | `SAVE_MASTER_VOLUME` | W-as-R | any | action | `ROUTE.MASTER_VOLUME_SAVE` | `0x0552` | S0 | `0` | none | 0 |
-| 0xD7 | `GET_SAVED_MASTER_VOLUME` | R | any | same | `ROUTE.MASTER_VOLUME_SAVED` | `0x0553` | G | `0` | - | 4 |
+| 0xD4 | `SET_MASTER_VOLUME_MODE` | W | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0xD5 | `GET_MASTER_VOLUME_MODE` | R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0xD6 | `SAVE_MASTER_VOLUME` | W-as-R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
+| 0xD7 | `GET_SAVED_MASTER_VOLUME` | R | any | retired | none | - | - | - | [replacement](#67-retired-opcodes) | - |
 | 0xD8 | `SET_BAND_BYPASS` | W | any | folded | `FILTER.BAND_BYPASS` | `0x0611` | S | `old` | unchanged | 1 |
 | 0xD9 | `GET_BAND_BYPASS` | R | any | folded | `FILTER.BAND_BYPASS` | `0x0611` | G | `old` | - | 1 |
 | 0xDA | `SET_USER_VOLUME` | W | any | folded | `ROUTE.USER_VOLUME` | `0x0560` | S | `0` | unchanged | 4 |
@@ -1103,7 +1105,7 @@ Both were write-as-reads with the action in the `wValue` low byte and an answer 
 | 1 | `CS.IR_LEARN_ARM` (`0x0A32`) | Zero-length SET |
 | 2 | `CS.IR_LEARN_STATUS` (`0x0A31`) | GET, 8 bytes, unchanged. u8 state, u8 protocol, 2 zero bytes, u32 code |
 
-Arm with no live IR receiver is `VC_ERR_STATE` and still posts NO_IR (`0x1E`) in `CS.STATUS`. Arm or cancel during a revert is `VC_ERR_BUSY`.
+Arm with no live IR receiver is `VC_ERR_STATE` and still posts NO_IR (`0x1E`) in `CS.STATUS`. Arm or cancel while a discarded save hold reloads the bindings is `VC_ERR_BUSY`.
 
 #### `CS_MACRO_FIRE` (0x25)
 
@@ -1112,7 +1114,7 @@ Arm with no live IR receiver is `VC_ERR_STATE` and still posts NO_IR (`0x1E`) in
 | A macro, 0 to 7 | `CS.MACRO_FIRE` (`0x0A58`), zero-length SET | The macro |
 | `0xFFFF` | `CS.MACRO_CANCEL` (`0x0A59`), zero-length SET | 0 |
 
-A bad macro is `VC_ERR_ADDRESS`. Fire during a revert is `VC_ERR_BUSY`. Cancel always succeeds.
+A bad macro is `VC_ERR_ADDRESS`. Fire while a discarded save hold reloads the bindings is `VC_ERR_BUSY`. Cancel always succeeds.
 
 ### 6.5 Reshaped and combined commands
 
@@ -1203,7 +1205,7 @@ A clip that lands between the two requests is cleared without being seen. The fl
 
 #### `PRESET_GET_STARTUP` (0x97)
 
-1.1.6 answered 3 bytes, `{mode, default slot, last active slot}`. `STORE.STARTUP` (`0x0216`) answers 2 bytes, `{mode, default slot}`, which is also exactly what its SET takes. The last active slot is byte 4 of `STORE.DIRECTORY` (`0x0215`, 7 bytes, unchanged).
+1.1.6 answered 3 bytes, `{mode, default slot, last active slot}`. `STORE.STARTUP` (`0x0216`) answers 2 bytes, `{mode, default slot}`, which is also exactly what its SET takes. The last active slot is byte 4 of `STORE.DIRECTORY` (`0x0215`), which now answers 5 bytes. The two mode bytes at its end are gone.
 
 #### `GET_CS_DISPLAY_CFG` (0x28)
 
@@ -1235,8 +1237,8 @@ In the last column, `0x01 for VALUE or PIN_INVALID` means "a host that used to r
 | 0x25 | [`CS_MACRO_FIRE`](#cs_macro_fire-0x25) | 0xFFFF | 1 byte `0x01` | `CS.MACRO_CANCEL` `0x0A59` | `0` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
 | 0x25 | [`CS_MACRO_FIRE`](#cs_macro_fire-0x25) | any other | 1 byte `0x01` | `CS.MACRO_FIRE` `0x0A58` | `old` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
 | 0x51 | `SAVE_PARAMS` | any | see recipe | `STORE.PRESET_ACTIVE`, `STORE.PRESET_SAVE` | see recipe | [see recipe](#67-retired-opcodes) | see recipe |
-| 0x52 | `SAVE_OUTPUT_CONFIG` | 0 | 1 byte `PRESET_*` | `STORE.OUTPUT_CONFIG_SAVE` `0x0221` | `0` | none (zero-length) | 0x00 for OK. 0x01 for `ADDRESS`. 0x02 for `STATE` |
-| 0x53 | `FACTORY_RESET` | 0 | 1 byte `FLASH_OK` | `STORE.FACTORY_RESET` `0x0230` | `0` | none (zero-length) | 0x00 was success. 1.1.6 never refused it |
+| 0x52 | `SAVE_OUTPUT_CONFIG` | any | see recipe | none | see recipe | [see recipe](#67-retired-opcodes) | see recipe |
+| 0x53 | `FACTORY_RESET` | 0 | 1 byte `FLASH_OK` | `STORE.RESET_SOUND` `0x0230` | `0` | none (zero-length) | 0x00 was success. 1.1.6 never refused it |
 | 0x68 | `SET_ADAT_INPUT_ENABLE` | value in `old & 0xFF` | 1 byte `PIN_CONFIG_*` | `INPUT.ADAT_RX_ENABLE` (RP2350 only) `0x0340` | `0` | 1 byte: u8 `old & 0xFF` | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `STATE` or `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x05 for `VALUE` |
 | 0x6A | `SET_ADAT_INPUT_PIN` | value in `old & 0xFF` | 1 byte `PIN_CONFIG_*` | `INPUT.ADAT_RX_PIN` (RP2350 only) `0x0341` | `0` | 1 byte: u8 `old & 0xFF` | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `STATE` or `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x05 for `VALUE` |
 | 0x6C | `SET_ADAT_INPUT_CLOCK_MODE` | value in `old & 0xFF` | 1 byte `PIN_CONFIG_*` | `INPUT.ADAT_RX_CLOCK_MODE` (RP2350 only) `0x0342` | `0` | 1 byte: u8 `old & 0xFF` | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x04 for `STATE`. 0x05 for `VALUE` |
@@ -1249,8 +1251,8 @@ In the last column, `0x01 for VALUE or PIN_INVALID` means "a host that used to r
 | 0x90 | `PRESET_SAVE` | preset slot in `old & 0xFF` | 1 byte `PRESET_*` | `STORE.PRESET_SAVE` `0x0210` | `old & 0xFF` | none (zero-length) | 0x00 for OK. 0x01 for `ADDRESS`. 0x02 for `STATE` |
 | 0x91 | `PRESET_LOAD` | preset slot in `old & 0xFF` | 1 byte `PRESET_*` | `STORE.PRESET_LOAD` `0x0211` | `old & 0xFF` | none (zero-length) | 0x00 for OK. 0x01 for `ADDRESS`. 0x02 for `STATE` |
 | 0x92 | `PRESET_DELETE` | preset slot in `old & 0xFF` | 1 byte `PRESET_*` | `STORE.PRESET_DELETE` `0x0212` | `old & 0xFF` | none (zero-length) | 0x00 for OK. 0x01 for `ADDRESS`. 0x02 for `STATE` |
-| 0x9D | `CS_SAVE` | 0 | 1 byte `0x01` | `CS.SAVE` `0x0A18` | `0` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
-| 0x9E | `CS_REVERT` | 0 | 1 byte `0x01` | `CS.REVERT` `0x0A19` | `0` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
+| 0x9D | `CS_SAVE` | any | see recipe | none | see recipe | [see recipe](#67-retired-opcodes) | see recipe |
+| 0x9E | `CS_REVERT` | any | see recipe | none | see recipe | [see recipe](#67-retired-opcodes) | see recipe |
 | 0xA6 | [`SIGGEN_CONTROL`](#rta_control-0x0e-and-siggen_control-0xa6) | old & 0xFF = 0 | 1 byte `0x01` | `MEAS.SIGGEN_STOP` `0x0949` | `0` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
 | 0xA6 | [`SIGGEN_CONTROL`](#rta_control-0x0e-and-siggen_control-0xa6) | old & 0xFF = 1 | 1 byte `0x01` | `MEAS.SIGGEN_START` `0x0948` | `0` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
 | 0xA6 | [`SIGGEN_CONTROL`](#rta_control-0x0e-and-siggen_control-0xa6) | old & 0xFF = 2 | 1 byte `0x01` | `MEAS.SIGGEN_STOP_NOW` `0x094A` | `0` | none (zero-length) | 0x01 was success. Every refusal STALLed then and STALLs now |
@@ -1264,7 +1266,7 @@ In the last column, `0x01 for VALUE or PIN_INVALID` means "a host that used to r
 | 0xC8 | `SET_MCK_MULTIPLIER` | value in `old` | 1 byte `PIN_CONFIG_*` | `CLOCK.MCK_MULTIPLIER` `0x0C22` | `0` | 1 byte: u8 `min(old, 255)` | 0x00 for OK. 0x01 for `VALUE` or `PIN_INVALID`. 0x02 for `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x04 for `STATE` |
 | 0xCA | `SET_ADAT_ENABLE` | value in `old & 0xFF` | 1 byte `PIN_CONFIG_*` | `OUTPUT.ADAT_TX_ENABLE` (RP2350 only) `0x0430` | `0` | 1 byte: u8 `old & 0xFF` | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x04 for `STATE`. 0x05 for `VALUE` |
 | 0xCC | `SET_ADAT_PIN` | value in `old & 0xFF` | 1 byte `PIN_CONFIG_*` | `OUTPUT.ADAT_TX_PIN` (RP2350 only) `0x0431` | `0` | 1 byte: u8 `old & 0xFF` | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x04 for `STATE`. 0x05 for `VALUE` |
-| 0xD6 | `SAVE_MASTER_VOLUME` | 0 | 1 byte `PRESET_*` | `ROUTE.MASTER_VOLUME_SAVE` `0x0552` | `0` | none (zero-length) | 0x00 for OK. 0x01 for `ADDRESS`. 0x02 for `STATE` |
+| 0xD6 | `SAVE_MASTER_VOLUME` | any | see recipe | none | see recipe | [see recipe](#67-retired-opcodes) | see recipe |
 | 0xE4 | `SET_SPDIF_RX_PIN` | S/PDIF input in `old >> 8`, value in `old & 0xFF` | 1 byte `PIN_CONFIG_*` | `INPUT.SPDIF_RX_PIN` `0x0322` | `old >> 8` | 1 byte: u8 `old & 0xFF` | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS` or `UNSUPPORTED`. 0x04 for `STATE`. 0x05 for `VALUE` |
 | 0xE9 | `SET_SPDIF_INPUT_ENABLE` | any | see recipe | `INPUT.SPDIF_RX_COUNT`, `INPUT.SPDIF_RX_COUNT`, `INPUT.SPDIF_RX_ENABLE` | see recipe | [see recipe](#67-retired-opcodes) | see recipe |
 | 0xEC | `TEST_DAC_HW_MUTE` | 0 | 1 byte `PIN_CONFIG_*` | `OUTPUT.DAC_MUTE_TEST` `0x0441` | `0` | none (zero-length) | 0x00 for OK. 0x01 for `PIN_INVALID`. 0x02 for `PIN_IN_USE`. 0x03 for `UNKNOWN`, `ADDRESS`, `UNSUPPORTED` or `STATE`. 0x05 for `VALUE` |
@@ -1330,8 +1332,17 @@ These 1.1.6 requests have no command in 1.1.7. Each row gives the replacement.
 | 0x50 | `GET_STATUS` `wValue` 6 | R | None. It always read 0 |
 | 0x50 | `GET_STATUS` `wValue` 7 | R | None. It always read 0 |
 | 0x51 | `SAVE_PARAMS` | W-as-R | Read `STORE.PRESET_ACTIVE` (`0x0214`), then send `STORE.PRESET_SAVE` (`0x0210`) with `wValue` = that slot |
+| 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | None needed. Wiring, limiter and decode settings save themselves. `STORE.SAVE_NOW` (`0x0222`) writes whatever is still waiting |
+| 0x98 | `SET_OUTPUT_CONFIG_MODE` | W | None. Wiring, limiter and decode settings always belong to the device, and a preset load leaves them alone |
+| 0x99 | `GET_OUTPUT_CONFIG_MODE` | R | None. Assume the old mode 0 (independent) |
+| 0x9D | `CS_SAVE` | W-as-R | None needed. Control Surfaces settings save themselves. `STORE.SAVE_NOW` (`0x0222`) writes whatever is still waiting |
+| 0x9E | `CS_REVERT` | W-as-R | Send `STORE.SAVE_HOLD` (`0x0223`) with 1 before the edits, then 2 to put the stored settings back. It covers every device setting, not only Control Surfaces |
 | 0xB2 | `GET_USB_ERROR_STATS` | R | None. Its six counters always read 0. Live USB health is in `SYS.USB_AUDIO_STATUS` and `SYS.PIPELINE_STATS` |
 | 0xB3 | `RESET_USB_ERROR_STATS` | W-as-R | None. It did nothing. `SYS.STATS_RESET` resets the watermarks |
+| 0xD4 | `SET_MASTER_VOLUME_MODE` | W | None. A preset load never changes the master volume. `ROUTE.STARTUP_VOLUME` (`0x0551`) sets the volume at power on |
+| 0xD5 | `GET_MASTER_VOLUME_MODE` | R | None. Assume the old mode 0 (independent) |
+| 0xD6 | `SAVE_MASTER_VOLUME` | W-as-R | None needed. The device remembers the volume. For a fixed level at power on write `ROUTE.STARTUP_VOLUME` (`0x0551`): u8 1, then f32 dB |
+| 0xD7 | `GET_SAVED_MASTER_VOLUME` | R | Read `ROUTE.STARTUP_VOLUME` (`0x0551`). Bytes 1 to 4 are the fixed level, f32 dB, used when byte 0 is 1 |
 | 0xE9 | `SET_SPDIF_INPUT_ENABLE` | W-as-R | None per input. Set `INPUT.SPDIF_RX_COUNT` (`0x0326`) to cover the input and `INPUT.SPDIF_RX_ENABLE` (`0x0327`) to 1 |
 
 <!-- VC:END RETIRED -->
@@ -1366,7 +1377,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `SYS.BUILD_INFO` | 0x01 | 0x22 | none | 64 |  |  |
 | `SYS.CORE1_MODE` | 0x01 | 0x23 | none | 1 |  |  |
 | `SYS.DEVICE_NAME` | 0x01 | 0x24 | none | 32 |  |  |
-| `SYS.LED` | 0x01 | 0x25 | none | 4 |  |  |
+| `SYS.LED` | 0x01 | 0x25 | none | 1 |  |  |
 | `SYS.SYSTEM_STATUS` | 0x01 | 0x40 | none | 16 |  |  |
 | `SYS.USB_AUDIO_STATUS` | 0x01 | 0x41 | none | 16 |  |  |
 | `SYS.BUFFER_STATS` | 0x01 | 0x42 | none | 44 |  |  |
@@ -1376,9 +1387,11 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `SYS.PIN_CLAIMS` | 0x01 | 0x51 | none | var |  | 8 + 4 x claims (`SYS.PIN_STATE` byte 5). At most 212 on RP2040, 248 on RP2350 |
 | `STORE.PRESET_NAME` | 0x02 | 0x13 | preset slot | 32 |  |  |
 | `STORE.PRESET_ACTIVE` | 0x02 | 0x14 | none | 1 |  |  |
-| `STORE.DIRECTORY` | 0x02 | 0x15 | none | 7 |  |  |
+| `STORE.DIRECTORY` | 0x02 | 0x15 | none | 5 |  |  |
 | `STORE.STARTUP` | 0x02 | 0x16 | none | 2 |  |  |
-| `STORE.OUTPUT_CONFIG_MODE` | 0x02 | 0x20 | none | 1 |  |  |
+| `STORE.SAVE_POLICY` | 0x02 | 0x20 | none | 2 |  |  |
+| `STORE.SAVE_STATE` | 0x02 | 0x21 | none | 16 |  |  |
+| `STORE.TEMPORARY` | 0x02 | 0x24 | none | 4 |  |  |
 | `STORE.ALL_PARAMS` | 0x02 | 0x40 | none | 6224 |  | Bulk buffer, `min(wLength, 6224)` |
 | `STORE.ALL_PARAMS_CHUNK` | 0x02 | 0x41 | byte offset | var | USB only | min(wLength, 6224 - offset). wLength 0 is `VC_ERR_LENGTH` |
 | `INPUT.SOURCE` | 0x03 | 0x10 | none | 1 |  |  |
@@ -1431,8 +1444,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `ROUTE.CHANNEL_NAME` | 0x05 | 0x31 | channel | 32 |  |  |
 | `ROUTE.PREAMP` | 0x05 | 0x40 | input channel | 4 |  |  |
 | `ROUTE.MASTER_VOLUME` | 0x05 | 0x50 | none | 4 |  |  |
-| `ROUTE.MASTER_VOLUME_MODE` | 0x05 | 0x51 | none | 1 |  |  |
-| `ROUTE.MASTER_VOLUME_SAVED` | 0x05 | 0x53 | none | 4 |  |  |
+| `ROUTE.STARTUP_VOLUME` | 0x05 | 0x51 | none | 5 |  |  |
 | `ROUTE.USER_VOLUME` | 0x05 | 0x60 | none | 4 |  |  |
 | `ROUTE.USER_MUTE` | 0x05 | 0x61 | none | 1 |  |  |
 | `FILTER.BAND` | 0x06 | 0x10 | `(channel << 8) \| band` | 16 |  |  |
@@ -1674,10 +1686,10 @@ For each page, "identical" means the 1.1.7 reply has the same length, layout and
 | Page | Identical to 1.1.6 | Changed | New |
 |---|---|---|---|
 | `SYS` | `PLATFORM` (7), `SERIAL` (16), `BUILD_INFO` (64), `CORE1_MODE` (1), `DEVICE_NAME` (32), `BUFFER_STATS` (44) | None | `PROTOCOL_INFO` (4.2), `PAGE_LIST`, `PAGE_COMMANDS`, `COMMAND_INFO` (4.7), `LAST_RESULT` (5.2), `SYSTEM_STATUS`, `USB_AUDIO_STATUS`, `PIPELINE_STATS`, `SPDIF_TX_STATS` (6.3, replacing `GET_STATUS`) |
-| `STORE` | `PRESET_NAME` (32), `PRESET_ACTIVE` (1), `DIRECTORY` (7), `OUTPUT_CONFIG_MODE` (1) | `STARTUP`, 2 bytes where `PRESET_GET_STARTUP` was 3 (6.5). `ALL_PARAMS` and `ALL_PARAMS_CHUNK`, 6224 bytes where 1.1.6 had 6136 (9.1) | None |
+| `STORE` | `PRESET_NAME` (32), `PRESET_ACTIVE` (1) | `DIRECTORY`, 5 bytes where 1.1.6 had 7 (6.5). `STARTUP`, 2 bytes where `PRESET_GET_STARTUP` was 3 (6.5). `ALL_PARAMS` and `ALL_PARAMS_CHUNK`, 6224 bytes where 1.1.6 had 6136 (9.1) | `SAVE_STATE` (16), `SAVE_POLICY` (2), `TEMPORARY` (4) (`Documentation/commands.md` 7.4) |
 | `INPUT` | `SOURCE` (1), `SOURCE_NAME` (32), `SPDIF_RX_STATUS` (16), `SPDIF_RX_CH_STATUS` (24), `SPDIF_RX_PIN` (1), `SPDIF_RX_CONFIG` (6), `I2S_RX_PIN` (1), `I2S_RX_CHANNELS` (1), `ADAT_RX_ENABLE` (1), `ADAT_RX_PIN` (1), `ADAT_RX_CLOCK_MODE` (1), `ADAT_RX_STATUS` (20), `LG_SOUND_SYNC_ENABLE` (1), `LG_SOUND_SYNC_STATUS` (16) | `I2S_RX_RATE`, 4 bytes where `GET_INPUT_RATE` was 8 (6.5) | `STATUS` (6.3), `SPDIF_RX_ENABLE` GET (7.3) |
 | `OUTPUT` | `TYPE` (1), `PIN` (1), `LATENCY_STATUS` (12), `LATENCY_OPTIONS` (8 per option, 56 today), `ADAT_TX_ENABLE` (1), `ADAT_TX_PIN` (1), `ADAT_TX_STATUS` (8), `DAC_MUTE_CONFIG` (16). `TYPE` can also read 2 (PWM) and `LATENCY_OPTIONS` sets flag `0x02` (`NOT_PWM`) on options 1, 2 and 3 | None | `LATENCY` GET (7.3), `PIN_R`, `PWM_PIN_AVAIL`, `PWM_LEVEL` (`Documentation/commands.md` 9.1) |
-| `ROUTE` | `OUTPUT_ENABLE` (1), `OUTPUT_GAIN` (4), `OUTPUT_MUTE` (1), `OUTPUT_DELAY` (4), `OUTPUT_ENABLE_CONFLICT` (1), `CHANNEL_DELAY` (4), `CHANNEL_NAME` (32), `PREAMP` (4), `MASTER_VOLUME` (4), `MASTER_VOLUME_MODE` (1), `MASTER_VOLUME_SAVED` (4), `USER_VOLUME` (4), `USER_MUTE` (1) | `MATRIX_ROUTE`, same length, new layout (6.5) | None |
+| `ROUTE` | `OUTPUT_ENABLE` (1), `OUTPUT_GAIN` (4), `OUTPUT_MUTE` (1), `OUTPUT_DELAY` (4), `OUTPUT_ENABLE_CONFLICT` (1), `CHANNEL_DELAY` (4), `CHANNEL_NAME` (32), `PREAMP` (4), `MASTER_VOLUME` (4), `USER_VOLUME` (4), `USER_MUTE` (1) | `MATRIX_ROUTE`, same length, new layout (6.5) | `STARTUP_VOLUME` (5) |
 | `FILTER` | `BAND_BYPASS` (1), `EQ_BYPASS` (1) | `BAND`, 16 bytes replacing the 4-byte `GET_EQ_PARAM` reads (6.5) | None |
 | `DYN` | Every reply. The four limiter parameters (4 each) are the 1.1.6 `LIMITER` index 0 to 3 replies, `LIMITER_METERS` and `LIMITER_STATUS` the index `0x80` and `0x81` replies | None | None |
 | `FX` | Every reply, including the tube and upmixer parameters (4 each, float32 as before) | None | None |
@@ -1835,13 +1847,14 @@ Every request with a zero `wIndex` high byte is refused. USB STALLs at SETUP, UA
 | `0x94` | `STORE.PRESET_NAME` SET | A bad slot is `VC_ERR_ADDRESS` (it was dropped later, silently). 0 or more than 32 bytes is `VC_ERR_LENGTH`. The device still stores 31 bytes plus a NUL. Naming an empty slot is allowed |
 | `0x96` | `STORE.STARTUP` SET | Exactly 2 bytes. A mode above 1 or a slot above 9 is `VC_ERR_VALUE` (it was refused later, silently) |
 | `0x97` | `STORE.STARTUP` GET | 2 bytes, `{mode, slot}`. The old third byte, the last active slot, is `STORE.DIRECTORY` byte 4 |
-| `0x98` | `STORE.OUTPUT_CONFIG_MODE` SET | Exactly 1 byte. A value above 1 stores 0 |
-| `0x52`, `0x53` | `STORE.OUTPUT_CONFIG_SAVE`, `STORE.FACTORY_RESET` | Zero-length SETs, no status byte |
+| `0x98`, `0x99` | None | Retired. The wiring, the limiter and the decode settings always belong to the device |
+| `0x52` | None | Retired. Device settings save themselves |
+| `0x53` | `STORE.RESET_SOUND` | Zero-length SET, no status byte |
 | `0x51` | None | Retired. Read `STORE.PRESET_ACTIVE`, then `STORE.PRESET_SAVE` to that slot |
 | `0xA1` | `STORE.ALL_PARAMS` SET | Any length other than 6224 STALLs at SETUP with `VC_ERR_LENGTH` (1.1.6 ACKed and ignored 64 bytes or fewer). A header the apply would refuse STALLs the status stage with `VC_ERR_VALUE` (1.1.6 ACKed and dropped it) |
 | `0xA2`, `0xA3` | `STORE.ALL_PARAMS_CHUNK` | Same semantics, USB only, chunk size 1 to the rest of the blob. Refusals now carry a reason (section 9.3) |
 
-`STORE.FACTORY_RESET` behaves exactly as `FACTORY_RESET` did, and its flags now state it (`DEFERRED`, `RESTART`, no `FLASH`). It resets the live state to factory defaults under a muted, synchronized output restart and switches the input to USB. It writes no flash. It keeps every stored preset, slot name and device-wide setting, keeps the active slot selected and keeps the master volume. In IO config mode 1 the IO configuration returns to firmware defaults, and in mode 0 the stored device-wide IO configuration is applied again. The host receives one `BULK_INVALIDATED` notification with source 4. To make the reset state permanent, save it to a preset afterwards.
+`STORE.RESET_SOUND` resets less than `FACTORY_RESET` did. It puts the live sound back to its defaults under a muted, synchronized output restart. It keeps every stored preset, the active slot, the selected input, the volumes, the wiring and every other device setting. It writes no flash. The host receives one `BULK_INVALIDATED` notification with source 4. To make the reset state permanent, save it to a preset afterwards.
 
 ### 8.5 INPUT
 
@@ -1903,7 +1916,7 @@ Both SETs are USB only, as in 1.1.6. Over UART or I2C they answer `VC_ERR_BLOCKE
 | `0x7B` | `ROUTE.OUTPUT_ENABLE_CONFLICT` | An output past the end is `VC_ERR_ADDRESS` (it was a zero byte) |
 | `0x9B` | `ROUTE.CHANNEL_NAME` SET | 1 to 32 bytes. 1.1.6 accepted up to 64. Both keep at most 31 |
 | `0x44`, `0x45` | None | Retired. Use `ROUTE.PREAMP` per input channel (6.7) |
-| `0xD6` | `ROUTE.MASTER_VOLUME_SAVE` | Zero-length SET, no status byte |
+| `0xD4` to `0xD7` | `ROUTE.STARTUP_VOLUME` | The storage mode and the save are retired. The level saves itself and no preset changes it. The new command, u8 mode and f32 dB, chooses between the last used level (0) and a fixed one (1) at power on |
 
 On an output channel, `ROUTE.CHANNEL_DELAY` and `ROUTE.OUTPUT_DELAY` set the same delay and each reads back what the other wrote. In 1.1.6, `SET_DELAY` did not change what `GET_OUTPUT_DELAY` returned.
 
@@ -1951,18 +1964,18 @@ On an output channel, `ROUTE.CHANNEL_DELAY` and `ROUTE.OUTPUT_DELAY` set the sam
 
 ### 8.14 CS
 
-The preview, Save and Revert model of Control Surfaces is unchanged. Preview SETs still only stage a record, and the apply result still arrives in `CS.STATUS`.
+Save and Revert are gone from Control Surfaces. A SET still only stages a record, and the apply result still arrives in `CS.STATUS`, but every change then saves itself. A host that wants to try edits first sends `STORE.SAVE_HOLD`.
 
 | Old | New | Difference |
 |---|---|---|
 | `0x84`, `0x8B`, `0x8D`, `0x22`, `0x24`, `0x27`, `0x29` | `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE` SET | A bad index is `VC_ERR_ADDRESS` and a wrong length is `VC_ERR_LENGTH`. Neither touches the status packet any more. 1.1.6 ACKed them and posted INVALID_SLOT or INVALID_VALUE. A SET while one of the same kind is still pending is `VC_ERR_BUSY` and still posts BUSY (`0x1B`) |
 | `0x8B` | `CS.SLOT_NAME` SET | 1 to 32 bytes. 1.1.6 accepted up to 64. A single NUL still clears the name |
-| `0x04`, `0x06` | `CS.AUX_STATE`, `CS.AUX_LEVEL` SET | A slot that is not an aux output is `VC_ERR_STATE` and posts INVALID_AUX. A bad slot is `VC_ERR_ADDRESS`. During a revert it is `VC_ERR_BUSY` (it was ignored) |
+| `0x04`, `0x06` | `CS.AUX_STATE`, `CS.AUX_LEVEL` SET | A slot that is not an aux output is `VC_ERR_STATE` and posts INVALID_AUX. A bad slot is `VC_ERR_ADDRESS`. While a discarded save hold reloads the bindings it is `VC_ERR_BUSY` |
 | `0x05`, `0x07` | `CS.AUX_STATE`, `CS.AUX_LEVEL` GET | A slot that is not an active aux output is `VC_ERR_STATE` (it was a STALL) |
 | `0x05` `wValue` `0xFFFF` | `CS.AUX_ALL` | Its own command |
-| `0x9D`, `0x9E` | `CS.SAVE`, `CS.REVERT` | Zero-length SETs. They were IN transfers answering `0x01`. Busy is `VC_ERR_BUSY`, with the same BUSY status in `CS.STATUS` |
-| `0x8F` | `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.IR_LEARN_STATUS` | Old `wValue` 1, 0 and 2. Arm with no receiver is `VC_ERR_STATE` and posts NO_IR. During a revert it is `VC_ERR_BUSY` |
-| `0x25` | `CS.MACRO_FIRE`, `CS.MACRO_CANCEL` | Old `wValue` `0xFFFF` is `CS.MACRO_CANCEL`. A bad macro is `VC_ERR_ADDRESS`. During a revert fire is `VC_ERR_BUSY` |
+| `0x9D`, `0x9E` | None | Retired. Edits save themselves, and `STORE.SAVE_HOLD` 2 puts the stored settings back |
+| `0x8F` | `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.IR_LEARN_STATUS` | Old `wValue` 1, 0 and 2. Arm with no receiver is `VC_ERR_STATE` and posts NO_IR. While a discarded save hold reloads the bindings it is `VC_ERR_BUSY` |
+| `0x25` | `CS.MACRO_FIRE`, `CS.MACRO_CANCEL` | Old `wValue` `0xFFFF` is `CS.MACRO_CANCEL`. A bad macro is `VC_ERR_ADDRESS`. While a discarded save hold reloads the bindings, fire is `VC_ERR_BUSY` |
 | `0x22`, `0x24` | `CS.MACRO_HEADER`, `CS.MACRO_STEP` GET | New. Each returns exactly what its SET accepts |
 | `0x28` | `CS.DISPLAY_CONFIG` GET, `CS.DISPLAY_CAPS` | The old 16-byte reply is split into 4 limit bytes in `CS.DISPLAY_CAPS` and 12 configuration bytes in `CS.DISPLAY_CONFIG` |
 | `0x86` | `CS.CAPS`, `CS.NOUN_DESC` | Old `wValue` `0xFFFF` is `CS.CAPS`. A noun number is `CS.NOUN_DESC` |
@@ -2012,7 +2025,7 @@ A bulk SET must match the device's version and length exactly, so a host must re
 | SETUP | Another transport holds the bulk buffer, or an earlier bulk apply is pending | `VC_ERR_BUSY`. UART and I2C answer status `0x04` |
 | After the data | `format_version` is not 40, `payload_length` is not 6224, or `platform_id` or a channel count differs from the device | `VC_ERR_VALUE`, nothing applied |
 
-The main loop then applies the blob under a muted, synchronized restart of every output and sends one `BULK_INVALIDATED` notification with source 2. As in 1.1.6, the bulk SET writes no flash, does not validate floats, and applies the physical IO configuration and the limiter only when `STORE.OUTPUT_CONFIG_MODE` is 1. There is no version tolerance. Send the version the device reports in the header of its own GET. Confirm the apply by reading `STORE.ALL_PARAMS` again after the busy window.
+The main loop then applies the blob under a muted, synchronized restart of every output and sends one `BULK_INVALIDATED` notification with source 2. As in 1.1.6, the bulk SET writes no preset and does not validate floats. It applies the device sections, which are the wiring, the inputs, the volumes, the limiter, the DAC hardware mute, LG Sound Sync and AC-3, only when bit 0 of the header `flags` is set. Those then save themselves. Without the bit only the sound changes. There is no version tolerance. Send the version the device reports in the header of its own GET. Confirm the apply by reading `STORE.ALL_PARAMS` again after the busy window.
 
 A bridge or transport that recognised the bulk SET by `bRequest` `0xA1` must now recognise page `0x02`, command `0x40` instead, and its buffer must hold all 6224 bytes. Keyed on `0xA1`, it never recognises the 1.1.7 bulk SET and handles a 6224-byte payload as an ordinary request.
 
@@ -2043,12 +2056,12 @@ Over UART and I2C, `STORE.ALL_PARAMS` streams through the same bulk buffer under
 
 ## 10. Notifications
 
-Notifications did not change.
+The 1.1.6 notifications did not change. One event is new, `SAVE_STATE` (`0x18`), which reports that device settings wait to be saved or were saved.
 
 - They arrive on bulk IN endpoint `0x83` of interface 2, in packets of up to 64 bytes. With nothing queued, a 1-byte idle packet `00` goes out after 100 ms of quiet.
 - Every packet except the idle packet and the legacy master volume packet starts `[0x02, event, flags, seq]`. The events, their numbers and their layouts are the same as in 1.1.6 (`Documentation/commands.md` section 21).
 - `PARAM_CHANGED` names the changed field by its byte offset in `WireBulkParams`. Those offsets follow the version 40 layout (9.1), so a host that dispatches on the offset must take them from its regenerated struct. Notifications never name a command. A SET through a 1.1.7 command produces the same notifications as the 1.1.6 opcode it replaces.
-- The source byte still says where a change came from. It is 1 for a USB vendor SET, 2 for a bulk SET, 3 for a preset load, 4 for a factory reset, 5 for Control Surfaces, 6 for the firmware itself, 7 for the host's UAC1 volume or mute, 8 for the UART transport and 9 for the I2C transport.
+- The source byte still says where a change came from. It is 1 for a USB vendor SET, 2 for a bulk SET, 3 for a preset load, 4 for a sound reset, 5 for Control Surfaces, 6 for the firmware itself, 7 for the host's UAC1 volume or mute, 8 for the UART transport, 9 for the I2C transport, 10 for the UDP transport, 11 for Bluetooth LE and 12 for an automation.
 - On `BULK_INVALIDATED` or `PRESET_LOADED`, or on a gap in `seq`, re-read `STORE.ALL_PARAMS`, as before.
 - The same v2 packets are delivered over UART as type `0x40` frames when `XPORT.UART_CONFIG` enables them (11.5). The legacy master volume packet is USB only, and I2C has no notification channel.
 
@@ -2541,7 +2554,7 @@ Reads (GET frames today and in 1.1.7).
 | `GET_PSYBASS_DRIVE` | 0x37 | GET | 0 | 4 | same | `FX.PSYBASS_DRIVE` | 0x08 | 0x43 | GET | 0 | none | 4 | 4 | f32 dB, identical to 1.1.6 |
 | `GET_PSYBASS_CHARACTER` | 0x39 | GET | 0 | 4 | same | `FX.PSYBASS_CHARACTER` | 0x08 | 0x44 | GET | 0 | none | 4 | 4 | f32 percent, identical to 1.1.6 |
 | `GET_PSYBASS_ORIGINAL` | 0x3B | GET | 0 | 4 | same | `FX.PSYBASS_ORIGINAL` | 0x08 | 0x45 | GET | 0 | none | 4 | 4 | f32 dB, identical to 1.1.6 |
-| `PRESET_GET_DIR` | 0x95 | GET | 0 | 7 | same | `STORE.DIRECTORY` | 0x02 | 0x15 | GET | 0 | none | 7 | 7 | Identical to 1.1.6 (layout F) |
+| `PRESET_GET_DIR` | 0x95 | GET | 0 | 7 | changed | `STORE.DIRECTORY` | 0x02 | 0x15 | GET | 0 | none | 5 | 5 | Bytes 0 to 4 as in 1.1.6, bytes 5 and 6 are gone (layout F) |
 | `PRESET_GET_NAME` | 0x93 | GET | slot 0-9 | 32 | same | `STORE.PRESET_NAME` | 0x02 | 0x13 | GET | slot 0-9 | none | 32 | 32 | 32 bytes NUL padded, identical to 1.1.6 |
 | `GET_STATUS` sel 15 | 0x50 | GET | 15 | 4 | changed | `SYS.SYSTEM_STATUS` | 0x01 | 0x40 | GET | 0 | none | 16 | 16 | Changed. Sample rate is u32 at offset 4 (layout C) |
 | `GET_SPDIF_RX_STATUS` | 0xE2 | GET | 0 | 16 | same | `INPUT.SPDIF_RX_STATUS` | 0x03 | 0x20 | GET | 0 | none | 16 | 16 | Identical to 1.1.6 (layout F) |
@@ -2550,8 +2563,8 @@ Reads (GET frames today and in 1.1.7).
 | `GET_STATUS` sel 9 | 0x50 | GET | 9 | 48 | changed | `MEAS.LEVELS` | 0x09 | 0x10 | GET | 0 | none | 48 | 21 or 41 | Identical to 1.1.6 selector 9 (layout E) |
 | `GET_STATUS` sel 10 | 0x50 | GET | 10 | 4 | changed | `SYS.USB_AUDIO_STATUS` | 0x01 | 0x41 | GET | 0 | none | 16 | 16 | Changed. Packet count is u32 at offset 0 (layout D) |
 | `GET_STATUS` sel 11 | 0x50 | GET | 11 | 4 | changed | `SYS.USB_AUDIO_STATUS` | 0x01 | 0x41 | GET | 0 | none | 16 | 16 | Changed. Alt setting is u8 at offset 12 (layout D) |
-| `GET_SAVED_MASTER_VOLUME` | 0xD7 | GET | 0 | 4 | same | `ROUTE.MASTER_VOLUME_SAVED` | 0x05 | 0x53 | GET | 0 | none | 4 | 4 | f32 dB, identical to 1.1.6 |
-| `GET_MASTER_VOLUME_MODE` | 0xD5 | GET | 0 | 1 | same | `ROUTE.MASTER_VOLUME_MODE` | 0x05 | 0x51 | GET | 0 | none | 1 | 1 | u8 0 or 1, identical to 1.1.6 |
+| `GET_SAVED_MASTER_VOLUME` | 0xD7 | GET | 0 | 4 | changed | `ROUTE.STARTUP_VOLUME` | 0x05 | 0x51 | GET | 0 | none | 5 | 5 | u8 mode, then the fixed level as f32 dB at offset 1 |
+| `GET_MASTER_VOLUME_MODE` | 0xD5 | GET | 0 | 1 | retired | none | - | - | - | - | - | - | - | Do not send it. A preset never changes the master volume |
 | `GET_I2S_CLOCK_MODE` | 0x89 | GET | 0 | 1 | same | `CLOCK.I2S_CLOCK_MODE` | 0x0C | 0x12 | GET | 0 | none | 1 | 1 | u8 0 or 1, identical to 1.1.6 |
 | `GET_INPUT_RATE` (current rate) | 0xEE | GET | 0 | 8 | split | `SYS.SYSTEM_STATUS` | 0x01 | 0x40 | GET | 0 | none | 16 | 16 | Split. Old bytes 0 to 3 (current rate) are u32 at offset 4 (layout C) |
 | `GET_INPUT_RATE` (selected rate) | 0xEE | GET | 0 | 8 | split | `INPUT.I2S_RX_RATE` | 0x03 | 0x32 | GET | 0 | none | 4 | 4 | Split. Old bytes 4 to 7 (selected rate) are this u32 Hz |
@@ -2564,7 +2577,7 @@ Former write-as-reads (GET frames today, zero-length SET frames in 1.1.7).
 | `CLEAR_CLIPS` | 0x83 | GET | 0 | 4 | W-as-R | `MEAS.CLIP_CLEAR` | 0x09 | 0x12 | SET | 0 | 0, none | 0 | 0 | SET response, length 0. The 1.1.6 4-byte flags reply is gone |
 | `PRESET_SAVE` | 0x90 | GET | slot 0-9 | 1 | W-as-R | `STORE.PRESET_SAVE` | 0x02 | 0x10 | SET | slot 0-9 | 0, none | 0 | 0 | SET response, length 0. The 1.1.6 status byte is gone |
 | `PRESET_LOAD` | 0x91 | GET | slot 0-9 | 1 | W-as-R | `STORE.PRESET_LOAD` | 0x02 | 0x11 | SET | slot 0-9 | 0, none | 0 | 0 | SET response, length 0. The 1.1.6 status byte is gone |
-| `SAVE_MASTER_VOLUME` | 0xD6 | GET | 0 | 1 | W-as-R | `ROUTE.MASTER_VOLUME_SAVE` | 0x05 | 0x52 | SET | 0 | 0, none | 0 | 0 | SET response, length 0. The 1.1.6 status byte is gone |
+| `SAVE_MASTER_VOLUME` | 0xD6 | GET | 0 | 1 | changed | `ROUTE.STARTUP_VOLUME` | 0x05 | 0x51 | SET | 0 | 5, u8 1 then f32 dB | 5 | 0 | Sets the level at every power on. The live level also saves itself |
 
 Writes (SET frames today and in 1.1.7). Every payload is byte for byte the 1.1.6 payload, sent with `wValue` 0.
 
@@ -2572,7 +2585,7 @@ Writes (SET frames today and in 1.1.7). Every payload is byte for byte the 1.1.6
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `SET_USER_VOLUME` | 0xDA | SET | 0 | 4 | same | `ROUTE.USER_VOLUME` | 0x05 | 0x60 | SET | 0 | 4, f32 dB | 4 | 0 | SET response, length 0 |
 | `SET_MASTER_VOLUME` | 0xD2 | SET | 0 | 4 | same | `ROUTE.MASTER_VOLUME` | 0x05 | 0x50 | SET | 0 | 4, f32 dB | 4 | 0 | SET response, length 0 |
-| `SET_MASTER_VOLUME_MODE` | 0xD4 | SET | 0 | 1 | same | `ROUTE.MASTER_VOLUME_MODE` | 0x05 | 0x51 | SET | 0 | 1, u8 mode | 1 | 0 | SET response, length 0 |
+| `SET_MASTER_VOLUME_MODE` | 0xD4 | SET | 0 | 1 | retired | none | - | - | - | - | - | - | - | Do not send it |
 | `SET_USER_MUTE` | 0xDC | SET | 0 | 1 | same | `ROUTE.USER_MUTE` | 0x05 | 0x61 | SET | 0 | 1, u8 0 or 1 | 1 | 0 | SET response, length 0 |
 | `SET_INPUT_SOURCE` | 0xE0 | SET | 0 | 1 | same | `INPUT.SOURCE` | 0x03 | 0x10 | SET | 0 | 1, u8 source | 1 | 0 | SET response, length 0 |
 | `SET_INPUT_RATE` | 0xED | SET | 0 | 4 | same | `INPUT.I2S_RX_RATE` | 0x03 | 0x32 | SET | 0 | 4, u32 Hz | 4 | 0 | SET response, length 0 |
@@ -2629,7 +2642,7 @@ Writes (SET frames today and in 1.1.7). Every payload is byte for byte the 1.1.6
 | `GET_PSYBASS_DRIVE` | `A5 02 37 00 00 02 00 04 00 FD DF` | `A5 02 43 00 00 00 08 04 00 93 DE` |
 | `GET_PSYBASS_CHARACTER` | `A5 02 39 00 00 02 00 04 00 75 ED` | `A5 02 44 00 00 00 08 04 00 D7 C7` |
 | `GET_PSYBASS_ORIGINAL` | `A5 02 3B 00 00 02 00 04 00 96 8D` | `A5 02 45 00 00 00 08 04 00 B6 7F` |
-| `PRESET_GET_DIR` | `A5 02 95 00 00 02 00 07 00 42 2F` | `A5 02 15 00 00 00 02 07 00 B3 07` |
+| `PRESET_GET_DIR` | `A5 02 95 00 00 02 00 07 00 42 2F` | `A5 02 15 00 00 00 02 05 00 D1 61` |
 | `PRESET_GET_NAME` | `A5 02 93 00 00 02 00 20 00 16 11` | `A5 02 13 00 00 00 02 20 00 E7 39` |
 | `GET_STATUS` sel 15 | `A5 02 50 0F 00 02 00 04 00 A0 B0` | `A5 02 40 00 00 00 01 10 00 37 57` |
 | `GET_SPDIF_RX_STATUS` | `A5 02 E2 00 00 02 00 10 00 83 28` | `A5 02 20 00 00 00 03 10 00 4D 8A` |
@@ -2638,8 +2651,8 @@ Writes (SET frames today and in 1.1.7). Every payload is byte for byte the 1.1.6
 | `GET_STATUS` sel 9 | `A5 02 50 09 00 02 00 30 00 10 F4` | `A5 02 10 00 00 00 09 30 00 E7 12` |
 | `GET_STATUS` sel 10 | `A5 02 50 0A 00 02 00 04 00 A1 F3` | `A5 02 41 00 00 00 01 10 00 56 EF` |
 | `GET_STATUS` sel 11 | `A5 02 50 0B 00 02 00 04 00 01 B6` | `A5 02 41 00 00 00 01 10 00 56 EF` |
-| `GET_SAVED_MASTER_VOLUME` | `A5 02 D7 00 00 02 00 04 00 1E C7` | `A5 02 53 00 00 00 05 04 00 B9 AB` |
-| `GET_MASTER_VOLUME_MODE` | `A5 02 D5 00 00 02 00 01 00 08 58` | `A5 02 51 00 00 00 05 01 00 AF 34` |
+| `GET_SAVED_MASTER_VOLUME` | `A5 02 D7 00 00 02 00 04 00 1E C7` | `A5 02 51 00 00 00 05 05 00 6B F8` |
+| `GET_MASTER_VOLUME_MODE` | `A5 02 D5 00 00 02 00 01 00 08 58` | none |
 | `GET_I2S_CLOCK_MODE` | `A5 02 89 00 00 02 00 01 00 F4 E0` | `A5 02 12 00 00 00 0C 01 00 50 AF` |
 | `GET_INPUT_RATE` (current rate) | `A5 02 EE 00 00 02 00 08 00 32 F0` | `A5 02 40 00 00 00 01 10 00 37 57` |
 | `GET_INPUT_RATE` (selected rate) | `A5 02 EE 00 00 02 00 08 00 32 F0` | `A5 02 32 00 00 00 03 04 00 62 12` |
@@ -2647,10 +2660,10 @@ Writes (SET frames today and in 1.1.7). Every payload is byte for byte the 1.1.6
 | `CLEAR_CLIPS` | `A5 02 83 00 00 02 00 04 00 4F EC` | `A5 01 12 00 00 00 09 00 00 E4 BF` |
 | `PRESET_SAVE` | `A5 02 90 00 00 02 00 01 00 43 FC` | `A5 01 10 00 00 00 02 00 00 F6 2F` |
 | `PRESET_LOAD` | `A5 02 91 00 00 02 00 01 00 22 44` | `A5 01 11 00 00 00 02 00 00 97 97` |
-| `SAVE_MASTER_VOLUME` | `A5 02 D6 00 00 02 00 01 00 8A 80` | `A5 01 52 00 00 00 05 00 00 69 17` |
+| `SAVE_MASTER_VOLUME` (fixed -20.0 dB) | `A5 02 D6 00 00 02 00 01 00 8A 80` | `A5 01 51 00 00 00 05 05 00 01 00 00 A0 C1 51 CB` |
 | `SET_USER_VOLUME` | `A5 01 DA 00 00 02 00 04 00 00 00 A0 C1 E7 40` | `A5 01 60 00 00 00 05 04 00 00 00 A0 C1 36 C2` |
 | `SET_MASTER_VOLUME` | `A5 01 D2 00 00 02 00 04 00 00 00 A0 C1 69 E2` | `A5 01 50 00 00 00 05 04 00 00 00 A0 C1 71 3D` |
-| `SET_MASTER_VOLUME_MODE` | `A5 01 D4 00 00 02 00 01 00 00 6A B9` | `A5 01 51 00 00 00 05 01 00 00 93 F4` |
+| `SET_MASTER_VOLUME_MODE` | `A5 01 D4 00 00 02 00 01 00 00 6A B9` | none |
 | `SET_USER_MUTE` | `A5 01 DC 00 00 02 00 01 00 01 91 B7` | `A5 01 61 00 00 00 05 01 00 01 6E A2` |
 | `SET_INPUT_SOURCE` | `A5 01 E0 00 00 02 00 01 00 02 99 D0` | `A5 01 10 00 00 00 03 01 00 02 4B 42` |
 | `SET_INPUT_RATE` | `A5 01 ED 00 00 02 00 04 00 80 BB 00 00 38 91` | `A5 01 32 00 00 00 03 04 00 80 BB 00 00 6D D5` |
@@ -2723,12 +2736,10 @@ Layout F. These replies are identical to 1.1.6. They are written out because the
 | `INPUT.SPDIF_RX_CONFIG` (6 bytes) | 0 | u8 | Number of S/PDIF inputs | 4 on both platforms |
 | | 1 | u8 | Enable mask over all inputs, bit i = input i | Bit 0 always set, at most `0x0F` |
 | | 2 to 5 | u8[4] | Stored GPIO of inputs 0 to 3 | 0 to 29 on RP2040, 0 to 47 on RP2350. A disabled optional input may read `0xFF`, which the panel already allows |
-| `STORE.DIRECTORY` (7 bytes) | 0 | u16 | Occupied slots, bit n = slot n | At most `0x03FF` |
+| `STORE.DIRECTORY` (5 bytes) | 0 | u16 | Occupied slots, bit n = slot n | At most `0x03FF` |
 | | 2 | u8 | Startup mode | 0 or 1 |
 | | 3 | u8 | Default slot | 0 to 9 |
 | | 4 | u8 | Last active slot | 0 to 9 |
-| | 5 | u8 | IO config mode | 0 or 1 |
-| | 6 | u8 | Master volume mode | 0 or 1 |
 | `INPUT.SPDIF_RX_STATUS` (16 bytes) | 0 | u8 | State: 0 inactive, 1 acquiring, 2 locked, 3 relocking | 0 to 3 |
 | | 1 | u8 | Active source ID | The source the panel read |
 | | 2 | u8 | Locks since activation | |
@@ -2763,7 +2774,7 @@ Layout F. These replies are identical to 1.1.6. They are written out because the
 | `syncCurrentState` | The loudness, crossfeed and leveller floats | Length 4 and finite | Unchanged |
 | `syncPsybassCandidate`, capability probe | `FX.PSYBASS_ENABLE` | Status `0x02` means "not supported" and the sync continues. Otherwise length 1, at most 1 | 1.1.7 never sends `0x02`. Key "not supported" on status `0x10`, or on the `SYS.PAGE_COMMANDS` bit of page `0x08` command `0x40`. The command exists on both platforms in 1.1.7, so the probe succeeds today |
 | `syncPsybassCandidate` and the psybass setters | `FX.PSYBASS_CUTOFF` to `FX.PSYBASS_ORIGINAL` | Length 4, ranges 30 to 300, -24 to 12, 0 to 18, 0 to 100 and -60 to 0 | Unchanged. The device clamps to the same ranges |
-| `syncPresetDirectoryCandidate` | `STORE.DIRECTORY`, `wLength` 7 | Length 7, occupancy at most `0x03FF`, byte 6 at most 1 | Unchanged |
+| `syncPresetDirectoryCandidate` | `STORE.DIRECTORY`, `wLength` 5 | Length 7, occupancy at most `0x03FF`, byte 6 at most 1 | Length 5, occupancy at most `0x03FF`. Remove the byte 6 test |
 | `syncPresetNameCandidate` | `STORE.PRESET_NAME`, `wValue` slot | Length 32 | Unchanged |
 | `syncCurrentState`, sample rate | `SYS.SYSTEM_STATUS`, `wValue` 0, `wLength` 16 | `GET_STATUS` selector 15, length 4, u32 at offset 0 | Length exactly 16, rate is the u32 at **offset 4** |
 | `syncCurrentState`, S/PDIF source | `INPUT.SPDIF_RX_STATUS`, `wLength` 16 | Length 16, byte 0 at most 3, byte 1 equal to the source, rate at offset 4 | Unchanged |
@@ -2772,9 +2783,9 @@ Layout F. These replies are identical to 1.1.6. They are written out because the
 | `pollMeters` | `MEAS.LEVELS`, `wValue` 0, `wLength` 48 | Length picks the layout, clip mask must fit | Unchanged. Exact lengths are 21 and 41 |
 | `pollMeters` and `enterVisualizer`, clip clear | `MEAS.CLIP_CLEAR`, zero-length SET | Reply ignored | SET response, status `0x00`, length 0. Send it with `dspiSet` and no payload. The flags are already in `MEAS.LEVELS` |
 | `readStatusU32ForMeter` and `pollUsbMeterStreamActive` | `SYS.USB_AUDIO_STATUS`, `wValue` 0, `wLength` 16, once per poll | Selectors 10 and 11, each length 4 | Length exactly 16. Packets are the u32 at offset 0. The alt setting is the **u8 at offset 12** |
-| `ensureIndependentMasterVolumeModeVerified` | `ROUTE.MASTER_VOLUME_MODE` | Mode equal to 0 within 6 polls | Unchanged |
-| `persistIndependentMasterVolumeVerified` | `ROUTE.MASTER_VOLUME_SAVE`, zero-length SET | Length 1 and byte 0 equal to 0 | Status `0x00`, length 0 (`dspiSet` returns true). Remove the byte test |
-| `persistIndependentMasterVolumeVerified` | `ROUTE.MASTER_VOLUME_SAVED` | Within 0.26 dB of the live value within 6 polls | Unchanged |
+| `ensureIndependentMasterVolumeModeVerified` | None | Mode equal to 0 within 6 polls | Remove the function. A preset never changes the master volume |
+| `persistIndependentMasterVolumeVerified` | `ROUTE.STARTUP_VOLUME` SET, 5 bytes `{1, f32 dB}` | Length 1 and byte 0 equal to 0 | Status `0x00`, length 0 (`dspiSet` returns true). Remove the byte test |
+| `persistIndependentMasterVolumeVerified` | `ROUTE.STARTUP_VOLUME` GET, `wLength` 5 | Within 0.26 dB of the live value within 6 polls | Length 5, byte 0 equal to 1, and the f32 at offset 1 within 0.26 dB |
 | `saveCurrentPreset` | `STORE.PRESET_SAVE`, zero-length SET, `wValue` slot | Length 1 and byte 0 equal to 0 | Status `0x00`, length 0. Keep the completion check in `servicePresetSaveCompletion` |
 | `loadPreset` | `STORE.PRESET_LOAD`, zero-length SET, `wValue` slot | Accepted when length 1 and byte 0 equal to 0, otherwise resolve by polling the active slot | Accepted when the status is `0x00`. A status of `0x10` or above is a definite refusal and nothing was loaded. Only a timeout is ambiguous and needs the polling. Log the status code |
 | `restoreDspiMediaRoute`, media route, `loadPreset` | `CLOCK.I2S_CLOCK_MODE` | Length 1, equal to 0 or to the captured mode | Unchanged. The GET reports the live mode, so poll after a SET as today |
@@ -2864,15 +2875,15 @@ write  A5 01 11 0A 00 00 02 00 00 95 11
 read   A5 81 13 00 00 7F 35
 ```
 
-**Former write-as-read: save the master volume.**
+**Former write-as-read: save the master volume.** The new command sets the level at every power on, here -20.0 dB.
 
 ```
 1.1.6  SAVE_MASTER_VOLUME 0xD6 (write-as-read)
 write  A5 02 D6 00 00 02 00 01 00 8A 80
 read   A5 82 00 01 00 00 6F 40
 
-1.1.7  ROUTE.MASTER_VOLUME_SAVE (page 0x05, command 0x52)
-write  A5 01 52 00 00 00 05 00 00 69 17
+1.1.7  ROUTE.STARTUP_VOLUME (page 0x05, command 0x51)
+write  A5 01 51 00 00 00 05 05 00 01 00 00 A0 C1 51 CB
 read   A5 81 00 00 00 4C 2F
 ```
 
@@ -2987,7 +2998,7 @@ read   A5 82 10 00 00 F3 F7
 - `dspiTransactionResult` counts every failure toward "DSPi link lost" (4 in a row). A refusal (`0x10` and up) proves the device is alive. Do not count it, or four refused user actions in a row flip the UI to "Communication fault".
 - Treat a refusal as a refusal. Treating every non-zero status as "flash busy" and retrying blindly is slow, and it hides the cause. A `0x13` or `0x14` gives the same answer on every retry.
 
-**Busy windows.** Commands that write flash (`STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `ROUTE.MASTER_VOLUME_SAVE` and a `ROUTE.MASTER_VOLUME_MODE` SET) answer at once and do the work a moment later. The flash write then masks interrupts for about 45 ms per 4 KB sector, and UART bytes sent during it can be lost. The panel already waits after these (`PRESET_SAVE_REFRESH_MS` is 350 ms, and the mode and save readbacks start after 110 ms), and that stays right. A timeout right after one of them is expected. The existing recovery quarantine in `dspiRecoverAfterTimeout` (60 to 90 ms) and the 160 ms response timeout can stay.
+**Busy windows.** Commands that write flash (`STORE.PRESET_SAVE` and `STORE.PRESET_LOAD`) answer at once and do the work a moment later. Changed device settings are saved a few seconds after the change, or in the next silence. The flash write then masks interrupts for about 45 ms per 4 KB sector, and UART bytes sent during it can be lost. The panel already waits after these (`PRESET_SAVE_REFRESH_MS` is 350 ms, and the mode and save readbacks start after 110 ms), and that stays right. A timeout right after one of them is expected. The existing recovery quarantine in `dspiRecoverAfterTimeout` (60 to 90 ms) and the 160 ms response timeout can stay.
 
 **`SYS.LAST_RESULT`.** A USB host reads the reason for a refusal from `SYS.LAST_RESULT` (page `0x01`, command `0x14`, 8 bytes, `A5 02 14 00 00 00 01 08 00 BC F6`). On UART the status byte already carries the same code, so the panel never needs it. It can still help when debugging from a serial log. Its bytes are the command ID (u16), the direction (1 GET, 0 SET), the result code, the request's `wValue` (u16) and two zero bytes.
 
@@ -3008,8 +3019,7 @@ Gate them on the platform byte the sync reads first (`SYS.PLATFORM` byte 0 is 1 
 | Frame and number | This panel's 1.1.7 requests with that number | 1.1.6 opcode it runs | Effect on a 1.1.6 device |
 |---|---|---|---|
 | GET 0x25 | `DYN.LEVELLER_GATE` | 0x25 `CS_MACRO_FIRE` | **Dangerous.** Fires Control Surfaces macro 0, whatever the user programmed it to do. The sync sends this read every 1.2 s once it gets past its first request |
-| GET 0x51 | `ROUTE.MASTER_VOLUME_MODE` | 0x51 `SAVE_PARAMS` | **Dangerous.** Saves the live state over the active preset (flash write and output restart). The volume limit apply polls this read up to 6 times |
-| GET 0x53 | `ROUTE.MASTER_VOLUME_SAVED` | 0x53 `FACTORY_RESET` | **Dangerous.** Factory reset of the live state. The volume limit apply polls this read up to 6 times |
+| GET 0x51 | `ROUTE.STARTUP_VOLUME` | 0x51 `SAVE_PARAMS` | **Dangerous.** Saves the live state over the active preset (flash write and output restart). The volume limit apply polls this read up to 6 times |
 | SET 0x10 | `FX.CROSSFEED_ENABLE`, `INPUT.SOURCE`, `STORE.PRESET_SAVE` | 0x10 `SET_SUBHARM` | **Dangerous.** A 1-byte payload turns the subharmonic synth on (non-zero) or off. The zero-length `STORE.PRESET_SAVE` is ignored but answered 0x00, so the panel reports a save that never happened |
 | SET 0x12 | `CLOCK.I2S_CLOCK_MODE`, `FX.CROSSFEED_FREQ`, `MEAS.CLIP_CLEAR` | 0x12 `SET_SUBHARM_LOW` | **Dangerous.** The 4-byte `FX.CROSSFEED_FREQ` sets the subharmonic 24 to 36 Hz band level. The 1-byte and zero-length requests are ignored but answered 0x00 |
 | SET 0x30 | `DYN.LOUDNESS_ENABLE` | 0x30 `SET_PSYBASS` | **Dangerous.** Turns psychoacoustic bass on or off |
@@ -3031,9 +3041,9 @@ Gate them on the platform byte the sync reads first (`SYS.PLATFORM` byte 0 is 1 
 | SET 0x24 | `DYN.LEVELLER_LOOKAHEAD` | 0x24 `SET_CS_MACRO_STEP` | Payload too short. Nothing is stored, the Control Surfaces status records an invalid value, and the answer is 0x00 |
 | SET 0x42 | `FX.PSYBASS_HARMONICS` | 0x42 `SET_EQ_PARAM` | Payload shorter than the 16-byte EQ packet. Nothing changes, and the answer is 0x00 |
 
-With today's sync order, an unprobed sync against 1.1.6 stops at its first request, because 1.1.6 refuses `SYS.PLATFORM` (GET `0x20`) with `0x02`. The leveller gate read is never reached. The Volume Limit apply also stops at its first step, because 1.1.6 refuses the `ROUTE.USER_MUTE` SET (`0x61`), so its preset save and factory reset reads are never reached either. That protection is an accident of ordering. It disappears as soon as the sync order changes, and user actions bypass it entirely. In the seconds after a DSPi is reflashed to 1.1.6, `dspi.connected` is still true, so changing the psychoacoustic bass character would set +50 dB of preamp gain on every input. This is why the probe is mandatory and why the protocol state must return to unknown after every timeout.
+With today's sync order, an unprobed sync against 1.1.6 stops at its first request, because 1.1.6 refuses `SYS.PLATFORM` (GET `0x20`) with `0x02`. The leveller gate read is never reached. The Volume Limit apply also stops at its first step, because 1.1.6 refuses the `ROUTE.USER_MUTE` SET (`0x61`), so its preset save read is never reached either. That protection is an accident of ordering. It disappears as soon as the sync order changes, and user actions bypass it entirely. In the seconds after a DSPi is reflashed to 1.1.6, `dspi.connected` is still true, so changing the psychoacoustic bass character would set +50 dB of preamp gain on every input. This is why the probe is mandatory and why the protocol state must return to unknown after every timeout.
 
-**Timeout retries of non-idempotent requests.** `DSPI_TRANSACTION_ATTEMPTS` is 2, so `dspiTransactionResult` resends a request after a timeout. A SET response carries no request ID, so a lost response to `STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `ROUTE.MASTER_VOLUME_SAVE` or a `ROUTE.MASTER_VOLUME_MODE` SET leads to a second flash write and a second output restart. The same happened in 1.1.6 with the GET-frame versions, but 1.1.7 SETs no longer return a status byte that could tell the two apart. Do not auto-retry these four on a timeout. Confirm them by their readback instead, as `loadPreset`, `servicePresetSaveCompletion` and the Volume Limit code already do (`STORE.PRESET_ACTIVE`, `STORE.DIRECTORY`, `ROUTE.MASTER_VOLUME_SAVED`, `ROUTE.MASTER_VOLUME_MODE`). A resend after status `0x05` (CRC error) is safe, because that frame never ran.
+**Timeout retries of non-idempotent requests.** `DSPI_TRANSACTION_ATTEMPTS` is 2, so `dspiTransactionResult` resends a request after a timeout. A SET response carries no request ID, so a lost response to `STORE.PRESET_SAVE` or `STORE.PRESET_LOAD` leads to a second flash write and a second output restart. The same happened in 1.1.6 with the GET-frame versions, but 1.1.7 SETs no longer return a status byte that could tell the two apart. Do not auto-retry these two on a timeout. Confirm them by their readback instead, as `loadPreset` and `servicePresetSaveCompletion` already do (`STORE.PRESET_ACTIVE`, `STORE.DIRECTORY`). A resend after status `0x05` (CRC error) is safe, because that frame never ran.
 
 #### 13.1.11 Porting order and tests
 
@@ -3213,8 +3223,8 @@ So the user must update the Console first, or hold BOOTSEL and accept the downgr
 | `CS_IR_LEARN` 0x8F | `csIrLearnArm`, `csIrLearnCancel`, `csIrLearnRead` | `CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.IR_LEARN_STATUS` | Arm and cancel are zero-length SETs. Read is an 8-byte GET at `wValue` 0 |
 | `CLEAR_CLIPS` 0x83 | `clearClips` | `MEAS.CLIP_CLEAR` | Zero-length SET. The flags already arrive in `MEAS.LEVELS` |
 | Pin family, 17 write-as-reads | `setOutputPin`, `setOutputSlotType`, `setI2SBckPin`, `setI2SClockPinMode`, `setMckEnable`, `setMckPin`, `setMckMultiplier`, `setAdatEnable`, `setAdatPin`, `setAdatInputEnable`, `setAdatInputPin`, `setAdatInputClockMode`, `setSpdifRxPin`, `setSpdifInputEnable`, `setI2SRxPin`, `setI2SInputChannels`, `testDacHwMute` | Section 6.6 | Address stays in `wValue`, value moves to a 1-byte payload (`testDacHwMute` is zero-length). Status byte becomes ACK or STALL (13.2.7) |
-| Preset and flash family | `savePresetUnlocked`, `loadPreset`, `deletePreset`, `saveOutputConfigResult`, `saveMasterVolume`, `factoryReset` | `STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `STORE.PRESET_DELETE`, `STORE.OUTPUT_CONFIG_SAVE`, `ROUTE.MASTER_VOLUME_SAVE`, `STORE.FACTORY_RESET` | Zero-length SETs, slot in `wValue` for the preset three (13.2.7) |
-| Acknowledge family | `csSave`, `csRevert`, `StatsView.resetBufferWatermarks`, `enterBootloaderForInstall`, `FirmwareUpdateView.enterBootloaderOnly` | `CS.SAVE`, `CS.REVERT`, `SYS.STATS_RESET`, `SYS.ENTER_BOOTLOADER` | Zero-length SETs, except `SYS.STATS_RESET`, which takes the mask `01` as a 1-byte payload. Bootloader entry keeps the legacy branch (13.2.4) |
+| Preset and flash family | `savePresetUnlocked`, `loadPreset`, `deletePreset`, `factoryReset` | `STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `STORE.PRESET_DELETE`, `STORE.RESET_SOUND` | Zero-length SETs, slot in `wValue` for the preset three (13.2.7). Delete `saveOutputConfigResult` and `saveMasterVolume`, because those settings save themselves |
+| Acknowledge family | `StatsView.resetBufferWatermarks`, `enterBootloaderForInstall`, `FirmwareUpdateView.enterBootloaderOnly` | `SYS.STATS_RESET`, `SYS.ENTER_BOOTLOADER` | Zero-length SETs, except `SYS.STATS_RESET`, which takes the mask `01` as a 1-byte payload. Bootloader entry keeps the legacy branch (13.2.4). Delete `csSave` and `csRevert`, or build "try first" on `STORE.SAVE_HOLD` |
 
 **Delete instead of porting.** A static search of the app target finds 49 functions in `Commands.swift` and `resetAveraging` in `SpectrumAnalyser.swift` that nothing calls. They are `sendPreampToDevice`, `setPreamp`, `fetchPreamp`, `fetchPreampChannel`, `fetchFilter`, `fetchBandBypass`, `fetchDelay`, `fetchBypass`, `fetchMasterVolume`, `fetchMasterVolumeMode`, `fetchSavedMasterVolume`, `fetchLoudness`, `fetchLoudnessRef`, `fetchLoudnessIntensity`, `fetchLoudnessMask`, the six `fetchCrossfeed*` readers, the seven `fetchPsybass*` readers, eleven `fetchSubharm*` readers (all but solo, headroom and meter), `fetchTubeParam`, `fetchLimiterParam`, `fetchMatrixRoute`, `fetchOutputGainDB`, `fetchOutputMute`, `fetchOutputDelay`, `checkCore1Conflict`, `fetchPresetStartup`, `fetchOutputConfigMode` and `saveParams`. Only `saveParams` has callers, in `DSPi ConsoleTests/LinkLockUsageTests.swift`, so move that test to `STORE.PRESET_SAVE`. Deleting them retires `SET_PREAMP` and `SAVE_PARAMS` (6.7) without a replacement. The 16 constants that are defined but never sent go with the generated file.
 
@@ -3245,7 +3255,7 @@ OUT    type bypass qp(u16) freq(f32) Q(f32) gain(f32)
 | `fetchCsDisplayCfg` | `CS_DISPLAY_CFG_GET_LEN` (16), limits at bytes 0 and 1, config at offset 4 | `CS.DISPLAY_CAPS`, 4 bytes (page count, model count), and `CS.DISPLAY_CONFIG`, 12 bytes | Two reads. `CsDisplayCfg.fromData` at offset 0 of the second |
 | `StatsView.readStats`, selector 14 | `load(as: UInt32.self)`, no length check | `SYS.SYSTEM_STATUS` offset 8 is a u16 | Reading 4 bytes there would put the temperature in the high half |
 | `StatsView.readStats`, selector 16 | `load(as: Int32.self)` | `SYS.SYSTEM_STATUS` offset 10 is an i16 | Sign-extend 2 bytes |
-| `fetchPresetStartup` (dead) | `count >= 3`, last active slot at byte 2 | `STORE.STARTUP`, 2 bytes | Delete. The last active slot is byte 4 of `STORE.DIRECTORY` (7 bytes) |
+| `fetchPresetStartup` (dead) | `count >= 3`, last active slot at byte 2 | `STORE.STARTUP`, 2 bytes | Delete. The last active slot is byte 4 of `STORE.DIRECTORY` (5 bytes) |
 | `SpectrumAnalyser.fetchCaps` centre loop | stops on a short chunk or a STALL | `MEAS.RTA_BAND_CENTRES`, 0-based index | A chunk past the table is `VC_ERR_ADDRESS`, which the loop already treats as the end |
 
 These checks still hold and need no change. They are the exact 32 of `SYS.DEVICE_NAME` (`USBHubDevice.readInfo`, `fetchDeviceName`) and `INPUT.SOURCE_NAME`, `MEAS.LEVELS` at `2N + 7` (19 on RP2040, 39 on RP2350), byte 0 equal to 3 in the analyser's config, status and bin frames, `CS.STATUS` at 41, `SYS.BUFFER_STATS` at 44, `OUTPUT.LATENCY_STATUS` at 12 and `INPUT.SPDIF_RX_CONFIG` at 6. `MEAS.RTA_BINS` answers at most 256 bytes per request, which `readBinFrame` already handles by reading on from the returned offset. The `STORE.ALL_PARAMS` check of `count >= 6136` with byte 0 equal to 32 must change. The blob is now 6224 bytes with byte 0 equal to 38 (section 9.1).
@@ -3275,8 +3285,8 @@ The 2 s block shrinks from about 15 GETs to four struct reads (`SYS.SYSTEM_STATU
 **Write-as-read status bytes.** 36 call sites send a state change as an IN transfer and read a status byte. With the SET path of 13.2.3 they become SETs that ACK or STALL with a result code.
 
 - The 17 pin-family setters return a `PIN_CONFIG_*` byte that about 60 references in `DSPi_ConsoleApp.swift` (Settings) and 8 in `PresetDocumentTransfer.swift` turn into messages. The least disruptive port keeps their `UInt8` return and maps the result code back through `status_families.pin` in `legacy_map.json`, including its per-command overrides (5.4, 6.6). Move the UI to result codes later. `assignOutputPin` retries after disabling PDM when the status is `PIN_CONFIG_OUTPUT_ACTIVE` (0x04). 1.1.7 has no PDM output, so drop the retry and the PDM pin row.
-- `savePresetUnlocked`, `loadPreset` and `deletePreset` compare with `PRESET_OK`. An ACK is success, `VC_ERR_ADDRESS` replaces 0x01 and `VC_ERR_STATE` replaces 0x02. Loading an empty slot is not an error. `saveOutputConfigResult`, `saveMasterVolume` and `factoryReset` treat byte 0 as success, and an ACK replaces it.
-- `siggenControl` checks `d.first == 1`. `csMacroFire` returns the byte as a CS status, so return `VC_ERR_ADDRESS` (bad macro) and `VC_ERR_BUSY` (revert running) instead. `csIrLearnArm` treats any reply as armed. Now `VC_ERR_STATE` means no receiver and `VC_ERR_BUSY` means a revert is running, which both read as `nil` today.
+- `savePresetUnlocked`, `loadPreset` and `deletePreset` compare with `PRESET_OK`. An ACK is success, `VC_ERR_ADDRESS` replaces 0x01 and `VC_ERR_STATE` replaces 0x02. Loading an empty slot is not an error. `factoryReset` treats byte 0 as success, and an ACK replaces it.
+- `siggenControl` checks `d.first == 1`. `csMacroFire` returns the byte as a CS status, so return `VC_ERR_ADDRESS` (bad macro) and `VC_ERR_BUSY` (bindings reloading) instead. `csIrLearnArm` treats any reply as armed. Now `VC_ERR_STATE` means no receiver and `VC_ERR_BUSY` means the bindings are reloading, which both read as `nil` today.
 
 **Writes that were silent and now STALL.** The Console publishes SET values optimistically, so log or surface these refusals once the SET path returns them (5.5). They are an output enable that collides with the core 1 mode (`VC_ERR_STATE`), `INPUT.SOURCE` to a disabled input, any NaN or infinite float, a crossfeed preset above 3, a leveller speed of 3 or more, and a `STORE.STARTUP` mode or slot out of range.
 
@@ -3289,7 +3299,7 @@ The 2 s block shrinks from about 15 GETs to four struct reads (`SYS.SYSTEM_STATU
 - *Options.* Retrying alone (wait 1 to 2 ms, resend) is correct but replays every stale intermediate value when the main loop is slow. Coalescing alone (keep only the latest value per band and send it when the previous write has finished) cuts traffic, but the host cannot see when the slot frees, because an ACK only means queued. So the next band can still be refused.
 - *Recommendation.* Use both, in one `BandWriter` owned by the view model. Keep a map from (channel, band) to the latest 16-byte record, plus a bypass-only flag when the change was a bypass toggle. Drain it on one serial queue through the outcome-returning SET. On `VC_ERR_BUSY`, wait 1 to 2 ms (5.8) and resend the newest value for that band. Give up after about 50 ms, the window the firmware's own UART and I2C retry uses, then log and leave the band dirty for the next drain. Route `setFilter`, `sendFilterToDevice`, `setCrossoverBand`, `setBandBypass` and `setCrossoverBandBypass` through it. Remote Link sessions share the same slot, so the retry also covers a remote write landing between two of yours.
 
-**Other busy cases.** The Control Surfaces preview SETs are already serialized by `pollCsDeferred`, which waits for `CS.STATUS` byte 0 to leave `0x16`. `STORE.ALL_PARAMS` and `MEAS.RTA_BANDS_ALL` answer `VC_ERR_BUSY` while another transport holds the bulk buffer, and `fetchAllParamsRetrying` already retries the former. Keep the existing retries around flash writes (5.8).
+**Other busy cases.** The Control Surfaces SETs are already serialized by `pollCsDeferred`, which waits for `CS.STATUS` byte 0 to leave `0x16`. `STORE.ALL_PARAMS` and `MEAS.RTA_BANDS_ALL` answer `VC_ERR_BUSY` while another transport holds the bulk buffer, and `fetchAllParamsRetrying` already retries the former. Keep the existing retries around flash writes (5.8).
 
 #### 13.2.8 Host-specific hazards
 
@@ -3305,7 +3315,7 @@ The 2 s block shrinks from about 15 GETs to four struct reads (`SYS.SYSTEM_STATU
 | `Link/LinkSessionHandler.swift`, `Link/LinkMessages.swift` | `policy.denied` sent as `[bRequest, dir]` pairs in `hello` | Pairs carrying the ID |
 | `Link/DeviceTransport.swift`, `Link/LinkFrames.swift` | `LinkStatus` knows 0x00 to 0x07 and 0x80 to 0x87. `LinkFrames.decode` throws `unknownStatus` for anything else | Add the result codes `0x10` to `0x1A` so a refusal reason, `VC_ERR_BUSY` above all, can cross the hub |
 
-A policy table carried over by number gives wrong classes, and some of them grant too much. `SYS.ENTER_BOOTLOADER` (`0x0130`) would take the row of code 0x30, `SET_PSYBASS`, class `control`, so a control-role remote client could reboot the device. `ROUTE.MASTER_VOLUME_SAVED` (`0x0553`), a harmless read, would take the row of 0x53, `FACTORY_RESET`, class `config`, and be denied to viewers. `SYS.SYSTEM_STATUS` (`0x0140`) has no row at 0x40, so it would fall to `config` and the statistics would be admin only. Agree the new table format with the DSPi Link spec (13.3) before changing it, because other hubs and clients embed the same file.
+A policy table carried over by number gives wrong classes, and some of them grant too much. `SYS.ENTER_BOOTLOADER` (`0x0130`) would take the row of code 0x30, `SET_PSYBASS`, class `control`, so a control-role remote client could reboot the device. `CS.MACRO` (`0x0A53`), a harmless read, would take the row of 0x53, `FACTORY_RESET`, class `config`, and be denied to viewers. `SYS.SYSTEM_STATUS` (`0x0140`) has no row at 0x40, so it would fall to `config` and the statistics would be admin only. Agree the new table format with the DSPi Link spec (13.3) before changing it, because other hubs and clients embed the same file.
 
 **The bundled web app.** `DSPi Console/Web/assets/index-Dbz_9Gsv.js` is a built bundle that the hub serves. It hard-codes `GET_STATUS` 80 with selector 9, `SET_MASTER_VOLUME` 210, `GET_MASTER_VOLUME` 211 and a default `wIndex` of 2, and subscribes polls as `{req: 80, val: 9, idx: 2}`. Its source is not in this repository. Rebuild it from its source against the new IDs (`MEAS.LEVELS`, `ROUTE.MASTER_VOLUME`) before shipping a ported hub.
 
@@ -3453,7 +3463,7 @@ Three SETs cannot be derived and need a human decision.
 | Bridge spec 7.6, Link spec 7.4 | Older firmware "STALLs it or answers one byte" for the name | Every 1.1.7 build answers 32 bytes. The old-firmware branch serves only 1.1.6, which a paged hub no longer attaches |
 | Link spec 7.5, 11.3 | `status_b64` is the "`REQ_GET_STATUS` wValue=9 response" | The `MEAS.LEVELS` reply, same bytes |
 | Link spec 7.6, 11.3 | Poll examples `req 80, val 9, idx 2` and `req 11, val 3, idx 2, len 82` | `req 16, val 0, idx 2306` and `req 35, val 3, idx 2306, len 82` |
-| Link spec 7.7 | Lock flows named by `REQ_PRESET_SAVE`, `REQ_SAVE_OUTPUT_CONFIG`, `REQ_SAVE_PARAMS`, `REQ_ENTER_BOOTLOADER` | 0x51 `SAVE_PARAMS` is retired (6.7). Rename the others |
+| Link spec 7.7 | Lock flows named by `REQ_PRESET_SAVE`, `REQ_SAVE_OUTPUT_CONFIG`, `REQ_SAVE_PARAMS`, `REQ_ENTER_BOOTLOADER` | 0x51 `SAVE_PARAMS` and 0x52 `SAVE_OUTPUT_CONFIG` are retired (6.7). Rename the others |
 | Link spec 7.8, 8.2 | Install "enters the bootloader (0xF0)", which "is `config` class" | `SYS.ENTER_BOOTLOADER`, a zero-length SET (`0x0130`) |
 | Link spec 7.15, bridge spec 8.3 | Watching means reads of 0x0B, 0x0C, 0x0F, and STOP is answered "`01`" | The `KEEPALIVE` reads and three SETs. The answer has no payload |
 | Link spec 8.1, rule 5 | Codes `0x00` to `0x07` are the firmware's, and "USB STALL maps here" (`0x02`) | 1.1.7 never sends `0x02` or `0x03`. Its results are `0x10` to `0x1A` |
@@ -3497,19 +3507,18 @@ The bridge's shape rule in `matches()` (a GET answer may not exceed `wLength`) s
 
 #### 13.3.8 Host-specific hazards
 
-**Carrying the old table over by number escalates privileges.** If the 8-bit table is kept and indexed with the new command byte, each paged command inherits the class of whichever 1.1.6 opcode had its number. For 17 SETs that class is `control` where `config` is due, so any `control` session on the hub can run them. A Link client writes raw frames, so the session does not need an updated client to do it. The full list follows. It was computed over all 339 paged (command, direction) pairs against the 1.1.6 `config.h` (`fb9a254`), and the `CS` rows were updated for `CS` revision 2.
+**Carrying the old table over by number escalates privileges.** If the 8-bit table is kept and indexed with the new command byte, each paged command inherits the class of whichever 1.1.6 opcode had its number. For 16 SETs that class is `control` where `config` is due, so any `control` session on the hub can run them. A Link client writes raw frames, so the session does not need an updated client to do it. The full list follows. It was computed over all 339 paged (command, direction) pairs against the 1.1.6 `config.h` (`fb9a254`), and the `CS` rows were updated for `CS` revision 2. The table reflects 1.1.7-beta4.
 
 | SET | ID | Old opcode with that number (class `control`) | Due class, from the opcode it replaces |
 |---|---|---|---|
 | `SYS.ENTER_BOOTLOADER` | `0x0130` | 0x30 `SET_PSYBASS` | `config` (0xF0 `ENTER_BOOTLOADER`) |
-| `STORE.FACTORY_RESET` | `0x0230` | 0x30 `SET_PSYBASS` | `config` (0x53 `FACTORY_RESET`) |
+| `STORE.RESET_SOUND` | `0x0230` | 0x30 `SET_PSYBASS` | `config` (0x53 `FACTORY_RESET`) |
 | `STORE.STARTUP` | `0x0216` | 0x16 `SET_SUBHARM_BOOST` | `config` (0x96 `PRESET_SET_STARTUP`) |
 | `INPUT.I2S_RX_PIN` | `0x0330` | 0x30 `SET_PSYBASS` | `config` (0xF1 `SET_I2S_RX_PIN`) |
 | `INPUT.I2S_RX_RATE` | `0x0332` | 0x32 `SET_PSYBASS_CUTOFF` | `config` (0xED `SET_INPUT_RATE`) |
 | `INPUT.ADAT_RX_CLOCK_MODE` | `0x0342` | 0x42 `SET_EQ_PARAM` | `config` (0x6C `SET_ADAT_INPUT_CLOCK_MODE`) |
 | `OUTPUT.TYPE` | `0x0410` | 0x10 `SET_SUBHARM` | `config` (0xC0 `SET_OUTPUT_TYPE`) |
 | `OUTPUT.ADAT_TX_ENABLE` | `0x0430` | 0x30 `SET_PSYBASS` | `config` (0xCA `SET_ADAT_ENABLE`) |
-| `CS.SAVE` | `0x0A18` | 0x18 `SET_SUBHARM_MASK` | `config` (0x9D `CS_SAVE`) |
 | `CS.IR_CMD` | `0x0A34` | 0x34 `SET_PSYBASS_HARMONICS` | `config` (0x8D `SET_CS_IR_CMD`) |
 | `CS.IR_LEARN_ARM` | `0x0A32` | 0x32 `SET_PSYBASS_CUTOFF` | `config` (0x8F `CS_IR_LEARN`) |
 | `CS.MACRO_STEP` | `0x0A54` | 0x54 `SET_INPUT_SOURCE_NAME` | `config` (0x24 `SET_CS_MACRO_STEP`) |
@@ -3523,13 +3532,13 @@ The same carry-over is wrong in the other direction for 187 pairs, and those bre
 
 **Port in the right order.** Today the escalation is masked only because the bridge never attaches a 1.1.7 device. Rekey the policy before you readdress the identity reads, never after.
 
-**The stored denial list now names other commands.** The fixture `fixtures/messages/auth_ok.json` denies `[[240,1],[83,1]]`, meaning the 1.1.6 bootloader and factory reset. Read as paged pairs, `[83,1]` greys out reads of `ROUTE.MASTER_VOLUME_SAVED` and `[240,1]` names no command. In 1.1.7 the two commands it meant are both `[0x30, SET]`, the same pair as `INPUT.I2S_RX_PIN`, `OUTPUT.ADAT_TX_ENABLE`, `ROUTE.CHANNEL_DELAY`, `DYN.LOUDNESS_ENABLE` and `CS.IR_CMD`.
+**The stored denial list now names other commands.** The fixture `fixtures/messages/auth_ok.json` denies `[[240,1],[83,1]]`, meaning the 1.1.6 bootloader and factory reset. Read as paged pairs, `[83,1]` greys out reads of `CS.MACRO` and `[240,1]` names no command. In 1.1.7 the two commands it meant are both `[0x30, SET]`, the same pair as `INPUT.I2S_RX_PIN`, `OUTPUT.ADAT_TX_ENABLE`, `ROUTE.CHANNEL_DELAY`, `DYN.LOUDNESS_ENABLE` and `CS.IR_CMD`.
 
 **A full ID table does not fit the ESP32.** A table indexed by every 16-bit ID is 128 KB. Emit a sorted array of `{id, SET class, GET class}` (211 rows) and search it, with a missing ID answering `config`.
 
 **The bulk cap and the bulk buffer must move together.** `hub_pending_t.payload` in `hub/include/hub.h` is 64 bytes. If `admission_status` lets a 6224-byte SET past the 64-byte cap but `enqueue_command` does not route it to `bulk_set_buffer`, the `memcpy` overflows the pending entry.
 
-**A paged request must never reach a 1.1.6 device.** A hub that keeps a 1.1.6 device attached, as a Console hub does to offer a firmware update, must refuse every CMD whose `wIndex` high byte is not 0 for that handle. Otherwise a paged read such as `ROUTE.MASTER_VOLUME_SAVED` runs 0x53 `FACTORY_RESET` there (4.1).
+**A paged request must never reach a 1.1.6 device.** A hub that keeps a 1.1.6 device attached, as a Console hub does to offer a firmware update, must refuse every CMD whose `wIndex` high byte is not 0 for that handle. Otherwise a paged read such as `CS.MACRO` runs 0x53 `FACTORY_RESET` there (4.1).
 
 **`wLength` 0 means different things by hub kind.** On UART it returns the whole reply. On USB a control read with `wLength` 0 has no data stage, so it returns nothing. The spec should require clients to send the length they want. The bridge's update gate (`HUB_UPDATE_MAX_GET_BYTES`, 2048) checks `length > 2048` only, so a client GET of `STORE.ALL_PARAMS` with `wLength` 0 slips past it during a bridge update. Gate on `length == 0` as well. Note also that `parse_poll` refuses `len` 0.
 
@@ -3540,7 +3549,7 @@ The same carry-over is wrong in the other direction for 187 pairs, and those bre
 #### 13.3.9 Porting order and tests
 
 1. Decide the spec changes of 13.3.2 and bump the Link spec version. Agree them with the DSPi Console `feature/dspi-link` branch.
-2. Vendor the registry and legacy map. Rewrite `policy/commands.json` keyed by command ID with the derivation of 13.3.5, settle the three undecidable SETs, and rewrite `gen_policy.py` and `link_policy_class`. Check the 15 escalation rows by hand, starting with `SYS.ENTER_BOOTLOADER` and `STORE.FACTORY_RESET`.
+2. Vendor the registry and legacy map. Rewrite `policy/commands.json` keyed by command ID with the derivation of 13.3.5, settle the three undecidable SETs, and rewrite `gen_policy.py` and `link_policy_class`. Check the 15 escalation rows by hand, starting with `SYS.ENTER_BOOTLOADER` and `STORE.RESET_SOUND`.
 3. Change the bridge semantics in `hub_commands.c` and `hub_polls.c`. That covers the page in the policy lookup, the bulk path on `0x0240`, the analyser rule with a zero-length ack, `writes` and `may_retry`, and the update gate.
 4. Only then readdress the bridge's own requests, add the probe and the 1.1.6 refusal (13.3.4), and raise the reply buffers.
 5. Port the TypeScript library (`get`/`set` by command ID, status names, the new `policy` field) and the web app (volume, bulk read, meter poll, busy message).
@@ -3554,7 +3563,7 @@ Tests to change.
 - `test_dspi_frame.c` checks the 1.1.6 worked frame with CRC `CF 6D`. Use the 1.1.7 example `A5 01 50 00 00 00 05 04 00 00 00 A0 C1 71 3D` from `Documentation/Features/control_interfaces_spec.md`.
 - `test_link_policy.c` and `js/packages/dspi-link/test/policy.test.ts` assert codes 0 to 255, spec version `"1.1"` and the 0x81 row. Assert unique IDs instead, and add one test per escalation row that it is `config`.
 - Fixtures `cmd_request_set_master_volume.bin`, `cmd_request_get_platform.bin`, `poll_subscribe.json`, `auth_ok.json` and the `spec_version` in `frames.json` take the bytes of 13.3.5. `bulk_v32.bin`, `status_wvalue9.bin` and `platform.bin` stay valid as payloads.
-- On hardware, check that the bridge attaches a 1.1.7 RP2040 and RP2350, that it refuses a 1.1.6 board with the update message, and that a `control` session gets `0x81 DENIED` for `SYS.ENTER_BOOTLOADER` and `STORE.FACTORY_RESET`. Check too that two sessions share the analyser and that a 6224-byte `STORE.ALL_PARAMS` SET round-trips through the bridge.
+- On hardware, check that the bridge attaches a 1.1.7 RP2040 and RP2350, that it refuses a 1.1.6 board with the update message, and that a `control` session gets `0x81 DENIED` for `SYS.ENTER_BOOTLOADER` and `STORE.RESET_SOUND`. Check too that two sessions share the analyser and that a 6224-byte `STORE.ALL_PARAMS` SET round-trips through the bridge.
 
 ### 13.4 DSPi Terminal
 
@@ -3668,7 +3677,7 @@ The port per area follows. Section 6.2 has the numbers.
 These are the non-mechanical items, exhaustively.
 
 - **Write-as-reads that carry a value** become SETs with a 1-byte payload and the address in `wValue`. They are `out.pin` (`OUTPUT.PIN`, pin index in `wValue`), `out.type` (`OUTPUT.TYPE`, slot), `in.spdif.pin` (`INPUT.SPDIF_RX_PIN`, input), `in.spdif.enable` (`INPUT.SPDIF_RX_ENABLE`, input 1 to 3, and its GET moves to the same command), `in.i2s.pin` (`INPUT.I2S_RX_PIN`, pair), `i2s.bck` and `i2s.bck.slave` (`CLOCK.I2S_BCK_PIN`, role 0 or 1). The rest take `wValue` 0. They are `in.i2s.channels` (`INPUT.I2S_RX_CHANNELS`), `in.adat.pin` (`INPUT.ADAT_RX_PIN`), `i2s.clockpins` (`CLOCK.I2S_CLOCK_PIN_MODE`), `i2s.mck` (`CLOCK.MCK_ENABLE`), `i2s.mck.pin` (`CLOCK.MCK_PIN`), `i2s.mck.mult` (`CLOCK.MCK_MULTIPLIER`), `adat.enable` (`OUTPUT.ADAT_TX_ENABLE`), `adat.pin` (`OUTPUT.ADAT_TX_PIN`) and `diag.buffers.reset` (`SYS.STATS_RESET`, mask 1 as the payload).
-- **Write-as-reads with no value** become zero-length SETs. They are `vol.master.save` (`ROUTE.MASTER_VOLUME_SAVE`), `dev.dacmute.test` (`OUTPUT.DAC_MUTE_TEST`), `dev.reset` (`STORE.FACTORY_RESET`), `dev.bootloader` (`SYS.ENTER_BOOTLOADER`), `dev.save.io` (`STORE.OUTPUT_CONFIG_SAVE`), `preset.save`, `preset.load` and `preset.delete` (`STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `STORE.PRESET_DELETE`, slot in `wValue`), `cs.save` (`CS.SAVE`), `cs.revert` (`CS.REVERT`), `cs.macro.fire` (`CS.MACRO_FIRE`, with `0xFFFF` becoming `CS.MACRO_CANCEL` at `wValue` 0) and `meters.clear` (`MEAS.CLIP_CLEAR`).
+- **Write-as-reads with no value** become zero-length SETs. They are `dev.dacmute.test` (`OUTPUT.DAC_MUTE_TEST`), `dev.reset` (`STORE.RESET_SOUND`), `dev.bootloader` (`SYS.ENTER_BOOTLOADER`), `preset.save`, `preset.load` and `preset.delete` (`STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `STORE.PRESET_DELETE`, slot in `wValue`), `cs.macro.fire` (`CS.MACRO_FIRE`, with `0xFFFF` becoming `CS.MACRO_CANCEL` at `wValue` 0) and `meters.clear` (`MEAS.CLIP_CLEAR`). The rows `vol.master.save`, `dev.save.io`, `cs.save` and `cs.revert` go away, because settings save themselves.
 - **Choice rows that pick an action.** `sig.control` becomes `MEAS.SIGGEN_STOP`, `MEAS.SIGGEN_START` or `MEAS.SIGGEN_STOP_NOW`. `rta.control` becomes `MEAS.RTA_STOP`, `MEAS.RTA_START` or `MEAS.RTA_RESET`. `cs.ir.learn` becomes `CS.IR_LEARN_ARM` or `CS.IR_LEARN_CANCEL`, and its read is `CS.IR_LEARN_STATUS`. Each is one row per action or a row that maps its choice to a command, since a single `set` field no longer covers it.
 - **Selector rows.** The four `limit.*` parameters become `DYN.LIMITER_ENABLE`, `DYN.LIMITER_THRESHOLD`, `DYN.LIMITER_RELEASE` and `DYN.LIMITER_LINK_GROUP`, with `wValue` = output (`0xFF` on a SET only). `limit.meter` and `limit.status` become `DYN.LIMITER_METERS` and `DYN.LIMITER_STATUS` with `wValue` 0. The 14 `tube.*` rows become `FX.TUBE_ENABLE` to `FX.TUBE_TRIM` and the 14 `up.*` rows `FX.UPMIX_ENABLE` to `FX.UPMIX_PRESENCE`, all with `wValue` 0. `cs.caps`, `cs.aux.all`, `sig.caps` and `meters` lose their `Fixed` selectors and become `CS.CAPS`, `CS.AUX_ALL`, `MEAS.SIGGEN_CAPS` and `MEAS.LEVELS` with `wValue` 0. The noun and signal-type reads in `probe_cs_caps` and `probe_siggen_caps` move to `CS.NOUN_DESC` and `MEAS.SIGGEN_TYPE_DESC`.
 - **`ParamDesc::repr`** forces float payloads by matching on the tube, upmixer and limiter opcodes, an 8.8 payload on the aux level and one byte on the crossfeed outputs. Re-key it on the new IDs, or derive the width from `set_min` and `get_len`.
@@ -3695,7 +3704,7 @@ These are the non-mechanical items, exhaustively.
 
 | Host check | Today | 1.1.7 |
 |---|---|---|
-| `PresetStartup::SIZE` and `decode` (`crates/dspi-proto/src/packets.rs`), readout `Exact(3)` for `preset.startup`, `SettingsData::read` | 3 bytes `{mode, slot, last active}` | `STORE.STARTUP` answers 2 bytes `{mode, slot}`. The last active slot is byte 4 of `STORE.DIRECTORY` (7 bytes) |
+| `PresetStartup::SIZE` and `decode` (`crates/dspi-proto/src/packets.rs`), readout `Exact(3)` for `preset.startup`, `SettingsData::read` | 3 bytes `{mode, slot, last active}` | `STORE.STARTUP` answers 2 bytes `{mode, slot}`. The last active slot is byte 4 of `STORE.DIRECTORY` (5 bytes) |
 | `CsDisplayCfgReply::SIZE` (`crates/dspi-proto/src/packets.rs`), `probe_cs_caps`, `crates/dspi-session/src/surfaces.rs`, readout `Exact(16)` for `cs.display` | 16 bytes | `CS.DISPLAY_CAPS` answers 4 and `CS.DISPLAY_CONFIG` answers 12. A 16-byte read of either is a `ShortRead` |
 | `read_band` (`crates/dspi-session/src/write.rs`), `decode_read` for `EqScalar` | Five or six 4-byte reads per band | One 16-byte `FILTER.BAND` read `{type, bypass, u16 qp_x512, f32 freq, f32 Q, f32 gain}` |
 | Crosspoint readback in `Session::read`, `MatrixRoutePacket` | 8 bytes, enabled at byte 2 and invert at byte 3 | 8 bytes, enabled at byte 0, invert at byte 1, bytes 2 and 3 reserved |

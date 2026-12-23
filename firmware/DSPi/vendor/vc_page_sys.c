@@ -4,13 +4,14 @@
  */
 
 #include "vc_core.h"
+#include "restart.h"
 #include "vc_internal.h"
 #include "config.h"
 #include "build_info.h"
 #include "usb_descriptors.h"
 #include "core1_worker.h"
-#include "pico/bootrom.h"
 #include "usb_audio.h"
+#include "pico/audio_pwm_multi.h"
 #include "audio_pipeline.h"
 #include "bg_job.h"
 #include "input_source_names.h"
@@ -18,7 +19,6 @@
 #include "notify.h"
 #include "vc_pins.h"
 #include "pico/audio_spdif.h"
-#include "pico/audio_pwm_multi.h"
 #include "hardware/clocks.h"
 #include "hardware/vreg.h"
 #include "hardware/adc.h"
@@ -227,15 +227,13 @@ static VcResult sys_device_name_get(VcCtx *c) {
     return VC_OK;
 }
 
-// Staged here, written to flash by the main loop with the source names.
 static VcResult sys_device_name_set(VcCtx *c) {
-    device_name_stage(c->in, c->in_len, vc_param_src(c->src));
+    device_name_set(c->in, c->in_len);
     return VC_OK;
 }
 
 static VcResult sys_led_get(VcCtx *c) {
     vc_out_u8(c, 0, status_led_mode());
-    vc_out_u8(c, 1, status_led_write_pending() ? 1u : 0u);
     return VC_OK;
 }
 
@@ -331,8 +329,7 @@ static VcResult sys_enter_bootloader_set(VcCtx *c) {
     } else if (c->src == CTRL_SOURCE_UART || c->src == CTRL_SOURCE_I2C) {
         ctrl_reboot_request(c->src);
     } else {
-        output_pwm_ramp_down(0xFF, OUTPUT_PWM_RAMP_TIMEOUT_MS);   // no pop on the PWM outputs
-        reset_usb_boot(0, 0);
+        restart_request(RESTART_BOOTLOADER);
     }
     return VC_OK;
 }

@@ -1,8 +1,7 @@
 /*
  * input_source_names.h; user names for input sources and for the board
  *
- * Device-global, stored as settings records: one entry per InputSource
- * plus the board name, all staged and flushed together.  Design:
+ * Device settings: one entry per InputSource plus the board name.  Design:
  * Documentation/Features/input_source_names_spec.md and device_name_spec.md.
  */
 
@@ -27,26 +26,17 @@ _Static_assert(NOTIFY_INPUT_SOURCE_NAME_LEN == INPUT_SOURCE_NAME_LEN &&
                DEVICE_NAME_LEN == INPUT_SOURCE_NAME_LEN,
                "the notify events carry a whole name entry");
 
-// Stage a SET from vendor dispatch (any context).  A leading NUL clears the
-// name.  False for an invalid source or one with no entry.
-bool input_source_name_stage(uint8_t src, const uint8_t *data, uint16_t len,
-                             ParamSource tag);
-
-// Copy the live name (a staged one if unapplied) into out.  All zeros when
+// Core 0 main loop. Live and announced at once, with the origin of the running command. A leading
+// NUL clears the name. False for an invalid source or one with no entry.
+bool input_source_name_set(uint8_t src, const uint8_t *data, uint16_t len);
+// Copy the name into out.  All zeros when
 // unnamed.  False for an invalid source or one with no entry.
 bool input_source_name_get(uint8_t src, char out[INPUT_SOURCE_NAME_LEN]);
 
 // Board name equivalents of the two above.
-void device_name_stage(const uint8_t *data, uint16_t len, ParamSource tag);
+void device_name_set(const uint8_t *data, uint16_t len);
 void device_name_get(char out[DEVICE_NAME_LEN]);
-// Changes with every board name stage (wraps): the radio compares it to follow renames.
+// Changes with every board name SET (wraps): the radio compares it to follow renames.
 uint8_t device_name_generation(void);
-
-// True while any source or board name is staged.
-bool input_source_names_pending(void);
-
-// Store every staged source and board name in one write and
-// notify.  Main loop only, inside a flash write bracket.
-void input_source_names_apply_pending(void);
 
 #endif // INPUT_SOURCE_NAMES_H

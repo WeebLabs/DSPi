@@ -99,10 +99,12 @@ Any second with an underrun, refused block, host underflow, a delivery gap over
 300 us or a USB packet gap over 5 ms is logged with
 the actions of the preceding 2.5 s, so a stall points at its cause. An action the
 device refuses is counted with " (stalled)" after its name. The run
-refuses to start over an unsaved Control Surfaces preview (`CS.STATUS`), holds the user mute,
-and restores the parameters, analyser config (`MEAS.RTA_CONFIG`), latency and source at the end.
-Its actions include signal generator bursts (`MEAS.SIGGEN_START`) and `CS.REVERT`, so run it
-only on a bench where both are acceptable.
+first saves what waits to be saved (`STORE.SAVE_NOW`) and then holds every save
+(`STORE.SAVE_HOLD`), so no flash write falls into the measurement. It holds the user mute.
+At the end it puts the stored device settings back and restores the parameters, analyser
+config (`MEAS.RTA_CONFIG`), latency and source. Its actions include signal generator bursts
+(`MEAS.SIGGEN_START`) and new Control Surfaces bindings, so run it only on a bench where both
+are acceptable.
 
 The summary ends with a verdict, and the script exits with status 1 when any
 check fails:

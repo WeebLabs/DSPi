@@ -243,6 +243,8 @@ static void refresh_trigger(uint8_t a) {
     rebaseline(a);
 }
 
+static bool s_arm_configured = true;
+
 bool cs_auto_armed(void) { return !(s_auto.flags & CS_AUTO_CFG_DISARMED); }
 
 void cs_auto_set_arm(uint8_t mode) {
@@ -274,6 +276,7 @@ void cs_auto_load_stored(void) {
     s_auto.version = CS_AUTO_CONFIG_VERSION;
     s_auto.flags &= CS_AUTO_CFG_DISARMED;
     memset(s_auto.reserved, 0, sizeof(s_auto.reserved));
+    cs_auto_arm_keep();
     s_marks_live = false;
     memset(s_mark, 0, sizeof(s_mark));
     for (uint8_t a = 0; a < CS_MAX_MACROS; a++) {
@@ -458,7 +461,17 @@ bool cs_auto_manual_allowed(uint8_t idx) {
 // Reads
 // ---------------------------------------------------------------------------
 
-const CsAutoConfig *cs_auto_config(void) { return &s_auto; }
+void cs_auto_to_store(CsAutoConfig *out) {
+    *out = s_auto;
+    if (s_arm_configured) out->flags &= (uint8_t)~CS_AUTO_CFG_DISARMED;
+    else                  out->flags |= CS_AUTO_CFG_DISARMED;
+}
+
+bool cs_auto_arm_temporary(void) { return cs_auto_armed() != s_arm_configured; }
+void cs_auto_arm_keep(void) { s_arm_configured = cs_auto_armed(); }
+void cs_auto_arm_undo(void) {
+    if (cs_auto_arm_temporary()) cs_auto_set_arm(s_arm_configured ? CS_AUTO_ARM_ON : CS_AUTO_ARM_OFF);
+}
 
 void cs_auto_get_trigger(uint8_t idx, CsAutoTrigger *out) {
     if (idx >= CS_MAX_MACROS) { memset(out, 0, sizeof(*out)); return; }

@@ -3,6 +3,7 @@
  * what reaches the stack; the main-loop side counts what the stack completed.
  */
 #include "usb_health.h"
+#include "restart.h"
 
 #include <string.h>
 #include "tusb.h"
@@ -115,8 +116,8 @@ void usb_health_poll(uint32_t now) {
     } else if (s_h.setups - s_h.mark_setups >= WEDGE_SETUPS && now - s_h.mark_us > WEDGE_US) {
         // SETUPs keep arriving and none is served: reboot so the counters can be read.
         snapshot(SNAP_WEDGE, now);
-        watchdog_reboot(0, 0, 0);
-        for (;;) tight_loop_contents();
+        restart_request(RESTART_REBOOT);
+        return;                     // the periodic snapshot would hide this one
     }
     if ((int32_t)(now - s_h.next_save_us) >= 0) {
         snapshot(SNAP_PERIODIC, now);

@@ -33,16 +33,19 @@ enum {
 #define LIMITER_DEFAULT_THRESHOLD -1.0f
 #define LIMITER_DEFAULT_RELEASE  100.0f
 
-typedef struct {
-    bool     enabled;
-    uint8_t  link_group;      // 0 = unlinked
-    float    threshold_db;
-    float    release_ms;
+// Also the stored record's and the bulk transfer's layout: it may only grow at the end.
+typedef struct __attribute__((packed)) {
+    uint8_t  enabled;         // 0 or 1
+    uint8_t  link_group;      // 0 = unlinked, 1 to LIMITER_LINK_GROUP_MAX
+    uint8_t  reserved[2];     // zero
+    float    threshold_db;    // LIMITER_THRESHOLD_MIN to MAX, dBFS
+    float    release_ms;      // LIMITER_RELEASE_MIN to MAX
 } LimiterOutputConfig;
+_Static_assert(sizeof(LimiterOutputConfig) == 12, "on-flash and on-wire layout");
 
 // Live configuration + main-loop recompute flag.  SETs go through
 // limiter_set_param(); the audio path only reads published coefficients.
-extern volatile LimiterOutputConfig limiter_config[NUM_OUTPUT_CHANNELS];
+extern LimiterOutputConfig limiter_config[NUM_OUTPUT_CHANNELS];
 extern volatile bool limiter_update_pending;
 
 #if PICO_RP2350
@@ -51,14 +54,18 @@ typedef float   lm_sample_t;
 typedef int32_t lm_sample_t;
 #endif
 
+// A configured change (save_policy.h) also lands in device_settings.limiter, field by field, so it
+// never stores what a control changed.
 bool limiter_set_param(uint8_t output, uint8_t index, float value);
 bool limiter_get_param(uint8_t output, uint8_t index, float *value);
 
 // Gain reduction applied in the last packet, 0.01 dB units (0 = none).
 uint16_t limiter_meter_centidb(uint8_t output);
 
-// Restore the defaults (all off) without publishing; caller raises pending.
-void limiter_config_defaults(void);
+// One entry per output. The defaults are all off. check replaces every bad value and makes each
+// link group agree with its lowest member.
+void limiter_config_defaults(LimiterOutputConfig set[NUM_OUTPUT_CHANNELS]);
+void limiter_config_check(LimiterOutputConfig set[NUM_OUTPUT_CHANNELS]);
 
 // Recompute and publish coefficients (main loop).  Publishes NULL when no
 // output is enabled, which is what asks for the delay to be released.

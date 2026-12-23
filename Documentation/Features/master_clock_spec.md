@@ -1,6 +1,6 @@
 # Master Clock (MCK) Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the settings belong to the device and save themselves; a preset load leaves them alone). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -107,7 +107,7 @@ GPIOs 23, 24, 25 are CLK_GPOUTn-capable but are board-reserved (control signal /
 #endif
 ```
 
-The default takes effect on factory reset, on first boot before any preset has been saved, and as the migration target when an existing preset's MCK pin is invalid for the running platform (see § 7).
+The default takes effect on a device that never stored its wiring, and as the target when a stored MCK pin is invalid for the running platform (see § 7).
 
 ---
 

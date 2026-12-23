@@ -4,10 +4,11 @@
   {"cmd": "SYS.SERIAL", "addr": 0, "ranges": [[0, null]], "reason": "per-device serial number"},
   {"cmd": "SYS.PLATFORM", "addr": 0, "ranges": [[1, 3], [4, 7]], "reason": "firmware version fields (major, legacy nibbles, minor, patch, beta)"},
   {"cmd": "SYS.BUILD_INFO", "addr": 0, "ranges": [[0, null]], "reason": "git describe and build date"},
-  {"cmd": "STORE.ALL_PARAMS", "addr": 0, "ranges": [[8, 12], [4733, 4736]], "reason": "header fw version; LG Sound Sync runtime present/volume/muted"},
-  {"cmd": "STORE.ALL_PARAMS_CHUNK", "addr": 0, "ranges": [[8, 12], [4733, 4736]], "reason": "header fw version; LG Sound Sync runtime present/volume/muted"},
+  {"cmd": "STORE.ALL_PARAMS", "addr": 0, "ranges": [[8, 12], [4437, 4440]], "reason": "header fw version; LG Sound Sync runtime present/volume/muted"},
+  {"cmd": "STORE.ALL_PARAMS_CHUNK", "addr": 0, "ranges": [[8, 12], [4437, 4440]], "reason": "header fw version; LG Sound Sync runtime present/volume/muted"},
 
-  {"cmd": "CS.STATUS", "addr": 0, "ranges": [[1, 2]], "reason": "last-touched slot: 0 after a fresh boot, 0xFF after any Control Surfaces write"},
+  {"cmd": "STORE.SAVE_STATE", "addr": 0, "ranges": [[0, null]], "reason": "save flags, countdown, save counter and pending records"},
+  {"cmd": "CS.STATUS", "addr": 0, "ranges": [[1, 2], [3, 4]], "reason": "last-touched slot, left by whatever ran earlier in this boot; dirty flag, which clears when a change saves itself"},
   {"cmd": "CS.STATUS", "addr": 0, "ranges": [[0, 1]], "sections": ["state_a", "restore"], "reason": "last Control Surfaces result, left by whatever ran earlier in this boot; the script's own CS writes define it from then on"},
 
   {"cmd": "MEAS.SIGGEN_STATUS", "addr": 0, "ranges": [[4, 6], [10, 11]], "reason": "history since boot: set once the generator has run"},

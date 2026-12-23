@@ -40,7 +40,7 @@ static int g_next_preset = -1, g_next_input = -1;
 static uint8_t g_previous = 0xFF;
 static CsAutoConfig g_stored;
 
-volatile bool preset_load_pending, factory_reset_pending, bulk_params_pending, input_source_change_pending;
+volatile bool preset_load_pending, sound_reset_pending, bulk_params_pending, input_source_change_pending;
 volatile bool preset_save_pending;
 volatile uint8_t active_input_source;
 volatile SystemStatusPacket global_status;
@@ -77,6 +77,7 @@ typedef struct { bool pending; float value; } CsOpState;
 typedef struct { uint32_t pend_mask; } CsMultiOp;
 static CsMacroConfig s_macros;
 static uint8_t s_macro_run = 0xFF, s_macro_step;
+static bool s_auto_dispatch;
 static uint32_t s_macro_delay;
 static bool s_macro_fired, s_macro_auto;
 static CsOpState s_macro_op;
@@ -187,7 +188,7 @@ static void reset(bool boot) {
     memset(&g_stored, 0, sizeof g_stored);
     memset((void *)&global_status, 0, sizeof global_status);
     memset(s_fire_count, 0, sizeof s_fire_count);
-    preset_load_pending = factory_reset_pending = bulk_params_pending = input_source_change_pending = false;
+    preset_load_pending = sound_reset_pending = bulk_params_pending = input_source_change_pending = false;
     g_streaming = g_spdif_restart = g_input_restart = g_revert = false;
     g_land_ms = g_land_block_ms = g_restart_ms = g_notes = g_dispatched = 0;
     g_next_preset = g_next_input = -1;
@@ -638,7 +639,7 @@ static void test_arming(void) {
     arm(0, t); run_ms(500);
     CHECK(runs(0) == 0, "an edit takes the current state as its start");
     cs_auto_set_arm(CS_AUTO_ARM_OFF);
-    CHECK(!cs_auto_armed() && !cs_auto_wants_tick() && (cs_auto_config()->flags & CS_AUTO_CFG_DISARMED), "disarmed");
+    CHECK(!cs_auto_armed() && !cs_auto_wants_tick() && (s_auto.flags & CS_AUTO_CFG_DISARMED), "disarmed");
     g_val[CS_NOUN_USER_MUTE][0] = 0; run_ms(100);
     g_val[CS_NOUN_USER_MUTE][0] = 1; run_ms(100);
     cs_auto_set_arm(CS_AUTO_ARM_ON); run_ms(100);
@@ -654,6 +655,17 @@ static void test_arming(void) {
     run_ms(20);
     g_val[CS_NOUN_SPDIF_LOCK][0] = 1; run_ms(100);
     CHECK(!cs_auto_armed() && !s_pending, "disarmed by an automation");
+
+    // Switched off by an automation, the stored switch stays on until someone keeps the change.
+    CsAutoConfig stored;
+    cs_auto_to_store(&stored);
+    CHECK(cs_auto_arm_temporary() && !(stored.flags & CS_AUTO_CFG_DISARMED), "a temporary switch is not stored");
+    cs_auto_arm_undo();
+    CHECK(cs_auto_armed() && !cs_auto_arm_temporary(), "undone");
+    cs_auto_set_arm(CS_AUTO_ARM_OFF);
+    cs_auto_arm_keep();
+    cs_auto_to_store(&stored);
+    CHECK(!cs_auto_arm_temporary() && (stored.flags & CS_AUTO_CFG_DISARMED), "kept");
 
     // Revert: the stored set replaces the live one without firing.
     reset(false);

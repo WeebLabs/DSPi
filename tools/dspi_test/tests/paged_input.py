@@ -511,9 +511,9 @@ def adat_rx_pin_disabled_roundtrip(dev, profile, chk):
         chk.eq(dev.pget_u8("INPUT.ADAT_RX_PIN"), orig, "ADAT pin restored")
 
 
-@test("paged_input", mutating=True, flash=3)
+@test("paged_input", mutating=True, flash=True)
 def source_name_roundtrip(dev, profile, chk):
-    """SOURCE_NAME round-trips, keeps 31 bytes, and restores (flash)."""
+    """SOURCE_NAME round-trips, keeps 31 bytes, and restores."""
     require_page(dev, INPUT)
     src = 6
     orig = dev.pget("INPUT.SOURCE_NAME", addr=src, length=32)

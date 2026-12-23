@@ -29,7 +29,8 @@ import time
 from ..device import Stall, Timeout
 from .. import coreaudio
 from ..framework import test, Skip, REGISTRY
-from ..helpers import band_addr, read_field, read_route, wait_for, write_band, write_route
+from ..helpers import (band_addr, read_field, read_route, save_state, store_pending, wait_for, write_band,
+                       write_route)
 from .. import audio
 
 try:
@@ -203,6 +204,16 @@ def _glitches(dev):
     return None if raw is None or len(raw) < 8 else struct.unpack_from("<II", raw)
 
 
+SAVE_FADE_S = 0.2           # the mute bracket of a save, faded back up
+
+
+def _store_settings(dev):
+    """Save pending settings now: a save that fires during a capture mutes it."""
+    if save_state(dev).pending:
+        store_pending(dev)
+        time.sleep(SAVE_FADE_S)
+
+
 # Capture dump instrumentation (test_failures_diag.md section 8): with
 # DSPI_AUDIO_DUMP=<dir> every capture's raw waveforms + context go to <dir> as
 # sequential .npz files, so a failing full run can be analysed offline.
@@ -274,6 +285,7 @@ def _capture(dev, fn, attempts=3):
     glitch_tries = 0
     heals = 0
     while True:
+        _store_settings(dev)
         before = _glitches(dev)
         result = fn()
         after = _glitches(dev)

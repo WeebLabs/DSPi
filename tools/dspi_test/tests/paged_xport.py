@@ -1,7 +1,7 @@
 """
 Native paged tests for the XPORT page (plan section 5.11): GET shapes and refusals.
 The UART and I2C control configs are never written with a valid value: a SET re-applies the live
-interface and writes flash even when unchanged. Only refusals caught before queueing are exercised.
+interface even when unchanged. Only refusals caught before queueing are exercised.
 """
 
 import struct

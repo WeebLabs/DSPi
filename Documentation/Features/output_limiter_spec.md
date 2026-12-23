@@ -1,6 +1,6 @@
 # Output Limiter Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the limiter is a device setting that saves itself in silence). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -125,31 +125,29 @@ Every SET emits `notify_param_write` at the parameter's offset in `WireBulkParam
 
 ### Control Surfaces
 
-Caps v20 exposes the limiter to user-wired controls as five nouns, each targeting one output: `LIMITER` (enable), `LIMITER_THRESHOLD`, `LIMITER_RELEASE`, `LIMITER_LINK` and the read-only `LIMITER_GR` meter. The writable four dispatch through `vc_set()` to the matching `DYN.LIMITER_*` command exactly as a host SET does, so link-group ganging, clamping and notifications are identical. `LIMITER_GR` reads the same per-packet gain reduction as `DYN.LIMITER_METERS`, in dB. A front-panel edit is a live edit and persists the way section 5.1 describes. The noun table and units are in `control_surfaces_spec.md`.
+Caps v20 exposes the limiter to user-wired controls as five nouns, each targeting one output: `LIMITER` (enable), `LIMITER_THRESHOLD`, `LIMITER_RELEASE`, `LIMITER_LINK` and the read-only `LIMITER_GR` meter. The writable four dispatch through `vc_set()` to the matching `DYN.LIMITER_*` command exactly as a host SET does, so link-group ganging, clamping and notifications are identical. `LIMITER_GR` reads the same per-packet gain reduction as `DYN.LIMITER_METERS`, in dB. A front-panel edit is live and temporary (section 5.1). The noun table and units are in `control_surfaces_spec.md`.
 
 ## 5. Persistence and Bulk Wire Format
 
 ### 5.1 Where the settings live
 
-The limiter settings follow the same persistence flag as the output pin configuration, `output_config_mode` (`STORE.OUTPUT_CONFIG_MODE`). A limiter usually protects specific hardware on specific outputs, so it belongs with the wiring rather than with a listening preset whenever the wiring is device-wide.
+A limiter protects specific hardware on specific outputs, so its settings belong to the device and not to a preset.
 
-| Context | Independent (mode 0) | With preset (mode 1, default) |
-|---|---|---|
-| **Boot** | Device-wide settings from the directory | The startup preset's settings, or defaults for an empty or pre-V39 slot |
-| **Preset load** | Live settings left untouched | The loaded preset's settings, or defaults for an empty or pre-V39 slot |
-| **Active preset deleted** | Live settings left untouched | Defaults |
-| **Factory reset** | Live settings left untouched | Defaults |
-| **Bulk SET (`STORE.ALL_PARAMS`)** | Limiter section ignored | Limiter section applied |
-| **Preset save** | Live settings written into the slot (dormant until the mode changes) | Live settings written into the slot |
-| **`STORE.OUTPUT_CONFIG_SAVE`** | Live settings written device-wide | Live settings written device-wide (dormant until the mode changes) |
+| Context | Limiter settings |
+|---|---|
+| **Boot** | The stored device settings |
+| **Preset load, preset delete, `STORE.RESET_SOUND`** | Left untouched |
+| **Bulk SET (`STORE.ALL_PARAMS`)** | Applied only when the header sets the device flag (`WIRE_FLAG_DEVICE`) |
+| **A change by a host** | Takes effect at once and saves itself, in silence only, so sweeping a threshold never mutes the outputs |
+| **A change by hand on a control, or by an automation** | Temporary. It lasts until a restart, unless `STORE.TEMPORARY` keeps it |
 
-The defaults are every limiter off, -1 dBFS, 100 ms, unlinked. In independent mode a change made with a `DYN.LIMITER_*` SET takes effect at once but only survives a reboot after `STORE.OUTPUT_CONFIG_SAVE`, exactly like a pin change. Switching the mode applies nothing by itself. The new mode takes effect at the next preset load or boot.
+The defaults are every limiter off, -1 dBFS, 100 ms, unlinked. `STORE.SAVE_NOW` stores a waiting change at once.
 
 Whenever a context change alters whether any limiter is on, the lookahead delay switches under the fade in section 2.3.
 
-### 5.2 Directory V22
+### 5.2 Storage
 
-`PresetDirectory` appends a 112-byte `FlashLimiterConfig` after `cs_display`. It holds a version byte (0 = never saved, 1 = current), three reserved bytes, and nine 12-byte records in the same layout as the wire records. The record count is fixed at nine on both platforms so the layout is platform-independent; RP2040 uses the first five. V19 and V21 directories migrate by copying their whole data block, V20 by its prefix ahead of the dropped aux table, and older versions through their existing chains. Every path leaves the block at version 0, which is then seeded with the defaults. A stored block is sanitized on load by the audio path's own rule (NaN takes the default, then values clamp), so corrupt flash cannot reach the audio path.
+The settings are one record of the settings log. A stored record is checked by the audio path's own rule (NaN takes the default, then values clamp), so corrupt flash cannot reach the audio path. Older firmware kept them in the preset directory (V22) or the preset slot (V39), and the first boot of newer firmware converts them.
 
 ### 5.3 Wire format and preset slot
 
@@ -194,7 +192,7 @@ Static RAM: RP2350 about 2.1 KB of BSS (nine 128-byte delay rings, per-output st
 - **Switching one output's limiter off while it is reducing gain.** The output drains. Its ring was measured, so it keeps its own envelope with no threshold and releases to unity at its release rate. No sample overshoots and the gain never steps. Once it reaches exact unity it becomes a plain delay.
 - **Muted and matrix-disabled outputs.** A disabled output is not processed. Its ring is cleared and its limiter state reset, so it re-enters cleanly. A muted output keeps running through the delay with silence.
 - **Signal generator RAW outputs.** A RAW test signal is limited like any other signal on an output whose limiter is on. RAW skips the crossover, so a full-range sweep can reach a tweeter, which is when protection matters most. Signals below the threshold pass bit-exact. For an unaltered full-scale measurement, switch that output's limiter off first.
-- **Preset load, factory reset.** Delay rings and limiter state are cleared with the other delay lines. Whether the settings change follows section 5.1, and a change in the engaged state goes through the section 2.3 switch.
+- **Preset load, sound reset.** Delay rings and limiter state are cleared with the other delay lines. The settings do not change.
 - **Sample-rate change.** Release coefficients are recomputed. The lookahead stays 32 samples, so the attack time in milliseconds scales with the rate.
 - **Fade-to-silence accounting.** While the delay is engaged, `pipeline_max_active_delay_samples()` includes the 32 lookahead samples, so flash and reset brackets wait for the fade to drain through the limiter as well as the delay lines.
 - **Sample peaks, not true peaks.** The limiter holds sample values at or below the threshold. Reconstruction in a DAC can overshoot between samples by up to about 1 dB on worst-case material, which is why the default threshold is -1 dBFS.
@@ -208,5 +206,5 @@ Static RAM: RP2350 about 2.1 KB of BSS (nine 128-byte delay rings, per-output st
 - `main.c`: coefficient recompute on the pending flag and the engage service (soft-mute hold, or a direct switch when nothing is streaming).
 - `vendor/vc_page_dyn.c`: the `DYN.LIMITER_*` handlers, table in `vendor/pages/dyn.def`.
 - `control_surfaces_nouns.c`: the caps v20 limiter nouns, dispatched through `vc_set()` to the `DYN.LIMITER_*` commands.
-- `bulk_params.c`: wire V32 section; the limiter section is applied only when `output_config_mode` is with-preset.
-- `flash_storage.c`: preset slot V39, directory V22 `FlashLimiterConfig`, and `apply_output_config_from_mode()`, the single owner of the live limiter settings across boot, preset load, active-slot delete and factory reset. `preset_save_output_config()` (`STORE.OUTPUT_CONFIG_SAVE`) also saves the limiter.
+- `bulk_params.c`: wire V32 section; the limiter section is applied only with the device flag.
+- `settings_records.c`: the limiter record, its check and its configured copy. `save_policy.c` decides when it is written.

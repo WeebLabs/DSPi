@@ -392,7 +392,7 @@ static VcResult radio_airplay_status_get(VcCtx *c) {
 }
 
 static VcResult radio_airplay_stream_get(VcCtx *c) {
-    if (c->addr > 1) return VC_ERR_VALUE;
+    if (c->addr > 1) return VC_ERR_ADDRESS;
     airplay_stream(c->out, (uint8_t)c->addr);
     return VC_OK;
 }

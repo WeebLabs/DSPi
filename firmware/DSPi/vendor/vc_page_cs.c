@@ -5,6 +5,7 @@
  */
 
 #include "vc_core.h"
+#include "save_policy.h"
 #include "config.h"
 #include "control_surfaces.h"
 #include "cs_automation.h"
@@ -65,32 +66,6 @@ static VcResult cs_ext_status_get(VcCtx *c) {
     CsExtStatusPacket pkt;
     control_surfaces_get_ext_status(&pkt);
     memcpy(c->out, &pkt, sizeof(pkt));
-    return VC_OK;
-}
-
-// ---- Save and revert ----
-
-static VcResult cs_save_set(VcCtx *c) {
-    (void)c;
-    if (cs_save_pending || cs_revert_pending) {
-        cs_report(CS_STATUS_BUSY, CS_TAG_GLOBAL);
-        return VC_ERR_BUSY;
-    }
-    cs_report(CS_STATUS_PENDING, CS_TAG_GLOBAL);
-    __dmb();
-    cs_save_pending = true;
-    return VC_OK;
-}
-
-static VcResult cs_revert_set(VcCtx *c) {
-    (void)c;
-    if (cs_save_pending || cs_revert_pending) {
-        cs_report(CS_STATUS_BUSY, CS_TAG_GLOBAL);
-        return VC_ERR_BUSY;
-    }
-    cs_report(CS_STATUS_PENDING, CS_TAG_GLOBAL);
-    __dmb();
-    cs_revert_pending = true;
     return VC_OK;
 }
 
@@ -185,7 +160,7 @@ static VcResult cs_ir_learn_status_get(VcCtx *c) {
     return VC_OK;
 }
 
-// ARG 1 arms, 0 cancels. A running revert refuses without touching cs_last_status.
+// ARG 1 arms, 0 cancels. A running reload refuses without touching cs_last_status.
 static VcResult cs_ir_learn_set(VcCtx *c) {
     uint8_t rc = control_surfaces_ir_learn_control(c->arg);
     if (rc == CS_STATUS_BUSY) return VC_ERR_BUSY;
@@ -258,7 +233,7 @@ static VcResult cs_macro_fire_set(VcCtx *c) {
     uint8_t idx = (uint8_t)c->addr;
     if (c->src != CTRL_SOURCE_USB && control_surfaces_macro_has_usb_only(idx)) return VC_ERR_BLOCKED;
     uint8_t rc = control_surfaces_macro_fire(idx);
-    if (rc == CS_STATUS_BUSY) return VC_ERR_BUSY;   // revert running; status untouched
+    if (rc == CS_STATUS_BUSY) return VC_ERR_BUSY;   // reload running; status untouched
     if (rc != PIN_CONFIG_SUCCESS) {
         cs_report(rc, (uint8_t)(CS_TAG_MACRO | idx));
         return rc == CS_STATUS_CONDITION_FALSE ? VC_ERR_STATE : VC_ERR_VALUE;
@@ -310,9 +285,8 @@ static VcResult cs_auto_arm_get(VcCtx *c) {
 static VcResult cs_auto_arm_set(VcCtx *c) {
     if (c->in[0] > CS_AUTO_ARM_RESET) return VC_ERR_VALUE;
     if (control_surfaces_busy()) return VC_ERR_BUSY;
-    bool was = cs_auto_armed();
     cs_auto_set_arm(c->in[0]);
-    if (was != cs_auto_armed()) control_surfaces_set_dirty(true);
+    if (save_change_origin() == CHANGE_CONFIGURED) cs_auto_arm_keep();
     return VC_OK;
 }
 
@@ -338,10 +312,10 @@ static VcResult cs_aux_all_get(VcCtx *c) {
     return VC_OK;
 }
 
-// ARG 0 is AUX_STATE, 1 is AUX_LEVEL. Applied at once: no flash, no dirty flag.
+// ARG 0 is AUX_STATE, 1 is AUX_LEVEL. Applied at once.
 static VcResult cs_aux_set(VcCtx *c) {
     uint8_t slot = (uint8_t)c->addr;
-    // A revert in progress refuses without touching cs_last_status (it reports PENDING).
+    // A reload in progress refuses without touching cs_last_status.
     if (control_surfaces_busy()) return VC_ERR_BUSY;
     uint8_t  before_st = control_surfaces_aux_state(slot);
     uint16_t before_lv = control_surfaces_aux_level(slot);
@@ -351,6 +325,7 @@ static VcResult cs_aux_set(VcCtx *c) {
         cs_report(CS_STATUS_INVALID_AUX, slot);
         return VC_ERR_STATE;
     }
+    if (save_change_origin() != CHANGE_AUTOMATIC) control_surfaces_aux_remember(slot);
     uint8_t  st = control_surfaces_aux_state(slot);
     uint16_t lv = control_surfaces_aux_level(slot);
     if (st != before_st || lv != before_lv)

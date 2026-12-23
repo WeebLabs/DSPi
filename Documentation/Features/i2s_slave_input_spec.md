@@ -1,6 +1,6 @@
 # I2S Clock-Slave Input Mode Specification
 
-*Last updated: 2026-11-20 (TX program parks on a slip; C-side start priming). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7). 2026-07-11 (clock-pin mode: UNIFIED vs SPLIT slave pair, role-indexed BCK pin, new clock-pin mode command, slot V29 / directory V14; wire claims two `WireI2SConfig` reserved bytes with no version bump)*
+*Last updated: 2026-12-23 (clock pins are device settings). Previously 2026-11-20 (TX program parks on a slip; C-side start priming). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7). 2026-07-11 (clock-pin mode: UNIFIED vs SPLIT slave pair, role-indexed BCK pin, new clock-pin mode command, slot V29 / directory V14; wire claims two `WireI2SConfig` reserved bytes with no version bump)*
 
 This document specifies the I2S clock-slave input mode: behavior, wiring, the
 complete host-facing control surface (vendor commands, notifications, bulk
@@ -372,13 +372,9 @@ effective input pair moved.
 to the slot tail, on top of the V28 `i2s_clock_mode` byte. Pre-V29 slots read
 the missing bytes as 0 (= unified + unset), the correct defaults; V21..V28
 slots still load via the per-version CRC-range mechanism (backward-compatible
-tail-append). Both are saved by `STORE.PRESET_SAVE` like the rest of the IO
-config and restored on preset load / boot, honoring `output_config_mode`
-exactly like the other IO fields:
-
-- WITH_PRESET: the slot value (device-global directory value as fallback).
-- INDEPENDENT: the device-global directory value (saved via
-  `STORE.OUTPUT_CONFIG_SAVE`).
+tail-append). Since 1.1.7-beta4 both belong to the device, in its wiring record,
+which saves itself and is restored at boot. A preset load never touches them,
+and only the upgrade reads the slot bytes.
 
 Directory format V14 grew the device-global `FlashOutputConfig` by these two
 bytes (29 -> 31 bytes) with an automatic V13 -> V14 migration (frozen

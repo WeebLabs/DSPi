@@ -1,6 +1,6 @@
 # Input Source Switching Specification
 
-*Last updated: 2026-11-16 (sections 2, 3, 5, 9, 10, 11 and 14: host interface on the paged protocol of firmware 1.1.7, current source list)*
+*Last updated: 2026-12-23 (RX pins save themselves; a reset or an empty slot keeps the input). Previously 2026-11-16 (sections 2, 3, 5, 9, 10, 11 and 14: host interface on the paged protocol of firmware 1.1.7, current source list)*
 
 ## 1. Overview
 
@@ -432,22 +432,22 @@ When `STORE.PRESET_LOAD` is issued:
 |-------------|----------|
 | V13+ | The `input_source` field is read. If it differs from the current `active_input_source` and is valid, a deferred switch is queued (`input_source_change_pending`). |
 | V12 and earlier | The input source is left at its current value. No switch occurs. |
-| Unconfigured (empty) slot | Factory defaults applied. Input source set to USB (0). |
+| Unconfigured (empty) slot | The sound goes to its defaults. The input source is left at its current value. |
 
 The switch is deferred to the main loop (same mechanism as the `INPUT.SOURCE` vendor command), so the preset load completes quickly and the mute/switch/unmute sequence runs asynchronously.
 
 ### 5.5 SPDIF RX pin storage
 
-The S/PDIF RX pin is a **device-level** setting, not per-preset. It is stored in the `PresetDirectory` structure (flash sector 0), not in individual preset slots. Changing the RX pin via `INPUT.SPDIF_RX_PIN` changes RAM only. The pin persists through `STORE.OUTPUT_CONFIG_SAVE` in independent mode, or with a preset save in with-preset mode (`output_config_independent_load.md`).
+The S/PDIF RX pin is a **device** setting. It is part of the wiring record and not of a preset. A change through `INPUT.SPDIF_RX_PIN` takes effect at once and saves itself (see "Saving device settings" in `../commands.md`).
 
 ### 5.6 Factory defaults
 
-Applied when loading an empty slot or on factory reset (`STORE.FACTORY_RESET`):
+Used on a new device. `STORE.RESET_SOUND` and an empty slot change neither value:
 
 | Parameter | Default value |
 |-----------|---------------|
 | input_source | 0 (USB) |
-| spdif_rx_pin | 5 (GPIO 5, stored in directory) |
+| spdif_rx_pin | 5 (GPIO 5) |
 
 ---
 

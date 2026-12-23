@@ -18,9 +18,7 @@ _Static_assert(sizeof(UartCtrlConfig) == 8 && sizeof(I2cCtrlConfig) == 8,
 _Static_assert(sizeof(CtrlIfaceStatus) == 8, "XPORT.STATUS is 8 bytes");
 
 static VcResult xport_uart_config_get(VcCtx *c) {
-    UartCtrlConfig cfg;
-    settings_get(REC_UART, &cfg);
-    memcpy(c->out, &cfg, sizeof(cfg));
+    memcpy(c->out, &device_settings.uart, sizeof(UartCtrlConfig));
     return VC_OK;
 }
 
@@ -41,9 +39,7 @@ static VcResult xport_uart_config_set(VcCtx *c) {
 }
 
 static VcResult xport_i2c_config_get(VcCtx *c) {
-    I2cCtrlConfig cfg;
-    settings_get(REC_I2C, &cfg);
-    memcpy(c->out, &cfg, sizeof(cfg));
+    memcpy(c->out, &device_settings.i2c, sizeof(I2cCtrlConfig));
     return VC_OK;
 }
 

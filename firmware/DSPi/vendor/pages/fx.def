@@ -2,157 +2,157 @@
 VC_PAGE(FX, 0x08, 3, "Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer")
 
 VC_CMD(0x10, CROSSFEED_ENABLE, fx_crossfeed_enable_get, fx_crossfeed_enable_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, 0, "Crossfeed on or off (u8 bool)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, 0, "Crossfeed on or off (u8 bool)")
 VC_CMD(0x11, CROSSFEED_PRESET, fx_crossfeed_preset_get, fx_crossfeed_preset_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, 0, "Crossfeed preset (u8, 0 to CROSSFEED_PRESET_CUSTOM)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, 0, "Crossfeed preset (u8, 0 to CROSSFEED_PRESET_CUSTOM)")
 VC_CMD(0x12, CROSSFEED_FREQ, fx_crossfeed_float_get, fx_crossfeed_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, 0, "Custom preset cutoff in Hz (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, 0, "Custom preset cutoff in Hz (f32, clamped)")
 VC_CMD(0x13, CROSSFEED_FEED, fx_crossfeed_float_get, fx_crossfeed_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, 1, "Custom preset feed level in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, 1, "Custom preset feed level in dB (f32, clamped)")
 VC_CMD(0x14, CROSSFEED_ITD, fx_crossfeed_itd_get, fx_crossfeed_itd_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, 0, "Interaural time delay on or off (u8 bool)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, 0, "Interaural time delay on or off (u8 bool)")
 VC_CMD(0x15, CROSSFEED_OUTPUTS, fx_crossfeed_outputs_get, fx_crossfeed_outputs_set,
-       NONE, 1, 1, 1, 0, 0, "Output pairs crossfeed applies to (u8 mask, masked to the slot count)")
+       NONE, 1, 1, 1, 0, REC_SOUND, 0, "Output pairs crossfeed applies to (u8 mask, masked to the slot count)")
 
 VC_CMD(0x20, SUBHARM_ENABLE, fx_subharm_enable_get, fx_subharm_enable_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, 0, "Subharmonic synth on or off (u8 bool)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, 0, "Subharmonic synth on or off (u8 bool)")
 VC_CMD(0x21, SUBHARM_LOW, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_LOW, "24-36 Hz band level in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_LOW, "24-36 Hz band level in dB (f32, clamped)")
 VC_CMD(0x22, SUBHARM_HIGH, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_HIGH, "36-56 Hz band level in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_HIGH, "36-56 Hz band level in dB (f32, clamped)")
 VC_CMD(0x23, SUBHARM_TOP, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_TOP, "56-80 Hz band level in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_TOP, "56-80 Hz band level in dB (f32, clamped)")
 VC_CMD(0x24, SUBHARM_BOOST, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_BOOST, "LF boost in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_BOOST, "LF boost in dB (f32, clamped)")
 VC_CMD(0x25, SUBHARM_MASK, fx_subharm_mask_get, fx_subharm_mask_set,
-       NONE, 2, 2, 2, 0, 0, "Outputs the synth feeds (u16 mask)")
+       NONE, 2, 2, 2, 0, REC_SOUND, 0, "Outputs the synth feeds (u16 mask)")
 VC_CMD(0x26, SUBHARM_SELECT, fx_subharm_select_get, fx_subharm_select_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, 0, "Selectivity mode (u8, clamped to SUBHARM_SELECT_MODE_MAX)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, 0, "Selectivity mode (u8, clamped to SUBHARM_SELECT_MODE_MAX)")
 VC_CMD(0x27, SUBHARM_DEPTH, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_DEPTH, "Selectivity depth in percent (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_DEPTH, "Selectivity depth in percent (f32, clamped)")
 VC_CMD(0x28, SUBHARM_HOLD, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_HOLD, "Selectivity hold in ms (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_HOLD, "Selectivity hold in ms (f32, clamped)")
 VC_CMD(0x29, SUBHARM_CEILING, fx_subharm_float_get, fx_subharm_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_SH_CEILING, "Output ceiling in dBFS (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_SH_CEILING, "Output ceiling in dBFS (f32, clamped)")
 VC_CMD(0x2A, SUBHARM_LINK, fx_subharm_link_get, fx_subharm_link_set,
-       NONE, 1, 1, 1, 0, 0, "Link output pairs (u8 bool)")
+       NONE, 1, 1, 1, 0, REC_SOUND, 0, "Link output pairs (u8 bool)")
 VC_CMD(0x2B, SUBHARM_SOLO, fx_subharm_solo_get, fx_subharm_solo_set,
-       NONE, 1, 1, 1, 0, 0, "Monitor the synth alone (u8 bool, never persisted)")
+       NONE, 1, 1, 1, 0, REC_SOUND, 0, "Monitor the synth alone (u8 bool, never persisted)")
 VC_CMD(0x2E, SUBHARM_HEADROOM, fx_subharm_headroom_get, VC_NONE,
-       NONE, 4, 0, 0, 0, 0, "Worst-case gain of the current settings in dB (f32)")
+       NONE, 4, 0, 0, 0, REC_NO_SET, 0, "Worst-case gain of the current settings in dB (f32)")
 VC_CMD(0x2F, SUBHARM_METER, fx_subharm_meter_get, VC_NONE,
-       NONE, VC_LEN_VAR, 0, 0, 0, 0, "Synth output level per output (u16 each, 0 to 32767)")
+       NONE, VC_LEN_VAR, 0, 0, 0, REC_NO_SET, 0, "Synth output level per output (u16 each, 0 to 32767)")
 
 VC_CMD(0x40, PSYBASS_ENABLE, fx_psybass_enable_get, fx_psybass_enable_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, 0, "Psychoacoustic bass on or off (u8 bool)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, 0, "Psychoacoustic bass on or off (u8 bool)")
 VC_CMD(0x41, PSYBASS_CUTOFF, fx_psybass_float_get, fx_psybass_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_PB_CUTOFF, "Cutoff in Hz (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_PB_CUTOFF, "Cutoff in Hz (f32, clamped)")
 VC_CMD(0x42, PSYBASS_HARMONICS, fx_psybass_float_get, fx_psybass_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_PB_HARMONICS, "Harmonic mix level in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_PB_HARMONICS, "Harmonic mix level in dB (f32, clamped)")
 VC_CMD(0x43, PSYBASS_DRIVE, fx_psybass_float_get, fx_psybass_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_PB_DRIVE, "Odd-path drive in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_PB_DRIVE, "Odd-path drive in dB (f32, clamped)")
 VC_CMD(0x44, PSYBASS_CHARACTER, fx_psybass_float_get, fx_psybass_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_PB_CHARACTER, "Even to odd character in percent (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_PB_CHARACTER, "Even to odd character in percent (f32, clamped)")
 VC_CMD(0x45, PSYBASS_ORIGINAL, fx_psybass_float_get, fx_psybass_float_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, FX_PB_ORIGINAL, "Original low-band level in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, FX_PB_ORIGINAL, "Original low-band level in dB (f32, clamped)")
 VC_CMD(0x46, PSYBASS_MASK, fx_psybass_mask_get, fx_psybass_mask_set,
-       NONE, 2, 2, 2, 0, 0, "Outputs psychoacoustic bass applies to (u16 mask)")
+       NONE, 2, 2, 2, 0, REC_SOUND, 0, "Outputs psychoacoustic bass applies to (u16 mask)")
 
 VC_CMD(0x60, TUBE_ENABLE, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_ENABLED, "Tube preamp on or off (f32)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_ENABLED, "Tube preamp on or off (f32)")
 VC_CMD(0x61, TUBE_OUTPUT_MASK, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, 0, TUBE_PARAM_OUTPUT_MASK, "Outputs the tube applies to (f32, rounded to u16)")
+       NONE, 4, 4, 4, 0, REC_SOUND, TUBE_PARAM_OUTPUT_MASK, "Outputs the tube applies to (f32, rounded to u16)")
 VC_CMD(0x62, TUBE_TYPE, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_TUBE_TYPE, "Tube type (f32, rounded and clamped); a stock type also rewrites its row")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_TUBE_TYPE, "Tube type (f32, rounded and clamped); a stock type also rewrites its row")
 VC_CMD(0x63, TUBE_DRIVE, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_DRIVE_DB, "Drive in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_DRIVE_DB, "Drive in dB (f32, clamped)")
 VC_CMD(0x64, TUBE_BIAS, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_BIAS_PCT, "Bias in percent (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_BIAS_PCT, "Bias in percent (f32, clamped)")
 VC_CMD(0x65, TUBE_ASYM, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_ASYM_DB, "Asymmetry in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_ASYM_DB, "Asymmetry in dB (f32, clamped)")
 VC_CMD(0x66, TUBE_HARDNESS, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_HARDNESS_PCT, "Hardness in percent (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_HARDNESS_PCT, "Hardness in percent (f32, clamped)")
 VC_CMD(0x67, TUBE_SAG, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_SAG_PCT, "Sag in percent (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_SAG_PCT, "Sag in percent (f32, clamped)")
 VC_CMD(0x68, TUBE_RECTIFIER, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_RECTIFIER, "Rectifier type (f32, rounded and clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_RECTIFIER, "Rectifier type (f32, rounded and clamped)")
 VC_CMD(0x69, TUBE_XFMR_ENABLE, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_XFMR_ENABLED, "Output transformer on or off (f32)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_XFMR_ENABLED, "Output transformer on or off (f32)")
 VC_CMD(0x6A, TUBE_XFMR_DAMPING, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_XFMR_DAMPING, "Transformer damping (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_XFMR_DAMPING, "Transformer damping (f32, clamped)")
 VC_CMD(0x6B, TUBE_XFMR_RES, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_XFMR_RES_HZ, "Transformer resonance in Hz (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_XFMR_RES_HZ, "Transformer resonance in Hz (f32, clamped)")
 VC_CMD(0x6C, TUBE_MIX, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_MIX_PCT, "Wet mix in percent (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_MIX_PCT, "Wet mix in percent (f32, clamped)")
 VC_CMD(0x6D, TUBE_TRIM, fx_tube_get, fx_tube_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, TUBE_PARAM_TRIM_DB, "Output trim in dB (f32, clamped)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, TUBE_PARAM_TRIM_DB, "Output trim in dB (f32, clamped)")
 
 #if PICO_RP2350
 VC_CMD(0x80, UPMIX_CONFIG, fx_upmix_config_get, fx_upmix_config_set,
-       INDEX, 44, 44, 44, VC_F_DEFERRED, 0, "Config of profile wValue, UpmixConfigPacket bytes 0 to 43")
+       INDEX, 44, 44, 44, VC_F_DEFERRED, REC_SOUND, 0, "Config of profile wValue, UpmixConfigPacket bytes 0 to 43")
 VC_CMD(0x81, UPMIX_STATUS, fx_upmix_status_get, VC_NONE,
-       NONE, 32, 0, 0, 0, 0, "Live upmixer telemetry (UpmixStatus)")
+       NONE, 32, 0, 0, 0, REC_NO_SET, 0, "Live upmixer telemetry (UpmixStatus)")
 VC_CMD(0x82, UPMIX_ROUTE, fx_upmix_route_get, fx_upmix_route_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, 0, "Routing of one generated channel, wValue = (profile << 8) | channel (UpmixRoute; trim clamped, reserved flag bits refused)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, 0, "Routing of one generated channel, wValue = (profile << 8) | channel (UpmixRoute; trim clamped, reserved flag bits refused)")
 VC_CMD(0x83, UPMIX_CONFIG_EXT, fx_upmix_ext_get, fx_upmix_ext_set,
-       INDEX, 36, 36, 36, VC_F_DEFERRED, 0, "Sources, active counts, back offset and routes of profile wValue, UpmixConfigPacket bytes 44 to 79")
+       INDEX, 36, 36, 36, VC_F_DEFERRED, REC_SOUND, 0, "Sources, active counts, back offset and routes of profile wValue, UpmixConfigPacket bytes 44 to 79")
 VC_CMD(0x90, UPMIX_ENABLE, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_ENABLED, "Upmixer on or off (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_ENABLED, "Upmixer on or off (f32)")
 VC_CMD(0x91, UPMIX_CENTER_MODE, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_CENTER_MODE, "Centre mode (f32, rounded and clamped)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_CENTER_MODE, "Centre mode (f32, rounded and clamped)")
 VC_CMD(0x92, UPMIX_SURROUND_MODE, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_SURROUND_MODE, "Surround mode (f32, rounded and clamped to 0-2)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_SURROUND_MODE, "Surround mode (f32, rounded and clamped to 0-2)")
 VC_CMD(0x93, UPMIX_STRENGTH, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_STRENGTH, "Strength in percent (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_STRENGTH, "Strength in percent (f32)")
 VC_CMD(0x94, UPMIX_CENTER_WIDTH, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_CENTER_WIDTH, "Centre width in percent (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_CENTER_WIDTH, "Centre width in percent (f32)")
 VC_CMD(0x95, UPMIX_THRESHOLD, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_THRESHOLD, "Correlation threshold in percent (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_THRESHOLD, "Correlation threshold in percent (f32)")
 VC_CMD(0x96, UPMIX_ATTACK, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_ATTACK, "Steering attack in ms (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_ATTACK, "Steering attack in ms (f32)")
 VC_CMD(0x97, UPMIX_RELEASE, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_RELEASE, "Steering release in ms (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_RELEASE, "Steering release in ms (f32)")
 VC_CMD(0x98, UPMIX_DET_HPF, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_DET_HPF, "Detector high-pass in Hz (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_DET_HPF, "Detector high-pass in Hz (f32)")
 VC_CMD(0x99, UPMIX_SUR_DELAY, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_SUR_DELAY, "Surround delay in ms (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_SUR_DELAY, "Surround delay in ms (f32)")
 VC_CMD(0x9A, UPMIX_SUR_HPF, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_SUR_HPF, "Surround high-pass in Hz (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_SUR_HPF, "Surround high-pass in Hz (f32)")
 VC_CMD(0x9B, UPMIX_SUR_LPF, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_SUR_LPF, "Surround low-pass in Hz (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_SUR_LPF, "Surround low-pass in Hz (f32)")
 VC_CMD(0x9C, UPMIX_DECORR, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_DECORR, "Surround decorrelation in percent (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_DECORR, "Surround decorrelation in percent (f32)")
 VC_CMD(0x9D, UPMIX_PRESENCE, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_PRESENCE, "Centre presence in dB (f32)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_PRESENCE, "Centre presence in dB (f32)")
 VC_CMD(0x9E, UPMIX_SOURCE_A, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_SRC_A, "Source A input channel (f32, rounded; above 7 refused)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_SRC_A, "Source A input channel (f32, rounded; above 7 refused)")
 VC_CMD(0x9F, UPMIX_SOURCE_B, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_SRC_B, "Source B input channel (f32, rounded; above 7 refused)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_SRC_B, "Source B input channel (f32, rounded; above 7 refused)")
 VC_CMD(0xA0, UPMIX_ACTIVE_COUNTS, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_ACTIVE_COUNTS, "Input counts served, bit k = 2(k+1) channels (f32, rounded; bits above 3 refused)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_ACTIVE_COUNTS, "Input counts served, bit k = 2(k+1) channels (f32, rounded; bits above 3 refused)")
 VC_CMD(0xA1, UPMIX_BACK_OFFSET, fx_upmix_param_get, fx_upmix_param_set,
-       INDEX, 4, 4, 4, VC_F_DEFERRED, UPMIX_PARAM_BACK_OFFSET, "Back pair arrival after the sides in ms (f32, stored as sent, used clamped to 0-10)")
+       INDEX, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, UPMIX_PARAM_BACK_OFFSET, "Back pair arrival after the sides in ms (f32, stored as sent, used clamped to 0-10)")
 #endif
 
 VC_CMD(0xB0, SPATIAL_CONFIG, fx_spatial_config_get, fx_spatial_config_set,
-       NONE, 32, 32, 32, VC_F_DEFERRED, 0, "Whole spatializer config (SpatialConfigPacket); floats clamped, a mode above 1 or a non-finite float refused")
+       NONE, 32, 32, 32, VC_F_DEFERRED, REC_SOUND, 0, "Whole spatializer config (SpatialConfigPacket); floats clamped, a mode above 1 or a non-finite float refused")
 VC_CMD(0xB1, SPATIAL_ENABLE, fx_spatial_u8_get, fx_spatial_u8_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, SPATIAL_PARAM_ENABLED, "Spatializer on or off (u8 bool)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_ENABLED, "Spatializer on or off (u8 bool)")
 VC_CMD(0xB2, SPATIAL_MODE, fx_spatial_u8_get, fx_spatial_u8_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED, SPATIAL_PARAM_MODE, "Mode: 0 width, 1 crosstalk cancellation (u8; above 1 refused)")
+       NONE, 1, 1, 1, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_MODE, "Mode: 0 width, 1 crosstalk cancellation (u8; above 1 refused)")
 VC_CMD(0xB3, SPATIAL_PAIRS, fx_spatial_u8_get, fx_spatial_u8_set,
-       NONE, 1, 1, 1, 0, SPATIAL_PARAM_PAIRS, "Output pairs it runs on (u8 mask, masked to the pair count)")
+       NONE, 1, 1, 1, 0, REC_SOUND, SPATIAL_PARAM_PAIRS, "Output pairs it runs on (u8 mask, masked to the pair count)")
 VC_CMD(0xB4, SPATIAL_WIDTH, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_WIDTH, "Side width above the shelf corner in percent (f32, clamped 0-200)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_WIDTH, "Side width above the shelf corner in percent (f32, clamped 0-200)")
 VC_CMD(0xB5, SPATIAL_BASS_WIDTH, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_BASS_WIDTH, "Side width below the shelf corner in percent (f32, clamped 0-200)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_BASS_WIDTH, "Side width below the shelf corner in percent (f32, clamped 0-200)")
 VC_CMD(0xB6, SPATIAL_SHELF, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_SHELF, "Width shelf corner in Hz (f32, clamped 100-1500)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_SHELF, "Width shelf corner in Hz (f32, clamped 100-1500)")
 VC_CMD(0xB7, SPATIAL_SPAN, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_SPAN, "Speaker half-angle for crosstalk cancellation in degrees (f32, clamped 5-30)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_SPAN, "Speaker half-angle for crosstalk cancellation in degrees (f32, clamped 5-30)")
 VC_CMD(0xB8, SPATIAL_ATTEN, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_ATTEN, "Crosstalk cancellation attenuation per pass in dB (f32, clamped 2.5-20)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_ATTEN, "Crosstalk cancellation attenuation per pass in dB (f32, clamped 2.5-20)")
 VC_CMD(0xB9, SPATIAL_MID, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_MID, "Crosstalk cancellation mid-path amount in percent (f32, clamped 0-100)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_MID, "Crosstalk cancellation mid-path amount in percent (f32, clamped 0-100)")
 VC_CMD(0xBA, SPATIAL_TRIM, fx_spatial_f32_get, fx_spatial_f32_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED, SPATIAL_PARAM_TRIM, "Spatializer output trim in dB (f32, clamped -12-0)")
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_SOUND, SPATIAL_PARAM_TRIM, "Spatializer output trim in dB (f32, clamped -12-0)")

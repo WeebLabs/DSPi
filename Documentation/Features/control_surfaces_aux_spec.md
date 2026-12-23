@@ -4,7 +4,7 @@
 `control_surfaces_spec.md`, which remains authoritative for bindings,
 components, actions and the validity model.*
 
-*Last updated: 2026-12-21 (caps v27: `targets` is a slot mask with exactly one bit, the aux slot layout in 2.1 follows the new `CsBinding`, and groups are gone). Previously 2026-11-16 (section 3 and the command names on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (`CS_AUX_X_BOOT_SAVED` boots as a person last left the output, sections 2.2 and 4; edits save themselves). Previously 2026-12-21 (caps v27: `targets` is a slot mask with exactly one bit, the aux slot layout in 2.1 follows the new `CsBinding`, and groups are gone). Previously 2026-11-16 (section 3 and the command names on the paged protocol of firmware 1.1.7)*
 
 An auxiliary output is a GPIO the firmware attaches no audio meaning to. It
 exists so a front panel can switch and dim things the firmware does not know
@@ -116,7 +116,7 @@ aux name.
 | Bit | Name | Applies to | Meaning |
 |-----|------|-----------|---------|
 | `0x01` | `CS_AUX_X_BOOT_ON` | both | the output boots on (clear = boots off) |
-| `0x02` | `CS_AUX_X_BOOT_SAVED` | both | `CS.SAVE` folds the live flag and level into `CS_AUX_X_BOOT_ON` and `value` before writing |
+| `0x02` | `CS_AUX_X_BOOT_SAVED` | both | the output boots as a person or a host last left it; `CS_AUX_X_BOOT_ON` and `value` are then unused |
 | `0x04` | `CS_AUX_X_LINEAR` | `AUX_PWM` only | linear duty instead of the squared perceptual curve; rejected on `AUX_OUT` |
 | | `CS_AUX_X_MASK` = `0x07` | | any other bit set is `CS_STATUS_INVALID_VALUE` |
 
@@ -207,11 +207,11 @@ output, or the level noun targets a non-PWM aux slot". Its caps v17 meaning
 
 ---
 
-## 4. Boot, save and revert
+## 4. Boot, saving and discarding
 
-**Boot.** The flag comes from `CS_AUX_X_BOOT_ON` and the level from `value`,
-whether or not `CS_AUX_X_BOOT_SAVED` is set. That bit changes only what a save
-writes into those two fields, never how they are read at boot. The delay
+**Boot.** The flag comes from `CS_AUX_X_BOOT_ON` and the level from `value`.
+With `CS_AUX_X_BOOT_SAVED` set, both come from the state the output was last left
+in instead. The delay
 filter does not apply to the boot value; the pin
 comes up at it directly. Aux slots are applied **before** every other slot
 and before the display pages load, so a control or page that targets one
@@ -224,34 +224,25 @@ lower-numbered non-aux slot used to win.
 switched to an output (or, for PWM, before the pin is muxed to the slice), so
 a relay never sees a glitch through the off state on the way up.
 
-**Save (`CS.SAVE`).** `control_surfaces_aux_prepare_save()` runs first.
-For every up aux slot carrying `CS_AUX_X_BOOT_SAVED` it copies the live flag
-into `CS_AUX_X_BOOT_ON` and, on `AUX_PWM`, the live level into `value`. The
-whole Control Surfaces config then persists in the one directory write.
-Toggling an output never writes flash and never sets the dirty flag.
+**Saving.** The configuration of the slot saves itself like every other binding
+(see "Saving device settings" in `../commands.md`). The live state is kept
+apart from it, in a record that is written in silence only. Toggling an output
+therefore never interrupts the audio and never sets the dirty flag. A change made
+by an automation is not remembered.
 
-**Revert (`CS.REVERT`).** Reloads the stored config, but carries the live
-flag and level of every up aux slot across to the slot that reloads with the
-same type. A revert therefore never snaps a relay to its boot value. The pin
-is released and reclaimed during the reload, a gap of microseconds, exactly as
-for any LED.
+**Discarding a save hold.** The device reloads the stored config, but carries the
+live flag and level of every up aux slot across to the slot that reloads with the
+same type. A relay therefore never snaps to its boot value. The pin is released
+and reclaimed during the reload, a gap of microseconds, exactly as for any LED.
 
 **Same-type re-apply.** A host `CS.BINDING` SET on an aux slot that keeps
 the same type (a rename, a delay change, a ceiling change, a boot-field edit)
 also keeps the live value. Changing the type resets the slot to its boot
 value.
 
-**Dirty flag caveat.** Because live values are not configuration, they are not
-part of the dirty flag. One consequence follows for `BOOT_SAVED` slots. A save
-can change the stored boot fields while the flag reads clear, and a later
-revert restores those newly saved values rather than the ones from before the
-save. Hosts that show "unsaved changes" should treat `BOOT_SAVED` slots as
-always potentially different from flash.
-
-**Never on change.** There is deliberately no "remember on every change" mode.
-A flash write freezes the audio clocks for roughly 44 ms, so a mode that
-persisted on every toggle would put a flash write behind a front-panel button.
-`CS_AUX_X_BOOT_SAVED` covers the same intent at save time instead.
+**Wear and noise.** A flash write mutes the outputs for a moment, so a toggle must
+not cause one while audio plays. Remembering the state waits for silence for that
+reason.
 
 ---
 
@@ -363,7 +354,7 @@ what keeps the amp from waking up with the device. Add an `off_delay` on slot
 The encoder dims the lamp and the button switches it. That switch is the part
 caps v17 could not do without a second indicator binding; the flag now gates
 the same pin the level drives. `CS_AUX_X_BOOT_SAVED` brings the lamp back at
-the brightness and on/off position it had at the last save.
+the brightness and on/off position it was last left in.
 
 ### 7.3 Aux as a menu item
 
@@ -401,11 +392,11 @@ display page is therefore three slots of the sixteen.
 
 ---
 
-## 9. Persistence and migration (directory V21)
+## 9. Persistence and migration (directory V21, before 1.1.7-beta4)
 
 Aux components persist inside `CsFlashConfig`, the 388-byte bindings blob,
 like every other slot. Nothing else was added to flash. The blob is
-board-level, so it survives preset changes and a factory reset, and it is not
+board-level, so it survives preset changes and a sound reset, and it is not
 part of `WireBulkParams`.
 
 `DIR_VERSION_CURRENT` is 21, and **V21 is byte-identical to V19** (3035

@@ -1,47 +1,47 @@
 // Grammar: Documentation/Features/vendor_command_overhaul_plan.md section 8.3.
-VC_PAGE(SYS, 0x01, 2, "Discovery, identity, device name, last result, bootloader, system and stream telemetry")
+VC_PAGE(SYS, 0x01, 3, "Discovery, identity, device name, last result, bootloader, system and stream telemetry")
 
 VC_CMD(0x10, PROTOCOL_INFO, sys_protocol_info_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "Protocol magic, version, page count and transfer limits")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "Protocol magic, version, page count and transfer limits")
 VC_CMD(0x11, PAGE_LIST, sys_page_list_get, VC_NONE,
-       NONE, VC_LEN_VAR, 0, 0, 0, 0, "Page number and revision of every implemented page")
+       NONE, VC_LEN_VAR, 0, 0, 0, REC_NO_SET, 0, "Page number and revision of every implemented page")
 VC_CMD(0x12, PAGE_COMMANDS, sys_page_commands_get, VC_NONE,
-       PAGE, 64, 0, 0, 0, 0, "GET then SET bitmaps of the commands a page implements")
+       PAGE, 64, 0, 0, 0, REC_NO_SET, 0, "GET then SET bitmaps of the commands a page implements")
 VC_CMD(0x13, COMMAND_INFO, sys_command_info_get, VC_NONE,
-       PAGE_CMD, 8, 0, 0, 0, 0, "Flags, sizes and address kind of one command")
+       PAGE_CMD, 8, 0, 0, 0, REC_NO_SET, 0, "Flags, sizes and address kind of one command")
 VC_CMD(0x14, LAST_RESULT, sys_last_result_get, VC_NONE,
-       NONE, 8, 0, 0, 0, 0, "Result of the last request on this transport")
+       NONE, 8, 0, 0, 0, REC_NO_SET, 0, "Result of the last request on this transport")
 
 VC_CMD(0x20, PLATFORM, sys_platform_get, VC_NONE,
-       NONE, 7, 0, 0, 0, 0, "Platform ID, packed version, output count, then minor, patch and beta numbers")
+       NONE, 7, 0, 0, 0, REC_NO_SET, 0, "Platform ID, packed version, output count, then minor, patch and beta numbers")
 VC_CMD(0x21, SERIAL, sys_serial_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "USB serial number string")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "USB serial number string")
 VC_CMD(0x22, BUILD_INFO, sys_build_info_get, VC_NONE,
-       NONE, 64, 0, 0, 0, 0, "Git describe and build date")
+       NONE, 64, 0, 0, 0, REC_NO_SET, 0, "Git describe and build date")
 VC_CMD(0x23, CORE1_MODE, sys_core1_mode_get, VC_NONE,
-       NONE, 1, 0, 0, 0, 0, "Current core 1 mode: 0 idle, 2 EQ worker (1 is retired)")
+       NONE, 1, 0, 0, 0, REC_NO_SET, 0, "Current core 1 mode: 0 idle, 2 EQ worker (1 is retired)")
 VC_CMD(0x24, DEVICE_NAME, sys_device_name_get, sys_device_name_set,
-       NONE, 32, 1, 32, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Board name, NUL padded; a SET keeps at most 31 bytes")
+       NONE, 32, 1, 32, 0, REC_BOARD_NAME, 0, "Board name, NUL padded; a SET keeps at most 31 bytes")
 VC_CMD(0x25, LED, sys_led_get, sys_led_set,
-       NONE, 4, 1, 1, VC_F_DEFERRED | VC_F_FLASH, 0, "GET u8 LED mode, flags (1 write queued), 0, 0. SET u8 mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); takes effect at once on every board type and is stored device-wide (not per preset, kept by factory reset)")
+       NONE, 1, 1, 1, 0, REC_STATUS_LED, 0, "LED mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); one setting for every board type")
 
 VC_CMD(0x30, ENTER_BOOTLOADER, VC_NONE, sys_enter_bootloader_set,
-       NONE, 0, 0, 0, VC_F_RESTART | VC_F_WIRED_ONLY, 0, "Reboot into the USB bootloader after the reply has gone out")
+       NONE, 0, 0, 0, VC_F_RESTART | VC_F_WIRED_ONLY, REC_NONE, 0, "Reboot into the USB bootloader after the reply has gone out")
 
 VC_CMD(0x40, SYSTEM_STATUS, sys_system_status_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads")
 VC_CMD(0x41, USB_AUDIO_STATUS, sys_usb_audio_status_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "USB audio packets, ring overruns, worst packet gap us, alt, mounted")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "USB audio packets, ring overruns, worst packet gap us, alt, mounted")
 VC_CMD(0x42, BUFFER_STATS, sys_buffer_stats_get, VC_NONE,
-       NONE, 44, 0, 0, 0, 0, "BufferStatsPacket; each read advances its sequence counter")
+       NONE, 44, 0, 0, 0, REC_NO_SET, 0, "BufferStatsPacket; each read advances its sequence counter")
 VC_CMD(0x43, PIPELINE_STATS, sys_pipeline_stats_get, VC_NONE,
-       NONE, 24, 0, 0, 0, 0, "Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes")
+       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes")
 VC_CMD(0x45, SPDIF_TX_STATS, sys_spdif_tx_stats_get, VC_NONE,
-       NONE, 24, 0, 0, 0, 0, "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3")
+       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3")
 VC_CMD(0x4F, STATS_RESET, VC_NONE, sys_stats_reset_set,
-       NONE, 0, 1, 1, 0, 0, "Bitmask; bit 0 resets buffer watermarks and worst-gap fields")
+       NONE, 0, 1, 1, 0, REC_NONE, 0, "Bitmask; bit 0 resets buffer watermarks and worst-gap fields")
 
 VC_CMD(0x50, PIN_STATE, sys_pin_state_get, VC_NONE,
-       NONE, 24, 0, 0, 0, 0, "Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask")
+       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask")
 VC_CMD(0x51, PIN_CLAIMS, sys_pin_claims_get, VC_NONE,
-       NONE, VC_LEN_VAR, 0, 0, 0, 0, "Generation, entry count, then one 4-byte claim per pin use, sorted by GPIO")
+       NONE, VC_LEN_VAR, 0, 0, 0, REC_NO_SET, 0, "Generation, entry count, then one 4-byte claim per pin use, sorted by GPIO")

@@ -41,8 +41,9 @@ The chain back to 1.1.6 ran on 2026-11-16 on one RP2350.
 3. In the same session `reference_rp2350.json` was captured natively. Every translated request in it
    matched the paged reply recorded during step 2, outside the mask.
 
-The `provenance` block of the reference holds the counts and hashes. The translation layer
-(`tools/dspi_test/legacy_map.py`) was deleted afterwards, together with the 1.1.6 capture, the 1.1.6
+That reference was replaced on 2026-12-23 by a native capture of the self-saving firmware, so it carries no
+`provenance` block. The translation layer
+(`tools/dspi_test/legacy_map.py`) was deleted after step 3, together with the 1.1.6 capture, the 1.1.6
 opcode script and its opcode table. All of them are in commit edf11eb and can be recovered from it.
 
 ```bash
@@ -56,15 +57,15 @@ RP2040 reference. Capture one on an RP2040 before using `compare` there.
 ## Sequence
 
 1. Read everything (initial state) and check preconditions.
-2. Baseline: `STORE.ALL_PARAMS` with the baseline blob (the device's own state on capture, the
+2. Baseline: `STORE.ALL_PARAMS`, device sections included, with the baseline blob (the device's own state on capture, the
    reference's blob on compare), then stop and reset the transient engines (siggen, RTA, subharm solo,
    clip latch, buffer watermarks).
 3. Read everything (state A).
 4. Run the writes of the selected tiers, recording each result and the settled `CS.STATUS` after each
    Control Surfaces SET.
 5. Read everything (state B).
-6. Restore from the initial state and read everything again. Any unmasked difference is reported
-   under "restore".
+6. Restore from the initial state, store it (`STORE.SAVE_NOW`) and read everything again. Any unmasked
+   difference is reported under "restore".
 
 ## Use
 
@@ -93,32 +94,31 @@ The siggen history bytes of `MEAS.SIGGEN_STATUS` are masked too.
 
 ## Tiers
 
-- **default**: live DSP state only. No flash, no pins. Restored by the bulk SET.
-- **flash** (`--allow-flash`): Control Surfaces previews, device and source names, a preset name on
-  slot 9, startup, output-config and master volume modes, `ROUTE.MASTER_VOLUME_SAVE`. Restored by
-  writing the old values back, then `CS.SAVE`.
+Changed settings save themselves, so every tier writes flash. The tiers differ in what they touch.
+
+- **default**: live DSP state, volumes and limiter. No pins. Restored by the bulk SET.
+- **flash** (`--allow-flash`): Control Surfaces records, device and source names, a preset name on slot 9,
+  startup preset and volume, save timing. Restored by writing the old values back.
 - **reconfig** (`--allow-reconfig`, RP2350): input-side and storage-only IO settings that touch no
   driven pin while USB is the source: I2S input rate, I2S and ADAT clock modes, ADAT input, S/PDIF
   input pins, block switch and count, I2S RX pins and channel count, BCK pins, clock-pin mode, MCK
-  multiplier and pin, ADAT output pin. Needs USB as source, no I2S slot, the I2S input block off, and
-  output-config mode 1, because the bulk SET is the backstop for pins the firmware will not re-set one
-  at a time.
+  multiplier and pin, ADAT output pin. Needs USB as source, no I2S slot and the I2S input block off. The
+  bulk SET is the backstop for pins the firmware will not re-set one at a time.
 
 ## Excluded, and why
 
-- `SYS.ENTER_BOOTLOADER`, `STORE.FACTORY_RESET`: destructive.
+- `SYS.ENTER_BOOTLOADER`: destructive.
+- `STORE.RESET_SOUND`, `STORE.SAVE_NOW`, `STORE.SAVE_HOLD`, `STORE.TEMPORARY` SETs: they would undo or store
+  what the script just wrote. `tests/saving.py` covers them.
 - `XPORT.UART_CONFIG`, `XPORT.I2C_CONFIG` SETs, `OUTPUT.DAC_MUTE_CONFIG` SET, `OUTPUT.DAC_MUTE_TEST`: can
   cut a control link or pulse a board pin.
 - `OUTPUT.PIN`, `OUTPUT.TYPE`, `CLOCK.MCK_ENABLE` and `OUTPUT.ADAT_TX_ENABLE` SETs, and input source
   switches away from USB: they drive pins or restart the outputs.
-- `OUTPUT.LATENCY` SET: a directory flash write plus an output restart.
+- `OUTPUT.LATENCY` SET: it restarts the outputs.
 - `STORE.ALL_PARAMS` and `STORE.ALL_PARAMS_CHUNK` as scripted SETs: the bulk SET is the restore
   mechanism.
 - `STORE.PRESET_SAVE`, `STORE.PRESET_LOAD`, `STORE.PRESET_DELETE`: they move the last active slot or
   overwrite a preset, which no command can put back.
-- `STORE.OUTPUT_CONFIG_SAVE`, `CS.SAVE` as scripted SETs: no readback shows the stored block.
-- `CS.REVERT`: it leaves every stored non-button binding down with `PIN_IN_USE`, because
-  `control_surfaces_owns_pin()` counts a slot's own stored pins as taken while the revert runs.
 - `CS.AUX_STATE`, `CS.AUX_LEVEL` SETs: they need a live aux output binding, which drives a GPIO.
 - `CS.IR_LEARN_ARM`: it leaves the live receiver in learn mode. The script only cancels.
 - `MEAS.SIGGEN_START`: it would play a sweep on the outputs.

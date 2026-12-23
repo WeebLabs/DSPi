@@ -7,7 +7,7 @@ commands are covered by paged_route, paged_dyn and paged_fx.
 import struct
 
 from ..framework import test
-from ..helpers import push_bulk, read_bulk, read_route, route_addr, set_and_wait, settle, wait_for, write_route
+from ..helpers import push_bulk, read_bulk, read_route, route_addr, wait_for, write_route
 
 
 def _f(v):
@@ -366,16 +366,9 @@ def limiter_engage_follows_enable(dev, profile, chk):
         chk.ok(engaged(1), "pre-test engaged state restored")
 
 
-def _config_mode(dev, mode):
-    """STORE.OUTPUT_CONFIG_MODE is a deferred directory write followed by a restart."""
-    set_and_wait(dev, "STORE.OUTPUT_CONFIG_MODE", bytes([mode]))
-    settle(dev)
-
-
-@test("dynamics", mutating=True, flash=2)
+@test("dynamics", mutating=True)
 def limiter_bulk_roundtrip(dev, profile, chk):
-    """STORE.ALL_PARAMS applies the limiter section in with-preset mode and ignores it in independent mode."""
-    orig_mode = dev.pget_u8("STORE.OUTPUT_CONFIG_MODE")
+    """STORE.ALL_PARAMS applies the limiter section only when its header carries the device flag."""
     before = read_bulk(dev, profile)
     saved = _lim_save(dev, profile)
     last = profile.num_output_channels - 1
@@ -385,24 +378,15 @@ def limiter_bulk_roundtrip(dev, profile, chk):
         for n, v in marked:
             dev.pset_f32(n, v, last)
         blob = read_bulk(dev, profile)
-
-        _config_mode(dev, 1)
-        for n, v in cleared:
-            dev.pset_f32(n, v, last)
-        push_bulk(dev, blob)
-        for n, v in marked:
-            chk.approx(dev.pget_f32(n, last), v, 1e-3, f"with-preset: {n} restored")
-
-        _config_mode(dev, 0)
-        for n, v in cleared:
-            dev.pset_f32(n, v, last)
-        push_bulk(dev, blob)
-        for n, v in cleared:
-            chk.approx(dev.pget_f32(n, last), v, 1e-3, f"independent: {n} untouched")
+        for device, want, what in ((False, cleared, "without the flag the limiter keeps"),
+                                   (True, marked, "with the flag the SET applies")):
+            for n, v in cleared:
+                dev.pset_f32(n, v, last)
+            push_bulk(dev, blob, device=device)
+            for n, v in want:
+                chk.approx(dev.pget_f32(n, last), v, 1e-3, f"{what} {n}")
     finally:
-        _config_mode(dev, orig_mode)
         push_bulk(dev, before)
-        _lim_restore(dev, saved)   # bulk SET skips the limiter in independent mode
     for k, vals in enumerate(saved):
         for n, raw in zip(LIM, vals):
             chk.eq(dev.pget(n, k), raw, f"pre-test out {k} {n} restored")

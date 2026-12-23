@@ -1,5 +1,5 @@
 """
-Control Surfaces noun dispatch, driven through a macro on the live preview (plan section 12, Phase 3A).
+Control Surfaces noun dispatch, driven through a macro (plan section 12, Phase 3A).
 Each case fires steps from an empty macro, checks the effect through the normal GETs and restores the
 target. Every value is harmless: cuts only, effects left as found, bypassed or flat EQ bands.
 """
@@ -9,8 +9,8 @@ import time
 
 from ..device import PagedStall, Stall
 from ..framework import Skip, test
-from ..helpers import BAND_FMT, band_addr, require_page, set_retry_busy
-from ._cs import AUX_TYPES, CS, PENDING, cs_limits, cs_settle, cs_snapshot, cs_status, macro_step, restore_preview
+from ..helpers import BAND_FMT, band_addr, push_bulk, require_page, set_retry_busy
+from ._cs import CS, cs_limits, cs_settle, cs_snapshot, macro_step, restore_records
 
 # CsNoun numbers (control_surfaces.h).
 MASTER_VOLUME, USER_MUTE, PRESET, CLIP, LEVELLER_SPEED = 1, 2, 6, 8, 14
@@ -69,7 +69,7 @@ class _Ctx:
         self.seen = []
 
     def put(self, name, payload, addr, tag):
-        """Preview SET that must apply cleanly; CS.STATUS reports the outcome."""
+        """A record SET that must apply cleanly; CS.STATUS reports the outcome."""
         self.dev.pset(name, payload, addr=addr)
         st = cs_settle(self.dev)
         if st is None or (st["last"], st["slot"]) != (0, tag):
@@ -361,29 +361,22 @@ def _case_preset(c, label, noun, action):
         dev.wait_ready()
         if dev.pget("STORE.ALL_PARAMS") != bulk0:
             chk.note(f"{label}: live state differed from slot {active}; restored from the bulk snapshot")
-            dev.pset("STORE.ALL_PARAMS", bulk0)
-            time.sleep(0.4)
-            dev.wait_ready()
+            push_bulk(dev, bulk0)
         if dev.pget("ROUTE.MASTER_VOLUME") != mv0:
             dev.pset("ROUTE.MASTER_VOLUME", mv0)
         chk.eq(dev.pget("STORE.ALL_PARAMS"), bulk0, f"{label}: live parameters equal the pre-case snapshot")
 
 
-@test("paged_cs_nouns", mutating=True, flash=1)
+@test("paged_cs_nouns", mutating=True, flash=True)
 def pcsn_macro_noun_dispatch(dev, profile, chk):
-    """Every noun dispatch shape fired from a macro changes its target as a host SET would; all restored, CS saved unchanged."""
+    """Every noun dispatch shape fired from a macro changes its target as a host SET would; all restored."""
     require_page(dev, CS)
     lim = cs_limits(dev)
-    st0 = cs_status(dev)
-    if st0["dirty"]:
-        raise Skip("Control Surfaces has an unsaved preview")
-    if st0["last"] == PENDING:
+    if cs_settle(dev) is None:
         raise Skip("a deferred CS request is still pending")
     if dev.pget("CS.EXT_STATUS")[2] != 0xFF:
         raise Skip("a macro is running")
     snap = cs_snapshot(dev, lim)
-    if any(b[0] in AUX_TYPES for b in snap["binding"]):
-        raise Skip("an aux binding exists: SAVE would fold its live value")
     empty_mac = [m for m, r in enumerate(snap["macro"]) if r == bytes(132)]
     if not empty_mac:
         raise Skip("no empty macro")
@@ -398,6 +391,6 @@ def pcsn_macro_noun_dispatch(dev, profile, chk):
     finally:
         for label, v in c.seen:
             chk.note(f"observed {label}: {v}")
-        st = restore_preview(dev, lim, snap)
-    chk.ok((st["last"], st["dirty"]) == (0, 0), f"preview restored and saved clean: {st['raw'][:4].hex()}")
-    chk.eq(cs_snapshot(dev, lim), snap, "records unchanged by the SAVE")
+        st = restore_records(dev, lim, snap)
+    chk.ok((st["last"], st["dirty"]) == (0, 0), f"records restored and saved clean: {st['raw'][:4].hex()}")
+    chk.eq(cs_snapshot(dev, lim), snap, "records unchanged by the save")

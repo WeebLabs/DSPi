@@ -5,6 +5,7 @@
  */
 
 #include "output_latency.h"
+#include "notify.h"
 #include "audio_input.h"
 #include "config.h"
 #include "usb_audio.h"   // output_types, pending type switches
@@ -70,6 +71,22 @@ const OutputLatencyOption *output_latency_find(uint8_t id) {
         if (output_latency_options[i].id == id) return &output_latency_options[i];
     return NULL;
 }
+
+static struct { bool pending; uint8_t id, by; } s_queued;
+
+void output_latency_queue(uint8_t id) {
+    if (id == output_latency_selected()) return;
+    s_queued.pending = true;
+    s_queued.id = id;
+    s_queued.by = (uint8_t)notify_get_source();
+}
+bool output_latency_change_pending(void) { return s_queued.pending; }
+uint8_t output_latency_selected(void) { return s_queued.pending ? s_queued.id : output_latency_requested(); }
+uint8_t output_latency_take(void) {
+    output_latency_request(s_queued.id);
+    return s_queued.by;
+}
+void output_latency_done(void) { s_queued.pending = false; }
 
 bool output_slots_any_pwm(void) {
     for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) {

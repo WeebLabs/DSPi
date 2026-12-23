@@ -1,6 +1,6 @@
 # DSPi Matrix Mixer - Developer Reference
 
-*Last updated: 2026-11-16 (commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (`STORE.RESET_SOUND`). Previously 2026-11-16 (commands on the paged protocol of firmware 1.1.7)*
 
 This document provides complete specifications for implementing control software for the DSPi matrix mixer. All communication occurs via USB vendor control transfers on interface 2.
 
@@ -235,11 +235,11 @@ A GET returns the whole band in the same layout. There is no per-field read. A b
 |---|---|---|---|---|---|---|
 | `STORE.PRESET_SAVE` | 0x02 | 0x10 | SET (zero-length) | slot 0-9 | SET 0 | Save the live state, matrix included, to a slot |
 | `STORE.PRESET_ACTIVE` | 0x02 | 0x14 | GET | none (0) | GET 1 | The active slot |
-| `STORE.FACTORY_RESET` | 0x02 | 0x30 | SET (zero-length) | none (0) | SET 0 | Reset the live state to defaults |
+| `STORE.RESET_SOUND` | 0x02 | 0x30 | SET (zero-length) | none (0) | SET 0 | Reset the live sound to its defaults |
 
-Matrix mixer state is saved with the rest of the live state in a user preset slot (`user_presets_spec.md`). The 1.1.6 "save to the active slot" request (opcode 0x51) is retired. To get the same effect, read `STORE.PRESET_ACTIVE` and send `STORE.PRESET_SAVE` to that slot. There was never a separate "load from flash" request: opcode 0x52, listed here as one in earlier revisions of this document, was the output-config save, now `STORE.OUTPUT_CONFIG_SAVE`. Loading a preset is `STORE.PRESET_LOAD`.
+Matrix mixer state is saved with the rest of the live state in a user preset slot (`user_presets_spec.md`). The 1.1.6 "save to the active slot" request (opcode 0x51) is retired. To get the same effect, read `STORE.PRESET_ACTIVE` and send `STORE.PRESET_SAVE` to that slot. Loading a preset is `STORE.PRESET_LOAD`.
 
-`STORE.FACTORY_RESET` is a zero-length SET with no status byte. Success is the ACK. The reset runs on the main loop after the ACK. It resets all live settings to factory defaults and does NOT erase flash (save to a preset slot with `STORE.PRESET_SAVE` afterwards to persist).
+`STORE.RESET_SOUND` is a zero-length SET with no status byte. Success is the ACK. The reset runs on the main loop after the ACK. It resets the live sound, matrix included, and leaves device settings alone. It does NOT erase flash (save to a preset slot with `STORE.PRESET_SAVE` afterwards to persist).
 
 **Factory Default Matrix Configuration:**
 - Input L → Output 0 at 0dB (enabled)
@@ -323,7 +323,7 @@ R → Out8 (-6dB, phase_invert=1)
 - Gain values are internally converted to linear multipliers: `linear = 10^(dB/20)`
 - Delay values exceeding the maximum are clamped
 - Negative delays are clamped to 0
-- Preset saves and the factory reset are deferred and return no flash result code. Read `STORE.DIRECTORY` to confirm a save. A factory reset is announced by a bulk-invalidated notification (`notification_protocol_v2_spec.md`)
+- Preset saves and the sound reset are deferred and return no flash result code. Read `STORE.DIRECTORY` to confirm a save. A sound reset is announced by a bulk-invalidated notification (`notification_protocol_v2_spec.md`)
 
 ---
 
@@ -350,7 +350,7 @@ R → Out8 (-6dB, phase_invert=1)
 | `ROUTE.OUTPUT_ENABLE_CONFLICT` | 0x05 | 0x24 | GET | output | GET 1 | Core 1 collision check |
 | `FILTER.BAND` | 0x06 | 0x10 | GET, SET | `(channel << 8) \| band` | GET 16, SET 16 | EQ band |
 | `STORE.PRESET_SAVE` | 0x02 | 0x10 | SET (zero-length) | slot 0-9 | SET 0 | Save to a preset slot |
-| `STORE.FACTORY_RESET` | 0x02 | 0x30 | SET (zero-length) | none (0) | SET 0 | Reset to defaults |
+| `STORE.RESET_SOUND` | 0x02 | 0x30 | SET (zero-length) | none (0) | SET 0 | Reset the live sound to its defaults |
 
 ---
 

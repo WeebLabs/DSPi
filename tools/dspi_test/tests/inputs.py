@@ -182,10 +182,8 @@ def block_cut_refused_while_live(dev, profile, chk):
 
 @test("inputs", mutating=True)
 def bulk_push_keeps_live_spdif_block(dev, profile, chk):
-    """On S/PDIF input 1, a bulk SET that clears the S/PDIF switch keeps the block on and the source
-    (output-config mode WITH_PRESET only). Restores the blob and the source."""
-    if dev.pget_u8("STORE.OUTPUT_CONFIG_MODE") != 1:
-        raise Skip("output-config mode is not WITH_PRESET: a bulk SET leaves the input fields live")
+    """On S/PDIF input 1, a bulk SET with the device flag that clears the S/PDIF switch keeps the block on
+    and the source. Restores the blob and the source."""
     saved = input_blocks(dev)
     if not saved["spdif"]:
         raise Skip("the S/PDIF input block is off")
@@ -345,9 +343,9 @@ def dac_hw_mute_test_pulse(dev, profile, chk):
     chk.ok(dev.wait_ready(), "device responsive after test pulse")
 
 
-@test("inputs", mutating=True, flash=2)
+@test("inputs", mutating=True, flash=True)
 def dac_hw_mute_config_roundtrip(dev, profile, chk):
-    """OUTPUT.DAC_MUTE_CONFIG: a valid config on a free GPIO reads back once applied, then restores (flash)."""
+    """OUTPUT.DAC_MUTE_CONFIG: a valid config on a free GPIO reads back once applied, then restores."""
     cfg_now = lambda: dev.pget("OUTPUT.DAC_MUTE_CONFIG", length=16)  # noqa: E731
     before = cfg_now()
     owners = gpio_owners(dev, profile)
@@ -372,9 +370,9 @@ def _source_name(dev, src):
     return dev.pget_ready("INPUT.SOURCE_NAME", src, 32)
 
 
-@test("inputs", mutating=True, flash=8)
+@test("inputs", mutating=True, flash=True)
 def input_source_name_roundtrip(dev, profile, chk):
-    """INPUT.SOURCE_NAME round-trips, keeps 31 bytes, clears on a leading NUL and survives a preset load (flash).
+    """INPUT.SOURCE_NAME round-trips, keeps 31 bytes, clears on a leading NUL and survives a preset load.
     An unknown source, or a high address byte, is VC_ERR_ADDRESS both ways."""
     touched = (INPUT_USB, INPUT_SPDIF, INPUT_SOURCE_MAX)
     orig = {src: _source_name(dev, src) for src in touched}
@@ -399,7 +397,7 @@ def input_source_name_roundtrip(dev, profile, chk):
                          f"SET source {addr:#x}")
         chk.eq(_source_name(dev, INPUT_USB), bytes(32), "a high address byte does not alias source 0")
 
-        occupied = struct.unpack_from("<H", dev.pget("STORE.DIRECTORY", length=7))[0]
+        occupied = struct.unpack_from("<H", dev.pget("STORE.DIRECTORY", length=5))[0]
         active = dev.pget_u8("STORE.PRESET_ACTIVE")
         if occupied & (1 << active):
             dev.pset("STORE.PRESET_LOAD", b"", active)

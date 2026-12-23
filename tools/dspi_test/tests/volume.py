@@ -1,6 +1,6 @@
 """
 Volume group: ROUTE.MASTER_VOLUME and ROUTE.USER_VOLUME range ends, refusals and independence.
-Mute, the master volume mode and save, and the main clamp cases are covered by paged_route.
+Mute, the startup volume and the main clamp cases are covered by paged_route.
 """
 
 from ..framework import test

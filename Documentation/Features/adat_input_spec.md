@@ -1,6 +1,6 @@
 # ADAT Input
 
-*Last updated: 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the settings belong to the device and save themselves; a preset load leaves them alone). Previously 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7)*
 
 ## Overview
 
@@ -216,15 +216,14 @@ source, and routes the clock mode through the same deferred apply as
 
 ## Persistence
 
-Same dual-layer model as the other physical IO config:
+The pin, enable and clock mode belong to the device and save themselves after a
+change (see "Saving device settings" in `../commands.md`). A preset load leaves
+them alone.
 
-- Per-preset: `SLOT_DATA_VERSION` **32** adds `adat_input_pin`,
-  `adat_input_enabled`, `adat_input_clock_mode` to each preset slot. Slots
-  saved before V32 read as pin unset / disabled / master, leaving the
-  device-level config in charge.
-- Device-level: directory version **15** mirrors the same three fields;
-  applied at boot; upgrades from older directories seed the defaults.
-- On preset load/boot, a stored pin that now conflicts falls back to unset
+- `SLOT_DATA_VERSION` **32** added the three fields to each preset slot, and
+  directory version **15** mirrored them. Since 1.1.7-beta4 only the upgrade from
+  older firmware reads those copies.
+- At boot, a stored pin that now conflicts falls back to unset
   (with enable forced off) instead of stealing the GPIO; a stored clock mode
   applies dormantly when ADAT is not the live source.
 

@@ -1,6 +1,6 @@
 # Psychoacoustic Bass Enhancement Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (`STORE.RESET_SOUND`). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -217,7 +217,7 @@ On a bulk SET, all psybass fields are applied and coefficients recompute automat
 ## 5. Persistence
 
 - **Preset slots (flash):** psybass fields are stored per preset from `SLOT_DATA_VERSION` 31. Presets saved by older firmware (V21-V30) load with psybass defaults (disabled, mask 0xFFFF, cutoff 80, harmonics 0, drive 6, character 50, original 0); no data is lost or misread. Preset save (`STORE.PRESET_SAVE`) captures the live psybass state; preset load (`STORE.PRESET_LOAD`) restores it and recomputes coefficients.
-- **Factory reset (`STORE.FACTORY_RESET`):** restores the defaults above.
+- **Sound reset (`STORE.RESET_SOUND`):** restores the defaults above.
 - **Startup:** the boot preset (or factory defaults) determines the psybass state at power-on; the effect is fully initialized before audio starts.
 
 ---

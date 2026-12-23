@@ -1,6 +1,6 @@
 # DSPi Client Update Guide: Firmware 1.1.7
 
-*Last updated: 2026-12-21*
+*Last updated: 2026-12-23 (device settings save themselves, new in 1.1.7-beta4). Previously 2026-12-21*
 
 This is the short version of the host migration guide. It covers only what a client must change to work with firmware 1.1.7. The full guide, [`vendor_protocol_migration_guide.md`](vendor_protocol_migration_guide.md), adds worked examples, every reply layout, transport detail and appendices for the ESP32 front panel, DSPi Console for macOS, DSPi Link and DSPi Terminal. Links in the tables below lead to it when this file has no matching section.
 
@@ -31,6 +31,8 @@ Every 1.1.6 request has page 0, and page 0 has no commands. A 1.1.6 client there
 These are unchanged: the VID and PID, the interface numbers, the USB audio class, the Microsoft OS 2.0 descriptor, the notification endpoint and packets, and the UART and I2C frame format and CRC. Most GET replies are also byte-for-byte the same. Section 7 lists the ones that changed.
 
 The bulk parameter blob changed. `WireBulkParams` was version 32 and 6136 bytes in 1.1.6. In 1.1.7 it is version 40 and 6224 bytes on both platforms. The removed PDM sub output shrank every channel-, output- and pin-sized array by one entry, so most offsets moved (the `PARAM_CHANGED` offsets with them), and new sections were appended. A bulk SET must match the device's version and length exactly, so regenerate your struct. *Updated 2026-12-23.*
+
+1.1.7-beta4 changed how settings are stored. Every device setting now saves itself, so the 1.1.6 save commands have no successor. A preset holds the sound and the input, and never the wiring, the limiter, the decode settings, LG Sound Sync or the master volume. `STORE.SAVE_STATE` shows what still waits to be saved, and `STORE.SAVE_NOW` writes it at once. The rules are in `Documentation/commands.md`, "Saving device settings".
 
 ---
 
@@ -96,7 +98,7 @@ The probe is mandatory because old firmware ignores the page byte. It would run 
 
 **Retry only what is retryable.** Retry unchanged only on `VC_ERR_BUSY`, and on UART and I2C also on status `0x01` and `0x04`. Two quick `FILTER.BAND` writes are the common case: the second is refused as busy until the first is applied, about 1 to 2 ms later.
 
-**The flash busy window.** A write that saves to flash or restarts the outputs (presets, saves, pin and output type changes, factory reset) can make the device miss requests for tens of milliseconds. It shows up as a timeout, not a STALL. On a timeout, wait about 150 ms and retry, up to about four times. This is the same as 1.1.6.
+**The flash busy window.** A write that saves to flash or restarts the outputs (presets, saves, pin and output type changes, the sound reset) can make the device miss requests for tens of milliseconds. It shows up as a timeout, not a STALL. On a timeout, wait about 150 ms and retry, up to about four times. This is the same as 1.1.6.
 
 **Deferred writes.** Many writes are accepted at once and applied by the main loop a moment later. `VC_OK` means the write is queued. Confirm the result by reading the setting back.
 
@@ -262,8 +264,8 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x4E | `UPMIX_GET_STATUS` | R | any | same | `FX.UPMIX_STATUS` (RP2350 only) | `0x0881` | G | `0` | - | 32 |
 | 0x50 | [`GET_STATUS`](#get_status-0x50) | R | any | custom | `MEAS.LEVELS` G, `SYS.SYSTEM_STATUS` G, `SYS.SPDIF_TX_STATS` G, `SYS.USB_AUDIO_STATUS` G, `SYS.PIPELINE_STATS` G, `INPUT.STATUS` G, `DIAG.LOOPBACK_STATS` (DSPI_LOOPBACK) G | `0x0910`, `0x0140`, `0x0145`, `0x0141`, `0x0143`, `0x0311`, `0xF020` | - | see recipe | [see recipe](#get_status-0x50) | see recipe |
 | 0x51 | `SAVE_PARAMS` | W-as-R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
-| 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | any | action | `STORE.OUTPUT_CONFIG_SAVE` | `0x0221` | S0 | `0` | none | 0 |
-| 0x53 | `FACTORY_RESET` | W-as-R | any | action | `STORE.FACTORY_RESET` | `0x0230` | S0 | `0` | none | 0 |
+| 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0x53 | `FACTORY_RESET` | W-as-R | any | action | `STORE.RESET_SOUND` | `0x0230` | S0 | `0` | none | 0 |
 | 0x54 | `SET_INPUT_SOURCE_NAME` | W | any | folded | `INPUT.SOURCE_NAME` | `0x0312` | S | `old` | unchanged | 1-32 |
 | 0x55 | `GET_INPUT_SOURCE_NAME` | R | any | folded | `INPUT.SOURCE_NAME` | `0x0312` | G | `old` | - | 32 |
 | 0x56 | `SET_DEVICE_NAME` | W | any | folded | `SYS.DEVICE_NAME` | `0x0124` | S | `0` | unchanged | 1-32 |
@@ -343,16 +345,16 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0x92 | `PRESET_DELETE` | W-as-R | any | action | `STORE.PRESET_DELETE` | `0x0212` | S0 | `old & 0xFF` | none | 0 |
 | 0x93 | `PRESET_GET_NAME` | R | any | folded | `STORE.PRESET_NAME` | `0x0213` | G | `old & 0xFF` | - | 32 |
 | 0x94 | `PRESET_SET_NAME` | W | any | folded | `STORE.PRESET_NAME` | `0x0213` | S | `old` | unchanged | 1-32 |
-| 0x95 | `PRESET_GET_DIR` | R | any | same | `STORE.DIRECTORY` | `0x0215` | G | `0` | - | 7 |
+| 0x95 | `PRESET_GET_DIR` | R | any | reshaped | `STORE.DIRECTORY` | `0x0215` | G | `0` | new layout | 5 |
 | 0x96 | `PRESET_SET_STARTUP` | W | any | same | `STORE.STARTUP` | `0x0216` | S | `0` | unchanged | 2 |
 | 0x97 | [`PRESET_GET_STARTUP`](#preset_get_startup-0x97) | R | any | custom | `STORE.STARTUP` G, `STORE.DIRECTORY` G | `0x0216`, `0x0215` | - | see recipe | [see recipe](#preset_get_startup-0x97) | see recipe |
-| 0x98 | `SET_OUTPUT_CONFIG_MODE` | W | any | folded | `STORE.OUTPUT_CONFIG_MODE` | `0x0220` | S | `0` | unchanged | 1 |
-| 0x99 | `GET_OUTPUT_CONFIG_MODE` | R | any | folded | `STORE.OUTPUT_CONFIG_MODE` | `0x0220` | G | `0` | - | 1 |
+| 0x98 | `SET_OUTPUT_CONFIG_MODE` | W | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0x99 | `GET_OUTPUT_CONFIG_MODE` | R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
 | 0x9A | `PRESET_GET_ACTIVE` | R | any | same | `STORE.PRESET_ACTIVE` | `0x0214` | G | `0` | - | 1 |
 | 0x9B | `SET_CHANNEL_NAME` | W | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | S | `old` | unchanged | 1-32 |
 | 0x9C | `GET_CHANNEL_NAME` | R | any | folded | `ROUTE.CHANNEL_NAME` | `0x0531` | G | `old` | - | 32 |
-| 0x9D | `CS_SAVE` | W-as-R | any | action | `CS.SAVE` | `0x0A18` | S0 | `0` | none | 0 |
-| 0x9E | `CS_REVERT` | W-as-R | any | action | `CS.REVERT` | `0x0A19` | S0 | `0` | none | 0 |
+| 0x9D | `CS_SAVE` | W-as-R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0x9E | `CS_REVERT` | W-as-R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
 | 0xA0 | `GET_ALL_PARAMS` | R | any | same | `STORE.ALL_PARAMS` | `0x0240` | G | `0` | - | 6224 |
 | 0xA1 | [`SET_ALL_PARAMS`](#set_all_params-0xa1) | W | any | custom | `STORE.ALL_PARAMS` S | `0x0240` | - | see recipe | [see recipe](#set_all_params-0xa1) | see recipe |
 | 0xA2 | `GET_ALL_PARAMS_CHUNK` | R | any | folded | `STORE.ALL_PARAMS_CHUNK` | `0x0241` | G | `old` | - | var |
@@ -407,10 +409,10 @@ Each row covers one 1.1.6 opcode and direction, or one selector value of an opco
 | 0xD1 | `GET_PREAMP_CH` | R | any | folded | `ROUTE.PREAMP` | `0x0540` | G | `old` | - | 4 |
 | 0xD2 | `SET_MASTER_VOLUME` | W | any | folded | `ROUTE.MASTER_VOLUME` | `0x0550` | S | `0` | unchanged | 4 |
 | 0xD3 | `GET_MASTER_VOLUME` | R | any | folded | `ROUTE.MASTER_VOLUME` | `0x0550` | G | `0` | - | 4 |
-| 0xD4 | `SET_MASTER_VOLUME_MODE` | W | any | folded | `ROUTE.MASTER_VOLUME_MODE` | `0x0551` | S | `0` | unchanged | 1 |
-| 0xD5 | `GET_MASTER_VOLUME_MODE` | R | any | folded | `ROUTE.MASTER_VOLUME_MODE` | `0x0551` | G | `0` | - | 1 |
-| 0xD6 | `SAVE_MASTER_VOLUME` | W-as-R | any | action | `ROUTE.MASTER_VOLUME_SAVE` | `0x0552` | S0 | `0` | none | 0 |
-| 0xD7 | `GET_SAVED_MASTER_VOLUME` | R | any | same | `ROUTE.MASTER_VOLUME_SAVED` | `0x0553` | G | `0` | - | 4 |
+| 0xD4 | `SET_MASTER_VOLUME_MODE` | W | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0xD5 | `GET_MASTER_VOLUME_MODE` | R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0xD6 | `SAVE_MASTER_VOLUME` | W-as-R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
+| 0xD7 | `GET_SAVED_MASTER_VOLUME` | R | any | retired | none | - | - | - | [replacement](#retired-opcodes) | - |
 | 0xD8 | `SET_BAND_BYPASS` | W | any | folded | `FILTER.BAND_BYPASS` | `0x0611` | S | `old` | unchanged | 1 |
 | 0xD9 | `GET_BAND_BYPASS` | R | any | folded | `FILTER.BAND_BYPASS` | `0x0611` | G | `old` | - | 1 |
 | 0xDA | `SET_USER_VOLUME` | W | any | folded | `ROUTE.USER_VOLUME` | `0x0560` | S | `0` | unchanged | 4 |
@@ -544,7 +546,7 @@ The old 8-byte reply is split. The device rate is bytes 4 to 7 of `SYS.SYSTEM_ST
 
 ### `PRESET_GET_STARTUP` (0x97)
 
-`STORE.STARTUP` (`0x0216`) answers 2 bytes, `{mode, default slot}`, which is also what its SET takes. The last active slot is byte 4 of `STORE.DIRECTORY` (`0x0215`).
+`STORE.STARTUP` (`0x0216`) answers 2 bytes, `{mode, default slot}`, which is also what its SET takes. The last active slot is byte 4 of `STORE.DIRECTORY` (`0x0215`), which now answers 5 bytes instead of 7. The two mode bytes at its end are gone.
 
 ### `GET_CS_DISPLAY_CFG` (0x28)
 
@@ -575,8 +577,17 @@ These 1.1.6 requests have no command in 1.1.7.
 | 0x50 | `GET_STATUS` `wValue` 6 | R | None. It always read 0 |
 | 0x50 | `GET_STATUS` `wValue` 7 | R | None. It always read 0 |
 | 0x51 | `SAVE_PARAMS` | W-as-R | Read `STORE.PRESET_ACTIVE` (`0x0214`), then send `STORE.PRESET_SAVE` (`0x0210`) with `wValue` = that slot |
+| 0x52 | `SAVE_OUTPUT_CONFIG` | W-as-R | None needed. Wiring, limiter and decode settings save themselves. `STORE.SAVE_NOW` (`0x0222`) writes whatever is still waiting |
+| 0x98 | `SET_OUTPUT_CONFIG_MODE` | W | None. Wiring, limiter and decode settings always belong to the device, and a preset load leaves them alone |
+| 0x99 | `GET_OUTPUT_CONFIG_MODE` | R | None. Assume the old mode 0 (independent) |
+| 0x9D | `CS_SAVE` | W-as-R | None needed. Control Surfaces settings save themselves. `STORE.SAVE_NOW` (`0x0222`) writes whatever is still waiting |
+| 0x9E | `CS_REVERT` | W-as-R | Send `STORE.SAVE_HOLD` (`0x0223`) with 1 before the edits, then 2 to put the stored settings back. It covers every device setting, not only Control Surfaces |
 | 0xB2 | `GET_USB_ERROR_STATS` | R | None. Its six counters always read 0. Live USB health is in `SYS.USB_AUDIO_STATUS` and `SYS.PIPELINE_STATS` |
 | 0xB3 | `RESET_USB_ERROR_STATS` | W-as-R | None. It did nothing. `SYS.STATS_RESET` resets the watermarks |
+| 0xD4 | `SET_MASTER_VOLUME_MODE` | W | None. A preset load never changes the master volume. `ROUTE.STARTUP_VOLUME` (`0x0551`) sets the volume at power on |
+| 0xD5 | `GET_MASTER_VOLUME_MODE` | R | None. Assume the old mode 0 (independent) |
+| 0xD6 | `SAVE_MASTER_VOLUME` | W-as-R | None needed. The device remembers the volume. For a fixed level at power on write `ROUTE.STARTUP_VOLUME` (`0x0551`): u8 1, then f32 dB |
+| 0xD7 | `GET_SAVED_MASTER_VOLUME` | R | Read `ROUTE.STARTUP_VOLUME` (`0x0551`). Bytes 1 to 4 are the fixed level, f32 dB, used when byte 0 is 1 |
 | 0xE9 | `SET_SPDIF_INPUT_ENABLE` | W-as-R | None per input. Set `INPUT.SPDIF_RX_COUNT` (`0x0326`) to cover the input and `INPUT.SPDIF_RX_ENABLE` (`0x0327`) to 1 |
 
 <!-- VC:END RETIRED -->
@@ -590,6 +601,7 @@ Every other GET reply has the same length, layout and values as in 1.1.6, so its
 - `FILTER.BAND` is 16 bytes and replaces the 4-byte `GET_EQ_PARAM` reads (section 6).
 - `ROUTE.MATRIX_ROUTE` is the same length with a new layout (section 6).
 - `STORE.STARTUP` is 2 bytes where `PRESET_GET_STARTUP` was 3.
+- `STORE.DIRECTORY` is 5 bytes where `PRESET_GET_DIR` was 7.
 - `INPUT.I2S_RX_RATE` is 4 bytes where `GET_INPUT_RATE` was 8.
 - `CS.DISPLAY_CONFIG` is 12 bytes where `GET_CS_DISPLAY_CFG` was 16.
 - `GET_STATUS` is replaced by the struct reads in section 6.
@@ -599,7 +611,7 @@ Some values are new even where the length is not. A client that checks values st
 
 - `OUTPUT.TYPE` can read 2, a PWM output, on any slot. `SET_OUTPUT_TYPE` accepted only 0 and 1 in 1.1.6.
 - `OUTPUT.LATENCY_OPTIONS` flag bit 1 (`0x02`, `NOT_PWM`) is set on options 1, 2 and 3 (0.67, 1 and 2 ms). While a slot is PWM, `OUTPUT.LATENCY` refuses them with `VC_ERR_STATE`. *Updated 2026-12-02.*
-- A restore (preset load, factory reset, boot, bulk SET) that leaves a slot PWM never rewrites the stored option. The device runs option 4 (3 ms) instead, so `OUTPUT.LATENCY_STATUS` reports effective ID 4 for a request of 1, 2 or 3 while a slot is PWM. *Updated 2026-12-02.*
+- A restore (boot, bulk SET with the device flag) that leaves a slot PWM never rewrites the stored option. The device runs option 4 (3 ms) instead, so `OUTPUT.LATENCY_STATUS` reports effective ID 4 for a request of 1, 2 or 3 while a slot is PWM. *Updated 2026-12-02.*
 - `OUTPUT.TYPE` SET to 2 is refused with `VC_ERR_STATE` while option 1, 2 or 3 is selected, or when the slot's pins have no rate split. It is refused with `VC_ERR_PIN_IN_USE` on a pin conflict. A refused request leaves the slot's type unchanged. *Added 2026-12-02.*
 - `OUTPUT.PWM_LEVEL` SET is not refused for load. Any slot may run any level, and a slot that overloads Core 1 plays silence gaps. A SET with the level already in effect returns OK and changes nothing. *Updated 2026-12-02.*
 - `OUTPUT.PIN_R` with `0xFF` always resets to the default on a slot that is not PWM. `OUTPUT.PWM_PIN_AVAIL` reports a pin free only when its slice partner is also free. *Added 2026-12-02.*

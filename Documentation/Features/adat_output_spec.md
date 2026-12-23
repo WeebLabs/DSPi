@@ -1,6 +1,6 @@
 # ADAT Bulk Output
 
-*Last updated: 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the config is a device setting that saves itself). Previously 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7)*
 
 ## Overview
 
@@ -139,22 +139,9 @@ the live pin, and defers the hardware apply exactly like the vendor commands.
 
 ## Persistence
 
-ADAT config persists identically to the other physical IO config (output
-types, I2S BCK/MCK, SPDIF RX pin) and honors `output_config_mode`
-(`STORE.OUTPUT_CONFIG_MODE`):
-
-- **WITH_PRESET (1, default):** `adat_enabled`/`adat_pin` are stored in each
-  preset slot (`SLOT_DATA_VERSION` 23) and applied on preset load. Slots saved
-  before V23 leave the current device-level ADAT config untouched.
-- **INDEPENDENT (0):** ADAT config lives in the device-global directory block
-  (`PresetDirectory` V8, `FlashOutputConfig`), is applied at boot, and preset
-  load / factory reset never touch it. `STORE.OUTPUT_CONFIG_SAVE` stores
-  the live ADAT config with the rest of the IO block.
-
-`adat_pin == 0` in flash means "unset, use the platform default". Old
-firmware versions' presets and directories migrate automatically; a V23
-preset loads on old firmware as its version-appropriate prefix (ADAT fields
-ignored).
+ADAT config belongs to the device, like the output types, the I2S clocks and the
+S/PDIF RX pins. A change takes effect at once and saves itself (see "Saving
+device settings" in `../commands.md`). A preset load never touches it.
 
 ## App integration patterns
 
@@ -167,8 +154,7 @@ Enable flow:
    `OUTPUT.ADAT_TX_STATUS`). If
    `rate_ok=0` the device is above 48 kHz; the stream starts when the rate
    drops, with another 0x08 event.
-4. Persist: in WITH_PRESET mode save the preset (`STORE.PRESET_SAVE`); in INDEPENDENT mode
-   send `STORE.OUTPUT_CONFIG_SAVE`.
+4. Nothing else is needed. The change saves itself.
 
 Rate handling: apps do not need to manage the 48 kHz restriction. Selecting
 96 kHz suspends the stream (event with `active=0, enabled=1`); returning to

@@ -69,9 +69,17 @@ bool output_latency_floor_changes(bool on, uint8_t source);
 // Ring fill target, in frames, an option gives at a rate (ring ceiling applied).
 uint32_t output_latency_target_frames(const OutputLatencyOption *opt, uint32_t fs);
 
-// Stored request (an unknown ID records the default) and the option in force.
+// The request (an unknown ID records the default) and the option in force.
 void output_latency_request(uint8_t id);
 uint8_t output_latency_requested(void);
+// A change waits for the main loop, which restarts every output for it. queue() keeps the origin
+// of the running command, selected() is the option with that change, and take() makes it the
+// request and returns who asked. The change stays pending until done().
+void output_latency_queue(uint8_t id);
+bool output_latency_change_pending(void);
+uint8_t output_latency_selected(void);
+uint8_t output_latency_take(void);
+void output_latency_done(void);
 uint8_t output_latency_effective(void);
 
 // Any output slot PWM, counting queued type switches.

@@ -1,7 +1,7 @@
 # Notification Protocol v2 Specification
 
 *Status: implemented*
-*Last updated: 2026-12-22 (event 0x17 CS_AUTOMATION). Previously 2026-12-19 (0x15 BT_AAC: codec 2 is aptX HD in `DSPI_BT_APTX` builds). Previously 2026-12-16 (event 0x16 INPUT_SOURCES; the 0x15 BT_AAC row added to the table). Previously 2026-12-12 (source values 10 `PARAM_SRC_UDP` and 11 `PARAM_SRC_BLE` for the wireless control transports). Previously 2026-11-30 (event 0x0E SPDIF_FORMAT from the ac3-dts-decode merge, AC-3 and DTS decode in bs_flags bit 2, paged status command). Previously 2026-11-18 (event 0x11 PIN_MAP_CHANGED). Previously 2026-11-16 (vendor command names on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (event 0x18 SAVE_STATE; source value 12 `PARAM_SRC_AUTOMATION`). Previously 2026-12-22 (event 0x17 CS_AUTOMATION). Previously 2026-12-19 (0x15 BT_AAC: codec 2 is aptX HD in `DSPI_BT_APTX` builds). Previously 2026-12-16 (event 0x16 INPUT_SOURCES; the 0x15 BT_AAC row added to the table). Previously 2026-12-12 (source values 10 `PARAM_SRC_UDP` and 11 `PARAM_SRC_BLE` for the wireless control transports). Previously 2026-11-30 (event 0x0E SPDIF_FORMAT from the ac3-dts-decode merge, AC-3 and DTS decode in bs_flags bit 2, paged status command). Previously 2026-11-18 (event 0x11 PIN_MAP_CHANGED). Previously 2026-11-16 (vendor command names on the paged protocol of firmware 1.1.7)*
 
 ## 1. Motivation
 
@@ -59,7 +59,7 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 
 ### 3.3 Event IDs
 
-*Last updated: 2026-12-22 (row for 0x17). Previously 2026-12-16 (rows for 0x15 and 0x16). Previously 2026-12-08 (rows for 0x12-0x14 added from `notify.h` / `notify.c`; earlier rows 2026-11-15).*
+*Last updated: 2026-12-23 (row for 0x18). Previously 2026-12-22 (row for 0x17). Previously 2026-12-16 (rows for 0x15 and 0x16). Previously 2026-12-08 (rows for 0x12-0x14 added from `notify.h` / `notify.c`; earlier rows 2026-11-15).*
 
 | ID   | Name                          | Class        | Description |
 |------|-------------------------------|--------------|-------------|
@@ -87,7 +87,8 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 | 0x15 | `NOTIFY_EVT_BT_AAC`           | Coalesced    | `DSPI_BT_AAC` builds only. The AAC setting or the configured codec changed. 8-byte packet `[ver=2, 0x15, 0, seq, AAC endpoint on, codec (0 SBC, 1 AAC, 2 aptX HD in `DSPI_BT_APTX` builds, 0xFF none configured), 0, 0]`. |
 | 0x16 | `NOTIFY_EVT_INPUT_SOURCES`    | Coalesced    | Every build. The `INPUT.SOURCES` masks changed, whatever the cause (an input block switch or count, the ADAT pin, a Bluetooth or AirPlay enable, a preset load, factory reset). 8-byte packet `[ver=2, 0x16, 0, seq, valid (uint16 LE), selectable (uint16 LE)]`, the same 4 bytes `INPUT.SOURCES` returns, so no follow-up read is needed. The main loop compares the masks every 50 ms, so a change is reported within about 50 ms and a burst is one packet with the latest masks. Never sent at boot: read `INPUT.SOURCES` on connect. |
 | 0x17 | `NOTIFY_EVT_CS_AUTOMATION`     | Discrete     | An automation ran, was dropped or was stopped. 8-byte packet `[ver=2, 0x17, 0, seq, automation, reason, event, 0]`. Reasons: 1 run started, 2 tripped by the breaker, 3 dropped because a condition is false, 4 dropped because the event is no longer true, 5 gated manual fire refused (event 0xFF). See `automations_spec.md` section 3. |
-| 0x17..0x7F | reserved (coalesceable) |              | |
+| 0x18 | `NOTIFY_EVT_SAVE_STATE`     | Coalesced    | The save state flags changed. 8-byte packet `[ver=2, 0x18, 0, seq, flags (uint16 LE), seconds until the save (0xFF waits for silence), last result]`. The flags are those of `STORE.SAVE_STATE`. See `../commands.md`. |
+| 0x19..0x7F | reserved (coalesceable) |              | |
 | 0x80..0xFF | reserved (discrete)     |              | |
 
 > **Note on discrete IDs below 0x80.** The original design reserved `0x80..0xFF`
@@ -156,7 +157,7 @@ typedef enum : uint8_t {
     PARAM_SRC_HOST_SET   = 1,  // a vendor SET via EP0
     PARAM_SRC_BULK_SET   = 2,  // STORE.ALL_PARAMS SET
     PARAM_SRC_PRESET     = 3,  // Preset load
-    PARAM_SRC_FACTORY    = 4,  // Factory reset
+    PARAM_SRC_FACTORY    = 4,  // STORE.RESET_SOUND
     PARAM_SRC_GPIO       = 5,  // Hardware control (knobs, encoders, pads)
     PARAM_SRC_INTERNAL   = 6,  // Firmware-initiated (clamp, auto-recalc)
     PARAM_SRC_UAC1       = 7,  // UAC1 Feature Unit SET_CUR (OS volume slider, mute key)
@@ -164,6 +165,7 @@ typedef enum : uint8_t {
     PARAM_SRC_I2C        = 9,  // External I2C target control interface (added 2026-07-04)
     PARAM_SRC_UDP        = 10, // Wi-Fi (UDP) control transport, radio builds (added 2026-12-03)
     PARAM_SRC_BLE        = 11, // Bluetooth LE control transport, radio builds (added 2026-12-03)
+    PARAM_SRC_AUTOMATION = 12, // An automatic run of an automation (added 2026-12-23)
 } ParamSource;
 ```
 
@@ -397,7 +399,7 @@ VcResult r = (is_get ? e->get : e->set)(&c);
 notify_set_source(PARAM_SRC_UNKNOWN);
 ```
 
-Equivalent brackets wrap preset load (`PARAM_SRC_PRESET`), factory reset (`PARAM_SRC_FACTORY`), bulk SET (`PARAM_SRC_BULK_SET`), and GPIO handlers (`PARAM_SRC_GPIO`). Because v1 `update_master_volume()` runs inside these brackets, the source is attached at emit time without per-setter plumbing.
+Equivalent brackets wrap preset load (`PARAM_SRC_PRESET`), the sound reset (`PARAM_SRC_FACTORY`), bulk SET (`PARAM_SRC_BULK_SET`), and GPIO handlers (`PARAM_SRC_GPIO`). Because v1 `update_master_volume()` runs inside these brackets, the source is attached at emit time without per-setter plumbing.
 
 **Concurrency:** `current_param_source` is file-scope and not thread-safe. Core 1 must not issue parameter writes concurrently with Core 0 — today it doesn't, and we preserve that invariant. If that changes, promote the source to a per-core variable.
 
@@ -414,7 +416,7 @@ Implementation: a `notify_suppress_count` that emit paths check. `preset_apply`,
 
 **Host bulk SET** (`STORE.ALL_PARAMS`): same pattern with `PARAM_SRC_BULK_SET`.
 
-**Factory reset**: same pattern with `PARAM_SRC_FACTORY`.
+**Sound reset**: same pattern with `PARAM_SRC_FACTORY`.
 
 ### 4.6 Flash Blackout
 

@@ -105,6 +105,7 @@ uint8_t i2s_clock_mode = I2S_CLOCK_MODE_MASTER;
 // Deferred input source switch
 volatile bool input_source_change_pending = false;
 volatile uint8_t pending_input_source = INPUT_SOURCE_USB;
+uint8_t pending_input_source_by;
 
 void input_source_queue(uint8_t src, uint8_t by) {
 #if DSPI_RADIO
@@ -123,6 +124,8 @@ void input_source_queue(uint8_t src, uint8_t by) {
     // The active source cancels a pending switch, never queues a no-op: a pending flag tells every
     // suspend/restart bracket the switch handler owns RX, so a no-op would leave a receiver stopped.
     pending_input_source = src;
+    pending_input_source_by = (uint8_t)(by == INPUT_REQ_HAND || by == INPUT_REQ_RESTATE
+                                        ? notify_get_source() : PARAM_SRC_AUTOMATION);
     __dmb();
     input_source_change_pending = (src != active_input_source);
 }

@@ -1,6 +1,6 @@
 # DAC Hardware Mute Support — Implementation Spec
 
-*Last updated: 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
 *Status: implemented*
 *Platforms: RP2040 + RP2350*
 
@@ -50,7 +50,7 @@ All times below assume **48 kHz** unless noted. Ramp time scales inversely with 
 
 1. **Eliminate audible pop on I²S DACs with hardware mute pins during pipeline reset.**
 2. **Single GPIO + minimal state.** No I²C / SPI / bus drivers, ever.
-3. **Per-installation configuration via vendor commands.** User configures the GPIO, polarity, and hold time once; persists in directory.
+3. **Per-installation configuration via vendor commands.** User configures the GPIO, polarity, and hold time once. The device keeps it.
 4. **Single shared mute pin.** `complete_pipeline_reset()` is a global event that disables and re-enables ALL output slots together — there is no moment when one slot's clocks are stopping while another's are running. A per-slot mute array would be over-engineering with no behavioural benefit. Installations with multiple separate DACs wire their MUTE pins together to one RP2 GPIO externally; the firmware sees one pin regardless of how many physical chips it drives.
 5. **Co-exists with existing soft-mute envelope.** The hardware mute is an *additional* layer, not a replacement. The existing `preset_loading` + `preset_mute_gain` envelope handles the digital data path; the hardware mute gives the DAC chip's analog stage time to ramp before clocks stop or resume. Together they give the DAC the best possible state around clock disruption.
 6. **Slot-alignment invariant preserved.** Per CLAUDE.md, no firmware change may cause inter-slot phase drift. The hardware mute does not touch the I²S DMA / PIO start sequence — `audio_*_enable_sync()` remains the only mechanism for sample-aligned starts.
@@ -84,7 +84,7 @@ Self-contained module owning the hardware mute state and lifecycle. Same structu
 
 #define DAC_HW_MUTE_PIN_NONE   0xFFu   // sentinel — no pin configured
 
-// Per-installation configuration.  Lives in the flash directory sector
+// Per-installation configuration.  A device setting, not part of a preset
 // (NOT per-preset) because the mute pin is a hardware-board attribute,
 // not a listening-profile attribute.  Wire-stable 16-byte layout.
 //
@@ -106,7 +106,7 @@ typedef struct __attribute__((packed)) {
 // Reserves GPIOs and drives them un-muted per polarity.  Idempotent.
 void dac_hw_mute_init(const DacHwMuteConfig *cfg);
 
-// Validate + apply + persist.  Called by the main loop for a queued
+// Validate + apply.  Called by the main loop for a queued
 // OUTPUT.DAC_MUTE_CONFIG SET and by bulk_params_apply().  Returns PIN_CONFIG_* status (config.h).
 uint8_t dac_hw_mute_set_config(const DacHwMuteConfig *cfg);
 
@@ -263,7 +263,7 @@ A blocking busy-wait here was the previous design; it stalled the main loop for 
 
 **Flash writes** (`prepare_flash_write_operation()`) are inherently blocking (≈45 ms IRQ-off), so there is nothing to yield to. The hold is folded into the existing fade-settle loop, which runs until both the settle window and `dac_hw_mute_hold_elapsed()` are satisfied — adding no blocking beyond `max(settle, hold)` and keeping the pipeline fed throughout. When not streaming the loop is skipped (no audio ⇒ no clock-stop thump ⇒ no hold needed).
 
-Both flash completion paths must release the mute they asserted. `complete_flash_write_operation_full()` (preset save/delete) and `complete_flash_write_operation_light()` (metadata-only writes — preset rename, startup policy, include_pins, master-volume mode/save, DAC-mute config) use the same source split: for **USB input** they release directly (full via `complete_pipeline_reset()`, light via a bare `dac_hw_mute_release()` — the light path never tears outputs down, so PIO clocks run continuously through the blackout and the deassert is clock-safe); for **SPDIF input** they skip the release and let the lock-acquisition prefill path own it after RX re-locks. The light path's release is easy to forget because, unlike the full path, it does not call `complete_pipeline_reset()` — omitting it leaves the DAC silent indefinitely after a metadata-only write while EMC is enabled on USB input.
+Both flash completion paths must release the mute they asserted. `complete_flash_write_operation_full()` (preset save/delete) and `complete_flash_write_operation_light()` (once used for metadata-only writes) use the same source split: for **USB input** they release directly (full via `complete_pipeline_reset()`, light via a bare `dac_hw_mute_release()` — the light path never tears outputs down, so PIO clocks run continuously through the blackout and the deassert is clock-safe); for **SPDIF input** they skip the release and let the lock-acquisition prefill path own it after RX re-locks. The light path's release is easy to forget because, unlike the full path, it does not call `complete_pipeline_reset()` — omitting it leaves the DAC silent indefinitely after a metadata-only write while EMC is enabled on USB input.
 
 **Boot output-type switch** (`process_type_switches()` from `core0_init()`, before the main loop) runs with no audio playing, so its clock-stop cannot thump; it proceeds without a hold. This is the one path where the hold is intentionally not enforced, and it is harmless because there is no signal to protect.
 
@@ -282,14 +282,9 @@ Returns one of the existing `PIN_CONFIG_*` status codes from `config.h`. On succ
 
 The pin-conflict check in `is_pin_in_use()` is extended to consult `dac_hw_mute_owns_pin()` so other pin-setting vendor commands reject the GPIO currently claimed by mute.
 
-### 4.6 Why directory-stored, not per-preset
+### 4.6 Why a device setting, not per-preset
 
-The hardware mute config is a **board-level attribute** — pin numbers, polarity, and DAC chip characteristics don't change between listening profiles. The directory sector (already host to startup mode, include_pins flag, master volume mode, master volume) is the right home.
-
-Persistence:
-- `PresetDirectory` struct gains a 16-byte `DacHwMuteConfig dac_hw_mute` field.
-- Directory version bumped by 1.
-- Pre-existing directories load the field as zero, which is `enabled = 0` → feature off → identical to old behavior. Backward-compatible without migration code.
+The hardware mute config is a **board-level attribute** — pin numbers, polarity, and DAC chip characteristics don't change between listening profiles. It is one record of the settings log and saves itself after a change (see "Saving device settings" in `../commands.md`). A device that never stored it starts with the feature off.
 
 ---
 
@@ -302,7 +297,7 @@ The commands use the paged protocol of `../commands.md` (handlers in `firmware/D
 | `OUTPUT.DAC_MUTE_CONFIG` | 0x04 | 0x40 | GET, SET | none (0) | GET 16, SET 16 | `DacHwMuteConfig` both ways |
 | `OUTPUT.DAC_MUTE_TEST` | 0x04 | 0x41 | SET (zero-length) | none (0) | SET 0 | Asserts mute for about 1 s, then releases, so an installer can verify pin and polarity audibly |
 
-**SET:** payload is the full 16-byte struct. When `enabled` is set, a bad `active_low` flag, `hold_ms` outside 1 to 500 or `release_ms` above 500 STALLs at once with `VC_ERR_VALUE`. Otherwise the SET is ACKed and queued. The main loop then validates the pins, persists to the directory on success and applies live (re-init GPIOs). Pin range and pin conflicts are only checked there, so a host reads the config back to confirm. There is no status byte.
+**SET:** payload is the full 16-byte struct. When `enabled` is set, a bad `active_low` flag, `hold_ms` outside 1 to 500 or `release_ms` above 500 STALLs at once with `VC_ERR_VALUE`. Otherwise the SET is ACKed and queued. The main loop then validates the pins and applies the config with the outputs silent (re-init GPIOs). A config that passed saves itself. Pin range and pin conflicts are only checked there, so a host reads the config back to confirm. There is no status byte.
 
 **GET:** returns live config.
 
@@ -334,7 +329,7 @@ typedef struct __attribute__((packed)) {
 } WireBulkParams;                   // Total: 2928 bytes
 ```
 
-`bulk_params_apply()` detects `format_version < 10` and skips the dac_hw_mute apply — old hosts' V9 payloads leave the config untouched (preserves whatever the directory had). New hosts on old firmware are gated by the dispatcher's payload-length check.
+`bulk_params_apply()` detects `format_version < 10` and skips the dac_hw_mute apply — old hosts' V9 payloads leave the config untouched (preserves the stored config). New hosts on old firmware are gated by the dispatcher's payload-length check.
 
 ---
 
@@ -344,9 +339,9 @@ typedef struct __attribute__((packed)) {
 
 An `OUTPUT.DAC_MUTE_CONFIG` SET arriving during active audio: the SET handler is deferred to the main loop. Apply runs between audio packets. If the new config disables the feature, pins are released (driven to safe high-Z input state) and any held assert is cleared. If it changes pins, old pins are released and new pins are claimed with the un-muted level driven first to avoid an audible mute glitch on reconfiguration.
 
-### 7.2 Reboot / factory reset
+### 7.2 Reboot / sound reset
 
-`apply_factory_defaults()` in `flash_storage.c` resets the live config to `{enabled = 0, ...}`. Pins are released to high-Z input. After factory reset the user re-configures the mute pin if desired.
+The stored config is applied at boot. `STORE.RESET_SOUND` leaves it alone.
 
 ### 7.3 Pin pre-empted by another feature
 
@@ -397,7 +392,7 @@ The audio-path zero-overhead is critical: the inner DSP loops never see this fea
 6. **Pin conflict rejection:** try setting mute pin to GPIO 6 (S/PDIF out slot 0). Expect the main loop to refuse it, so the config reads back unchanged.
 7. **Bulk apply:** send V10 bulk_params with dac_hw_mute section, confirm config takes effect identically to vendor command path.
 8. **Old host on new firmware:** send V9 bulk_params, confirm dac_hw_mute config preserved (not zeroed).
-9. **Factory reset:** confirm dac_hw_mute returns to `{enabled=0}`, pins released.
+9. **Sound reset:** confirm the DAC mute config and its pins are unchanged.
 10. **Power-cycle:** confirm config persists across power loss.
 11. **Inter-slot alignment with mute enabled:** play a phase-coherent test signal across all I²S slots, perform multiple input switches, verify sample-level alignment unchanged via loopback measurement.
 12. **`OUTPUT.DAC_MUTE_TEST`:** confirm audio mutes for ~1 s, then returns. Confirm scope shows assertion transition matches configured polarity.

@@ -81,6 +81,7 @@ firmware/
 │   ├── flash_storage.c/.h        Ten presets, factory defaults
 │   ├── settings_records.c/.h     Device-wide settings, one table row each
 │   ├── settings_log.c/.h         Append-only record store in flash
+│   ├── save_policy.c/.h          When changed settings are written
 │   ├── settings_import.c/.h      One-time upgrade from the old directory sector
 │   ├── wiring_record.c/.h        Physical wiring as one record
 │   ├── flash_write.c/.h          The one run-time flash write path
@@ -498,11 +499,11 @@ Two serialization systems, both of which you must touch when adding a persisted 
 | `preset_load` | `flash_storage.c:1330` | Validate + apply slot (`apply_slot_to_live():1041`), or factory defaults if empty |
 | `preset_delete` | `flash_storage.c:1404` | Erase slot |
 | `preset_boot_load` | `flash_storage.c:1723` | Boot: open the settings store, apply preset/defaults |
-| `flash_factory_reset` | `flash_storage.c:1929` | Reset DSP chain (keeps device-level volume/IO per mode) |
+| `sound_reset` | `flash_storage.c:1992` | Reset the live sound. The input, the volumes and every device setting stay |
 | `apply_factory_defaults` | `flash_storage.c:1821` | Flat EQ, 0 dB preamp, stereo matrix, etc. |
 | `validate_slot` | `flash_storage.c:1284` | Magic + index + version-aware CRC |
 
-Master volume and physical I/O can be stored **per-preset** or **independently** (device-global), selected by mode flags; `apply_master_volume_from_mode()` / `apply_output_config_from_mode()` resolve which source wins.
+Master volume, the wiring, the limiter and the other device settings belong to the device and never follow a preset. `save_policy.c/.h` decides when a changed record is written. See "Save Policy" in `current_architecture.md`.
 
 **Bulk param wire format** (`bulk_params.c/.h`) — the entire DSP state in one USB transfer (`WireBulkParams`, currently `WIRE_FORMAT_VERSION` = 11). `bulk_params_collect()` (`:81`) serializes live state; `bulk_params_apply()` (`:256`) deserializes with version-gated backward compatibility (older/shorter payloads are accepted, newer sections skipped). Exposed as `REQ_GET_ALL_PARAMS` (0xA0) / `REQ_SET_ALL_PARAMS` (0xA1).
 
@@ -572,6 +573,8 @@ All in `config.h` unless noted.
 
 All `REQ_*` are `#define`d in `config.h` and dispatched from `vendor_commands.c` (`tud_vendor_control_xfer_cb:1954` -> `vendor_handle_get:860` / `vendor_handle_set_data:214`). Hex IDs and handler lines below.
 
+> These are the 1.1.6 opcodes. Firmware 1.1.7 uses the paged commands in [`commands.md`](commands.md), and `protocol/legacy_map.json` maps each opcode to its successor.
+
 **Status / metering**
 
 | Command | Hex | Handler | Purpose |
@@ -601,8 +604,6 @@ All `REQ_*` are `#define`d in `config.h` and dispatched from `vendor_commands.c`
 | `REQ_SET_PREAMP` / `_GET_PREAMP` | 0x44 / 0x45 | `:292` / `:876` | Legacy all-channel preamp |
 | `REQ_SET_PREAMP_CH` / `_GET_PREAMP_CH` | 0xD0 / 0xD1 | `:303` / `:884` | Per-input-channel preamp |
 | `REQ_SET_MASTER_VOLUME` / `_GET` | 0xD2 / 0xD3 | `:315` / `:896` | Device master volume ceiling |
-| `REQ_SET_MASTER_VOLUME_MODE` / `_GET` | 0xD4 / 0xD5 | `:746` / `:1494` | Per-preset vs independent |
-| `REQ_SAVE_MASTER_VOLUME` / `_GET_SAVED` | 0xD6 / 0xD7 | `:1130` / `:1505` | Persist/read independent value |
 | `REQ_SET_USER_VOLUME` / `_GET` | 0xDA / 0xDB | `:329` / `:904` | Vendor-channel user volume |
 | `REQ_SET_USER_MUTE` / `_GET` | 0xDC / 0xDD | `:342` / `:915` | Vendor-channel mute |
 | `REQ_SET_INPUT_SOURCE_NAME` / `_GET` | 0x54 / 0x55 | | Input source names (device-global) |
@@ -674,7 +675,6 @@ All `REQ_*` are `#define`d in `config.h` and dispatched from `vendor_commands.c`
 | `REQ_PRESET_GET_DIR` | 0x95 | `:1448` | Directory summary |
 | `REQ_PRESET_SET_STARTUP` / `_GET_STARTUP` | 0x96 / 0x97 | `:722` / `:1471` | Boot policy |
 | `REQ_PRESET_GET_ACTIVE` | 0x9A | `:1513` | Active slot (poll for op completion) |
-| `REQ_SET_OUTPUT_CONFIG_MODE` / `_GET` | 0x98 / 0x99 | `:733` / `:1484` | IO per-preset vs independent |
 
 **Output type / I2S / MCK**
 
@@ -708,8 +708,7 @@ All `REQ_*` are `#define`d in `config.h` and dispatched from `vendor_commands.c`
 | `REQ_GET_ALL_PARAMS` | 0xA0 | `:1528` | Download whole state |
 | `REQ_SET_ALL_PARAMS` | 0xA1 | `:2005` (SETUP) | Upload whole state |
 | `REQ_SAVE_PARAMS` | 0x51 | `:1099` | Legacy save (-> preset system) |
-| `REQ_SAVE_OUTPUT_CONFIG` | 0x52 | `:1108` | Persist device-global IO |
-| `REQ_FACTORY_RESET` | 0x53 | `:1120` | Reset DSP to defaults |
+| `REQ_FACTORY_RESET` | 0x53 | `:1120` | Now `STORE.RESET_SOUND`: reset the live sound |
 | `REQ_ENTER_BOOTLOADER` | 0xF0 | `:1616` | Reboot to USB bootloader |
 
 Helper validators: `is_valid_gpio_pin()` `:178`, `is_pin_in_use()` `:188`, `vendor_send_response()` `:841`.

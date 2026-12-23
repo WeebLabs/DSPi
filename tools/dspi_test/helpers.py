@@ -1,7 +1,7 @@
 """
 Shared paged-protocol helpers for the test modules: assertions, refusals, waits, bands and crosspoints.
 Commands are named PAGE.NAME with the address in `addr`. Live DSP params changed here are covered by
-the pre-suite bulk snapshot (lifecycle.py); flash and hardware resources are restored by each test.
+the pre-suite bulk snapshot (lifecycle.py); presets, names and hardware resources are restored by each test.
 """
 
 import json
@@ -229,6 +229,36 @@ def set_and_wait(dev, cmd, data, addr=0, *, want=None, timeout_s=2.0):
     return wait_for(lambda: dev.pget(cmd, addr=addr, length=len(want)), want, timeout_s)
 
 
+# --- Saving -----------------------------------------------------------------------------------
+# Rules: Documentation/Features/persistence_redesign_spec.md section 4. Numbers: firmware/DSPi/save_policy.h.
+
+SAVE_STATE_FMT = "<HBBII4x"
+SAVE_SOUND_CHANGED, SAVE_DEVICE_PENDING, SAVE_VALUE_PENDING = 0x0001, 0x0002, 0x0004
+SAVE_WAITS_SILENCE, SAVE_HOLD, SAVE_WRITE_FAILED = 0x0008, 0x0010, 0x0020
+SAVE_TEMPORARY = 0x0100
+HOLD_END, HOLD_BEGIN, HOLD_DISCARD = 0, 1, 2        # STORE.SAVE_HOLD values
+HOLD_LIMIT_S = 10.0                     # a hold not repeated for this long discards by itself
+REC_BOARD_NAME, REC_MASTER_VOLUME = 4, 6              # bit numbers of SaveState.pending
+
+SaveState = namedtuple("SaveState", "flags last_result seconds saves pending")
+
+
+def save_state(dev) -> SaveState:
+    return SaveState(*struct.unpack(SAVE_STATE_FMT, dev.pget_ready("STORE.SAVE_STATE", length=16)))
+
+
+def store_pending(dev, timeout_s=5.0) -> bool:
+    """STORE.SAVE_NOW, then wait until no setting is pending. False if one still is after the timeout."""
+    if not save_state(dev).pending:
+        return True
+    dev.pset("STORE.SAVE_NOW")
+    return reached(lambda: save_state(dev).pending, 0, timeout_s)
+
+
+def save_hold(dev, op):
+    dev.pset_u8("STORE.SAVE_HOLD", op)
+
+
 # --- FILTER.BAND ------------------------------------------------------------------------------
 
 class Band(namedtuple("Band", "type bypass qp_x512 freq q gain_db")):
@@ -361,7 +391,7 @@ PIN_CLAIM_ACTIVE, PIN_CLAIM_STORED = 0, 1
 
 
 def pin_claims(dev) -> list:
-    """SYS.PIN_CLAIMS as (gpio, fn, idx, state, role, cs_type) tuples. Retries a BUSY reply (CS revert in flight)."""
+    """SYS.PIN_CLAIMS as (gpio, fn, idx, state, role, cs_type) tuples. Retries a BUSY reply (stored bindings being reloaded)."""
     if not has_command(dev, "SYS.PIN_CLAIMS", "GET"):
         raise Skip("firmware has no SYS.PIN_CLAIMS")
     for _ in range(20):

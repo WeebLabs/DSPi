@@ -7,21 +7,24 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "ac3_config.h"
 #include "config.h"
+#include "limiter.h"
+#include "wiring_record.h"
 
-// Calls that write flash (all but the getters, flash_factory_reset() and the boot load) are for
-// the main loop, inside its flash write bracket. They return PRESET_OK or PRESET_ERR_*.
+// preset_save() and preset_delete() write flash: main loop only, with the flash stage held inside
+// the flash write bracket. All return PRESET_OK or PRESET_ERR_*.
 
-// Boot only, with the flash stage held: opens the settings store, then loads the startup slot,
-// or the factory defaults when that slot is empty.
+// Boot only, with the flash stage held: opens the settings store, applies the device's settings,
+// then loads the startup slot, or the factory defaults when that slot is empty.
 void preset_boot_load(void);
 
 // Saves the live sound settings into a slot and makes it the active one.
 uint8_t preset_save(uint8_t slot);
 
-// Loads a slot, or the factory defaults when it is empty, and makes it the active one.
-// PRESET_ERR_BUSY: a pre-V45 slot needs the flash stage and another owner holds it; nothing was
-// applied, so the caller may retry.
+// Loads a slot, or the factory defaults when it is empty, and makes it the active one. The
+// caller holds the mute and has set the change's origin (notify_set_source()).
+// PRESET_ERR_BUSY: preset_load_needs_stage() and the stage is not held. Nothing was applied.
 uint8_t preset_load(uint8_t slot);
 // True when preset_load() has to rebuild the slot in the flash stage.
 bool preset_load_needs_stage(uint8_t slot);
@@ -33,19 +36,29 @@ uint8_t preset_delete(uint8_t slot);
 uint8_t preset_get_name(uint8_t slot, char *name_out);
 uint8_t preset_set_name(uint8_t slot, const char *name);
 
-// The slot in `default_slot` is loaded at boot in PRESET_STARTUP_SPECIFIED mode.
-uint8_t preset_set_startup(uint8_t mode, uint8_t default_slot);
-
-// Whether wiring, limiter and AC-3 (OUTPUT_CONFIG_MODE_*) or the master volume
-// (MASTER_VOLUME_MODE_*) travel with presets. Unknown values mean INDEPENDENT.
-void preset_set_output_config_mode(uint8_t mode);
-void preset_set_master_volume_mode(uint8_t mode);
-
+uint8_t preset_active(void);
 // Last active slot that differs from the current one; 0xFF = none.
 uint8_t preset_get_previous(void);
 
-// Resets the live sound settings to the factory defaults. Presets and the active slot stay.
-void flash_factory_reset(void);
+// Resets the live sound to its defaults. Presets, device settings and the active slot stay.
+void sound_reset(void);
+
+// After the live sound was replaced as a whole: filters, delay lines and the core 1 mode follow.
+// Muted, with core 1 idle.
+void sound_state_replaced(void);
+
+// Device settings that firmware before the settings log kept in every preset. The caller fills in
+// what an unset field means. False for a slot that cannot be read. Uses the flash stage.
+typedef struct {
+    WiringRecord        wiring;
+    LimiterOutputConfig limiter[NUM_OUTPUT_CHANNELS];
+    Ac3Config           ac3;
+    uint8_t             lg_sound_sync;
+    float               master_volume_db;
+    int16_t             user_volume;     // 1/256 dB
+    uint8_t             input_source;
+} PresetOldDevice;
+bool preset_old_device_settings(uint8_t slot, PresetOldDevice *d);
 
 // Audio mute flag, set by preset_load(), cleared by audio callback after
 // the mute period expires.  The audio callback checks this flag and outputs

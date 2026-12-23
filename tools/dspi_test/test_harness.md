@@ -192,14 +192,13 @@ Until granted, captures come back as silence and the audio tests will report "no
 All commands are run from the repo root.
 
 **Just want to run everything?** This one command is the complete suite — it runs the
-audio-loopback group **and** the flash and factory-reset tests, and needs no other
-knowledge:
+audio-loopback group **and** the flash tests, and needs no other knowledge:
 
 ```bash
 python3 -m tools.dspi_test.run --all
 ```
 
-`--all` is exactly `--audio --allow-flash --allow-factory-reset`, and it runs the **audio
+`--all` is exactly `--audio --allow-flash`, and it runs the **audio
 group first** so its auto-probe sees a pristine device (before the control-plane tests
 change device state). If the loopback firmware or the audio libraries are missing, the audio
 tests **skip** (they never fail the run). A full pass looks like:
@@ -209,8 +208,8 @@ RESULT: 131/133 PASS · 0 FAIL · 0 ERROR · 2 SKIP
 ```
 
 (The two skips are by design: the "enter bootloader" test is policy-excluded so it cannot
-end your session, and one preset test stops once the flash-erase budget is reached — raise
-it with `--flash-cap N` if you want that one too.)
+end your session, and a flash test skips once the save budget is reached. Raise the budget
+with `--flash-cap N`.)
 
 Other ways to run it:
 
@@ -218,7 +217,7 @@ Other ways to run it:
 # Control-plane suite only (safe, fast, no special hardware):
 python3 -m tools.dspi_test.run
 
-# Include the audio loopback group only (no flash / no factory reset):
+# Include the audio loopback group only (no flash tests):
 python3 -m tools.dspi_test.run --audio
 
 # Run ONLY the audio group:
@@ -261,15 +260,14 @@ and restores the device to exactly the state it was in before the run.
 
 | Flag | What it does |
 |---|---|
-| `--all` | **Complete suite in one command:** audio loopback + flash + factory reset (= `--audio --allow-flash --allow-factory-reset`). Audio runs first. |
+| `--all` | **Complete suite in one command:** audio loopback + flash tests (= `--audio --allow-flash`). Audio runs first. |
 | `--audio` | Include the `audio` loopback group (excluded by default). |
 | `--group G[,G...]` | Run only these groups, e.g. `--group audio` or `--group eq,volume`. |
 | `--list` | List registered tests and exit (no device needed). Add `--audio` to also list audio tests. |
 | `--report PATH.md` | Write a Markdown report (per-test results + the measured-margin notes). |
 | `--json PATH.json` | Write a machine-readable JSON report. |
 | `--quiet` | Suppress the per-test console lines. |
-| `--allow-flash` | Enable control-plane tests that write flash (not used by the audio group). |
-| `--allow-factory-reset` | Enable the one-shot factory-reset control-plane test. |
+| `--allow-flash` | Enable the control-plane tests that need a save to happen (not used by the audio group). |
 | `--catalog PATH.md` | Write the auto-generated test catalog and exit. |
 
 `python3 -m tools.dspi_test.audio [--list] [--probe] [--out-name NAME] [--in-name NAME] [--fs HZ] [--channel N]`
@@ -544,7 +542,7 @@ What it **cannot** verify with this rig:
 
 - The whole audio group is **opt-in** (`--audio`) and **skips** cleanly when the rig/deps
   are absent, so it never breaks a normal control-plane run.
-- It writes **no flash** — every change is to live RAM state.
+- It stores pending settings before each capture, because a save mutes the outputs for a moment.
 - Each test restores what it changed, and the runner takes a **full snapshot before the
   run and restores it after**, confirming "live state restored byte-for-byte".
 - The test signals are digital, captured internally by DSPi; nothing is played on speakers.

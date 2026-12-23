@@ -10,6 +10,7 @@
 #include "audio_input.h"
 #include "control_surfaces.h"
 #include "notify.h"
+#include "save_policy.h"
 #include "pico/time.h"
 #ifdef DSPI_LOOP_PROF
 #include "loop_prof.h"
@@ -118,7 +119,7 @@ ParamSource vc_param_src(CtrlSource src) {
     switch (src) {
         case CTRL_SOURCE_UART: return PARAM_SRC_UART;
         case CTRL_SOURCE_I2C:  return PARAM_SRC_I2C;
-        case CTRL_SOURCE_GPIO: return PARAM_SRC_GPIO;
+        case CTRL_SOURCE_GPIO: return cs_dispatch_is_automatic() ? PARAM_SRC_AUTOMATION : PARAM_SRC_GPIO;
 #ifdef DSPI_RADIO
         case CTRL_SOURCE_UDP:  return PARAM_SRC_UDP;
         case CTRL_SOURCE_BLE:  return PARAM_SRC_BLE;
@@ -178,6 +179,7 @@ VcResult vc_run(CtrlSource src, bool is_get, const VcCmd *e, uint16_t id,
 #endif
     notify_set_source(vc_param_src(src));
     VcResult r = (is_get ? e->get : e->set)(&c);
+    if (!is_get && r == VC_OK) save_policy_changed(e->saves);
     notify_set_source(PARAM_SRC_UNKNOWN);
 #ifdef DSPI_LOOP_PROF
     loop_prof_command(id, time_us_32() - t0);

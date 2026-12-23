@@ -38,6 +38,7 @@
 #include "control_surfaces.h"
 #include "control_surfaces_ir.h"
 #include "cs_automation.h"
+#include "save_policy.h"
 #include "control_surfaces_display.h"
 #include "config.h"
 #include "vc_pins.h"
@@ -111,12 +112,10 @@ volatile bool    cs_set_name_pending = false;
 uint8_t          cs_set_name_slot = 0;
 char             cs_set_name_val[CS_NAME_LEN];
 
-// Deferred IR command SET / save / revert handoffs
+// Deferred IR command SET handoff
 volatile bool    cs_set_ir_cmd_pending = false;
 uint8_t          cs_set_ir_cmd_slot = 0;
 IrCommand        cs_set_ir_cmd_val;
-volatile bool    cs_save_pending = false;
-volatile bool    cs_revert_pending = false;
 
 // Deferred display SET handoffs (caps v10)
 volatile bool    cs_set_disp_cfg_pending = false;
@@ -270,7 +269,6 @@ static bool          s_any_active = false;
 static uint8_t       s_pot_rr = 0;               // round-robin pot cursor
 static uint32_t      s_tick_ct = 0;              // decimation phase
 static uint64_t      s_last_tick_us = 0;
-static bool          s_dirty = false;            // live config != flash
 
 // IR component state.  One CS_TYPE_IR binding (s_ir_slot) owns the receiver;
 // commands fire by learned code.  Hold bookkeeping mirrors the button
@@ -317,9 +315,9 @@ typedef struct {
 
 _Static_assert(NUM_CHANNELS <= 16 && CS_MAX_BINDINGS <= 16, "targets has one bit per channel or slot");
 
-// Aux output value carry (caps v18).  A same-type re-apply of an aux slot and
-// CS.REVERT stash the live on/off flag and level here so the pin never
-// snaps back to its boot value; cs_seed_runtime consumes the entry.
+// Aux output value carry (caps v18).  A same-type re-apply of an aux slot and a
+// reload stash the value the slot comes up with here, so the pin never snaps
+// back to its boot value; cs_seed_runtime consumes the entry.
 typedef struct { uint8_t type; uint8_t on; uint16_t level; } CsAuxCarry;
 static CsAuxCarry s_aux_carry[CS_MAX_BINDINGS];
 static CsMacroConfig s_macros;                   // live macro table
@@ -344,6 +342,7 @@ static uint8_t   s_macro_step = 0;
 static uint32_t  s_macro_delay = 0;              // ticks left before the step runs
 static bool      s_macro_fired = false;          // step dispatched, draining BUSY
 static bool      s_macro_auto = false;           // the run was started by an automation
+static bool      s_auto_dispatch = false;        // a command of such a run is being dispatched
 static CsOpState s_macro_op;                     // single-target step dispatches
 static CsMultiOp s_macro_mop;                    // multi-channel step dispatches
 // Snapshot of the step taken at fire time.  BUSY retries dispatch from this,
@@ -1351,6 +1350,21 @@ static uint16_t cs_aux_duty(const CsBinding *b, uint8_t on, uint16_t level_q8) {
     return level;
 }
 
+static const CsBinding *cs_reverted_binding(uint8_t slot);
+
+// An aux output that comes back as a person last left it, not at its boot fields.
+static bool cs_aux_restores(const CsBinding *b) {
+    return cs_type_is_aux(b->type) && (b->extras & CS_AUX_X_BOOT_SAVED);
+}
+
+void control_surfaces_aux_remember(uint8_t slot) {
+    if (!cs_aux_restores(&s_cfg.bindings[slot])) return;
+    AuxStates *a = &device_settings.aux;
+    a->on = (uint16_t)((a->on & ~(1u << slot)) | ((s_rt[slot].aux_on ? 1u : 0u) << slot));
+    a->level[slot] = s_rt[slot].aux_level;
+    save_policy_changed(REC_AUX_STATES);
+}
+
 // The value an aux slot comes up with: a carried live value when one is
 // stashed for this slot and type, else the stored boot fields.
 static void cs_aux_initial_from(const CsBinding *b, const CsAuxCarry *c,
@@ -1549,10 +1563,13 @@ static void cs_seed_runtime(uint8_t slot) {
         case CS_TYPE_AUX_OUT:
         case CS_TYPE_AUX_PWM: {
             uint8_t on; uint16_t lv;
+            // A carried value keeps its origin: an automation's is not remembered here.
+            bool carried = s_aux_carry[slot].type == b->type;
             cs_aux_initial(slot, &on, &lv);
             s_aux_carry[slot].type = CS_TYPE_NONE;   // consumed
             rt->aux_on = on;
             rt->aux_level = lv;
+            if (!carried) control_surfaces_aux_remember(slot);
             // The claim already drove this value, so the delay filter and
             // the last-written state start in agreement with the pin.
             rt->led_raw = on;
@@ -2189,6 +2206,7 @@ uint8_t control_surfaces_macro_fire(uint8_t idx) {
     return PIN_CONFIG_SUCCESS;
 }
 
+bool cs_dispatch_is_automatic(void) { return s_auto_dispatch; }
 void cs_macro_start_auto(uint8_t idx) { cs_macro_start(idx, true); }
 bool cs_macro_run_is_auto(void) { return s_macro_run != 0xFF && s_macro_auto; }
 bool cs_macro_dispatch_owed(void) { return s_macro_op.pending || s_macro_mop.pend_mask; }
@@ -2214,7 +2232,7 @@ static void cs_macro_advance(uint8_t step) {
 // A whole-state replace queued behind the fade (preset load, factory reset,
 // bulk params) would overwrite anything a step dispatches before it lands.
 bool cs_state_replace_pending(void) {
-    return preset_load_pending || factory_reset_pending || bulk_params_pending;
+    return preset_load_pending || sound_reset_pending || bulk_params_pending;
 }
 
 static void cs_tick_macro(void) {
@@ -2261,8 +2279,10 @@ static void cs_tick_macro(void) {
     }
     s_macro_cur = *s;
     if (s_macro_auto) cs_auto_note_own_change(s->noun, s->index);
+    s_auto_dispatch = s_macro_auto;
     if (cs_binding_multi(&v)) cs_multi_press(&v, &s_macro_mop);
     else                        cs_button_press(&v, &s_macro_op);
+    s_auto_dispatch = false;
     s_macro_fired = true;
 }
 
@@ -2302,7 +2322,6 @@ uint8_t control_surfaces_apply_macro_step(uint8_t idx, uint8_t step,
 // Public API
 // ---------------------------------------------------------------------------
 
-static const CsBinding *cs_reverted_binding(uint8_t slot);
 // True while a revert unit runs. Nothing else can claim a pin inside a unit, so
 // the reload validates against live bindings only, as at boot.
 static bool s_rl_in_unit;
@@ -2487,7 +2506,10 @@ static uint8_t cs_apply_binding_slot(uint8_t slot, const CsBinding *nb) {
 
 uint8_t control_surfaces_apply_binding(uint8_t slot, const CsBinding *nb) {
     if (control_surfaces_busy()) return CS_STATUS_BUSY;
+    bool restored = slot < CS_MAX_BINDINGS && cs_aux_restores(&s_cfg.bindings[slot]);
     uint8_t st = cs_apply_binding_slot(slot, nb);
+    // Turning the restore option on starts from the value in use.
+    if (st == PIN_CONFIG_SUCCESS && !restored) control_surfaces_aux_remember(slot);
     cs_bindings_changed();
     return st;
 }
@@ -2548,12 +2570,11 @@ static void cs_reset_macros(void) {
     control_surfaces_macro_cancel();
 }
 
-// The reload of the stored config, one unit at a time: boot runs it from
-// CS_RL_RESET straight through, CS.REVERT from CS_RL_STASH as a background
-// job (bg_job.h). While the job runs, binding and IR reads answer from the
-// stored image; every other host-readable table changes within one unit.
+// The reload of the stored config, one unit at a time: boot runs it from start to end,
+// a discarded STORE.SAVE_HOLD as a background job (bg_job.h). While the job runs, binding and
+// IR reads answer from the stored image; every other readable table changes within one unit.
 enum {
-    CS_RL_STASH,       // live aux values, handed back to slots that reload as the same type
+    CS_RL_STASH,       // live and remembered aux values, for slots that reload as the same type
     CS_RL_TEARDOWN,    // per slot: release pins, PWM slices, the IR receiver
     CS_RL_RESET,       // buttons and IR table cleared; macros reset and reloaded
     CS_RL_AUX_SLOTS,   // per slot: stored aux outputs
@@ -2580,9 +2601,12 @@ static bool cs_reload_unit(void) {
     switch (s_rl.phase) {
     case CS_RL_STASH:
         for (uint8_t i = 0; i < CS_MAX_BINDINGS; i++) {
-            const CsBinding *b = &s_cfg.bindings[i];
-            if (s_rt[i].active && cs_type_is_aux(b->type))
+            const CsBinding *b = cs_reverted_binding(i);
+            if (s_rt[i].active && cs_type_is_aux(b->type) && b->type == s_cfg.bindings[i].type)
                 s_aux_carry[i] = (CsAuxCarry){ b->type, s_rt[i].aux_on, s_rt[i].aux_level };
+            else if (cs_aux_restores(b))
+                s_aux_carry[i] = (CsAuxCarry){ b->type, (device_settings.aux.on >> i) & 1u,
+                                               device_settings.aux.level[i] };
         }
         break;
     case CS_RL_TEARDOWN:
@@ -2643,12 +2667,11 @@ static uint16_t *cs_reload_estimate(void) {
     return &s_rl.est_us[s_rl.phase < CS_RL_DONE ? s_rl.phase : 0][type];
 }
 
-static bool cs_requests_queued(void) {
+bool cs_requests_queued(void) {
     return cs_set_binding_pending || cs_set_name_pending || cs_set_ir_cmd_pending ||
            cs_set_macro_hdr_pending || cs_set_macro_step_pending ||
            cs_set_disp_cfg_pending || cs_set_disp_page_pending ||
-           cs_set_auto_pending || cs_save_pending ||
-           cs_revert_pending;
+           cs_set_auto_pending;
 }
 
 static bool cs_revert_step(void *ctx, uint32_t deadline_us) {
@@ -2665,13 +2688,6 @@ static bool cs_revert_step(void *ctx, uint32_t deadline_us) {
         if (bg_out_of_time(deadline_us, *cs_reload_estimate())) return false;
     }
     memset(s_aux_carry, 0, sizeof(s_aux_carry));   // drop stashes no slot reclaimed
-    s_dirty = false;
-    // The result is the revert's only while nothing newer claimed it: a request
-    // accepted mid-revert reported its own PENDING and still has to run.
-    if (cs_last_status == CS_STATUS_PENDING && cs_last_slot == 0xFF && !cs_requests_queued()) {
-        cs_last_status = PIN_CONFIG_SUCCESS;
-        cs_last_slot = 0xFF;
-    }
     return true;
 }
 
@@ -2689,7 +2705,7 @@ void control_surfaces_init(void) {
     for (int i = 0; i < CS_RL_DONE; i++)
         for (int t = 0; t < CS_TYPE_COUNT; t++) s_rl.est_us[i][t] = BG_UNIT_UNMEASURED;
     bg_job_register(&s_revert_job);
-    s_rl.phase = CS_RL_RESET;
+    s_rl.phase = CS_RL_STASH;
     s_rl.slot = 0;
     while (!cs_reload_unit()) {}
     cs_auto_boot();
@@ -2699,6 +2715,9 @@ void control_surfaces_revert_begin(void) {
     control_surfaces_get_status(&s_rv_status);
     s_rl.phase = CS_RL_STASH;
     s_rl.slot = 0;
+    s_rl_in_unit = true;
+    while (s_rl.phase < CS_RL_RESET) (void)cs_reload_unit();
+    s_rl_in_unit = false;
     bg_job_start(&s_revert_job);
 }
 
@@ -2759,6 +2778,7 @@ void control_surfaces_tick(void) {
     // not the live table, so concurrent step edits cannot retarget them.
     if (s_macro_run != 0xFF) {
         CsBinding v = cs_macro_step_view(&s_macro_cur);
+        s_auto_dispatch = s_macro_auto;
         if (s_macro_op.pending &&
             cs_noun_dispatch(v.noun, cs_first_target(v.targets), v.index, s_macro_op.value))
             s_macro_op.pending = false;
@@ -2766,6 +2786,7 @@ void control_surfaces_tick(void) {
             ++s_macro_op.shadow_age >= CS_SHADOW_TIMEOUT_TICKS)
             s_macro_op.shadow_active = false;
         if (s_macro_mop.pend_mask) cs_mop_pump(&v, &s_macro_mop);
+        s_auto_dispatch = false;
         if (s_macro_mop.mode != CS_MOP_IDLE &&
             s_macro_mop.age < 0xFFFF &&
             ++s_macro_mop.age >= CS_MULTI_SESSION_TICKS &&
@@ -2984,19 +3005,6 @@ bool control_surfaces_set_aux_level(uint8_t slot, uint16_t level_q8) {
     return true;
 }
 
-void control_surfaces_aux_prepare_save(void) {
-    for (uint8_t s = 0; s < CS_MAX_BINDINGS; s++) {
-        CsBinding *b = &s_cfg.bindings[s];
-        // A down output has no live value worth keeping over its boot fields.
-        if (!s_rt[s].active || !cs_type_is_aux(b->type) ||
-            !(b->extras & CS_AUX_X_BOOT_SAVED))
-            continue;
-        if (s_rt[s].aux_on) b->extras |= CS_AUX_X_BOOT_ON;
-        else                b->extras &= (uint8_t)~CS_AUX_X_BOOT_ON;
-        if (b->type == CS_TYPE_AUX_PWM) b->value = (int16_t)s_rt[s].aux_level;
-    }
-}
-
 void control_surfaces_get_status(CsStatusPacket *out) {
     if (!out) return;
     if (control_surfaces_busy()) {
@@ -3005,13 +3013,13 @@ void control_surfaces_get_status(CsStatusPacket *out) {
         *out = s_rv_status;
         out->last_status = cs_last_status;
         out->last_slot = cs_last_slot;
-        out->dirty = s_dirty ? 1 : 0;
+        out->dirty = save_policy_pending(REC_CS_ALL) ? 1 : 0;
         return;
     }
     out->last_status = cs_last_status;
     out->last_slot = cs_last_slot;
     out->max_bindings = CS_MAX_BINDINGS;
-    out->dirty = s_dirty ? 1 : 0;
+    out->dirty = save_policy_pending(REC_CS_ALL) ? 1 : 0;
     out->active_mask = 0;
     for (int s = 0; s < CS_MAX_BINDINGS; s++) {
         if (s_rt[s].active) out->active_mask |= (uint16_t)(1u << s);
@@ -3024,9 +3032,6 @@ void control_surfaces_get_status(CsStatusPacket *out) {
         out->ir_cmd_status[sub] = s_ir_cmd_status[sub];
     }
 }
-
-bool control_surfaces_dirty(void) { return s_dirty; }
-void control_surfaces_set_dirty(bool dirty) { s_dirty = dirty; }
 
 uint8_t control_surfaces_ir_learn_control(uint8_t op) {
     if (control_surfaces_busy()) return CS_STATUS_BUSY;

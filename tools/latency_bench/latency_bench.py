@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.dspi_test.device import DspiDevice, PagedStall  # noqa: E402
 from tools.dspi_test.profile import build_profile  # noqa: E402
 from tools.dspi_test import lifecycle  # noqa: E402
+from tools.dspi_test.helpers import HOLD_BEGIN, HOLD_DISCARD, HOLD_LIMIT_S, save_hold  # noqa: E402
 from tools.dspi_test.telemetry import (  # noqa: E402
     buffer_stats, pipeline_stats, spdif_tx_stats, system_status, usb_audio_status)
 from tools.latency_bench.paged import stats_reset  # noqa: E402
@@ -54,7 +55,7 @@ def latency_status(dev):
 
 
 def set_latency(dev, opt_id, timeout_s=8.0):
-    """An unknown option ID STALLs with VC_ERR_VALUE; the apply is a flash write and an output restart."""
+    """An unknown option ID STALLs with VC_ERR_VALUE; the apply restarts the outputs."""
     dev.pset("OUTPUT.LATENCY", bytes([opt_id]))
     t0 = time.time()
     while time.time() - t0 < timeout_s:
@@ -223,13 +224,18 @@ def fill_ok(mean, expect, block_cap):
 
 def measure(dev, opt_id, rate, window_s, steady_s):
     """Window starts the moment the change applies, so the post-reset transient counts."""
+    save_hold(dev, HOLD_BEGIN)
     st = set_latency(dev, opt_id)
     c0 = counters(dev)
     stats_reset(dev)
     t0 = time.time()
     samples, spreads, c0s, c1s = [], [], [], []
+    held = t0
     while time.time() - t0 < window_s:
         time.sleep(0.1)
+        if time.time() - held > HOLD_LIMIT_S / 3:      # a flash write inside the window would count as underruns
+            save_hold(dev, HOLD_BEGIN)
+            held = time.time()
         f = slot_fills(dev)
         if not f:
             continue
@@ -316,6 +322,8 @@ def run_source(dev, name, args, rows, out):
             print(fmt(r), flush=True)
             (out / f"results_{args.profile}.json").write_text(json.dumps(rows, indent=1))
     finally:
+        save_hold(dev, HOLD_DISCARD)       # puts the stored latency back
+        time.sleep(1.0)
         if player:
             player.__exit__()
         if name == "siggen":

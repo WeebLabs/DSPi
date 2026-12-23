@@ -26,7 +26,8 @@ from tools.latency_bench import loop_prof  # noqa: E402
 from tools.latency_bench.latency_bench import (  # noqa: E402
     SRC_USB, SRC_SPDIF, SRC_I2S, Player, audio_available, latency_get, sample_rate, set_latency,
     set_source, wait_rate)
-from tools.dspi_test.helpers import has_command  # noqa: E402
+from tools.dspi_test.helpers import (  # noqa: E402
+    HOLD_BEGIN, HOLD_DISCARD, has_command, save_hold, store_pending)
 from tools.dspi_test.telemetry import pipeline_stats, spdif_tx_stats, usb_audio_status  # noqa: E402
 from tools.latency_bench.paged import stats_reset  # noqa: E402
 
@@ -38,6 +39,7 @@ CS_STATUS_OK = 0
 SLOW_PASS_US = 300          # worst-pass windows above this are logged as events
 HOST_STALL_US = 5000        # a USB packet gap this long is the host's, not the device's
 RTA_READ_S = 0.05           # Console's band polling cadence
+CS_BINDING_LEN = 24
 
 
 def feedback_window(dev):
@@ -76,7 +78,7 @@ class Soak:
         self.dev, self.prof, self.rng = dev, prof, rng
         self.recent = deque()          # (t, action name) for event attribution
         self.siggen_on = False
-        self.cs_slots = []             # slots this run bound (reverted at the end)
+        self.cs_slots = []             # slots this run bound (cleared at the end)
         self.rta_ch = 0
         no = prof.num_output_channels
         live = live_param_actions(dev, prof, rng)
@@ -99,7 +101,7 @@ class Soak:
                                                      length=max(prof.bulk_payload_len, 2960))),
                 ("rta_reconfigure", self.rta_reconfigure),
                 ("siggen_toggle", self.siggen_toggle),
-                ("cs_bind_or_revert", self.cs_bind_or_revert)]
+                ("cs_bind_or_clear", self.cs_bind_or_clear)]
         # Weighted toward parameter edits, as a Console session is.
         self.actions = live * 3 + toggles * 2 + host
 
@@ -127,12 +129,17 @@ class Soak:
             self.dev.pset("MEAS.SIGGEN_START")
         self.siggen_on = not self.siggen_on
 
-    def cs_bind_or_revert(self):
+    def clear_cs_slots(self):
+        for slot in self.cs_slots:
+            self.dev.pset("CS.BINDING", bytes(CS_BINDING_LEN), addr=slot)
+            time.sleep(0.05)           # one binding SET at a time
+        self.cs_slots = []
+
+    def cs_bind_or_clear(self):
         """Bind a pot (ADC pin, floating: noise drives real dispatches) or a button,
-        or revert every binding this run made. Input-only types: no pin is driven."""
+        or clear every binding this run made. Input-only types: no pin is driven."""
         if self.cs_slots and self.rng.random() < 0.4:
-            self.dev.pset("CS.REVERT")
-            self.cs_slots = []
+            self.clear_cs_slots()
             return
         st = self.dev.pget("CS.STATUS", length=41)
         active = struct.unpack_from("<H", st, 4)[0]
@@ -164,8 +171,7 @@ class Soak:
     def cleanup(self):
         if self.siggen_on:
             self.dev.pset("MEAS.SIGGEN_STOP_NOW")
-        if self.cs_slots:
-            self.dev.pset("CS.REVERT")
+        self.clear_cs_slots()
 
 
 def profile_actions(dev, soak, reps, out):
@@ -181,6 +187,7 @@ def profile_actions(dev, soak, reps, out):
     for name, fn in actions.items():
         passes, sect, jobs, ops = [], {}, {}, {}
         for _ in range(reps):
+            save_hold(dev, HOLD_BEGIN)
             time.sleep(0.6)
             stats_reset(dev)
             loop_prof.reset(dev)
@@ -210,9 +217,8 @@ def run(args):
     out.mkdir(parents=True, exist_ok=True)
     if args.source == "usb" and not audio_available():
         raise SystemExit("--source usb plays to the device from the host and needs sounddevice")
-    cs = dev.pget("CS.STATUS", length=41)
-    if cs[3]:
-        raise SystemExit("Control Surfaces has an unsaved preview; the soak's revert would discard it")
+    if not store_pending(dev):
+        raise SystemExit("The device still has settings to save; the soak would discard them at the end")
     snap = lifecycle.capture(dev, prof)
     lat0 = latency_get(dev)
     rta0 = dev.pget("MEAS.RTA_CONFIG", length=12)
@@ -224,13 +230,17 @@ def run(args):
     dev.pset("ROUTE.USER_MUTE", b"\x01")   # undriven inputs read as noise; mute is gain only
     rows, events, counts = [], [], Counter()
     try:
+        save_hold(dev, HOLD_BEGIN)     # no flash write during the run; the hold lapses after 10 s
         set_source(dev, src, rate)
         if src == SRC_USB:
             player = Player().__enter__()
         time.sleep(4)
+        save_hold(dev, HOLD_BEGIN)
         if rate:
             wait_rate(dev, rate)
+        save_hold(dev, HOLD_BEGIN)
         st = set_latency(dev, args.option)
+        save_hold(dev, HOLD_BEGIN)
         time.sleep(3)
         if args.profile_actions:
             profile_actions(dev, soak, args.profile_actions, out)
@@ -253,6 +263,7 @@ def run(args):
                 counts[soak.act(now)] += 1
                 next_action = now + rng.uniform(1.0, 3.0)
             if now >= next_sec:
+                save_hold(dev, HOLD_BEGIN)
                 c, worst, minpre, host_gap = second_counters(dev)
                 fb = feedback_window(dev)
                 uf = player.underflows if player else 0
@@ -282,6 +293,8 @@ def run(args):
         soak.cleanup()
         if player:
             player.__exit__()
+        save_hold(dev, HOLD_DISCARD)   # puts the stored device settings back
+        time.sleep(1)
         set_latency(dev, lat0)
         dev.pset("MEAS.RTA_CONFIG", rta0)
         set_source(dev, snap.input_source)

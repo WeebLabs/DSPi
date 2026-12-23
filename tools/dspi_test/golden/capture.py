@@ -29,8 +29,7 @@ CS_PENDING = 0x16
 CS_STATUS_LEN = 41
 BULK_LEN = wire.BULK_LEN
 BULK_BUSY_RETRIES = 10
-LIMITER_OFF = wire.off("limiter")
-# Physical IO sections of WireBulkParams; a baseline push in with-preset mode applies them.
+# Physical IO sections of WireBulkParams; a baseline push applies them.
 IO_SECTIONS = wire.IO_SECTIONS
 # 1 kHz sine at -20 dBFS on outputs 0-1, staged only: MEAS.SIGGEN_CONFIG refuses the all-zero boot config.
 SIGGEN_CANON = struct.pack("<BBHHBBfIHHffff", 1, 0, 0x0003, 0, 0, 0, -20.0, 0, 0, 0, 1000.0, 0, 0, 0)
@@ -113,7 +112,7 @@ class Golden:
             self.wait_ready()
         elif s.get("poll") == "cs":
             st = self.cs_settle()
-            return "TIMEOUT" if st is None else st[:4].hex()
+            return "TIMEOUT" if st is None else st[:3].hex()    # byte 3, dirty, clears by itself
         return None
 
     # -- sequence -----------------------------------------------------------
@@ -124,7 +123,7 @@ class Golden:
     def run_list(self, entries, prefix, baseline_bulk=None):
         out = []
         for i, e in enumerate(entries):
-            payload = baseline_bulk if e.get("payload_ref") == "baseline_bulk" else None
+            payload = wire.device_blob(baseline_bulk) if e.get("payload_ref") == "baseline_bulk" else None
             rec = {"id": f"{prefix}:{i:03d}", "cmd": e["cmd"], "addr": e["addr"],
                    "result": self.run_entry(e, payload)}
             cs = self.settle(e)
@@ -133,24 +132,10 @@ class Golden:
             out.append(rec)
         return out
 
-    def apply_limiter(self, bulk):
-        """The bulk SET skips the limiter in independent output-config mode, so write it explicitly."""
-        rows = [struct.unpack_from("<BBxxff", bulk, LIMITER_OFF + 12 * o) for o in range(self.p["nout"])]
-        f32 = lambda v: struct.pack("<f", float(v))  # noqa: E731
-        for o in range(self.p["nout"]):
-            self.put("DYN.LIMITER_LINK_GROUP", f32(0), o)
-        for o, (en, _link, thr, rel) in enumerate(rows):
-            self.put("DYN.LIMITER_ENABLE", f32(en), o)
-            self.put("DYN.LIMITER_THRESHOLD", f32(thr), o)
-            self.put("DYN.LIMITER_RELEASE", f32(rel), o)
-        for o, (_en, link, _thr, _rel) in enumerate(rows):
-            if link:
-                self.put("DYN.LIMITER_LINK_GROUP", f32(link), o)
-
     def push_bulk(self, bulk):
         for attempt in range(BULK_BUSY_RETRIES):
             try:
-                self.put("STORE.ALL_PARAMS", bulk)
+                self.put("STORE.ALL_PARAMS", wire.device_blob(bulk))
                 break
             except PagedStall as s:
                 if s.result_name != "VC_ERR_BUSY" or attempt == BULK_BUSY_RETRIES - 1:
@@ -158,8 +143,17 @@ class Golden:
                 time.sleep(0.1)
         time.sleep(0.4)
         self.wait_ready()
-        if self.get("STORE.OUTPUT_CONFIG_MODE", 1)[0] == 0:
-            self.apply_limiter(bulk)
+
+    def store_pending(self, timeout_s=5.0):
+        """Store every changed setting now, so the restored state survives a power cut."""
+        self.put("STORE.SAVE_NOW")
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            self.wait_ready()
+            if not any(self.get("STORE.SAVE_STATE", 16)[8:12]):
+                return
+            time.sleep(0.05)
+        self.log("warning: a restored setting is still not saved; keep the device powered")
 
     def other_host_reads(self):
         """SYS.BUFFER_STATS counts every read; a jump means another host is polling the device."""
@@ -171,8 +165,6 @@ class Golden:
 
     def precheck(self, st0):
         b = lambda k: field(st0, k)  # noqa: E731
-        if "flash" in self.tiers and b("CS.STATUS@0x0000")[3]:
-            raise SystemExit("Control Surfaces has an unsaved preview; CS.SAVE in the restore would persist it")
         if "reconfig" in self.tiers:
             types = [b(key("OUTPUT.TYPE", s)) for s in range(self.p["nspdif"])]
             if b("INPUT.SOURCE@0x0000")[0] != 0 or any(t[0] != 0 for t in types):
@@ -180,10 +172,6 @@ class Golden:
             # An enabled I2S input block holds a clock pair, so the BCK writes would move held pins.
             if b("INPUT.I2S_RX_ENABLE@0x0000")[0] != 0:
                 raise SystemExit("--allow-reconfig needs the I2S input block off")
-            # Some original pins cannot be re-set through their own command once another
-            # function owns the GPIO, so the bulk SET (applied only in with-preset mode) is the backstop.
-            if b("STORE.OUTPUT_CONFIG_MODE@0x0000")[0] != 1:
-                raise SystemExit("--allow-reconfig needs output-config mode 1 (with-preset)")
 
     def sequence(self, baseline_bulk=None):
         """Initial read, baseline, state A, writes, state B, then restore and verify against the initial read."""
@@ -203,8 +191,6 @@ class Golden:
         try:
             self.log("applying baseline")
             res["baseline"] = self.run_list(self.plan["baseline"], "baseline", base)
-            if self.get("STORE.OUTPUT_CONFIG_MODE", 1)[0] == 0:
-                self.apply_limiter(base)
             self.log("reading state A")
             res["state_a"] = self.run_reads()
             res["writes"] = []
@@ -249,10 +235,10 @@ class Golden:
                 self.exempt.update({key("MEAS.SIGGEN_CONFIG", 0), key("MEAS.SIGGEN_STATUS", 0)})
         time.sleep(0.1)
         self.wait_ready()
+        self.store_pending()
 
     def restore_cs(self, st0):
-        """Rewrite every CS record the flash tier touched, then CS.SAVE to clear the dirty flag.
-        CS.REVERT is not used: it leaves stored non-button bindings down with PIN_IN_USE."""
+        """Rewrite every CS record the flash tier touched."""
         def cs(cmd, payload, addr=0):
             self.put(cmd, payload, addr)
             st = self.cs_settle()
@@ -270,30 +256,17 @@ class Golden:
         cs("CS.MACRO_HEADER", macro[:36], 5)
         cs("CS.DISPLAY_CONFIG", b("CS.DISPLAY_CONFIG@0x0000"))
         cs("CS.DISPLAY_PAGE", b("CS.DISPLAY_PAGE@0x0009"), 9)
-        self.put("CS.SAVE")
-        time.sleep(0.25)
-        self.wait_ready()
-        st = self.cs_settle()
-        if st is None or st[0] != 0 or st[3] != 0:
-            self.log(f"warning: CS.SAVE ended with status {st[:4].hex() if st else 'timeout'}")
 
     def restore_flash(self, st0):
-        def flash(cmd, payload, addr=0):
-            self.put(cmd, payload, addr)
-            time.sleep(0.25)
-            self.wait_ready()
-
         b = lambda k: field(st0, k)  # noqa: E731
         self.restore_cs(st0)
-        flash("SYS.DEVICE_NAME", name_payload(b("SYS.DEVICE_NAME@0x0000")))
+        self.put("SYS.DEVICE_NAME", name_payload(b("SYS.DEVICE_NAME@0x0000")))
         for s in (0, 3, 6):
-            flash("INPUT.SOURCE_NAME", name_payload(b(key("INPUT.SOURCE_NAME", s))), s)
-        flash("STORE.PRESET_NAME", name_payload(b("STORE.PRESET_NAME@0x0009")), 9)
-        flash("STORE.STARTUP", b("STORE.STARTUP@0x0000")[:2])
-        flash("STORE.OUTPUT_CONFIG_MODE", b("STORE.OUTPUT_CONFIG_MODE@0x0000"))
-        flash("ROUTE.MASTER_VOLUME_MODE", b("ROUTE.MASTER_VOLUME_MODE@0x0000"))
-        self.put("ROUTE.MASTER_VOLUME", b("ROUTE.MASTER_VOLUME_SAVED@0x0000"))
-        flash("ROUTE.MASTER_VOLUME_SAVE", b"")
+            self.put("INPUT.SOURCE_NAME", name_payload(b(key("INPUT.SOURCE_NAME", s))), s)
+        self.put("STORE.PRESET_NAME", name_payload(b("STORE.PRESET_NAME@0x0009")), 9)
+        self.put("STORE.STARTUP", b("STORE.STARTUP@0x0000")[:2])
+        self.put("STORE.SAVE_POLICY", b("STORE.SAVE_POLICY@0x0000"))
+        self.put("ROUTE.STARTUP_VOLUME", b("ROUTE.STARTUP_VOLUME@0x0000"))
 
     def restore_reconfig(self, st0):
         b = lambda k: field(st0, k)  # noqa: E731

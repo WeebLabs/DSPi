@@ -26,14 +26,14 @@ pip install pyusb           # plus `brew install libusb` on macOS
 ## Run
 
 ```bash
-# Default run: every group except audio. No flash writes.
+# Default run: every group except audio. Changed settings still save themselves on the device.
 python3 -m tools.dspi_test.run
 
-# Add the flash-writing tests (presets, names, startup, output-config and master volume saves).
-# Erases are budget-capped (default 30) and every change is put back.
+# Add the tests that need a save to happen (presets, names, startup, saving). They stop at the
+# flash cap, and every change is put back.
 python3 -m tools.dspi_test.run --allow-flash
 
-# Everything: audio group, flash tests and the factory-reset gate.
+# Everything: audio group and flash tests.
 python3 -m tools.dspi_test.run --all
 
 # Some groups only, with reports.
@@ -54,12 +54,11 @@ The exit code is 0 only when no test FAILs or ERRORs.
 | Flag | Effect |
 |---|---|
 | `--group G[,G...]` | Run only these groups. Default: every group except `audio` |
-| `--allow-flash` | Run the flash-writing tests, capped at `--flash-cap` erases |
-| `--flash-cap N` | Hard cap on flash erases for the run (default 30) |
-| `--allow-factory-reset` | Gate for factory-reset tests. No current test needs it: `STORE.FACTORY_RESET` is only sent in shapes the firmware refuses |
+| `--allow-flash` | Run the tests marked `flash=True` |
+| `--flash-cap N` | Skip the flash tests once the device has saved N times in this run (default 300) |
 | `--audio` | Include the audio loopback group |
 | `--audio-rates HZ[,HZ...]` | Rates for the audio group (default `48000,44100`) |
-| `--all` | Same as `--audio --allow-flash --allow-factory-reset`. The audio group runs first |
+| `--all` | Same as `--audio --allow-flash`. The audio group runs first |
 | `--stress N` | Iterations for the stress and fuzz tests (default 0, a light pass) |
 | `--report PATH.md`, `--json PATH` | Write reports |
 | `--list`, `--catalog PATH.md` | List the tests, or write the catalog from test metadata, and exit |
@@ -75,6 +74,7 @@ There are two families of test modules, with different jobs.
   its documented shape, values round-trip, and wrong lengths, addresses, directions and non-finite
   floats are refused with the documented `VC_*` code. `paged_page0` proves page 0 answers nothing.
   `paged_pins` checks the pin availability queries against what the real pin SETs do.
+  `saving` checks when settings save themselves, and the save commands of the `STORE` page.
 - **The other modules: feature behaviour.** Clamps and ranges, interactions between features, bulk
   parameter round trips, stress and fuzz, the spectrum analyser, preset isolation, pin moves and the
   audio loopback. They assume the protocol works and test what the device does with it.
@@ -84,26 +84,27 @@ A new test goes in the family that matches its purpose. A shape or refusal check
 
 ### Groups
 
-From `python3 -m tools.dspi_test.run --list` (223 tests in 28 groups, plus the opt-in `audio` group).
+From `python3 -m tools.dspi_test.run --list` (229 tests in 29 groups, plus the opt-in `audio` group).
 
 | Group | Tests | Group | Tests |
 |---|---|---|---|
 | `identity` | 4 | `paged_sys` | 18 |
-| `eq` | 2 | `paged_store` | 12 |
-| `dynamics` | 15 | `paged_input` | 13 |
-| `outputs` | 9 | `paged_output` | 5 |
-| `volume` | 3 | `paged_clock` | 5 |
-| `inputs` | 11 | `paged_xport` | 2 |
-| `diagnostics` | 3 | `paged_route` | 16 |
-| `presets` | 5 | `paged_filter` | 7 |
-| `crosscut` | 7 | `paged_dyn` | 8 |
-| `stress` | 3 | `paged_fx` | 8 |
-| `rta` | 8 | `paged_meas` | 10 |
-| `control_surfaces` | 3 (opt-in) | `paged_cs` | 7 |
-| `audio` | opt-in, `--audio` | `paged_cs_nouns` | 1 |
+| `eq` | 2 | `paged_store` | 11 |
+| `dynamics` | 15 | `saving` | 11 |
+| `outputs` | 10 | `paged_input` | 17 |
+| `volume` | 3 | `paged_output` | 5 |
+| `inputs` | 14 | `paged_clock` | 5 |
+| `diagnostics` | 3 | `paged_xport` | 2 |
+| `presets` | 6 | `paged_route` | 14 |
+| `crosscut` | 7 | `paged_filter` | 7 |
+| `stress` | 3 | `paged_dyn` | 8 |
+| `rta` | 8 | `paged_fx` | 11 |
+| `control_surfaces` | 4 | `paged_meas` | 10 |
+| `audio` | opt-in, `--audio` | `paged_cs` | 7 |
+| | | `paged_cs_nouns` | 1 |
 | | | `paged_diag` | 6 |
 | | | `paged_page0` | 2 |
-| | | `paged_pins` | 10 |
+| | | `paged_pins` | 15 |
 
 ### Opt-in tests and gates
 
@@ -121,10 +122,11 @@ From `python3 -m tools.dspi_test.run --list` (223 tests in 28 groups, plus the o
 
 - **Snapshot and restore.** Before the first test the harness reads the whole live state with
   `STORE.ALL_PARAMS`, plus the preset directory, startup settings, pins, output types and names. After
-  the run it writes the bulk state back and checks it byte for byte. Tests that move pins, output types,
+  the run it writes the bulk state back, device sections included, checks it byte for byte and stores it
+  with `STORE.SAVE_NOW`. Tests that move pins, output types,
   the input source or MCK put those back themselves.
-- **Flash budget.** Each flash test declares its erase cost. The runner enforces the cap and never
-  loops a flash writer. Preset tests use one scratch slot and restore it.
+- **Flash budget.** The runner adds up the device's own save counter (`STORE.SAVE_STATE`) after every
+  test, and skips the remaining flash tests at the cap. Preset tests use one scratch slot and restore it.
 - **Liveness.** After every mutating test the runner polls `SYS.PLATFORM` (`wait_ready`). A device
   that never answers again aborts the run.
 - **Re-enumeration.** Some operations block control transfers briefly, and the host may reset the
@@ -161,10 +163,11 @@ Register the module in `tests/__init__.py`. Follow these rules.
   holds the Control Surfaces support.
 - **Expect the exact code.** Assert a refusal with `expect_stall(chk, fn, "VC_ERR_...", msg)`, not a
   bare STALL. It retries because `SYS.LAST_RESULT` is shared by every USB host.
-- **Mark what the test does.** `mutating=True` if it changes device state. `flash=N` (erase cost) if it
-  writes flash, which also gates it behind `--allow-flash`.
-- **Restore what the snapshot cannot.** The final restore covers live DSP state. Put back flash
-  contents, pins, output types and the input source in a `finally`.
+- **Mark what the test does.** `mutating=True` if it changes device state. `flash=True` if it
+  needs a save to happen, which gates it behind `--allow-flash` and the flash cap.
+- **Restore what the snapshot cannot.** The final restore covers live DSP state. Put back names,
+  presets, pins, output types and the input source in a `finally`. A changed setting saves itself, so
+  writing the old value back is enough. `store_pending` waits until it is stored.
 - **Use `pget_ready` only where success is required.** It retries through a busy window, which would
   hide an expected refusal.
 
@@ -217,7 +220,7 @@ python3 -m tools.dspi_test.selftest
 
 No device needed. It checks the harness's own logic against fakes of the firmware. A section whose
 optional module (`numpy`, `sounddevice`) is missing reports SKIP and the run still exits 0. It does
-need `pyusb` to import. The current result is OK 170, SKIP 1, FAILURES 0.
+need `pyusb` to import. The current result is OK 220, SKIP 1, FAILURES 0.
 
 ## Golden regression
 

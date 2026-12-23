@@ -1,6 +1,6 @@
 # I2S Output Specification
 
-*Last updated: 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the settings belong to the device and save themselves; a preset load leaves them alone). Previously 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7)*
 
 ## Overview
 
@@ -293,7 +293,7 @@ The data pin change command works with both S/PDIF and I2S slots.
 
 ## Preset Persistence
 
-I2S output configuration is included in the preset system. When a preset is saved, the current output types, BCK pin, MCK settings are captured. When loaded, they are restored.
+Since 1.1.7-beta4 the I2S output configuration belongs to the device and saves itself after a change. A preset load does not change it. The fields below are still written into each slot, but only the upgrade from older firmware reads them.
 
 ### Data Stored in Presets
 
@@ -311,7 +311,7 @@ I2S output configuration is included in the preset system. When a preset is save
 
 **Backward compatibility:** Preset slots saved with version < 9 do not contain I2S configuration. When loaded, all output types default to S/PDIF and the BCK/MCK pins retain their default values. Slots saved with version 9-10 use the old MCK multiplier encoding (raw uint8_t: 128 = 128x, 0 = 256x due to uint8 wrap); V11+ uses the new encoding. Existing presets are unaffected by the upgrade.
 
-**Factory reset** restores: all slots to S/PDIF, BCK = GPIO 14, MCK disabled, MCK pin = GPIO 13, MCK multiplier = 128x.
+`STORE.RESET_SOUND` leaves these settings alone. A new device starts with all slots S/PDIF, BCK = GPIO 14, MCK disabled, MCK pin = GPIO 13, MCK multiplier = 128x.
 
 ## Bulk Parameter Transfer
 

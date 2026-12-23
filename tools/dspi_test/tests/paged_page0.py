@@ -19,7 +19,7 @@ WALK_TIMEOUT_MS = 500
 
 def _guard(dev):
     """Raise Skip unless the firmware provably has no page 0.
-    On 1.1.6 a page 0 walk runs every old opcode, FACTORY_RESET and ENTER_BOOTLOADER included,
+    On 1.1.6 a page 0 walk runs every old opcode, the destructive ones included,
     so all three checks must pass before the first walk request is sent."""
     try:
         info = dev.protocol_info()
@@ -59,7 +59,7 @@ def _plan():
 
 
 def _state(dev):
-    return dev.pget("STORE.ALL_PARAMS", length=wire.BULK_LEN), dev.pget("STORE.DIRECTORY", length=7)
+    return dev.pget("STORE.ALL_PARAMS", length=wire.BULK_LEN), dev.pget("STORE.DIRECTORY", length=5)
 
 
 def _label(bm, req, windex, dl):

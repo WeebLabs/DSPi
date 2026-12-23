@@ -11,11 +11,13 @@
 #include "bulk_params.h"   // WireBulkParams offsets for change notifications
 #include "notify.h"
 #include "usb_audio.h"     // matrix_mixer
+#include "save_policy.h"
+#include "settings_records.h"
 #include "hardware/sync.h"
 
-volatile LimiterOutputConfig limiter_config[NUM_OUTPUT_CHANNELS] = {
+LimiterOutputConfig limiter_config[NUM_OUTPUT_CHANNELS] = {
     [0 ... NUM_OUTPUT_CHANNELS - 1] = {
-        .enabled      = false,
+        .enabled      = 0,
         .link_group   = 0,
         .threshold_db = LIMITER_DEFAULT_THRESHOLD,
         .release_ms   = LIMITER_DEFAULT_RELEASE,
@@ -110,62 +112,78 @@ static uint16_t lm_wire_off(uint8_t out, uint16_t field_off) {
                       + out * sizeof(WireLimiterOutput) + field_off);
 }
 
-static void lm_set_one(uint8_t out, uint8_t index, float value) {
-    volatile LimiterOutputConfig *cfg = &limiter_config[out];
+// Writes one field of a settings array. Only the live one is announced.
+static void lm_set_one(LimiterOutputConfig *set, uint8_t out, uint8_t index, float value) {
+    LimiterOutputConfig *cfg = &set[out];
+    uint16_t at;
+    uint8_t len = 4;
     switch (index) {
-    case LIMITER_PARAM_ENABLED: {
+    case LIMITER_PARAM_ENABLED:
         cfg->enabled = (value != 0.0f);
-        uint8_t b = cfg->enabled ? 1 : 0;
-        notify_param_write(lm_wire_off(out, offsetof(WireLimiterOutput, enabled)), 1, &b);
+        at = offsetof(LimiterOutputConfig, enabled);
+        len = 1;
+        break;
+    case LIMITER_PARAM_THRESHOLD_DB:
+        cfg->threshold_db = lm_clampf(value, LIMITER_THRESHOLD_MIN, LIMITER_THRESHOLD_MAX);
+        at = offsetof(LimiterOutputConfig, threshold_db);
+        break;
+    case LIMITER_PARAM_RELEASE_MS:
+        cfg->release_ms = lm_clampf(value, LIMITER_RELEASE_MIN, LIMITER_RELEASE_MAX);
+        at = offsetof(LimiterOutputConfig, release_ms);
+        break;
+    default:
+        cfg->link_group = (uint8_t)(lm_clampf(value, 0.0f, (float)LIMITER_LINK_GROUP_MAX) + 0.5f);
+        at = offsetof(LimiterOutputConfig, link_group);
+        len = 1;
         break;
     }
-    case LIMITER_PARAM_THRESHOLD_DB: {
-        float v = lm_clampf(value, LIMITER_THRESHOLD_MIN, LIMITER_THRESHOLD_MAX);
-        cfg->threshold_db = v;
-        notify_param_write(lm_wire_off(out, offsetof(WireLimiterOutput, threshold_db)), 4, &v);
-        break;
-    }
-    case LIMITER_PARAM_RELEASE_MS: {
-        float v = lm_clampf(value, LIMITER_RELEASE_MIN, LIMITER_RELEASE_MAX);
-        cfg->release_ms = v;
-        notify_param_write(lm_wire_off(out, offsetof(WireLimiterOutput, release_ms)), 4, &v);
-        break;
-    }
-    case LIMITER_PARAM_LINK_GROUP: {
-        uint8_t gr = (uint8_t)(lm_clampf(value, 0.0f, (float)LIMITER_LINK_GROUP_MAX) + 0.5f);
-        cfg->link_group = gr;
-        notify_param_write(lm_wire_off(out, offsetof(WireLimiterOutput, link_group)), 1, &gr);
-        break;
-    }
-    }
+    if (set == limiter_config) notify_param_write(lm_wire_off(out, at), len, (const uint8_t *)cfg + at);
 }
 
 // Lowest-index output other than `out` in group `gr`, or -1.  The lowest
 // member is the group's leader when stored settings disagree.
-static int lm_group_peer(uint8_t out, uint8_t gr) {
+static int lm_group_peer(const LimiterOutputConfig *set, uint8_t out, uint8_t gr) {
     for (int m = 0; m < NUM_OUTPUT_CHANNELS; m++)
-        if (m != out && limiter_config[m].link_group == gr) return m;
+        if (m != out && set[m].link_group == gr) return m;
     return -1;
 }
 
-static void lm_copy_settings(uint8_t dst, uint8_t src) {
-    lm_set_one(dst, LIMITER_PARAM_ENABLED, limiter_config[src].enabled ? 1.0f : 0.0f);
-    lm_set_one(dst, LIMITER_PARAM_THRESHOLD_DB, limiter_config[src].threshold_db);
-    lm_set_one(dst, LIMITER_PARAM_RELEASE_MS, limiter_config[src].release_ms);
+static void lm_copy_settings(LimiterOutputConfig *set, uint8_t dst, uint8_t src) {
+    lm_set_one(set, dst, LIMITER_PARAM_ENABLED, set[src].enabled ? 1.0f : 0.0f);
+    lm_set_one(set, dst, LIMITER_PARAM_THRESHOLD_DB, set[src].threshold_db);
+    lm_set_one(set, dst, LIMITER_PARAM_RELEASE_MS, set[src].release_ms);
 }
 
 // Linked outputs share enable, threshold and release: every member copies
 // its group leader.  Expects sanitized values (spec 2.2).
-static void lm_gang_groups(void) {
+static void lm_gang_groups(LimiterOutputConfig *set) {
     for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        uint8_t gr = limiter_config[k].link_group;
+        uint8_t gr = set[k].link_group;
         if (gr == 0) continue;
-        int lead = lm_group_peer(k, gr);
+        int lead = lm_group_peer(set, k, gr);
         if (lead < 0 || lead > k) continue;
-        volatile LimiterOutputConfig *a = &limiter_config[k], *b = &limiter_config[lead];
+        const LimiterOutputConfig *a = &set[k], *b = &set[lead];
         if (a->enabled != b->enabled || a->threshold_db != b->threshold_db
             || a->release_ms != b->release_ms)
-            lm_copy_settings(k, (uint8_t)lead);
+            lm_copy_settings(set, k, (uint8_t)lead);
+    }
+}
+
+static void lm_set_param(LimiterOutputConfig *set, uint8_t output, uint8_t index, float value) {
+    if (output == LIMITER_ALL_OUTPUTS) {
+        for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++) lm_set_one(set, k, index, value);
+        if (index == LIMITER_PARAM_LINK_GROUP) lm_gang_groups(set);
+    } else if (index == LIMITER_PARAM_LINK_GROUP) {
+        // Joining a group adopts its settings; the first member keeps its own.
+        lm_set_one(set, output, index, value);
+        uint8_t gr = set[output].link_group;
+        int peer = gr ? lm_group_peer(set, output, gr) : -1;
+        if (peer >= 0) lm_copy_settings(set, output, (uint8_t)peer);
+    } else {
+        uint8_t gr = set[output].link_group;
+        for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++)
+            if (k == output || (gr != 0 && set[k].link_group == gr))
+                lm_set_one(set, k, index, value);
     }
 }
 
@@ -173,29 +191,16 @@ bool limiter_set_param(uint8_t output, uint8_t index, float value) {
     if (index >= LIMITER_NUM_PARAMS) return false;
     if (output >= NUM_OUTPUT_CHANNELS && output != LIMITER_ALL_OUTPUTS) return false;
     if (value != value) return true;   // NaN: ignore, never store
-
-    if (output == LIMITER_ALL_OUTPUTS) {
-        for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++) lm_set_one(k, index, value);
-        if (index == LIMITER_PARAM_LINK_GROUP) lm_gang_groups();
-    } else if (index == LIMITER_PARAM_LINK_GROUP) {
-        // Joining a group adopts its settings; the first member keeps its own.
-        lm_set_one(output, index, value);
-        uint8_t gr = limiter_config[output].link_group;
-        int peer = gr ? lm_group_peer(output, gr) : -1;
-        if (peer >= 0) lm_copy_settings(output, (uint8_t)peer);
-    } else {
-        uint8_t gr = limiter_config[output].link_group;
-        for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++)
-            if (k == output || (gr != 0 && limiter_config[k].link_group == gr))
-                lm_set_one(k, index, value);
-    }
+    lm_set_param(limiter_config, output, index, value);
+    if (save_change_origin() == CHANGE_CONFIGURED)
+        lm_set_param(device_settings.limiter, output, index, value);
     limiter_update_pending = true;
     return true;
 }
 
 bool limiter_get_param(uint8_t output, uint8_t index, float *value) {
     if (output >= NUM_OUTPUT_CHANNELS) return false;
-    const volatile LimiterOutputConfig *cfg = &limiter_config[output];
+    const LimiterOutputConfig *cfg = &limiter_config[output];
     switch (index) {
     case LIMITER_PARAM_ENABLED:      *value = cfg->enabled ? 1.0f : 0.0f; break;
     case LIMITER_PARAM_THRESHOLD_DB: *value = cfg->threshold_db; break;
@@ -219,13 +224,25 @@ uint16_t limiter_meter_centidb(uint8_t output) {
     return (uint16_t)(cdb > 65535.0f ? 65535.0f : cdb + 0.5f);
 }
 
-void limiter_config_defaults(void) {
+void limiter_config_defaults(LimiterOutputConfig set[NUM_OUTPUT_CHANNELS]) {
+    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++)
+        set[k] = (LimiterOutputConfig){.threshold_db = LIMITER_DEFAULT_THRESHOLD,
+                                       .release_ms = LIMITER_DEFAULT_RELEASE};
+}
+
+void limiter_config_check(LimiterOutputConfig set[NUM_OUTPUT_CHANNELS]) {
     for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        limiter_config[k].enabled      = false;
-        limiter_config[k].link_group   = 0;
-        limiter_config[k].threshold_db = LIMITER_DEFAULT_THRESHOLD;
-        limiter_config[k].release_ms   = LIMITER_DEFAULT_RELEASE;
+        LimiterOutputConfig *cfg = &set[k];
+        float t_db = cfg->threshold_db, r_ms = cfg->release_ms;
+        if (t_db != t_db) t_db = LIMITER_DEFAULT_THRESHOLD;
+        if (r_ms != r_ms) r_ms = LIMITER_DEFAULT_RELEASE;
+        cfg->threshold_db = lm_clampf(t_db, LIMITER_THRESHOLD_MIN, LIMITER_THRESHOLD_MAX);
+        cfg->release_ms = lm_clampf(r_ms, LIMITER_RELEASE_MIN, LIMITER_RELEASE_MAX);
+        cfg->enabled = cfg->enabled != 0;
+        if (cfg->link_group > LIMITER_LINK_GROUP_MAX) cfg->link_group = 0;
+        cfg->reserved[0] = cfg->reserved[1] = 0;
     }
+    lm_gang_groups(set);
 }
 
 // ---------------------------------------------------------------------------
@@ -237,22 +254,11 @@ void limiter_apply_config(float sample_rate) {
     memset(c, 0, sizeof(*c));
     if (sample_rate < 1.0f) sample_rate = 48000.0f;
 
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        volatile LimiterOutputConfig *cfg = &limiter_config[k];
-        // Bulk and preset restores store raw values; sanitize them in place
-        // so a later GET reports what the audio path actually uses.
-        float t_db = cfg->threshold_db, r_ms = cfg->release_ms;
-        if (t_db != t_db) t_db = LIMITER_DEFAULT_THRESHOLD;
-        if (r_ms != r_ms) r_ms = LIMITER_DEFAULT_RELEASE;
-        cfg->threshold_db = lm_clampf(t_db, LIMITER_THRESHOLD_MIN, LIMITER_THRESHOLD_MAX);
-        cfg->release_ms = lm_clampf(r_ms, LIMITER_RELEASE_MIN, LIMITER_RELEASE_MAX);
-        if (cfg->link_group > LIMITER_LINK_GROUP_MAX) cfg->link_group = 0;
-    }
-    // Raw restores can carry a group whose members disagree (older presets).
-    lm_gang_groups();
+    // A bulk restore stores raw values: a later GET must report what the audio path uses.
+    limiter_config_check(limiter_config);
 
     for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        volatile LimiterOutputConfig *cfg = &limiter_config[k];
+        const LimiterOutputConfig *cfg = &limiter_config[k];
         float t_db = cfg->threshold_db, r_ms = cfg->release_ms;
         float thr = powf(10.0f, t_db / 20.0f);
         float x = (float)LIMITER_BLOCK / (r_ms * 1e-3f * sample_rate);

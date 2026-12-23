@@ -1,15 +1,14 @@
 """
-Native paged tests for the Control Surfaces page (plan section 5.10). CS.REVERT is only sent in
-shapes the dispatcher refuses (a revert drops stored non-button bindings). Preview writes use empty
-records and claim no GPIO; CS.SAVE runs only once every record matches the snapshot.
+Native paged tests for the Control Surfaces page (plan section 5.10). Record writes use empty
+records, claim no GPIO and are put back in every outcome.
 """
 
 import struct
 
 from ..framework import Skip, test
 from ..helpers import expect_stall, registry, require_page
-from ._cs import (AUX_TYPES, CS, PENDING, binding, cs_limits, cs_settle, cs_snapshot, cs_status, display_page, ir_cmd, macro_step,
-                  put_record, restore_preview)
+from ._cs import (AUX_TYPES, CS, binding, cs_limits, cs_settle, cs_snapshot, cs_status, display_page, ir_cmd, macro_step,
+                  put_record, restore_records)
 
 INVALID_VALUE, INVALID_TARGET = 0x14, 0x17
 INVALID_AUX = 0x26
@@ -21,6 +20,12 @@ IR_REC = ir_cmd(3, 4, code=0x00FF12ED)
 STEP0 = macro_step(3, 5, value=1)
 STEP1 = macro_step(9, 4, pre_delay=10)
 PAGE_REC = display_page(17, targets=0x02, flags=0x09, label=b"GoldPage")
+
+
+def _raw_no_dirty(dev):
+    """CS.STATUS without the dirty byte, which clears whenever an earlier change saves itself."""
+    raw = cs_status(dev)["raw"]
+    return raw[:3] + raw[4:]
 
 
 @test("paged_cs")
@@ -107,7 +112,7 @@ def pcs_address_errors(dev, profile, chk):
     """Out-of-range addresses STALL with VC_ERR_ADDRESS before any handler runs; CS.STATUS is untouched."""
     require_page(dev, CS)
     lim = cs_limits(dev)
-    before = cs_status(dev)["raw"]
+    before = _raw_no_dirty(dev)
     bad_get = [("CS.NOUN_DESC", lim["nouns"]), ("CS.BINDING", lim["slots"]), ("CS.SLOT_NAME", lim["slots"]),
                ("CS.SLOT_NAME", 0x0100), ("CS.IR_CMD", lim["ir"]),
                ("CS.MACRO", lim["macros"]), ("CS.MACRO_HEADER", lim["macros"]),
@@ -125,29 +130,28 @@ def pcs_address_errors(dev, profile, chk):
                ("CS.MACRO_CANCEL", 1, 0), ("CS.IR_LEARN_CANCEL", 1, 0)]
     for name, a, n in bad_set:
         expect_stall(chk, lambda: dev.pset(name, bytes(n), addr=a), "VC_ERR_ADDRESS", f"SET {name} @0x{a:04X}")
-    chk.eq(cs_status(dev)["raw"], before, "CS.STATUS unchanged by refused requests")
+    chk.eq(_raw_no_dirty(dev), before, "CS.STATUS unchanged by refused requests")
 
 
 @test("paged_cs")
 def pcs_length_and_direction(dev, profile, chk):
     """Payloads outside each SET's bounds give VC_ERR_LENGTH, the wrong direction VC_ERR_DIRECTION."""
     require_page(dev, CS)
-    before = cs_status(dev)["raw"]
+    before = _raw_no_dirty(dev)
     bad_len = [("CS.BINDING", 23), ("CS.BINDING", 25), ("CS.SLOT_NAME", 0), ("CS.SLOT_NAME", 33),
                ("CS.IR_CMD", 15), ("CS.IR_CMD", 17), ("CS.MACRO_HEADER", 35),
                ("CS.MACRO_STEP", 11), ("CS.MACRO_STEP", 13), ("CS.AUX_STATE", 0), ("CS.AUX_STATE", 2),
                ("CS.AUX_LEVEL", 1), ("CS.DISPLAY_CONFIG", 11), ("CS.DISPLAY_CONFIG", 13),
-               ("CS.DISPLAY_PAGE", 23), ("CS.DISPLAY_PAGE", 25), ("CS.SAVE", 1), ("CS.REVERT", 1), ("CS.MACRO_FIRE", 1),
-               ("CS.MACRO_CANCEL", 1), ("CS.IR_LEARN_ARM", 1), ("CS.IR_LEARN_CANCEL", 1)]
+               ("CS.DISPLAY_PAGE", 23), ("CS.DISPLAY_PAGE", 25), ("CS.MACRO_FIRE", 1), ("CS.MACRO_CANCEL", 1),
+               ("CS.IR_LEARN_ARM", 1), ("CS.IR_LEARN_CANCEL", 1)]
     for name, n in bad_len:
         expect_stall(chk, lambda: dev.pset(name, bytes(n)), "VC_ERR_LENGTH", f"{n}-byte SET {name}")
-    for name in ("CS.SAVE", "CS.REVERT", "CS.MACRO_FIRE", "CS.MACRO_CANCEL", "CS.IR_LEARN_ARM",
-                 "CS.IR_LEARN_CANCEL"):
+    for name in ("CS.MACRO_FIRE", "CS.MACRO_CANCEL", "CS.IR_LEARN_ARM", "CS.IR_LEARN_CANCEL"):
         expect_stall(chk, lambda: dev.pget(name, length=8), "VC_ERR_DIRECTION", f"GET {name}")
     for name in ("CS.CAPS", "CS.NOUN_DESC", "CS.STATUS", "CS.EXT_STATUS", "CS.IR_LEARN_STATUS", "CS.MACRO",
                  "CS.AUX_ALL", "CS.DISPLAY_CAPS", "CS.DISPLAY_STATUS"):
         expect_stall(chk, lambda: dev.pset(name), "VC_ERR_DIRECTION", f"SET {name}")
-    chk.eq(cs_status(dev)["raw"], before, "CS.STATUS unchanged by refused requests")
+    chk.eq(_raw_no_dirty(dev), before, "CS.STATUS unchanged by refused requests")
 
 
 @test("paged_cs")
@@ -163,7 +167,7 @@ def pcs_ir_learn_and_macro_actions(dev, profile, chk):
     empty = [m for m in range(lim["macros"]) if dev.pget("CS.MACRO", addr=m)[32] == 0]
     if not empty:
         raise Skip("no macro with zero steps")
-    before = cs_status(dev)["raw"]
+    before = _raw_no_dirty(dev)
     for k in (1, 2):
         chk.eq(dev.pset("CS.IR_LEARN_CANCEL"), 0, f"IR_LEARN_CANCEL accepted ({k})")
         chk.eq(dev.pget("CS.IR_LEARN_STATUS")[0], 0, f"learn still idle ({k})")
@@ -174,15 +178,14 @@ def pcs_ir_learn_and_macro_actions(dev, profile, chk):
     chk.eq(dev.pset("CS.MACRO_FIRE", addr=m), 0, f"MACRO_FIRE of empty macro {m} again")
     chk.eq(dev.pset("CS.MACRO_CANCEL"), 0, "MACRO_CANCEL again")
     chk.eq(dev.pget("CS.EXT_STATUS"), ext, "EXT_STATUS unchanged")
-    chk.eq(cs_status(dev)["raw"], before, "CS.STATUS unchanged")
+    chk.eq(_raw_no_dirty(dev), before, "CS.STATUS unchanged")
 
 
 @test("paged_cs", mutating=True)
 def pcs_rejections_report_status(dev, profile, chk):
     """AUX SETs on a non-aux slot and IR_LEARN_ARM without a receiver STALL with VC_ERR_STATE and post the reason.
 
-    Leaves CS.STATUS last_status/last_slot on the last rejection (runtime only, nothing stored);
-    pcs_preview_roundtrip_and_save ends on a SAVE result when flash tests run.
+    Leaves CS.STATUS last_status/last_slot on the last rejection (runtime only, nothing stored).
     """
     require_page(dev, CS)
     lim = cs_limits(dev)
@@ -210,19 +213,14 @@ def pcs_rejections_report_status(dev, profile, chk):
     chk.eq(dev.pget("CS.IR_LEARN_STATUS")[0], 0, "learn still idle")
 
 
-@test("paged_cs", mutating=True, flash=1)
-def pcs_preview_roundtrip_and_save(dev, profile, chk):
-    """Preview SETs on empty records round-trip, are restored in every outcome, then CS.SAVE of identical content clears dirty."""
+@test("paged_cs", mutating=True, flash=True)
+def pcs_records_roundtrip_and_save(dev, profile, chk):
+    """SETs on empty records round-trip and mark the config dirty; put back in every outcome, they save clean."""
     require_page(dev, CS)
     lim = cs_limits(dev)
-    st0 = cs_status(dev)
-    if st0["dirty"]:
-        raise Skip("Control Surfaces has an unsaved preview")
-    if st0["last"] == PENDING:
+    if cs_settle(dev) is None:
         raise Skip("a deferred CS request is still pending")
     snap = cs_snapshot(dev, lim)
-    if any(b[0] in AUX_TYPES for b in snap["binding"]):
-        raise Skip("an aux binding exists: SAVE would fold its live value")
 
     def last_free(records, size):
         idx = [i for i, r in enumerate(records) if r == bytes(size)]
@@ -292,9 +290,10 @@ def pcs_preview_roundtrip_and_save(dev, profile, chk):
         put("CS.DISPLAY_CONFIG", bytes(cfg), 0, 0x50)
         chk.eq(dev.pget("CS.DISPLAY_CONFIG"), bytes(cfg), "DISPLAY_CONFIG round trip")
         chk.eq(dev.pget("CS.DISPLAY_CAPS")[0], lim["pages"], "DISPLAY_CAPS unchanged by a config write")
-        chk.eq(cs_status(dev)["dirty"], 1, "the preview is marked dirty")
+        # A silent device may save a second after the last write, so look right after one.
+        put("CS.DISPLAY_CONFIG", snap["display"], 0, 0x50)
+        chk.eq(cs_status(dev)["dirty"], 1, "a written record waits to be saved")
     finally:
-        st = restore_preview(dev, lim, snap)
-    chk.ok((st["last"], st["slot"], st["dirty"]) == (0, 0xFF, 0),
-           f"SAVE completes clean: {(hex(st['last']), hex(st['slot']), st['dirty'])}")
-    chk.eq(cs_snapshot(dev, lim), snap, "records unchanged by the SAVE")
+        st = restore_records(dev, lim, snap)
+    chk.eq((st["last"], st["dirty"]), (0, 0), "the restored records saved clean")
+    chk.eq(cs_snapshot(dev, lim), snap, "records unchanged by the save")

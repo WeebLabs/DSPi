@@ -10,6 +10,8 @@
 #include "usb_audio.h"
 #include "audio_input.h"
 #include "output_latency.h"
+#include "save_policy.h"
+#include "settings_records.h"
 #include "pwm_slot_check.h"
 #include "pico/audio_pwm_multi.h"   // audio_pwm_rate_params
 #include "adat_output.h"
@@ -17,8 +19,6 @@
 #include "bulk_params.h"
 #include "notify.h"
 #include "hardware/sync.h"
-
-extern DacHwMuteConfig flash_set_dac_hw_mute_val;
 
 // ---- Type and pins ----
 
@@ -42,10 +42,6 @@ static void slot_types_eventual(uint8_t *types) {
         types[i] = slot_type_eventual(i);
 }
 
-static uint8_t latency_selected(void) {
-    return flash_set_output_latency_pending ? flash_set_output_latency_id : output_latency_requested();
-}
-
 // A switch to PWM, judged by the main loop's own rule (pwm_slot_check.h) so its
 // backstop can only fail for what changes after the SET. No rate split is a state
 // refusal; anything else is a pin refusal.
@@ -67,7 +63,7 @@ static VcResult output_type_set(VcCtx *c) {
     uint8_t new_type = vc_in_u8(c, 0);
     if (new_type >= OUTPUT_TYPE_COUNT) return VC_ERR_VALUE;
     if (new_type == OUTPUT_TYPE_PWM && slot_type_eventual(slot) != OUTPUT_TYPE_PWM) {
-        const OutputLatencyOption *o = output_latency_find(latency_selected());
+        const OutputLatencyOption *o = output_latency_find(output_latency_selected());
         if (o && (o->flags & OUTPUT_LATENCY_FLAG_NOT_PWM)) return VC_ERR_STATE;
     }
     // Judged against the eventual type, so a revert also replaces a queued switch.
@@ -209,20 +205,16 @@ static inline uint16_t frames_to_us(uint32_t frames, uint32_t fs) {
 
 // A queued request reads back at once, so SET then GET round-trips before the main loop runs.
 static VcResult output_latency_get_h(VcCtx *c) {
-    c->out[0] = flash_set_output_latency_pending ? flash_set_output_latency_id
-                                                 : output_latency_requested();
+    c->out[0] = output_latency_selected();
     return VC_OK;
 }
 
-// The main loop owns the flash write and the output restart. Re-sending the stored option is a no-op.
 static VcResult output_latency_set_h(VcCtx *c) {
     uint8_t id = vc_in_u8(c, 0);
     if (!output_latency_find(id)) return VC_ERR_VALUE;
     if (output_latency_pwm_blocked(id)) return VC_ERR_STATE;
-    if (id == output_latency_requested() && !flash_set_output_latency_pending) return VC_OK;
-    flash_set_output_latency_id = id;
-    __dmb();
-    flash_set_output_latency_pending = true;
+    output_latency_queue(id);
+    save_policy_applied(REC_OUTPUT_LATENCY);   // the option in use may have been temporary
     return VC_OK;
 }
 
@@ -234,7 +226,7 @@ static VcResult output_latency_status_get(VcCtx *c) {
     st.effective_us  = frames_to_us(output_ring_target_frames, fs);
     st.target_frames = (uint16_t)output_ring_target_frames;
     st.batch_frames  = (uint16_t)input_batch_frames;
-    st.pending       = flash_set_output_latency_pending ? 1 : 0;
+    st.pending       = output_latency_change_pending() ? 1 : 0;
     st.option_count  = output_latency_option_count;
     memcpy(c->out, &st, sizeof(st));
     return VC_OK;
@@ -341,9 +333,8 @@ static VcResult output_dac_mute_config_set(VcCtx *c) {
         if (pin_check(pin_state_live(), &rq, PIN_CHECK_STORE) != PIN_CONFIG_SUCCESS)
             return VC_ERR_PIN_INVALID;
     }
-    memcpy((void *)&flash_set_dac_hw_mute_val, &cfg, sizeof(cfg));
-    __dmb();
-    flash_set_dac_hw_mute_pending = true;
+    dac_hw_mute_set_val = cfg;
+    dac_hw_mute_set_pending = true;
     return VC_OK;
 }
 

@@ -140,6 +140,10 @@
 #define CS_AUTO_NOTE_EVENT_ENDED      4   // no longer true when its turn came
 #define CS_AUTO_NOTE_MANUAL_REFUSED   5   // gated manual fire; event term 0xFF
 
+// v2 STORE.SAVE_STATE flags changed.  Coalesced.  Packet (8 bytes):
+// [ver=2, evt=0x18, flags=0, seq, SAVE_F_* u16 LE, seconds until the save (0xFF: at silence), last result]
+#define NOTIFY_EVT_SAVE_STATE        0x18
+
 // v2 protocol version byte (first byte of every v2 packet)
 #define NOTIFY_V2_VERSION            0x02
 
@@ -160,6 +164,7 @@ typedef enum {
     PARAM_SRC_I2C      = 9,  // External I2C target control interface
     PARAM_SRC_UDP      = 10, // Wi-Fi control transport (radio builds)
     PARAM_SRC_BLE      = 11, // Bluetooth LE control transport (radio builds)
+    PARAM_SRC_AUTOMATION = 12, // An automation's run, or a wireless source that took the input
 } ParamSource;
 
 // ---------------------------------------------------------------------------
@@ -251,6 +256,9 @@ void notify_push_input_sources(uint16_t valid, uint16_t selectable);
 
 // Automation activity (NOTIFY_EVT_CS_AUTOMATION).  Main loop only.
 void notify_push_cs_automation(uint8_t automation, uint8_t reason, uint8_t event);
+
+// STORE.SAVE_STATE flags (NOTIFY_EVT_SAVE_STATE).  Main loop only.
+void notify_push_save_state(uint16_t flags, uint8_t seconds, uint8_t last_result);
 
 #ifdef DSPI_RADIO
 // Radio link state (NOTIFY_EVT_RADIO); a queued unsent entry is refreshed.  Main loop only.

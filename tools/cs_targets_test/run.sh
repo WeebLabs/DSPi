@@ -32,13 +32,16 @@ awk '/^const CsNounDesc cs_noun_table\[/{on=1; next} on && /^};/{exit} on{sub(/\
     /^\[CS_NOUN_/ {noun = $0} /^CS_KIND_/ {kind = $0} want {print noun " = { .kind = " kind " .target_kind = " tk " .target_count = " $0 " },"; want = 0}
     /^CS_TARGET_/ {tk = $0; want = 1}' > "$WORK/nouns.inc"
 
+source "$STORE/cut_limiter.sh"
+cut_limiter "$FW" "$WORK/limiter.inc"
+
 status=0
 for plat in 1 0; do
     cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -g -O1 -fsanitize=address,undefined \
         -fno-sanitize-recover=all -DPICO_RP2350="$plat" -DDSPI_RADIO=1 \
         -I"$WORK" -I"$STORE" -I"$STORE/stubs" -I"$HERE/../radio_test/disp_stubs" -I"$FW" -I"$FW/vendor" \
         -o "$WORK/cs_targets_test_$plat" "$HERE/cs_targets_test.c" \
-        "$FW/settings_log.c" "$FW/crc32.c" "$FW/wiring_record.c" "$FW/ac3_config.c"
+        "$FW/settings_log.c" "$FW/crc32.c" "$FW/wiring_record.c" "$FW/ac3_config.c" "$FW/save_policy.c"
     "$WORK/cs_targets_test_$plat" || status=1
 done
 exit $status

@@ -1,13 +1,13 @@
 """
 Native paged tests for the ROUTE page (plan section 5.5): matrix, per-output controls, channel delay
-and name, preamp, master and user volume. Flash-writing tests need --allow-flash.
+and name, preamp, master, startup and user volume.
 """
 
 import math
 import struct
 
 from ..framework import Skip, test
-from ..helpers import INF, NAN, expect_stall, finite_rule, has_command, nonfinite_refused, require_page, wait_for
+from ..helpers import INF, NAN, expect_stall, finite_rule, has_command, nonfinite_refused, require_page
 
 ROUTE = 0x05
 
@@ -270,55 +270,32 @@ def master_volume(dev, profile, chk):
         dev.pset("ROUTE.MASTER_VOLUME", orig)
 
 
-@test("paged_route")
-def master_volume_reads(dev, profile, chk):
-    """MASTER_VOLUME_MODE equals STORE.DIRECTORY byte 6, MASTER_VOLUME_SAVED is in range; SAVE has no GET."""
+@test("paged_route", mutating=True)
+def startup_volume_roundtrip(dev, profile, chk):
+    """STARTUP_VOLUME {u8 mode, f32 dB} round-trips both modes and range ends and refuses anything else."""
     require_page(dev, ROUTE)
-    mode = dev.pget("ROUTE.MASTER_VOLUME_MODE")
-    chk.member(mode, (b"\x00", b"\x01"), "mode")
-    chk.eq(mode, dev.pget("STORE.DIRECTORY", length=7)[6:7], "mode == STORE.DIRECTORY byte 6")
-    saved = dev.pget("ROUTE.MASTER_VOLUME_SAVED")
-    chk.ok(len(saved) == 4 and _finite(saved) and -128.0 <= _f32(saved) <= 0.0, f"saved volume {saved.hex()}")
-    expect_stall(chk, lambda: dev.pget("ROUTE.MASTER_VOLUME_SAVE", length=1), "VC_ERR_DIRECTION", "GET of SAVE")
-    expect_stall(chk, lambda: dev.pset("ROUTE.MASTER_VOLUME_SAVED", bytes(4)), "VC_ERR_DIRECTION", "SET of SAVED")
-    expect_stall(chk, lambda: dev.pset("ROUTE.MASTER_VOLUME_SAVE", b"\x00"), "VC_ERR_LENGTH", "SAVE with payload")
-    expect_stall(chk, lambda: dev.pset("ROUTE.MASTER_VOLUME_MODE", b""), "VC_ERR_LENGTH", "empty MODE SET")
-
-
-@test("paged_route", mutating=True, flash=3)
-def master_volume_mode_roundtrip(dev, profile, chk):
-    """MASTER_VOLUME_MODE round-trips 0 and 1, stores 0 for anything else (deferred directory write)."""
-    require_page(dev, ROUTE)
-    orig = dev.pget("ROUTE.MASTER_VOLUME_MODE")
+    orig = dev.pget("ROUTE.STARTUP_VOLUME")
+    live = dev.pget("ROUTE.MASTER_VOLUME")
+    chk.eq(len(orig), 5, "STARTUP_VOLUME length")
+    chk.member(orig[0], (0, 1), "startup volume mode")
+    chk.in_range(_f32(orig[1:]), -128.0, 0.0, "startup volume")
     try:
-        for v, want in ((1, 1), (5, 0), (1, 1)):
-            dev.pset("ROUTE.MASTER_VOLUME_MODE", bytes([v]))
-            got = wait_for(lambda: dev.pget("ROUTE.MASTER_VOLUME_MODE"), bytes([want]), 1.0, 0.05, tolerate=())
-            chk.eq(got, bytes([want]), f"mode {v}")
-            chk.eq(dev.pget("STORE.DIRECTORY", length=7)[6], want, f"mode {v} in STORE.DIRECTORY")
+        for mode, db in ((1, -33.0), (0, -128.0), (1, 0.0)):
+            rec = struct.pack("<Bf", mode, db)
+            dev.pset("ROUTE.STARTUP_VOLUME", rec)
+            chk.eq(dev.pget("ROUTE.STARTUP_VOLUME"), rec, f"mode {mode}, {db} dB")
+        kept = dev.pget("ROUTE.STARTUP_VOLUME")
+        for rec, what in ((struct.pack("<Bf", 2, -10.0), "mode 2"), (struct.pack("<Bf", 1, 1.0), "+1 dB"),
+                          (struct.pack("<Bf", 1, -129.0), "-129 dB"), (b"\x01" + NAN, "NaN")):
+            expect_stall(chk, lambda: dev.pset("ROUTE.STARTUP_VOLUME", rec), "VC_ERR_VALUE", what)
+            chk.eq(dev.pget("ROUTE.STARTUP_VOLUME"), kept, f"{what} left the value alone")
+        for n in (4, 6):
+            expect_stall(chk, lambda: dev.pset("ROUTE.STARTUP_VOLUME", bytes(n)), "VC_ERR_LENGTH", f"{n} B")
+        expect_stall(chk, lambda: dev.pset("ROUTE.STARTUP_VOLUME", kept, 1), "VC_ERR_ADDRESS", "SET wValue 1")
+        expect_stall(chk, lambda: dev.pget("ROUTE.STARTUP_VOLUME", 1), "VC_ERR_ADDRESS", "GET wValue 1")
+        chk.eq(dev.pget("ROUTE.MASTER_VOLUME"), live, "the live master volume is untouched")
     finally:
-        dev.pset("ROUTE.MASTER_VOLUME_MODE", orig)
-        wait_for(lambda: dev.pget("ROUTE.MASTER_VOLUME_MODE"), orig, 1.0, 0.05, tolerate=())
-
-
-@test("paged_route", mutating=True, flash=2)
-def master_volume_save(dev, profile, chk):
-    """MASTER_VOLUME_SAVE stores the live master volume; MASTER_VOLUME_SAVED reads it back."""
-    require_page(dev, ROUTE)
-    orig_saved = dev.pget("ROUTE.MASTER_VOLUME_SAVED")
-    orig_live = dev.pget("ROUTE.MASTER_VOLUME")
-    try:
-        dev.pset("ROUTE.MASTER_VOLUME", struct.pack("<f", -18.0))
-        dev.pset("ROUTE.MASTER_VOLUME_SAVE")
-        want = struct.pack("<f", -18.0)
-        chk.eq(wait_for(lambda: dev.pget("ROUTE.MASTER_VOLUME_SAVED"), want, 1.0, 0.05, tolerate=()), want,
-               "saved after SAVE")
-        chk.eq(dev.pget("ROUTE.MASTER_VOLUME"), want, "SAVE leaves the live volume alone")
-    finally:
-        dev.pset("ROUTE.MASTER_VOLUME", orig_saved)
-        dev.pset("ROUTE.MASTER_VOLUME_SAVE")
-        wait_for(lambda: dev.pget("ROUTE.MASTER_VOLUME_SAVED"), orig_saved, 1.0, 0.05, tolerate=())
-        dev.pset("ROUTE.MASTER_VOLUME", orig_live)
+        dev.pset("ROUTE.STARTUP_VOLUME", orig)
 
 
 # ---- User volume and mute ----

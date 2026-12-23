@@ -40,7 +40,10 @@
 #include "channel_links.h"
 #include "flash_clkdiv.h"
 #include "flash_storage.h"
+#include "restart.h"
+#include "save_policy.h"
 #include "settings_records.h"
+#include "wiring_record.h"
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_pwm_multi.h"
 #include "pwm_slot_check.h"
@@ -1566,6 +1569,7 @@ static void pipeline_settle_to_silence(void) {
 // Documentation/current_architecture.md "DAC Hardware Mute".
 static void prepare_pipeline_reset(uint32_t mute_samples) {
     input_restart_note();
+    save_policy_muted();
     pipeline_settle_to_silence();
 
     if (core1_mode == CORE1_MODE_EQ_WORKER) {
@@ -2148,9 +2152,7 @@ static void resume_i2s_after_flash(void) {
 // DAC mute release; dropping the restart for topology-unchanged writes is
 // the separate no-teardown-completions work.  Full history and rationale:
 // Documentation/current_architecture.md "Flash Operation Safety".
-// Input half of the flash completion, shared with callers whose own
-// output transition already did the synchronized restart.
-static void complete_flash_write_resume_inputs(void) {
+static void complete_flash_write_operation_full(void) {
     // Restart SPDIF RX if prepare_flash_write_operation() suspended it.
     // The lock-acquisition block in the main loop will drain outputs and
     // run the prefill handshake once RX re-locks.
@@ -2161,10 +2163,6 @@ static void complete_flash_write_resume_inputs(void) {
     // non-SPDIF branch), whose trailing i2s_input_resync() re-phases a
     // slave against the freshly restarted TX master.
     resume_i2s_after_flash();
-}
-
-static void complete_flash_write_operation_full(void) {
-    complete_flash_write_resume_inputs();
 
     if (input_source_is_spdif(active_input_source) || SRC_IS_WL(active_input_source)) {
         // For SPDIF (and Bluetooth) input the lock-acquisition prefill path owns the
@@ -2278,11 +2276,7 @@ void core0_init() {
 #endif
     preset_boot_load();
     if (boot_flash) transient_region_flash_release();
-    uint8_t led_mode, latency_id;
-    settings_get(REC_STATUS_LED, &led_mode);
-    settings_get(REC_OUTPUT_LATENCY, &latency_id);
-    status_led_boot(led_mode);
-    output_latency_request(latency_id);
+    output_latency_request(device_settings.output_latency);
     output_latency_apply(48000u, active_input_source);
 
     {
@@ -2459,14 +2453,10 @@ void core0_init() {
     // is not wiped by the consumer-table reset.  Both interfaces ship
     // disabled.
     {
-        UartCtrlConfig ucfg;
-        I2cCtrlConfig  icfg;
-        settings_get(REC_UART, &ucfg);
-        settings_get(REC_I2C, &icfg);
         // Record the boot validation results so XPORT.STATUS is
         // truthful when a stored config's pins now collide (live stays 0).
-        ctrl_uart_last_status = uart_ctrl_init(&ucfg);
-        ctrl_i2c_last_status  = i2c_ctrl_init(&icfg);
+        ctrl_uart_last_status = uart_ctrl_init(&device_settings.uart);
+        ctrl_i2c_last_status  = i2c_ctrl_init(&device_settings.i2c);
     }
 
     // Control Surfaces (physical controls/indicators on user GPIOs).  Last of
@@ -2480,6 +2470,7 @@ void core0_init() {
     // After preset_boot_load() so no boot-time flash write can overlap the blob upload.
     if (wireless_present()) wireless_init();
 #endif
+    save_policy_start();
 }
 
 // Store one band and publish its coefficients.  p.channel and p.band are already valid.
@@ -2817,7 +2808,7 @@ static void input_service_servos(void) {
 
 // AC-3 / DTS decode floor (decode_floor.h): re-resolve the output latency when
 // the service's wish changes what runs. Same deferred apply as OUTPUT.LATENCY,
-// minus the flash write, so the receiver is not suspended and the stream survives.
+// and nothing is stored, so the receiver is not suspended and the stream survives.
 static void decode_floor_service(void) {
     bool want = spdif_input_decode_floor();
     if (want == output_latency_decode_floor()) return;
@@ -2836,6 +2827,194 @@ static void decode_floor_service(void) {
     output_latency_apply(audio_state.freq, active_input_source);
     dsp_update_delay_samples((float)audio_state.freq);
     if (!open) complete_flash_write_operation_full();   // nothing suspended: the plain completion
+}
+
+// ---------------------------------------------------------------------------
+// Settings: saving, and changes to the whole live state
+// ---------------------------------------------------------------------------
+
+// The one place device settings and remembered values are written. When is up to save_policy.c.
+static void save_service(void) {
+    if (!save_policy_poll() || !transient_region_flash_acquire()) return;
+    bool write = save_policy_prepare();
+    if (write) {
+        prepare_flash_write_operation();
+        (void)save_policy_write(0);
+    }
+    transient_region_flash_release();
+    if (write) complete_flash_write_operation_full();
+}
+
+// Brackets a change to the whole live state (preset load, sound reset, bulk restore, discarded
+// hold). Between the two the outputs are silent, core 1 is idle and no receiver runs: a decode
+// timeout alarm that fires in the middle of the change crashes the core.
+typedef struct {
+    uint8_t old_types[NUM_SPDIF_INSTANCES];
+    bool    spdif, i2s;              // receivers stopped here
+} StateSwap;
+
+static StateSwap state_swap_begin(void) {
+    StateSwap w = {0};
+    memcpy(w.old_types, output_types, NUM_SPDIF_INSTANCES);
+    usb_audio_drain_ring();
+    prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+    if (input_source_is_spdif(active_input_source) && spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
+        spdif_input_suspend();
+        spdif_prefilling = false;
+        w.spdif = true;
+    }
+    WL_PREFILL_CLEAR();   // its lock handshake reruns once preset_loading clears the way
+    if (active_input_source == INPUT_SOURCE_I2S && i2s_input_get_state() != I2S_INPUT_INACTIVE) {
+        i2s_input_stop();
+        w.i2s = true;
+    }
+    return w;
+}
+
+static void state_swap_end(const StateSwap *w) {
+    // Moves the outputs to the new wiring in one transition, or restarts them as they are. With
+    // S/PDIF or wireless input the rings play on, muted, until the lock handshake restarts them.
+    if (!apply_restored_outputs(w->old_types)) {
+        if (input_source_is_spdif(active_input_source) || SRC_IS_WL(active_input_source))
+            reset_usb_feedback_loop();
+        else
+            complete_pipeline_reset();
+    }
+    if (input_source_change_pending) return;   // the switch handler starts the receiver
+    if (w->spdif && input_source_is_spdif(active_input_source)) spdif_input_start();
+    if (w->i2s && active_input_source == INPUT_SOURCE_I2S) {
+        i2s_input_start(i2s_input_should_be_master());
+        // This start used the new pins and channel count already.
+        i2s_rx_pin_change_pending = false;
+        i2s_input_restart_pending = false;
+        // In slave mode the external master sets the rate. A flip may still be queued.
+        uint8_t mode = i2s_clock_mode_change_pending ? pending_i2s_clock_mode : i2s_clock_mode;
+        if (mode != I2S_CLOCK_MODE_SLAVE && i2s_input_rate != audio_state.freq) {
+            pending_rate = i2s_input_rate;
+            __dmb();
+            rate_change_pending = true;
+        }
+    }
+}
+
+// Puts the stored device settings back after a discarded hold. What a person last chose stays.
+static void device_settings_discard(void) {
+    const UartCtrlConfig uart = device_settings.uart;
+    const I2cCtrlConfig i2c = device_settings.i2c;
+    const DacHwMuteConfig dac = device_settings.dac_mute;
+    StateSwap w = state_swap_begin();
+    notify_begin_bulk(PARAM_SRC_BULK_SET);
+
+    const uint32_t remembered = settings_of_kind(REC_KIND_REMEMBERED);
+    for (uint8_t tag = 1; tag < REC_COUNT; tag++)
+        if (!(remembered & REC_BIT(tag))) settings_reload(tag);
+    output_latency_queue(device_settings.output_latency);
+
+    // Everything that changes lets go of its pins before the wiring claims any.
+    control_surfaces_revert_begin();
+    const bool uart_differs = memcmp(&uart, &device_settings.uart, sizeof uart) != 0;
+    const bool i2c_differs = memcmp(&i2c, &device_settings.i2c, sizeof i2c) != 0;
+    const bool dac_differs = memcmp(&dac, &device_settings.dac_mute, sizeof dac) != 0;
+    if (uart_differs) { UartCtrlConfig off = uart; off.enabled = 0; (void)uart_ctrl_apply(&off); }
+    if (i2c_differs) { I2cCtrlConfig off = i2c; off.enabled = 0; (void)i2c_ctrl_apply(&off); }
+    if (dac_differs) dac_hw_mute_init(NULL);
+    WiringRecord wiring;
+    settings_get(REC_WIRING, &wiring);
+    wiring_apply(&wiring, 0);
+    if (uart_differs) ctrl_uart_last_status = uart_ctrl_apply(&device_settings.uart);
+    if (i2c_differs) ctrl_i2c_last_status = i2c_ctrl_apply(&device_settings.i2c);
+    if (dac_differs) (void)dac_hw_mute_set_config(&device_settings.dac_mute);
+
+    notify_end_bulk();
+    save_policy_discarded();
+    state_swap_end(&w);
+}
+
+static void cs_result(uint8_t where, uint8_t status) {
+    cs_last_status = status;
+    cs_last_slot = where;
+}
+
+// Settings a SET queued because applying them claims pins, talks to the display or mutes.
+static void apply_queued_settings(void) {
+    if (ctrl_set_uart_pending) {
+        ctrl_set_uart_pending = false;
+        ctrl_uart_last_status = uart_ctrl_apply(&ctrl_set_uart_val);
+        if (ctrl_uart_last_status == PIN_CONFIG_SUCCESS) device_settings.uart = ctrl_set_uart_val;
+    }
+    if (ctrl_set_i2c_pending) {
+        ctrl_set_i2c_pending = false;
+        ctrl_i2c_last_status = i2c_ctrl_apply(&ctrl_set_i2c_val);
+        if (ctrl_i2c_last_status == PIN_CONFIG_SUCCESS) device_settings.i2c = ctrl_set_i2c_val;
+    }
+    // The pin can move the DAC's own mute, so the outputs are silent meanwhile.
+    if (dac_hw_mute_set_pending) {
+        prepare_flash_write_operation();
+        (void)dac_hw_mute_set_config(&dac_hw_mute_set_val);
+        dac_hw_mute_set_pending = false;
+        complete_flash_write_operation_full();
+    }
+    if (dac_hw_mute_test_pending) {   // releases through dac_hw_mute_tick()
+        dac_hw_mute_test_pending = false;
+        (void)dac_hw_mute_test_start();
+    }
+
+    // Every output restarts at the new target together, so slot alignment is untouched. Pending
+    // until then, so a host can tell when it landed.
+    if (output_latency_change_pending()) {
+        notify_set_source(output_latency_take());
+        prepare_flash_write_operation();
+        output_latency_apply(audio_state.freq, active_input_source);
+        dsp_update_delay_samples((float)audio_state.freq);
+        complete_flash_write_operation_full();
+        save_policy_applied(REC_OUTPUT_LATENCY);
+        notify_set_source(PARAM_SRC_UNKNOWN);
+        output_latency_done();
+    }
+
+    // Control Surfaces requests wait while a reload runs. The values cs_last_slot takes are in
+    // control_surfaces.h.
+    if (control_surfaces_busy()) return;
+    if (cs_set_binding_pending) {
+        cs_set_binding_pending = false;
+        cs_result(cs_set_binding_slot, control_surfaces_apply_binding(cs_set_binding_slot, &cs_set_binding_val));
+    }
+    if (cs_set_name_pending) {
+        cs_set_name_pending = false;
+        cs_result(cs_set_name_slot, control_surfaces_apply_name(cs_set_name_slot, cs_set_name_val));
+    }
+    if (cs_set_ir_cmd_pending) {
+        cs_set_ir_cmd_pending = false;
+        cs_result(0x80 | cs_set_ir_cmd_slot, control_surfaces_apply_ir_cmd(cs_set_ir_cmd_slot, &cs_set_ir_cmd_val));
+    }
+    if (cs_set_macro_hdr_pending) {
+        cs_set_macro_hdr_pending = false;
+        cs_result(0x60 | cs_set_macro_hdr_slot,
+                  control_surfaces_apply_macro_header(cs_set_macro_hdr_slot, &cs_set_macro_hdr_val));
+    }
+    if (cs_set_macro_step_pending) {
+        cs_set_macro_step_pending = false;
+        cs_result(0x60 | cs_set_macro_step_slot,
+                  control_surfaces_apply_macro_step(cs_set_macro_step_slot, cs_set_macro_step_idx,
+                                                    &cs_set_macro_step_val));
+    }
+    if (cs_set_disp_cfg_pending) {
+        cs_set_disp_cfg_pending = false;
+        cs_result(0x50, control_surfaces_apply_display_cfg(&cs_set_disp_cfg_val));
+    }
+    if (cs_set_disp_page_pending) {
+        cs_set_disp_page_pending = false;
+        cs_result(0x50 | cs_set_disp_page_slot,
+                  control_surfaces_apply_display_page(cs_set_disp_page_slot, &cs_set_disp_page_val));
+    }
+    if (cs_set_auto_pending) {
+        cs_set_auto_pending = false;
+        // Repeats the SET handler's check: a step SET since then can bring a USB-only step back.
+        bool refused = !cs_set_auto_usb && (cs_set_auto_val.flags & CS_AUTO_FLAG_ENABLED) &&
+                       control_surfaces_macro_stores_usb_only(cs_set_auto_slot);
+        cs_result(0x70 | cs_set_auto_slot, refused ? CS_STATUS_INVALID_TRIGGER
+                                                   : cs_auto_apply_trigger(cs_set_auto_slot, &cs_set_auto_val));
+    }
 }
 
 int main(void) {
@@ -2976,417 +3155,15 @@ int main(void) {
         deliver_stream_input();
 
         LOOP_PROF(LP_FLASH_SETS);
-        // Handle deferred flash SET commands (fire-and-forget, no result).
-        // Atomic snapshot: briefly disable IRQs to copy payload + clear flag,
-        // preventing the USB ISR from overwriting payload mid-read.
-        // Every one of these completes via complete_flash_write_operation_full()
-        // even though only metadata changed: the flash blackout froze the output
-        // clocks mid-frame, and external DACs clocked from BCK need the clean
-        // synchronized restart (see the completion helper's comment).
-        // Each write first takes the transient region as its FLASH owner; when
-        // that fails its flag stays set and the next pass retries.
-        {
 #if DSPI_RADIO
-            // Radio settings sector; the take hands over a committed stage or loads the record.
-            if (wireless_store_write_pending() && wireless_store_take()) {
-                prepare_flash_write_operation();
-                wireless_store_write();
-                complete_flash_write_operation_full();
-            }
-#endif
-            extern volatile bool flash_set_name_pending;
-            if (flash_set_name_pending && transient_region_flash_acquire()) {
-                char name[PRESET_NAME_LEN];
-                uint8_t slot;
-                uint32_t f = save_and_disable_interrupts();
-                extern uint8_t flash_set_name_slot;
-                extern char flash_set_name_buf[];
-                slot = flash_set_name_slot;
-                memcpy(name, flash_set_name_buf, PRESET_NAME_LEN);
-                flash_set_name_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                uint8_t status = preset_set_name(slot, name);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-                if (status != PRESET_OK) {
-                    printf("preset_set_name failed: slot=%u err=%u\n",
-                           (unsigned)slot, (unsigned)status);
-                }
-            }
-
-            extern volatile bool flash_set_startup_pending;
-            if (flash_set_startup_pending && transient_region_flash_acquire()) {
-                uint8_t mode, slot;
-                uint32_t f = save_and_disable_interrupts();
-                extern uint8_t flash_set_startup_mode;
-                extern uint8_t flash_set_startup_slot;
-                mode = flash_set_startup_mode;
-                slot = flash_set_startup_slot;
-                flash_set_startup_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                uint8_t status = preset_set_startup(mode, slot);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-                if (status != PRESET_OK) {
-                    printf("preset_set_startup failed: mode=%u slot=%u err=%u\n",
-                           (unsigned)mode, (unsigned)slot, (unsigned)status);
-                }
-            }
-
-            if (status_led_write_pending() && transient_region_flash_acquire()) {
-                prepare_flash_write_operation();
-                status_led_store_pending();
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            if (input_source_names_pending() && transient_region_flash_acquire()) {
-                prepare_flash_write_operation();
-                input_source_names_apply_pending();
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            // Latency: the full completion restarts every output at the new
-            // target together, so slot alignment is untouched by the change.
-            // Pending stays set until then, so a host can tell when it landed.
-            if (flash_set_output_latency_pending && transient_region_flash_acquire()) {
-                uint8_t id = flash_set_output_latency_id;
-                output_latency_request(id);
-                prepare_flash_write_operation();
-                (void)settings_save(REC_BIT(REC_OUTPUT_LATENCY));
-                transient_region_flash_release();
-                output_latency_apply(audio_state.freq, active_input_source);
-                dsp_update_delay_samples((float)audio_state.freq);
-                complete_flash_write_operation_full();
-                uint32_t f = save_and_disable_interrupts();
-                if (flash_set_output_latency_id == id) flash_set_output_latency_pending = false;
-                restore_interrupts(f);
-            }
-
-            extern volatile bool flash_set_output_config_mode_pending;
-            if (flash_set_output_config_mode_pending && transient_region_flash_acquire()) {
-                uint8_t val;
-                uint32_t f = save_and_disable_interrupts();
-                extern uint8_t flash_set_output_config_mode_val;
-                val = flash_set_output_config_mode_val;
-                flash_set_output_config_mode_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                preset_set_output_config_mode(val);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            extern volatile bool flash_save_output_config_pending;
-            if (flash_save_output_config_pending && transient_region_flash_acquire()) {
-                uint32_t f = save_and_disable_interrupts();
-                flash_save_output_config_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                (void)settings_save(REC_BIT(REC_WIRING) | REC_BIT(REC_LIMITER) | REC_BIT(REC_AC3));
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            extern volatile bool flash_set_master_volume_mode_pending;
-            if (flash_set_master_volume_mode_pending && transient_region_flash_acquire()) {
-                uint8_t val;
-                uint32_t f = save_and_disable_interrupts();
-                extern uint8_t flash_set_master_volume_mode_val;
-                val = flash_set_master_volume_mode_val;
-                flash_set_master_volume_mode_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                preset_set_master_volume_mode(val);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            extern volatile bool flash_save_master_volume_pending;
-            if (flash_save_master_volume_pending && transient_region_flash_acquire()) {
-                uint32_t f = save_and_disable_interrupts();
-                flash_save_master_volume_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                (void)settings_save(REC_BIT(REC_MASTER_VOLUME));
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            // UART / I2C control-interface config (USB-only SETs, deferred).
-            // Live apply first (GPIO/IRQ work, no flash); persist only when the new
-            // config validated, so a bad SET can never clobber a good stored config.
-            if (ctrl_set_uart_pending && transient_region_flash_acquire()) {
-                UartCtrlConfig cfg;
-                uint32_t f = save_and_disable_interrupts();
-                memcpy(&cfg, (const void *)&ctrl_set_uart_val, sizeof(cfg));
-                ctrl_set_uart_pending = false;
-                restore_interrupts(f);
-                uint8_t status = uart_ctrl_apply(&cfg);
-                ctrl_uart_last_status = status;
-                if (status == PIN_CONFIG_SUCCESS) {
-                    prepare_flash_write_operation();
-                    (void)settings_save(REC_BIT(REC_UART));
-                    transient_region_flash_release();
-                    complete_flash_write_operation_full();
-                } else {
-                    transient_region_flash_release();
-                }
-            }
-
-            if (ctrl_set_i2c_pending && transient_region_flash_acquire()) {
-                I2cCtrlConfig cfg;
-                uint32_t f = save_and_disable_interrupts();
-                memcpy(&cfg, (const void *)&ctrl_set_i2c_val, sizeof(cfg));
-                ctrl_set_i2c_pending = false;
-                restore_interrupts(f);
-                uint8_t status = i2c_ctrl_apply(&cfg);
-                ctrl_i2c_last_status = status;
-                if (status == PIN_CONFIG_SUCCESS) {
-                    prepare_flash_write_operation();
-                    (void)settings_save(REC_BIT(REC_I2C));
-                    transient_region_flash_release();
-                    complete_flash_write_operation_full();
-                } else {
-                    transient_region_flash_release();
-                }
-            }
-
-            // Control Surfaces deferred requests wait, still pending, while a
-            // revert job reloads the stored config (control_surfaces_busy()).
-            if (!control_surfaces_busy()) {
-                // Control Surfaces binding SET (deferred).  Live-only preview:
-                // apply does the GPIO/ADC claims but no flash; a successful apply
-                // just marks the live config dirty.  CS.SAVE persists the
-                // whole config later; CS.REVERT discards the preview.
-                if (cs_set_binding_pending) {
-                    CsBinding b;
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&b, (const void *)&cs_set_binding_val, sizeof(b));
-                    slot = cs_set_binding_slot;
-                    cs_set_binding_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_binding(slot, &b);
-                    cs_last_status = status;
-                    cs_last_slot = slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces slot-name SET (deferred).  Live-only preview
-                // like the binding SET: update the live name table, mark dirty,
-                // no flash.  Slot range was validated at the vendor handler.
-                if (cs_set_name_pending) {
-                    char name[CS_NAME_LEN];
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(name, cs_set_name_val, sizeof(name));
-                    slot = cs_set_name_slot;
-                    cs_set_name_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_name(slot, name);
-                    cs_last_status = status;
-                    cs_last_slot = slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces IR-command SET (deferred).  Live-only preview
-                // like the binding SET: apply the command, mark dirty on success,
-                // no flash.  Sub-slot is reported as 0x80 | slot in cs_last_slot.
-                if (cs_set_ir_cmd_pending) {
-                    IrCommand c;
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&c, (const void *)&cs_set_ir_cmd_val, sizeof(c));
-                    slot = cs_set_ir_cmd_slot;
-                    cs_set_ir_cmd_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_ir_cmd(slot, &c);
-                    cs_last_status = status;
-                    cs_last_slot = 0x80 | slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces macro header SET (deferred).  Name and step
-                // count only; the steps come through their own handoff below.
-                // Macros report as 0x60 | idx.
-                if (cs_set_macro_hdr_pending) {
-                    CsMacroHeaderWire h;
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&h, (const void *)&cs_set_macro_hdr_val, sizeof(h));
-                    slot = cs_set_macro_hdr_slot;
-                    cs_set_macro_hdr_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_macro_header(slot, &h);
-                    cs_last_status = status;
-                    cs_last_slot = 0x60 | slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces macro step SET (deferred).  Macro and step
-                // indices were both range-checked at the vendor handler; the
-                // sequencer re-validates the record at fire time anyway.
-                if (cs_set_macro_step_pending) {
-                    CsMacroStep s;
-                    uint8_t slot, step;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&s, (const void *)&cs_set_macro_step_val, sizeof(s));
-                    slot = cs_set_macro_step_slot;
-                    step = cs_set_macro_step_idx;
-                    cs_set_macro_step_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_macro_step(slot, step, &s);
-                    cs_last_status = status;
-                    cs_last_slot = 0x60 | slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces display config SET (deferred).  The apply talks
-                // to the I2C display and repaints, so it must not run in the USB
-                // control path.  Device-global: reports as a bare 0x50.
-                if (cs_set_disp_cfg_pending) {
-                    CsDisplayCfg c;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&c, (const void *)&cs_set_disp_cfg_val, sizeof(c));
-                    cs_set_disp_cfg_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_display_cfg(&c);
-                    cs_last_status = status;
-                    cs_last_slot = 0x50;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces display page SET (deferred).  The page index was
-                // range-checked at the vendor handler.  Pages report as 0x50 | page.
-                if (cs_set_disp_page_pending) {
-                    CsDisplayPage p;
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&p, (const void *)&cs_set_disp_page_val, sizeof(p));
-                    slot = cs_set_disp_page_slot;
-                    cs_set_disp_page_pending = false;
-                    restore_interrupts(f);
-                    uint8_t status = control_surfaces_apply_display_page(slot, &p);
-                    cs_last_status = status;
-                    cs_last_slot = 0x50 | slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces automation trigger SET (deferred).  Reports as 0x70 | automation.
-                if (cs_set_auto_pending) {
-                    CsAutoTrigger t;
-                    uint8_t slot;
-                    uint32_t f = save_and_disable_interrupts();
-                    memcpy(&t, (const void *)&cs_set_auto_val, sizeof(t));
-                    slot = cs_set_auto_slot;
-                    bool usb = cs_set_auto_usb;
-                    cs_set_auto_pending = false;
-                    restore_interrupts(f);
-                    // Repeats the SET handler's check: a revert or step SET since then can bring a USB-only step back.
-                    uint8_t status = (!usb && (t.flags & CS_AUTO_FLAG_ENABLED) &&
-                                      control_surfaces_macro_stores_usb_only(slot))
-                                         ? CS_STATUS_INVALID_TRIGGER
-                                         : cs_auto_apply_trigger(slot, &t);
-                    cs_last_status = status;
-                    cs_last_slot = 0x70 | slot;
-                    if (status == PIN_CONFIG_SUCCESS) {
-                        control_surfaces_set_dirty(true);
-                    }
-                }
-
-                // Control Surfaces SAVE (deferred).  Persist the whole live config
-                // (bindings + IR commands + slot names + macros + automations +
-                // display config and pages) in one flash write, then clear the
-                // dirty preview flag on success.
-                if (cs_save_pending && transient_region_flash_acquire()) {
-                    uint32_t f = save_and_disable_interrupts();
-                    cs_save_pending = false;
-                    restore_interrupts(f);
-                    // SAVED-mode aux slots fold their live values into their
-                    // binding's boot fields now, before the cfg is copied out.
-                    control_surfaces_aux_prepare_save();
-                    prepare_flash_write_operation();
-                    uint8_t rc = settings_save(REC_CS_ALL);
-                    transient_region_flash_release();
-                    complete_flash_write_operation_full();
-                    cs_last_status = (rc == PRESET_OK) ? PIN_CONFIG_SUCCESS
-                                                       : CS_STATUS_FLASH_ERROR;
-                    cs_last_slot = 0xFF;
-                    if (rc == PRESET_OK) {
-                        control_surfaces_set_dirty(false);
-                    }
-                }
-
-                // Control Surfaces REVERT (deferred).  Starts the background job
-                // that re-applies the stored config (GPIO reclaims, no flash); its
-                // completion clears the dirty flag and posts SUCCESS.
-                if (cs_revert_pending) {
-                    uint32_t f = save_and_disable_interrupts();
-                    cs_revert_pending = false;
-                    restore_interrupts(f);
-                    control_surfaces_revert_begin();
-                }
-            }
-
-            // DAC hardware mute config update (deferred from USB ISR).
-            // dac_hw_mute_set_config does validation, applies live pin
-            // claims, writes flash, and emits the wire-format notify so other
-            // connected hosts see the new state.  prepare_flash_write_operation
-            // brackets so SPDIF RX and other peripherals survive the blackout.
-            extern volatile bool flash_set_dac_hw_mute_pending;
-            extern DacHwMuteConfig flash_set_dac_hw_mute_val;
-            if (flash_set_dac_hw_mute_pending && transient_region_flash_acquire()) {
-                DacHwMuteConfig hw;
-                uint32_t f = save_and_disable_interrupts();
-                memcpy(&hw, (const void *)&flash_set_dac_hw_mute_val, sizeof(hw));
-                flash_set_dac_hw_mute_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                (void)dac_hw_mute_set_config(&hw);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            // A settings write a restore deferred and that did not land inline.
-            if (settings_pending() && transient_region_flash_acquire()) {
-                prepare_flash_write_operation();
-                (void)settings_save(0);
-                transient_region_flash_release();
-                complete_flash_write_operation_full();
-            }
-
-            // DAC hardware mute test pulse — starts asynchronously and
-            // releases via dac_hw_mute_tick() on the main loop's normal
-            // cadence.  A synchronous busy-wait here would block the
-            // audio drain and starve SPDIF/I²S outputs (~48 ms producer-
-            // pool depth at 48 kHz) — see dac_hw_mute.c for the design
-            // note.
-            extern volatile bool dac_hw_mute_test_pending;
-            if (dac_hw_mute_test_pending) {
-                uint32_t f = save_and_disable_interrupts();
-                dac_hw_mute_test_pending = false;
-                restore_interrupts(f);
-                (void)dac_hw_mute_test_start();
-            }
+        // Radio settings sector; the take hands over a committed stage or loads the record.
+        if (wireless_store_write_pending() && wireless_store_take()) {
+            prepare_flash_write_operation();
+            wireless_store_write();
+            complete_flash_write_operation_full();
         }
+#endif
+        apply_queued_settings();
 
         LOOP_PROF(LP_EQ_UPDATES);
         // Handle EQ / crossover band parameter updates from USB.  The
@@ -3559,130 +3336,20 @@ int main(void) {
                 pipeline_reset_ready()) {
                 preset_load_pending = false;
                 __dmb();
-                const uint8_t load_slot = pending_preset_load_slot;
-
                 // Generator state is strictly transient: a preset load always
                 // silences it (audio is already muted here, so no fade).
                 siggen_stop_immediate(SIGGEN_STOP_PRESET);
                 rta_restart();
 
-                extern uint8_t output_types[];
-
-                // Snapshot current output types BEFORE load so we can detect
-                // which slots need hardware reconfiguration afterward.
-                uint8_t old_types[NUM_SPDIF_INSTANCES];
-                memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
-
-                usb_audio_drain_ring();
-                // Engage the soft mute and fence Core 1 after the drain.  The
-                // gate held the DAC hardware mute; this re-asserts it
-                // idempotently (hold not re-armed).
-                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-
-                // Tear down SPDIF RX across the flash write (preset_load
-                // saves the preset index).  Leaving RX running
-                // during the blackout lets decode-timeout alarms fire on the
-                // post-blackout edge, racing with the downstream pipeline.
-                // See prepare_flash_write_operation() for the same pattern.
-                bool suspended_spdif = false;
-                if (input_source_is_spdif(active_input_source) &&
-                    spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-                    spdif_input_suspend();
-                    spdif_prefilling = false;
-                    suspended_spdif = true;
-                }
-                WL_PREFILL_CLEAR();   // its lock handshake reruns once preset_loading clears the way
-
-                // Same for I2S input: the loaded preset may change output
-                // types (input role re-election) and the flash blackout
-                // stalls the consumer side.  Restarted once below.
-                bool suspended_i2s = false;
-                if (active_input_source == INPUT_SOURCE_I2S &&
-                    i2s_input_get_state() != I2S_INPUT_INACTIVE) {
-                    i2s_input_stop();
-                    suspended_i2s = true;
-                }
-
-                // Apply the new preset: overwrites all DSP state (EQ, delays,
-                // matrix, gains, output_types[]), recalculates filter coefficients,
-                // transitions Core 1 mode, and stores the preset index.
-                // Without the region the load still runs now and its index
-                // write is deferred, so it keeps its place against a bulk SET.
-                bool dir_held = preset_load_region_held || transient_region_flash_acquire();
+                StateSwap w = state_swap_begin();
+                notify_set_source(pending_preset_load_by);   // an automation's load is not remembered
+                uint8_t load_status = preset_load(pending_preset_load_slot);
+                notify_set_source(PARAM_SRC_UNKNOWN);
+                if (preset_load_region_held) transient_region_flash_release();
                 preset_load_region_held = false;
-                uint8_t load_status = preset_load(load_slot);
-                if (dir_held) transient_region_flash_release();
-                // Busy stage (the slot changed after the pre-check): nothing was applied
-                // or announced, so the bracket below restarts the outputs and it retries.
-                if (load_status == PRESET_ERR_BUSY) {
-                    preset_load_pending = true;
-                    printf("preset_load deferred: flash stage busy\n");
-                }
-
-                // SPDIF RX restart is deferred until after process_type_switches
-                // (or the no-type-change branch) below.  Restarting here would
-                // race with process_type_switches' own RX management — RX
-                // would be torn down and re-acquired twice, doubling the audible
-                // glitch on a preset switch that also flips an output type.
-
-                // Move the outputs to the loaded config (types, clocking, pins)
-                // in one transition; with nothing to move, finish as before.
-                if (!apply_restored_outputs(old_types)) {
-                    if (input_source_is_spdif(active_input_source) || SRC_IS_WL(active_input_source)) {
-                        // SPDIF input: don't drain/re-enable the output pipeline.
-                        // The rings hold muted samples queued by the preset-mute
-                        // window; draining them would restart the outputs against
-                        // empty rings and produce pops or uneven fill. The rings
-                        // play on and stay silent until the mute envelope fades in.
-                        reset_usb_feedback_loop();
-                    } else {
-                        complete_pipeline_reset();
-                    }
-                }
-
-                // Restart SPDIF RX once, after all type-switch / pipeline
-                // work is done.  Skipped if the preset switched the input
-                // source — input_source_change_pending will manage RX
-                // when its handler fires below.
-                if (suspended_spdif &&
-                    input_source_is_spdif(active_input_source) &&
-                    !input_source_change_pending) {
-                    spdif_input_start();
-                }
-
-                // Restart I2S input once, with a freshly elected role (the
-                // loaded preset may have changed the output types).  If the
-                // loaded preset selects a different I2S rate, defer a rate
-                // change; perform_rate_change's own bracket restarts the
-                // input at the new rate.
-                if (suspended_i2s &&
-                    active_input_source == INPUT_SOURCE_I2S &&
-                    !input_source_change_pending) {
-                    i2s_input_start(i2s_input_should_be_master());
-                    // wiring_apply() may have flagged a pin hot-swap
-                    // (i2s_rx_pin_change_pending) OR a full restart for a
-                    // multichannel / channel-count change (i2s_input_restart_
-                    // pending) while applying the slot; this restart already
-                    // used the new config, so consume BOTH to avoid a redundant
-                    // deferred restart (and its extra mute).
-                    i2s_rx_pin_change_pending = false;
-                    i2s_input_restart_pending = false;
-                    // Master mode only: in slave mode the stored rate is
-                    // dormant (the external master defines the rate; the lock
-                    // machinery re-rates as needed).  Check the EFFECTIVE
-                    // mode: this apply may itself have deferred a flip to
-                    // slave, in which case the live global still reads
-                    // master here.
-                    uint8_t eff_mode = i2s_clock_mode_change_pending
-                                           ? pending_i2s_clock_mode
-                                           : i2s_clock_mode;
-                    if (eff_mode != I2S_CLOCK_MODE_SLAVE &&
-                        i2s_input_rate != audio_state.freq) {
-                        pending_rate = i2s_input_rate;
-                        __dmb();
-                        rate_change_pending = true;
-                    }
-                }
+                // The slot changed after the check above: nothing was applied, so it retries.
+                if (load_status == PRESET_ERR_BUSY) preset_load_pending = true;
+                state_swap_end(&w);
             }
 
             if (preset_save_pending && transient_region_flash_acquire()) {
@@ -3712,18 +3379,10 @@ int main(void) {
                 preset_delete_mask = 0;
                 restore_interrupts(flags);
 
-                extern uint8_t output_types[];
-
-                // Snapshot output types before deletes — if the active
-                // slot is deleted, apply_factory_defaults() resets
-                // output_types[] to all-SPDIF without a hardware switch.
-                uint8_t old_types[NUM_SPDIF_INSTANCES];
-                memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
-
                 // Single prepare/complete bracket around all deletes —
                 // each preset_delete() does its own flash erase internally.
-                // The erase needs no stage; only the index write is
-                // deferred when the region is busy, as for a preset load.
+                // The erase needs no stage; when the region is busy the
+                // index stays pending and the save service writes it.
                 bool dir_held = transient_region_flash_acquire();
                 prepare_flash_write_operation();
                 for (int slot = 0; slot < PRESET_SLOTS; slot++) {
@@ -3733,106 +3392,19 @@ int main(void) {
                 }
                 if (dir_held) transient_region_flash_release();
 
-                // Deleting the active slot applies factory defaults, which can
-                // change output types and pins.  A transition does the restart
-                // itself; the flash bracket's input resume still has to run.
-                if (apply_restored_outputs(old_types)) {
-                    complete_flash_write_resume_inputs();
-                } else {
-                    complete_flash_write_operation_full();
-                }
+                complete_flash_write_operation_full();
             }
 
-            extern volatile bool factory_reset_pending;
-            if (factory_reset_pending && pipeline_reset_ready()) {
-                factory_reset_pending = false;
-                __dmb();
-
-                // Transient generator state: factory reset silences it.
+            if (sound_reset_pending && pipeline_reset_ready()) {
+                sound_reset_pending = false;
                 siggen_stop_immediate(SIGGEN_STOP_PRESET);
                 rta_restart();
-
-                extern uint8_t output_types[];
-
-                // Snapshot current output types before reset clears them to
-                // all-SPDIF so we can detect I2S→SPDIF transitions.
-                uint8_t old_types[NUM_SPDIF_INSTANCES];
-                memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
-
-                usb_audio_drain_ring();
-                // Engage the soft mute and fence Core 1 after the drain before
-                // mutating shared DSP state (delay-line zeroing below touches
-                // buffers Core 1 reads).  Gate held the DAC hardware mute;
-                // idempotent re-assert (hold not re-armed).
-                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-
-                // Tear down SPDIF RX across the reset (recalc + delay-line
-                // zeroing mutate state the live RX path consumes; its decode-
-                // timeout alarm IRQ can fire mid-mutation).  Same hazard/guard
-                // as preset_load_pending and bulk_params_pending.  Restarted
-                // at the end (or by process_type_switches if types changed and
-                // RX is still down — it leaves caller-stopped RX alone).
-                bool suspended_spdif = false;
-                if (input_source_is_spdif(active_input_source) &&
-                    spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-                    spdif_input_suspend();
-                    spdif_prefilling = false;
-                    suspended_spdif = true;
-                }
-                WL_PREFILL_CLEAR();   // its lock handshake reruns once preset_loading clears the way
-
-                // Same teardown for I2S input.  flash_factory_reset() queues a
-                // switch to USB, so the restart guard below normally skips;
-                // the suspension still matters for the mutation window itself.
-                bool suspended_i2s = false;
-                if (active_input_source == INPUT_SOURCE_I2S &&
-                    i2s_input_get_state() != I2S_INPUT_INACTIVE) {
-                    i2s_input_stop();
-                    suspended_i2s = true;
-                }
-
-                flash_factory_reset();
-                dsp_recalculate_all_filters((float)audio_state.freq);
-                dsp_update_delay_samples((float)audio_state.freq);
-                loudness_recompute_pending = true;
-                crossfeed_update_pending = true;
-                spatial_update_pending = true;
-
-                // Zero delay lines to prevent stale audio bleed-through
-                delay_lines_clear();
-                limiter_reset_all();
-
-                // Transition Core 1 mode to match new output enable state
-                Core1Mode new_mode = derive_core1_mode();
-                if (new_mode != core1_mode) {
-                    core1_mode = new_mode;
-                    __sev();
-                }
-
-                if (!apply_restored_outputs(old_types)) {
-                    complete_pipeline_reset();
-                }
-
-                // Restart SPDIF RX if we suspended it above (skip if an input-
-                // source change is pending — that handler manages RX).
-                if (suspended_spdif &&
-                    input_source_is_spdif(active_input_source) &&
-                    !input_source_change_pending) {
-                    spdif_input_start();
-                }
-
-                // I2S input mirror (normally skipped: factory reset queues a
-                // switch to USB).  Defensive parity with the preset/
-                // bulk mirrors: if this ever runs, consume any restore-raised
-                // I2S restart flags so the deferred handler doesn't re-restart.
-                if (suspended_i2s &&
-                    active_input_source == INPUT_SOURCE_I2S &&
-                    !input_source_change_pending) {
-                    i2s_input_start(i2s_input_should_be_master());
-                    i2s_rx_pin_change_pending = false;
-                    i2s_input_restart_pending = false;
-                }
+                StateSwap w = state_swap_begin();
+                sound_reset();
+                state_swap_end(&w);
             }
+
+            if (save_policy_discard_due() && pipeline_reset_ready()) device_settings_discard();
         }
 
         // Handle output type change (deferred from USB ISR — needs heap allocation)
@@ -3894,128 +3466,17 @@ int main(void) {
 
         // Handle bulk parameter SET (deferred from USB IRQ)
         if (bulk_params_pending && pipeline_reset_ready()) {
-            extern uint8_t output_types[];
-
-            // Snapshot current output types BEFORE apply so we can detect
-            // which slots need hardware reconfiguration afterward.  Without
-            // this, bulk SET would change output_types[] in RAM while the
-            // SPDIF/I2S hardware stayed in its previous configuration —
-            // slots flipped to I2S would keep emitting biphase-mark on the
-            // data pin, audible as loud noise on the wired-up I2S receiver.
-            uint8_t old_types[NUM_SPDIF_INSTANCES];
-            memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
-
-            usb_audio_drain_ring();  // Process before full state swap
-            // Engage the soft mute and fence Core 1 after the drain before
-            // bulk_params_apply() mutates coefficients / matrix state Core 1
-            // reads.  Gate held the DAC hardware mute; idempotent re-assert
-            // (hold not re-armed).
-            prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-
-            // Tear down SPDIF RX across the full-state swap.  bulk_params_apply()
-            // + dsp_recalculate_all_filters() mutate the very coefficients/matrix
-            // the live SPDIF input path consumes, and pico_spdif_rx's decode-
-            // timeout alarm IRQ can fire mid-mutation and touch PIO/DMA state we
-            // are reconfiguring — the same hazard preset_load_pending guards. Left
-            // running, this races the swap and faults the core (8s watchdog reset).
-            // Restarted once at the end (or by the input-source handler if the
-            // bulk payload changed the source).
-            bool suspended_spdif = false;
-            if (input_source_is_spdif(active_input_source) &&
-                spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-                spdif_input_suspend();
-                spdif_prefilling = false;
-                suspended_spdif = true;
-            }
-            WL_PREFILL_CLEAR();
-
-            // Same teardown for I2S input: the bulk payload can change
-            // output types (role re-election), the BCK pin, the data pin
-            // and the I2S rate.  Restarted once at the end.
-            bool suspended_i2s = false;
-            if (active_input_source == INPUT_SOURCE_I2S &&
-                i2s_input_get_state() != I2S_INPUT_INACTIVE) {
-                i2s_input_stop();
-                suspended_i2s = true;
-            }
-
-            // Apply the received parameters.  Pin config is applied only in
-            // with-preset mode (output_config_mode == 1); in independent mode the
-            // device-global IO is left to apply_output_config_from_mode / the
-            // explicit STORE.OUTPUT_CONFIG_SAVE, so a bulk push doesn't stomp it.
-            int err = bulk_params_apply(&transient_region.bulk,
-                                        device_settings.index.output_config_mode == OUTPUT_CONFIG_MODE_WITH_PRESET);
+            StateSwap w = state_swap_begin();
+            int err = bulk_params_apply(&transient_region.bulk);
             // The flag guards bulk_param_buf against a new acquire, so it drops
             // only after the apply's last read of the payload.
             __dmb();
             bulk_params_pending = false;
-            // The apply deferred its settings write (DAC mute) until the payload
-            // was consumed; it lands here, inside this handler's mute bracket,
-            // unless a transport took the region first (then a later pass writes it).
-            if (settings_pending() && transient_region_flash_acquire()) {
-                (void)settings_save(0);
-                transient_region_flash_release();
-            }
             if (err == 0) {
-                float rate = (float)audio_state.freq;
-                dsp_recalculate_all_filters(rate);
-                dsp_update_delay_samples(rate);
-
-                // Transition Core 1 mode to match new output enable state
-                Core1Mode new_mode = derive_core1_mode();
-                if (new_mode != core1_mode) {
-                    core1_mode = new_mode;
-                    __sev();
-                }
-
-                if (!apply_restored_outputs(old_types)) {
-                    if (input_source_is_spdif(active_input_source) || SRC_IS_WL(active_input_source)) {
-                        // SPDIF input: don't drain/re-enable the output pipeline.
-                        // Same rationale as the preset_load_pending path.
-                        reset_usb_feedback_loop();
-                    } else {
-                        // Resync so the post-mute restart is sample-aligned.
-                        complete_pipeline_reset();
-                    }
-                }
+                sound_state_replaced();
+                save_policy_changed(REC_SOUND);   // a queued preset save may have run since the SET
             }
-
-            // Restart SPDIF RX if we suspended it above (outside the err==0
-            // guard so a rejected payload still restores RX).  Skip if the
-            // bulk payload queued an input-source change — that handler owns
-            // RX restart then.  Mirrors preset_load_pending.
-            if (suspended_spdif &&
-                input_source_is_spdif(active_input_source) &&
-                !input_source_change_pending) {
-                spdif_input_start();
-            }
-
-            // I2S input mirror: restart with a freshly elected role.  A bulk
-            // apply may have raised i2s_rx_pin_change_pending (pin) or
-            // i2s_input_restart_pending (channel-count / multichannel); the
-            // restart here already picks up the new config, so clear BOTH to
-            // avoid a redundant deferred restart (and its extra mute).
-            if (suspended_i2s &&
-                active_input_source == INPUT_SOURCE_I2S &&
-                !input_source_change_pending) {
-                i2s_input_start(i2s_input_should_be_master());
-                i2s_rx_pin_change_pending = false;
-                i2s_input_restart_pending = false;
-                // Master mode only: in slave mode the stored rate is dormant
-                // (the external master defines the rate; the lock machinery
-                // re-rates as needed).  Check the EFFECTIVE mode: this apply
-                // may itself have deferred a flip to slave, in which case the
-                // live global still reads master here.
-                uint8_t eff_mode = i2s_clock_mode_change_pending
-                                       ? pending_i2s_clock_mode
-                                       : i2s_clock_mode;
-                if (eff_mode != I2S_CLOCK_MODE_SLAVE &&
-                    i2s_input_rate != audio_state.freq) {
-                    pending_rate = i2s_input_rate;
-                    __dmb();
-                    rate_change_pending = true;
-                }
-            }
+            state_swap_end(&w);
         }
 
         // Handle deferred I2S clock-mode change (master <-> slave).  Runs
@@ -4152,7 +3613,7 @@ int main(void) {
             uint8_t new_source = pending_input_source;
             uint8_t old_source = active_input_source;
             // Selectable, not just valid: a switch into a disabled optional SPDIF
-            // (e.g. from a stored preset in INDEPENDENT mode) is consumed as
+            // (e.g. from a stored preset) is consumed as
             // a no-op instead of bringing up an unclaimed GPIO.
             bool real_switch = (new_source != old_source) && input_source_selectable(new_source);
 
@@ -4165,6 +3626,7 @@ int main(void) {
             } else if (pipeline_reset_ready()) {
                 input_source_change_pending = false;
                 __dmb();
+                notify_set_source(pending_input_source_by);   // for all that follows from the switch
 
                 usb_audio_drain_ring();
                 // Engage the soft mute and fence Core 1 after the drain before
@@ -4435,6 +3897,8 @@ int main(void) {
                 // input-format event so a host driving relayout off it reacts to
                 // the switch, mirroring the USB-alt-change path.
                 notify_push_input_format(active_input_channel_count());
+                save_policy_applied(REC_INPUT_SOURCE);
+                notify_set_source(PARAM_SRC_UNKNOWN);
             }
         }
 
@@ -4443,8 +3907,6 @@ int main(void) {
         // preset load) while that input is the live source; restart picks up
         // the new GPIO via spdif_rx_active_pin(). RX library teardown is too
         // heavy for USB ISR context, so we run stop/start here.
-        // Persistence is slot-scoped (STORE.PRESET_SAVE), so no flash
-        // write happens here.
         extern volatile bool spdif_rx_pin_change_pending;
         if (spdif_rx_pin_change_pending) {
             spdif_rx_pin_change_pending = false;
@@ -4499,6 +3961,10 @@ int main(void) {
                 i2s_input_start(i2s_input_should_be_master());
             }
         }
+
+        // After everything that applies a change, so a save can use the mute it opened.
+        save_service();
+        restart_service();
 
         LOOP_PROF(LP_DELIVERY_END);
         deliver_stream_input();

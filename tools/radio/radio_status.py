@@ -65,7 +65,7 @@ MDNS_COUNTERS = ("queries answered responses legacy known limited probes conflic
                  "igmp_reports tx_lost").split()
 DHCP_STATES = "OFF SELECTING REQUESTING PROBING BOUND RENEWING REBINDING DECLINED".split()
 DHCP_BOUND = 4
-STORE_FACTORY_RESET = 0x0230
+STORE_RESET_SOUND = 0x0230
 SYS_DEVICE_NAME = 0x0124
 RADIO_PAGE, DIAG_PAGE = 0x0D, 0xF0
 
@@ -718,11 +718,11 @@ def cmd_wifi_test(dev, which):
         wait_write(dev)
         check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "control bits stored, open mode included")
         ssid = get_ssid(dev)
-        dev.pset(STORE_FACTORY_RESET)
+        dev.pset(STORE_RESET_SOUND)
         time.sleep(1.0)
         wait_write(dev)
-        check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "factory reset keeps wireless control and open mode")
-        check(get_ssid(dev) == ssid, "factory reset keeps the network")
+        check(dev.pget(DIAG_RADIO_CTRL)[0] == 7, "sound reset keeps wireless control and open mode")
+        check(get_ssid(dev) == ssid, "sound reset keeps the network")
         dev.pset(DIAG_RADIO_CTRL, bytes([ctrl0]))
         wait_write(dev)
 

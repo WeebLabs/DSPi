@@ -1,6 +1,6 @@
 """
 lifecycle.py: capture the device state before the suite and restore it after. STORE.ALL_PARAMS
-round-trips all live state, live IO included, with no flash write. Directory and preset metadata are
+with wire.FLAG_DEVICE round-trips all live state, live IO included. Directory and preset metadata are
 outside it: they are captured to report drift, and the flash-gated tests restore what they change.
 """
 
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from .device import DspiDevice, PagedStall
 from .telemetry import sample_rate
+from .wire import device_blob
 
 BULK_BUSY_RETRIES = 10
 
@@ -19,11 +20,10 @@ BULK_BUSY_RETRIES = 10
 @dataclass
 class Snapshot:
     bulk: bytes                       # STORE.ALL_PARAMS
-    directory: bytes                  # STORE.DIRECTORY (7 bytes)
+    directory: bytes                  # STORE.DIRECTORY (5 bytes)
     startup: bytes                    # STORE.STARTUP {mode, slot} + DIRECTORY byte 4 (last active)
-    output_config_mode: int           # STORE.OUTPUT_CONFIG_MODE
-    mv_mode: int                      # ROUTE.MASTER_VOLUME_MODE
-    saved_mv: float                   # ROUTE.MASTER_VOLUME_SAVED
+    startup_volume: bytes             # ROUTE.STARTUP_VOLUME {mode, f32 dB}
+    save_policy: bytes                # STORE.SAVE_POLICY {mode, seconds}
     master_vol: float                 # ROUTE.MASTER_VOLUME (live)
     user_vol: float
     user_mute: int
@@ -49,16 +49,15 @@ def _bulk_len(profile) -> int:
 
 def capture(dev: DspiDevice, profile) -> Snapshot:
     bulk = read_bulk(dev, profile)
-    directory = dev.pget("STORE.DIRECTORY", length=7)
+    directory = dev.pget("STORE.DIRECTORY", length=5)
     u8, f32 = dev.pget_u8, dev.pget_f32
     return Snapshot(
         bulk=bulk,
         directory=directory,
         # Kept in the 1.1.6 three-byte shape so pickled snapshots compare equal.
         startup=dev.pget("STORE.STARTUP", length=2)[:2] + directory[4:5],
-        output_config_mode=u8("STORE.OUTPUT_CONFIG_MODE"),
-        mv_mode=u8("ROUTE.MASTER_VOLUME_MODE"),
-        saved_mv=f32("ROUTE.MASTER_VOLUME_SAVED"),
+        startup_volume=dev.pget("ROUTE.STARTUP_VOLUME", length=5),
+        save_policy=dev.pget("STORE.SAVE_POLICY", length=2),
         master_vol=f32("ROUTE.MASTER_VOLUME"),
         user_vol=f32("ROUTE.USER_VOLUME"),
         user_mute=u8("ROUTE.USER_MUTE"),
@@ -85,9 +84,10 @@ def read_bulk(dev: DspiDevice, profile) -> bytes:
     return dev.pget_ready("STORE.ALL_PARAMS", length=_bulk_len(profile))
 
 
-def push_bulk(dev: DspiDevice, blob: bytes, settle_s: float = 0.4):
-    """SET STORE.ALL_PARAMS (live state, no flash), then wait out its deferred restart.
+def push_bulk(dev: DspiDevice, blob: bytes, settle_s: float = 0.4, *, device: bool = True):
+    """SET STORE.ALL_PARAMS, then wait out its deferred restart. device=False applies the sound only.
     A refusal raises PagedStall; only VC_ERR_BUSY (bulk buffer held elsewhere) is retried."""
+    blob = device_blob(blob, device)
     for attempt in range(BULK_BUSY_RETRIES):
         try:
             dev.pset("STORE.ALL_PARAMS", blob)

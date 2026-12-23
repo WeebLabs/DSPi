@@ -9,7 +9,7 @@
 // Commands built into this image, counted from the same .def files as the page
 // tables. Each VC_PAGE line leaves a marker, so a page missing here fails below.
 #define VC_PAGE(m, num, rev, doc) lp_page_##m,
-#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc) VC_IDS_CAT(lp_cmd_, __COUNTER__),
+#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, sv, a, doc) VC_IDS_CAT(lp_cmd_, __COUNTER__),
 enum {
 #include "pages/sys.def"
 #include "pages/store.def"

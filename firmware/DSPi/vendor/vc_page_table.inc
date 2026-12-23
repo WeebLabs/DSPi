@@ -22,14 +22,14 @@
 
 // Pass 1: page constants and handler prototypes.
 #define VC_PAGE(m, num, rev, doc) enum { vc_this_page_ = (num), vc_this_rev_ = (rev) };
-#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc) VC_PROTO_(g) VC_PROTO_(s)
+#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, sv, a, doc) VC_PROTO_(g) VC_PROTO_(s)
 #include VC_PAGE_DEF
 #undef VC_PAGE
 #undef VC_CMD
 
 // Pass 2: static checks per entry.
 #define VC_PAGE(m, num, rev, doc)
-#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc)                         \
+#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, sv, a, doc)                         \
     _Static_assert((c) >= 0x10 && (c) <= 0xFF, "command " #name ": number outside 0x10-0xFF"); \
     _Static_assert(((gl) == 0) == VC_IS_NONE_(VC_PROBE_##g),                          \
                    "command " #name ": GET_LEN must be 0 exactly when there is no GET"); \
@@ -39,6 +39,8 @@
                    "command " #name ": SET_MIN/SET_MAX out of order or above 64");    \
     _Static_assert(!VC_IS_NONE_(VC_PROBE_##s) || ((smin) == 0 && (smax) == 0),        \
                    "command " #name ": no SET handler needs SET_MIN and SET_MAX of 0"); \
+    _Static_assert(((sv) == REC_NO_SET) == VC_IS_NONE_(VC_PROBE_##s),                 \
+                   "command " #name ": SAVES must be REC_NO_SET exactly when there is no SET"); \
     _Static_assert((a) >= 0 && (a) <= 255, "command " #name ": ARG outside 0-255");
 #include VC_PAGE_DEF
 #undef VC_PAGE
@@ -46,7 +48,7 @@
 
 // Pass 3: a duplicate command number is a duplicate case.
 #define VC_PAGE(m, num, rev, doc)
-#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc) case (c):
+#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, sv, a, doc) case (c):
 __attribute__((unused)) static void vc_page_dup_check_(int n) {
     switch (n) {
 #include VC_PAGE_DEF
@@ -58,9 +60,9 @@ __attribute__((unused)) static void vc_page_dup_check_(int n) {
 
 // Pass 4: the table. The trailing zero entry keeps an empty page legal C.
 #define VC_PAGE(m, num, rev, doc)
-#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc)              \
+#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, sv, a, doc)              \
     { .cmd = (c), .addr_kind = VC_A_##ak, .set_min = (smin), .set_max = (smax), \
-      .get_len = (gl), .flags = (fl), .arg = (a),                         \
+      .get_len = (gl), .flags = (fl), .saves = (sv), .arg = (a),                         \
       .get = VC_IIF(VC_IS_NONE_(VC_PROBE_##g))((VcHandler)0, g),           \
       .set = VC_IIF(VC_IS_NONE_(VC_PROBE_##s))((VcHandler)0, s) },
 static const VcCmd vc_page_cmds_[] = {
@@ -80,7 +82,7 @@ _Static_assert(sizeof(vc_page_cmds_) / sizeof(vc_page_cmds_[0]) - 1 <= 240,
         .count = (uint8_t)(sizeof(vc_page_cmds_) / sizeof(vc_page_cmds_[0]) - 1), \
         .cmds = vc_page_cmds_ };                                              \
     _Static_assert((int)VC_MNEM_OF_##m == (int)vc_this_page_, "VC_MNEM block for this page is wrong in vc_ids.h");
-#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, a, doc)
+#define VC_CMD(c, name, g, s, ak, gl, smin, smax, fl, sv, a, doc)
 #include VC_PAGE_DEF
 #undef VC_PAGE
 #undef VC_CMD

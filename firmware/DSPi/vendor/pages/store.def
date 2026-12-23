@@ -1,29 +1,35 @@
-VC_PAGE(STORE, 0x02, 1, "Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters")
+VC_PAGE(STORE, 0x02, 2, "Preset slots, startup, saving, sound reset, bulk parameters")
 
 VC_CMD(0x10, PRESET_SAVE, VC_NONE, store_preset_save_set,
-       PRESET, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Save the live state to a slot and make it active")
+       PRESET, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, REC_PRESET_INDEX, 0, "Save the live state to a slot and make it active")
 VC_CMD(0x11, PRESET_LOAD, VC_NONE, store_preset_load_set,
-       PRESET, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Load a slot; an empty slot loads factory defaults")
+       PRESET, 0, 0, 0, VC_F_DEFERRED | VC_F_RESTART, REC_PRESET_INDEX, 0, "Load a slot; an empty slot loads factory defaults")
 VC_CMD(0x12, PRESET_DELETE, VC_NONE, store_preset_delete_set,
-       PRESET, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Erase a slot")
+       PRESET, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, REC_PRESET_INDEX, 0, "Erase a slot")
 VC_CMD(0x13, PRESET_NAME, store_preset_name_get, store_preset_name_set,
-       PRESET, 32, 1, 32, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Slot name, NUL padded; a SET keeps at most 31 bytes")
+       PRESET, 32, 1, 32, 0, REC_PRESET_NAMES, 0, "Slot name, NUL padded; a SET keeps at most 31 bytes")
 VC_CMD(0x14, PRESET_ACTIVE, store_preset_active_get, VC_NONE,
-       NONE, 1, 0, 0, 0, 0, "Active slot")
+       NONE, 1, 0, 0, 0, REC_NO_SET, 0, "Active slot")
 VC_CMD(0x15, DIRECTORY, store_directory_get, VC_NONE,
-       NONE, 7, 0, 0, 0, 0, "Occupied mask u16, startup mode, default slot, last active, IO config mode, master volume mode")
+       NONE, 5, 0, 0, 0, REC_NO_SET, 0, "Occupied mask u16, startup mode, startup slot, active slot")
 VC_CMD(0x16, STARTUP, store_startup_get, store_startup_set,
-       NONE, 2, 2, 2, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Startup mode and default slot")
+       NONE, 2, 2, 2, 0, REC_STARTUP, 0, "Preset at power on: u8 mode (0 fixed slot, 1 last used), u8 slot for mode 0")
 
-VC_CMD(0x20, OUTPUT_CONFIG_MODE, store_output_config_mode_get, store_output_config_mode_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "IO config persistence: 0 independent, 1 with preset; other values store 0")
-VC_CMD(0x21, OUTPUT_CONFIG_SAVE, VC_NONE, store_output_config_save_set,
-       NONE, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "Persist the live IO config to the device-wide block")
+VC_CMD(0x20, SAVE_POLICY, store_save_policy_get, store_save_policy_set,
+       NONE, 2, 2, 2, 0, REC_SAVE_TIMING, 0, "When device settings are saved: u8 mode (0 after a delay, 1 when silent), u8 seconds 1 to 60")
+VC_CMD(0x21, SAVE_STATE, store_save_state_get, VC_NONE,
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "u16 flags, u8 last result, u8 seconds until the save (0xFF: silence), u32 saves, u32 pending records, 4 reserved")
+VC_CMD(0x22, SAVE_NOW, VC_NONE, store_save_now_set,
+       NONE, 0, 0, 0, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, REC_NONE, 0, "Save everything pending without waiting; VC_ERR_STATE during a hold")
+VC_CMD(0x23, SAVE_HOLD, VC_NONE, store_save_hold_set,
+       NONE, 0, 1, 1, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, REC_NONE, 0, "0 ends the hold and saves, 1 holds every save for 10 s, 2 ends it and puts the stored settings back")
+VC_CMD(0x24, TEMPORARY, store_temporary_get, store_temporary_set,
+       NONE, 4, 1, 1, 0, REC_NONE, 0, "GET: u16 limiter outputs, u8 others (1 latency, 2 LG Sound Sync, 4 automation arm), u8 1 when an automation made any. SET: 1 keep, 2 undo")
 
-VC_CMD(0x30, FACTORY_RESET, VC_NONE, store_factory_reset_set,
-       NONE, 0, 0, 0, VC_F_DEFERRED | VC_F_RESTART, 0, "Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written")
+VC_CMD(0x30, RESET_SOUND, VC_NONE, store_reset_sound_set,
+       NONE, 0, 0, 0, VC_F_DEFERRED | VC_F_RESTART, REC_SOUND, 0, "Reset the live sound to its defaults; nothing is stored until PRESET_SAVE")
 
 VC_CMD(0x40, ALL_PARAMS, store_all_params_get, store_all_params_set,
-       NONE, 6224, 0, 0, VC_F_BULK | VC_F_DEFERRED | VC_F_RESTART, 0, "WireBulkParams V40; a SET must be the whole struct")
+       NONE, 6224, 0, 0, VC_F_BULK | VC_F_DEFERRED | VC_F_RESTART, REC_SOUND, 0, "WireBulkParams V40; a SET must be the whole struct and applies the device sections only with header flag bit 0")
 VC_CMD(0x41, ALL_PARAMS_CHUNK, store_all_params_chunk_get, store_all_params_chunk_set,
-       OFFSET, VC_LEN_VAR, 0, 0, VC_F_USB_ONLY | VC_F_BULK | VC_F_DEFERRED | VC_F_RESTART, 0, "WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order")
+       OFFSET, VC_LEN_VAR, 0, 0, VC_F_USB_ONLY | VC_F_BULK | VC_F_DEFERRED | VC_F_RESTART, REC_SOUND, 0, "WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order")

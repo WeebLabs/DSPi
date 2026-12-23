@@ -20,6 +20,7 @@
 
 #include <stdint.h>
 #include "channel_links.h"
+#include "limiter.h"
 #include <stdbool.h>
 
 // Wire layout sizes, the RP2350 output, channel and pin counts.  The header
@@ -53,8 +54,12 @@ typedef struct __attribute__((packed)) {
     uint16_t payload_length;         // Total packet size including header
     uint16_t fw_version_major;       // Firmware version
     uint16_t fw_version_minor;
-    uint32_t reserved;               // Zero, future flags
+    uint32_t flags;                  // WIRE_FLAG_*, a GET sends 0
 } WireHeader;                        // 16 bytes
+
+// On a SET: apply the device sections too (wiring, inputs, volumes, DAC mute, limiter, decode,
+// LG Sound Sync). Without it only the sound changes.
+#define WIRE_FLAG_DEVICE  0x00000001u
 
 // ============================================================================
 // Section 2: Global Parameters (16 bytes)
@@ -433,13 +438,7 @@ typedef struct __attribute__((packed)) {
 // One record per output (see limiter.h and
 // Documentation/Features/output_limiter_spec.md).  Entries past
 // num_output_channels are zero on GET and ignored on SET.
-typedef struct __attribute__((packed)) {
-    uint8_t  enabled;                // 0/1
-    uint8_t  link_group;             // 0 = unlinked, 1..4
-    uint8_t  reserved[2];            // Zero
-    float    threshold_db;           // Ceiling, -30..0 dBFS
-    float    release_ms;             // 10..1000 ms
-} WireLimiterOutput;                 // 12 bytes
+typedef LimiterOutputConfig WireLimiterOutput;
 
 typedef struct __attribute__((packed)) {
     WireLimiterOutput outputs[WIRE_MAX_OUTPUT_CHANNELS];
@@ -580,8 +579,6 @@ void bulk_params_collect(WireBulkParams *out);
 
 // Apply wire format to live DSP state.  Returns 0 on success, nonzero on error.
 // Caller must recalculate filters and delays after this returns.
-// If apply_pins is true (output_config_mode WITH_PRESET), the output pin
-// assignments and the output limiter settings from the payload are applied.
-int bulk_params_apply(const WireBulkParams *in, bool apply_pins);
+int bulk_params_apply(const WireBulkParams *in);
 
 #endif // BULK_PARAMS_H

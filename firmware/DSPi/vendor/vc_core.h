@@ -15,6 +15,7 @@
 #include "config.h"             // PIN_CONFIG_*
 #include "notify.h"             // ParamSource
 #include "vc_ids.h"
+#include "settings_records.h"   // REC_*: every page table names what its SETs change
 
 #define VC_PROTOCOL_MAJOR 1
 #define VC_PROTOCOL_MINOR 0
@@ -75,6 +76,7 @@ typedef struct {
     uint8_t   set_max;
     uint16_t  get_len;        // fixed reply length, VC_LEN_VAR, or 0 with no GET
     uint16_t  flags;          // VC_F_*
+    uint8_t   saves;          // what a SET changes: REC_* (settings_records.h)
     uint8_t   arg;
     VcHandler get;            // NULL = no GET
     VcHandler set;            // NULL = no SET

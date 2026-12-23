@@ -263,7 +263,7 @@ def _latency_options(dev, count):
 
 
 def _set_latency(dev, opt_id, timeout_s=8.0):
-    """The main loop applies the SET inside a flash bracket; poll until nothing is pending."""
+    """The main loop applies the SET inside a mute bracket; poll until nothing is pending."""
     dev.pset_u8("OUTPUT.LATENCY", opt_id)
     st = wait_for(lambda: _latency(dev), lambda s: not s["pending"], timeout_s, poll_s=0.1)
     return st if st is not None else _latency(dev)
@@ -294,9 +294,9 @@ def output_latency_get(dev, profile, chk):
                 chk.ok(not o["flags"] & LAT_AVAILABLE, f"option {o['id']} unavailable while a slot is PWM")
 
 
-@test("outputs", mutating=True, flash=3)
+@test("outputs", mutating=True, flash=True)
 def output_latency_roundtrip(dev, profile, chk):
-    """OUTPUT.LATENCY applies options, falls back on USB, and refuses unknown IDs with VC_ERR_VALUE (flash)."""
+    """OUTPUT.LATENCY applies options, falls back on USB, and refuses unknown IDs with VC_ERR_VALUE."""
     orig = _latency(dev)["requested"]
     pwm_live = pwm_capable(dev) and any_slot_pwm(dev, profile)
     base = LAT_3MS if pwm_live else LAT_2MS   # 2 ms is NOT_PWM, refused while a slot is PWM

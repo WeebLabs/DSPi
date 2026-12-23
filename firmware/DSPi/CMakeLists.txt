@@ -82,6 +82,8 @@ add_executable(DSPi
     flash_write.h
     settings_import.c
     settings_import.h
+    restart.c
+    save_policy.c
     settings_log.c
     settings_log.h
     settings_records.c

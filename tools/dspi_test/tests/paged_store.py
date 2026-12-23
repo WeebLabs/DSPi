@@ -1,8 +1,7 @@
 """
-Native paged tests for the STORE page (plan section 5.2): preset slots, directory, startup, IO config
-persistence, factory reset guards and bulk parameters. Every test SKIPs without the paged STORE page.
+Native paged tests for the STORE page (plan section 5.2): preset slots, directory, startup and bulk
+parameters; saving and the sound reset are in saving.py. Every test SKIPs without the paged STORE page.
 Flash tests use one scratch slot (the highest empty one) and restore everything they change.
-FACTORY_RESET is only ever sent in shapes the dispatcher refuses before its handler runs.
 """
 
 import struct
@@ -19,9 +18,8 @@ CHUNK = 2048
 
 
 def _dir(dev, ready=False):
-    d = (dev.pget_ready if ready else dev.pget)("STORE.DIRECTORY", length=7)
-    return {"occupied": d[0] | (d[1] << 8), "startup_mode": d[2], "default_slot": d[3],
-            "active": d[4], "output_config_mode": d[5], "mv_mode": d[6]}
+    d = (dev.pget_ready if ready else dev.pget)("STORE.DIRECTORY", length=5)
+    return {"occupied": d[0] | (d[1] << 8), "startup_mode": d[2], "default_slot": d[3], "active": d[4]}
 
 
 def _scratch_slot(dev):
@@ -42,25 +40,17 @@ def _paged_chunks(dev, size=CHUNK):
 
 @test("paged_store")
 def reads_consistent(dev, profile, chk):
-    """DIRECTORY fields are in range and agree with PRESET_ACTIVE, STARTUP, OUTPUT_CONFIG_MODE and MASTER_VOLUME_MODE."""
+    """DIRECTORY fields are in range and agree with PRESET_ACTIVE and STARTUP."""
     require_page(dev, STORE)
-    raw = dev.pget("STORE.DIRECTORY", length=7)
-    chk.eq(len(raw), 7, "DIRECTORY length")
+    chk.eq(len(dev.pget("STORE.DIRECTORY")), 5, "DIRECTORY length")
     d = _dir(dev)
     chk.eq(d["occupied"] >> PRESET_SLOTS, 0, "no occupied bit above slot 9")
     chk.member(d["startup_mode"], (0, 1), "startup mode")
     chk.in_range(d["default_slot"], 0, PRESET_SLOTS - 1, "default slot")
     chk.in_range(d["active"], 0, PRESET_SLOTS - 1, "last-active slot")
-    chk.member(d["output_config_mode"], (0, 1), "output config mode")
-    chk.member(d["mv_mode"], (0, 1), "master volume mode")
     chk.eq(dev.pget("STORE.PRESET_ACTIVE", length=1), bytes([d["active"]]), "PRESET_ACTIVE == DIRECTORY byte 4")
     chk.eq(dev.pget("STORE.STARTUP", length=2), bytes([d["startup_mode"], d["default_slot"]]),
            "STARTUP == DIRECTORY bytes 2-3")
-    chk.eq(dev.pget("STORE.OUTPUT_CONFIG_MODE", length=1), bytes([d["output_config_mode"]]),
-           "OUTPUT_CONFIG_MODE == DIRECTORY byte 5")
-    if 0x05 in dev.paged_commands():
-        chk.eq(dev.pget("ROUTE.MASTER_VOLUME_MODE", length=1), bytes([d["mv_mode"]]),
-               "ROUTE.MASTER_VOLUME_MODE == DIRECTORY byte 6")
     for slot in range(PRESET_SLOTS):
         name = dev.pget("STORE.PRESET_NAME", slot, 32)
         chk.eq(len(name), 32, f"PRESET_NAME {slot} length")
@@ -74,13 +64,14 @@ def read_errors(dev, profile, chk):
     for addr in (PRESET_SLOTS, 0x100):
         expect_stall(chk, lambda: dev.pget("STORE.PRESET_NAME", addr, 32), "VC_ERR_ADDRESS",
                      f"PRESET_NAME GET slot {addr:#x}")
-    for name, n in (("STORE.DIRECTORY", 7), ("STORE.PRESET_ACTIVE", 1), ("STORE.STARTUP", 2),
-                    ("STORE.OUTPUT_CONFIG_MODE", 1), ("STORE.ALL_PARAMS", BULK_LEN)):
+    for name, n in (("STORE.DIRECTORY", 5), ("STORE.PRESET_ACTIVE", 1), ("STORE.STARTUP", 2),
+                    ("STORE.SAVE_POLICY", 2), ("STORE.SAVE_STATE", 16), ("STORE.TEMPORARY", 4),
+                    ("STORE.ALL_PARAMS", BULK_LEN)):
         expect_stall(chk, lambda: dev.pget(name, 1, n), "VC_ERR_ADDRESS", f"{name} at wValue 1")
-    for name in ("STORE.DIRECTORY", "STORE.PRESET_ACTIVE"):
+    for name in ("STORE.DIRECTORY", "STORE.PRESET_ACTIVE", "STORE.SAVE_STATE"):
         expect_stall(chk, lambda: dev.pset(name, b"\x00"), "VC_ERR_DIRECTION", f"SET {name}")
-    for name in ("STORE.PRESET_SAVE", "STORE.PRESET_LOAD", "STORE.PRESET_DELETE", "STORE.OUTPUT_CONFIG_SAVE",
-                 "STORE.FACTORY_RESET"):
+    for name in ("STORE.PRESET_SAVE", "STORE.PRESET_LOAD", "STORE.PRESET_DELETE", "STORE.SAVE_NOW",
+                 "STORE.SAVE_HOLD", "STORE.RESET_SOUND"):
         expect_stall(chk, lambda: dev.pget(name, 0, 1), "VC_ERR_DIRECTION", f"GET {name}")
 
 
@@ -90,15 +81,13 @@ def read_errors(dev, profile, chk):
 def set_guards(dev, profile, chk):
     """Action payloads, bad slots, bad sizes and bad startup values are refused before anything is queued."""
     require_page(dev, STORE)
-    before = dev.pget("STORE.DIRECTORY", length=7)
+    before = dev.pget("STORE.DIRECTORY", length=5)
     for name in ("STORE.PRESET_SAVE", "STORE.PRESET_LOAD", "STORE.PRESET_DELETE"):
         expect_stall(chk, lambda: dev.pset(name, b"", PRESET_SLOTS), "VC_ERR_ADDRESS", f"{name} slot 10")
         expect_stall(chk, lambda: dev.pset(name, b"", 0xFF), "VC_ERR_ADDRESS", f"{name} slot 255")
         expect_stall(chk, lambda: dev.pset(name, b"\x00", 0), "VC_ERR_LENGTH", f"{name} with a payload")
-    expect_stall(chk, lambda: dev.pset("STORE.FACTORY_RESET", b"\x00"), "VC_ERR_LENGTH",
-                 "FACTORY_RESET with a 1-byte payload")
-    expect_stall(chk, lambda: dev.pset("STORE.OUTPUT_CONFIG_SAVE", b"\x00"), "VC_ERR_LENGTH",
-                 "OUTPUT_CONFIG_SAVE with a payload")
+    for name in ("STORE.RESET_SOUND", "STORE.SAVE_NOW"):
+        expect_stall(chk, lambda: dev.pset(name, b"\x00"), "VC_ERR_LENGTH", f"{name} with a payload")
     expect_stall(chk, lambda: dev.pset("STORE.PRESET_NAME", b"x", PRESET_SLOTS), "VC_ERR_ADDRESS",
                  "PRESET_NAME SET slot 10")
     expect_stall(chk, lambda: dev.pset("STORE.PRESET_NAME", b"", 0), "VC_ERR_LENGTH", "PRESET_NAME empty")
@@ -109,11 +98,8 @@ def set_guards(dev, profile, chk):
     expect_stall(chk, lambda: dev.pset("STORE.STARTUP", bytes([0, PRESET_SLOTS])), "VC_ERR_VALUE",
                  "STARTUP slot 10")
     expect_stall(chk, lambda: dev.pset("STORE.STARTUP", bytes([0, 0]), 1), "VC_ERR_ADDRESS", "STARTUP wValue 1")
-    for n in (0, 2):
-        expect_stall(chk, lambda: dev.pset("STORE.OUTPUT_CONFIG_MODE", bytes(n)), "VC_ERR_LENGTH",
-                     f"OUTPUT_CONFIG_MODE {n} B")
     time.sleep(0.2)
-    chk.eq(dev.pget("STORE.DIRECTORY", length=7), before, "directory untouched by refused SETs")
+    chk.eq(dev.pget("STORE.DIRECTORY", length=5), before, "directory untouched by refused SETs")
 
 
 # --- Bulk parameters -------------------------------------------------------------
@@ -135,20 +121,22 @@ def all_params_reads_agree(dev, profile, chk):
     fmt, plat, nch = struct.unpack_from("<BBB", whole)
     chk.eq((fmt, plat, nch), (profile.wire_format_version, profile.platform_id, profile.num_channels), "header")
     chk.eq(struct.unpack_from("<H", whole, 6)[0], BULK_LEN, "header payload length")
+    chk.eq(struct.unpack_from("<I", whole, wire.HEADER_FLAGS_OFF)[0], 0, "a GET sends header flags 0")
     head = dev.pget("STORE.ALL_PARAMS_CHUNK", 0, 16)
     chk.eq(head, whole[:16], "a short offset-0 chunk is the struct prefix")
 
 
 @test("paged_store", mutating=True)
 def all_params_set_roundtrip(dev, profile, chk):
-    """A paged SET of a snapshot is a fixpoint, whole or chunked at 2048, 1000 and 64 bytes."""
+    """A paged SET of a snapshot, device sections included, is a fixpoint, whole or in 2048, 1000 or 64-byte chunks."""
     require_page(dev, STORE)
     a = _bulk(dev)
-    dev.pset("STORE.ALL_PARAMS", a)
+    dev.pset("STORE.ALL_PARAMS", wire.device_blob(a))
     settle(dev)
-    b = _bulk(dev)
-    if b != a:
+    want = _bulk(dev)
+    if want != a:
         chk.note("first apply normalized the snapshot (clamped fields); comparing against the normalized blob")
+    b = wire.device_blob(want)
     for label, send in (
             ("whole paged SET", lambda: dev.pset("STORE.ALL_PARAMS", b)),
             ("2048-byte paged chunks", lambda: [dev.pset("STORE.ALL_PARAMS_CHUNK", b[o:o + CHUNK], o)
@@ -164,7 +152,7 @@ def all_params_set_roundtrip(dev, profile, chk):
         if dev.reenumerations != reenum:
             chk.note(f"{label}: re-enumeration during the apply, compare skipped")
             continue
-        chk.eq(got, b, f"{label} leaves the state unchanged")
+        chk.eq(got, want, f"{label} leaves the state unchanged")
 
 
 @test("paged_store", mutating=True)
@@ -174,7 +162,7 @@ def all_params_set_guards(dev, profile, chk):
     a = _bulk(dev)
     expect_stall(chk, lambda: dev.pset("STORE.ALL_PARAMS", a[:100]), "VC_ERR_LENGTH", "100-byte SET")
     expect_stall(chk, lambda: dev.pset("STORE.ALL_PARAMS", a[:64]), "VC_ERR_LENGTH", "64-byte SET")
-    expect_stall(chk, lambda: dev.pset("STORE.ALL_PARAMS", a + b"\x00"), "VC_ERR_LENGTH", "6137-byte SET")
+    expect_stall(chk, lambda: dev.pset("STORE.ALL_PARAMS", a + b"\x00"), "VC_ERR_LENGTH", "SET one byte too long")
     expect_stall(chk, lambda: dev.pset("STORE.ALL_PARAMS", a, 1), "VC_ERR_ADDRESS", "SET at wValue 1")
     for off, val, what in ((0, 99, "format version"), (1, a[1] ^ 1, "platform"), (2, a[2] + 1, "channel count")):
         bad = bytearray(a)
@@ -256,7 +244,7 @@ def _drop_scratch(dev, slot):
         raise AssertionError(f"scratch preset slot {slot} is still occupied after cleanup: delete it by hand")
 
 
-@test("paged_store", mutating=True, flash=6)
+@test("paged_store", mutating=True, flash=True)
 def preset_lifecycle(dev, profile, chk):
     """PRESET_SAVE, PRESET_LOAD and PRESET_DELETE on a scratch slot, tracked through DIRECTORY, then restored."""
     require_page(dev, STORE)
@@ -289,9 +277,9 @@ def preset_lifecycle(dev, profile, chk):
            "original slot active again")
 
 
-@test("paged_store", mutating=True, flash=4)
+@test("paged_store", mutating=True, flash=True)
 def preset_name_roundtrip(dev, profile, chk):
-    """PRESET_NAME on a scratch slot: SET persists, a GET reply is a valid SET payload, 31-byte cap, restored."""
+    """PRESET_NAME on a scratch slot: SET round-trips, a GET reply is a valid SET payload, 31-byte cap, restored."""
     require_page(dev, STORE)
     scratch = _scratch_slot(dev)
     if scratch is None:
@@ -300,7 +288,7 @@ def preset_name_roundtrip(dev, profile, chk):
     orig = name()
     try:
         dev.pset("STORE.PRESET_NAME", b"QA Paged", scratch)
-        chk.ok(reached(lambda: name().split(b"\x00", 1)[0], b"QA Paged", tolerate=()), "paged SET persisted")
+        chk.ok(reached(lambda: name().split(b"\x00", 1)[0], b"QA Paged", tolerate=()), "paged SET readable")
         got = name()
         dev.pset("STORE.PRESET_NAME", got, scratch)
         dev.wait_ready()
@@ -313,7 +301,7 @@ def preset_name_roundtrip(dev, profile, chk):
     chk.ok(reached(name, orig, tolerate=()), "name restored")
 
 
-@test("paged_store", mutating=True, flash=3)
+@test("paged_store", mutating=True, flash=True)
 def startup_roundtrip(dev, profile, chk):
     """STARTUP {mode, slot} round-trips, shows in DIRECTORY bytes 2-3, and is restored."""
     require_page(dev, STORE)
@@ -322,8 +310,8 @@ def startup_roundtrip(dev, profile, chk):
     flipped = bytes([1 - orig[0], orig[1]])
     try:
         dev.pset("STORE.STARTUP", flipped)
-        chk.ok(reached(get, flipped, tolerate=()), "paged SET persisted")
-        chk.eq(dev.pget("STORE.DIRECTORY", length=7)[2:4], flipped, "DIRECTORY bytes 2-3 agree")
+        chk.ok(reached(get, flipped, tolerate=()), "paged SET readable")
+        chk.eq(dev.pget("STORE.DIRECTORY", length=5)[2:4], flipped, "DIRECTORY bytes 2-3 agree")
         dev.pset("STORE.STARTUP", orig)
         chk.ok(reached(get, orig, tolerate=()), "paged SET back to the original")
         dev.pset("STORE.STARTUP", get())
@@ -331,26 +319,3 @@ def startup_roundtrip(dev, profile, chk):
     finally:
         dev.pset("STORE.STARTUP", orig)
         dev.wait_ready()
-
-
-@test("paged_store", mutating=True, flash=5)
-def output_config_mode_and_save(dev, profile, chk):
-    """OUTPUT_CONFIG_MODE round-trips {0,1}, stores 0 for other values, shows in DIRECTORY; SAVE leaves it alone."""
-    require_page(dev, STORE)
-    get = lambda: dev.pget_ready("STORE.OUTPUT_CONFIG_MODE", length=1)[0]  # noqa: E731
-    orig = get()
-    try:
-        dev.pset("STORE.OUTPUT_CONFIG_MODE", b"\x01")
-        chk.ok(reached(get, 1, tolerate=()), "mode 1")
-        chk.eq(_dir(dev)["output_config_mode"], 1, "DIRECTORY byte 5 agrees")
-        dev.pset("STORE.OUTPUT_CONFIG_MODE", b"\x05")
-        chk.ok(reached(get, 0, tolerate=()), "mode 5 stores independent")
-        dev.pset("STORE.OUTPUT_CONFIG_MODE", b"\x01")
-        chk.ok(reached(get, 1, tolerate=()), "mode 1 again")
-        dev.pset("STORE.OUTPUT_CONFIG_SAVE")
-        dev.wait_ready()
-        chk.ok(reached(get, 1, tolerate=()), "OUTPUT_CONFIG_SAVE leaves the mode alone")
-    finally:
-        dev.pset("STORE.OUTPUT_CONFIG_MODE", bytes([orig]))
-        dev.wait_ready()
-    chk.ok(reached(get, orig, tolerate=()), "mode restored")

@@ -1,59 +1,59 @@
 VC_PAGE(INPUT, 0x03, 3, "Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode")
 
 VC_CMD(0x10, SOURCE, input_source_get, input_source_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "Active input source; a SET switches source on the main loop")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, REC_INPUT_SOURCE, 0, "Active input source; a SET switches source on the main loop")
 VC_CMD(0x11, STATUS, input_status_get, VC_NONE,
-       NONE, 12, 0, 0, 0, 0, "Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100")
+       NONE, 12, 0, 0, 0, REC_NO_SET, 0, "Active source, active channels, measured S/PDIF rate in mHz, VCXO trim in ppm x100")
 VC_CMD(0x12, SOURCE_NAME, input_source_name_get_h, input_source_name_set_h,
-       SOURCE, 32, 1, 32, VC_F_DEFERRED | VC_F_FLASH | VC_F_RESTART, 0, "User name of one input source; a leading NUL clears it")
+       SOURCE, 32, 1, 32, 0, REC_INPUT_NAMES, 0, "User name of one input source; a leading NUL clears it")
 VC_CMD(0x13, SOURCES, input_sources_get, VC_NONE,
-       NONE, 4, 0, 0, 0, 0, "u16 valid mask (bit n: this board can ever offer source n; ADAT only on RP2350, Bluetooth and AirPlay only with a radio fitted), u16 selectable mask (bit n: a SET of SOURCE to n is accepted now; always inside valid). Little-endian")
+       NONE, 4, 0, 0, 0, REC_NO_SET, 0, "u16 valid mask (bit n: this board can ever offer source n; ADAT only on RP2350, Bluetooth and AirPlay only with a radio fitted), u16 selectable mask (bit n: a SET of SOURCE to n is accepted now; always inside valid). Little-endian")
 
 VC_CMD(0x20, SPDIF_RX_STATUS, input_spdif_rx_status_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "S/PDIF receiver status packet")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "S/PDIF receiver status packet")
 VC_CMD(0x21, SPDIF_RX_CH_STATUS, input_spdif_rx_ch_status_get, VC_NONE,
-       NONE, 24, 0, 0, 0, 0, "S/PDIF channel status bytes")
+       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "S/PDIF channel status bytes")
 VC_CMD(0x22, SPDIF_RX_PIN, input_spdif_rx_pin_get, input_spdif_rx_pin_set,
-       SPDIF_RX, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "GPIO of one S/PDIF input; 0xFF restores its default")
+       SPDIF_RX, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, REC_WIRING, 0, "GPIO of one S/PDIF input; 0xFF restores its default")
 VC_CMD(0x24, SPDIF_RX_CONFIG, input_spdif_rx_config_get, VC_NONE,
-       NONE, 7, 0, 0, 0, 0, "Input count limit, block switch, block count, then one GPIO per input")
+       NONE, 7, 0, 0, 0, REC_NO_SET, 0, "Input count limit, block switch, block count, then one GPIO per input")
 VC_CMD(0x25, SPDIF_RX_PIN_AVAIL, input_spdif_rx_pin_avail_get, VC_NONE,
-       SPDIF_RX, 24, 0, 0, 0, 0, "Pins one S/PDIF input could take: status, flags, generation, valid and free masks")
+       SPDIF_RX, 24, 0, 0, 0, REC_NO_SET, 0, "Pins one S/PDIF input could take: status, flags, generation, valid and free masks")
 VC_CMD(0x26, SPDIF_RX_COUNT, input_spdif_rx_count_get, input_spdif_rx_count_set,
-       NONE, 1, 1, 1, 0, 0, "S/PDIF inputs in the block, 1 to 4; inputs 1 to N hold their pins while the block is on")
+       NONE, 1, 1, 1, 0, REC_WIRING, 0, "S/PDIF inputs in the block, 1 to 4; inputs 1 to N hold their pins while the block is on")
 VC_CMD(0x27, SPDIF_RX_ENABLE, input_spdif_rx_enable_get, input_spdif_rx_enable_set,
-       NONE, 1, 1, 1, 0, 0, "S/PDIF input block switch, 0 or 1")
+       NONE, 1, 1, 1, 0, REC_WIRING, 0, "S/PDIF input block switch, 0 or 1")
 VC_CMD(0x28, SPDIF_RX_BITSTREAM_STATUS, input_spdif_rx_bitstream_status_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info")
 
 VC_CMD(0x30, I2S_RX_PIN, input_i2s_rx_pin_get, input_i2s_rx_pin_set,
-       I2S_PAIR, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "Data GPIO of one I2S RX stereo pair; 0xFF restores its default")
+       I2S_PAIR, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, REC_WIRING, 0, "Data GPIO of one I2S RX stereo pair; 0xFF restores its default")
 VC_CMD(0x31, I2S_RX_CHANNELS, input_i2s_rx_channels_get, input_i2s_rx_channels_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "I2S input channel count, 2, 4, 6 or 8")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, REC_WIRING, 0, "I2S input channel count, 2, 4, 6 or 8")
 VC_CMD(0x32, I2S_RX_RATE, input_i2s_rx_rate_get, input_i2s_rx_rate_set,
-       NONE, 4, 4, 4, VC_F_DEFERRED | VC_F_RESTART, 0, "Selected I2S and ADAT master rate in Hz: 44100, 48000 or 96000")
+       NONE, 4, 4, 4, VC_F_DEFERRED | VC_F_RESTART, REC_WIRING, 0, "Selected I2S and ADAT master rate in Hz: 44100, 48000 or 96000")
 VC_CMD(0x33, I2S_RX_PIN_AVAIL, input_i2s_rx_pin_avail_get, VC_NONE,
-       I2S_PAIR, 24, 0, 0, 0, 0, "Pins one I2S RX pair could take: status, flags, generation, valid and free masks")
+       I2S_PAIR, 24, 0, 0, 0, REC_NO_SET, 0, "Pins one I2S RX pair could take: status, flags, generation, valid and free masks")
 VC_CMD(0x34, I2S_RX_ENABLE, input_i2s_rx_enable_get, input_i2s_rx_enable_set,
-       NONE, 1, 1, 1, 0, 0, "I2S input block switch, 0 or 1; on holds the clock pair and counted data pins")
+       NONE, 1, 1, 1, 0, REC_WIRING, 0, "I2S input block switch, 0 or 1; on holds the clock pair and counted data pins")
 
 #if PICO_RP2350
 VC_CMD(0x40, ADAT_RX_ENABLE, input_adat_rx_enable_get, input_adat_rx_enable_set,
-       NONE, 1, 1, 1, 0, 0, "ADAT input enable")
+       NONE, 1, 1, 1, 0, REC_WIRING, 0, "ADAT input enable")
 VC_CMD(0x41, ADAT_RX_PIN, input_adat_rx_pin_get, input_adat_rx_pin_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "ADAT input GPIO; 0xFF clears it while the input is disabled")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, REC_WIRING, 0, "ADAT input GPIO; 0xFF clears it while the input is disabled")
 VC_CMD(0x42, ADAT_RX_CLOCK_MODE, input_adat_rx_clock_mode_get, input_adat_rx_clock_mode_set,
-       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, 0, "ADAT input clock mode, 0 master or 1 slave")
+       NONE, 1, 1, 1, VC_F_DEFERRED | VC_F_RESTART, REC_WIRING, 0, "ADAT input clock mode, 0 master or 1 slave")
 VC_CMD(0x43, ADAT_RX_STATUS, input_adat_rx_status_get, VC_NONE,
-       NONE, 20, 0, 0, 0, 0, "ADAT input status packet")
+       NONE, 20, 0, 0, 0, REC_NO_SET, 0, "ADAT input status packet")
 VC_CMD(0x44, ADAT_RX_PIN_AVAIL, input_adat_rx_pin_avail_get, VC_NONE,
-       NONE, 24, 0, 0, 0, 0, "Pins the ADAT input could take: status, flags, generation, valid and free masks")
+       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "Pins the ADAT input could take: status, flags, generation, valid and free masks")
 #endif
 
 VC_CMD(0x50, LG_SOUND_SYNC_ENABLE, input_lg_enable_get, input_lg_enable_set,
-       NONE, 1, 1, 1, 0, 0, "LG Sound Sync decoding enable")
+       NONE, 1, 1, 1, 0, REC_LG_SOUND_SYNC, 0, "LG Sound Sync decoding enable")
 VC_CMD(0x51, LG_SOUND_SYNC_STATUS, input_lg_status_get, VC_NONE,
-       NONE, 16, 0, 0, 0, 0, "LG Sound Sync status packet")
+       NONE, 16, 0, 0, 0, REC_NO_SET, 0, "LG Sound Sync status packet")
 
 VC_CMD(0x60, DECODE_CONFIG, input_decode_config_get, input_decode_config_set,
-       NONE, 4, 4, 4, 0, 0, "AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0")
+       NONE, 4, 4, 4, 0, REC_AC3, 0, "AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0")

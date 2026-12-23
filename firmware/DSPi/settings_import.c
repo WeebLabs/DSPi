@@ -7,6 +7,8 @@
  */
 #include "settings_import.h"
 #include "settings_records.h"
+#include "flash_storage.h"
+#include "lg_sound_sync.h"
 #include "wiring_record.h"
 #include "control_surfaces.h"
 #include "control_surfaces_display.h"   // cs_display_noun_label(): page labels
@@ -404,8 +406,6 @@ typedef struct {
     CsIrConfig     cs_ir;
     CsMacroConfig  cs_macros;
     CsDisplayFlash cs_display;
-    WiringRecord   wiring;
-    PresetIndex    index;
 } ImportWork;
 _Static_assert(sizeof(ImportWork) <= SETTINGS_SCRATCH_BYTES, "the import must fit the staging area");
 
@@ -436,6 +436,32 @@ bool settings_import_present(void) {
     return find_blocks(at, size, &after) != 0;
 }
 
+// Each older wiring layout is a prefix of the next.
+static void wiring_from_dir(WiringRecord *w, const void *const at[B_COUNT], const uint16_t size[B_COUNT], uint8_t v) {
+    wiring_defaults(w);
+    if (!at[B_WIRING]) {
+        if (v >= 2) w->spdif_rx_pin = ((const DirIndex *)at[B_INDEX])->spdif_rx_pin;
+        return;
+    }
+    memset(w, 0, sizeof *w);
+    memcpy(w, at[B_WIRING], size[B_WIRING]);
+    if (v < 15) w->adat_input_pin = 0xFF;
+    if (v < 26) w->input_blocks = input_blocks_from_legacy(w->input_blocks);
+    if (v < 28) w->output_pins[NUM_PIN_OUTPUTS] = 0;   // the output V28 removed
+    const DirPwm *pwm = at[B_PWM];
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
+        bool saved = pwm && pwm->version == 1;
+        w->output_pins_r[i] = saved ? pwm->pins_r[i] : (uint8_t)(w->output_pins[i] ^ 1u);
+        w->output_pwm_levels[i] = saved ? pwm->levels[i] : OUTPUT_PWM_LEVEL_DEFAULT;
+        // Data from before PWM existed can never select it.
+        if (!saved && w->output_types[i] == OUTPUT_TYPE_PWM) w->output_types[i] = OUTPUT_TYPE_SPDIF;
+    }
+}
+
+static uint8_t startup_slot(const DirIndex *ix) {
+    return ix->startup_mode == PRESET_STARTUP_SPECIFIED ? ix->default_slot : ix->last_active_slot;
+}
+
 bool settings_import(uint8_t *page, void *scratch) {
     const void *at[B_COUNT] = {0};
     uint16_t size[B_COUNT] = {0};
@@ -443,53 +469,60 @@ bool settings_import(uint8_t *page, void *scratch) {
     const uint8_t v = find_blocks(at, size, &after);
     if (!v) return false;
 
+    const DirIndex *ix = at[B_INDEX];
+    const bool preset_wiring = ix->output_config_mode == 1, preset_volume = ix->master_volume_mode == 1;
+    const DirLimiter *lim = at[B_LIMITER];
+    const DirSmall *lat = at[B_LATENCY], *ac3 = at[B_AC3];
+
+    // The device comes up as it would have: with what its startup preset held, where the old
+    // modes said so. Read before anything is built in `scratch`, which this uses.
+    PresetOldDevice dev = {.lg_sound_sync = LG_SOUND_SYNC_DEFAULT_ENABLED, .master_volume_db = MASTER_VOL_DEFAULT_DB};
+    wiring_from_dir(&dev.wiring, at, size, v);
+    limiter_config_defaults(dev.limiter);
+    ac3_config_defaults(&dev.ac3);
+    const uint8_t slot = startup_slot(ix);
+    const bool occupied = slot < PRESET_SLOTS && ((ix->slot_occupied >> slot) & 1u);
+    const bool have_slot = occupied && preset_old_device_settings(slot, &dev);
+    if (!preset_wiring) {
+        wiring_from_dir(&dev.wiring, at, size, v);
+        limiter_config_defaults(dev.limiter);
+        ac3_config_defaults(&dev.ac3);
+        if (lim && lim->version == 1) memcpy(dev.limiter, lim->out, sizeof dev.limiter);
+        if (ac3 && ac3->version == 1) memcpy(&dev.ac3, ac3->value, sizeof dev.ac3);
+    } else if (!have_slot) {
+        wiring_defaults(&dev.wiring);
+    }
+    if (!preset_volume && at[B_VOLUME]) memcpy(&dev.master_volume_db, at[B_VOLUME], sizeof(float));
+    else if (!preset_volume) dev.master_volume_db = MASTER_VOL_DEFAULT_DB;
+
+    const PresetIndex index = {.last_active_slot = ix->last_active_slot,
+                               .previous_slot = at[B_PREVIOUS] ? *(const uint8_t *)at[B_PREVIOUS] : 0,
+                               .slot_occupied = ix->slot_occupied};
+    const StartupConfig startup = {.preset_mode = ix->startup_mode, .preset_slot = ix->default_slot,
+                                   .volume_mode = preset_volume ? STARTUP_VOLUME_LAST : STARTUP_VOLUME_FIXED,
+                                   .volume_db = dev.master_volume_db};
+
     ImportWork *w = scratch;
     memset(w, 0, sizeof *w);
     LogRecord list[REC_COUNT];
     unsigned n = 0;
 #define ADD(tag, ptr)  settings_record(&list[n++], (tag), (ptr))
 
-    const DirIndex *ix = at[B_INDEX];
-    w->index = (PresetIndex){
-        .startup_mode = ix->startup_mode, .default_slot = ix->default_slot,
-        .last_active_slot = ix->last_active_slot,
-        .previous_slot = at[B_PREVIOUS] ? *(const uint8_t *)at[B_PREVIOUS] : 0,
-        .slot_occupied = ix->slot_occupied, .output_config_mode = ix->output_config_mode,
-        .master_volume_mode = ix->master_volume_mode,
-    };
-    ADD(REC_PRESET_INDEX, &w->index);
+    ADD(REC_PRESET_INDEX, &index);
+    ADD(REC_STARTUP, &startup);
     ADD(REC_PRESET_NAMES, at[B_NAMES]);
-    if (at[B_VOLUME]) ADD(REC_MASTER_VOLUME, at[B_VOLUME]);
+    ADD(REC_WIRING, &dev.wiring);
+    ADD(REC_LIMITER, dev.limiter);
+    ADD(REC_AC3, &dev.ac3);
+    ADD(REC_LG_SOUND_SYNC, &dev.lg_sound_sync);
+    ADD(REC_MASTER_VOLUME, &dev.master_volume_db);
+    ADD(REC_USER_VOLUME, &dev.user_volume);
+    ADD(REC_INPUT_SOURCE, &dev.input_source);
     if (at[B_DAC]) ADD(REC_DAC_MUTE, at[B_DAC]);
     if (at[B_UART]) ADD(REC_UART, at[B_UART]);
     if (at[B_I2C]) ADD(REC_I2C, at[B_I2C]);
 
-    // Wiring: each older layout is a prefix of the next.
-    wiring_defaults(&w->wiring);
-    if (at[B_WIRING]) {
-        memset(&w->wiring, 0, sizeof w->wiring);
-        memcpy(&w->wiring, at[B_WIRING], size[B_WIRING]);
-        if (v < 15) w->wiring.adat_input_pin = 0xFF;
-        if (v < 26) w->wiring.input_blocks = input_blocks_from_legacy(w->wiring.input_blocks);
-        if (v < 28) w->wiring.output_pins[NUM_PIN_OUTPUTS] = 0;   // the output V28 removed
-        const DirPwm *pwm = at[B_PWM];
-        for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
-            bool saved = pwm && pwm->version == 1;
-            w->wiring.output_pins_r[i] = saved ? pwm->pins_r[i] : (uint8_t)(w->wiring.output_pins[i] ^ 1u);
-            w->wiring.output_pwm_levels[i] = saved ? pwm->levels[i] : OUTPUT_PWM_LEVEL_DEFAULT;
-            // Data from before PWM existed can never select it.
-            if (!saved && w->wiring.output_types[i] == OUTPUT_TYPE_PWM) w->wiring.output_types[i] = OUTPUT_TYPE_SPDIF;
-        }
-    } else if (v >= 2) {
-        w->wiring.spdif_rx_pin = ix->spdif_rx_pin;
-    }
-    ADD(REC_WIRING, &w->wiring);
-
-    const DirLimiter *lim = at[B_LIMITER];
-    if (lim && lim->version == 1) ADD(REC_LIMITER, lim->out);
-    const DirSmall *lat = at[B_LATENCY], *ac3 = at[B_AC3];
     if (lat && lat->version == 1) ADD(REC_OUTPUT_LATENCY, lat->value);
-    if (ac3 && ac3->version == 1) ADD(REC_AC3, ac3->value);
     if (at[B_LED]) ADD(REC_STATUS_LED, at[B_LED]);
     if (at[B_INPUT_NAMES]) ADD(REC_INPUT_NAMES, at[B_INPUT_NAMES]);
     if (at[B_BOARD_NAME]) ADD(REC_BOARD_NAME, at[B_BOARD_NAME]);
@@ -516,6 +549,16 @@ bool settings_import(uint8_t *page, void *scratch) {
         if (v >= 18) { cs_macros_from_v1(&w->cs_macros, at[B_CS_MACROS], groups); ADD(REC_CS_MACROS, &w->cs_macros); }
         if (v >= 19) { cs_display_from_v1(&w->cs_display, at[B_CS_DISPLAY], groups); ADD(REC_CS_DISPLAY, &w->cs_display); }
     }
+    // Outputs that come back as they were kept their state in the binding.
+    AuxStates aux = {0};
+    const CsFlashConfig *cs = v >= 30 ? at[B_CS_CONFIG] : &w->cs_config;
+    for (int b = 0; b < CS_MAX_BINDINGS; b++) {
+        if (!(cs->bindings[b].extras & CS_AUX_X_BOOT_SAVED)) continue;
+        if (cs->bindings[b].type != CS_TYPE_AUX_OUT && cs->bindings[b].type != CS_TYPE_AUX_PWM) continue;
+        if (cs->bindings[b].extras & CS_AUX_X_BOOT_ON) aux.on |= (uint16_t)(1u << b);
+        aux.level[b] = (uint16_t)cs->bindings[b].value;
+    }
+    ADD(REC_AUX_STATES, &aux);
     // The automations follow the directory with a checksum of their own.
     if (v == 31) {
         uint32_t crc;

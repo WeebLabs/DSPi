@@ -187,32 +187,18 @@ static VcResult route_master_vol_set(VcCtx *c) {
     return VC_OK;
 }
 
-static VcResult route_master_mode_get(VcCtx *c) {
-    vc_out_u8(c, 0, device_settings.index.master_volume_mode);
+static VcResult route_startup_volume_get(VcCtx *c) {
+    vc_out_u8(c, 0, device_settings.startup.volume_mode);
+    vc_out_f32(c, 1, device_settings.startup.volume_db);
     return VC_OK;
 }
 
-// The flash write runs on the main loop.
-static VcResult route_master_mode_set(VcCtx *c) {
-    uint8_t m = vc_in_u8(c, 0);
-    if (m > MASTER_VOLUME_MODE_WITH_PRESET) m = MASTER_VOLUME_MODE_INDEPENDENT;
-    flash_set_master_volume_mode_val = m;
-    __dmb();
-    flash_set_master_volume_mode_pending = true;
-    return VC_OK;
-}
-
-static VcResult route_master_save_set(VcCtx *c) {
-    (void)c;
-    flash_save_master_volume_pending = true;
-    __dmb();
-    return VC_OK;
-}
-
-static VcResult route_master_saved_get(VcCtx *c) {
-    float db;
-    settings_get(REC_MASTER_VOLUME, &db);
-    vc_out_f32(c, 0, db);
+static VcResult route_startup_volume_set(VcCtx *c) {
+    uint8_t mode = vc_in_u8(c, 0);
+    float db = vc_in_f32(c, 1);
+    if (mode > STARTUP_VOLUME_FIXED || !(db >= MASTER_VOL_MUTE_DB && db <= MASTER_VOL_MAX_DB)) return VC_ERR_VALUE;
+    device_settings.startup.volume_mode = mode;
+    device_settings.startup.volume_db = db;
     return VC_OK;
 }
 

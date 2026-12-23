@@ -1,6 +1,6 @@
 # Per-Channel Preamp Specification
 
-*Last updated: 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7, legacy all-channel commands retired)*
+*Last updated: 2026-12-23 (`STORE.RESET_SOUND`). Previously 2026-11-16 (vendor commands on the paged protocol of firmware 1.1.7, legacy all-channel commands retired)*
 
 ## 1. Overview
 
@@ -259,7 +259,7 @@ When `STORE.PRESET_LOAD` is issued:
 
 ### Factory defaults
 
-Applied when loading an empty slot, on factory reset (`STORE.FACTORY_RESET`), or when loading a pre-V12 slot with no legacy preamp value:
+Applied when loading an empty slot, on a sound reset (`STORE.RESET_SOUND`), or when loading a pre-V12 slot with no legacy preamp value:
 
 | Parameter | Default value |
 |-----------|---------------|

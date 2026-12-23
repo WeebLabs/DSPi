@@ -166,4 +166,8 @@ extern uint16_t buffer_stats_sequence;
 extern uint8_t spdif_consumer_min_fill_pct[];
 extern uint8_t spdif_consumer_max_fill_pct[];
 
+// True when a block since the last call left an enabled output above -70 dBFS, after volume and
+// mute. Every block counts, which polling the meters would not give.
+bool pipeline_take_output_audible(void);
+
 #endif // AUDIO_PIPELINE_H

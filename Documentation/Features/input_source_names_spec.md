@@ -1,19 +1,19 @@
 # Input Source Names
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (names go live at once and save themselves). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 *Status: implemented, HW-untested*
 *Platforms: RP2040 + RP2350*
 
 Users can give each input source (USB, S/PDIF 1-4, I2S, ADAT) a name of their own, such as "Turntable" or "TV". The device stores one name per source. Every host reads the same names, and the front panel display shows them.
 
-This feature names input *sources*. It is separate from channel names (`ROUTE.CHANNEL_NAME`), which label individual input and output channels and travel with presets. The board's own name (`device_name_spec.md`) shares this feature's staging table and main-loop write.
+This feature names input *sources*. It is separate from channel names (`ROUTE.CHANNEL_NAME`), which label individual input and output channels and travel with presets. The board's own name (`device_name_spec.md`) follows the same rules.
 
 ---
 
 ## 1. Model
 
 - **One name per source ID.** The table is indexed by the `InputSource` enum (`audio_input.h`). It has 8 entries so a future source fits without a layout change. IDs 0..`INPUT_SOURCE_MAX` are valid today.
-- **Device-global.** A source name describes what is plugged into a jack, so it does not change when a preset loads. Names live in the preset directory beside the other board-level settings. Preset save, preset load and factory reset all leave them alone, the same as Control Surfaces names.
+- **Device-global.** A source name describes what is plugged into a jack, so it does not change when a preset loads. Names live beside the other device settings. Preset save, preset load and the sound reset all leave them alone, the same as Control Surfaces names.
 - **Empty means default.** An all-zero entry means the user has not named that source. The firmware never invents a default string for the host. Each host supplies its own built-in label (the Console shows "S/PDIF 1" when optional inputs are enabled, for example). The front panel display falls back to its built-in label table.
 - **Length.** A name is up to 31 bytes plus a NUL terminator, in a 32-byte field (`INPUT_SOURCE_NAME_LEN`, equal to `PRESET_NAME_LEN`). The firmware treats the bytes as opaque. Hosts should send printable ASCII, because the front panel font only covers characters 32-126 and renders anything else as a space.
 - **Any structurally valid source can be named.** That includes ADAT on RP2040 and disabled optional S/PDIF inputs. This matches `input_source_valid()`, so a name set before an input is enabled is still there afterwards.
@@ -28,7 +28,7 @@ In firmware 1.1.6 the feature used opcodes 0x54 and 0x55, which had previously c
 
 - An invalid source ID STALLs either direction with `VC_ERR_ADDRESS`. A `wValue` with a non-zero high byte counts as invalid. In 1.1.6 the SET was a silent no-op.
 - An empty or over-long SET payload STALLs with `VC_ERR_LENGTH`. The reason for any STALL is readable from `SYS.LAST_RESULT` (see `../commands.md`).
-- A SET is applied on the main loop (section 4). A GET issued after the SET returns the new name straight away, even if the flash write has not happened yet.
+- A SET takes effect at once (section 4). A GET issued after the SET returns the new name straight away, even if it is not saved yet.
 - The command works over every control transport (USB, UART, I2C) through the paged dispatcher (`vc_dispatch()`). A 32-byte GET fits all of them.
 
 ### Detecting support
@@ -37,27 +37,11 @@ Every firmware that speaks the paged protocol (1.1.7 and later) has `INPUT.SOURC
 
 ## 3. Persistence
 
-Names live in a new block at the end of the preset directory, which moves to directory version 24.
-
-```c
-char input_source_names[INPUT_SOURCE_NAME_SLOTS][INPUT_SOURCE_NAME_LEN];  // 8 x 32 = 256 bytes
-```
-
-- **Migration.** V23 migrates by copying its whole data block. The new block stays zero, which reads as "every source unnamed". Older versions already migrate through a zeroed cache and pick up the same result.
-- **Sanitize on load.** The current-version load forces a NUL into the last byte of each entry, so a corrupt sector can never hand an unterminated string to a GET or the display.
-- **Sector budget.** The directory grows from 3151 to 3407 bytes, inside the single 4096-byte sector.
-- **Downgrade.** Older firmware has no V24 migration and treats a V24 directory as missing. Flashing a pre-V24 build after this one therefore resets every directory-stored setting (startup preset, Control Surfaces, control interfaces, independent IO config and the rest), not only the names. The V23 bump had the same property.
-- **Branch collision.** The `overclock` and `ac3-dts-decode` branches each also claim directory version 23 for their own blocks. Whichever of them merges next has to renumber its version and stack its block after V25 (the board name, `device_name_spec.md`).
+The eight names are one settings record of 256 bytes, one 32-byte entry per source. A load forces a NUL into the last byte of each entry, so a corrupt record can never hand an unterminated string to a GET or the display. Older firmware kept them in the preset directory (V24), and the first boot of newer firmware converts them.
 
 ## 4. Apply timing
 
-The SET handler runs in USB IRQ context, which cannot write flash. It copies the name into a per-source pending buffer, records the dispatch source (USB, UART or I2C), and sets that source's bit in a pending mask. Each source has its own buffer, so renaming several sources in quick succession loses nothing.
-
-The main loop takes a snapshot of every pending entry with interrupts disabled, clears the mask, and writes all of them in a single directory flush. That flush runs inside the usual `prepare_flash_write_operation()` / `complete_flash_write_operation_full()` bracket, like every other directory write. The full completion restarts all outputs together, so inter-slot alignment is preserved. A rename does cost the same brief output restart as a preset rename.
-
-A SET that matches the stored name exactly is still written. Hosts are expected to send a SET only when the user commits a change.
-
-If the directory write fails, the new name stays in the RAM cache and is still announced, so GETs and the display show it until the next reboot. Preset renames behave the same way.
+A SET takes effect at once and saves itself (see "Saving device settings" in `../commands.md`). All waiting changes are saved together, so several renames in a row cost one interruption.
 
 ## 5. Notification
 
@@ -67,7 +51,7 @@ After the flush, the firmware pushes one `NOTIFY_EVT_INPUT_SOURCE_NAME` (0x0F) p
 [ver=2, evt=0x0F, flags=0, seq, source_id, param_src, 0, 0, name[32]]   // 40 bytes
 ```
 
-`param_src` is the `ParamSource` of the SET that staged the name. A host can ignore events it caused itself. The name is the stored value, all zeros when cleared, so a host can update without a follow-up GET.
+`param_src` is the `ParamSource` of the SET. A host can ignore events it caused itself. The name is the stored value, all zeros when cleared, so a host can update without a follow-up GET.
 
 ## 6. Retirement of the legacy gain and mute
 

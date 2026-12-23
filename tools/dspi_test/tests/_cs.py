@@ -1,12 +1,13 @@
 """
 Control Surfaces support for paged_cs, paged_cs_nouns and control_surfaces: limits, CS.STATUS, record
-snapshots and the preview restore. Defines no tests.
+snapshots and their restore. Defines no tests.
 """
 
 import struct
 import time
 
 from ..device import Stall
+from ..helpers import store_pending
 
 CS = 0x0A
 PENDING = 0x16           # CS.STATUS last_status while a deferred request waits for the main loop
@@ -77,7 +78,7 @@ def _name_payload(raw32):
 
 
 def put_record(dev, name, payload, addr, tag):
-    """Preview SET; None once CS.STATUS reports it applied, else what went wrong."""
+    """SET one record; None once CS.STATUS reports it applied, else what went wrong."""
     try:
         dev.pset(name, payload, addr=addr)
     except Stall as e:
@@ -98,9 +99,9 @@ def _snapshot_diff(snap, after):
     return out
 
 
-def restore_preview(dev, lim, snap):
-    """Rewrite every CS record that differs from `snap`, then CS.SAVE so the preview is clean.
-    Raises AssertionError naming what is left (SAVE is then never sent); returns the final CS.STATUS."""
+def restore_records(dev, lim, snap):
+    """Rewrite every CS record that differs from `snap`, then store them. Returns the final CS.STATUS.
+    Raises AssertionError naming what still differs or did not save."""
     errors = []
 
     def fix(name, cur, want, addr, tag, payload=None):
@@ -126,14 +127,10 @@ def restore_preview(dev, lim, snap):
     fix("CS.DISPLAY_CONFIG", dev.pget("CS.DISPLAY_CONFIG"), snap["display"], 0, 0x50)
     left = _snapshot_diff(snap, cs_snapshot(dev, lim))
     if left:
-        raise AssertionError(f"CS preview left dirty, CS.SAVE not sent: {left} differ from the pre-test snapshot"
+        raise AssertionError(f"CS records {left} differ from the pre-test snapshot"
                              + (f"; restore errors: {errors}" if errors else ""))
-    st = cs_status(dev)
-    if st["dirty"]:
-        dev.pset("CS.SAVE")
-        time.sleep(0.3)
-        dev.wait_ready()
-        st = cs_settle(dev, timeout_s=5.0)
-        if st is None or st["dirty"]:
-            raise AssertionError(f"CS.SAVE of the restored records left the preview dirty: {st and st['raw'].hex()}")
+    stored = store_pending(dev)
+    st = cs_settle(dev, timeout_s=5.0)
+    if not stored or st is None or st["dirty"]:
+        raise AssertionError(f"the restored CS records did not save: {st and st['raw'].hex()}")
     return st

@@ -188,6 +188,15 @@ static inline uint32_t preset_mute_transition_samples(uint32_t sample_rate_hz) {
     return (uint32_t)samples;
 }
 
+#define AUDIBLE_PEAK  10u          // of 32767: -70 dBFS
+static volatile bool output_audible;
+
+bool pipeline_take_output_audible(void) {
+    bool heard = output_audible;
+    output_audible = false;
+    return heard;
+}
+
 void pipeline_request_soft_mute(uint32_t samples) {
     if (samples == 0) samples = 1;
     preset_mute_request_counter = samples;   // refresh, never accumulate
@@ -1232,6 +1241,10 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 
     // (Per-input peaks/clip are written in PASS 2, above.)
 #endif
+
+    for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++)
+        if (global_status.peaks[CH_OUT_1 + out] > AUDIBLE_PEAK && matrix_mixer.outputs[out].enabled)
+            output_audible = true;
 
 #ifdef DSPI_LOOPBACK
     // Loopback capture tap (debug build): slot 0's finalized 24-bit rows, or

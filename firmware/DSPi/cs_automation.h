@@ -24,7 +24,12 @@ void cs_auto_get_status(CsAutoStatusPacket *out);
 #define CS_AUTO_ARM_RESET  2   // arm and clear every breaker trip
 void cs_auto_set_arm(uint8_t mode);
 bool cs_auto_armed(void);
-const CsAutoConfig *cs_auto_config(void);
+// The arm switch has a configured position (save_policy.h): a control or automation moves only the
+// live one. to_store() is the live config with the configured switch.
+void cs_auto_to_store(CsAutoConfig *out);
+bool cs_auto_arm_temporary(void);
+void cs_auto_arm_keep(void);
+void cs_auto_arm_undo(void);
 
 // ---- hooks for control_surfaces.c ----
 

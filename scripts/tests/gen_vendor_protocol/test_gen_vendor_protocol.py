@@ -25,9 +25,10 @@ HDR = 'VC_PAGE(TEST, 0x0A, 1, "Test page")\n'
 
 
 def cmd(num="0x10", name="FOO", get="foo_get", set_="foo_set", addr="NONE", glen="1",
-        smin="1", smax="1", flags="0", arg="0", doc='"A doc"'):
-    return "VC_CMD(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)\n" % (
-        num, name, get, set_, addr, glen, smin, smax, flags, arg, doc)
+        smin="1", smax="1", flags="0", saves=None, arg="0", doc='"A doc"'):
+    saves = saves or ("REC_NO_SET" if set_ == "VC_NONE" else "REC_SOUND")
+    return "VC_CMD(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)\n" % (
+        num, name, get, set_, addr, glen, smin, smax, flags, saves, arg, doc)
 
 
 def run_cli(args):
@@ -197,7 +198,10 @@ class BadInput(unittest.TestCase):
             (HDR + cmd(doc='""'), "is empty", 2),
             (HDR + cmd(arg="256"), "ARG 256", 2),
             (HDR + cmd(num="010"), "invalid number", 2),
-            (HDR + 'VC_CMD(0x10, FOO, a, b, NONE, 1, 1, 1, 0, "doc")\n', "takes 11", 2),
+            (HDR + 'VC_CMD(0x10, FOO, a, b, NONE, 1, 1, 1, 0, 0, "doc")\n', "takes 12", 2),
+            (HDR + cmd(saves="0"), "must be a REC_* name", 2),
+            (HDR + cmd(saves="REC_NO_SET"), "exactly when there is no SET", 2),
+            (HDR + cmd(set_="VC_NONE", smin="0", smax="0", saves="REC_SOUND"), "exactly when there is no SET", 2),
             (HDR + 'VC_RESERVED(0x10, "x")\n', "unknown macro VC_RESERVED", 2),
             (HDR + 'VC_THING(1)\n', "unknown macro VC_THING", 2),
             (HDR + cmd().rstrip("\n") + ";\n", "unexpected character ';'", 2),

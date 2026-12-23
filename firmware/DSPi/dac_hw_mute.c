@@ -43,6 +43,7 @@
 #include "dac_hw_mute.h"
 
 #include "config.h"            /* PIN_CONFIG_* status codes, NUM_SPDIF_INSTANCES */
+#include "save_policy.h"
 #include "settings_records.h"
 #include "notify.h"            /* notify_param_write */
 #include "bulk_params.h"       /* WireBulkParams offsets */
@@ -53,6 +54,9 @@
 
 #include <stddef.h>
 #include <string.h>
+
+bool dac_hw_mute_set_pending;
+DacHwMuteConfig dac_hw_mute_set_val;
 
 
 /* ----------------------------------------------------------------- */
@@ -269,13 +273,7 @@ uint8_t dac_hw_mute_validate(const DacHwMuteConfig *cfg) {
 void dac_hw_mute_commit(const DacHwMuteConfig *cfg) {
     dac_hw_mute_init(cfg);
     device_settings.dac_mute = *cfg;
-    (void)settings_save(REC_BIT(REC_DAC_MUTE));
-    notify_param_write(offsetof(WireBulkParams, dac_hw_mute),
-                       sizeof(DacHwMuteConfig), cfg);
-}
-
-void dac_hw_mute_apply_live(const DacHwMuteConfig *cfg) {
-    dac_hw_mute_init(cfg);
+    save_policy_changed(REC_DAC_MUTE);
     notify_param_write(offsetof(WireBulkParams, dac_hw_mute),
                        sizeof(DacHwMuteConfig), cfg);
 }

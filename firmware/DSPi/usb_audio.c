@@ -46,6 +46,8 @@
 #include "crossfeed.h"
 #include "leveller.h"
 #include "bulk_params.h"
+#include "save_policy.h"
+#include "settings_records.h"
 #include "notify.h"
 #include "usb_audio_ring.h"
 #include "input_capture_arena.h"
@@ -106,7 +108,7 @@ volatile uint8_t output_pin_change_mask = 0;                    // Bit N = slot 
 volatile bool stream_restart_resync_pending = false;
 
 // Preset operations — deferred to main loop so that:
-//  1. Flash writes (preset_save/delete, settings_save) don't run in USB IRQ context,
+//  1. Flash writes (preset_save/delete) don't run in USB IRQ context,
 //     avoiding a ~45ms interrupt blackout inside an ISR.
 //  2. preset_load can be bracketed with prepare_pipeline_reset() /
 //     complete_pipeline_reset() to drain stale consumer buffers and resync
@@ -116,10 +118,11 @@ volatile bool stream_restart_resync_pending = false;
 //     from bleeding through when delay length changes.
 volatile bool preset_load_pending = false;
 volatile uint8_t pending_preset_load_slot = 0;
+uint8_t pending_preset_load_by = 0;        // ParamSource of the request
 volatile bool preset_save_pending = false;
 volatile uint8_t pending_preset_save_slot = 0;
 volatile uint16_t preset_delete_mask = 0;  // Bitmask of slots pending delete
-volatile bool factory_reset_pending = false;
+volatile bool sound_reset_pending = false;
 
 // SPSC ring buffer: xfer_cb pushes raw packets, the main loop consumes and runs
 // the DSP pipeline.  Slots are arena storage, valid only while USB owns the arena.
@@ -131,54 +134,13 @@ static usb_audio_ring_t audio_ring = { .slots = input_capture_arena.usb_slots };
 static volatile uint32_t audio_ring_last_push_us = 0;
 volatile uint32_t usb_audio_worst_packet_gap_us = 0;
 
-// Deferred fire-and-forget flash SET commands.
-// Separate pending flags per command type prevent cross-command clobbering.
-// Same-command back-to-back is last-writer-wins (correct for idempotent settings).
-// Known limitation: SET_NAME for different slots in rapid succession can lose
-// one update.  In practice, host apps serialize preset edits.
-volatile bool flash_set_name_pending = false;
-uint8_t flash_set_name_slot = 0;
-char    flash_set_name_buf[PRESET_NAME_LEN];
-
-volatile bool flash_set_startup_pending = false;
-uint8_t flash_set_startup_mode = 0;
-uint8_t flash_set_startup_slot = 0;
-
-// Deferred output_config_mode update + explicit IO-config save
-// (flash writes must happen on the main loop, not in the USB ISR).
-volatile bool flash_set_output_config_mode_pending = false;
-uint8_t flash_set_output_config_mode_val = 0;
-volatile bool flash_save_output_config_pending = false;
-
-// Deferred output latency change: flash write plus a synchronized restart of
-// every output at the new ring fill target (main loop).
-volatile bool flash_set_output_latency_pending = false;
-uint8_t flash_set_output_latency_id = OUTPUT_LATENCY_DEFAULT;
-
-// Deferred master_volume_mode update (flash write must happen on main loop)
-volatile bool flash_set_master_volume_mode_pending = false;
-uint8_t flash_set_master_volume_mode_val = 0;
-
-// Deferred DAC hardware-mute config update.  USB ISR copies the 16-byte
-// payload into flash_set_dac_hw_mute_val and sets the pending flag; main
-// loop drains, validates, persists to flash, and applies the
-// pin claims.  The blocking flash write (~45 ms) must run from main-loop
-// context to avoid stalling USB.
-#include "dac_hw_mute.h"  // DacHwMuteConfig
-volatile bool flash_set_dac_hw_mute_pending = false;
-DacHwMuteConfig flash_set_dac_hw_mute_val = {0};
-
 // Deferred DAC hardware-mute test pulse.  The test asserts mute for ~1 s
 // then releases, used to verify the pin number and polarity at install
 // time.  Synchronous (1 s busy-wait) so it must defer to main loop.
 volatile bool dac_hw_mute_test_pending = false;
 
-// Deferred ROUTE.MASTER_VOLUME_SAVE: captures current live master_volume_db
-// into the device's own record.  Value is read at dispatch time.
-volatile bool flash_save_master_volume_pending = false;
-
-// Deferred UART / I2C control-interface config (USB-only commands).  Main
-// loop validates, applies live (GPIO/IRQ work), and persists; the status bytes back XPORT.STATUS.
+// Queued UART / I2C control-interface config (USB-only commands). The main loop validates and
+// applies it; the status bytes back XPORT.STATUS.
 volatile bool ctrl_set_uart_pending = false;
 UartCtrlConfig ctrl_set_uart_val;
 volatile uint8_t ctrl_uart_last_status = PIN_CONFIG_SUCCESS;
@@ -379,6 +341,7 @@ void update_master_volume(float db) {
     notify_param_write(offsetof(WireBulkParams, master_volume.master_volume_db),
                        sizeof(float),
                        &db);
+    save_policy_applied(REC_MASTER_VOLUME);
 }
 
 // v1 legacy emit path.  Pushes an 8-byte MASTER_VOLUME entry into the
@@ -442,6 +405,7 @@ void update_user_volume(float db) {
     float notify_db = (float)v / 256.0f;
     notify_param_write(offsetof(WireBulkParams, user_volume.user_volume_db),
                        sizeof(float), &notify_db);
+    save_policy_applied(REC_USER_VOLUME);
 }
 
 // Called once per main-loop iteration from main.c.  Also handles the initial
@@ -1446,6 +1410,7 @@ static bool uac1_driver_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_cont
                     if (notify_db > 0.0f) notify_db = 0.0f;
                     notify_param_write(offsetof(WireBulkParams, user_volume.user_volume_db),
                                        sizeof(float), &notify_db);
+                    save_policy_applied(REC_USER_VOLUME);
                 }
                 notify_set_source(PARAM_SRC_UNKNOWN);
             }

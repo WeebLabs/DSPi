@@ -3,14 +3,14 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (edits save themselves; the save and revert commands are gone, sections 3 and 3.5). Previously 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
 potentiometers, quadrature rotary encoders, indicator LEDs, PWM-dimmed
 LEDs, and an IR remote receiver on spare GPIOs, configured over the vendor
 commands of the `CS` page (0x0A): bindings, capabilities and status,
-per-slot names, IR remote commands and learn, and save / revert (section 3).
+per-slot names, IR remote commands and learn (section 3).
 Controls that act on several channels, and the macro commands, are specified in
 the companion document `control_surfaces_macros_spec.md`. This document is
 written for a host-app developer (e.g. DSPi Console) or an LLM adding Control
@@ -29,9 +29,9 @@ Caps v3 adds two things on top of v2 (section 11.6):
   the same noun/action machinery as a physical button. Codes are learned
   from any remote by pressing its button at the device. Sections 2.7, 3.6,
   6.8, 7.5.
-- **The Apply / Save / Revert preview model**: binding and IR command SETs
-  now apply live only; `CS.SAVE` persists the whole live config in one
-  flash write and `CS.REVERT` reloads the stored one. Section 3.5.
+- **Edits that save themselves** (since 1.1.7-beta4): binding, name and IR
+  command SETs take effect live and are stored a little later. A host that
+  wants to try edits first uses `STORE.SAVE_HOLD`. Section 3.5.
 
 Caps v4 adds 14 nouns and one unit on top of v3, with no structure or
 stored-config changes (section 11.5): the stereo upmixer (35-40, RP2350
@@ -238,27 +238,25 @@ than overwriting a pending write.
 
 ### 1.3 Why the config is device-global (not per-preset)
 
-The binding table is persisted **device-global** in the preset directory (V9),
-not inside any preset. Wiring is a **board-level** fact: which physical control
+The binding table is a **device setting** in the settings log, not part of any
+preset. Wiring is a **board-level** fact: which physical control
 sits on which GPIO does not change when the listener switches EQ profiles.
 Consequently the config:
 
 - **Survives preset changes.** Loading preset 3 does not rewire the knobs.
-- **Survives factory reset** (the audio state resets; the wiring does not),
+- **Survives a sound reset** (the audio state resets; the wiring does not),
   exactly like `dac_hw_mute` and the UART/I2C control-interface config.
 - Is **not** part of `WireBulkParams`; the bulk wire-format version is unchanged
   by this feature.
 
-An all-zero blob (every slot `CS_TYPE_NONE`) is the idle state; a fresh or
-factory-reset device needs no special seeding.
+An all-zero blob (every slot `CS_TYPE_NONE`) is the idle state; a new
+device needs no special seeding.
 
-The per-slot **names** (section 3.4) follow the same reasoning and live in the
-same directory (V10), as slot metadata alongside the binding table rather than
-inside it: a name describes the physical control ("Sub Level"), so it survives
+The per-slot **names** (section 3.4) follow the same reasoning and live in
+a record of their own, beside the binding table rather than inside it: a name describes the physical control ("Sub Level"), so it survives
 binding edits and slot clears, and may be set before a binding exists.
 
-The **IR command table** (section 2.8) lives in the same directory (V11),
-beside the binding table. It is board-level for the same reason: which remote
+The **IR command table** (section 2.8) is a record of its own beside the binding table. It is board-level for the same reason: which remote
 buttons the device answers to does not change with the listening profile.
 
 ### 1.4 Why IR is one component slot with sub-slots
@@ -443,10 +441,10 @@ Returned by `CS.STATUS`.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `last_status` | result of the most recent deferred CS SET of any kind: binding, name, IR command, save, revert (`PIN_CONFIG_*` / `CS_STATUS_*`) |
-| 1 | 1 | `last_slot` | slot the last SET targeted; `0x80 \| n` = IR sub-slot n, `0xFF` = save/revert |
+| 0 | 1 | `last_status` | result of the most recent deferred CS SET of any kind: binding, name, IR command and the rest (`PIN_CONFIG_*` / `CS_STATUS_*`) |
+| 1 | 1 | `last_slot` | slot the last SET targeted; `0x80 \| n` = IR sub-slot n, `0xFF` = a refused IR learn |
 | 2 | 1 | `max_bindings` | `CS_MAX_BINDINGS` (16) |
-| 3 | 1 | `dirty` | 1 = the live config differs from flash (an unsaved preview; section 3.5) |
+| 3 | 1 | `dirty` | 1 = a change waits to be saved (section 3.5) |
 | 4 | 2 | `active_mask` (uint16) | bit N = binding N is live |
 | 6 | 16 | `slot_status[16]` | per-slot apply status; `PIN_CONFIG_SUCCESS` (0) when live, else the failure code |
 | 22 | 2 | `ir_active_mask` (uint16) | bit N = IR command N is live (valid, learned, and the IR component is up) |
@@ -505,8 +503,8 @@ v2 layout since directory V17), beside
 | 1 | 3 | `reserved[3]` | 0 |
 | 4 | 256 | `cmds[16]` | sixteen 16-byte `IrCommand` records |
 
-All-zero = every sub-slot empty = feature idle; a fresh directory needs no
-seeding. Like the binding table it survives preset changes and factory reset
+All-zero = every sub-slot empty = feature idle; a new device needs no
+seeding. Like the binding table it survives preset changes and a sound reset
 and is not part of `WireBulkParams`.
 
 ---
@@ -514,13 +512,12 @@ and is not part of `WireBulkParams`.
 ## 3. Command reference (`CS` page 0x0A)
 
 The macro commands follow the same conventions
-but are documented in `control_surfaces_macros_spec.md`; `CS.SAVE`
-and `CS.REVERT` below cover their config too. The caps v18 auxiliary
+but are documented in `control_surfaces_macros_spec.md`. The caps v18 auxiliary
 output runtime commands (`CS.AUX_STATE`, `CS.AUX_LEVEL`, `CS.AUX_ALL`) are
 specified in `control_surfaces_aux_spec.md`. An auxiliary output's
-configuration is an ordinary binding, so `CS.BINDING`, `CS.SLOT_NAME`,
-`CS.SAVE` and `CS.REVERT` cover it with no special case. Its live on/off flag
-and level are runtime values, never dirty, and are carried across a revert.
+configuration is an ordinary binding, so `CS.BINDING` and `CS.SLOT_NAME`
+cover it with no special case. Its live on/off flag and level are runtime
+values, never dirty, and are carried across a discarded save hold.
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
 |---|---|---|---|---|---|---|
@@ -533,16 +530,13 @@ and level are runtime values, never dirty, and are carried across a revert.
 | `CS.IR_LEARN_STATUS` | 0x0A | 0x31 | GET | none (0) | GET 8 | Learn result (3.6.1) |
 | `CS.IR_LEARN_ARM` | 0x0A | 0x32 | SET (zero-length) | none (0) | SET 0 | Arm learn (3.6.1) |
 | `CS.IR_LEARN_CANCEL` | 0x0A | 0x33 | SET (zero-length) | none (0) | SET 0 | Cancel learn |
-| `CS.SAVE` | 0x0A | 0x18 | SET (zero-length) | none (0) | SET 0 | Deferred (poll `CS.STATUS`) |
-| `CS.REVERT` | 0x0A | 0x19 | SET (zero-length) | none (0) | SET 0 | Deferred (poll `CS.STATUS`) |
 
 ### 3.1 Transport note (UART / I2C)
 
 Every one of these commands works identically over USB, UART, and I2C (the
 transport-neutral paged dispatcher, `vc_dispatch()`). The request direction
-selects GET or SET for a command that has both. The four actions
-(`CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`, `CS.SAVE`, `CS.REVERT`) are
-zero-length SETs. A request the dispatcher or handler refuses STALLs on USB,
+selects GET or SET for a command that has both. The two actions
+(`CS.IR_LEARN_ARM`, `CS.IR_LEARN_CANCEL`) are zero-length SETs. A request the dispatcher or handler refuses STALLs on USB,
 and UART and I2C return the `VC_*` result in the response status byte. Every
 transport can read the reason from `SYS.LAST_RESULT` (see `../commands.md`).
 
@@ -556,13 +550,12 @@ loop then:
 1. Runs `control_surfaces_apply_binding` (releases the slot's old pins, validates
    the new binding, claims the new pins, seeds runtime state).
 2. Records the result in `last_status` / `last_slot`.
-3. **Marks the live config dirty on `PIN_CONFIG_SUCCESS`.** Nothing is written
-   to flash; the apply is a live preview until `CS.SAVE` (section 3.5).
+3. The change then waits to be saved, and `dirty` reads 1 until it is
+   (section 3.5).
 
 A `CS.IR_CMD` SET follows the identical model for a 16-byte `IrCommand`
 into a sub-slot, reported in `last_slot` as `0x80 | sub-slot`. A rejected SET
-of either kind leaves the previous binding/command intact and the dirty flag
-untouched.
+of either kind leaves the previous binding/command intact.
 
 On accept, the handler immediately records `CS_STATUS_PENDING` (`0x16`) in
 `last_status` / `last_slot`; the main-loop apply then overwrites it with the
@@ -579,7 +572,7 @@ with `VC_ERR_BUSY` and records `CS_STATUS_BUSY` (`0x1B`). A host that polls
 for the PENDING result before sending the next SET (as this section
 prescribes) never sees it.
 
-Because binding SETs, IR command SETs, name SETs, save, and revert all report
+Because binding SETs, IR command SETs and name SETs all report
 through the single `last_status` / `last_slot` channel, a host should let each
 deferred operation resolve (PENDING clears) before issuing the next one of
 **any** kind; otherwise the later operation's result overwrites the earlier
@@ -610,8 +603,7 @@ Surfaces extends it from `0x10`.
 | `0x18` | `CS_STATUS_INVALID_EVENT` | bad `event` value, an event on a non-button, or MOMENTARY/REPEAT bound to a non-press event |
 | `0x19` | `CS_STATUS_PWM_CONFLICT` | PWM LED collides with another PWM LED on the same PWM slice+channel |
 | `0x1A` | `CS_STATUS_EVENT_IN_USE` | another button binding already has this GPIO+event pair |
-| `0x1B` | `CS_STATUS_BUSY` | SET dropped (and refused with `VC_ERR_BUSY`); a previous SET of the same kind is still queued for apply (retry after polling); also a save/revert while one is already queued |
-| `0x1C` | `CS_STATUS_FLASH_ERROR` | the directory persist failed (`CS.SAVE`) |
+| `0x1B` | `CS_STATUS_BUSY` | SET dropped (and refused with `VC_ERR_BUSY`); a previous SET of the same kind is still queued for apply (retry after polling) |
 | `0x1D` | `CS_STATUS_IR_IN_USE` | another slot already holds the IR component (one receiver per device) |
 | `0x1E` | `CS_STATUS_NO_IR` | learn was armed with no live `CS_TYPE_IR` binding |
 | `0x26` | `CS_STATUS_INVALID_AUX` | the target slot is not an auxiliary output, or `CS_NOUN_AUX_LEVEL` targets a non-PWM aux slot (`control_surfaces_aux_spec.md`) |
@@ -631,10 +623,9 @@ Semantics:
   a binding leaves the slot's name untouched, and a name may be set for a slot
   that has no binding yet. Clear a name explicitly by sending a payload of one
   NUL byte.
-- **Persistence** is device-global in the preset directory (V10), next to the
-  binding table; saved names survive preset changes and factory reset (an
-  unsaved live name is preview state and is lost on reboot, section 3.5).
-  All-zero = unnamed, so a fresh directory needs no seeding.
+- **Persistence** is device-global, next to the binding table. Names save
+  themselves and survive preset changes and a sound reset. All-zero = unnamed,
+  so a new device needs no seeding.
 - A `CS.SLOT_NAME` SET uses the **same deferred model** as the binding SET
   (section 3.2): the handler validates the slot, latches the name, records
   `CS_STATUS_PENDING` in `last_status`/`last_slot`, and the main loop applies
@@ -647,41 +638,29 @@ Semantics:
   `VC_ERR_LENGTH` and records nothing. Payloads longer than 31 characters are
   truncated.
 - A `CS.SLOT_NAME` GET is synchronous and reads the live name table; it always
-  returns 32 bytes with guaranteed NUL termination. While `dirty` is set the
-  returned name may be an unsaved preview.
+  returns 32 bytes with guaranteed NUL termination.
 - Names are **not** part of `WireBulkParams` and emit **no notification**;
   a host that cares about cross-host renames re-reads the 16 names on
   connect (16 GETs, one round trip each).
-- Names are **inside the Apply/Save/Revert preview** (section 3.5), exactly
-  like bindings and IR commands: a name SET is live-only and sets `dirty`,
-  `CS.SAVE` persists the names with the rest of the config, and
-  `CS.REVERT` restores the stored names.
 
-### 3.5 Apply / Save / Revert (`CS.SAVE` / `CS.REVERT`)
+### 3.5 Saving
 
-Binding, IR command, and slot-name SETs are **live-only previews**: they
-claim pins and start behaving immediately, but nothing is written to flash.
-This lets a host wire up a panel or a remote, try it, and only then commit:
+*Last updated: 2026-12-23*
 
-- **Apply** = a `CS.BINDING` / `CS.IR_CMD` / `CS.SLOT_NAME` SET.
-  Each successful apply sets the `dirty` flag in the status packet.
-- **Save** = `CS.SAVE`: persists the **whole live config** (the 16
-  bindings, the 8 IR commands, and the 16 slot names together) in one
-  directory-sector flash write, then clears `dirty`. Deferred like a SET: the
-  zero-length SET is ACKed, records `CS_STATUS_PENDING` with `last_slot = 0xFF`,
-  and the main loop overwrites it with `PIN_CONFIG_SUCCESS` or
-  `CS_STATUS_FLASH_ERROR`.
-- **Revert** = `CS.REVERT`: discards the preview by re-applying the
-  stored config from the directory cache (releases and reclaims GPIOs, PWM
-  slices, and the IR receiver exactly as at boot), then clears `dirty`. Same
-  deferred acknowledgement shape (`last_slot = 0xFF`); no flash write.
-- A save or revert issued while either is still queued STALLs with
-  `VC_ERR_BUSY`, records `CS_STATUS_BUSY` and does nothing.
-- **A reboot is an implicit revert**: unsaved changes do not survive power
-  loss. That is the preview semantics, not a defect.
+Binding, IR command and slot-name SETs claim pins and start behaving
+immediately. They are device settings, so the device saves them by itself
+(see "Saving device settings" in
+`../commands.md`). There is no save command to send.
 
-Hosts should surface `dirty` ("unsaved changes") and offer Save / Revert
-whenever it is set. Serialize SETs against save/revert per section 3.2.
+- `dirty` in the status packet reads 1 while a Control Surfaces change waits to
+  be saved. A failed save shows in `STORE.SAVE_STATE`.
+- `STORE.SAVE_NOW` writes everything that waits at once.
+- **Trying edits first.** `STORE.SAVE_HOLD` 1 stops all saving, 0 ends the hold
+  and saves, and 2 ends it and puts the stored settings back. The host repeats 1
+  to keep the hold, because the device discards after 10 seconds without one. A
+  discard reloads bindings, names, IR commands, macros, displays and automations
+  exactly as at boot, and every other device setting with them.
+- While the discard reloads the bindings, a CS SET waits and is applied after it.
 
 ### 3.6 IR commands and learning (`CS.IR_CMD`, `CS.IR_LEARN_*`)
 
@@ -698,7 +677,7 @@ activate the moment the component comes up (`ir_active_mask` tracks this).
 1. Host sends the zero-length SET `CS.IR_LEARN_ARM`. With no live IR
    component the request is refused with `VC_ERR_STATE` (a STALL on USB, the
    code in the status byte on UART/I2C) and records `CS_STATUS_NO_IR`. During
-   a revert it is refused with `VC_ERR_BUSY`. Otherwise it is ACKed and the
+   the reload after a discarded save hold it is refused with `VC_ERR_BUSY`. Otherwise it is ACKed and the
    firmware listens on the receiver for up to **10 seconds**.
 2. The user presses the desired button on the remote. The first cleanly
    decoded press is captured (NEC repeat frames and undecodable noise are
@@ -712,8 +691,7 @@ activate the moment the component comes up (`ir_active_mask` tracks this).
    `{state, protocol, 0, 0, code_le32}`; `ir_learn_state` in the status
    packet carries the same state.
 4. The host writes the captured protocol+code into an `IrCommand` along with
-   the chosen noun/action and sends it via `CS.IR_CMD`, then
-   `CS.SAVE` when the user commits.
+   the chosen noun/action and sends it via `CS.IR_CMD`. It saves itself.
 
 `CS.IR_LEARN_CANCEL` cancels an armed learn (state returns to idle, no
 notification). Re-arming replaces a previous result. Removing the IR
@@ -997,7 +975,7 @@ target and dispatches it.
 | `SUBHARM_HIGH` | `FX.SUBHARM_HIGH` (float dB) | 36-56 Hz sub level -30..+6 dB; the floor turns the band off. |
 | `SUBHARM_BOOST` | `FX.SUBHARM_BOOST` (float dB) | LF boost bell 0..+6 dB, applied after the subs are summed. |
 | `OUTPUT_DELAY` | `ROUTE.OUTPUT_DELAY` (`wValue` = `target`, float ms) | Per-output delay; bindable span is the full delay ring at 48 kHz (21 ms RP2040 / 42 ms RP2350). At 96 kHz the pipeline clamps in samples, exactly as for a host-set delay; the ms value round-trips unclamped. |
-| `PRESET_RELOAD` | `STORE.PRESET_LOAD` (zero-length SET, `wValue` = active slot) | `TRIGGER` reloads the currently active preset from flash via the deferred pipeline-safe path, discarding unsaved live edits. Device-global state (master volume in independent mode, output config, CS bindings) is untouched. |
+| `PRESET_RELOAD` | `STORE.PRESET_LOAD` (zero-length SET, `wValue` = active slot) | `TRIGGER` reloads the currently active preset from flash via the deferred pipeline-safe path, discarding unsaved live edits. Device settings (master volume, wiring, limiters, CS bindings) are untouched. |
 | `LOUDNESS_SPL` | `DYN.LOUDNESS_REF` (float dB SPL) | Reference listening level 40..100 dB SPL: the level at which the ISO 226 compensation reads flat. Lower it and the curve engages sooner as volume drops. |
 | `LOUDNESS_INTENSITY` | `DYN.LOUDNESS_INTENSITY` (float %) | Compensation depth, 100 % = the full ISO 226 contour difference. The vendor command accepts 0..200 %, but 8.8 percent caps the bindable span at 0..127 %. |
 | `AUX` | `CS.AUX_STATE` (`wValue` = `target` = the aux slot, uint8 0/1) | Auxiliary output on/off; a pin with no audio meaning. See `control_surfaces_aux_spec.md`. |
@@ -1011,8 +989,8 @@ target and dispatches it.
 | `LIMITER_RELEASE` | `DYN.LIMITER_RELEASE` (`wValue` = `target`, float32 LE) | Release 10..1000 ms, log stepping (`CS_UNIT_MS_LOG`); ganged across the link group. |
 | `LIMITER_LINK` | `DYN.LIMITER_LINK_GROUP` (`wValue` = `target`, float32 LE) | Link group 0..4, 0 = unlinked. Joining a group adopts the group's enable, threshold and release. INC+WRAP cycles. Sent as an integer-valued float. |
 | `LIMITER_GR` | (read-only) | Gain reduction the output applied during the latest audio packet, in dB (0 = none), clamped to 30. Drives `IND_ABOVE` (a "limiting" LED) and `IND_LEVEL` (a PWM gain-reduction meter). |
-| `PRESET_SAVE` | `STORE.PRESET_SAVE` (zero-length SET, `wValue` = active slot) | `TRIGGER` saves the live state to the currently active preset slot via the deferred pipeline-safe path a host save takes. Device-global state (output config in independent mode, CS bindings) is not saved; those keep `STORE.OUTPUT_CONFIG_SAVE` and `CS.SAVE`. |
-| `OUTPUT_LATENCY` | `OUTPUT.LATENCY` (SET, 1-byte option ID = value + 1) | Requests an output latency option. Deferred (`CS_NDF_DEFERRED`): the main loop stores it in the directory and restarts every output together at the new target, exactly as a host SET does, so detents in flight coalesce and slot alignment is kept. Reads the *requested* option, not the one in force; a stream-only option (0.67 or 1 ms) chosen on USB input runs as 2 ms but still reads as chosen. INC+WRAP cycles. |
+| `PRESET_SAVE` | `STORE.PRESET_SAVE` (zero-length SET, `wValue` = active slot) | `TRIGGER` saves the live state to the currently active preset slot via the deferred pipeline-safe path a host save takes. Device settings are not part of it, because they save themselves. |
+| `OUTPUT_LATENCY` | `OUTPUT.LATENCY` (SET, 1-byte option ID = value + 1) | Requests an output latency option. Deferred (`CS_NDF_DEFERRED`): the main loop restarts every output together at the new target, exactly as a host SET does, so detents in flight coalesce and slot alignment is kept. Reads the *requested* option, not the one in force; a stream-only option (0.67 or 1 ms) chosen on USB input runs as 2 ms but still reads as chosen. INC+WRAP cycles. |
 | `BT_PLAY` .. `BT_PLAY_PAUSE` | `RADIO.BT_REMOTE` (SET, 1-byte action = noun - 80: 1 play, 2 pause, 3 stop, 4 next, 5 previous, 6 play/pause) | `TRIGGER` sends one AVRCP PASS THROUGH press and release to the connected phone. `BT_PLAY_PAUSE` sends pause while the phone streams, unless it already accepted a pause or stop on that stream, and play otherwise. With no AVRCP channel the press is dropped (`VC_ERR_STATE`, not retried); a full send queue answers `VC_ERR_BUSY`, which the engine retries. Reads 0. |
 | `BT_TITLE`, `BT_ARTIST`, `BT_ALBUM` | (read-only, `RADIO.BT_NOW_PLAYING`) | The phone's AVRCP track title, artist and album, for display pages only (`control_surfaces_display_spec.md`, "Text pages"). No value: an indicator, encoder or button cannot bind them, and `CYCLE_ALL` skips them. Empty (shown as `--`) with no phone, no AVRCP channel, or a phone that sends no metadata. |
 | `BT_PLAYING` | (read-only) | 1 while the phone reports playing (or seeking), 0 when stopped, paused or unknown. With no play status from the phone it falls back to the stream: 1 while it streams, unless the phone accepted our pause on that stream. Drives `IND_EQUALS` (a "playing" LED). A display shows `--`, `Stopped`, `Paused` or `Playing`. |
@@ -1340,7 +1318,7 @@ presses the new one.
 - **`MOMENTARY`** engages on the press and restores on the release, which is
   detected by the 250 ms silence, so an IR momentary releases about a
   quarter-second after the finger leaves the button. Removing or rebinding
-  the IR component (including a revert) restores any engaged momentary
+  the IR component (including a discarded save hold) restores any engaged momentary
   first.
 - Every dispatch is the same absolute-target, BUSY-retried, shadow-stepped
   path as a physical button (7.1, 5.3), tagged `PARAM_SRC_GPIO`.
@@ -1474,7 +1452,7 @@ below it.
 
 Two integration cautions. Keep the threshold above -60 dB: the meter floor
 is -60 (silence and "no stream" both read as it), and `IND_ABOVE` at exactly
--60 matches everything. And any rebind, `CS.REVERT`, or boot re-apply of
+-60 matches everything. And any rebind, discarded save hold, or boot re-apply of
 the slot briefly releases the GPIO and restarts the filter from "off"; for a
 real amplifier trigger that is a power cycle, so reconfigure the panel with
 the amp path muted or expect the amp to drop out.
@@ -1525,10 +1503,8 @@ remote", receiver on GPIO 22:
 4. **Repeat** for volume-down (`action=DEC`) into sub-slot 1 and mute
    (`action=TOGGLE`, `noun=USER_MUTE`) into sub-slot 2, learning each button
    first.
-5. The commands are already live (that is the Apply); the user tries the
-   remote. When happy: SET `CS.SAVE` (**Save**), poll `CS.STATUS` until not
-   PENDING with `last_slot=0xFF`. To abandon instead: SET `CS.REVERT`
-   (**Revert**).
+5. The commands are already live, so the user can try the remote at once. They
+   save themselves.
 
 To display the component later: GET `CS.BINDING` per slot to find `type=7`,
 GET `CS.IR_CMD` per sub-slot for the commands (protocol `0` = empty),
@@ -1795,10 +1771,6 @@ configured on a V20 build is lost and must be recreated as a binding slot.
   32 bytes. Hosts must read `caps_version` (3) and use the v3 sizes; the
   first 22 status bytes kept their v2 layout except that the reserved byte
   at offset 3 became `dirty`.
-- **`CS.BINDING` SET semantics changed: it no longer persists.** A v2
-  host that writes bindings and never sends `CS.SAVE` will find them
-  gone after a reboot. This is the one breaking behavioral change of v3;
-  hosts must add Save (and should surface `dirty` / offer Revert).
 - Firmware downgrade: an older firmware reading a V11 directory fails the
   version check and rebuilds a fresh directory (presets and CS config are
   lost); it does not misparse.

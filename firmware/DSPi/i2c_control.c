@@ -8,6 +8,7 @@
  */
 
 #include "i2c_control.h"
+#include "restart.h"
 #include "vc_ctrl.h"
 #include "vc_pins.h"
 #include "usb_audio.h"
@@ -21,7 +22,6 @@
 #include "hardware/gpio.h"
 #include "hardware/irq.h"
 #include "hardware/sync.h"
-#include "pico/bootrom.h"
 #include "audio_pipeline.h"
 
 // Below USB and the audio DMA IRQs; control traffic must never delay audio.
@@ -252,8 +252,7 @@ void RADIO_LOOP_RAM(i2c_ctrl_poll)(void) {
     if (ctrl_reboot_pending(CTRL_SOURCE_I2C)) {
         if (!reboot_wait_start) reboot_wait_start = time_us_32() | 1u;
         if (!resp_ready || (uint32_t)(time_us_32() - reboot_wait_start) > 1000000u) {
-            output_pwm_ramp_down(0xFF, OUTPUT_PWM_RAMP_TIMEOUT_MS);   // no pop on the PWM outputs
-            reset_usb_boot(0, 0);
+            restart_request(RESTART_BOOTLOADER);
         }
         return;
     }

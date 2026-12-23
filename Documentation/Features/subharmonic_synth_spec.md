@@ -1,6 +1,6 @@
 # Subharmonic Synthesizer Specification
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (`STORE.RESET_SOUND`). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 
 ## 1. Overview
 
@@ -349,7 +349,7 @@ On a bulk SET, all subharm fields are applied and coefficients recompute automat
 
 - **Preset slots (flash):** subharm fields are stored per preset from `SLOT_DATA_VERSION` 36 (16 bytes tail-appended). Presets saved by older firmware (V21 to V35) load with subharm defaults (disabled, mask 0xFFFF, both bands 0 dB, boost 0 dB); no data is lost or misread. Preset save (`STORE.PRESET_SAVE`) captures the live state; preset load (`STORE.PRESET_LOAD`) restores it and recomputes coefficients.
 - **Preset slots, V37:** the third band, the selectivity settings, the ceiling and the pair link are stored per preset from `SLOT_DATA_VERSION` 37 (a further 20 bytes tail-appended). V36 slots load the defaults for those fields (top -30 dB, mode 0, depth 100 %, hold 150 ms, ceiling 0 dB, link on). `solo` is not stored, and a preset load leaves it exactly as it was.
-- **Factory reset (`STORE.FACTORY_RESET`):** restores the defaults above, and is the only operation that clears `solo`.
+- **Sound reset (`STORE.RESET_SOUND`):** restores the defaults above, and is the only operation that clears `solo`.
 - **Startup:** the boot preset (or factory defaults) determines the state at power-on; the effect is fully initialized before audio starts.
 
 ---

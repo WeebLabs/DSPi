@@ -175,7 +175,7 @@ static struct {
 static bool load(const OldDirectory *d, uint8_t version) {
     memset(g_flash, 0xFF, sizeof g_flash);
     bool stored_ok = old_directory_store(d, version);
-    settings_init();
+    settings_init(0);
     settings_get(REC_CS_BINDINGS, &g_got.cs_config);
     settings_get(REC_CS_IR, &g_got.cs_ir);
     settings_get(REC_CS_MACROS, &g_got.cs_macros);

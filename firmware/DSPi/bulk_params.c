@@ -20,6 +20,7 @@
 #include "leveller.h"
 #include "lg_sound_sync.h"
 #include "dac_hw_mute.h"
+#include "save_policy.h"
 #include "settings_records.h"
 #include "wiring_record.h"
 #include "adat_output.h"
@@ -379,12 +380,7 @@ void bulk_params_collect(WireBulkParams *out) {
     out->tube.reserved_f   = 0.0f;
 
     // Output limiter (V32+).  One record per output; the rest stay zeroed.
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        out->limiter.outputs[k].enabled      = limiter_config[k].enabled ? 1 : 0;
-        out->limiter.outputs[k].link_group   = limiter_config[k].link_group;
-        out->limiter.outputs[k].threshold_db = limiter_config[k].threshold_db;
-        out->limiter.outputs[k].release_ms   = limiter_config[k].release_ms;
-    }
+    memcpy(out->limiter.outputs, limiter_config, sizeof limiter_config);
 
     // Stereo spatializer (V36+), both platforms.
     {
@@ -425,7 +421,156 @@ void bulk_params_collect(WireBulkParams *out) {
 // APPLY: Wire format → live state
 // ============================================================================
 
-int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
+// The sections that belong to the device rather than to the sound.
+static void apply_device_sections(const WireBulkParams *in) {
+    // Pins: one proposed config from the payload, judged as a unit and installed
+    // (vc_pins.h, pin_availability_query_spec.md section 7). Fields the payload leaves
+    // absent (0, or +1-encoded 0) keep their live value.
+    PinConfig pc;
+    pin_config_capture(&pc);
+    if (input_source_change_pending) pc.input_source = pending_input_source;
+    if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
+    uint8_t old_types[NUM_SPDIF_INSTANCES];
+    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint8_t t = in->i2s_config.output_types[i];
+        pc.output_types[i] = (t < OUTPUT_TYPE_COUNT) ? t : OUTPUT_TYPE_SPDIF;
+    }
+    memcpy(pc.output_pins, in->pins.pins, NUM_PIN_OUTPUTS);
+    memcpy(pc.output_pins_r, in->pins.pins_r, NUM_PIN_OUTPUTS);
+    if (in->input_config.spdif_rx_pin != 0) pc.spdif_rx_pin[0] = in->input_config.spdif_rx_pin;
+    for (int i = 0; i < SPDIF_RX_NUM_INPUTS - 1; i++)
+        if (in->input_config.spdif_rx_pin_ext[i] != 0)
+            pc.spdif_rx_pin[i + 1] = in->input_config.spdif_rx_pin_ext[i];
+    uint8_t cnt = in->input_config.spdif_rx_count;
+    if (cnt >= 1 && cnt <= SPDIF_RX_NUM_INPUTS) pc.spdif_rx_count = cnt;
+    uint8_t en = in->input_config.input_enable_p1;
+    if (en >= 1 && en <= INPUT_ENABLE_MASK + 1) {
+        en = (uint8_t)(en - 1);
+        pc.spdif_rx_enabled = (en & INPUT_ENABLE_SPDIF) ? 1 : 0;
+        pc.i2s_rx_enabled = (en & INPUT_ENABLE_I2S) ? 1 : 0;
+#if PICO_RP2350
+        pc.adat_rx_enabled = (en & INPUT_ENABLE_ADAT) ? 1 : 0;
+#endif
+    }
+
+    if (in->input_config.i2s_rx_pin != 0) pc.i2s_rx_pin[0] = in->input_config.i2s_rx_pin;
+#if I2S_RX_MAX_PAIRS > 1
+    for (int p = 1; p < I2S_RX_MAX_PAIRS; p++)
+        if (in->input_config.i2s_rx_pin_ext[p - 1] != 0)
+            pc.i2s_rx_pin[p] = in->input_config.i2s_rx_pin_ext[p - 1];
+#endif
+    uint8_t ch = in->input_config.i2s_input_channels;
+    if ((ch == 2 || ch == 4 || ch == 6 || ch == 8) && ch / 2 <= I2S_RX_MAX_PAIRS)
+        pc.i2s_rx_pairs = (uint8_t)(ch / 2);
+#if PICO_RP2350
+    if (in->input_config.adat_input_pin != 0) pc.adat_rx_pin = in->input_config.adat_input_pin;
+#endif
+    pc.mck_pin = in->i2s_config.mck_pin;
+    pc.mck_enabled = (in->i2s_config.mck_enabled != 0);
+    pc.bck_pin[0] = in->i2s_config.bck_pin;
+    if (in->i2s_config.bck_pin_slave != 0) pc.bck_pin[1] = in->i2s_config.bck_pin_slave;
+    if (in->i2s_config.clock_pin_mode_p1 != 0 && (uint8_t)(in->i2s_config.clock_pin_mode_p1 - 1) <= 1)
+        pc.clock_pin_mode = (uint8_t)(in->i2s_config.clock_pin_mode_p1 - 1);
+    if (in->input_config.i2s_clock_mode <= 1) pc.clock_mode = in->input_config.i2s_clock_mode;
+#if PICO_RP2350
+    pc.adat_tx_enabled = (in->adat_config.enabled != 0);
+    pc.adat_tx_pin = (in->adat_config.pin != 0) ? in->adat_config.pin : PICO_ADAT_PIN;
+#endif
+    if (input_source_valid(in->input_config.input_source))
+        pc.input_source = in->input_config.input_source;
+    // The pushed source and the one the device is listening to, or switching to, keep their
+    // blocks on, so selecting an input and switching its block on can share one payload.
+    pin_config_admit_source(&pc, pc.input_source);
+    pin_config_admit_source(&pc, active_input_source);
+    if (input_source_change_pending) pin_config_admit_source(&pc, pending_input_source);
+    // A DAC mute section with bad timing or a pin that can never work is ignored whole.
+    DacHwMuteConfig dac;
+    _Static_assert(sizeof(dac) == sizeof(in->dac_hw_mute), "WireDacHwMute and DacHwMuteConfig must match");
+    memcpy(&dac, &in->dac_hw_mute, sizeof(dac));
+    if (dac_hw_mute_scalars_valid(&dac) &&
+        (dac.pin == DAC_HW_MUTE_PIN_NONE || is_valid_gpio_pin(dac.pin))) {
+        pc.has_dac_mute = 1;
+        pc.dac_mute_enabled = (dac.enabled != 0);
+        pc.dac_mute_pin = dac.pin;
+    }
+
+    PinValidateResult pin_res;
+    pin_restore_apply(&pc, 0, &pin_res);
+    output_pwm_levels_restore(in->pins.pwm_levels, old_types, false);
+    i2s_mck_multiplier = (in->i2s_config.mck_multiplier == 1) ? 256 : 128;
+    if (pc.has_dac_mute) {
+        dac.enabled = pc.dac_mute_enabled;
+        dac.pin = pc.dac_mute_pin;
+        dac_hw_mute_commit(&dac);
+    }
+
+    // Input source, as the pin validation left it (a switch whose pins could not
+    // claim was dropped there).
+    {
+        // Gated on selectable inside: the block install above runs first.
+        // A bulk apply that restates the input already playing or queued is not a choice of input.
+        uint8_t target = input_source_change_pending ? pending_input_source : active_input_source;
+        input_source_request(pc.input_source, pc.input_source == target ? INPUT_REQ_RESTATE : INPUT_REQ_HAND);
+    }
+
+    // I2S input rate.  Store only; the bulk_params_pending handler in main.c
+    // owns triggering a deferred rate change after it restarts the input, and
+    // an input-source switch picks the rate up on its own.
+    i2s_input_rate = i2s_rate_decode(in->input_config.i2s_input_rate);
+
+    // I2S clock master/slave mode (V21+).  Deferred, same semantics as the
+    // vendor path: the main loop rebuilds I2S clocking when the source is live.
+    if (pc.clock_mode != i2s_clock_mode || i2s_clock_mode_change_pending) {
+        pending_i2s_clock_mode = pc.clock_mode;
+        __dmb();
+        i2s_clock_mode_change_pending = true;
+    }
+
+    // ADAT input clock master/slave mode (V24+).  Deferred like i2s_clock_mode;
+    // the main-loop handler applies dormant or live and notifies at apply time.
+    // enc PLUS ONE on the wire: 0 = absent (keep live), 1 = master, 2 = slave.
+    {
+        uint8_t enc = in->input_config.adat_clock_mode_p1;
+        if (enc == 1 || enc == 2) {
+            uint8_t m = (uint8_t)(enc - 1);
+            if (m != adat_clock_mode || adat_clock_mode_change_pending) {
+                pending_adat_clock_mode = m;
+                __dmb();
+                adat_clock_mode_change_pending = true;
+            }
+        }
+    }
+
+    // Only `enabled` is honoured: the other three fields are observations of the TV.
+    lg_sound_sync_set_enabled(in->lg_sound_sync.enabled != 0);
+    save_policy_applied(REC_LG_SOUND_SYNC);
+
+    // Each through its one funnel; non-finite keeps the live value.
+    update_master_volume(in->master_volume.master_volume_db);
+    update_user_volume(in->user_volume.user_volume_db);
+    user_mute = (in->user_volume.user_mute != 0);
+    uint8_t mv = user_mute ? 1 : 0;
+    notify_param_write(offsetof(WireBulkParams, user_volume.user_mute), sizeof(uint8_t), &mv);
+
+    memcpy(limiter_config, in->limiter.outputs, sizeof limiter_config);
+    limiter_config_check(limiter_config);
+    limiter_update_pending = true;
+    save_policy_applied(REC_LIMITER);
+
+    // 0 = absent keeps the live value, out-of-range values take the defaults.
+    Ac3Config c = ac3_config;
+    if (in->ac3.enabled_p1)       c.enabled       = (uint8_t)(in->ac3.enabled_p1 - 1);
+    if (in->ac3.drc_mode_p1)      c.drc_mode      = (uint8_t)(in->ac3.drc_mode_p1 - 1);
+    if (in->ac3.dialnorm_mode_p1) c.dialnorm_mode = (uint8_t)(in->ac3.dialnorm_mode_p1 - 1);
+    ac3_config_sanitize(&c);
+    ac3_config = c;
+
+    save_policy_changed(REC_WIRING);
+    save_policy_changed(REC_AC3);
+}
+
+int bulk_params_apply(const WireBulkParams *in) {
 #if PICO_RP2350
     if (in->header.platform_id != WIRE_PLATFORM_RP2350)
         return -2;
@@ -501,93 +646,6 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
         channel_delays_ms[CH_OUT_1 + o] = in->outputs[o].delay_ms;
     }
 
-    // Pins: one proposed config from the payload, judged as a unit and installed
-    // (vc_pins.h, pin_availability_query_spec.md section 7). Fields the payload leaves
-    // absent (0, or +1-encoded 0) keep their live value. Without apply_pins the
-    // SPDIF, I2S RX and ADAT input fields stay live as well.
-    PinConfig pc;
-    pin_config_capture(&pc);
-    if (input_source_change_pending) pc.input_source = pending_input_source;
-    if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
-    uint8_t old_types[NUM_SPDIF_INSTANCES];
-    memcpy(old_types, output_types, NUM_SPDIF_INSTANCES);
-    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        uint8_t t = in->i2s_config.output_types[i];
-        pc.output_types[i] = (t < OUTPUT_TYPE_COUNT) ? t : OUTPUT_TYPE_SPDIF;
-    }
-    if (apply_pins) {
-        memcpy(pc.output_pins, in->pins.pins, NUM_PIN_OUTPUTS);
-        memcpy(pc.output_pins_r, in->pins.pins_r, NUM_PIN_OUTPUTS);
-        if (in->input_config.spdif_rx_pin != 0) pc.spdif_rx_pin[0] = in->input_config.spdif_rx_pin;
-        for (int i = 0; i < SPDIF_RX_NUM_INPUTS - 1; i++)
-            if (in->input_config.spdif_rx_pin_ext[i] != 0)
-                pc.spdif_rx_pin[i + 1] = in->input_config.spdif_rx_pin_ext[i];
-        uint8_t cnt = in->input_config.spdif_rx_count;
-        if (cnt >= 1 && cnt <= SPDIF_RX_NUM_INPUTS) pc.spdif_rx_count = cnt;
-        uint8_t en = in->input_config.input_enable_p1;
-        if (en >= 1 && en <= INPUT_ENABLE_MASK + 1) {
-            en = (uint8_t)(en - 1);
-            pc.spdif_rx_enabled = (en & INPUT_ENABLE_SPDIF) ? 1 : 0;
-            pc.i2s_rx_enabled = (en & INPUT_ENABLE_I2S) ? 1 : 0;
-#if PICO_RP2350
-            pc.adat_rx_enabled = (en & INPUT_ENABLE_ADAT) ? 1 : 0;
-#endif
-        }
-
-        if (in->input_config.i2s_rx_pin != 0) pc.i2s_rx_pin[0] = in->input_config.i2s_rx_pin;
-#if I2S_RX_MAX_PAIRS > 1
-        for (int p = 1; p < I2S_RX_MAX_PAIRS; p++)
-            if (in->input_config.i2s_rx_pin_ext[p - 1] != 0)
-                pc.i2s_rx_pin[p] = in->input_config.i2s_rx_pin_ext[p - 1];
-#endif
-        uint8_t ch = in->input_config.i2s_input_channels;
-        if ((ch == 2 || ch == 4 || ch == 6 || ch == 8) && ch / 2 <= I2S_RX_MAX_PAIRS)
-            pc.i2s_rx_pairs = (uint8_t)(ch / 2);
-#if PICO_RP2350
-        if (in->input_config.adat_input_pin != 0) pc.adat_rx_pin = in->input_config.adat_input_pin;
-#endif
-    }
-    pc.mck_pin = in->i2s_config.mck_pin;
-    pc.mck_enabled = (in->i2s_config.mck_enabled != 0);
-    pc.bck_pin[0] = in->i2s_config.bck_pin;
-    if (in->i2s_config.bck_pin_slave != 0) pc.bck_pin[1] = in->i2s_config.bck_pin_slave;
-    if (in->i2s_config.clock_pin_mode_p1 != 0 && (uint8_t)(in->i2s_config.clock_pin_mode_p1 - 1) <= 1)
-        pc.clock_pin_mode = (uint8_t)(in->i2s_config.clock_pin_mode_p1 - 1);
-    if (in->input_config.i2s_clock_mode <= 1) pc.clock_mode = in->input_config.i2s_clock_mode;
-#if PICO_RP2350
-    pc.adat_tx_enabled = (in->adat_config.enabled != 0);
-    pc.adat_tx_pin = (in->adat_config.pin != 0) ? in->adat_config.pin : PICO_ADAT_PIN;
-#endif
-    if (input_source_valid(in->input_config.input_source))
-        pc.input_source = in->input_config.input_source;
-    // The pushed source and the one the device is listening to, or switching to, keep their
-    // blocks on, so selecting an input and switching its block on can share one payload.
-    pin_config_admit_source(&pc, pc.input_source);
-    pin_config_admit_source(&pc, active_input_source);
-    if (input_source_change_pending) pin_config_admit_source(&pc, pending_input_source);
-    // A DAC mute section with bad timing or a pin that can never work is ignored whole.
-    DacHwMuteConfig dac;
-    _Static_assert(sizeof(dac) == sizeof(in->dac_hw_mute), "WireDacHwMute and DacHwMuteConfig must match");
-    memcpy(&dac, &in->dac_hw_mute, sizeof(dac));
-    if (dac_hw_mute_scalars_valid(&dac) &&
-        (dac.pin == DAC_HW_MUTE_PIN_NONE || is_valid_gpio_pin(dac.pin))) {
-        pc.has_dac_mute = 1;
-        pc.dac_mute_enabled = (dac.enabled != 0);
-        pc.dac_mute_pin = dac.pin;
-    }
-
-    PinValidateResult pin_res;
-    pin_restore_apply(&pc, 0, &pin_res);
-    output_pwm_levels_restore(in->pins.pwm_levels, old_types, false);
-    i2s_mck_multiplier = (in->i2s_config.mck_multiplier == 1) ? 256 : 128;
-    if (pc.has_dac_mute) {
-        dac.enabled = pc.dac_mute_enabled;
-        dac.pin = pc.dac_mute_pin;
-        dac_hw_mute_apply_live(&dac);
-        device_settings.dac_mute = dac;
-        settings_defer(REC_BIT(REC_DAC_MUTE));
-    }
-
     // EQ bands
     for (int ch = 0; ch < NUM_CHANNELS; ch++) {
         for (int b = 0; b < MAX_BANDS; b++) {
@@ -635,71 +693,6 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
     // this section is always present and supersedes it.
     for (int i = 0; i < NUM_INPUT_CHANNELS; i++)
         update_preamp((uint8_t)i, in->preamp.preamp_db[i]);
-
-    // Master volume (bulk params always applies, ignoring the persistence mode).
-    // Delegated to update_master_volume() for consistent clamping and to emit
-    // a device→host notification via interrupt EP 0x83.
-    {
-        update_master_volume(in->master_volume.master_volume_db);  // non-finite keeps live
-    }
-
-    // Input source, as the pin validation left it (a switch whose pins could not
-    // claim was dropped there).
-    {
-        // Gated on selectable inside: the block install above runs first.
-        // A bulk apply that restates the input already playing or queued is not a choice of input.
-        uint8_t target = input_source_change_pending ? pending_input_source : active_input_source;
-        input_source_request(pc.input_source, pc.input_source == target ? INPUT_REQ_RESTATE : INPUT_REQ_HAND);
-    }
-
-    // I2S input rate.  Store only; the bulk_params_pending handler in main.c
-    // owns triggering a deferred rate change after it restarts the input, and
-    // an input-source switch picks the rate up on its own.
-    i2s_input_rate = i2s_rate_decode(in->input_config.i2s_input_rate);
-
-    // I2S clock master/slave mode (V21+).  Deferred, same semantics as the
-    // vendor path: the main loop rebuilds I2S clocking when the source is live.
-    if (pc.clock_mode != i2s_clock_mode || i2s_clock_mode_change_pending) {
-        pending_i2s_clock_mode = pc.clock_mode;
-        __dmb();
-        i2s_clock_mode_change_pending = true;
-    }
-
-    // ADAT input clock master/slave mode (V24+).  Deferred like i2s_clock_mode;
-    // the main-loop handler applies dormant or live and notifies at apply time.
-    // enc PLUS ONE on the wire: 0 = absent (keep live), 1 = master, 2 = slave.
-    {
-        uint8_t enc = in->input_config.adat_clock_mode_p1;
-        if (enc == 1 || enc == 2) {
-            uint8_t m = (uint8_t)(enc - 1);
-            if (m != adat_clock_mode || adat_clock_mode_change_pending) {
-                pending_adat_clock_mode = m;
-                __dmb();
-                adat_clock_mode_change_pending = true;
-            }
-        }
-    }
-
-    // LG Sound Sync (V8+ payloads).  Only `enabled` is honored — the
-    // other three fields are runtime observations the host cannot push.
-    // Using the public setter ensures any side-effects (demote on
-    // disable, streak reset on enable) fire correctly; the PARAM_CHANGED
-    // notification it emits is suppressed by the bulk bracket and
-    // replaced by a single BULK_INVALIDATED at end.
-    lg_sound_sync_set_enabled(in->lg_sound_sync.enabled != 0);
-
-    // User volume + mute (V9+ payloads).  Routed through update_user_volume()
-    // so the same clamp/encode/apply funnel runs as on ROUTE.USER_VOLUME
-    // (vol_mul + loudness coefficient pointer move together, LG cache is
-    // invalidated).  user_mute is a plain bool so the apply is just a
-    // store + notify_param_write, suppressed by the bulk bracket.
-    {
-        update_user_volume(in->user_volume.user_volume_db);
-        user_mute = (in->user_volume.user_mute != 0);
-        uint8_t mv = user_mute ? 1 : 0;
-        notify_param_write(offsetof(WireBulkParams, user_volume.user_mute),
-                           sizeof(uint8_t), &mv);
-    }
 
     // Crossover bands.  Output rows applied; input rows skipped (crossover is
     // output-channel-only).  Band-field is always overwritten with the wire
@@ -779,31 +772,6 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
         spatial_update_pending = true;
     }
 
-    // Output limiter (V32+).  Follows output_config_mode like the pins: in
-    // INDEPENDENT mode a bulk push leaves the device-global settings alone.
-    // Values are sanitized in limiter_apply_config.
-    if (apply_pins) {
-        for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-            const WireLimiterOutput *w = &in->limiter.outputs[k];
-            limiter_config[k].enabled      = (w->enabled != 0);
-            limiter_config[k].link_group   = w->link_group;
-            limiter_config[k].threshold_db = w->threshold_db;
-            limiter_config[k].release_ms   = w->release_ms;
-        }
-        limiter_update_pending = true;
-    }
-
-    // AC-3 decode config (V37+).  Follows output_config_mode like the limiter;
-    // 0 = absent keeps the live value, out-of-range values take the defaults.
-    if (apply_pins) {
-        Ac3Config c = ac3_config;
-        if (in->ac3.enabled_p1)       c.enabled       = (uint8_t)(in->ac3.enabled_p1 - 1);
-        if (in->ac3.drc_mode_p1)      c.drc_mode      = (uint8_t)(in->ac3.drc_mode_p1 - 1);
-        if (in->ac3.dialnorm_mode_p1) c.dialnorm_mode = (uint8_t)(in->ac3.dialnorm_mode_p1 - 1);
-        ac3_config_sanitize(&c);
-        ac3_config = c;
-    }
-
     // Upmixer profiles (V25+, both profiles V35+).  RP2350 only; RP2040 ignores
     // the sections.  upmix_packet_to_config() sanitizes; floats clamp at recompute.
 #if PICO_RP2350
@@ -829,6 +797,8 @@ int bulk_params_apply(const WireBulkParams *in, bool apply_pins) {
 
     // Channel links (V39+).  The values above stand as sent, linked or not.
     links_load(in->links.entries);
+
+    if (in->header.flags & WIRE_FLAG_DEVICE) apply_device_sections(in);
 
     // Close the bulk bracket — emits BULK_INVALIDATED(source=BULK_SET).
     notify_end_bulk();

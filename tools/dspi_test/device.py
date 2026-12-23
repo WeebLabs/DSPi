@@ -290,7 +290,7 @@ class DspiDevice:
 
     def _require_paged(self):
         # 1.1.6 ignores wIndex and would run a paged command as the old opcode
-        # with the same number (0x53 is FACTORY_RESET), so probe first (plan 5.14).
+        # with the same number, some of them destructive, so probe first (plan 5.14).
         if self._paged_ok is None:
             self.protocol_info()
         if not self._paged_ok:

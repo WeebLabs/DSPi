@@ -1,11 +1,13 @@
 # Automations
 
-*Spec version 3; caps v28, directory V31, `CS` page revision 3. Implemented in
+*Spec version 3; caps v28, `CS` page revision 4. Implemented in
 `cs_automation.c`, host-tested, and run on an RP2350 board (section 8). Companion to
 `control_surfaces_macros_spec.md`, which stays authoritative for macro steps,
 channel masks and the sequencer.*
 
-*Last updated: 2026-12-23 (future work added, section 11).
+*Last updated: 2026-12-23 (every edit saves itself; changes made by an automatic
+run are not saved; storage in the settings log, section 5).
+Previously 2026-12-23 (future work added, section 11).
 Previously 2026-12-22 (bench results; level terms pause for a restart of any
 input, not only S/PDIF). Earlier the same day: brought in line with the
 implementation (paused terms, own-change marks without channels, shared refill
@@ -202,8 +204,8 @@ armed and empty, and a migrated directory needs no seeding.
 ## 3. Commands (`CS` page 0x0A)
 
 These follow the existing CS conventions. SETs are deferred single-deep
-handoffs applied on the main loop, applies are live previews, `CS.SAVE`
-persists and `CS.REVERT` restores. The `cs_last_slot` tag for a trigger SET is
+handoffs applied on the main loop. Every change saves itself
+(see "Saving device settings" in `../commands.md`). The `cs_last_slot` tag for a trigger SET is
 `0x70 | automation`.
 
 | Command | Cmd | Dir | Address | Size | Notes |
@@ -263,7 +265,7 @@ State the device is in the middle of replacing must never look like an event.
 Three rules cover this. In each, a paused term keeps its state and its timers do
 not advance.
 
-1. **All terms pause** while `preset_load_pending`, `factory_reset_pending`,
+1. **All terms pause** while `preset_load_pending`, `sound_reset_pending`,
    `bulk_params_pending` or `input_source_change_pending` is set.
 2. **S/PDIF terms pause** (`SPDIF_LOCK`, `SPDIF_FORMAT`, `LG_PRESENT`,
    `LG_MUTED`, `LEVEL`, `INPUT_LEVEL_MAX`) from `spdif_input_suspend()` until the receiver has been locked
@@ -282,7 +284,7 @@ stays pending until the term can be read.
 Rule 2 is needed because preset loads and most flash writes suspend the
 receiver, and suspending it resets the format detector to PCM. Without the
 rule, the example in section 1.4 would reload its preset until the breaker
-stopped it, and a `CS.SAVE` from Console would fire DTS automations. The 200 ms
+stopped it, and a save of any setting would fire DTS automations. The 200 ms
 covers two of the longest legal gaps between DTS bursts, 4096 frames, which is
 93 ms at 44.1 kHz.
 
@@ -325,9 +327,9 @@ Console should warn when a macro's delays add up to more than 10 s, and
 
 ### 4.4 Boot, edits and re-arming
 
-After a trigger edit, a `CS.REVERT` or re-arming, every event term takes its
+After a trigger edit, a discarded save hold or re-arming, every event term takes its
 current value as its state without firing. Pending runs of an edited automation
-are cleared, and `CS.REVERT` clears all of them.
+are cleared, and a discarded save hold clears all of them.
 
 At boot, sources take time to appear. An S/PDIF input may lock 300 ms after
 power-on and Wi-Fi may join several seconds later. A 10 s **boot window**
@@ -385,13 +387,12 @@ Manual fires still work.
 
 One budget catches both kinds of loop. A fast loop trips after 8 runs. A slow
 one trips once it has averaged more than 20 runs an hour for long enough, which
-a rate limit over a few seconds would never notice. That matters because a load
-of a different preset writes the directory sector each time. A loop slower than
-one run every 3 minutes is not caught, which caps the wear from one automation
-at 480 directory writes a day with one preset load per run.
+a rate limit over a few seconds would never notice. An automatic run writes
+nothing to flash unless a step saves a preset, because what it changes is
+temporary.
 
 A tripped automation re-arms with a full budget at boot, on an edit of its
-trigger, on `CS.REVERT`, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1
+trigger, on a discarded save hold, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1
 only, so a macro cannot clear its own trip.
 
 ### 4.7 Global arm switch
@@ -399,8 +400,10 @@ only, so a macro cannot clear its own trip.
 When disarmed, no event fires and `pending_mask` is cleared. A running macro
 finishes. Manual fires and manual gating still work.
 
-The switch is part of the live CS config. Changing it marks the config dirty,
-`CS.SAVE` stores it, and an unsaved change is lost at reboot or `CS.REVERT`.
+The switch has a live and a configured position. `CS.AUTO_ARM` from a host moves
+both, and the configured one saves itself. A control or an automatic run moves
+only the live one, which lasts until a restart. `STORE.TEMPORARY` shows that and
+can keep or undo it.
 
 ### 4.8 Flash writes
 
@@ -408,45 +411,19 @@ A macro step that saves waits for the write as it does today. Sampling misses
 the 45 ms blackout. The receiver restart that follows the write is covered by
 rules 2 and 3 of section 4.2.
 
-## 5. Persistence (directory V31)
+## 5. Persistence
 
-The triggers are stored in the directory sector but kept out of the RAM
-directory cache. The engine holds the only RAM copy, its live one.
+The triggers and the configured arm switch are one settings record of 436 bytes
+(`CsAutoConfig`), apart from the bindings and macros. A damaged record loses the
+automations and nothing else. The engine holds the only RAM copy, its live one.
+Boot and a discarded save hold load it from flash. Firmware before 1.1.7-beta4
+kept the block in the directory sector (V31), which the first boot converts.
 
-| Addition | Bytes | Where | In the RAM cache |
-|---|---|---|---|
-| `previous_slot`, `reserved[3]` | 4 | end of `PresetDirectory`. Slot number + 1, 0 = none | yes |
-| `cs_auto` | 436 | `CsAutoConfig`, right after `PresetDirectory` in the sector | no |
-| `cs_auto_crc` | 4 | after `cs_auto` | no |
-
-The sector use grows from 3455 to 3899 of 4096 bytes, leaving 197 bytes.
-`DIR_VERSION_CURRENT` = 31. The V30 layout is the V31 prefix, so the migration
-is a prefix copy with the additions zeroed. `PRESET_DIRECTORY_V30_SIZE` and
-static asserts pin that prefix, so no frozen V30 struct is needed.
-
-The block has its own CRC, and the directory CRC covers only
-`PresetDirectory`. A damaged block then loses the automations and nothing else.
-`preset_stored_cs_auto()` returns the block in flash, or an all-zero one when
-the stored directory is older than V31 or either CRC does not match, so a
-directory that had to be rebuilt starts with no automations. Boot and
-`CS.REVERT` load the live copy through it.
-
-**Every directory write must carry the block.** The write erases the whole
-sector, and most directory writes have nothing to do with automations.
-`dir_flush()` therefore builds the sector in the flash stage from the RAM cache
-and one of two sources.
-
-- `CS.SAVE` writes the live triggers.
-- Every other write copies the stored block from flash before the erase. An
-  unsaved trigger edit must not be saved by a preset load.
-
-A failed write can leave the sector without a valid block while the live copy
-is still good. The write then reports the error as today, and the next
-`CS.SAVE` restores the block.
+`previous_slot` is part of the preset index record.
 
 `previous_slot` is updated wherever `last_active_slot` changes to a different
-slot through a preset load or save. That code already writes the directory, so
-it costs no extra flash write and "previous" survives a reboot. The boot load
+slot through a preset load or save. The index saves itself, so
+"previous" survives a reboot, unless an automatic run made the change. The boot load
 does not touch it. Deleting the preset it names clears it, and so does a boot
 load that makes it equal to the active slot.
 
@@ -456,7 +433,7 @@ platform and build, so they validate at apply time.
 
 Boot order is macros, bindings, then automations. Terms may name an aux output,
 which lives in a binding slot. Automations are device-global, like all CS
-config. Factory reset and preset load or save do not touch them.
+config. The sound reset and preset load or save do not touch them.
 
 Any later removal of a noun or channel must clear the terms that name it, as
 the V30 conversion does for macro steps.
@@ -495,32 +472,12 @@ between can put such a step back. A refusal there reports
 | Item | Bytes |
 |---|---|
 | Live `CsAutoConfig` | 436 |
-| Directory cache growth (`previous_slot`) | 4 |
 | SET handoff, event timers, thresholds, breaker, queue, counters | 244 on RP2040, 248 on RP2350 |
 
 Measured on clean builds, the feature costs 684 bytes of BSS on RP2040 and 688
 on RP2350, and about 6.6 KB of flash on RP2040 and 6.4 KB on RP2350. The code runs from flash. Nothing here
 is in the audio path, so none of it needs to be RAM-resident.
 
-On RP2040 the flash stage grows from 3584 to 4096 bytes, because the directory
-is the largest record it holds. The shared transient region is already 6400
-bytes there, so this adds no RAM. The spectrum analyser's capture buffer begins
-at 4352 (`TRANSIENT_RTA_OFFSET`), so flash writes still leave the analyser
-running, with 256 bytes of margin.
-RP2350 stages a larger preset slot and does not change.
-
-Automations with no enabled trigger are skipped, so a device with none
-configured pays one branch per tick. One tick evaluates at most 6 terms. A
-term over many channels reads each of them, and most reads are a single load.
-
-The exception is `LEVEL`, whose read is a `log10f` per channel. It would be
-costly on RP2040 with several terms over many channels. `LEVEL` and
-`INPUT_LEVEL_MAX` events therefore compare the raw peak with a threshold
-converted from dB once, when the trigger is applied. Conditions are only read
-when a run is about to start, so they convert each time.
-
-Both platforms get the full feature. Radio nouns validate only in radio
-builds.
 
 ## 8. Implementation notes
 
@@ -551,8 +508,6 @@ sequencer and noun table against a small device model, and
 - the breaker with a fast loop and a slow loop
 - the boot window with and without the flag
 - the manual gate
-- a preset load with unsaved trigger edits, which must keep the stored triggers
-  in flash and the edited ones live
 - `PRESET_PREVIOUS` after a repeated load of the same preset
 
 Bench checks on an RP2350 Pico 2 W, 2026-12-22. The scripts and logs are in
@@ -560,7 +515,7 @@ Bench checks on an RP2350 Pico 2 W, 2026-12-22. The scripts and logs are in
 the board itself, so it shares the board's clock and has no cable.
 - The section 1.4 pair ran three times in each direction with real DTS frames.
   Each change started exactly one run and none started a second.
-- `CS.SAVE`, a preset save and a preset picked by hand during DTS started no run.
+- A Control Surfaces save, a preset save and a preset picked by hand during DTS started no run.
 - `spdif_input_suspend()` to lock took 95 to 267 ms across all six rates, against
   the 3 s limit. The slowest was 44.1 kHz.
 - Ten saves during Bluetooth playback and ten during USB playback started no
@@ -583,8 +538,7 @@ Still outstanding:
 2. Are 8 runs and one back every 3 minutes the right breaker numbers? A lower
    rate protects the flash better, and a higher one tolerates busier sources.
 3. Are 3 events and 3 conditions the right limits? One more of either makes the
-   trigger 62 bytes, which still fits a SET, and leaves 133 bytes in the
-   directory sector. Four of each would need a split SET.
+   trigger 62 bytes, which still fits a SET. Four of each would need a split SET.
 4. Would a dedicated "audio present" noun with its own silence timer be easier
    to use? `INPUT_LEVEL_MAX` with a long `release` covers it for now.
 
@@ -592,8 +546,8 @@ Still outstanding:
 
 ### 11.1 Put it back when the condition ends
 
-*Added 2026-12-23. Not started. Needs phase 2 of `persistence_redesign_spec.md`,
-which makes the device keep the user's own value apart from the live one.*
+*Added 2026-12-23. Not started. Phase 2 of `persistence_redesign_spec.md`, now built,
+makes the device keep the user's own value apart from the live one.*
 
 Reversing an automation takes a second automation today, as in section 1.4. A
 per-automation option, "Put it back when the condition ends", would do it with

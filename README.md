@@ -456,10 +456,7 @@ DSPi has two volume stages. They multiply together inside each output's gain sta
 *   **User volume:** -60 to 0 dB in 1 dB steps. This is the USB host volume slider, and it can also be set from DSPi Console, a control surface, an external controller, or LG Sound Sync. Loudness compensation follows it.
 *   **Master volume:** A device-side ceiling from -127 to 0 dB, with -128 as a true mute. The host slider operates within whatever range master volume permits. It defaults to -20 dB at first boot.
 
-Master volume has two persistence modes:
-
-*   **Independent (default):** Master volume is a stand-alone device setting. It is saved on request and applied at every boot. Switching presets never moves it.
-*   **With preset:** Master volume is saved with each preset and restored on preset load. This is useful when presets target speaker setups with different sensitivity.
+Master volume belongs to the device, so switching presets never moves it. The device starts with the level you last used, or with a fixed level that you choose.
 
 ### Spectrum Analyser
 
@@ -501,14 +498,13 @@ See [`control_surfaces_spec.md`](Documentation/Features/control_surfaces_spec.md
 
 DSPi includes a 10-slot preset system that stores complete configurations in flash. A preset is always active; there is no "no preset" state.
 
-*   **10 Preset Slots:** Each slot stores the full DSP state, including preamps, EQ, crossovers, matrix, output gains/mutes/delays, loudness, tone, crossfeed, leveller, bass enhancement, tube, limiter, upmixer, and per-channel names. It can also store the active input source and the I/O configuration (output types, pins, I2S and MCK settings, input pins).
+*   **10 Preset Slots:** Each slot stores the full DSP state, including preamps, EQ, crossovers, matrix, output gains/mutes/delays, loudness, tone, crossfeed, leveller, bass enhancement, tube, upmixer, and per-channel names. It also stores the active input source.
 *   **Names:** Each preset and each channel can be given a name of up to 31 characters.
 *   **Startup Configuration:** Choose which preset loads on boot, either a specific slot or whichever slot was last active.
-*   **Output Config Mode:** Choose whether the I/O configuration travels with each preset (default) or is a single device-wide setting that preset loads leave alone.
-*   **Master Volume Mode:** Choose whether master volume is part of each preset or stored independently (default). See [Volume Controls](#volume-controls).
+*   **Device settings:** Pins, output types, clocks, output latency, the limiter, decode settings, master volume, and control surfaces belong to the device, and a preset load leaves them alone. They save themselves shortly after a change. By default a save waits three seconds after the last change, and it can be told to wait for silence instead.
 *   **Device-wide names:** The device name and the input source names are stored on the device, outside the presets.
 *   **Silent switching:** A preset load fades the outputs to silence, restarts them together so they stay sample-aligned, and fades back up. If a DAC hardware mute pin is configured, it is held during the restart.
-*   **Bulk Parameter Transfer:** The complete DSP state (6292 bytes) can be read or written in one transfer, or in chunks for Windows' 4 KB control-transfer limit.
+*   **Bulk Parameter Transfer:** The complete DSP state (6224 bytes) can be read or written in one transfer, or in chunks for Windows' 4 KB control-transfer limit.
 *   **Auto-Migration:** Presets saved by older firmware are upgraded transparently on first boot of new firmware.
 
 ---
@@ -696,7 +692,7 @@ In-depth specs for each subsystem are kept under [`Documentation/Features/`](Doc
 | Spectrum Analyser | [`spectrum_analyser_spec.md`](Documentation/Features/spectrum_analyser_spec.md) |
 | Signal Generator | [`test_signals_spec.md`](Documentation/Features/test_signals_spec.md) |
 | User Presets | [`user_presets_spec.md`](Documentation/Features/user_presets_spec.md) |
-| Output Config Mode | [`output_config_independent_load.md`](Documentation/Features/output_config_independent_load.md) |
+| Saving Settings | [`commands.md`](Documentation/commands.md), "Saving device settings" |
 | Silent State Changes | [`silent_state_changes_spec.md`](Documentation/Features/silent_state_changes_spec.md) |
 | Multichannel USB Input | [`usb_8ch_input_spec.md`](Documentation/Features/usb_8ch_input_spec.md) |
 | Input Switching | [`input_switching_spec.md`](Documentation/Features/input_switching_spec.md) |

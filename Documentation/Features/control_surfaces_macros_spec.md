@@ -4,7 +4,7 @@
 which remains authoritative for everything a single-channel binding does. A macro
 can also fire by itself, see `automations_spec.md` (caps v28).*
 
-*Last updated: 2026-12-22 (pointer to automations). Previously 2026-12-21 (target groups removed: every record holds its own
+*Last updated: 2026-12-23 (every edit saves itself). Previously 2026-12-22 (pointer to automations). Previously 2026-12-21 (target groups removed: every record holds its own
 channels; new command numbers for the reshaped records)*
 
 One physical control, IR command or macro step can act on several channels at
@@ -188,9 +188,9 @@ The three bytes after the `CS.CAPS` type table are `max_ir_commands`,
 
 All follow the existing CS conventions: SETs are deferred single-deep
 handoffs applied on the main loop with results in `cs_last_status` /
-`cs_last_slot`; applies are live-only previews; `CS.SAVE` persists the
-whole CS config in one directory write and `CS.REVERT` restores the stored
-one; the shared dirty flag covers all of it. `cs_last_slot` is `0x60 | macro`
+`cs_last_slot`. Every change takes effect at once and saves itself
+(see "Saving device settings" in `../commands.md`). The dirty
+flag of `CS.STATUS` is 1 while a change waits to be saved. `cs_last_slot` is `0x60 | macro`
 for macro header and step SETs and `0x80 | sub` for IR commands.
 
 | Command | Page | Cmd | Dir | Address (`wValue`) | Size | Notes |
@@ -262,7 +262,7 @@ The sequencer owns one op-state and one multi-channel context. Per step: wait
 out `pre_delay`, revalidate, resolve the action exactly as a button press on an
 equivalent binding would (anchor rule and fan-out included), then wait
 for the step's dispatches to leave the BUSY-pending state before starting
-the next step's delay. A queued preset load, factory reset or bulk apply
+the next step's delay. A queued preset load, sound reset or bulk apply
 also counts as unfinished work until it lands after the pipeline fade, and
 no step fires while one is queued, so later steps are never overwritten by
 it. Cancellation (new fire, `CS.MACRO_CANCEL`,
@@ -302,7 +302,7 @@ The sanitizer bound-checks each blob's version and reserved bytes and
 NUL-terminates names and labels on load. Channels and step records depend on
 the platform and validate at apply or fire time instead.
 
-Factory reset and preset load/save do not touch any of this. Like all CS
+The sound reset and preset load/save do not touch any of this. Like all CS
 config it is device-global.
 
 ## 6. Validation summary

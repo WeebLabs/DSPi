@@ -1,18 +1,18 @@
 # Device Name
 
-*Last updated: 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (the name goes live at once and saves itself). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 *Status: implemented, HW-untested*
 *Platforms: RP2040 + RP2350*
 
 Users can give a board a name of its own, such as "Living room" or "Rack left". The board stores the name, so it keeps it wherever it is plugged in: any DSPi Link hub, or straight into any DSPi Console. Before this feature the name lived only in the hub's preferences, keyed by serial, and was lost when the board moved.
 
-This is the board-level sibling of input source names (`input_source_names_spec.md`). It shares that feature's rules for length, staging, persistence and notification, and the two share one staging table in firmware.
+This is the board-level sibling of input source names (`input_source_names_spec.md`). It shares that feature's rules for length, storage and notification.
 
 ---
 
 ## 1. Model
 
-- **One name per board.** It is device-global. Preset save, preset load and factory reset leave it alone, as they do source names. Bulk params (`STORE.ALL_PARAMS`) do not carry it.
+- **One name per board.** It is device-global. Preset save, preset load and the sound reset leave it alone, as they do source names. Bulk params (`STORE.ALL_PARAMS`) do not carry it.
 - **Empty means default.** An all-zero name means the user has not named the board. Each host supplies its own fallback (the Console shows "DSPi (serial)"; a hub uses its stored name or "DSPi" plus the serial tail, section 5).
 - **Length.** Up to 31 bytes plus a NUL terminator, in a 32-byte field (`DEVICE_NAME_LEN`). Hosts should send printable ASCII, because the front panel font only covers characters 32-126.
 
@@ -34,27 +34,19 @@ Every firmware that speaks the paged protocol (1.1.7 and later) has `SYS.DEVICE_
 
 ## 3. Persistence
 
-The name is a 32-byte block appended to the preset directory at version 25 (`char device_name[32]`, after `input_source_names`).
-
-- **Migration.** V24 migrates by copying its whole data block (`PRESET_DIRECTORY_V24_SIZE`), and V23 and older keep their existing paths. Both leave the new block zero, which reads as unnamed.
-- **Why not fold into V24.** The current-version loader CRCs `sizeof(PresetDirectory)` bytes. A unit that ran the first V24 build holds a shorter V24 image, so a grown V24 would fail the CRC and drop every directory setting.
-- **Sanitize on load.** The load forces a NUL into the last byte.
-- **Sector budget.** The directory grows from 3407 to 3439 bytes of the 4096-byte sector.
-- **Downgrade.** Older firmware treats a V25 directory as missing, which resets every directory-stored setting, as earlier bumps did.
+The name is a device setting with its own settings record, and saves itself after a change (see "Saving device settings" in `../commands.md`). A load forces a NUL into the last byte. Older firmware kept it in the preset directory (V25), and the first boot of newer firmware converts it.
 
 ## 4. Apply timing and notification
 
-A SET is staged in the same per-entry table as the source names (an internal entry after the eight source entries) and flushed by the same main-loop pass, `input_source_names_apply_pending()`. That pass writes every staged name, source and board alike, in one directory flush inside `prepare_flash_write_operation()` / `complete_flash_write_operation_full()`. The full completion restarts every output together, so slot alignment is preserved. A rename costs a brief output restart.
+A SET takes effect at once. It is saved together with every other change that waits, so several renames in a row cost one interruption.
 
-A host that saves a board name and source names together should send the SETs back to back. If they all land before the main loop runs its pass, the user hears one restart instead of several. This is best effort, not a guarantee.
-
-After the flush the firmware pushes `NOTIFY_EVT_DEVICE_NAME` (0x10), in the same 40-byte layout as 0x0F with byte 4 zero:
+The firmware then pushes `NOTIFY_EVT_DEVICE_NAME` (0x10), in the same 40-byte layout as 0x0F with byte 4 zero:
 
 ```
 [ver=2, evt=0x10, flags=0, seq, 0, param_src, 0, 0, name[32]]   // 40 bytes
 ```
 
-The event fires even when the directory write fails. In that case the name lives in RAM until reboot, as it does for source names. I2C clients have no notification consumer and must re-read.
+The event does not wait for the save. I2C clients have no notification consumer and must re-read.
 
 ## 5. DSPi Link hubs
 

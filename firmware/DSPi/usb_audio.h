@@ -153,37 +153,9 @@ extern uint16_t i2s_mck_multiplier;
 // DEFERRED COMMAND FLAGS (written by vendor SET, read by main loop)
 // ----------------------------------------------------------------------------
 
-extern volatile bool flash_set_name_pending;
-extern uint8_t flash_set_name_slot;
-extern char    flash_set_name_buf[];
-
-extern volatile bool flash_set_startup_pending;
-extern uint8_t flash_set_startup_mode;
-extern uint8_t flash_set_startup_slot;
-
-extern volatile bool flash_set_output_config_mode_pending;
-extern uint8_t flash_set_output_config_mode_val;
-extern volatile bool flash_set_output_latency_pending;
-extern uint8_t flash_set_output_latency_id;
-extern volatile bool flash_save_output_config_pending;
-
-extern volatile bool flash_set_master_volume_mode_pending;
-extern uint8_t flash_set_master_volume_mode_val;
-extern volatile bool flash_save_master_volume_pending;
-
-// DAC hardware mute deferred state.  See usb_audio.c for documentation.
-// Declared here as forward-declared opaque-pointer-style — the full type
-// (DacHwMuteConfig from dac_hw_mute.h) is included in usb_audio.c.  This
-// header avoids dragging dac_hw_mute.h into every translation unit that
-// includes usb_audio.h.
-struct DacHwMuteConfig;
-extern volatile bool flash_set_dac_hw_mute_pending;
 extern volatile bool dac_hw_mute_test_pending;
 
-extern volatile bool flash_set_spdif_rx_pin_pending;
-
-// External control interface (UART / I2C) config apply+persist, deferred to
-// the main loop.  Last-status bytes feed XPORT.STATUS.
+// Queued control interface (UART / I2C) config.  Last-status bytes feed XPORT.STATUS.
 extern volatile bool ctrl_set_uart_pending;
 extern UartCtrlConfig ctrl_set_uart_val;
 extern volatile uint8_t ctrl_uart_last_status;
@@ -193,8 +165,9 @@ extern volatile uint8_t ctrl_i2c_last_status;
 
 extern volatile bool preset_save_pending;
 extern volatile bool preset_load_pending;
-extern volatile bool factory_reset_pending;
+extern volatile bool sound_reset_pending;
 extern volatile uint8_t pending_preset_load_slot;
+extern uint8_t pending_preset_load_by;
 extern volatile uint8_t pending_preset_save_slot;
 extern volatile uint16_t preset_delete_mask;
 

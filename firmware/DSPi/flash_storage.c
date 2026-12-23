@@ -28,6 +28,7 @@
 #include "bulk_params.h"     // WireBulkParams offsets for user_mute notify
 #include "crc32.h"
 #include "flash_write.h"
+#include "save_policy.h"
 #include "settings_records.h"
 #include "transient_region.h"
 #include "wiring_record.h"
@@ -160,8 +161,7 @@
 //   V43: Stereo spatializer appended (WireSpatialParams, 32 bytes, both
 //        platforms).  Older slots load the defaults with the stage off.
 //   V44: AC-3 decode config appended (enabled, DRC mode, dialnorm mode; 3
-//        bytes, both platforms).  Older slots load the defaults (apply is gated
-//        on version >= 44 in apply_output_config_from_mode()).
+//        bytes, both platforms).
 //   V45: The last output (the sub) is gone, leaving 8/4 outputs and 4/2 pin outputs.
 //        V21..V44 slots are rebuilt from PresetSlot_v44 by slot_from_v44() on load.
 //        PWM output type (2) with a right pin and quality level per slot appended;
@@ -448,8 +448,8 @@ typedef struct __attribute__((packed, may_alias)) {
     float    tube_trim_db;
     float    tube_reserved_f;
 
-    // V39: output limiter, one entry per output (see limiter.h).  Gated on
-    // version >= 39 in apply_output_config_from_mode(); values are sanitized on apply.
+    // V39: output limiter, one entry per output. Written for older firmware; only the
+    // importer reads it, like all device settings here.
     uint8_t  limiter_enabled[NUM_OUTPUT_CHANNELS];
     uint8_t  limiter_link_group[NUM_OUTPUT_CHANNELS];
     float    limiter_threshold_db[NUM_OUTPUT_CHANNELS];
@@ -461,8 +461,7 @@ typedef struct __attribute__((packed, may_alias)) {
     // V43: stereo spatializer, same layout as the wire section.  Gated on version >= 43.
     WireSpatialParams spatial;
 
-    // V44: AC-3 decode config (see ac3_config.h).  Gated on version >= 44 in
-    // apply_output_config_from_mode(); out-of-range values take the defaults.
+    // V44: AC-3 decode config.
     uint8_t  ac3_enabled;
     uint8_t  ac3_drc_mode;
     uint8_t  ac3_dialnorm_mode;
@@ -659,8 +658,6 @@ extern volatile float global_preamp_db[NUM_INPUT_CHANNELS];
 extern volatile int32_t global_preamp_mul[NUM_INPUT_CHANNELS];
 extern volatile float global_preamp_linear[NUM_INPUT_CHANNELS];
 extern volatile float master_volume_db;
-// Defined in usb_audio.c — clamps, emits v1/v2 host notifications.
-extern void update_master_volume(float db);
 extern volatile bool loudness_enabled;
 extern volatile float loudness_ref_spl;
 extern volatile float loudness_intensity_pct;
@@ -674,9 +671,8 @@ extern volatile bool leveller_update_pending;
 extern volatile bool leveller_reset_pending;
 extern MatrixMixer matrix_mixer;
 extern uint8_t output_pins[NUM_PIN_OUTPUTS];
-// Physical IO config live globals (defined in usb_audio.c; spdif_rx_pin and
-// active_input_source come from audio_input.h).  Owned by the output_config_mode
-// mechanism below.
+// Physical IO live globals (defined in usb_audio.c; spdif_rx_pin and
+// active_input_source come from audio_input.h).
 extern uint8_t  output_types[];
 extern uint8_t  i2s_bck_pin;
 extern uint8_t  i2s_mck_pin;
@@ -714,136 +710,6 @@ static float db_to_linear(float db) {
 // preset_save() builds a slot in the flash stage.
 _Static_assert(sizeof(PresetSlot) <= FLASH_STAGE_BYTES && sizeof(PresetSlot) <= SLOT_BYTES,
                "a slot must fit the stage and its flash area");
-
-// ============================================================================
-// WIRING, LIMITER AND AC-3 SOURCE
-// ============================================================================
-//
-// output_config_mode says where the wiring, the output limiter and the AC-3 options come from:
-// the preset (WITH_PRESET) or the device's own records (INDEPENDENT).  The input source is
-// always the preset's.
-
-// A slot's wiring.  What it predates, or stores as unset, comes from the device's record.
-static void wiring_from_slot(const PresetSlot *slot, WiringRecord *cfg) {
-    settings_get(REC_WIRING, cfg);
-    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) cfg->output_pins[i] = slot->output_pins[i];
-    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) cfg->output_types[i] = slot->output_types[i];
-    cfg->i2s_bck_pin        = slot->i2s_bck_pin;
-    cfg->i2s_mck_pin        = slot->i2s_mck_pin;
-    cfg->i2s_mck_enabled    = slot->i2s_mck_enabled ? 1 : 0;
-    cfg->i2s_mck_multiplier = (slot->i2s_mck_multiplier == 1) ? 1 : 0;
-    if (slot->spdif_rx_pin != 0) cfg->spdif_rx_pin = slot->spdif_rx_pin;
-    if (slot->i2s_rx_pin != 0) cfg->i2s_rx_pin = slot->i2s_rx_pin;
-    cfg->i2s_input_rate_p1 = (uint8_t)(slot->i2s_input_rate + 1);
-
-    if (slot->version >= 22) {
-        if (slot->i2s_input_channels != 0) cfg->i2s_input_channels = slot->i2s_input_channels;
-        for (int p = 0; p < 3; p++)
-            if (slot->i2s_rx_pin_ext[p] != 0) cfg->i2s_rx_pin_ext[p] = slot->i2s_rx_pin_ext[p];
-    }
-    if (slot->version >= 23) {
-        cfg->adat_enabled = slot->adat_enabled ? 1 : 0;
-        if (slot->adat_pin != 0) cfg->adat_pin = slot->adat_pin;
-    }
-    if (slot->version >= 24) {
-        cfg->input_blocks = slot->version >= 41 ? slot->input_blocks
-                                                : input_blocks_from_legacy(slot->input_blocks);
-        for (int i = 0; i < 2; i++)
-            if (slot->spdif_rx_pin_ext[i] != 0) cfg->spdif_rx_pin_ext[i] = slot->spdif_rx_pin_ext[i];
-    }
-    if (slot->version >= 28 && slot->i2s_clock_mode <= 1) cfg->i2s_clock_mode = slot->i2s_clock_mode;
-    if (slot->version >= 29) {
-        if (slot->i2s_clock_pin_mode <= 1) cfg->i2s_clock_pin_mode = slot->i2s_clock_pin_mode;
-        if (slot->i2s_bck_pin_slave != 0) cfg->i2s_bck_pin_slave = slot->i2s_bck_pin_slave;
-    }
-    if (slot->version >= 32) {
-        cfg->adat_input_enabled = slot->adat_input_enabled ? 1 : 0;
-        if (slot->adat_input_clock_mode <= 1) cfg->adat_input_clock_mode = slot->adat_input_clock_mode;
-        if (slot->adat_input_pin != 0xFF) cfg->adat_input_pin = slot->adat_input_pin;
-    }
-    if (slot->version >= 35 && slot->spdif_rx_pin4 != 0) cfg->spdif_rx_pin4 = slot->spdif_rx_pin4;
-
-    // Slots before V45 predate PWM: partner pins, the default level, and never that type.
-    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
-        bool pwm = slot->version >= 45;
-        cfg->output_pins_r[i] = pwm ? slot->output_pins_r[i] : pin_pwm_partner(cfg->output_pins[i], 0xFF);
-        cfg->output_pwm_levels[i] = pwm ? slot->output_pwm_levels[i] : OUTPUT_PWM_LEVEL_DEFAULT;
-        if (!pwm && cfg->output_types[i] == OUTPUT_TYPE_PWM) cfg->output_types[i] = OUTPUT_TYPE_SPDIF;
-    }
-    wiring_check(cfg);
-}
-
-static void limiter_from_slot(const PresetSlot *slot) {
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        limiter_config[k].enabled      = (slot->limiter_enabled[k] != 0);
-        limiter_config[k].link_group   = slot->limiter_link_group[k];
-        limiter_config[k].threshold_db = slot->limiter_threshold_db[k];
-        limiter_config[k].release_ms   = slot->limiter_release_ms[k];
-    }
-}
-
-static void limiter_from_record(void) {
-    WireLimiterOutput rec[NUM_OUTPUT_CHANNELS];
-    settings_get(REC_LIMITER, rec);
-    for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
-        limiter_config[k].enabled      = (rec[k].enabled != 0);
-        limiter_config[k].link_group   = rec[k].link_group;
-        limiter_config[k].threshold_db = rec[k].threshold_db;
-        limiter_config[k].release_ms   = rec[k].release_ms;
-    }
-}
-
-static void ac3_from_slot(const PresetSlot *slot) {
-    Ac3Config c = { slot->ac3_enabled, slot->ac3_drc_mode, slot->ac3_dialnorm_mode };
-    ac3_config_sanitize(&c);
-    ac3_config = c;
-}
-
-// Re-derive the live physical IO config for a preset *context* change — the
-// exact analog of apply_master_volume_from_mode().  IO is sourced ONLY here;
-// apply_slot_to_live() / apply_factory_defaults() no longer touch it.
-//
-//   WITH_PRESET: IO travels with the preset.  A configured slot supplies it; an
-//     empty/factory-default context (slot_or_null == NULL) gets firmware
-//     defaults — exactly as EQ resets to flat.
-//   INDEPENDENT: IO is device-global.  Only a BOOT restore re-applies the
-//     device's records; runtime context changes leave the live IO untouched, so
-//     loading a preset never re-wires outputs.
-//
-// `slot_or_null` is the loaded slot, or NULL for an empty/factory context.
-// `is_boot` is true only on the power-on restore path.
-static void apply_output_config_from_mode(const PresetSlot *slot_or_null, bool is_boot) {
-    WiringRecord cfg;
-    const uint8_t pin_flags = is_boot ? PIN_VALIDATE_BOOT : 0;
-    if (device_settings.index.output_config_mode == OUTPUT_CONFIG_MODE_WITH_PRESET) {
-        if (slot_or_null) wiring_from_slot(slot_or_null, &cfg);
-        else              wiring_defaults(&cfg);
-        wiring_apply(&cfg, pin_flags);
-        // Slots before V39 carry no limiter: every output off at the defaults.
-        if (slot_or_null && slot_or_null->version >= 39) limiter_from_slot(slot_or_null);
-        else                                             limiter_config_defaults();
-        limiter_update_pending = true;
-        // Slots before V44 carry no AC-3 config: the defaults.
-        if (slot_or_null && slot_or_null->version >= 44) ac3_from_slot(slot_or_null);
-        else                                             ac3_config_defaults(&ac3_config);
-    } else if (is_boot) {
-        settings_get(REC_WIRING, &cfg);
-        wiring_apply(&cfg, pin_flags);
-        limiter_from_record();
-        limiter_update_pending = true;
-        settings_get(REC_AC3, &ac3_config);
-    } else {
-        // INDEPENDENT + runtime: live IO and limiter survive, but the preset's
-        // input source still has to claim its pins.
-        PinConfig pc;
-        PinValidateResult res;
-        pin_config_capture(&pc);
-        if (input_source_change_pending) pc.input_source = pending_input_source;
-        if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
-        pin_config_admit_source(&pc, pc.input_source);
-        pin_restore_apply(&pc, PIN_VALIDATE_FIXED_PINS, &res);
-    }
-}
 
 // ============================================================================
 // COLLECT / APPLY DSP STATE
@@ -899,11 +765,9 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
         slot->matrix_outputs[out].delay_ms = matrix_mixer.outputs[out].delay_ms;
     }
 
-    // Pin configuration (always stored; loaded per output_config_mode —
-    // WITH_PRESET applies it, INDEPENDENT ignores it in favor of the device's record).
+    // Pins and all other wiring below: stored for older firmware, not read on a load.
     memcpy(slot->output_pins, output_pins, sizeof(slot->output_pins));
 
-    // SPDIF RX pin: stored alongside output_pins, applied per output_config_mode.
     slot->spdif_rx_pin = spdif_rx_pin;
 
     // Input blocks (V41) and the SPDIF 2..4 pins (V24; input 4's pin V35), same apply model.
@@ -1079,7 +943,7 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
     memcpy(slot->output_types, output_types, NUM_SPDIF_INSTANCES);
     // Zero-pad remaining entries (RP2040 has 2 slots, array is 4)
     for (int i = NUM_SPDIF_INSTANCES; i < 4; i++) slot->output_types[i] = 0;
-    // PWM right pins and levels (V45), applied with the pins per output_config_mode.
+    // PWM right pins and levels (V45).
     memcpy(slot->output_pins_r, output_pins_r, sizeof(slot->output_pins_r));
     for (int i = 0; i < NUM_PIN_OUTPUTS; i++) slot->output_pwm_levels[i] = output_pwm_level_eventual((uint8_t)i);
     slot->i2s_bck_pin = i2s_bck_pin;
@@ -1137,48 +1001,6 @@ static void collect_live_state(PresetSlot *slot, uint8_t slot_index) {
     slot->crc32 = crc32_update(0, data_start, slot_data_size_for_version(SLOT_DATA_VERSION));
 }
 
-// Apply a dB value to the live master volume globals.  NaN/Inf falls back
-// to unity so a stale/garbage slot field can't silently mute the device.
-// Delegates to update_master_volume() (in usb_audio.c) for the actual
-// clamp + globals update + host notification, keeping a single canonical
-// path for any master-volume change.
-static void apply_master_volume_db(float db) {
-    if (!isfinite(db)) db = MASTER_VOL_MAX_DB;
-    update_master_volume(db);
-}
-
-// Re-derive the live master volume for a given preset *context*.  This is the
-// single source of truth for what master volume becomes whenever the active
-// preset context changes (preset load, active-slot delete, boot).  Callers that
-// only reset the DSP processing chain without switching context (factory reset)
-// must NOT call it — they leave the master-volume ceiling intact.
-//
-//   mode 1 (per-preset): master volume travels with the preset.  A configured
-//     V12+ slot carries its own value; any context without a per-preset value
-//     (an empty slot, or a legacy pre-V12 preset) is "factory defaults" and so
-//     gets the power-on default — exactly as EQ resets to flat, delays to zero.
-//   mode 0 (independent): master volume is decoupled from presets.  Only a BOOT
-//     restore re-applies the saved device-level value; runtime context changes
-//     leave the live value untouched, honoring the console contract "loading a
-//     preset never changes it".  See
-//     Documentation/Features/master_volume_independent_load.md.
-//
-// `slot_or_null` is the loaded slot, or NULL for an empty/factory-default
-// context.  `is_boot` is true only on the power-on restore path.
-static void apply_master_volume_from_mode(const PresetSlot *slot_or_null,
-                                          bool is_boot) {
-    if (device_settings.index.master_volume_mode == MASTER_VOLUME_MODE_WITH_PRESET) {
-        bool slot_has_value = slot_or_null && slot_or_null->version >= 12;
-        apply_master_volume_db(slot_has_value ? slot_or_null->master_volume_db
-                                              : MASTER_VOL_DEFAULT_DB);
-    } else if (is_boot) {
-        float db;
-        settings_get(REC_MASTER_VOLUME, &db);
-        apply_master_volume_db(db);
-    }
-    // Independent mode + runtime: intentionally a no-op (live value survives).
-}
-
 // Translate a filter type value stored by pre-V18 firmware into the current
 // FilterType numbering.  Pre-V18 stored crossover types at 8..39; V18 moved
 // them to 32..63 (putting the new first-order all-pass at 8 and leaving 9..31
@@ -1189,6 +1011,18 @@ static void apply_master_volume_from_mode(const PresetSlot *slot_or_null,
 static inline uint8_t remap_filter_type_pre_v18(uint8_t old_type) {
     if (old_type >= 8 && old_type <= 39) return (uint8_t)(old_type + 24);
     return old_type;
+}
+
+// The input a preset selected still has to get its pins; the rest of the wiring stays.
+static void claim_queued_input(void) {
+    if (!input_source_change_pending) return;
+    PinConfig pc;
+    PinValidateResult res;
+    pin_config_capture(&pc);
+    pc.input_source = pending_input_source;
+    if (i2s_clock_mode_change_pending) pc.clock_mode = pending_i2s_clock_mode;
+    pin_config_admit_source(&pc, pc.input_source);
+    pin_restore_apply(&pc, PIN_VALIDATE_FIXED_PINS, &res);
 }
 
 // Live IN1 and IN2 hold the same EQ and trim, so linking them changes nothing.
@@ -1203,11 +1037,8 @@ static bool stereo_inputs_match(void) {
 }
 
 // Apply a validated PresetSlot to the live DSP state.
-// Physical IO config (output pins/types, I2S MCK/BCK, SPDIF RX pin) and master
-// volume are *not* touched here — callers invoke apply_output_config_from_mode()
-// and apply_master_volume_from_mode() separately after this returns, so each is
-// sourced per its own mode (per-preset vs device-global) without requiring a
-// preset reload to take effect.
+// The slot also holds wiring, limiter, AC-3, LG Sound Sync and master volume. Those belong to
+// the device (settings_records.h) and are not read here.
 // Does NOT trigger filter recalculation — caller must do that.
 static void apply_slot_to_live(const PresetSlot *slot) {
     // EQ
@@ -1249,9 +1080,6 @@ static void apply_slot_to_live(const PresetSlot *slot) {
         global_preamp_linear[i] = linear;
     }
 
-    // Master volume is applied separately by callers via
-    // apply_master_volume_from_mode() so a mode change takes effect without
-    // a preset reload.
     // Bypass
     bypass_master_eq = (slot->bypass != 0);
 
@@ -1394,9 +1222,6 @@ static void apply_slot_to_live(const PresetSlot *slot) {
     }
     spatial_update_pending = true;
 
-    // Output limiter: sourced by apply_output_config_from_mode(), which follows
-    // output_config_mode like the physical IO config.
-
     // Upmixer (RP2350): every profile from defaults, then profile 0's v1 fields
     // (V33+), the v2 tail (V42) or routes migrated from the matrix, all through
     // the sanitizing decoder.  The pending flag always rises, so a load that turns
@@ -1472,10 +1297,6 @@ static void apply_slot_to_live(const PresetSlot *slot) {
         channel_delays_ms[CH_OUT_1 + out] = slot->matrix_outputs[out].delay_ms;
     }
 
-    // Pin configuration, output types, I2S MCK/BCK and the SPDIF RX pin are
-    // applied by apply_output_config_from_mode() (per output_config_mode), not
-    // here — see the PHYSICAL IO / OUTPUT CONFIG section above.
-
     // Channel names (V8+).  Pre-V8 slots predate output_types (V9+) and
     // input_source (V13+) too, so fall back to firmware boot defaults
     // (INPUT_SOURCE_USB, all-SPDIF outputs via NULL output_types).
@@ -1485,8 +1306,6 @@ static void apply_slot_to_live(const PresetSlot *slot) {
         for (int ch = 0; ch < NUM_CHANNELS; ch++)
             get_default_channel_name(ch, INPUT_SOURCE_USB, NULL, channel_names[ch]);
     }
-
-    // I2S/output-type config moved to apply_output_config_from_mode() (above).
 
     // Volume Leveller (V10+)
     if (slot->version >= 10) {
@@ -1520,51 +1339,15 @@ static void apply_slot_to_live(const PresetSlot *slot) {
     // Input source (V13+)
     if (slot->version >= 13) {
         uint8_t src = slot->input_source;
-        if (input_source_valid(src) && src != active_input_source) input_source_queue(src, INPUT_REQ_HAND);
+        uint8_t target = input_source_change_pending ? pending_input_source : active_input_source;
+        if (input_source_valid(src) && src != target) input_source_queue(src, INPUT_REQ_HAND);
     }
     // V12 and earlier: leave input source at current value (USB by default)
 
-    // LG Sound Sync per-preset toggle (V14+).  Pre-V14 slots fall back to
-    // the firmware default (off), so existing user presets continue to
-    // behave exactly as they always did until the user explicitly enables
-    // the feature and re-saves.  Using the public setter here is correct:
-    //   - We're inside preset_load's notify_begin_bulk() bracket, so the
-    //     PARAM_CHANGED it emits is suppressed (BULK_INVALIDATED at end
-    //     covers it).
-    //   - The setter's side-effects (demote+restore on disable, streak
-    //     reset on enable) are exactly what we want when a preset load
-    //     changes the gate.
-    //   - lg_sound_sync_on_preset_loaded() below handles the streaks-reset
-    //     case where the gate did NOT change but the TV state may have.
-    bool lg_en = (slot->version >= 14)
-                     ? (slot->lg_sound_sync_enabled != 0)
-                     : (LG_SOUND_SYNC_DEFAULT_ENABLED != 0);
-    /* Two calls, two responsibilities — keep both:
-     *   set_enabled() handles the enable-bit transition and its side-
-     *     effects (notify, streak reset on dis→en, demote+restore on
-     *     en→dis).  No-op when the loaded slot's enabled matches live.
-     *   on_preset_loaded() resets the detection streaks unconditionally
-     *     so the next tick re-evaluates the signature even when the
-     *     enable bit didn't change.  The TV may have changed state
-     *     during the preset transition, so volume/muted observed
-     *     before the load are non-authoritative.
-     * Dropping either call introduces a subtle bug — the redundancy in
-     * the en→dis case (both demote) is harmless and well worth the
-     * clarity of having each function own its single concern. */
-    lg_sound_sync_set_enabled(lg_en);
+    // Resets the detection streaks: what the TV sent before the load is no longer authoritative.
     lg_sound_sync_on_preset_loaded();
 
-    // User volume (V15+).  Pre-V15 slots leave user volume UNTOUCHED — the
-    // user wasn't expecting that preset to set their listening level when
-    // they originally saved it, so don't surprise them on load.  Asymmetric
-    // vs master volume, which always applies a value (independent or per-
-    // preset) — but master volume's "default" is the device's saved value,
-    // which user volume doesn't have.  When this hook IS taken, route the
-    // restore through update_user_volume() so vol_mul + the loudness
-    // coefficient pointer + the LG cache invalidation + the v2 notify all
-    // happen via the single funnel, the same path ROUTE.USER_VOLUME uses.
-    // The notify's PARAM_CHANGED is suppressed by the surrounding bulk
-    // bracket; BULK_INVALIDATED at notify_end_bulk() covers it.
+    // User volume (V15+), through its one funnel. Older slots leave it alone.
     if (slot->version >= 15) {
         uint8_t idx = slot->user_vol_index;
         if (idx > CENTER_VOLUME_INDEX) idx = CENTER_VOLUME_INDEX;
@@ -1808,14 +1591,114 @@ static const PresetSlot *validate_slot(uint8_t slot, uint8_t *err) {
 }
 
 // ============================================================================
+// DEVICE SETTINGS IN OLD SLOTS (for settings_import.c)
+// ============================================================================
+
+// Fields the slot predates, or stores as unset, keep what `cfg` holds.
+static void wiring_from_slot(const PresetSlot *slot, WiringRecord *cfg) {
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) cfg->output_pins[i] = slot->output_pins[i];
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) cfg->output_types[i] = slot->output_types[i];
+    cfg->i2s_bck_pin        = slot->i2s_bck_pin;
+    cfg->i2s_mck_pin        = slot->i2s_mck_pin;
+    cfg->i2s_mck_enabled    = slot->i2s_mck_enabled ? 1 : 0;
+    cfg->i2s_mck_multiplier = (slot->i2s_mck_multiplier == 1) ? 1 : 0;
+    if (slot->spdif_rx_pin != 0) cfg->spdif_rx_pin = slot->spdif_rx_pin;
+    if (slot->i2s_rx_pin != 0) cfg->i2s_rx_pin = slot->i2s_rx_pin;
+    cfg->i2s_input_rate_p1 = (uint8_t)(slot->i2s_input_rate + 1);
+
+    if (slot->version >= 22) {
+        if (slot->i2s_input_channels != 0) cfg->i2s_input_channels = slot->i2s_input_channels;
+        for (int p = 0; p < 3; p++)
+            if (slot->i2s_rx_pin_ext[p] != 0) cfg->i2s_rx_pin_ext[p] = slot->i2s_rx_pin_ext[p];
+    }
+    if (slot->version >= 23) {
+        cfg->adat_enabled = slot->adat_enabled ? 1 : 0;
+        if (slot->adat_pin != 0) cfg->adat_pin = slot->adat_pin;
+    }
+    if (slot->version >= 24) {
+        cfg->input_blocks = slot->version >= 41 ? slot->input_blocks
+                                                : input_blocks_from_legacy(slot->input_blocks);
+        for (int i = 0; i < 2; i++)
+            if (slot->spdif_rx_pin_ext[i] != 0) cfg->spdif_rx_pin_ext[i] = slot->spdif_rx_pin_ext[i];
+    }
+    if (slot->version >= 28 && slot->i2s_clock_mode <= 1) cfg->i2s_clock_mode = slot->i2s_clock_mode;
+    if (slot->version >= 29) {
+        if (slot->i2s_clock_pin_mode <= 1) cfg->i2s_clock_pin_mode = slot->i2s_clock_pin_mode;
+        if (slot->i2s_bck_pin_slave != 0) cfg->i2s_bck_pin_slave = slot->i2s_bck_pin_slave;
+    }
+    if (slot->version >= 32) {
+        cfg->adat_input_enabled = slot->adat_input_enabled ? 1 : 0;
+        if (slot->adat_input_clock_mode <= 1) cfg->adat_input_clock_mode = slot->adat_input_clock_mode;
+        if (slot->adat_input_pin != 0xFF) cfg->adat_input_pin = slot->adat_input_pin;
+    }
+    if (slot->version >= 35 && slot->spdif_rx_pin4 != 0) cfg->spdif_rx_pin4 = slot->spdif_rx_pin4;
+
+    // Slots before V45 predate PWM: partner pins, the default level, and never that type.
+    for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
+        bool pwm = slot->version >= 45;
+        cfg->output_pins_r[i] = pwm ? slot->output_pins_r[i] : pin_pwm_partner(cfg->output_pins[i], 0xFF);
+        cfg->output_pwm_levels[i] = pwm ? slot->output_pwm_levels[i] : OUTPUT_PWM_LEVEL_DEFAULT;
+        if (!pwm && cfg->output_types[i] == OUTPUT_TYPE_PWM) cfg->output_types[i] = OUTPUT_TYPE_SPDIF;
+    }
+    wiring_check(cfg);
+}
+
+bool preset_old_device_settings(uint8_t slot, PresetOldDevice *d) {
+    uint8_t err;
+    const PresetSlot *s = validate_slot(slot, &err);
+    if (!s) return false;
+    wiring_from_slot(s, &d->wiring);
+    if (s->version >= 39) {
+        for (int k = 0; k < NUM_OUTPUT_CHANNELS; k++)
+            d->limiter[k] = (LimiterOutputConfig){.enabled = s->limiter_enabled[k] != 0,
+                                                  .link_group = s->limiter_link_group[k],
+                                                  .threshold_db = s->limiter_threshold_db[k],
+                                                  .release_ms = s->limiter_release_ms[k]};
+    }
+    if (s->version >= 44) d->ac3 = (Ac3Config){s->ac3_enabled, s->ac3_drc_mode, s->ac3_dialnorm_mode};
+    d->lg_sound_sync = s->lg_sound_sync_enabled != 0;
+    d->master_volume_db = s->master_volume_db;
+    d->user_volume = (int16_t)(((int32_t)s->user_vol_index - CENTER_VOLUME_INDEX) * 256);
+    d->input_source = s->input_source;
+    return true;
+}
+
+// ============================================================================
 // PUBLIC PRESET API
 // ============================================================================
 
+// What is running. The stored index (device_settings.index) follows only a person's choice, so an
+// automation's load does not change what the device starts with.
+static uint8_t s_active_slot;
+static uint8_t s_previous_slot;   // slot + 1, 0 = none
+
 // Loading or saving the active slot again leaves "previous" alone.
-static void set_active(uint8_t slot) {
-    if (slot != device_settings.index.last_active_slot)
-        device_settings.index.previous_slot = (uint8_t)(device_settings.index.last_active_slot + 1);
+static void set_active(uint8_t slot, bool chosen) {
+    if (slot != s_active_slot) s_previous_slot = (uint8_t)(s_active_slot + 1);
+    s_active_slot = slot;
+    if (!chosen) return;
     device_settings.index.last_active_slot = slot;
+    device_settings.index.previous_slot = s_previous_slot;
+}
+
+uint8_t preset_active(void) { return s_active_slot; }
+
+uint8_t preset_get_previous(void) {
+    return s_previous_slot ? (uint8_t)(s_previous_slot - 1) : 0xFF;
+}
+
+void sound_state_replaced(void) {
+    float rate = (float)audio_state.freq;
+    dsp_recalculate_all_filters(rate);
+    dsp_update_delay_samples(rate);
+    // Audio still in the delay lines, the limiter's lookahead included, belongs to the old state.
+    delay_lines_clear();
+    limiter_reset_all();
+    Core1Mode new_mode = derive_core1_mode();
+    if (new_mode != core1_mode) {
+        core1_mode = new_mode;
+        __sev();
+    }
 }
 
 uint8_t preset_save(uint8_t slot) {
@@ -1837,8 +1720,9 @@ uint8_t preset_save(uint8_t slot) {
     }
 
     device_settings.index.slot_occupied |= (1u << slot);
-    set_active(slot);
-    return settings_save(REC_BIT(REC_PRESET_INDEX));
+    set_active(slot, true);
+    save_policy_sound_clean();
+    return save_policy_write(REC_BIT(REC_PRESET_INDEX));
 }
 
 bool preset_load_needs_stage(uint8_t slot) {
@@ -1852,71 +1736,33 @@ uint8_t preset_load(uint8_t slot) {
     // NOTE: muting is now handled by prepare_pipeline_reset() in the main
     // loop caller, which also waits for Core 1 idle before we modify state.
 
+    // Checked before anything is touched or announced, so a retry starts clean.
+    if (preset_load_needs_stage(slot) && !transient_region_flash_holds()) return PRESET_ERR_BUSY;
+
+    const PresetSlot *s = NULL;
+    if (device_settings.index.slot_occupied & (1u << slot)) {
+        uint8_t err;
+        s = validate_slot(slot, &err);
+        if (!s) {
+            preset_loading = false;
+            return err;
+        }
+    }
+
     // Bracket the wholesale state rewrite so per-field param_write calls
     // are suppressed; notify_end_bulk() emits a single BULK_INVALIDATED.
     // PRESET_LOADED is pushed here (ahead of the bulk) so the host sees
     // the two events in order: preset-loaded, then invalidate.
-    // A pre-V45 slot is rebuilt in the flash stage, so it needs the region even
-    // when the caller could not take it; held until the reads below are done.
-    // Without it nothing is touched or announced, so a retry starts clean.
-    bool took_region = false;
-    bool occupied = (device_settings.index.slot_occupied & (1u << slot)) != 0;
-    if (occupied && SLOT_ADDR(slot)->version < SLOT_LAYOUT_VERSION && !transient_region_flash_holds()) {
-        took_region = transient_region_flash_acquire();
-        if (!took_region) return PRESET_ERR_BUSY;
-    }
-
     notify_push_preset_loaded(slot);
     notify_begin_bulk(PARAM_SRC_PRESET);
 
-    const PresetSlot *loaded_slot = NULL;
-    if (occupied) {
-        // Slot has user data — validate and load it
-        uint8_t err;
-        const PresetSlot *s = validate_slot(slot, &err);
-        if (!s) {
-            if (took_region) transient_region_flash_release();
-            preset_loading = false;
-            notify_end_bulk();
-            return err;
-        }
-        apply_slot_to_live(s);
-        loaded_slot = s;
-    } else {
-        // Slot not configured — apply factory defaults
-        apply_factory_defaults();
-    }
-    // Runtime context switch: re-derive master volume AND physical IO config for
-    // the loaded context (loaded_slot, or NULL for the empty/factory case).  In
-    // each subsystem's independent mode this is a no-op so the live value
-    // survives — loading a preset never changes a device-global setting.
-    apply_master_volume_from_mode(loaded_slot, false);
-    apply_output_config_from_mode(loaded_slot, false);
-
-    // Recalculate filters and delays for the current sample rate
-    extern volatile AudioState audio_state;
-    float rate = (float)audio_state.freq;
-    dsp_recalculate_all_filters(rate);
-    dsp_update_delay_samples(rate);
-
-    // Zero all delay line buffers.  Without this, stale audio from the
-    // previous preset's delay lines bleeds through — e.g. switching from
-    // a 40ms delay to 0ms would replay ~40ms of old audio as the write
-    // index wraps past the old data.
-    delay_lines_clear();
-    limiter_reset_all();   // its lookahead rings are delay lines too
-
-    // Transition Core 1 mode to match the new output enable state
-    Core1Mode new_mode = derive_core1_mode();
-    if (new_mode != core1_mode) {
-        core1_mode = new_mode;
-        __sev();  // Wake Core 1 to pick up mode change
-    }
-
-    // Best effort: the preset is loaded either way.  Last, as the save reuses the stage.
-    set_active(slot);
-    settings_save_or_defer(REC_BIT(REC_PRESET_INDEX));
-    if (took_region) transient_region_flash_release();
+    if (s) apply_slot_to_live(s);
+    else   apply_factory_defaults();
+    claim_queued_input();
+    sound_state_replaced();
+    set_active(slot, save_change_origin() != CHANGE_AUTOMATIC);
+    save_policy_changed(REC_PRESET_INDEX);
+    save_policy_sound_clean();
 
     // Close the bulk bracket; emits one BULK_INVALIDATED with source=PRESET.
     notify_end_bulk();
@@ -1937,36 +1783,19 @@ uint8_t preset_delete(uint8_t slot) {
     device_settings.index.slot_occupied &= ~(1u << slot);
     memset(device_settings.preset_names[slot], 0, PRESET_NAME_LEN);
     if (device_settings.index.previous_slot == slot + 1) device_settings.index.previous_slot = 0;
-    settings_save_or_defer(REC_BIT(REC_PRESET_INDEX) | REC_BIT(REC_PRESET_NAMES));
+    if (s_previous_slot == slot + 1) s_previous_slot = 0;
+    uint8_t status = save_policy_write(REC_BIT(REC_PRESET_INDEX) | REC_BIT(REC_PRESET_NAMES));
 
-    // If deleting the active slot, apply factory defaults to live state
-    if (slot == device_settings.index.last_active_slot) {
+    if (slot == s_active_slot) {
         // Not PRESET_MUTE_SAMPLES: that would cut a pending hardware-mute hold short.
         preset_mute_counter = flash_mute_hold_samples();
         preset_loading = true;
         __dmb();
-
         apply_factory_defaults();
-        // The active preset context is now empty — re-derive master volume and
-        // physical IO the same way loading an empty preset does (with-preset =>
-        // factory default, independent => untouched).
-        apply_master_volume_from_mode(NULL, false);
-        apply_output_config_from_mode(NULL, false);
-
-        extern volatile AudioState audio_state;
-        float rate = (float)audio_state.freq;
-        dsp_recalculate_all_filters(rate);
-        dsp_update_delay_samples(rate);
-
-        // Transition Core 1 mode (factory defaults disable outputs 2+)
-        Core1Mode new_mode = derive_core1_mode();
-        if (new_mode != core1_mode) {
-            core1_mode = new_mode;
-            __sev();
-        }
+        sound_state_replaced();
+        save_policy_sound_clean();
     }
-
-    return PRESET_OK;
+    return status;
 }
 
 uint8_t preset_get_name(uint8_t slot, char *name_out) {
@@ -1980,63 +1809,56 @@ uint8_t preset_set_name(uint8_t slot, const char *name) {
     // Copy name with guaranteed NUL termination
     memset(device_settings.preset_names[slot], 0, PRESET_NAME_LEN);
     strncpy(device_settings.preset_names[slot], name, PRESET_NAME_LEN - 1);
-    return settings_save(REC_BIT(REC_PRESET_NAMES));
-}
-
-uint8_t preset_set_startup(uint8_t mode, uint8_t default_slot) {
-    if (mode > PRESET_STARTUP_LAST_ACTIVE) return PRESET_ERR_INVALID_SLOT;
-    if (default_slot >= PRESET_SLOTS) return PRESET_ERR_INVALID_SLOT;
-    device_settings.index.startup_mode = mode;
-    device_settings.index.default_slot = default_slot;
-    return settings_save(REC_BIT(REC_PRESET_INDEX));
-}
-
-void preset_set_output_config_mode(uint8_t mode) {
-    if (mode > OUTPUT_CONFIG_MODE_WITH_PRESET) mode = OUTPUT_CONFIG_MODE_INDEPENDENT;
-    device_settings.index.output_config_mode = mode;
-    (void)settings_save(REC_BIT(REC_PRESET_INDEX));
-}
-
-void preset_set_master_volume_mode(uint8_t mode) {
-    if (mode > MASTER_VOLUME_MODE_WITH_PRESET) mode = MASTER_VOLUME_MODE_INDEPENDENT;
-    device_settings.index.master_volume_mode = mode;
-    (void)settings_save(REC_BIT(REC_PRESET_INDEX));
-}
-
-uint8_t preset_get_previous(void) {
-    uint8_t p = device_settings.index.previous_slot;
-    return (p >= 1 && p <= PRESET_SLOTS) ? (uint8_t)(p - 1) : 0xFF;
+    return PRESET_OK;
 }
 
 // ============================================================================
 // BOOT
 // ============================================================================
 
-void preset_boot_load(void) {
-    settings_init();
+// The device's own settings, and what a person last chose.
+static void apply_device_settings(void) {
+    const StartupConfig *start = &device_settings.startup;
+    settings_reapply(REC_LIMITER);
+    settings_reapply(REC_LG_SOUND_SYNC);
+    settings_reload(REC_AC3);
+    settings_reload(REC_STATUS_LED);
+    update_master_volume(start->volume_mode == STARTUP_VOLUME_FIXED ? start->volume_db
+                                                                    : device_settings.master_volume_db);
+    update_user_volume((float)device_settings.user_volume / 256.0f);
+    if (device_settings.input_source != active_input_source)
+        input_source_queue(device_settings.input_source, INPUT_REQ_HAND);
+}
 
-    PresetIndex *ix = &device_settings.index;
-    uint8_t slot = (ix->startup_mode == PRESET_STARTUP_LAST_ACTIVE) ? ix->last_active_slot
-                                                                    : ix->default_slot;
+void preset_boot_load(void) {
+    settings_init(save_policy_boot());
+    apply_device_settings();
+
+    const PresetIndex *ix = &device_settings.index;
+    const StartupConfig *start = &device_settings.startup;
+    uint8_t slot = start->preset_mode == PRESET_STARTUP_LAST_ACTIVE ? ix->last_active_slot
+                                                                    : start->preset_slot;
     // An empty or unreadable slot starts at the factory defaults.
     const PresetSlot *s = NULL;
     uint8_t err;
     if (ix->slot_occupied & (1u << slot)) s = validate_slot(slot, &err);
     if (s) apply_slot_to_live(s);
     else   apply_factory_defaults();
-    apply_master_volume_from_mode(s, true);
-    apply_output_config_from_mode(s, true);
+    s_active_slot = slot;
+    s_previous_slot = ix->previous_slot == slot + 1 ? 0 : ix->previous_slot;
 
-    ix->last_active_slot = slot;
-    if (ix->previous_slot == slot + 1) ix->previous_slot = 0;
+    // Last: it keeps the queued input's pins.
+    WiringRecord wiring;
+    settings_get(REC_WIRING, &wiring);
+    wiring_apply(&wiring, PIN_VALIDATE_BOOT);
 }
 
 // ============================================================================
 // FACTORY DEFAULTS
 // ============================================================================
 
-// Reset the live DSP state to factory defaults.
-// Does NOT modify the stored records or active slot tracking.
+// Resets the live sound to its defaults. Device settings, remembered values and the active slot
+// stay as they are.
 static void apply_factory_defaults(void) {
     dsp_init_default_filters();
 
@@ -2047,22 +1869,8 @@ static void apply_factory_defaults(void) {
         global_preamp_linear[i]  = 1.0f;
     }
 
-    // Master volume is intentionally NOT touched here.  This resets only the
-    // DSP processing chain; the master-volume ceiling is owned exclusively by
-    // apply_master_volume_from_mode(), which the preset-*context* callers
-    // (preset_load / preset_delete / preset_boot_load) invoke after this
-    // returns.  flash_factory_reset() deliberately does not, so a factory reset
-    // leaves the ceiling intact.  See
-    // Documentation/Features/master_volume_independent_load.md.
-
-    // Vendor user mute — session-only flag (not persisted); clear on factory
-    // reset so a previously-asserted vendor mute doesn't leave the device
-    // silent with no UI handle on it.  When called from flash_factory_reset()
-    // and preset_load() the surrounding bulk bracket suppresses this notify
-    // and emits BULK_INVALIDATED instead; from preset_delete() (active-slot
-    // branch) and preset_boot_load() the notify fires bare — same pattern as
-    // the pre-existing master-volume / lg-sound-sync notifies in those paths.
-    // Defensive guard avoids a no-op notify when already false.
+    // Session-only. Cleared so a forgotten mute cannot leave the device silent with nothing to
+    // show for it.
     if (user_mute) {
         user_mute = false;
         uint8_t v = 0;
@@ -2112,7 +1920,7 @@ static void apply_factory_defaults(void) {
     subharm_config.ceiling_db     = SUBHARM_DEFAULT_CEILING;
     subharm_config.select_mode    = SUBHARM_DEFAULT_SELECT_MODE;
     subharm_config.link_pairs     = SUBHARM_DEFAULT_LINK_PAIRS;
-    // The one place solo is written outside its own vendor SET: a factory reset
+    // The one place solo is written outside its own vendor SET: Reset Sound
     // must not leave the device monitoring the sub only.
     subharm_config.solo           = false;
     subharm_update_pending = true;
@@ -2139,8 +1947,6 @@ static void apply_factory_defaults(void) {
     tone_config_defaults();
     tone_settings_loaded();
 
-    // Output limiter: left to apply_output_config_from_mode() (see IO note above).
-
     // Stereo upmixer (RP2350-only): every profile disabled, default engine params.
 #if PICO_RP2350
     for (int p = 0; p < UPMIX_NUM_PROFILES; p++) upmix_profile_defaults(&upmix_profiles[p]);
@@ -2164,17 +1970,9 @@ static void apply_factory_defaults(void) {
         matrix_mixer.outputs[out].gain_linear = 1.0f;
     }
 
-    // Physical IO config (output pins/types, I2S MCK/BCK, SPDIF RX pin) is NOT
-    // reset here — it is owned by apply_output_config_from_mode(), which the
-    // preset-context callers invoke after this returns (WITH_PRESET → firmware
-    // IO defaults; INDEPENDENT → device-global value preserved).  Mirrors how
-    // master volume is left to apply_master_volume_from_mode().
-
     links_defaults(true);   // IN1/IN2, whose EQ and trim were reset alike above
 
-    // Reset channel names to factory defaults (USB input, all-SPDIF outputs).
-    // The source switch to USB is queued below; pass NULL for output_types so
-    // the function uses its all-SPDIF fallback for naming purposes.
+    // Named for USB input and all-S/PDIF outputs, whatever is wired: NULL selects that fallback.
     for (int ch = 0; ch < NUM_CHANNELS; ch++)
         get_default_channel_name(ch, INPUT_SOURCE_USB, NULL, channel_names[ch]);
 
@@ -2189,31 +1987,14 @@ static void apply_factory_defaults(void) {
     leveller_config.apply_mask = LEVELLER_DEFAULT_APPLY_MASK;
     leveller_update_pending = true;
     leveller_reset_pending = true;
-
-    // Input source: default to USB through the deferred switch handler, never by
-    // writing active_input_source.  Only the handler restores the USB rate and
-    // nominal dividers.  Also retargets an in-flight switch to another source.
-    if (active_input_source != INPUT_SOURCE_USB || input_source_change_pending)
-        input_source_queue(INPUT_SOURCE_USB, INPUT_REQ_HAND);
-
-    // LG Sound Sync — reset to firmware default (off).  Run through the
-    // public setter so any side-effects (demote, restore vol_mul) fire
-    // correctly if the feature happened to be active at the moment of
-    // factory reset.  Inside flash_factory_reset() this is bracketed by
-    // notify_begin_bulk(PARAM_SRC_FACTORY) so the PARAM_CHANGED is
-    // suppressed in favor of the single trailing BULK_INVALIDATED.
-    lg_sound_sync_set_enabled(LG_SOUND_SYNC_DEFAULT_ENABLED != 0);
 }
 
-void flash_factory_reset(void) {
-    // Bracket so per-field writes in apply_factory_defaults() are suppressed
-    // and the host sees exactly one BULK_INVALIDATED(source=FACTORY).
+void sound_reset(void) {
+    // Bracket so per-field writes are suppressed and the host sees exactly one
+    // BULK_INVALIDATED(source=FACTORY).
     notify_begin_bulk(PARAM_SRC_FACTORY);
     apply_factory_defaults();
-    // Physical IO: WITH_PRESET => reset to firmware defaults (matches the old
-    // factory-reset behavior); INDEPENDENT => leave the device-global config
-    // intact (a DSP factory reset shouldn't wipe device-level wiring — same
-    // philosophy as leaving the master-volume ceiling intact).
-    apply_output_config_from_mode(NULL, false);
+    sound_state_replaced();
+    save_policy_changed(REC_SOUND);   // again: a queued preset save may have run since the request
     notify_end_bulk();
 }

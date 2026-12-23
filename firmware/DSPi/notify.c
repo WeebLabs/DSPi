@@ -527,6 +527,18 @@ void notify_push_input_sources(uint16_t valid, uint16_t selectable) {
     restore_interrupts(flags);
 }
 
+void notify_push_save_state(uint16_t state, uint8_t seconds, uint8_t last_result) {
+    uint32_t flags = save_and_disable_interrupts();
+    uint8_t idx = ring_find_event_locked(NOTIFY_EVT_SAVE_STATE);
+    NotifyRingEntry e = { .event_id = NOTIFY_EVT_SAVE_STATE };
+    NotifyRingEntry *t = idx != 0xFF ? &notify_ring[idx] : &e;
+    memcpy(&t->value[0], &state, 2);
+    t->value[2] = seconds;
+    t->value[3] = last_result;
+    if (idx == 0xFF) ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+
 #ifdef DSPI_RADIO
 void notify_push_radio(uint8_t subsystem, uint8_t state, uint8_t reason) {
     uint32_t flags = save_and_disable_interrupts();
@@ -856,10 +868,11 @@ uint16_t notify_peek_next_for(NotifyConsumer c, uint8_t *out_buf, uint16_t max_l
         }
 
         case NOTIFY_EVT_INPUT_SOURCES:
-            // 8 bytes: valid mask, selectable mask, both u16 LE.
+        case NOTIFY_EVT_SAVE_STATE:
+            // 8 bytes: the four value bytes.
             if (max_len < 8) return 0;
             out_buf[0] = NOTIFY_V2_VERSION;
-            out_buf[1] = NOTIFY_EVT_INPUT_SOURCES;
+            out_buf[1] = e.event_id;
             out_buf[2] = 0;
             out_buf[3] = seq;
             memcpy(&out_buf[4], e.value, 4);

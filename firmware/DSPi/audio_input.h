@@ -121,7 +121,7 @@ bool pipeline_input_is_live(void);
 // True from a pipeline reset the device made until its input has streamed again for a moment.
 bool pipeline_input_restarting(void);
 
-// SPDIF RX pin (stored in the preset or the wiring record, by output_config_mode)
+// SPDIF RX pin (stored in the wiring record)
 extern uint8_t spdif_rx_pin;
 
 // GPIOs for the optional SPDIF inputs 2..4 ([0] = SPDIF2 ... [2] = SPDIF4).
@@ -154,6 +154,7 @@ extern uint32_t i2s_input_rate;
 // Deferred input source switch (set by vendor command, handled in main loop)
 extern volatile bool input_source_change_pending;
 extern volatile uint8_t pending_input_source;
+extern uint8_t pending_input_source_by;            // ParamSource of the request
 
 // Deferred I2S RX hot-swaps (set by vendor commands / bulk apply, handled
 // in main loop): data-pin change, and full restart after a BCK pin change

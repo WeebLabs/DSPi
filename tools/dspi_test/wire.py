@@ -41,5 +41,15 @@ PINS_OFF = off("pins") + 1
 PINS_R_OFF = PINS_OFF + MAX_PIN_OUTPUTS
 PWM_LEVELS_OFF = PINS_R_OFF + MAX_PIN_OUTPUTS
 
-# Physical IO sections a with-preset bulk SET applies (pins, I2S config, input config, DAC mute, ADAT).
+# Physical IO sections, applied only by a bulk SET that carries FLAG_DEVICE.
 IO_SECTIONS = [span(s) for s in ("pins", "i2s_config", "input_config", "dac_hw_mute", "adat_config")]
+
+HEADER_FLAGS_OFF = 12               # WireHeader.flags, u32; a GET always sends 0
+FLAG_DEVICE = 0x01                  # a SET applies the device sections too, not only the sound
+
+
+def device_blob(blob, device=True) -> bytes:
+    """`blob` with FLAG_DEVICE set (or cleared), ready for a STORE.ALL_PARAMS SET."""
+    b = bytearray(blob)
+    b[HEADER_FLAGS_OFF] = (b[HEADER_FLAGS_OFF] & ~FLAG_DEVICE) | (FLAG_DEVICE if device else 0)
+    return bytes(b)
