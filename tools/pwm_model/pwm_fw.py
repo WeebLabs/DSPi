@@ -31,7 +31,9 @@ class Cfg(ctypes.Structure):
                 ("level", ctypes.c_uint8)]
 
 
-def build_fw(extra=()):
+def build_fw(extra=(), mul32=1):
+    """mul32 picks High's arithmetic: 1 as on the RP2350, 0 as on the RP2040."""
+    extra = [*extra, f"-DPWM_MOD_HIGH_MUL32={mul32}"]
     tag = "_".join(a.strip("-").replace("=", "") for a in extra) or "plain"
     out = os.path.join(BUILD, f"pwm_mod_{tag}.dylib")
     subprocess.check_call(["cc", "-O2", "-shared", "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra,
@@ -57,12 +59,12 @@ def ubsan_flags():
         return None
 
 
-def build_proto(k, top, level):
+def build_proto(k, top, level, mul32=1):
     o = LEVEL_PROTO[level]
-    out = os.path.join(BUILD, f"pwm_kernel_{k}_{top}_{level}.dylib")
+    out = os.path.join(BUILD, f"pwm_kernel_{k}_{top}_{level}_{mul32}.dylib")
     subprocess.check_call(["cc", "-O2", "-shared", "-fwrapv", f"-DPWM_K={k}", f"-DPWM_TOP={top}",
                            f"-DPWM_INTERP={o['interp']}", f"-DPWM_CORRECT={o['correct']}",
-                           f"-DPWM_ORDER={o['order']}", "-o", out, PROTO_SRC])
+                           f"-DPWM_ORDER={o['order']}", f"-DPWM_MUL32={mul32}", "-o", out, PROTO_SRC])
     lib = ctypes.CDLL(out)
     lib.pwm_coeffs.argtypes = [ctypes.c_double, ctypes.c_void_p]
     return lib
@@ -78,6 +80,11 @@ def proto_block(lib, k, left, right, mod=0.97):
     lib.pwm_block(ctypes.byref(l), ctypes.byref(r), coef, left.ctypes, right.ctypes,
                   ctypes.c_uint32(len(left)), words.ctypes)
     return words, np.array(coef[:], dtype=np.int64)
+
+
+def clamp_top(words, top):
+    """The compare values as the pin plays them: anything past TOP is the same fully high pulse."""
+    return np.minimum(words & 0xFFFF, top) | (np.minimum(words >> 16, top) << 16)
 
 
 def fw_stream(lib, level, k, top, left, right, swap=False, chunks=None, ring_frames=512,

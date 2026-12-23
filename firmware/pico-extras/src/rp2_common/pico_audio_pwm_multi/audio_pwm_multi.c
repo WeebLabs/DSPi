@@ -596,6 +596,14 @@ bool audio_pwm_set_level(audio_pwm_instance_t *inst, pwm_level_t level) {
 // Start / stop
 // ---------------------------------------------------------------------------
 
+// Free-running SysTick on the processor clock, no interrupt; nothing else in the image uses it.
+static void systick_run(void) {
+    if (systick_hw->csr & SYST_CSR_ENABLE) return;
+    systick_hw->rvr = 0x00FFFFFFu;
+    systick_hw->cvr = 0;
+    systick_hw->csr = SYST_CSR_CLKSOURCE | SYST_CSR_ENABLE;
+}
+
 static bool prepare_one(audio_pwm_instance_t *inst) {
     if (!inst->ring || inst->freq == 0) return false;
     inst->enabled = false;
@@ -621,8 +629,7 @@ static bool prepare_one(audio_pwm_instance_t *inst) {
     return true;
 }
 
-// Start table filled by prepare; unused rows repeat row 0 so the work before the enable store
-// takes the same time for any slot count (a fixed PIO-to-PWM start offset).
+// Start table filled by prepare.
 static struct {
     io_rw_32 *ctr;
     uint32_t ctr_val;
@@ -630,11 +637,13 @@ static struct {
 } start_tab[PICO_AUDIO_PWM_MAX_INSTANCES];
 static audio_pwm_instance_t *start_inst[PICO_AUDIO_PWM_MAX_INSTANCES];
 static uint start_n;
+static uint32_t start_delay_cycles;
 static uint32_t start_slice_mask;
 
 uint32_t audio_pwm_enable_sync_prepare(audio_pwm_instance_t *instances[], uint count) {
     uint32_t mask = 0;
     uint n = 0;
+    systick_run();   // this core's own SysTick times the start
     pump_lock();
     for (uint i = 0; i < count && n < PICO_AUDIO_PWM_MAX_INSTANCES; i++) {
         audio_pwm_instance_t *inst = instances[i];
@@ -645,24 +654,46 @@ uint32_t audio_pwm_enable_sync_prepare(audio_pwm_instance_t *instances[], uint c
         start_tab[n].ctdreq = &dma_debug_hw->ch[inst->dma_channel].dbg_ctdreq;
         start_inst[n++] = inst;
     }
-    for (uint i = n; n && i < PICO_AUDIO_PWM_MAX_INSTANCES; i++) start_tab[i] = start_tab[0];
     start_n = n;
+    start_delay_cycles = n ? PWM_START_DELAY_CYCLES(start_inst[0]->cfg.k, start_inst[0]->cfg.top) : 0;
     start_slice_mask = mask;
     pump_unlock();
     return mask;
 }
 
-// Interrupts off. Freezes the slices, preloads the counters, clears any DREQ credit counted while
-// they ran (a DBG_CTDREQ write clears it), enables them in one store, then starts DMA well before
-// the first wrap (TOP cycles later). Time anchors restart here, so any prepare-to-start gap is safe.
-void __not_in_flash_func(audio_pwm_enable_sync_start)(uint32_t slice_mask) {
+#define START_ELAPSED(t0) (((t0) - systick_hw->cvr) & 0x00FFFFFFu)
+
+// Enables the slices `total` cycles after t0. A counted loop in RAM is stretched when DMA uses its
+// bank, so SysTick is polled up to the last few cycles; the asm keeps the store next to the loop.
+static __force_inline void start_enable_at(uint32_t t0, uint32_t total, uint32_t slice_mask) {
+    int32_t left;
+    do left = (int32_t)(total - START_ELAPSED(t0)); while (left > 24);
+    if (left < 0) left = 0;
+#if defined(__arm__)
+    io_rw_32 *en_set = hw_set_alias(&pwm_hw->en);
+    __asm__ volatile(".syntax unified\n.p2align 2\n1: subs %0, #3\n bcs 1b\n str %1, [%2]\n"
+                     : "+l"(left) : "l"(slice_mask), "l"(en_set) : "cc", "memory");
+#else
+    hw_set_bits(&pwm_hw->en, slice_mask);
+#endif
+}
+
+// Interrupts off. The PIO outputs start first, with nothing in front of them, and the slices exactly
+// start_delay_cycles later, timed by SysTick so the setup in between may vary. The setup freezes the
+// slices, preloads the counters and clears any DREQ credit counted while they ran (a DBG_CTDREQ write
+// clears it). DMA starts after the enable, well before the first wrap (TOP cycles later).
+void __not_in_flash_func(audio_pwm_enable_sync_start)(uint32_t slice_mask, io_rw_32 *pio_ctrl, uint32_t pio_bits) {
+    if (pio_bits) hw_set_bits(pio_ctrl, pio_bits);
+    uint32_t t0 = systick_hw->cvr;
     if (!slice_mask || slice_mask != start_slice_mask) return;
+    // Frozen pins hold one level, so the freeze waits until just before the enable.
+    while (START_ELAPSED(t0) < start_delay_cycles - PWM_START_SETUP_CYCLES) tight_loop_contents();
     hw_clear_bits(&pwm_hw->en, slice_mask);
-    for (uint i = 0; i < PICO_AUDIO_PWM_MAX_INSTANCES; i++) {
+    for (uint i = 0; i < start_n; i++) {
         *start_tab[i].ctr = start_tab[i].ctr_val;
         *start_tab[i].ctdreq = 0;
     }
-    hw_set_bits(&pwm_hw->en, slice_mask);
+    start_enable_at(t0, start_delay_cycles, slice_mask);
     for (uint i = 0; i < start_n; i++) {
 #if PICO_RP2350
         dma_channel_set_trans_count(start_inst[i]->dma_channel, dma_encode_endless_transfer_count(), true);
@@ -683,7 +714,7 @@ void __not_in_flash_func(audio_pwm_enable_sync_start)(uint32_t slice_mask) {
 void audio_pwm_enable_sync(audio_pwm_instance_t *instances[], uint count) {
     uint32_t mask = audio_pwm_enable_sync_prepare(instances, count);
     uint32_t save = save_and_disable_interrupts();
-    audio_pwm_enable_sync_start(mask);
+    audio_pwm_enable_sync_start(mask, NULL, 0);
     restore_interrupts(save);
 }
 
@@ -894,12 +925,7 @@ bool audio_pwm_pump_start(void) {
     if (a < 0) return false;
     pump_alarm = a;
     pump_irq_num = hardware_alarm_get_irq_num((uint)a);
-    // Free-running SysTick on the processor clock, no interrupt; nothing else in the image uses it.
-    if (!(systick_hw->csr & SYST_CSR_ENABLE)) {
-        systick_hw->rvr = 0x00FFFFFFu;
-        systick_hw->cvr = 0;
-        systick_hw->csr = SYST_CSR_CLKSOURCE | SYST_CSR_ENABLE;
-    }
+    systick_run();
     pump_cycles_per_us = (clock_get_hz(clk_sys) + 500000u) / 1000000u;
     irq_set_exclusive_handler(pump_irq_num, audio_pwm_pump_irq);
     irq_set_priority(pump_irq_num, AUDIO_PWM_PUMP_IRQ_PRIORITY);

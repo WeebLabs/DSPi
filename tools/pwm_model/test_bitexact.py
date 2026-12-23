@@ -1,7 +1,7 @@
 """Checks the firmware modulator word for word against the prototype's pwm_block.
 
-Every level at 44.1k, 48k and 96k, uneven chunks through a wrapping 512-frame ring and 512-word FIFO,
-both swap settings, built without -fwrapv and again under UBSan. Also checks that digital silence
+Every level at 44.1k, 48k and 96k, both forms of High's arithmetic (RP2350, RP2040), uneven chunks
+through a wrapping 512-frame ring and 512-word FIFO, both swap settings, plain and under UBSan. Also checks that digital silence
 plays the driver's hold word floor(TOP/2) at every rate and level. Exits non-zero on any failure.
 Usage: python3.14 test_bitexact.py
 """
@@ -54,14 +54,14 @@ def swap_halves(w):
     return ((w & 0xFFFF) << 16) | (w >> 16)
 
 
-def silence_check(lib, rname, k, top, left, right):
+def silence_check(lib, mul32, rname, k, top, left, right):
     """Silence from reset must be the hold word on every pulse, and after audio average to it."""
     hold = (top // 2) | ((top // 2) << 16)
     fails = 0
     for level in (fw.LOW, fw.MEDIUM, fw.HIGH):
         z = np.zeros(4000, np.int32)
         cold, _ = fw.fw_stream(lib, level, k, top, z, z)
-        ref, _ = fw.proto_block(fw.build_proto(k, top, level), k, z, z)
+        ref, _ = fw.proto_block(fw.build_proto(k, top, level, mul32), k, z, z)
         warm, _ = fw.fw_stream(lib, level, k, top, np.concatenate([left, z]), np.concatenate([right, z]))
         tail = warm[(len(left) + 400) * k:]
         # The shaper may idle in an out-of-band limit cycle after audio; its mean is still the hold word.
@@ -69,18 +69,17 @@ def silence_check(lib, rname, k, top, left, right):
         ok = (lib.pwm_mod_silence_word(top) == hold and np.all(cold == hold) and np.all(ref == hold)
               and dev < 2.0 ** -6)
         fails += not ok
-        print(f"{rname:>6} K={k} TOP={top} {fw.LEVEL_NAMES[level]:<6} silence = hold word {top // 2}: "
+        print(f"{rname:>6} K={k} TOP={top} {fw.LEVEL_NAMES[level]:<6} mul32={mul32} silence = hold word {top // 2}: "
               f"cold exact {bool(np.all(cold == hold))}, mean after audio off by {dev:.1e}  "
               f"{'PASS' if ok else 'FAIL'}")
     return fails
 
 
 def main():
-    builds = [("no -fwrapv", fw.build_fw())]
     ub = fw.ubsan_flags()
-    if ub:
-        builds.append(("UBSan", fw.build_fw(ub)))
-    else:
+    builds = [(f"{chip} {name}", fw.build_fw(flags, mul32), mul32) for mul32, chip in ((1, "RP2350"), (0, "RP2040"))
+              for name, flags in (("plain", ()), ("UBSan", ub)) if flags is not None]
+    if not ub:
         print("UBSan build not available on this compiler; skipped")
     rng = np.random.default_rng(7)
     fails = 0
@@ -88,27 +87,33 @@ def main():
     for rname, fs, k, top in RATES:
         left, right = stimulus(fs, seed=fs)
         for level in (fw.LOW, fw.MEDIUM, fw.HIGH):
-            proto = fw.build_proto(k, top, level)
-            ref, ref_c = fw.proto_block(proto, k, left, right)
-            ref, excursions[(rname, level)] = clamp_ref(ref, top)
-            for bname, lib in builds:
+            refs = {}
+            for mul32 in (1, 0):
+                ref, ref_c = fw.proto_block(fw.build_proto(k, top, level, mul32), k, left, right)
+                refs[mul32], excursions[(rname, level)] = clamp_ref(ref, top)
+            for bname, lib, mul32 in builds:
+                ref = refs[mul32]
                 for swap in (False, True):
                     chunks = list(rng.integers(1, fw.FIFO_WORDS // k + 1, 64))
                     got, got_c = fw.fw_stream(lib, level, k, top, left, right, swap=swap, chunks=chunks,
                                               ring_start=0xFFFFFFFF - 300, fifo_start=int(rng.integers(512)))
                     want = swap_halves(ref) if swap else ref
+                    if level == fw.HIGH and mul32:
+                        got = fw.clamp_top(got, top)
                     bad = np.nonzero(got != want)[0]
                     ok = len(bad) == 0 and np.array_equal(got_c, ref_c)
                     fails += not ok
                     msg = "PASS" if ok else (f"FAIL {len(bad)} words differ, first at word {bad[0]}"
                                              if len(bad) else "FAIL coefficients differ")
-                    print(f"{rname:>6} K={k} TOP={top} {fw.LEVEL_NAMES[level]:<6} {bname:<10} "
+                    print(f"{rname:>6} K={k} TOP={top} {fw.LEVEL_NAMES[level]:<6} {bname:<13} "
                           f"swap={int(swap)}  {len(want)} words  {msg}")
     print()
-    builds[0][1].pwm_mod_silence_word.restype = ctypes.c_uint32
     for rname, fs, k, top in RATES:
         left, right = stimulus(fs, seed=fs)
-        fails += silence_check(builds[0][1], rname, k, top, left, right)
+        for bname, lib, mul32 in builds:
+            if bname.endswith("plain"):
+                lib.pwm_mod_silence_word.restype = ctypes.c_uint32
+                fails += silence_check(lib, mul32, rname, k, top, left, right)
     print(f"\nPulses clamped to 0..TOP per config (each config plays 2 x {N} x K pulses):")
     for (rname, level), n in excursions.items():
         print(f"  {rname:>6} {fw.LEVEL_NAMES[level]:<6} {n}")

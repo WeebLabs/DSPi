@@ -36,6 +36,7 @@ typedef volatile uint32_t io_rw_32;
 #define FAKE_SYS_HZ 307200000u
 
 #define __not_in_flash_func(f) f
+#define __force_inline inline
 #define __dmb() fake_dmb()
 static inline void fake_dmb(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 

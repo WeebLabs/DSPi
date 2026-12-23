@@ -20,6 +20,16 @@
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "FIFO halves assume little-endian");
 typedef uint16_t __attribute__((may_alias)) pwm_half_t;
 
+// High on 32x32 high-word multiplies (SMMUL family) where the core has them; the M0+ uses 16-bit cubes.
+// The two forms differ in the last bits, and pwm_kernel.c has both (PWM_MUL32).
+#ifndef PWM_MOD_HIGH_MUL32
+#if defined(__ARM_FEATURE_DSP)
+#define PWM_MOD_HIGH_MUL32 1
+#else
+#define PWM_MOD_HIGH_MUL32 0
+#endif
+#endif
+
 // The prototype is built with -fwrapv. These keep the same two's-complement wrap without UB.
 PWM_MOD_INLINE int32_t wadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
 PWM_MOD_INLINE int32_t wsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
@@ -127,6 +137,10 @@ typedef struct {
     const int32_t *ring;  // this channel's word of ring frame 0
     uint32_t mask;
     pwm_half_t *h;        // this channel's half of FIFO word 0
+#if PWM_MOD_HIGH_MUL32
+    int32_t kt, kc;       // High: TOP and the pulse-shape correction times TOP, both halved sh times
+    uint32_t sh;          // High: 1 when TOP is too big for kt to fit unhalved, else 0
+#endif
 } pwm_chan_t;
 
 // Field by field: a struct assignment may become a memcpy call, which lives in flash.
@@ -138,6 +152,19 @@ PWM_MOD_INLINE void run_copy(pwm_run_t *d, const pwm_run_t *r) {
 PWM_MOD_INLINE void chan_copy(pwm_chan_t *d, const pwm_chan_t *c) {
     d->c = c->c; d->top = c->top; d->half = c->half; d->d0 = c->d0; d->centre = c->centre;
     d->span = c->span; d->ring = c->ring; d->mask = c->mask; d->h = c->h;
+#if PWM_MOD_HIGH_MUL32
+    d->kt = c->kt; d->kc = c->kc; d->sh = c->sh;
+#endif
+}
+
+// Field by field for the same reason: a partial initializer becomes a memset call.
+PWM_MOD_INLINE void chan_init(pwm_chan_t *c, const pwm_mod_cfg_t *cfg, int32_t half, int32_t d0, int32_t centre,
+                              uint32_t span, uint32_t mask) {
+    c->c = cfg->c; c->top = (int32_t)cfg->top; c->half = half; c->d0 = d0; c->centre = centre;
+    c->span = span; c->ring = NULL; c->mask = mask; c->h = NULL;
+#if PWM_MOD_HIGH_MUL32
+    c->kt = 0; c->kc = 0; c->sh = 0;
+#endif
 }
 
 #define LOW_LO 1048576   // Low fast-path bounds, derived in pwm_output_plan.md ("Kernel and pump speed pass")
@@ -168,6 +195,56 @@ PWM_MOD_INLINE int32_t pulse_med(pwm_run_t *r) {
     return quant3(r, p);
 }
 
+// High's pulse-shape correction is (u^3)''/24. The constants are 1.0125/24, tuned for the lowest
+// distortion at 10 kHz in the edge model (plan: "Correction constant").
+#if PWM_MOD_HIGH_MUL32
+#define HIGH_CORR 2831155   // 1.0125/24 in Q26
+#define HIGH_TOP_UNHALVED 511u
+
+// smmla and smmls: a plus or minus the high word of b * c, rounded down.
+#if defined(__ARM_FEATURE_DSP)
+PWM_MOD_INLINE int32_t smmul(int32_t a, int32_t b) {
+    int32_t r;
+    __asm__("smmul %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+PWM_MOD_INLINE int32_t smmla(int32_t a, int32_t b, int32_t c) {
+    int32_t r;
+    __asm__("smmla %0, %1, %2, %3" : "=r"(r) : "r"(b), "r"(c), "r"(a));
+    return r;
+}
+PWM_MOD_INLINE int32_t smmls(int32_t a, int32_t b, int32_t c) {
+    int32_t r;
+    __asm__("smmls %0, %1, %2, %3" : "=r"(r) : "r"(b), "r"(c), "r"(a));
+    return r;
+}
+// Q20 to a compare value, floored at 0 only: a compare value past TOP plays the same fully high pulse.
+PWM_MOD_INLINE int32_t q20_cc(int32_t t) {
+    int32_t r;
+    __asm__("usat %0, #16, %1, asr #20" : "=r"(r) : "r"(t));
+    return r;
+}
+#else
+PWM_MOD_INLINE int32_t smmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 32); }
+PWM_MOD_INLINE int32_t smmla(int32_t a, int32_t b, int32_t c) { return wadd(a, smmul(b, c)); }
+PWM_MOD_INLINE int32_t smmls(int32_t a, int32_t b, int32_t c) {
+    return wadd(a, (int32_t)(-((int64_t)b * c) >> 32));
+}
+PWM_MOD_INLINE int32_t q20_cc(int32_t t) { return t < 0 ? 0 : t >> 20; }
+#endif
+
+PWM_MOD_INLINE int32_t clamp_unit(int32_t d) {   // [0, 1) in Q30
+#if defined(__ARM_FEATURE_SAT)
+    return (int32_t)__builtin_arm_usat(d, 30);
+#else
+    return d < 0 ? 0 : d > 0x3FFFFFFF ? 0x3FFFFFFF : d;
+#endif
+}
+
+// Cube of a Q30 low fraction, Q26. A fraction past either rail still fits, but at a TOP that needs
+// halving the correction it makes could wrap the compare value, so pulse_high clamps there.
+PWM_MOD_INLINE int32_t pwm_cube(int32_t d) { return smmul(smmul(d, d), d); }
+#else
 // Cube of a Q30 low fraction, Q30, with the fraction clamped to [0, 1) on 15 bits (one USAT on the
 // M33). The cube stays below 2^30, so a second difference of three never wraps.
 PWM_MOD_INLINE int32_t pwm_cube(int32_t d) {
@@ -179,25 +256,45 @@ PWM_MOD_INLINE int32_t pwm_cube(int32_t d) {
 #endif
     return (int32_t)(((w * w) >> 15) * w);
 }
+#endif
 
-PWM_MOD_INLINE int32_t pulse_high(pwm_run_t *r, const pwm_chan_t *c) {
+// Returns a compare value. any_top false is only for channels whose sh is 0.
+PWM_MOD_INLINE int32_t pulse_high(const bool any_top, pwm_run_t *r, const pwm_chan_t *c) {
     // Phase-correct centres the LOW part of the period, so d is the low fraction (Q30). The
     // integrators run one pulse ahead, so the next pulse's cube is at hand for the second difference.
     int32_t d = (int32_t)r->i4;
     r->i2 += r->i1; r->i3 += r->i2; r->i4 -= r->i3;
-    int32_t cn = pwm_cube((int32_t)r->i4);
+    int32_t dn = (int32_t)r->i4;
+#if PWM_MOD_HIGH_MUL32
+    if (any_top && c->sh) dn = clamp_unit(dn);
+#endif
+    int32_t cn = pwm_cube(dn);
     int32_t t2 = wadd(wsub(cn, wmul(2, r->v0)), r->c2);   // exact, |t2| < 2^31
     r->c2 = r->v0;
     r->v0 = cn;
-    // Subtract (u^3)''/24 (683 / 2^14). Bound in pwm_output_plan.md, "Fixed-point bound".
-    int32_t x = wsub(d >> 10, wmul(t2 >> 10, 683) >> 14);   // Q20
-    return quant3(r, wsub(c->centre, wmul(x, c->top)));
+#if PWM_MOD_HIGH_MUL32
+    // quant3() with the compare value accumulated onto the shaper feedback, which saves the adds.
+    int32_t df = (int32_t)(r->e1 - r->e2);
+    int32_t t = wadd((int32_t)r->e3, wsub(wmul(3, df), df >> 4));
+    if (any_top) t = wadd(t, (int32_t)((uint32_t)smmla(smmls(0, d, c->kt), t2, c->kc) << c->sh));
+    else t = smmla(smmls(t, d, c->kt), t2, c->kc);
+    t = wadd(t, c->centre);
+    r->e3 = r->e2;
+    r->e2 = r->e1;
+    r->e1 = (uint32_t)t & 0xFFFFFu;
+    return q20_cc(t);
+#else
+    (void)any_top;
+    // 691 / 2^14 is 1.0125/24. Bound in pwm_output_plan.md, "Fixed-point bound".
+    int32_t x = wsub(d >> 10, wmul(t2 >> 10, 691) >> 14);   // Q20
+    return clamp_cc(quant3(r, wsub(c->centre, wmul(x, c->top))), c->top);
+#endif
 }
 
-PWM_MOD_INLINE int32_t pulse(const int level, pwm_run_t *r, const pwm_chan_t *c) {
+PWM_MOD_INLINE int32_t pulse(const int level, const bool any_top, pwm_run_t *r, const pwm_chan_t *c) {
     if (level == PWM_LEVEL_LOW) return pulse_low(r);
     if (level == PWM_LEVEL_MEDIUM) return clamp_cc(pulse_med(r), c->top);
-    return clamp_cc(pulse_high(r, c), c->top);
+    return pulse_high(any_top, r, c);
 }
 
 // The sample-rate half of a frame. Low: false when the held value is too near a rail to skip the clamp.
@@ -217,7 +314,7 @@ PWM_MOD_INLINE bool frame_head(const int level, pwm_run_t *r, pwm_mod_ch_t *s, c
     static __attribute__((noinline)) void PWM_MOD_HOT(slow_##level)(pwm_run_t *r, const pwm_chan_t *c, \
                                                                     uint32_t w, uint32_t k) {          \
         for (; k; k--, w++)                                                                            \
-            c->h[2u * (w & (PWM_FIFO_WORDS - 1u))] = (uint16_t)clamp_cc(pulse(level, r, c), c->top);    \
+            c->h[2u * (w & (PWM_FIFO_WORDS - 1u))] = (uint16_t)clamp_cc(pulse(level, true, r, c), c->top); \
     }
 PWM_SLOW_PULSES(0)
 PWM_SLOW_PULSES(1)
@@ -252,10 +349,11 @@ PWM_MOD_INLINE void chan_run(const int level, const uint32_t K, const pwm_chan_t
     const uintptr_t h = (uintptr_t)c->h, plim = h + 4u * (PWM_FIFO_WORDS - K);
     uintptr_t p = h + 4u * (w & (PWM_FIFO_WORDS - 1u));
     const uint32_t end = frame + n;
+    const bool any_top = !__builtin_constant_p(K);   // run_high sends a big TOP to the rolled loop
     do {
         bool fast = frame_head(level, &r, s, c, c->ring[2u * (frame & c->mask)]);
         if (__builtin_expect(fast && p <= plim, 1)) {
-            PWM_PULSES(K, ((pwm_half_t *)p)[2u * j] = (uint16_t)pulse(level, &r, c));
+            PWM_PULSES(K, ((pwm_half_t *)p)[2u * j] = (uint16_t)pulse(level, any_top, &r, c));
             p += 4u * K;
         } else {
             // A copy keeps r itself out of memory in the fast loop.
@@ -364,8 +462,8 @@ PWM_MOD_INLINE void low_pair_run(const uint32_t K, const pwm_chan_t *ca, const p
 #define PWM_RUN_PASS &c, ch, ring, frame, swap, fifo, w, n
 
 // Specialised for the K of 44.1, 48 and 96 kHz at 307.2 MHz; any other K takes the rolled loop.
-#define PWM_RUN_K(level)                                                     \
-    switch (cfg->k) {                                                        \
+#define PWM_RUN_K(level, sel)                                                \
+    switch (sel) {                                                           \
     case 8: run_level(level, 8, PWM_RUN_PASS); break;                       \
     case 9: run_level(level, 9, PWM_RUN_PASS); break;                       \
     case 4: run_level(level, 4, PWM_RUN_PASS); break;                       \
@@ -373,8 +471,8 @@ PWM_MOD_INLINE void low_pair_run(const uint32_t K, const pwm_chan_t *ca, const p
     }
 
 static __attribute__((noinline)) void PWM_MOD_HOT(run_low)(PWM_RUN_ARGS) {
-    const int32_t top = (int32_t)cfg->top;
-    pwm_chan_t c = {cfg->c, top, pwm_mod_half(cfg->top) + (1 << 14), 0, 0, LOW_SPAN(top), NULL, mask, NULL};
+    pwm_chan_t c;
+    chan_init(&c, cfg, pwm_mod_half(cfg->top) + (1 << 14), 0, 0, LOW_SPAN(cfg->top), mask);
 #if PWM_MOD_LOW_PAIRED
     const uint32_t a = swap ? 1u : 0u;
     pwm_chan_t cb;
@@ -390,24 +488,36 @@ static __attribute__((noinline)) void PWM_MOD_HOT(run_low)(PWM_RUN_ARGS) {
     default: low_pair_run(cfg->k, &c, &cb, &ch[a], &ch[a ^ 1u], a, frame, w, n); break;
     }
 #else
-    PWM_RUN_K(PWM_LEVEL_LOW)
+    PWM_RUN_K(PWM_LEVEL_LOW, cfg->k)
 #endif
 }
 
 static __attribute__((noinline)) void PWM_MOD_HOT(run_med)(PWM_RUN_ARGS) {
-    const int32_t top = (int32_t)cfg->top;
-    pwm_chan_t c = {cfg->c, top, pwm_mod_half(cfg->top), 0, 0, 0, NULL, mask, NULL};
-    PWM_RUN_K(PWM_LEVEL_MEDIUM)
+    pwm_chan_t c;
+    chan_init(&c, cfg, pwm_mod_half(cfg->top), 0, 0, 0, mask);
+    PWM_RUN_K(PWM_LEVEL_MEDIUM, cfg->k)
 }
 
 static __attribute__((noinline)) void PWM_MOD_HOT(run_high)(PWM_RUN_ARGS) {
     // An odd TOP idles half a count low, so d0 adds that to the low fraction the correction sees,
-    // rounded to 2^10 so that silence (p = 0) still lands exactly on floor(TOP/2).
+    // rounded to 2^(10 + sh) so that silence (p = 0) still lands exactly on floor(TOP/2).
     const int32_t top = (int32_t)cfg->top;
+#if PWM_MOD_HIGH_MUL32
+    const uint32_t sh = cfg->top > HIGH_TOP_UNHALVED;
+#else
+    const uint32_t sh = 0;
+#endif
     int32_t d0 = 1 << 29;
-    if (top & 1) d0 += (int32_t)((((1u << 19) + cfg->top / 2u) / cfg->top) << 10);   // the divide is a call on M0+
-    pwm_chan_t c = {cfg->c, top, 0, d0, pwm_mod_half(cfg->top) + (d0 >> 10) * top, 0, NULL, mask, NULL};
-    PWM_RUN_K(PWM_LEVEL_HIGH)
+    if (top & 1)   // the divide is a call on M0+
+        d0 += (int32_t)((((1u << (19 - sh)) + cfg->top / 2u) / cfg->top) << (10 + sh));
+    pwm_chan_t c;
+    chan_init(&c, cfg, 0, d0, pwm_mod_half(cfg->top) + (d0 >> 10) * top, 0, mask);
+#if PWM_MOD_HIGH_MUL32
+    c.kt = (int32_t)(cfg->top << (22 - sh));
+    c.kc = (int32_t)((cfg->top * (uint32_t)HIGH_CORR) >> sh);
+    c.sh = sh;
+#endif
+    PWM_RUN_K(PWM_LEVEL_HIGH, sh ? 0u : cfg->k)
 }
 
 void PWM_MOD_HOT(pwm_mod_run)(const pwm_mod_cfg_t *cfg, pwm_mod_ch_t ch[2], const int32_t *ring,

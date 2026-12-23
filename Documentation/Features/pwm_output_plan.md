@@ -21,7 +21,7 @@ The slot's output ring is unchanged. It keeps holding plain samples, so latency,
 
 Every slot can be PWM at once and total RAM still goes down, because the pulse FIFOs (8 KB on RP2350, 4 KB on RP2040) are smaller than what deleting the PDM frees (at least 10 KB).
 
-Each PWM slot has a quality setting, Low, Medium or High, which trades CPU for audio performance. In simulation High reaches a -108 dBFS noise floor and THD+N of -105 dB or better up to 6 kHz and from 15 to 19 kHz (about -95 dB at 10 kHz, -101 dB for 18 + 19 kHz). *Updated 2026-12-03.* In a real unit the limit will be clock jitter and the supply feeding the output pin.
+Each PWM slot has a quality setting, Low, Medium or High, which trades CPU for audio performance. In simulation High reaches a -108 dBFS noise floor and THD+N of -104 dB or better from 1 to 19 kHz (-102 dB for 18 + 19 kHz). *Updated 2026-12-23.* In a real unit the limit will be clock jitter, the soft VCXO's trim and the supply feeding the output pin (see "Clock jitter").
 
 Two costs to know about. The 0.67 ms, 1 ms and 2 ms latency options are not available while any slot is on PWM. And High is expensive. Nothing limits how many slots run High. A load Core 1 cannot carry plays silence gaps on the slots that fall behind (see "Core 1 load"). *Updated 2026-12-02.*
 
@@ -33,7 +33,7 @@ Per channel at 48 kHz, THD+N for a full-scale tone, measured on the fixed-point 
 |---|---|---|---|---|---|---|---|---|
 | Low | Hold, 2nd-order shaper | -93 dBFS | -91 dB | -60 dB | -67 dB | -2.4 dB | 2.0 % | 3.9 % |
 | Medium | Cubic interpolation, 3rd-order shaper | -108 dBFS | -96 dB | -58 dB | -79 dB | -1.4 dB | 5.0 % | 8.1 % |
-| High | Medium plus pulse-shape correction | -108 dBFS | -107 dB | -95 dB | -105 dB | -1.4 dB | 7.5 % | 12.5 % |
+| High | Medium plus pulse-shape correction | -108 dBFS | -107 dB | -105 dB | -106 dB | -1.4 dB | 7.5 % (see "High on 32x32 multiplies") | 12.5 % |
 
 Worst-case totals with every slot on PWM at one level.
 
@@ -102,8 +102,41 @@ The ring has no DMA of its own while the slot is PWM. No extra DMA channel is ne
 4. Error-feedback noise shaper, 3rd order for High and Medium (taps 3 - 1/16, shifts only) and 2nd order for Low.
 5. Pack left and right compare values into one FIFO word.
 
+### Correction constant
+*Added 2026-12-23*
+
+The correction is `(u^3)''/24`, but that is only the first term of the pulse shape's error, and the kernel approximates the second derivative with a second difference. With an exact 1/24 the correction came out slightly weak in the treble, which left about -95 dB at 10 kHz. The constant is now 1.0125/24 (691 / 2^14, was 683 / 2^14), found by sweeping it in the edge model at 10 kHz. That gains 8 to 11 dB at 10 kHz at every rate and costs nothing. It gives back up to 1 dB at 3 kHz and 1 to 3 dB at 6 kHz, where every figure stays at -104 dB or better. Tables are in "High level at each rate".
+
+### High on 32x32 multiplies (RP2350)
+*Added 2026-12-23*
+
+The M33 has 32x32 multiplies that keep the high word in one instruction (`SMMUL`, `SMMLA`, `SMMLS`), so the RP2350's High works on the full Q30 fraction instead of 15-bit pieces. The M0+ has none and keeps the 16-bit form described in "Fixed-point bound". `PWM_MOD_HIGH_MUL32` picks the form from `__ARM_FEATURE_DSP`. The two differ in the last bits. `pwm_kernel.c` holds a reference for both (`PWM_MUL32`), and every host test runs both.
+
+1. Cube: `c = smmul(smmul(d, d), d)`, Q30 in, Q26 out, no clamp.
+2. Compare value: `t = feedback - hi(d * kt) + hi(t2 * kc) + centre` in Q20, with `kt = TOP << 22` and `kc = TOP * 2831155` (1.0125/24 in Q26). The two products accumulate straight onto the shaper feedback.
+3. Output: `USAT #16, t, ASR #20`, one instruction for the shift and the floor at 0. It does not clamp to TOP. A compare value past TOP is fully high, exactly like TOP, so the pin is the same.
+
+`kt` fits int32 only up to TOP 511. A larger TOP (only at faster sys clocks) halves `kt` and `kc`, doubles the sum, rounds `d0` to 2^11 so silence stays exact, clamps the cube's input to [0, 1) so the compare value cannot wrap, and always takes the rolled loop. The interval bound holds for K 1 to 16 and TOP 16 to 1000 (largest term 0.998 of 2^31, `kt` at TOP 511).
+
+| M33 instructions per stereo frame | K = 8 | K = 9 | K = 4 | Per call |
+|---|---|---|---|---|
+| Before | 602 | 659 | 369 | 206 to 222 |
+| 32x32 form | 463 | 497 | 302 | 221 to 234 |
+
+Measured on an RP2350 (wirecap build, four High slots, Core 1 running only the pump, `bench_results/pwm_high_2026-12-23`), as a share of Core 1 per stereo slot:
+
+| Level, rate | Before | After |
+|---|---|---|
+| High, 44.1 kHz | 14.1 % | 11.0 % |
+| High, 48 kHz | 13.8 % | 10.8 % |
+| High, 96 kHz | 16.8 % | 14.3 % |
+| Medium, 48 kHz | 8.8 % | 8.8 % (unchanged code) |
+| Low, 48 kHz | 3.8 % | 3.8 % (unchanged code) |
+
+The RAM-resident kernel shrinks by about 720 B on RP2350 and is unchanged on RP2040. `test_fifo_model.py` still uses the 2026-12-03 costs, which are now conservative for RP2350 High.
+
 ### Fixed-point bound
-*Last updated: 2026-12-03*
+*Last updated: 2026-12-23 (691 constant; this section's cube steps are the RP2040 form, the RP2350 form is above). Previously 2026-12-03*
 
 The kernel is int32 throughout, and every product is bounded by interval analysis. The clamp gives `|x| <= 2^18 - 1`. The prefilter accumulator stays below `0.18 * 2^31`. The spline output is a non-negative weighted sum of prefilter outputs whose weights total `K^3`, so it stays below about `0.723 * 2^31` at every K. The integrator states are bounded by the L1 norm of their impulse responses times the largest prefilter output.
 
@@ -113,15 +146,15 @@ The kernel is int32 throughout, and every product is bounded by interval analysi
 2. Clamp that fraction to [0, 1) on 15 bits, `w = clamp(d_next >> 15, 0, 32767)` (one USAT on the M33).
 3. Cube it in Q30, `c = ((w * w) >> 15) * w`. Every product is unsigned and below 2^30.
 4. Take the second difference `t2 = c_next - 2 c + c_last`.
-5. Form `x = (d >> 10) - ((t2 >> 10) * 683 >> 14)` in Q20 (683 / 2^14 is 1/24 to 0.02 %), and `v = centre - x * top` as before.
+5. Form `x = (d >> 10) - ((t2 >> 10) * 691 >> 14)` in Q20 (691 / 2^14 is 1.0125/24, see "Correction constant"), and `v = centre - x * top` as before.
 
-Every cube lies in [0, 2^30), so `t2` lies in (-2^31, 2^31) whatever the signal or history. The firmware computes it modulo 2^32, and the result is exact. `(t2 >> 10) * 683` stays below 0.67 of 2^31, and the correction is at most 87,424 in Q20 (0.08 of a full fraction). The clamp holds only for pulses already at a rail, and it keeps a wrapped fraction out of the cube. The firmware `pwm_mod.c` is bit-exact with the reference `tools/pwm_model/pwm_kernel.c`, though not the same code since 2026-12-03 (see "Kernel and pump speed pass").
+Every cube lies in [0, 2^30), so `t2` lies in (-2^31, 2^31) whatever the signal or history. The firmware computes it modulo 2^32, and the result is exact. `(t2 >> 10) * 691` stays below 0.68 of 2^31, and the correction is at most 88,448 in Q20 (0.08 of a full fraction). The clamp holds only for pulses already at a rail, and it keeps a wrapped fraction out of the cube. The firmware `pwm_mod.c` is bit-exact with the reference `tools/pwm_model/pwm_kernel.c`, though not the same code since 2026-12-03 (see "Kernel and pump speed pass").
 
 Worst case at K = 4 and TOP = 400, as a fraction of `2^31`. `d` and `i4` are unchanged from the old kernel. `i1` to `i3` now feed only the integrators, which are exact modulo 2^32 as in Medium.
 
-| Term | i4 | d | cube | t2 | (t2>>10)*683 | x*top | v, shaper, quantiser |
+| Term | i4 | d | cube | t2 | (t2>>10)*691 | x*top | v, shaper, quantiser |
 |---|---|---|---|---|---|---|---|
-| Peak | 0.723 | 0.973 | 0.500 | 0.99991 | 0.667 | 0.396 | 0.398 |
+| Peak | 0.723 | 0.973 | 0.500 | 0.99991 | 0.675 | 0.397 | 0.399 |
 
 `pwm_mod_config()` enforces High's limits. With the cube form K may be 1 to 16 (`PWM_MOD_HIGH_K_MIN` 1, was 4). The old K limit came from the slope and curvature product, which no longer exists. TOP must be 16 to 1000 (`PWM_MOD_HIGH_TOP_MIN` and `_MAX`, was 900). The interval bound holds up to TOP 1007, and at 1000 `v` and the quantiser reach 0.994. Below TOP 10 an odd TOP's `d0` pushes `d` past int32. So High now also runs at 480 MHz and 44.1 kHz (K = 6, TOP = 907). Medium and Low are safe for K 1 to 16 and TOP up to 1024, with a largest term of 0.976.
 
@@ -133,7 +166,7 @@ Idle output is `floor(TOP/2)` at every level and rate, the same as the hold word
 *Last updated: 2026-12-02*
 
 - **Rate lock.** Structural, from the frame length above.
-- **Synchronized start.** `start_output_slots_in_sync()` enables the PWM slices and the PIO state machines back to back with interrupts off. The offset is a fixed handful of sys cycles. `audio_pwm_enable_sync_prepare()` runs before interrupts are disabled. It fills the FIFO with the hold word and writes the hold duty to CC while the slice keeps running, so a slice never driven sits at 0 % (pins driven low) and a slice already holding keeps its duty, with no step on a restart. It does not trigger DMA or set `enabled`. `audio_pwm_enable_sync_start()` runs in the interrupts-off section right after `pio_enable_sm_mask_in_sync()`: one store clears EN for the mask, the counter preload `TOP - 1` and the DMA DREQ-counter clear are written per slot from a fixed-length table (so the time is the same for any slot count), one store sets EN, DMA is triggered before the first wrap, the pump's time anchors are re-stamped and `enabled` is set. A gap of any length between prepare and start is therefore safe. The PIO-to-PWM offset is a fixed handful of register writes and is a Phase 3 calibration item.
+- **Synchronized start.** `start_output_slots_in_sync()` starts the PIO state machines and the PWM slices a fixed, measured time apart with interrupts off. `audio_pwm_enable_sync_prepare()` runs before interrupts are disabled. It fills the FIFO with the hold word and writes the hold duty to CC while the slice keeps running, so a slice never driven sits at 0 % (pins driven low) and a slice already holding keeps its duty, with no step on a restart. It does not trigger DMA or set `enabled`. `audio_pwm_enable_sync_start()` runs in the interrupts-off section and makes both starts itself. It stores the PIO start bits first, then enables the slices `PWM_START_DELAY_CYCLES` later. In between it clears EN for the mask and writes each slot's counter preload `TOP - 1` and DMA DREQ-counter clear. After the enable it triggers DMA before the first wrap, re-stamps the pump's time anchors and sets `enabled`. A gap of any length between prepare and start is therefore safe. See "Start timing". *Updated 2026-12-23.*
 - **Pins before the start ramp.** From setup until the start ramp the pins are driven low by the running slice at 0 % duty, never high-Z. A restart from hold keeps the hold duty, so the pin never steps.
 - **Modulator delay.** Each level has a fixed delay (prefilter, spline and CC latch for High and Medium, close to zero for Low). The interrupt reads the ring that many frames ahead of the FIFO position it is writing, so the delay cancels exactly. Preloading the slice counter at start absorbs the fractional part. The implemented figures are in "Per-level delay" below.
 - **Ring accounting.** The slot's consumed position is the slice's play position (FIFO words played divided by K). For underrun detection the reader is treated as sitting one lead ahead of that, since those frames are already modulated.
@@ -141,8 +174,31 @@ Idle output is `floor(TOP/2)` at every level and rate, the same as the hold word
 - **Flash writes.** Core 1 is parked and the interrupt cannot run. The FIFO is filled with silence words first. On resume the pump re-anchors its play position from Core 0's consumed position, which the stall alarm's 1 ms silence pump keeps tracked through the window, not from a nominal-rate time estimate. The frame-to-word mapping does not change. The modulator state is reset on resume.
 - **Teardown and pin moves.** Teardown, `attach_pins` and `change_pins` on a driven slice always ramp it to 0 % first (`audio_pwm_quiesce`, a 20 ms direct compare ramp in 50 µs steps). The ramp-down wait also ramps slots that are disabled but still driven. Disabled slots park at the hold duty.
 
+### Start timing
+*Added 2026-12-23. Measured on RP2350 with the wirecap rig (`bench_results/pwm_start_2026-12-23`)*
+
+A PWM slot's pulse centre must land on the S/PDIF frame start, which is also where an I2S slot's MSB starts. The first version stored the PIO start, returned through flash, then set up and enabled the slices. A flash cache miss on that return moved the PWM start by a few hundred nanoseconds, so each restart landed on one of three offsets (0.84, 1.15 or 1.58 µs late at 48 kHz).
+
+The start now runs entirely from RAM in this order.
+
+1. In I2S slave mode, wait for the external LRCLK edge (`start_slots_now()` in `main.c`). Then store the PIO start bits at once, because S/PDIF is placed against the external I2S slots by how closely it follows that edge.
+2. Wait while the slices keep running, then freeze and preload them. A frozen pin holds one level, so the freeze is left to the last `PWM_START_SETUP_CYCLES` (160, about 0.5 µs).
+3. Enable the slices `PWM_START_DELAY_CYCLES` after step 1, timed with Core 0's SysTick.
+
+The delay is one slice period, plus the 1/128 frame S/PDIF takes from its start to its first edge, less 17 cycles of code overhead (`PWM_START_OVERHEAD_CYCLES`). `PWM_PIPELINE_PULSES` is 3 instead of 2 to account for the extra period. The last few cycles are a short loop in one asm block with the enable store. A longer loop fetching from RAM can be stretched when DMA uses the same bank.
+
+| Measured on RP2350 | Before | After |
+|---|---|---|
+| PWM against S/PDIF, 44.1, 48 and 96 kHz | 0.83 to 1.67 µs late, varying per start | within 10 ns |
+| Spread between starts at one rate | about 740 ns | under 10 ns (2 to 3 sys cycles) |
+| Skew between two PWM slots | not measured | 0 |
+| I2S slave mode, PWM against S/PDIF | 0.89 to 1.63 µs, varying | within 10 ns |
+| I2S slave mode, 96 kHz, I2S against S/PDIF | 137 to 872 ns, varying | 156 to 182 ns |
+
+The overhead was measured on RP2350 only. The RP2040 runs the same source, and its instruction sequence is a few cycles different, so it should land within some tens of nanoseconds. That is not measured.
+
 ### Per-level delay
-*Last updated: 2026-12-02*
+*Last updated: 2026-12-23 (`n` includes one more pipeline pulse). Previously 2026-12-02*
 
 From the kernel structure (`pwm_mod_delay_frames()`, `pwm_mod_delay_residual_halfpulses()`), bit-exact against the model. Frame `f` plays from pulse `f * K`.
 
@@ -151,9 +207,9 @@ From the kernel structure (`pwm_mod_delay_frames()`, `pwm_mod_delay_residual_hal
 | Low | K/2 pulses (the hold centres half a frame late) | 4 pulses, 10.4 µs | 0 frames read ahead, K half pulses as offset |
 | Medium, High | 6K - 1/2 pulses (4 frames of prefilter, a 4-box spline with the integrators one pulse ahead) | 47.5 pulses, 123.7 µs | 5 frames read ahead, 2K - 1 half pulses as offset |
 
-The half pulses split into whole words placed early, `n = residual / 2 + PWM_PIPELINE_PULSES`. `n` is 6 / 6 / 4 for Low and 10 / 9 / 5 for Medium and High at 44.1 / 48 / 96 kHz.
+The half pulses split into whole words placed early, `n = residual / 2 + PWM_PIPELINE_PULSES`. `n` is 7 / 7 / 5 for Low and 11 / 10 / 6 for Medium and High at 44.1 / 48 / 96 kHz.
 
-Every start, at every level, preloads the counter with `TOP - 1` (`PWM_START_PRELOAD_CTR`), the turning point at the top of the count. Either count direction reaches the first wrap TOP cycles later, so the result is direction-independent to within one sys cycle (3.3 ns). That preload is the half pulse an odd residual needs. Low at 48 and 96 kHz has an even residual and so plays half a pulse (1.30 µs) early relative to the other slots. This is accepted, since one preload for every level is what lets a level change skip the resync. 44.1 kHz at every level, and Medium and High at every rate, are exact. These figures are derived, not measured. `PWM_PIPELINE_PULSES` (2) needs the Phase 3 calibration. *Updated 2026-12-02.*
+Every start, at every level, preloads the counter with `TOP - 1` (`PWM_START_PRELOAD_CTR`), the turning point at the top of the count. Either count direction reaches the first wrap TOP cycles later, so the result is direction-independent to within one sys cycle (3.3 ns). That preload is the half pulse an odd residual needs. Low at 48 and 96 kHz has an even residual and so plays half a pulse (1.30 µs) early relative to the other slots. This is accepted, since one preload for every level is what lets a level change skip the resync. 44.1 kHz at every level, and Medium and High at every rate, are exact. Measured on RP2350 at the pin on 2026-12-23: Medium and High are exact at all three rates, and Low at 48 kHz is half a pulse early as derived (see "Start timing").
 
 ### Pump timing
 *Last updated: 2026-12-03*
@@ -165,7 +221,7 @@ Every start, at every level, preloads the counter with `TOP - 1` (`PWM_START_PRE
 - **Priority.** The pump interrupt runs at 0xC0 (`AUDIO_PWM_PUMP_IRQ_PRIORITY`), below the multicore lockout's SIO FIFO interrupt (default 0x80), enforced by a static assert. The lockout can therefore park Core 1 in the middle of a pass. That is safe because both lockout sites call `audio_pwm_flash_silence()` first.
 - **Static checks.** The guard plus one period and one segment of start jitter at the fastest pulse rate stays below the 224-word lead: 31 + 129 = 160 words on RP2350 (64 to spare) and 49 + 147 = 196 on RP2040 (28 to spare, 83 before). A segment holds at least one whole frame. `pwm_fifo_derive_rate()` applies the pulse-rate limit (`PWM_PULSE_HZ_MAX`, 396,900 Hz) inside its K search and tries a smaller K, so a faster sys clock cannot outrun the guard.
 - **Model run.** `tools/pwm_model/test_fifo_model.py` runs the header's exact FIFO code and fails any write onto a fetched word, with the 2026-12-03 kernel costs. Every level now fits on both platforms with every slot at High (cube correction): RP2040 two slots 60 to 69 % of Core 1 (longest segment 92 µs at 96 kHz), RP2350 four slots 60 to 73 % (47 µs). On those loads a clean run keeps at least 33 words above the guard on RP2040 and 76 on RP2350 (68 before), with a 50 µs minimum gap. Overload is still exercised by rows that scale the kernel cost until a full chunk takes 95 % of the segment bound (RP2040 85 %, RP2350 106 to 109 % of Core 1). Those fall behind and play silence gaps, but no segment leaves the bound and no write lands on a fetched word.
-- **Clamp.** Medium and High clamp every pulse to 0 to TOP (`clamp_cc()`). Low clamps only near the rails, where the shaped error could reach past them. Elsewhere a proven bound makes the clamp a no-op (see "Kernel and pump speed pass"). No shaped error can wrap a compare value.
+- **Clamp.** Medium and High clamp every pulse to 0 to TOP (`clamp_cc()`), except that High on RP2350 clamps only at 0, since a value past TOP plays the same fully high pulse (*2026-12-23*). Low clamps only near the rails, where the shaped error could reach past them. Elsewhere a proven bound makes the clamp a no-op (see "Kernel and pump speed pass"). No shaped error can wrap a compare value.
 
 ### Level changes
 *Last updated: 2026-12-02*
@@ -370,12 +426,25 @@ White edge jitter sets the practical floor (symmetric, 8 pulses, High level).
 | 30 ps | -96 dBFS |
 | 100 ps | -86 dBFS |
 
-Slow clock changes, including the soft VCXO's trim, do not matter because the period and the pulse width scale together. Only jitter within a pulse counts. The real figure for this PLL is unknown and needs a bench measurement. With realistic jitter, Low's -93 dBFS floor is close to what Medium and High will actually deliver.
+Slow clock changes do not matter because the period and the pulse width scale together. Only timing changes within a pulse count. The real figure for this PLL is unknown and needs a bench measurement. If it is near 30 ps, Low's -93 dBFS floor is close to what Medium and High will actually deliver.
+
+**The soft VCXO's trim is not a slow change (corrected 2026-12-23).** Each trim pulse moves the clock by about 1.17 cycles (3.8 ns) within one or two PWM periods, which changes the width of the pulse it lands in. Simulated floor at High with a quiet signal: -91 dBFS at 3 ppm, -86 at 10 ppm and -77 at 100 ppm, up to about 3 dB better if the PLL smooths each step. It applies to inputs that steer the clock (S/PDIF, ADAT, I2S slave, AirPlay, VBAN, Bluetooth), not to USB. Not measured yet. The scripts are in `bench_results/pwm_audit_2026-12-22`.
 
 ### High level at each rate
-*Last updated: 2026-12-03*
+*Last updated: 2026-12-23 (new correction constant and RP2350 form)*
 
-Firmware kernel through the edge model, THD+N in dB at -1 dBFS, with the cube correction (see "Fixed-point bound"). The second figure in each cell is the expanded-form correction it replaces.
+Shipping kernel through the edge model, THD+N in dB at -1 dBFS.
+
+| Form, rate | 1 kHz | 3 kHz | 6 kHz | 8 kHz | 10 kHz | 15 kHz | 19 kHz | 18+19 kHz | Noise, dBFS |
+|---|---|---|---|---|---|---|---|---|---|
+| RP2350, 48 kHz | -107.3 | -106.7 | -104.2 | -105.9 | -105.7 | -106.9 | -105.7 | -102.1 | -108.4 |
+| RP2350, 44.1 kHz | -107.1 | -106.9 | -105.2 | -105.8 | -106.8 | -106.6 | -104.9 | -102.0 | -108.2 |
+| RP2350, 96 kHz | -107.4 | -107.5 | -104.7 | -106.0 | -106.9 | -107.4 | -107.6 | -103.7 | -108.6 |
+| RP2040, 48 kHz | -107.4 | -106.4 | -104.5 | -106.0 | -105.1 | -106.8 | -105.7 | -101.9 | -108.5 |
+| RP2040, 44.1 kHz | -107.2 | -107.1 | -105.3 | -106.0 | -106.3 | -106.8 | -104.7 | -102.1 | -108.3 |
+| RP2040, 96 kHz | -107.6 | -107.3 | -104.7 | -106.3 | -106.5 | -106.9 | -107.8 | -103.8 | -108.7 |
+
+The 2026-12-03 kernel, with the constant at 1/24, for comparison. Firmware kernel through the edge model, THD+N in dB at -1 dBFS, with the cube correction (see "Fixed-point bound"). The second figure in each cell is the expanded-form correction it replaces.
 
 | Rate | 1 kHz | 6 kHz | 10 kHz | 15 kHz | 19 kHz | 18+19 kHz | Noise, dBFS |
 |---|---|---|---|---|---|---|---|
@@ -414,11 +483,11 @@ Refreshing the correction less often than every pulse was tested and rejected (6
 - **No extra RAM, any slot (2026-12-02).** Sample rings unchanged, with a 2 KB pulse FIFO per slot.
 
 ## Open issues
-*Last updated: 2026-12-02*
+*Last updated: 2026-12-23 (start offset calibrated on RP2350). Previously 2026-12-02*
 
 1. **Overload is not prevented.** Any mix of levels can be configured. RP2350 with four High slots and RP2040 with two High slots at 96 kHz are estimated over Core 1's time and will play silence gaps. Other heavy mixes may too. The cost estimates come from static counts and qemu ratios, not hardware. Enforcement waits for the general CPU and RAM resource budgeting.
 2. **Margins.** On loads that fit, the model keeps at least 33 words (RP2040) and 76 words (RP2350) to the guard after a clean run and 13 words of live-write slack in the worst case. The RP2040 static margin for a late pass is 28 words (70 µs), down from 83, because its segment bound rose to 120 µs. *Updated 2026-12-03.* An interrupt that holds off the pump longer than the model assumes, or an EQ worker load that delays its timer, eats into that directly. The pump's 50 µs thread-mode gap protects Core 1's other work but not the pump itself.
-3. **Uncalibrated offsets.** `PWM_PIPELINE_PULSES` and the PIO-to-PWM start offset are assumptions until the wirecap rig measures them. The preload direction is resolved by design, since `TOP - 1` is direction-independent to one sys cycle. Low at 48 and 96 kHz is half a pulse early by design. Until the rig runs, a PWM slot's alignment to the PIO slots is exact by arithmetic but not proven.
+3. **Start offset on RP2040.** Calibrated on RP2350 on 2026-12-23 (see "Start timing"). The RP2040 uses the same constant and has not been measured. Low at 48 and 96 kHz is half a pulse early by design.
 4. **3 ms latency margin.** A 3 ms target is 144 frames at 48 kHz against a reader lead of 30 to 36 frames plus one pump period. It has not run under load. *Updated 2026-12-02.*
 5. **Default pins collide.** Each slot's default right pin (the default data pin XOR 1) is another slot's default data pin, so no slot can switch to PWM on factory pins while its neighbour drives that GPIO. Console should offer a pin choice when it offers PWM.
 6. **Host clients.** Console and the ESP32 front-panel client need the new type, the three commands, the latency refusal and the 5,920-byte bulk layout before release.
@@ -426,8 +495,8 @@ Refreshing the correction less often than every pulse was tested and rejected (6
 ## Not yet verified
 
 - Real edge jitter of the PLL, with and without the soft VCXO trimming.
-- Any hardware measurement. Every figure here is from the model, instruction counts or qemu traces.
-- The start offset between the PWM enable and the PIO enable and `PWM_PIPELINE_PULSES`. The preload direction no longer matters (see "Per-level delay"). The per-level delay is derived from the kernel but not measured at the pin.
+- Any RP2040 hardware measurement, and any analog one. RP2350 Core 1 cost and pin timing are measured (*2026-12-23*). Other figures are from the model, instruction counts or qemu traces.
+- The start offset on RP2040. *RP2350 measured 2026-12-23, see "Start timing".*
 - That the lead and timer period hold at the 3 ms latency option under full load.
 - The Core 1 cost estimates in "Core 1 load".
 - Whether the PWM DREQ is a pulse or a level. Arming DMA at the synchronized start, with the slice stopped, clears the DMA DREQ counter (`dbg_ctdreq`) on the strength of the datasheet text alone.

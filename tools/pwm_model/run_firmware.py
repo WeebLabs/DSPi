@@ -1,6 +1,7 @@
 """Measures the firmware modulator (pwm_mod.c) through the edge model, beside the plan's figures.
 
-Usage: python3.14 run_firmware.py [quality] [rates] [delay]   (default: all three)
+Runs the RP2350 arithmetic; add rp2040 for the other form of High.
+Usage: python3.14 run_firmware.py [rp2040] [quality] [rates] [delay]   (default: all three)
 quality: the plan's Quality levels table at 48 kHz. rates: every level at each rate.
 delay: low-frequency delay of the PWM waveform against the input, versus pwm_mod_delay_frames, and
 the slot alignment left after the per-level offsets of pwm_fifo_math.h and the half-pulse preload.
@@ -21,7 +22,7 @@ MOD = 0.97
 RATES = [("48k", 48000, 8, 400), ("44.1k", 44100, 9, 387), ("96k", 96000, 4, 400)]
 # Plan doc "Quality levels": noise dBFS, THD+N dB at 1k/10k/19k, 19 kHz level re 1 kHz.
 PLAN = {fw.LOW: (-93, -91, -60, -67, -2.4), fw.MEDIUM: (-108, -96, -58, -79, -1.4),
-        fw.HIGH: (-108, -107, -95, -105, -1.4)}
+        fw.HIGH: (-108, -107, -105, -106, -1.4)}
 TESTS = [("1k -1", [1000], -1), ("10k -1", [10000], -1), ("19k -1", [19000], -1)]
 
 
@@ -135,8 +136,8 @@ def delay(lib):
 
 
 def main():
-    want = sys.argv[1:] or ["quality", "rates", "delay"]
-    lib = fw.build_fw()
+    want = [a for a in sys.argv[1:] if a != "rp2040"] or ["quality", "rates", "delay"]
+    lib = fw.build_fw(mul32=int("rp2040" not in sys.argv))
     ok = True
     if "quality" in want:
         ok &= quality(lib)

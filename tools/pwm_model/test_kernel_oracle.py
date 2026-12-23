@@ -248,7 +248,7 @@ static int32_t stim(int kind, uint32_t i) {
     }
 }
 
-// The firmware clamps to 0..TOP; the reference keeps the raw q, so clamp it here.
+// The reference keeps the raw q, so clamp it as the firmware or the pin does.
 static uint32_t clamp_word(uint32_t w, bool swap) {
     int32_t a = (int16_t)(w & 0xFFFFu), b = (int16_t)(w >> 16);
     a = a < 0 ? 0 : a > PWM_TOP ? PWM_TOP : a;
@@ -292,6 +292,7 @@ int main(void) {
             pwm_mod_run(&cfg, ch_fw, ring, mask, frame, swap, fifo, w, n);
             for (uint32_t j = 0; j < n * PWM_K && j < PWM_FIFO_WORDS; j++) {
                 uint32_t want = clamp_word(ref[pos * PWM_K + j], swap), got = fifo[(w + j) & (PWM_FIFO_WORDS - 1u)];
+                got = clamp_word(got, false);   // a compare value past TOP plays the same fully high pulse
                 if (got != want && fails++ < 10)
                     printf("FAIL K=%u TOP=%u run %d word %u: %08x, reference %08x\n", PWM_K, PWM_TOP, run,
                            pos * PWM_K + j, got, want);
@@ -311,7 +312,7 @@ int main(void) {
 """
 # High configurations: the 307.2 MHz splits, the other sys clocks, odd and edge TOP, and the rolled K.
 HIGH_SPECS = [(8, 400), (9, 387), (4, 400), (8, 387), (9, 400), (4, 401), (8, 500), (8, 625), (4, 625), (6, 907),
-              (8, 1000), (4, 16), (9, 17), (1, 400), (2, 300), (3, 500), (5, 640), (7, 400), (10, 500), (11, 33),
+              (8, 1000), (8, 511), (9, 511), (8, 512), (4, 513), (9, 999), (4, 16), (9, 17), (1, 400), (2, 300), (3, 500), (5, 640), (7, 400), (10, 500), (11, 33),
               (12, 300), (16, 200)]
 
 
@@ -338,8 +339,9 @@ def build_and_run(tmp, name, flags):
     return r.returncode == 0
 
 
-def high_vs_reference(tmp, name, flags):
-    """Firmware High against the reference kernel, one build per K and TOP."""
+def high_vs_reference(tmp, name, mul32, flags):
+    """Firmware High against the reference kernel, one build per K and TOP. mul32: RP2350 arithmetic."""
+    flags = [*flags, f"-DPWM_MOD_HIGH_MUL32={mul32}", f"-DPWM_MUL32={mul32}"]
     drv = os.path.join(tmp, "high_driver.c")
     with open(drv, "w") as f:
         f.write(HIGH_DRIVER)
@@ -388,14 +390,17 @@ def low_bound_check():
 
 def main():
     ub = ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
-    variants = [("paired", ["-DPWM_MOD_LOW_PAIRED=1"]), ("unpaired", ["-DPWM_MOD_LOW_PAIRED=0"]),
-                ("paired_ubsan", ["-DPWM_MOD_LOW_PAIRED=1", *ub]), ("unpaired_ubsan", ["-DPWM_MOD_LOW_PAIRED=0", *ub])]
+    rp2350 = ["-DPWM_MOD_LOW_PAIRED=1", "-DPWM_MOD_HIGH_MUL32=1"]
+    rp2040 = ["-DPWM_MOD_LOW_PAIRED=0", "-DPWM_MOD_HIGH_MUL32=0"]
+    variants = [("rp2350", rp2350), ("rp2040", rp2040), ("rp2350_ubsan", [*rp2350, *ub]),
+                ("rp2040_ubsan", [*rp2040, *ub])]
     ok = low_bound_check()
     with tempfile.TemporaryDirectory(prefix="pwm_oracle_") as tmp:
         for name, flags in variants:
             ok &= build_and_run(tmp, name, flags)
-        for name, flags in (("high", []), ("high_ubsan", ub)):
-            ok &= high_vs_reference(tmp, name, flags)
+        for name, mul32, flags in (("rp2350_high", 1, []), ("rp2040_high", 0, []),
+                                   ("rp2350_high_ubsan", 1, ub), ("rp2040_high_ubsan", 0, ub)):
+            ok &= high_vs_reference(tmp, name, mul32, flags)
     print("ALL PASS" if ok else "FAILED")
     return 0 if ok else 1
 

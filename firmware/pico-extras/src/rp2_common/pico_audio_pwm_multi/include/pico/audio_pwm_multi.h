@@ -8,6 +8,7 @@
 #define _PICO_AUDIO_PWM_MULTI_H
 
 #include "pico.h"
+#include "hardware/address_mapped.h"
 #include "pico/pwm_mod.h"
 #include "pico/pwm_fifo_math.h"
 
@@ -177,10 +178,10 @@ void audio_pwm_ring_silence_pump(audio_pwm_instance_t *inst, uint32_t max_frames
 // Fills each FIFO with the hold word and configures DMA; the slice keeps playing its current hold
 // (0 % if never driven). Returns the slice mask for audio_pwm_enable_sync_start, 0 if nothing can start.
 uint32_t audio_pwm_enable_sync_prepare(audio_pwm_instance_t *instances[], uint count);
-// RAM-resident, constant time up to the enable store: freezes and preloads the masked slices,
-// enables them in one store, starts DMA and sets enabled. Call right after pio_enable_sm_mask_in_sync
-// with interrupts off; the mask must be the last prepare's.
-void audio_pwm_enable_sync_start(uint32_t slice_mask);
+// RAM-resident, interrupts off, same core as prepare: starts the PIO outputs, then the masked slices
+// a fixed time later, so the caller must not start the PIO itself. pio_bits is what
+// pio_enable_sm_mask_in_sync would set in pio_ctrl (0: no PIO outputs). The mask must be the last prepare's.
+void audio_pwm_enable_sync_start(uint32_t slice_mask, io_rw_32 *pio_ctrl, uint32_t pio_bits);
 void audio_pwm_enable_sync(audio_pwm_instance_t *instances[], uint count);
 
 // Stops DMA; the slice keeps running at the hold duty (50 % after a run, 0 % after a ramp down).

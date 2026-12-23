@@ -96,6 +96,15 @@ def pwm_delay(pwm: dict, frames: list, fs: float, rate: int, chan: int = 1,
                 fit_rms_cc=rms, cc_std=sd, pulses_used=n, step_ns=step_ns)
 
 
+def pulse_phase_ns(pwm: dict, frames: list, fs: float, pulse_hz: float) -> float:
+    """Pulse centre after the frame start, modulo one pulse period, from edge times alone."""
+    t = np.array([f[0] for f in frames], dtype=np.float64)
+    c = pwm["centre"]
+    P = fs / pulse_hz
+    ph = np.exp(2j * np.pi * (c / P)).mean() / np.exp(2j * np.pi * (t / P)).mean()
+    return round(float(np.angle(ph) / (2 * np.pi) % 1.0 * P / fs * 1e9), 2)
+
+
 def _phasor(t_s: np.ndarray, y: np.ndarray, w: float) -> complex:
     A = np.vstack([np.cos(w * t_s), np.sin(w * t_s), np.ones(len(t_s))]).T
     (a, b, _), *_ = np.linalg.lstsq(A, y, rcond=None)

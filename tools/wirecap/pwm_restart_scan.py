@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Repeat synchronized restarts and record the PWM-to-S/PDIF offset after each (sine method).
+"""Repeat synchronized restarts and record the PWM-to-S/PDIF offset after each: tau_ns from the sine
+fit, and phase_ns, the pulse centre after each frame start modulo one pulse period (edges only, sub-ns).
 Usage: pwm_restart_scan.py out.json rate n [event]  event: type (slot 0 away and back) or bulk."""
 import json, struct, sys, time
 from rig import Rig
@@ -24,7 +25,7 @@ for i in range(n):
     time.sleep(0.6)
     m = b.measure(rate, ev)
     r = m["refs"].get("1", {}).get("sine") or {}
-    row = dict(i=i, level=m["level"], k=m["k"], top=m["top"], frames=r.get("frames"),
+    row = dict(i=i, phase_ns=m["phase_ns"], level=m["level"], k=m["k"], top=m["top"], frames=r.get("frames"),
                tau_ns=round(r.get("tau_ns", float("nan")), 1), period=m["pwm_left"].get("period_cycles_mean"),
                late=m["counters"]["late"])
     rows.append(row); print(json.dumps(row), flush=True)

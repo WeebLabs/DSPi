@@ -114,6 +114,7 @@ class PwmBench:
             m = min(pl["n"], pr["n"])
             res["lr_centre_offset_cycles"] = float(np.median(pr["centre"][:m] - pl["centre"][:m]) * pl["cycles_per_tick"])
         res["refs"] = {}
+        res["phase_ns"] = None
         for s in ref_slots:
             pin = 6 + s if s else None
             if pin is None or types[s] != 0 or not (base <= pin < base + 8):
@@ -121,6 +122,8 @@ class PwmBench:
             sp = decode.spdif_decode(cap.line(pin), fs, rate)
             fr = sp.get("frames", [])
             e = dict(frames=len(fr), errors=sp.get("errors"))
+            if res["phase_ns"] is None and len(fr) >= 8 and pl["n"]:
+                res["phase_ns"] = pwm_decode.pulse_phase_ns(pl, fr, fs, rate * k)
             if sig == "sine":
                 e["sine"] = pwm_decode.sine_delay(pl, fr, fs, rate, SINE_HZ, polarity=polarity)
             else:

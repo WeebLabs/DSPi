@@ -16,12 +16,19 @@ extern "C" {
 
 #define PWM_FIFO_MASK (PWM_FIFO_WORDS - 1u)
 
-// Slice periods from enable to FIFO word 0 on the pin, counted as if the slice started from 0
-// counting up: wrap 1 DMAs word 0, wrap 2 latches it. Folded into n. Needs Phase 3 calibration.
-#define PWM_PIPELINE_PULSES 2u
+// Slice periods from the PIO start to FIFO word 0 on the pin: the slice is enabled one period after
+// the PIO outputs, then (counted as if from 0 counting up) wrap 1 DMAs word 0 and wrap 2 latches it.
+#define PWM_PIPELINE_PULSES 3u
 // Every start preloads the counter at the top turning point (wrap register value, TOP - 1), where
 // either count direction reaches the first wrap TOP cycles later: half a pulse early.
 #define PWM_START_PRELOAD_CTR(top) ((top) - 1u)
+// PIO start to slice enable, so a pulse centre lands on the S/PDIF frame start (and the I2S MSB): one
+// slice period, the 1/128 frame S/PDIF takes to its first edge, less the code's own overhead measured
+// on RP2350. Changing the start code needs a new measurement (tools/wirecap/pwm_restart_scan.py).
+#define PWM_START_OVERHEAD_CYCLES 17u
+#define PWM_START_DELAY_CYCLES(k, top) (2u * (top) + (k) * (top) / 64u - PWM_START_OVERHEAD_CYCLES)
+// Time kept for freezing and preloading the slices at the end of that delay.
+#define PWM_START_SETUP_CYCLES 160u
 
 // Pump timer period, and the pass time box: no new segment starts once a pass has run
 // PWM_PUMP_BUDGET_US, and the next pass starts at least PWM_PUMP_MIN_GAP_US after one ends.

@@ -1727,8 +1727,8 @@ static void teardown_output_slot(int slot_idx) {
 // In I2S clock-slave mode, gate the synchronized output start on an external
 // LRCLK falling edge so the SPDIF-vs-I2S inter-slot offset is identical
 // across every reset: SPDIF slots begin emitting sample 0 within nanoseconds
-// of the gate edge (all priming is hoisted before the gate; only the
-// pio_enable_sm_mask_in_sync write follows it), and the external-clock I2S
+// of the gate edge (all priming is hoisted before the gate; only the PIO
+// start store follows it), and the external-clock I2S
 // program self-frames on the next falling edge, frame 0 already consumed by
 // the prepare's OSR priming (i2s_extclk_prime), landing both types on the same
 // sample index.  Bounded wait (worst case one frame period, 22.7 us at
@@ -1737,14 +1737,19 @@ static void teardown_output_slot(int slot_idx) {
 // clocks return.  Callers skip the gate when no output slot is I2S (SPDIF
 // inter-slot alignment needs only the mask start; input-to-output phase is
 // not sample-indexed).  Called with interrupts disabled.
-static void i2s_slave_gate_on_lrclk(void) {
-    if (!i2s_slave_mode_active()) return;
-    // Poll the pin the running RX session was patched with, not the live
-    // global (they diverge briefly across a deferred BCK pin change).
-    const uint lrclk = (uint)i2s_input_active_bck_pin() + 1;
-    const uint64_t deadline = time_us_64() + 35;
-    while (!gpio_get(lrclk)) { if (time_us_64() > deadline) return; }
-    while (gpio_get(lrclk))  { if (time_us_64() > deadline) return; }
+static __force_inline void i2s_slave_gate_on_lrclk(uint lrclk) {
+    const uint32_t start = time_us_32();
+    while (!gpio_get(lrclk)) { if (time_us_32() - start > 35u) return; }
+    while (gpio_get(lrclk))  { if (time_us_32() - start > 35u) return; }
+}
+
+// The gate and both starts, in RAM: a flash fetch after the LRCLK edge or between the starts moves
+// one output type against another by up to a microsecond. gate_lrclk < 0: no gate.
+static void __no_inline_not_in_flash_func(start_slots_now)(io_rw_32 *pio_ctrl, uint32_t pio_bits, uint32_t pwm_mask,
+                                                 int gate_lrclk) {
+    if (gate_lrclk >= 0) i2s_slave_gate_on_lrclk((uint)gate_lrclk);
+    if (pwm_mask) audio_pwm_enable_sync_start(pwm_mask, pio_ctrl, pio_bits);   // stores pio_bits first
+    else if (pio_bits) hw_set_bits(pio_ctrl, pio_bits);
 }
 
 // Prepares the PWM slots for the synchronized start; returns the slice mask for
@@ -1785,7 +1790,7 @@ static uint32_t pwm_prepare_for_sync_start(audio_pwm_instance_t *pwm_sync[], uin
 // writes ring state (SOF consumed read, stall alarm) may run between prime
 // and start, or one type can start a frame off the other.
 // PWM slices are prepared by pwm_prepare_for_sync_start() before the
-// interrupts-off section and enabled by one store right after the PIO mask write.
+// interrupts-off section and enabled a fixed time after the PIO outputs.
 static void start_output_slots_in_sync(audio_spdif_instance_t *spdif_sync[], uint spdif_count,
                                        audio_i2s_instance_t *i2s_sync[], uint i2s_count,
                                        uint32_t pwm_mask) {
@@ -1800,9 +1805,12 @@ static void start_output_slots_in_sync(audio_spdif_instance_t *spdif_sync[], uin
         mask |= audio_i2s_enable_sync_prepare(i2s_sync, i2s_count);
         out_pio = i2s_sync[0]->pio;
     }
-    if (i2s_count && i2s_slave_mode_active()) i2s_slave_gate_on_lrclk();
-    if (mask) pio_enable_sm_mask_in_sync(out_pio, mask);
-    if (pwm_mask) audio_pwm_enable_sync_start(pwm_mask);
+    // Poll the pin the running RX session was patched with, not the live
+    // global (they diverge briefly across a deferred BCK pin change).
+    int gate_lrclk = i2s_count && i2s_slave_mode_active() ? (int)i2s_input_active_bck_pin() + 1 : -1;
+    // The bits pio_enable_sm_mask_in_sync() sets.
+    uint32_t bits = (mask << PIO_CTRL_CLKDIV_RESTART_LSB) | (mask << PIO_CTRL_SM_ENABLE_LSB);
+    start_slots_now(mask ? &out_pio->ctrl : NULL, bits, pwm_mask, gate_lrclk);
 }
 
 // Three-phase pipeline reset.  The IRQ-disabled critical section in

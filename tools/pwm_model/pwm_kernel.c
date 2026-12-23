@@ -18,11 +18,15 @@
 #ifndef PWM_ORDER
 #define PWM_ORDER 3        // noise shaper order 1..3, or 0 for the per-sample pattern table
 #endif
+#ifndef PWM_MUL32
+#define PWM_MUL32 0        // High's correction: 1 is the RP2350's 32x32 high-word form, 0 the 16-bit cubes
+#endif
 
 #define PRE_TAPS 9
 #define PWM_HALF ((PWM_TOP / 2) << 20)   // idle compare value: the driver's hold word, floor(TOP/2)
-// Correction offset: an odd TOP idles half a count low; rounded to 2^10 so silence stays exact.
-#define PWM_D0 ((1 << 29) + ((PWM_TOP & 1) ? ((((1 << 19) + PWM_TOP / 2) / PWM_TOP) << 10) : 0))
+#define PWM_SH (PWM_MUL32 && PWM_TOP > 511)   // TOP << 22 must fit int32
+// Correction offset: an odd TOP idles half a count low; rounded to 2^(10 + SH) so silence stays exact.
+#define PWM_D0 ((1 << 29) + ((PWM_TOP & 1) ? ((((1 << (19 - PWM_SH)) + PWM_TOP / 2) / PWM_TOP) << (10 + PWM_SH)) : 0))
 #define PWM_CENTRE (PWM_HALF + (PWM_D0 >> 10) * PWM_TOP)
 #if PWM_CORRECT && PWM_INTERP == 3 && (PWM_TOP < 16 || PWM_TOP > 1000)
 #error "pulse-shape correction is proven overflow-free only for 16 <= TOP <= 1000"
@@ -54,13 +58,19 @@ void pwm_coeffs(double mod, int32_t *c) {
     c[5] = sh;
 }
 
-// Cube of a Q30 low fraction, Q30. The fraction is clamped to [0, 1) on 15 bits, so the cube stays
-// below 2^30 and any second difference of three of them fits int32.
+// Cube of a Q30 low fraction: Q26 with PWM_MUL32 (clamped to [0, 1) only when TOP is halved), else Q30
+// with the fraction clamped to [0, 1) on 15 bits. Either way any second difference of three of them fits int32.
 static inline int32_t pwm_cube(int32_t d) {
+#if PWM_MUL32
+    if (PWM_SH) d = d < 0 ? 0 : d > 0x3FFFFFFF ? 0x3FFFFFFF : d;
+    int32_t sq = (int32_t)(((int64_t)d * d) >> 32);
+    return (int32_t)(((int64_t)sq * d) >> 32);
+#else
     int32_t w = d >> 15;
     if (w < 0) w = 0;
     if (w > 32767) w = 32767;
     return (int32_t)((((uint32_t)w * (uint32_t)w) >> 15) * (uint32_t)w);
+#endif
 }
 
 static inline int32_t pwm_prefilter(pwm_ch_t *s, const int32_t *c, int32_t x) {
@@ -126,12 +136,20 @@ static inline void pwm_pulses(pwm_ch_t *s, int32_t u, uint16_t *cc) {
         // Phase-correct PWM centres the LOW part of the period, so the maths runs on the low fraction.
         int32_t d = PWM_D0 - p;                         // Q30
         // A centred pulse of low fraction u plays u + (u^3)''/24 per period, so subtract the second
-        // difference of cubes over 24 (683 / 2^14). Derivation and bound in the plan doc.
+        // difference of cubes times 1.0125/24. Derivation, tuning and bound in the plan doc.
         int32_t cn = pwm_cube(PWM_D0 - (int32_t)i4) - pwm_cube(PWM_D0);
-        int32_t t2 = cn - 2 * c1 + c2;                  // Q30, exact: |t2| < 2^31
+        int32_t t2 = cn - 2 * c1 + c2;                  // exact: |t2| < 2^31
         c2 = c1; c1 = cn;
-        int32_t x = (d >> 10) - (((t2 >> 10) * 683) >> 14);                    // Q20
+#if PWM_MUL32
+        // d and t2 times TOP, each product rounded down on its own as SMMLS and SMMLA do.
+        const int32_t kt = (int32_t)((uint32_t)PWM_TOP << (22 - PWM_SH));
+        const int32_t kc = (int32_t)((PWM_TOP * 2831155u) >> PWM_SH);          // 1.0125/24 in Q26
+        int32_t a = (int32_t)(-((int64_t)d * kt) >> 32) + (int32_t)(((int64_t)t2 * kc) >> 32);
+        int32_t v = PWM_CENTRE + a * (1 << PWM_SH);     // compare value, Q20 counts
+#else
+        int32_t x = (d >> 10) - (((t2 >> 10) * 691) >> 14);                    // Q20
         int32_t v = PWM_CENTRE - x * PWM_TOP;           // compare value, Q20 counts
+#endif
 #else
         int32_t v = PWM_HALF + p;
 #endif

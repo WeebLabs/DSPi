@@ -906,7 +906,7 @@ static bool t_setup_pins_low(void) {
               pin_level(2), pin_level(3));
         CHECK(dm[0].abs == 0, "DMA moved before the synchronized start");
         double t_start = now_us();
-        audio_pwm_enable_sync_start(mask);
+        audio_pwm_enable_sync_start(mask, NULL, 0);
         h_mark(0);
         S[0].prod = true;
         run_ms(AUDIO_PWM_RAMP_MS + 5.0);
@@ -947,7 +947,7 @@ static bool t_ramp(void) {
     w->ramp_half = half_of(inst);
     w->ramp_silence = inst->silence_word;
     double t0 = now_us();
-    audio_pwm_enable_sync_start(mask);
+    audio_pwm_enable_sync_start(mask, NULL, 0);
     sync_all();
     CHECK(m->ctr_written && m->last_ctr_write == top - 1u, "CTR preload %u, expected TOP-1 = %u", m->last_ctr_write, top - 1u);
     h_mark(0);
