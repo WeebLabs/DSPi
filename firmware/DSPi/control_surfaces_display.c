@@ -24,6 +24,7 @@
 #include "audio_input.h"
 #include "crossfeed.h"
 #include "leveller.h"
+#include "tone.h"
 #include "upmix.h"
 #include "subharm.h"
 #include "tube.h"
@@ -631,6 +632,7 @@ static const char *const s_noun_label[CS_NOUN_COUNT] = {
     [CS_NOUN_PRESET_PREVIOUS] = "Previous", [CS_NOUN_AUTOMATION_ARM] = "Automations",
     [CS_NOUN_TONE] = "Tone",               [CS_NOUN_TONE_BASS] = "Bass",
     [CS_NOUN_TONE_TREBLE] = "Treble",      [CS_NOUN_TONE_TILT] = "Tilt",
+    [CS_NOUN_TONE_MODE] = "Tone Mode",
 };
 
 static const char *const s_input_label[] = {"USB", "SPDIF", "I2S", "ADAT",
@@ -662,6 +664,7 @@ static const char *const s_limiter_link_label[] = {"Off", "1", "2", "3", "4"};
 static const char *const s_latency_label[] = {
     "0.67 ms", "1 ms", "2 ms", "3 ms", "4 ms", "6 ms", "8 ms",
 };
+static const char *const s_tone_mode_label[] = {"Standard", "Quad 33", "Quad 34"};
 static const char *const s_center_mode_label[]   = {"Sinner", "Logician", "Off"};
 static const char *const s_surround_mode_label[] = {"Off", "Sinner", "Logician"};
 // Indexed by FilterType; includes the host-only types above the CS cycling
@@ -700,6 +703,8 @@ _Static_assert(DISP_N(s_tube_type_label) == TUBE_TYPE_MAX + 1,
                "tube type names must cover the enum");
 _Static_assert(DISP_N(s_limiter_link_label) == LIMITER_LINK_GROUP_MAX + 1,
                "limiter link names must cover the enum");
+_Static_assert(DISP_N(s_tone_mode_label) == TONE_MODE_COUNT,
+               "tone mode names must cover the enum");
 _Static_assert(DISP_N(s_latency_label) == OUTPUT_LATENCY_8MS,
                "latency names must cover the options");
 #if PICO_RP2350
@@ -727,6 +732,7 @@ static const char *disp_enum_label(uint8_t noun, int v, bool large) {
         case CS_NOUN_TUBE_TYPE:           DISP_TAB(s_tube_type_label); break;
         case CS_NOUN_LIMITER_LINK:        DISP_TAB(s_limiter_link_label); break;
         case CS_NOUN_OUTPUT_LATENCY:      DISP_TAB(s_latency_label); break;
+        case CS_NOUN_TONE_MODE:           DISP_TAB(s_tone_mode_label); break;
         case CS_NOUN_UPMIX_CENTER_MODE:   DISP_TAB(s_center_mode_label); break;
         case CS_NOUN_UPMIX_SURROUND_MODE: DISP_TAB(s_surround_mode_label); break;
         case CS_NOUN_FILTER_TYPE:

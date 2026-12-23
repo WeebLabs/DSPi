@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-23 (edits save themselves; the save and revert commands are gone, sections 3 and 3.5). Previously 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-23 (caps v30: tone mode noun 115). Previously 2026-12-23 (edits save themselves; the save and revert commands are gone, sections 3 and 3.5). Previously 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -154,6 +154,8 @@ happens (`automations_spec.md`), and nouns 107-110. `SPDIF_FORMAT` (107) and
 Caps v29 adds the tone controls as nouns 111-114: `TONE` (111) is a switch, and
 `TONE_BASS` (112), `TONE_TREBLE` (113) and `TONE_TILT` (114) are dB values. No
 existing structure changes. `noun_count` reads 115.
+Caps v30 adds `TONE_MODE` (115), an enum of three: Standard, Quad 33 and Quad 34.
+`noun_count` reads 116.
 
 Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
 reserved) is `scroll_step`, the text page scroll time per column in 10 ms
@@ -883,6 +885,7 @@ Action-mask groups used below:
 | `TONE_BASS` | 112 | CONT | DB | -12..12 dB | - | CONT-RW |
 | `TONE_TREBLE` | 113 | CONT | DB | -12..12 dB | - | CONT-RW |
 | `TONE_TILT` | 114 | CONT | DB | -12..12 dB | - | CONT-RW |
+| `TONE_MODE` | 115 | ENUM | - | 0 Standard, 1 Quad 33, 2 Quad 34 | - | ENUM-RW |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no

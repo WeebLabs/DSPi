@@ -224,7 +224,7 @@ typedef struct __attribute__((packed)) {
 // Layout of ToneConfigPacket (tone.h).
 typedef struct __attribute__((packed)) {
     uint8_t  enabled;
-    uint8_t  reserved;
+    uint8_t  mode;                   // TONE_MODE_*; unknown values load as Standard
     uint16_t output_mask;
     float    bass_db;                // -12..+12, as are the next two
     float    treble_db;

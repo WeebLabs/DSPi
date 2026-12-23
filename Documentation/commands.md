@@ -442,7 +442,7 @@ The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F`
 | 0x04 | `OUTPUT` | 1 | 16 | Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute |
 | 0x05 | `ROUTE` | 2 | 13 | Matrix, per-output controls, delays, channel names, preamp, master and user volume |
 | 0x06 | `FILTER` | 1 | 3 | EQ and crossover bands, bypasses |
-| 0x07 | `DYN` | 3 | 23 | Limiter, leveller, loudness, tone |
+| 0x07 | `DYN` | 4 | 24 | Limiter, leveller, loudness, tone |
 | 0x08 | `FX` | 3 | 74 | Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer |
 | 0x09 | `MEAS` | 1 | 20 | Level meters, clip flags, spectrum analyser, signal generator |
 | 0x0A | `CS` | 4 | 26 | Control Surfaces |
@@ -1210,6 +1210,7 @@ Dynamics. This page holds the per-output brickwall limiter, the volume leveller 
 | 0x42 | `TONE_TREBLE` | G, S | none | 4 | 4 |  | Treble at 20 kHz, f32 dB, clamped to -12..12 |
 | 0x43 | `TONE_TILT` | G, S | none | 4 | 4 |  | Tilt, f32 dB: + raises 20 kHz and lowers 20 Hz by this much; clamped to -12..12 |
 | 0x44 | `TONE_MASK` | G, S | none | 2 | 2 |  | Tone output mask, u16, bit n = output n |
+| 0x45 | `TONE_MODE` | G, S | none | 1 | 1 |  | Tone curves: 0 Standard, 1 Quad 33 (Bass, Treble), 2 Quad 34 (Bass as Lift and Step -9..9, Tilt -3..3); other values are VC_ERR_VALUE |
 
 <!-- VC:END DYN -->
 
@@ -1275,8 +1276,11 @@ Bass, Treble and Tilt share two filters per output, after the EQ and before the 
 | `DYN.TONE_TREBLE` | f32 | Treble at 20 kHz against the mids, -12 to 12 dB, clamped. Default 0 |
 | `DYN.TONE_TILT` | f32 | Slope from 20 Hz to 20 kHz, -12 to 12 dB, clamped. +3 puts 20 Hz 6 dB below 20 kHz. Default 0 |
 | `DYN.TONE_MASK` | u16 | Bit k is output k. Default `0xFFFF`. Bits past the output count are stored and ignored |
+| `DYN.TONE_MODE` | u8 | 0 Standard, 1 Quad 33, 2 Quad 34. Default 0. Another value is `VC_ERR_VALUE` |
 
-A NaN or infinity is `VC_ERR_VALUE`. Every change glides, so a host may send values as fast as a knob moves. A GET returns the setting, not the gliding value. Each SET sends `PARAM_CHANGED` at the value's offset in the `tone` bulk section. Needs `DYN` page revision 3. Spec: `Features/tone_control_spec.md`.
+The mode decides what the knobs do, and the ranges above are those of Standard. Quad 33 uses Bass (at 40 Hz) and Treble (at 10 kHz). Quad 34 uses Tilt from -3 to 3, and Bass as a position from -9 to 9: 3, 6 and 9 are Lift +3, +6 and +9, and -3, -6 and -9 are Step 100, 170 and 300 Hz. A value past a mode's range is stored as sent and acts as the end of the range. A mode ignores the knob it does not use and keeps its value. Spec: `Features/tone_quad_modes_spec.md`.
+
+A NaN or infinity is `VC_ERR_VALUE`. Every change glides, so a host may send values as fast as a knob moves. A GET returns the setting, not the gliding value. Each SET sends `PARAM_CHANGED` at the value's offset in the `tone` bulk section. Needs `DYN` page revision 3, and revision 4 for `DYN.TONE_MODE`. Spec: `Features/tone_control_spec.md`.
 
 ---
 
@@ -2428,7 +2432,7 @@ The sound sections come first.
 | 4976 | 32 | `spatial` | The `FX.SPATIAL_CONFIG` layout (section 13.6) |
 | 5008 | 160 | `upmix` | Two profiles of 80 bytes. Each is the `FX.UPMIX_CONFIG` layout (44 bytes) followed by the `FX.UPMIX_CONFIG_EXT` layout (36 bytes). Zero on RP2040 |
 | 5168 | 288 | `links` | 12 records of 24 bytes, each a `LINK.ENTRY` (section 17b). A record that fails the `LINK.ENTRY` checks, or claims a setting an earlier record holds, loads as empty |
-| 5456 | 16 | `tone` | u8 enabled; u8 reserved; u16 output_mask; f32 bass_db; f32 treble_db; f32 tilt_db. On a SET a non-finite knob becomes 0 and the rest are clamped to -12..12 |
+| 5456 | 16 | `tone` | u8 enabled; u8 mode (`DYN.TONE_MODE`); u16 output_mask; f32 bass_db; f32 treble_db; f32 tilt_db. On a SET an unknown mode becomes 0, a non-finite knob becomes 0 and the rest are clamped to -12..12 |
 
 The rest applies only with header flag bit 0.
 
@@ -2973,6 +2977,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | TONE_BASS | [`DYN.TONE_BASS`](#12-dyn-0x07) | `0x0741` |  |
 | TONE_ENABLE | [`DYN.TONE_ENABLE`](#12-dyn-0x07) | `0x0740` |  |
 | TONE_MASK | [`DYN.TONE_MASK`](#12-dyn-0x07) | `0x0744` |  |
+| TONE_MODE | [`DYN.TONE_MODE`](#12-dyn-0x07) | `0x0745` |  |
 | TONE_TILT | [`DYN.TONE_TILT`](#12-dyn-0x07) | `0x0743` |  |
 | TONE_TREBLE | [`DYN.TONE_TREBLE`](#12-dyn-0x07) | `0x0742` |  |
 | TUBE_ASYM | [`FX.TUBE_ASYM`](#13-fx-0x08) | `0x0865` |  |

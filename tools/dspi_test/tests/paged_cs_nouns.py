@@ -20,7 +20,7 @@ UPMIX_CENTER_MODE, UPMIX_WIDTH, PSYBASS_CUTOFF = 36, 39, 42
 PRESET_RELOAD, LOUDNESS_SPL = 48, 49
 SUBHARM_LOW, SUBHARM_BOOST, SUBHARM_TOP, SUBHARM_SELECT = 58, 60, 61, 62
 TUBE_DRIVE, LIMITER_THRESHOLD, LIMITER_RELEASE = 71, 75, 76
-TONE_ENABLE, TONE_BASS, TONE_TREBLE, TONE_TILT = 111, 112, 113, 114
+TONE_ENABLE, TONE_BASS, TONE_TREBLE, TONE_TILT, TONE_MODE = 111, 112, 113, 114, 115
 
 INC, DEC, SET, TRIGGER = 2, 3, 5, 7
 TARGETED = {PREAMP, OUTPUT_GAIN, OUTPUT_MUTE, FILTER_FREQ, FILTER_GAIN, FILTER_Q, FILTER_TYPE, FILTER_BYPASS,
@@ -162,6 +162,8 @@ def _case_volume_and_mute(c):
 def _case_tone(c):
     en = c.dev.pget("DYN.TONE_ENABLE")[0]
     _value_case(c, "TONE_ENABLE SET (u8 bool)", TONE_ENABLE, "DYN.TONE_ENABLE", 1 - en, 1 - en, kind="u8")
+    m = (c.dev.pget("DYN.TONE_MODE")[0] + 1) % 3
+    _value_case(c, "TONE_MODE SET (u8 enum)", TONE_MODE, "DYN.TONE_MODE", m, m, kind="u8")
     for name, noun in (("BASS", TONE_BASS), ("TREBLE", TONE_TREBLE), ("TILT", TONE_TILT)):
         cmd = f"DYN.TONE_{name}"
         w = _other(_f32(c.dev.pget(cmd)), -12)

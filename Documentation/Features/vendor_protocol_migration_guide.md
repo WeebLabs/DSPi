@@ -1475,6 +1475,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `DYN.TONE_TREBLE` | 0x07 | 0x42 | none | 4 |  |  |
 | `DYN.TONE_TILT` | 0x07 | 0x43 | none | 4 |  |  |
 | `DYN.TONE_MASK` | 0x07 | 0x44 | none | 2 |  |  |
+| `DYN.TONE_MODE` | 0x07 | 0x45 | none | 1 |  |  |
 | `FX.CROSSFEED_ENABLE` | 0x08 | 0x10 | none | 1 |  |  |
 | `FX.CROSSFEED_PRESET` | 0x08 | 0x11 | none | 1 |  |  |
 | `FX.CROSSFEED_FREQ` | 0x08 | 0x12 | none | 4 |  |  |

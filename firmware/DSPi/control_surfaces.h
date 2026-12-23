@@ -138,7 +138,7 @@
  * (CS.AUTO_*), and nouns 107-110.  No structure sizes change.
  * See Documentation/Features/automations_spec.md.
  *
- * Caps v29 appends the tone nouns (111-114: TONE, _BASS, _TREBLE, _TILT).
+ * Caps v29 appends the tone nouns (111-114: TONE, _BASS, _TREBLE, _TILT), and v30 TONE_MODE (115).
  */
 
 #ifndef CONTROL_SURFACES_H
@@ -314,6 +314,7 @@ typedef enum {
     CS_NOUN_TONE_BASS      = 112, // continuous dB, -12..+12
     CS_NOUN_TONE_TREBLE    = 113, // continuous dB, -12..+12
     CS_NOUN_TONE_TILT      = 114, // continuous dB, -12..+12
+    CS_NOUN_TONE_MODE      = 115, // enum: TONE_MODE_*
     CS_NOUN_COUNT
 } CsNoun;
 

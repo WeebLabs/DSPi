@@ -1,4 +1,4 @@
-VC_PAGE(DYN, 0x07, 3, "Limiter, leveller, loudness, tone")
+VC_PAGE(DYN, 0x07, 4, "Limiter, leveller, loudness, tone")
 
 VC_CMD(0x10, LIMITER_ENABLE, dyn_limiter_get, dyn_limiter_set,
        OUTPUT_ALL, 4, 4, 4, 0, REC_LIMITER, 0, "Limiter enable as f32 (non-zero enables); linked outputs follow")
@@ -49,3 +49,5 @@ VC_CMD(0x43, TONE_TILT, dyn_tone_db_get, dyn_tone_db_set,
        NONE, 4, 4, 4, 0, REC_SOUND, 2, "Tilt, f32 dB: + raises 20 kHz and lowers 20 Hz by this much; clamped to -12..12")
 VC_CMD(0x44, TONE_MASK, dyn_tone_mask_get, dyn_tone_mask_set,
        NONE, 2, 2, 2, 0, REC_SOUND, 0, "Tone output mask, u16, bit n = output n")
+VC_CMD(0x45, TONE_MODE, dyn_tone_mode_get, dyn_tone_mode_set,
+       NONE, 1, 1, 1, 0, REC_SOUND, 0, "Tone curves: 0 Standard, 1 Quad 33 (Bass, Treble), 2 Quad 34 (Bass as Lift and Step -9..9, Tilt -3..3); other values are VC_ERR_VALUE")

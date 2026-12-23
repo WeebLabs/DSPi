@@ -114,7 +114,7 @@
        {"cmd": 17, "name": "BAND_BYPASS", "id": 1553, "get": true, "set": true, "addr": "CH_BAND", "get_len": 1, "set_min": 1, "set_max": 1, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Bypass one band, exactly 1 bypasses"},
        {"cmd": 18, "name": "EQ_BYPASS", "id": 1554, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Master EQ bypass, non-zero bypasses"}
      ]},
-    {"page": 7, "mnemonic": "DYN", "revision": 3, "doc": "Limiter, leveller, loudness, tone",
+    {"page": 7, "mnemonic": "DYN", "revision": 4, "doc": "Limiter, leveller, loudness, tone",
      "commands": [
        {"cmd": 16, "name": "LIMITER_ENABLE", "id": 1808, "get": true, "set": true, "addr": "OUTPUT_ALL", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Limiter enable as f32 (non-zero enables); linked outputs follow"},
        {"cmd": 17, "name": "LIMITER_THRESHOLD", "id": 1809, "get": true, "set": true, "addr": "OUTPUT_ALL", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "1", "build": null, "doc": "Limiter threshold, f32 dB, clamped to -30..0"},
@@ -138,7 +138,8 @@
        {"cmd": 65, "name": "TONE_BASS", "id": 1857, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "0", "build": null, "doc": "Bass at 20 Hz, f32 dB, clamped to -12..12"},
        {"cmd": 66, "name": "TONE_TREBLE", "id": 1858, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "1", "build": null, "doc": "Treble at 20 kHz, f32 dB, clamped to -12..12"},
        {"cmd": 67, "name": "TONE_TILT", "id": 1859, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": [], "arg": "2", "build": null, "doc": "Tilt, f32 dB: + raises 20 kHz and lowers 20 Hz by this much; clamped to -12..12"},
-       {"cmd": 68, "name": "TONE_MASK", "id": 1860, "get": true, "set": true, "addr": "NONE", "get_len": 2, "set_min": 2, "set_max": 2, "flags": [], "arg": "0", "build": null, "doc": "Tone output mask, u16, bit n = output n"}
+       {"cmd": 68, "name": "TONE_MASK", "id": 1860, "get": true, "set": true, "addr": "NONE", "get_len": 2, "set_min": 2, "set_max": 2, "flags": [], "arg": "0", "build": null, "doc": "Tone output mask, u16, bit n = output n"},
+       {"cmd": 69, "name": "TONE_MODE", "id": 1861, "get": true, "set": true, "addr": "NONE", "get_len": 1, "set_min": 1, "set_max": 1, "flags": [], "arg": "0", "build": null, "doc": "Tone curves: 0 Standard, 1 Quad 33 (Bass, Treble), 2 Quad 34 (Bass as Lift and Step -9..9, Tilt -3..3); other values are VC_ERR_VALUE"}
      ]},
     {"page": 8, "mnemonic": "FX", "revision": 3, "doc": "Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer",
      "commands": [

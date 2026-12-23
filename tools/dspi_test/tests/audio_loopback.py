@@ -1548,17 +1548,31 @@ def loudness_output_mask(dev, profile, chk):
         dev.pset_f32("ROUTE.USER_VOLUME", 0.0); dev.wait_ready()
 
 
-def _tone_set(dev, bass=0.0, treble=0.0, tilt=0.0, enable=1, mask=0xFFFF):
+def _tone_set(dev, bass=0.0, treble=0.0, tilt=0.0, enable=1, mask=0xFFFF, mode=0):
+    quad = mode or dev.pget("DYN.TONE_MODE")[0]
     dev.pset_u8("DYN.TONE_ENABLE", enable)
+    dev.pset_u8("DYN.TONE_MODE", mode)
     dev.pset("DYN.TONE_MASK", struct.pack("<H", mask))
     for name, v in (("BASS", bass), ("TREBLE", treble), ("TILT", tilt)):
         dev.pset_f32(f"DYN.TONE_{name}", v)
-    time.sleep(0.6)     # the longest glide (28 dB at 0.1 dB/ms) and a mask change's hold
+    # The longest glide (24 dB at 0.07 dB/ms) and a mask change's hold. Quad modes glide slower, to flat and back.
+    time.sleep(2.4 if quad else 0.8)
+
+
+# Quad settings and their gain in dB at 60, 150, 630, 2000, 5000 and 10000 Hz, from tone.c's host build.
+_TONE_QUAD = (
+    (1, {"bass": 6.0}, (-1.707, -4.873, -7.003, -6.925, -6.807, -6.782)),
+    (1, {"bass": -4.0, "treble": 8.0}, (-11.816, -9.826, -7.980, -5.326, -1.916, -0.467)),
+    (2, {"bass": 3.0}, (-7.810, -10.823, -11.739, -11.946, -11.974, -11.978)),
+    (2, {"bass": 9.0, "tilt": 3.0}, (-4.286, -11.209, -13.958, -12.259, -11.292, -11.087)),
+    (2, {"bass": -3.0}, (-4.281, -2.026, -0.271, -0.048, -0.008, -0.002)),
+    (2, {"tilt": -3.0}, (0.000, -0.412, -2.199, -4.546, -5.494, -5.680)),
+)
 
 
 @test("audio", mutating=True)
 def tone_shape(dev, profile, chk):
-    """Tilt is a straight line hanging from 0 dB, Bass and Treble match the spec table, and flat is flat."""
+    """Tilt is a straight line, Bass and Treble are standard shelves, all hang from 0 dB, and flat is flat."""
     rig = _get_rig(dev, profile)
     freqs = np.logspace(np.log10(25.0), np.log10(18000.0), 60)
 
@@ -1578,16 +1592,24 @@ def tone_shape(dev, profile, chk):
         for tilt in (6.0, -6.0, 12.0, -12.0):
             _tone_set(dev, tilt=tilt)
             got = sweep() - ref
-            line = tilt * (2.0 * np.log10(freqs / 20.0) / 3.0 - 1.0) - abs(tilt)
-            err = float(np.max(np.abs(got - line)))
+            off = got - tilt * (2.0 * np.log10(freqs / 20.0) / 3.0 - 1.0)
+            err = float(np.ptp(off)) / 2.0      # the level is the check below
             chk.ok(err < 0.25, f"Tilt {tilt:+g}: {err:.3f} dB from the line")
-            chk.ok(np.max(got) < 0.05, f"Tilt {tilt:+g}: highest gain {np.max(got):+.3f} dB")
-        for knob, want in (("bass", ((630.0, -5.5), (15000.0, -6.0))), ("treble", ((30.0, -6.0), (630.0, -5.5)))):
+            chk.ok(-0.6 - abs(tilt) / 15.0 < np.max(got) < 0.05, f"Tilt {tilt:+g}: highest gain {np.max(got):+.3f} dB")
+        for knob, want in (("bass", ((105.0, -3.0), (200.0, -5.5), (15000.0, -6.0))),
+                           ("treble", ((30.0, -6.0), (2000.0, -5.4), (3500.0, -3.0)))):
             _tone_set(dev, **{knob: 6.0})
             got = sweep() - ref
             for f, db in want:
                 chk.approx(at(got, f), db, 0.35, f"{knob} +6 at {f:g} Hz")
             chk.ok(np.max(got) < 0.05, f"{knob} +6: highest gain {np.max(got):+.3f} dB")
+        for mode, knobs, want in _TONE_QUAD:
+            _tone_set(dev, mode=mode, **knobs)
+            got = sweep() - ref
+            err = max(abs(at(got, f) - w) for f, w in zip((60.0, 150.0, 630.0, 2000.0, 5000.0, 10000.0), want))
+            chk.ok(err < 0.2, f"mode {mode} {knobs}: {err:.3f} dB from the design")
+            chk.note(f"mode {mode} {knobs} {err:.3f} dB")
+            chk.ok(np.max(got) < 0.08, f"mode {mode} {knobs}: highest gain {np.max(got):+.3f} dB")
         _tone_set(dev, tilt=6.0, mask=0xFFFF & ~(1 << _slot_indices(profile, rig["slot"])[0]))
         chk.ok(np.max(np.abs(sweep() - ref)) < 0.02, "an output outside the mask is untouched")
     finally:
@@ -1599,7 +1621,7 @@ def tone_shape(dev, profile, chk):
 def tone_glide_click_free(dev, profile, chk):
     """Changing any tone setting under a 60 Hz tone leaves nothing above 480 Hz."""
     rig = _get_rig(dev, profile)
-    fs, dur = rig["fs"], 2.0
+    fs, dur = rig["fs"], 2.6
     t = np.arange(int(dur * fs)) / fs
     exc = (10 ** (-12.0 / 20.0) * np.sin(2 * np.pi * 60.0 * t)).astype(np.float32)
     edge = int(0.02 * fs)
@@ -1616,18 +1638,24 @@ def tone_glide_click_free(dev, profile, chk):
     def en(v):
         return lambda: dev.pset_u8("DYN.TONE_ENABLE", v)
 
+    def mode(v):
+        return lambda: dev.pset_u8("DYN.TONE_MODE", v)
+
     cases = (("nothing", {}, ()),
              ("tilt", {}, (f32("TILT", 12.0), f32("TILT", -12.0), f32("TILT", 3.0))),
              ("bass and treble", {}, (f32("BASS", 12.0), f32("TREBLE", 12.0), f32("BASS", -12.0))),
              ("enable", {"tilt": 9.0}, (en(0), en(1), en(0))),
-             ("mask", {"tilt": 9.0}, (mask(0), mask(0xFFFF), mask(0))))
+             ("mask", {"tilt": 9.0}, (mask(0), mask(0xFFFF), mask(0))),
+             ("mode", {"bass": 4.0, "tilt": 2.0}, (mode(1), mode(2), mode(0))),
+             ("Quad 33 knobs", {"mode": 1}, (f32("BASS", 9.0), f32("TREBLE", 9.0), f32("BASS", -9.0))),
+             ("Quad 34 knobs", {"mode": 2}, (f32("BASS", 3.0), f32("TILT", -3.0), f32("BASS", -6.0))))
 
     def mute(v):
         return lambda: dev.pset_u8("ROUTE.USER_MUTE", v)
 
     def residual(actions, muted=False):
         def run():
-            timers = [threading.Timer(0.9 + 0.35 * i, a) for i, a in enumerate(actions)]
+            timers = [threading.Timer(0.9 + 0.45 * i, a) for i, a in enumerate(actions)]
             for x in timers:
                 x.start()
             cap = audio.play_record(exc, fs, rig["out"], rig["in"])

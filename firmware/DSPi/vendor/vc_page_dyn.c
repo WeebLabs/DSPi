@@ -260,6 +260,20 @@ static VcResult dyn_tone_db_set(VcCtx *c) {
     return VC_OK;
 }
 
+static VcResult dyn_tone_mode_get(VcCtx *c) {
+    vc_out_u8(c, 0, tone_config.mode);
+    return VC_OK;
+}
+
+static VcResult dyn_tone_mode_set(VcCtx *c) {
+    uint8_t m = vc_in_u8(c, 0);
+    if (m >= TONE_MODE_COUNT) return VC_ERR_VALUE;
+    tone_config.mode = m;
+    tone_settings_changed();
+    notify_param_write(offsetof(WireBulkParams, tone.mode), 1, &m);
+    return VC_OK;
+}
+
 static VcResult dyn_tone_mask_get(VcCtx *c) {
     vc_out_u16(c, 0, tone_config.output_mask);
     return VC_OK;

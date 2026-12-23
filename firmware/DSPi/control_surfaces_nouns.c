@@ -381,6 +381,8 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_TONE_TILT]       = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(-TONE_RANGE_DB), Q8(TONE_RANGE_DB),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TONE_MODE]       = { CS_KIND_ENUM, TONE_MODE_COUNT, CS_ENUM_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
@@ -768,6 +770,7 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         case CS_NOUN_TONE_BASS:          return tone_config.bass_db;
         case CS_NOUN_TONE_TREBLE:        return tone_config.treble_db;
         case CS_NOUN_TONE_TILT:          return tone_config.tilt_db;
+        case CS_NOUN_TONE_MODE:          return (float)tone_config.mode;
         // 255 while idle so an IND_EQUALS comparand never matches.
         case CS_NOUN_MACRO:              return (float)cs_macro_running_index();
         case CS_NOUN_CPU_LOAD:           return (float)global_status.cpu0_load;
@@ -1039,6 +1042,7 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
                 case CS_NOUN_USER_MUTE:          id = VC_ROUTE_USER_MUTE;           break;
                 case CS_NOUN_LOUDNESS:           id = VC_DYN_LOUDNESS_ENABLE;       break;
                 case CS_NOUN_TONE:               id = VC_DYN_TONE_ENABLE;           break;
+                case CS_NOUN_TONE_MODE:          id = VC_DYN_TONE_MODE;             break;
                 case CS_NOUN_CROSSFEED:          id = VC_FX_CROSSFEED_ENABLE;       break;
                 case CS_NOUN_LEVELLER:           id = VC_DYN_LEVELLER_ENABLE;       break;
                 case CS_NOUN_INPUT_SOURCE:       id = VC_INPUT_SOURCE;              break;

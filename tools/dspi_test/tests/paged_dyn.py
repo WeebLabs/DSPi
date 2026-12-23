@@ -116,7 +116,7 @@ RANGES = {
     "LEVELLER_MASKS": None, "LOUDNESS_ENABLE": (0, 1), "LOUDNESS_REF": (40.0, 100.0),
     "LOUDNESS_INTENSITY": (0.0, 200.0), "LOUDNESS_MASK": None, "LOUDNESS_TREBLE": (0, 1),
     "TONE_ENABLE": (0, 1), "TONE_BASS": (-12.0, 12.0), "TONE_TREBLE": (-12.0, 12.0), "TONE_TILT": (-12.0, 12.0),
-    "TONE_MASK": None,
+    "TONE_MASK": None, "TONE_MODE": (0, 1, 2),
 }
 SCALARS = [
     ("LEVELLER_ENABLE", 1, RANGES["LEVELLER_ENABLE"],
@@ -153,6 +153,8 @@ SCALARS = [
      [(_f(6.0), _f(6.0)), (_f(20.0), _f(12.0)), (_f(-20.0), _f(-12.0))]),
     ("TONE_MASK", 2, RANGES["TONE_MASK"],
      [(b"\x34\x01", b"\x34\x01"), (b"\x00\x00", b"\x00\x00")]),
+    ("TONE_MODE", 1, RANGES["TONE_MODE"],
+     [(b"\x01", b"\x01"), (b"\x02", b"\x02"), (b"\x00", b"\x00")]),
 ]
 
 
@@ -189,6 +191,9 @@ def scalar_set_roundtrip(dev, profile, chk):
         dev.pset("DYN.LEVELLER_SPEED", b"\x01")
         expect_stall(chk, lambda: dev.pset("DYN.LEVELLER_SPEED", b"\x03"), "VC_ERR_VALUE", "speed 3")
         chk.eq(dev.pget("DYN.LEVELLER_SPEED"), b"\x01", "bad speed left the value alone")
+        dev.pset("DYN.TONE_MODE", b"\x01")
+        expect_stall(chk, lambda: dev.pset("DYN.TONE_MODE", b"\x03"), "VC_ERR_VALUE", "tone mode 3")
+        chk.eq(dev.pget("DYN.TONE_MODE"), b"\x01", "bad tone mode left the value alone")
     finally:
         for name, raw in saved.items():
             dev.pset(f"DYN.{name}", raw)
@@ -232,20 +237,20 @@ def loudness_bulk_section(dev, profile, chk):
 
 @test("paged_dyn", mutating=True)
 def tone_bulk_section(dev, profile, chk):
-    """The bulk tone section mirrors DYN.TONE_*, and a bulk SET cleans a non-finite or out-of-range knob."""
+    """The bulk tone section mirrors DYN.TONE_*, and a bulk SET cleans an unknown mode and a non-finite or out-of-range knob."""
     require_page(dev, DYN)
-    names = ("TONE_ENABLE", "TONE_MASK", "TONE_BASS", "TONE_TREBLE", "TONE_TILT")
+    names = ("TONE_ENABLE", "TONE_MODE", "TONE_MASK", "TONE_BASS", "TONE_TREBLE", "TONE_TILT")
     saved = {n: dev.pget(f"DYN.{n}") for n in names}
     at = wire_off("tone")
     try:
-        for n, raw in zip(names, (b"\x01", b"\x05\x00", _f(2.0), _f(-3.0), _f(1.5))):
+        for n, raw in zip(names, (b"\x01", b"\x02", b"\x05\x00", _f(2.0), _f(-3.0), _f(1.5))):
             dev.pset(f"DYN.{n}", raw)
         blob = bytearray(read_bulk(dev, profile))
-        chk.eq(bytes(blob[at:at + 16]), struct.pack("<BBHfff", 1, 0, 5, 2.0, -3.0, 1.5), "bulk section")
-        blob[at:at + 16] = struct.pack("<BBHfff", 0, 0, 3, math.nan, 50.0, -50.0)
+        chk.eq(bytes(blob[at:at + 16]), struct.pack("<BBHfff", 1, 2, 5, 2.0, -3.0, 1.5), "bulk section")
+        blob[at:at + 16] = struct.pack("<BBHfff", 0, 3, 3, math.nan, 50.0, -50.0)
         push_bulk(dev, bytes(blob))
         got = [dev.pget(f"DYN.{n}") for n in names]
-        chk.eq(got, [b"\x00", b"\x03\x00", _f(0.0), _f(12.0), _f(-12.0)], "bulk SET applied and cleaned")
+        chk.eq(got, [b"\x00", b"\x00", b"\x03\x00", _f(0.0), _f(12.0), _f(-12.0)], "bulk SET applied and cleaned")
     finally:
         for n, raw in saved.items():
             dev.pset(f"DYN.{n}", raw)
