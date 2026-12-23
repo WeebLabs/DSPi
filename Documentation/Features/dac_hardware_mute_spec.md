@@ -196,7 +196,7 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
 //
 // While the hold is incomplete the body is skipped and the pending flag is
 // left set; the main loop keeps draining audio and the handler retries next
-// iteration.  dac_hw_mute_assert() is idempotent (does not re-arm/extend the
+// iteration.  dac_hw_mute_gate() is idempotent (does not re-arm/extend the
 // hold once asserted), so calling the gate every iteration is safe.
 //
 // CRITICAL: the gate engages ONLY the DAC hardware mute, NOT the soft-mute
@@ -210,8 +210,8 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
 // soft mute at the proper time (right before teardown), so the SPDIF block
 // keeps its original ordering (reacts on the NEXT iteration, after complete).
 static bool pipeline_reset_ready(void) {
-    dac_hw_mute_assert();
-    return dac_hw_mute_hold_elapsed();
+    // Fades first, see current_architecture.md "DAC Hardware Mute".
+    return pipeline_fade_to_silence_poll() && dac_hw_mute_gate();
 }
 
 // The SPDIF lock-acquisition path already defers its clock-stop
@@ -252,7 +252,7 @@ Neither `hold_ms` nor `release_ms` is a busy-wait. Both are deadlines polled fro
 
 **Hold (`hold_ms`, pre-clock-stop):** `_assert()` drives the pin to muted, records `s_lifecycle_hold_us = now + hold_ms`, and returns. The barrier is enforced at the *clock-stop boundary*, which falls into two cases:
 
-- **Synchronous handlers** (preset/factory/bulk/rate/stream/output-type/input-source) stop clocks in the same iteration they start. They gate their body on `pipeline_reset_ready()` (= `dac_hw_mute_assert()` + `dac_hw_mute_hold_elapsed()`); until the hold elapses the body is skipped, the pending flag stays set, and the loop keeps draining audio. The idempotent assert (no hold re-arm on re-assert) makes calling it every iteration safe — the deadline never slips out of reach. The gate engages **only** the hardware mute — it must NOT set `preset_loading`, because that flag also drives the earlier SPDIF lock-acquisition block; holding it true across the wait would make that block tear down outputs on the same iteration the body re-enables them (a double-enable that breaks slot alignment — see §4.3). The body's own `prepare_pipeline_reset()` engages the soft mute at the right moment (right before teardown), which also fences Core 1 after the body's final `usb_audio_drain_ring()`.
+- **Synchronous handlers** (preset/factory/bulk/rate/stream/output-type/input-source) stop clocks in the same iteration they start. They gate their body on `pipeline_reset_ready()` (= the fade + `dac_hw_mute_gate()`, whose mute is released when the change is taken back); until the hold elapses the body is skipped, the pending flag stays set, and the loop keeps draining audio. The idempotent assert (no hold re-arm on re-assert) makes calling it every iteration safe — the deadline never slips out of reach. The gate engages **only** the hardware mute — it must NOT set `preset_loading`, because that flag also drives the earlier SPDIF lock-acquisition block; holding it true across the wait would make that block tear down outputs on the same iteration the body re-enables them (a double-enable that breaks slot alignment — see §4.3). The body's own `prepare_pipeline_reset()` engages the soft mute at the right moment (right before teardown), which also fences Core 1 after the body's final `usb_audio_drain_ring()`.
 - **SPDIF lock/prefill path** (boot-into-SPDIF, USB→SPDIF, re-lock, RX-pin swap) already defers its clock-stop (`drain_and_disable_outputs()`) to a later iteration that waits for lock. These sites assert via `prepare_pipeline_reset()` directly (so they DO set `preset_loading`, the block's trigger); adding `&& dac_hw_mute_hold_elapsed()` to that block's condition guarantees the hold even on an instant re-lock, at the cost of a few extra non-blocking poll iterations.
 
 During the hold the hardware mute pin is asserted (the DAC ramps to silence) while the rest of the pipeline keeps playing normally; the soft mute and clock-stop happen together when the body runs after the hold. This is correct because the hold exists solely to give the *DAC's analog stage* its head start — every other output is muted (soft) and torn down atomically by the body, exactly as without the feature.

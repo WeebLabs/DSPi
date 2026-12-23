@@ -84,6 +84,10 @@ static bool s_asserted = false;
  * asserted indefinitely regardless of diagnostic-test deadlines. */
 static bool s_lifecycle_asserted = false;
 
+/* The lifecycle was opened by dac_hw_mute_gate(), and no reset has taken it over yet. */
+static bool s_gate_owned = false;
+static bool s_gate_used = false;   /* since the last dac_hw_mute_gate_dropped() */
+
 /* Asynchronous pre-clock-stop hold deadline.  0 = no hold armed (feature
  * disabled or hold_ms == 0).  When non-zero, dac_hw_mute_hold_elapsed()
  * reports the hold incomplete until time_us_64() reaches the deadline.
@@ -294,7 +298,7 @@ void dac_hw_mute_get_config(DacHwMuteConfig *out) {
 /* Pipeline-reset lifecycle hooks                                     */
 /* ----------------------------------------------------------------- */
 
-void dac_hw_mute_assert(void) {
+static void lifecycle_open(void) {
     if (s_cfg.enabled == 0 || !s_pin_claimed) return;
     /* Drive pin first — the DAC's ramp clock starts at the edge of the pin
      * transition.  Arm the hold deadline ONLY on a fresh lifecycle (the
@@ -316,7 +320,27 @@ void dac_hw_mute_assert(void) {
      * servicing continues while the DAC's analog stage ramps down. */
 }
 
+void dac_hw_mute_assert(void) {
+    s_gate_owned = false;
+    lifecycle_open();
+}
+
+bool dac_hw_mute_gate(void) {
+    s_gate_used = true;
+    /* A mute that a reset or an input waiting for lock already holds stays theirs. */
+    if (!s_lifecycle_asserted) s_gate_owned = true;
+    lifecycle_open();
+    return dac_hw_mute_hold_elapsed();
+}
+
+bool RADIO_LOOP_RAM(dac_hw_mute_gate_dropped)(void) {
+    bool dropped = s_gate_owned && !s_gate_used;
+    s_gate_used = false;
+    return dropped;
+}
+
 void dac_hw_mute_release(void) {
+    s_gate_owned = false;
     if (s_cfg.enabled == 0 || !s_pin_claimed) return;
     if (!s_lifecycle_asserted) return;
 

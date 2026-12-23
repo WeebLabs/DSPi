@@ -1648,7 +1648,7 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
 //
 // While the hold has not elapsed the body is skipped and the pending flag is
 // left set, so the main loop falls through and keeps servicing audio; the
-// handler retries next iteration.  dac_hw_mute_assert() is idempotent (it does
+// handler retries next iteration.  dac_hw_mute_gate() is idempotent (it does
 // not re-arm/extend the hold once asserted), so calling the gate every
 // iteration during the wait is safe and cheap and the deadline never slips.
 // Returns true immediately when the feature is disabled or hold_ms == 0.
@@ -1677,10 +1677,19 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
 // producing the packets the fade needs.  Stage 2 then asserts the DAC
 // hardware mute and waits out its hold, so the analog ramp starts from
 // silence.
+//
+// A caller may stop asking, or find nothing left to do, without a reset: the main loop then
+// releases the mute (release_dropped_gate()).
 static bool pipeline_reset_ready(void) {
-    if (!pipeline_fade_to_silence_poll()) return false;
-    dac_hw_mute_assert();
-    return dac_hw_mute_hold_elapsed();
+    return pipeline_fade_to_silence_poll() && dac_hw_mute_gate();
+}
+
+// A change that was taken back stopped no clock, so only the pin needs to let go. The fade back
+// up waits for it, as after a reset. Rare, so kept out of the RAM main loop.
+static void __attribute__((noinline)) release_dropped_gate(void) {
+    dac_hw_mute_release();
+    pipeline_hold_soft_mute(samples_for_duration_ms(
+        audio_state.freq ? audio_state.freq : 48000u, (uint32_t)dac_hw_mute_release_ms()));
 }
 
 // Per-slot teardown: stop the SM and its free-running ring DMA, then reset the
@@ -3147,6 +3156,8 @@ int main(void) {
         // Cheap on the not-applicable path; safe to call every loop.
         lg_sound_sync_tick();
 
+        if (dac_hw_mute_gate_dropped()) release_dropped_gate();
+
         // DAC hardware-mute deadline check — releases async test pulses
         // and post-clock-restart release holds on schedule.  Two loads +
         // branches when no deadline is in flight (the steady state).
@@ -3395,13 +3406,7 @@ int main(void) {
             restore_interrupts(f);
             uint8_t old_chosen[NUM_SPDIF_INSTANCES];
             memcpy(old_chosen, output_setup.types, NUM_SPDIF_INSTANCES);
-            if (!process_type_switches(&want, old_chosen, false)) {
-                // Changed back meanwhile. Only a restart releases the DAC mute the gate asserted.
-                spdif_prefilling = false;
-                WL_PREFILL_CLEAR();
-                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-                complete_pipeline_reset();
-            }
+            process_type_switches(&want, old_chosen, false);
             // A request that changed meanwhile stays queued for the next pass.
             f = save_and_disable_interrupts();
             for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
@@ -3435,7 +3440,7 @@ int main(void) {
         {
             extern volatile uint8_t output_pin_change_mask;
             // A slot that stopped since the SET takes its pin when it starts. Dropped before the
-            // gate, which asserts a DAC mute that only a restart releases.
+            // gate, which would fade the other outputs for nothing.
             for (int i = 0; output_pin_change_mask && i < NUM_SPDIF_INSTANCES; i++)
                 if (!output_slot_used(&output_setup, (uint8_t)i)) output_pin_change_mask &= (uint8_t)~(1u << i);
             if (output_pin_change_mask && pipeline_reset_ready()) {
@@ -3603,8 +3608,7 @@ int main(void) {
 
             if (!real_switch) {
                 // No-op request (same / invalid source): consume without
-                // engaging the mute so a redundant switch can't arm the
-                // hardware mute and leave it asserted forever.
+                // engaging the mute, so a redundant switch costs no dropout.
                 input_source_change_pending = false;
                 __dmb();
             } else if (pipeline_reset_ready()) {

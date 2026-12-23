@@ -209,7 +209,7 @@ Hardware, on both platforms unless noted, with the wirecap rig on the real pins:
 9. ADAT runs on GPIO 6 with the switch off (RP2350).
 10. PWM on factory pins at a count of 1.
 11. CPU load at each count and with the switch off.
-12. With the DAC hardware mute on, the mute pin releases after a count lowered and raised again at once, and after a pin change followed at once by a count that stops that slot.
+12. With the DAC hardware mute on and a long hold, the mute pin releases after a count lowered and raised again at once, and after a pin change followed at once by a count that stops that slot. The same for an input and a clock mode switched and switched back.
 
 ## 9. Work order
 

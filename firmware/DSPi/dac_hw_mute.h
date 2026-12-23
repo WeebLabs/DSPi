@@ -216,6 +216,14 @@ void dac_hw_mute_get_config(DacHwMuteConfig *out);
  * without the deadline ever slipping out of reach. */
 void dac_hw_mute_assert(void);
 
+/* The assert for a change that still waits: returns dac_hw_mute_hold_elapsed(). Call it every
+ * main-loop pass until the reset runs, whose dac_hw_mute_assert() takes the mute over. */
+bool dac_hw_mute_gate(void);
+
+/* Once per main-loop pass. True when a mute that dac_hw_mute_gate() opened is no longer asked for
+ * since the last pass and no reset took it over: the caller must then release it. */
+bool dac_hw_mute_gate_dropped(void);
+
 /* Returns true once the hold armed by dac_hw_mute_assert() has elapsed —
  * i.e. it is safe to stop the output clocks.  Also returns true when the
  * feature is disabled, no pin is claimed, or no hold is armed (hold_ms ==
