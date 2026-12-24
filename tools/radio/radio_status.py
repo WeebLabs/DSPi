@@ -1223,9 +1223,8 @@ def cmd_bt_audio(dev, setting):
           f"{' (write queued)' if w['queued'] & (1 << WL_BT) else ''}; "
           f"live: {flags}; host {name_of(BT_HOST_STATES, r[1])}, last error {name_of(BT_HE, r[2])} "
           f"(detail 0x{r[3]:02x}, opcode 0x{op:04x}); scan wanted {r[6]} written {r[7]}; bonds stored {r[25]}")
-    le = bytes(dev.pget(RADIO_BLE_STATUS, length=52))   # byte 1 bit 64: advertising held off by a Wi-Fi stream
-    print(f"ble        advertising wanted {le[0] & 1} written {le[0] >> 2 & 1}"
-          f"{' (held: Wi-Fi stream)' if le[1] & 64 else ''}; central {'connected' if le[0] & 8 else 'none'}")
+    le = bytes(dev.pget(RADIO_BLE_STATUS, length=52))
+    print(f"ble        advertising wanted {le[0] & 1} written {le[0] >> 2 & 1}; central {'connected' if le[0] & 8 else 'none'}")
     peer = ":".join(f"{b:02x}" for b in r[8:14])
     sig = struct.unpack_from("<b", r, 167)[0]   # dBm; -128 none
     print(f"link       phone {peer}, last disconnect reason 0x{r[14]:02x}, key size {r[15]}; AVDTP "

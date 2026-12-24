@@ -39,31 +39,14 @@ void bt_le_init(BtHost *h, uint16_t len, uint8_t num) {
 
 static bool streaming(const BtHost *h) { return h->av.state == BT_AV_STREAMING; }
 
-// Advertising and a new central: BLE control on, and no Wi-Fi stream hold.
-static bool le_open(const BtHost *h) {
-#ifdef WL_SHARE_WIFI_STREAMS
-    if (h->le.hold & BT_LE_H_ON) return false;
-#endif
-    return h->ops.le_on;
-}
-
-static bool hold_drop(const BtLe *l) {
-#ifdef WL_SHARE_WIFI_STREAMS
-    return (l->hold & BT_LE_H_DROP) != 0;
-#else
-    (void)l;
-    return false;
-#endif
-}
-
 // The advertising command owed, 0 when none: set up step by step while wanted, else switched off.
 static uint16_t adv_next(const BtHost *h) {
     const BtLe *l = &h->le;
     uint8_t a = l->adv;
     if (h->state != BT_HOST_READY) return 0;
-    if (l->kill || (h->le_conn && (l->idle_drop || !h->ops.le_on || hold_drop(l)) && !l->disc_sent)) return OP_DISCONNECT;
+    if (l->kill || (h->le_conn && (l->idle_drop || !h->ops.le_on) && !l->disc_sent)) return OP_DISCONNECT;
     if (a & BT_LE_A_FAIL) return 0;
-    if (!le_open(h) || !l->credits_max || h->le_conn) return a & BT_LE_A_ON ? OP_LE_ADV_ENABLE : 0u;
+    if (!h->ops.le_on || !l->credits_max || h->le_conn) return a & BT_LE_A_ON ? OP_LE_ADV_ENABLE : 0u;
     if (!(a & BT_LE_A_ADDR)) {
         uint8_t t[6];   // no stored address yet: nothing to advertise from
         return h->ops.le_addr && h->ops.le_addr(h->ops.ctx, t) ? OP_LE_RAND_ADDR : 0u;
@@ -116,9 +99,6 @@ uint16_t bt_le_cmd(BtHost *h, uint8_t *out, uint16_t cap) {
         p[2] = REASON_USER_ENDED;
         if (l->kill_out) l->kill = 0;
         else l->disc_sent = true;
-#ifdef WL_SHARE_WIFI_STREAMS
-        if (!l->kill_out) l->hold &= (uint8_t)~BT_LE_H_DROP;   // one try: a failed one waits for the next pass
-#endif
         n = 3;
         break;
     case OP_LE_RAND_ADDR:
@@ -191,23 +171,6 @@ void bt_le_rename(BtHost *h) {
     bt_le_sync(h);
 }
 
-#ifdef WL_SHARE_WIFI_STREAMS
-void bt_le_hold(BtHost *h, bool on) {
-    BtLe *l = &h->le;
-    uint8_t v = (uint8_t)(on ? l->hold | BT_LE_H_ON : l->hold & ~BT_LE_H_ON);
-    if (v == l->hold) return;
-    l->hold = v;
-    l->adv &= (uint8_t)~BT_LE_A_FAIL;   // each edge is a fresh try, as a setting change is
-    bt_le_sync(h);
-}
-
-void bt_le_hold_drop(BtHost *h) {
-    if (!h->le_conn) return;
-    h->le.hold |= BT_LE_H_DROP;
-    bt_le_sync(h);
-}
-#endif
-
 // ---- link ----
 
 static void link_reset(BtLe *l) {
@@ -215,9 +178,6 @@ static void link_reset(BtLe *l) {
     l->track = BT_LE_T_NONE;
     l->rsp_len = l->l2_left = l->mlen = l->moff = l->dl_tx = 0;
     l->l2_stream = l->wr_ok = l->disc_sent = l->idle_drop = false;
-#ifdef WL_SHARE_WIFI_STREAMS
-    l->hold &= (uint8_t)~BT_LE_H_DROP;
-#endif
     l->att.mtu = BT_ATT_MTU_MIN;
     l->att.cccd = 0;
 }
@@ -231,7 +191,7 @@ void bt_le_meta(BtHost *h, const uint8_t *q, uint8_t len) {
         l->adv &= (uint8_t)~BT_LE_A_ON;   // a connection, or its failure, ends undirected advertising
         if (q[1]) break;
         uint16_t handle = rd16(q + 2) & 0x0FFFu;
-        if (!le_open(h) || h->le_conn || q[4] != 0x01) {   // one central, and only while on and not held
+        if (!h->ops.le_on || h->le_conn || q[4] != 0x01) {   // one central, and only while on
             if (!l->kill) {
                 l->kill = (uint16_t)(handle | 0x8000u);
             } else {   // a third at once: the queue (its failure would read as the A2DP link's)

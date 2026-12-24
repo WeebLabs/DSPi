@@ -6,7 +6,7 @@
 
 *Amended 2026-12-17: the Wi-Fi stream hold also drops an idle classic Bluetooth link (section 8, "Scan pause").*
 
-*Amended 2026-12-17: the Wi-Fi stream hold also stops BLE control while Wi-Fi control is on (section 8, "BLE control").*
+*Amended 2026-12-24: the Wi-Fi stream hold leaves BLE control on (section 8, "BLE control").*
 
 *Amended 2026-12-17: VBAN is built in RP2350 AirPlay images (sections 3, 4 and 10; current_architecture.md "VBAN as an input").*
 
@@ -134,7 +134,7 @@ Everything else is Bluetooth's. The remembered input is RAM only. A hand choice 
 - **Latency options.** A switch to AirPlay by auto switch runs `output_latency_apply(..., INPUT_SOURCE_AIRPLAY)` like a manual one: 0.67 and 1 ms resolve to 2 ms while AirPlay is the input; the requested option is kept and comes back with the return.
 - **Step budget.** The AirPlay job still runs only with the lease, so only while AirPlay is the input and the 300 µs budget holds. The doorman's work is a few byte compares inside the TCP receive callback.
 - **Scan pause.** Unchanged: `WlHold` arms on an AirPlay stream with AirPlay selected. The claim does not arm it. Amended 2026-12-17: under the hold an idle classic link is disconnected (reason 0x13) and no reconnect round runs. Neither return is touched: Bluetooth's arm is already spent or dropped because the target is AirPlay, and AirPlay's remembered input was taken at the doorman (current_architecture.md "Classic link dropped during a Wi-Fi stream").
-- **BLE control.** Amended 2026-12-17 (owner decision: no Bluetooth radio activity of any kind while a Wi-Fi stream plays). Under the same hold, and only while Wi-Fi control is on, BLE advertising is off, a connected central is disconnected (reason 0x13, a refused Disconnect retried after 1 to 2 s) and a new one is refused. A BLE control holder is freed with its link, so a Wi-Fi client can claim control at once. With Wi-Fi control off BLE is untouched, so wireless control is never lost. Advertising returns as configured when the hold ends. Neither auto switch nor return depends on BLE (current_architecture.md "BLE control stopped during a Wi-Fi stream").
+- **BLE control.** Untouched. The hold covers classic Bluetooth only (owner decision 2026-12-24; current_architecture.md "BLE control during a Wi-Fi stream").
 - **AirPlay off while AirPlay is the input.** Still `VC_ERR_STATE`, now through this command only.
 - **Flash writes.** The settings write goes through the existing deferred radio settings write with its fade. Nothing is sized to carry audio across it.
 
@@ -158,7 +158,7 @@ VBAN has no session and no advertisement: any host on the network can send a str
 - **Enabled** (`vban` byte, row bit 1). VBAN can be picked as the input and listens on UDP 6980. As the input it plays any valid stream (16-bit stereo PCM, 44.1 or 48 kHz), locked to the first sender (IP, port, stream name) until that stream is silent for 2 s.
 - **Auto switch** (`wl_auto` bit 2, row bit 8), off by default. Not the input, VBAN reads only packet headers. A packet whose stream name equals the stored name (`RADIO.VBAN_NAME`, 16 bytes; an empty name matches nothing) takes the input by the doorman's rule (`wl_share_ap_auto()`), with a playing Bluetooth or AirPlay stream as the other one, and arms the return (`wl_share_auto_arm()`, `INPUT_REQ_VB_AUTO`). The stream name, not the sender's address, is the key, so a sender keeps its claim across a DHCP change.
 - **Stream ended** is the 2 s silence timeout. The return fires `WL_SHARE_HOLD_US` (5 s) after the last live stream, through `wl_share_auto_return()`. A request with no stream after it lapses after 2 s.
-- **The other sources.** A playing VBAN stream refuses AVDTP Start and AirPlay's doorman, arms the Wi-Fi stream hold (scans paused, idle classic link dropped, BLE control stopped while Wi-Fi control is on) and is one term of `WL_SHARE_WIFI_STREAMS`. Each source's return chain skips the others (`wl_share_auto_from()`).
+- **The other sources.** A playing VBAN stream refuses AVDTP Start and AirPlay's doorman, arms the Wi-Fi stream hold (scans paused, idle classic link dropped) and is one term of `WL_SHARE_WIFI_STREAMS`. Each source's return chain skips the others (`wl_share_auto_from()`).
 - **Turning it off** while it is the input or the pending input is `VC_ERR_STATE`, as for the others.
 
 ## 11. Tests

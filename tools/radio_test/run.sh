@@ -35,9 +35,7 @@ for d in "" -DDSPI_RADIO_BENCH; do   # the DSPI_AIRPLAY=OFF build: no _raop._tcp
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -c "$RADIO/net_mdns.c" -o "$WORK/net_mdns.noraop.o"
 done
 for d in "" -DDSPI_RADIO_BENCH; do   # the AirPlay build: the Wi-Fi stream hold in the host (wl_share.h)
-    for f in bt_host.c bt_le.c; do
-        cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_RADIO_AIRPLAY -c "$RADIO/$f" -o "$WORK/${f%.c}.airplay.o"
-    done
+    cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_RADIO_AIRPLAY -c "$RADIO/bt_host.c" -o "$WORK/bt_host.airplay.o"
 done
 for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350), and with aptX HD (DSPI_BT_APTX)
     for f in bt_avdtp.c bt_host.c bt_l2cap.c bt_play.c bt_le.c; do
@@ -108,9 +106,6 @@ cc "${CFLAGS[@]}" -o "$WORK/bt_gatt_test" "$HERE/bt_gatt_test.c" "$RADIO/bt_gatt
 echo "== bt_le_test (BLE control link through the host: advertising, ATT, message fragments, credits; fuzz: 100000 rounds)"
 cc "${CFLAGS[@]}" -o "$WORK/bt_le_test" "$HERE/bt_le_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
 "$WORK/bt_le_test" 100000 || status=1
-echo "== bt_le_test, AirPlay build (DSPI_RADIO_AIRPLAY: the whole suite plus BLE control under the Wi-Fi stream hold)"
-cc "${CFLAGS[@]}" -DDSPI_RADIO_AIRPLAY -o "$WORK/bt_le_test_airplay" "$HERE/bt_le_test.c" "${SRCS[@]}" "$HERE/fake_radio.c"
-"$WORK/bt_le_test_airplay" 100000 || status=1
 
 echo "== bt_notify_test (Bluetooth notify events through notify.c)"
 cc "${CFLAGS[@]}" -DDSPI_RADIO=1 -I"$HERE/stubs" -I"$ROOT/firmware/DSPi" -o "$WORK/bt_notify_test" "$HERE/bt_notify_test.c" "$ROOT/firmware/DSPi/notify.c"
