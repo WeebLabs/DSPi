@@ -576,7 +576,7 @@ uint8_t i2s_outputs_live_bck_pin(void) {
 // Release a slot-owned pin to high-Z.  Skips a pad another subsystem has since
 // muxed to itself (e.g. the DAC hardware-mute GPIO a bulk SET just claimed).
 static void release_slot_gpio(uint pin) {
-    if (gpio_get_function(pin) != (gpio_function_t)pio_get_funcsel(PICO_AUDIO_SPDIF_PIO)) return;
+    if (gpio_get_function(pin) != (gpio_function_t)pio_get_funcsel(pio_get_instance(PICO_AUDIO_SPDIF_PIO))) return;
     gpio_set_function(pin, GPIO_FUNC_NULL);
     gpio_set_dir(pin, GPIO_IN);
 }

@@ -2,7 +2,7 @@
 
 *Last updated: 2026-12-23*
 
-Status: the firmware side is implemented (work order steps 1 to 6). Both platforms build and the host tests pass. The hardware pass in section 8 has not been run, and no host uses the feature yet.
+Status: the firmware side is implemented (work order steps 1 to 6). Both platforms build and the host tests pass. The hardware pass in section 8 was run on RP2350 on 2026-12-24, with the results at the end of that section. RP2040 has not been run. DSPi Console supports the feature.
 
 ## 1. Summary
 
@@ -210,6 +210,16 @@ Hardware, on both platforms unless noted, with the wirecap rig on the real pins:
 10. PWM on factory pins at a count of 1.
 11. CPU load at each count and with the switch off.
 12. With the DAC hardware mute on and a long hold, the mute pin releases after a count lowered and raised again at once, and after a pin change followed at once by a count that stops that slot. The same for an input and a clock mode switched and switched back.
+
+Results on RP2350, 2026-12-24:
+
+- Items 1 to 5 and 8 to 12 pass. Offsets return the same at 44.1, 48 and 96 kHz. The audio reaching slot 1 is at zero at every stop and restart.
+- Item 4 found that `release_slot_gpio()` never released a PIO pin. Fixed the same day, and items 1 to 5 were run with the fix.
+- Item 6 passes, with a shorter slave run than planned. The clock held lock for 21 minutes, and the drop counters did not move over the last 9.
+- Item 7 passes for USB. S/PDIF and Bluetooth had no source and are not tested.
+- Item 8: the ADAT offset to slot 1 varies by about one frame between restarts, because ADAT starts within a frame of slot 1. Plain ADAT restarts show the same spread.
+- Item 11, core 0 with stereo USB audio: S/PDIF 5 % at counts 4 and 3, 4 % at 2 and 1, 3 % switched off. I2S 4 % throughout.
+- Open: one output restart cut the audio at full level, 0.75 s after an ordinary type change. It did not repeat in 100 one-second windows, and the cause is unknown.
 
 ## 9. Work order
 
