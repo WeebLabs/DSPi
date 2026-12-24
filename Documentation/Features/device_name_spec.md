@@ -1,6 +1,6 @@
 # Device Name
 
-*Last updated: 2026-12-23 (the name goes live at once and saves itself). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-24 (a discarded hold announces the restored name). Previously 2026-12-23 (the name goes live at once and saves itself). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 *Status: implemented, HW-untested*
 *Platforms: RP2040 + RP2350*
 
@@ -46,7 +46,7 @@ The firmware then pushes `NOTIFY_EVT_DEVICE_NAME` (0x10), in the same 40-byte la
 [ver=2, evt=0x10, flags=0, seq, 0, param_src, 0, 0, name[32]]   // 40 bytes
 ```
 
-The event does not wait for the save. I2C clients have no notification consumer and must re-read.
+The event does not wait for the save. It is also sent, with source `INTERNAL`, when a discarded save hold (`STORE.SAVE_HOLD`) puts back a stored name that differs. I2C clients have no notification consumer and must re-read.
 
 ## 5. DSPi Link hubs
 

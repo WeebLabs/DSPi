@@ -38,4 +38,14 @@ void device_name_set(const uint8_t *data, uint16_t len) {
 
 void device_name_get(char out[DEVICE_NAME_LEN]) { memcpy(out, device_settings.board_name, DEVICE_NAME_LEN); }
 
+void names_restore_stored(void) {
+    const char (*names)[INPUT_SOURCE_NAME_LEN] = settings_view(REC_INPUT_NAMES);
+    for (uint8_t src = 0; src < INPUT_SOURCE_NAME_SLOTS; src++)
+        if (memcmp(names[src], device_settings.input_names[src], INPUT_SOURCE_NAME_LEN))
+            (void)input_source_name_set(src, (const uint8_t *)names[src], INPUT_SOURCE_NAME_LEN);
+    const char *board = settings_view(REC_BOARD_NAME);
+    if (memcmp(board, device_settings.board_name, DEVICE_NAME_LEN))
+        device_name_set((const uint8_t *)board, DEVICE_NAME_LEN);
+}
+
 uint8_t device_name_generation(void) { return s_board_name_gen; }

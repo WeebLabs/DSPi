@@ -1,6 +1,6 @@
 # DSPi Vendor Command Reference
 
-*Last updated: 2026-12-23*
+*Last updated: 2026-12-24*
 
 This is the complete reference for the vendor control protocol of DSPi firmware 1.1.7. It is written for anyone who drives the device from a host program, a network bridge or a microcontroller, such as DSPi Console and its ports, test scripts, an ESP32 front panel or a TCP gateway. It describes every request byte for byte, so a client can be written without reading the firmware source. The command tables are generated from the firmware's own command table, and the prose around them explains what the tables cannot.
 
@@ -736,7 +736,7 @@ Every change of the flags sends notification `SAVE_STATE` (`0x18`).
 | 1 | Starts a hold, or extends a running one. Nothing is saved while it runs |
 | 2 | Ends the hold and puts the stored device settings back |
 
-A hold ends by itself 10 seconds after the last value 1, as value 2 does, so a host repeats 1 while it needs the hold. If the host disappears, the device returns to its stored settings. The remembered values are kept, not put back. Another value is `VC_ERR_VALUE`.
+A hold ends by itself 10 seconds after the last value 1, as value 2 does, so a host repeats 1 while it needs the hold. If the host disappears, the device returns to its stored settings. The remembered values are kept, not put back. Each source or board name that goes back is announced (`0x0F`, `0x10`), followed by `BULK_INVALIDATED` for the rest. Another value is `VC_ERR_VALUE`.
 
 `STORE.TEMPORARY` (GET, 4 bytes) lists settings that differ from what is stored because a physical control or an automation changed them.
 

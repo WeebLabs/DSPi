@@ -2921,6 +2921,12 @@ static void device_settings_discard(void) {
     StateSwap w = state_swap_begin();
     notify_begin_bulk(PARAM_SRC_BULK_SET);
 
+    // No bulk block carries the names. INTERNAL: a hub credits a BULK_SET event to a client's write.
+    const ParamSource source_was = notify_get_source();
+    notify_set_source(PARAM_SRC_INTERNAL);
+    names_restore_stored();
+    notify_set_source(source_was);
+
     const uint32_t remembered = settings_of_kind(REC_KIND_REMEMBERED);
     for (uint8_t tag = 1; tag < REC_COUNT; tag++)
         if (!(remembered & REC_BIT(tag))) settings_reload(tag);

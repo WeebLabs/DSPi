@@ -36,7 +36,9 @@ bool input_source_name_get(uint8_t src, char out[INPUT_SOURCE_NAME_LEN]);
 // Board name equivalents of the two above.
 void device_name_set(const uint8_t *data, uint16_t len);
 void device_name_get(char out[DEVICE_NAME_LEN]);
-// Changes with every board name SET (wraps): the radio compares it to follow renames.
+// Puts the stored source and board names back, announcing each one that changes.
+void names_restore_stored(void);
+// Changes with every board name change (wraps): the radio compares it to follow renames.
 uint8_t device_name_generation(void);
 
 #endif // INPUT_SOURCE_NAMES_H

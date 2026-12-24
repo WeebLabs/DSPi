@@ -1,6 +1,6 @@
 # Input Source Names
 
-*Last updated: 2026-12-23 (names go live at once and save themselves). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-24 (a discarded hold announces the restored names). Previously 2026-12-23 (names go live at once and save themselves). Previously 2026-11-16 (host interface on the paged protocol of firmware 1.1.7)*
 *Status: implemented, HW-untested*
 *Platforms: RP2040 + RP2350*
 
@@ -51,7 +51,7 @@ After the flush, the firmware pushes one `NOTIFY_EVT_INPUT_SOURCE_NAME` (0x0F) p
 [ver=2, evt=0x0F, flags=0, seq, source_id, param_src, 0, 0, name[32]]   // 40 bytes
 ```
 
-`param_src` is the `ParamSource` of the SET. A host can ignore events it caused itself. The name is the stored value, all zeros when cleared, so a host can update without a follow-up GET.
+`param_src` is the `ParamSource` of the SET, or `INTERNAL` when a discarded save hold puts back a stored name that differs. A host can ignore events it caused itself. The name is the stored value, all zeros when cleared, so a host can update without a follow-up GET.
 
 ## 6. Retirement of the legacy gain and mute
 
