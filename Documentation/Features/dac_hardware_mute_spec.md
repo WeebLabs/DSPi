@@ -1,6 +1,6 @@
 # DAC Hardware Mute Support — Implementation Spec
 
-*Last updated: 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-24 (section 9: results for changes that are taken back). Previously 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
 *Status: implemented*
 *Platforms: RP2040 + RP2350*
 
@@ -402,6 +402,16 @@ The audio-path zero-overhead is critical: the inner DSP loops never see this fea
 16. **Non-blocking hold on SPDIF paths (`hold_ms` = 200):** boot into a preset whose default source is SPDIF, and separately switch USB→SPDIF at runtime. Scope the mute pin: assert→clock-stop gap must be ≥ `hold_ms` on every run, and the main loop must keep servicing USB/SPDIF during the hold (the reported symptom — boot/switch no longer blocks).
 17. **Fast SPDIF re-lock honors the hold:** with SPDIF already present and stable, force a brief re-lock (e.g. momentary source toggle) so lock returns within a few ms. Confirm `drain_and_disable_outputs()` still waits for `dac_hw_mute_hold_elapsed()` — the assert→clock-stop gap stays ≥ `hold_ms` even though lock was near-instant.
 18. **Metadata-only write releases the mute (USB input):** with EMC enabled, hold_ms = 100, and USB as the active input streaming audio, issue a preset rename (`STORE.PRESET_NAME` SET). Confirm the mute pin asserts during the flash blackout and **deasserts within `release_ms` afterward**, so audio returns. Repeat for startup-policy, include_pins, master-volume-mode, master-volume save, and a DAC-mute config write. Before this fix the pin stayed asserted indefinitely (DAC silent until the next reset). With SPDIF input, confirm the pin instead releases after RX re-locks and prefills (lock-acquisition path owns it).
+19. **A change taken back during the hold releases the mute:** make a change that waits out `hold_ms`, then take it back or make it pointless before the hold ends. Confirm the pin releases and audio returns.
+
+**Results for item 19, RP2350, 2026-12-24** (`hold_ms` 400, `release_ms` 100, pin and S/PDIF output sampled with the wirecap rig). All release, and audio returns:
+
+- Slot count, output switch, slot type and slot pin changes, and the input source.
+- ADAT clock mode there and back, with the ADAT input locked on the device's own ADAT output.
+- I2S receive pin there and back, and changed just before a switch to USB.
+- Decode latency on and off again. A bench switch made the request, not a real AC-3 or DTS stream.
+
+With the release turned off in a bench image, the ADAT clock mode, I2S receive pin and decode latency cases stay muted, so the test does detect the fault. RP2040 has not been run, and the other items in this list are not covered by these results. An I2S clock mode taken back while I2S is the input is not covered either: it was only tried on USB input, where the mode is just stored.
 
 ---
 

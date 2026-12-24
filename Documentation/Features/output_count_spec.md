@@ -1,8 +1,8 @@
 # Main Output Switch and Count: Specification
 
-*Last updated: 2026-12-23*
+*Last updated: 2026-12-24*
 
-Status: the firmware side is implemented (work order steps 1 to 6). Both platforms build and the host tests pass. The hardware pass in section 8 was run on RP2350 on 2026-12-24, with the results at the end of that section. RP2040 has not been run. DSPi Console supports the feature.
+Status: the firmware side is implemented (work order steps 1 to 6). Both platforms build and the host tests pass. The hardware pass in section 8 was run on RP2350 on 2026-12-24, with the results at the end of that section. RP2040 has not been run. DSPi Console supports the feature, and its page, backup and restore were tested against the same RP2350 board.
 
 ## 1. Summary
 
@@ -219,6 +219,9 @@ Results on RP2350, 2026-12-24:
 - Item 7 passes for USB. S/PDIF and Bluetooth had no source and are not tested.
 - Item 8: the ADAT offset to slot 1 varies by about one frame between restarts, because ADAT starts within a frame of slot 1. Plain ADAT restarts show the same spread.
 - Item 11, core 0 with stereo USB audio: S/PDIF 5 % at counts 4 and 3, 4 % at 2 and 1, 3 % switched off. I2S 4 % throughout.
+- Item 12 was extended the same day to ADAT clock mode, I2S receive pin and decode latency changes, with a control. See `dac_hardware_mute_spec.md` section 9.
+- DSPi Console, driven through the controls of its Outputs page: every count, the switch, Undo, setting up a stopped slot, and both refusals (ADAT on the pin of a slot that would start). The page also follows a change reported as coming from another client, with a bench image that labels it so.
+- The count and switch come back from a full Console backup, in the device's wiring and in two presets with wiring of their own.
 - Open: one output restart cut the audio at full level, 0.75 s after an ordinary type change. It did not repeat in 100 one-second windows, and the cause is unknown.
 
 ## 9. Work order

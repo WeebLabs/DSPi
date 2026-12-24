@@ -1,8 +1,8 @@
 # Persistence Redesign
 
-*Last updated: 2026-12-23*
+*Last updated: 2026-12-24*
 *Target: v1.1.7-beta4, all phases*
-*Status: all three phases are built and tested, on the host for both boards and on RP2350 hardware (section 11.2). RP2040 hardware tests are owed. Decisions are in section 14.*
+*Status: all three phases are built and tested, on the host for both boards and on RP2350 hardware (results in section 12). RP2040 hardware tests are owed. Decisions are in section 14.*
 *Platforms: RP2040 + RP2350*
 *Replaced in phase 2: the two storage modes for wiring and master volume, whose documents are deleted, and the save and revert commands of Control Surfaces. Phase 3 replaced the storage and startup parts of `user_presets_spec.md`.*
 
@@ -467,6 +467,25 @@ All three phases ship together in v1.1.7-beta4, with the matching Console releas
 - Flash time of a one-page save compared with today.
 - Time to read a nearly full 64 KB bank at boot.
 - Power cut partway through erasing the old bank.
+
+**Results of the audit fixes, RP2350, 2026-12-24.** All pass. "Control" means the same test fails on firmware 7743a0b, from before the fixes.
+
+- Tone, spatializer, upmixer and links survive a discarded save hold, an abandoned one, a restart into a preset with its own wiring, and switching own wiring off. Control: yes.
+- A preset name saved with its preset survives a discarded hold and a restart. Control: yes.
+- A commit that ends in blank-looking pages survives the next save and a restart. The commit was written into the log from outside. Control: yes.
+- A 1.1.6 device left on I2S input keeps that input through the upgrade, and can select it again after USB and a restart.
+
+**DSPi Console against the same board, 2026-12-24.** All pass:
+
+- Saving, undo, clearing, own wiring, and import of a preset file. A file without tone or links leaves the tone and output links alone, and a restore resets them.
+- A backup and a copy put the input and both volumes back, and Undo Save returns what the copy replaced.
+- A full restore after erasing presets and device settings. A second backup equals the first.
+- A restore cut short by a restart leaves each preset with the name that belongs to its sound.
+- Erase Device stops when the board restarted while the dialog was open, and clears the undo history.
+- Accented preset and channel names survive a reconnect.
+- Number fields: visiting them sends nothing and leaves the preset saved, and typing sends the value.
+
+Not run: RP2040.
 
 ## 13. Hazards
 
