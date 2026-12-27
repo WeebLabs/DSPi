@@ -32,6 +32,7 @@
 26. [Test Signal Generator](#test-signal-generator)
 27. [Spectrum Analyser (RTA / FFT)](#spectrum-analyser-rta--fft)
 28. [Wireless (Radio) Subsystem](#wireless-radio-subsystem)
+29. [Hardware Test of the Beta 4 Audit Fixes](#hardware-test-of-the-beta-4-audit-fixes)
 
 ---
 
@@ -10601,3 +10602,28 @@ RP2040 core at the frame rate); the bench figure is pending. Bass filtering is s
 `MEAS.RTA_BANDS_ALL` is USB-only and `VC_F_BULK`, built in `bulk_param_buf` under the bulk
 lock (see "Bulk and chunk sessions").
 Device tests: `tools/dspi_test/tests/rta.py` (group `rta`).
+
+## Hardware Test of the Beta 4 Audit Fixes
+
+*Last updated: 2026-12-27 (new)*
+
+Commit 7bb77ec was tested on a Pico 2 W. 1.1.7 beta 4 (309cfdc) ran the same tests as the control and shows the fault in every row.
+
+| Fix | Beta 4 | 7bb77ec |
+|---|---|---|
+| Presets across a UF2 install | The preset in area 9 is lost | All ten kept over three installs |
+| Batches of output pin moves (chains, a ring, a swap), S/PDIF and mixed with I2S | Slots lose their pin | Every pad driven, slot offsets the same to the sample after each batch |
+| Two PWM slots trade slices | Refused | Both pins of both slots switch |
+| Aux outputs that come back as left | Boot values after a restart and after a discarded hold | State and level kept, and the pads never drop during the discard |
+| DAC mute after a discarded hold, `hold_ms` 500 | Releases after 0.5 s | Releases after 1.0 s, once the outputs have restarted |
+| Automation tripped by the run limit | Still tripped after 200 s | Resumes after about 105 s, and nothing runs by the lift itself |
+| Trigger "below -60 dB" | Never fires | Fires once when the tone stops |
+| AirPlay start, FLUSH and TEARDOWN, largest step at a 100 Hz tone | Up to 100 % of the amplitude | 6 % |
+| New AirPlay sender after a quiet one | Refused at 33 s | Refused at 12 s, let in at 33 s. A playing sender and a paused one that sends OPTIONS keep their place |
+| `RADIO.WIFI_FORGET` scope 1 with AirPlay as the input | Input stays on AirPlay, which is off | Input moves to USB and stays there after a restart |
+
+Pins, PWM, aux and DAC mute were read back from the pads with a wirecap image. AirPlay was sent by `tools/airplay_probe/raop_client.py` and recorded over the USB loopback.
+
+**Not run.** RP2040, the change for an access point that does not answer (WPA3 with a wrong key), and a real iPhone paused for more than 30 s.
+
+**Loopback captures after a flash write.** About 1.5 s after a flash write, or after the capture opens, macOS locks onto the loopback input again, which puts single steps in the recording. During AirPlay it gives about 1.5 s of small repeated jumps. Their spacing follows the Mac's buffer size (256, 512 or 1024 frames), so they are not in the device's audio. Let saves settle before a capture.

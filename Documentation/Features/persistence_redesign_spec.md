@@ -1,6 +1,6 @@
 # Persistence Redesign
 
-*Last updated: 2026-12-27 (preset area 11 on RP2350, section 6.4)*
+*Last updated: 2026-12-27 (preset area 11 on RP2350, section 6.4, and its hardware results, section 12)*
 *Target: v1.1.7-beta4, all phases*
 *Status: all three phases are built and tested, on the host for both boards and on RP2350 hardware (results in section 12). RP2040 hardware tests are owed. Decisions are in section 14.*
 *Platforms: RP2040 + RP2350*
@@ -489,6 +489,13 @@ All three phases ship together in v1.1.7-beta4, with the matching Console releas
 - Number fields: visiting them sends nothing and leaves the preset saved, and typing sends the value.
 
 Not run: RP2040.
+
+**Results of preset area 11, RP2350, 2026-12-27.** All pass. Every install was a UF2 copied to the bootloader drive.
+
+- Ten presets survive three installs, and area 9 is never written. Control: on 1.1.7 beta 4 (309cfdc) one install loses the preset held in area 9.
+- A whole preset placed in area 9 moves to another area at the first boot. All ten load then, and again after another install.
+
+The other fixes tested that day are in `current_architecture.md`, "Hardware Test of the Beta 4 Audit Fixes".
 
 ## 13. Hazards
 

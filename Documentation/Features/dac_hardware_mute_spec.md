@@ -1,6 +1,6 @@
 # DAC Hardware Mute Support — Implementation Spec
 
-*Last updated: 2026-12-24 (section 9: results for changes that are taken back). Previously 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-27 (section 9: results for a discarded save hold). Previously 2026-12-24 (section 9: results for changes that are taken back). Previously 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
 *Status: implemented*
 *Platforms: RP2040 + RP2350*
 
@@ -412,6 +412,8 @@ The audio-path zero-overhead is critical: the inner DSP loops never see this fea
 - Decode latency on and off again. A bench switch made the request, not a real AC-3 or DTS stream.
 
 With the release turned off in a bench image, the ADAT clock mode, I2S receive pin and decode latency cases stay muted, so the test does detect the fault. RP2040 has not been run, and the other items in this list are not covered by these results. An I2S clock mode taken back while I2S is the input is not covered either: it was only tried on USB input, where the mode is just stored.
+
+**A discarded save hold, RP2350, 2026-12-27.** A stored mute config was changed under a save hold and the hold was then discarded, with `hold_ms` 5 and 500, on USB, I2S (clock master) and ADAT input. The mute stays asserted until the outputs have restarted, then releases once. With 500 ms it lasts 1.0 s. On 1.1.7 beta 4 it lets go after 0.5 s, before the restart.
 
 ---
 
