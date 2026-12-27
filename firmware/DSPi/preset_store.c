@@ -44,6 +44,9 @@ _Static_assert(sizeof(AreaHeader) == 48, "on-flash header");
 #define CRC_START  offsetof(AreaHeader, len)
 
 static uint32_t area_offset(uint8_t area) {
+#if PICO_RP2350
+    if (area > PRESET_SLOTS) return PRESET_TWELFTH_OFFSET;
+#endif
     return area < PRESET_SLOTS ? SLOT_SECTOR_OFFSET(area) : PRESET_SPARE_OFFSET;
 }
 const void *preset_area(uint8_t area) { return flash_read_ptr(area_offset(area)); }
@@ -101,6 +104,9 @@ static uint8_t free_area(void) {
     uint32_t used = 0, undo = 0;
     for (uint8_t s = 0; s < PRESET_SLOTS; s++) if (occupied(s)) used |= 1u << ix->area[s];
     if (ix->undo_kind != PRESET_UNDO_NONE && ix->undo_area < PRESET_AREAS) undo = 1u << ix->undo_area;
+#if PICO_RP2350
+    used |= 1u << PRESET_AREA_WIPED;
+#endif
     uint32_t free = ((1u << PRESET_AREAS) - 1u) & ~used;
     if (free & ~undo) free &= ~undo;
     return (uint8_t)__builtin_ctz(free);
@@ -202,8 +208,34 @@ uint8_t preset_set_name(uint8_t slot, const char *name) {
     return PRESET_OK;
 }
 
+#if PICO_RP2350
+// Boot. A preset or an undo copy in the area that the next firmware install erases moves out of it.
+// The list follows the copy, so a power cut leaves the old place in use.
+static void leave_wiped_area(void) {
+    PresetIndex *ix = list();
+    uint8_t slot = 0;
+    while (slot < PRESET_SLOTS && !(occupied(slot) && ix->area[slot] == PRESET_AREA_WIPED)) slot++;
+    const bool undo = ix->undo_kind != PRESET_UNDO_NONE && ix->undo_area == PRESET_AREA_WIPED;
+    if (slot == PRESET_SLOTS && !undo) return;
+    if (!settings_writable() || !flash_stage_held()) return;
+    if (!area_holds(PRESET_AREA_WIPED, undo ? ix->undo_slot : slot)) return;
+
+    const uint8_t area = free_area();
+    PageWriter w = {.page = flash_stage_bytes, .offset = area_offset(area)};
+    flash_write_begin();
+    flash_write_erase(area_offset(area), SLOT_BYTES);
+    page_put(&w, preset_area(PRESET_AREA_WIPED), SLOT_BYTES);
+    page_flush(&w);
+    flash_write_end();
+    if (memcmp(preset_area(area), preset_area(PRESET_AREA_WIPED), SLOT_BYTES) != 0) return;
+    if (slot < PRESET_SLOTS) ix->area[slot] = area;
+    if (undo) ix->undo_area = area;
+    (void)settings_save(REC_BIT(REC_PRESET_INDEX));
+}
+#endif
+
 // The stored list is gone. The areas say which preset they hold; one not saved since the upgrade
-// is still where older firmware put it.
+// is still where older firmware put it, or where leave_wiped_area() did.
 static void rebuild_list(void) {
     PresetIndex *ix = list();
     uint32_t newest[PRESET_SLOTS] = {0};
@@ -218,9 +250,12 @@ static void rebuild_list(void) {
     }
     if (!found && ix->slot_occupied) return;   // just imported from older firmware
     for (uint8_t s = 0; s < PRESET_SLOTS; s++) {
-        if ((found >> s) & 1u || !preset_old_valid(preset_area(s), s)) continue;
-        found |= (uint16_t)(1u << s);
-        ix->area[s] = s;
+        if ((found >> s) & 1u) continue;
+        for (uint8_t a = 0; a < PRESET_AREAS; a++) {
+            if (!preset_old_valid(preset_area(a), s)) continue;
+            found |= (uint16_t)(1u << s);
+            ix->area[s] = a;
+        }
     }
     if (!found) return;
     ix->slot_occupied = found;
@@ -551,6 +586,9 @@ void preset_boot_load(void) {
     if (!settings_init(crashed)) rebuild_list();
     undo_check();
     if (crashed) undo_crashed_save(crashed);
+#if PICO_RP2350
+    leave_wiped_area();
+#endif
     apply_device_settings();
 
     WiringRecord wiring;

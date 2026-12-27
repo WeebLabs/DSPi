@@ -1,6 +1,6 @@
 /*
  * preset_store.h: the ten user presets. Each is a snapshot of the sound, and of what its options
- * add, in one of eleven flash areas, so a save never overwrites the only copy. The list and the
+ * add, in one of the flash areas, so a save never overwrites the only copy. The list and the
  * names are records in settings_records.h. persistence_redesign_spec.md sections 5 and 6.4.
  */
 #ifndef PRESET_STORE_H
@@ -17,7 +17,14 @@
 #define PRESET_RECALL_WIRING         0x08u
 #define PRESET_RECALL_ALL            0x0Fu
 
-#define PRESET_AREAS    (PRESET_SLOTS + 1)
+// One more than the slots. RP2350 has another in place of PRESET_AREA_WIPED, which is only read:
+// installing a UF2 erases it (flash_layout.h).
+#if PICO_RP2350
+#define PRESET_AREAS       (PRESET_SLOTS + 2)
+#define PRESET_AREA_WIPED  9u
+#else
+#define PRESET_AREAS       (PRESET_SLOTS + 1)
+#endif
 #define PRESET_NO_AREA  0xFFu
 enum { PRESET_UNDO_NONE, PRESET_UNDO_SAVE, PRESET_UNDO_DELETE };
 

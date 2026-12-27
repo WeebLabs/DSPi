@@ -2610,10 +2610,13 @@ static bool cs_reload_unit(void) {
                                                device_settings.aux.level[i] };
         }
         break;
-    case CS_RL_TEARDOWN:
+    case CS_RL_TEARDOWN: {
+        const CsAuxCarry stash = s_aux_carry[s];   // for the reload; clearing a slot drops it
         (void)cs_apply_binding_slot(s, &none);
+        s_aux_carry[s] = stash;
         s_slot_status[s] = PIN_CONFIG_SUCCESS;
         break;
+    }
     case CS_RL_RESET:
         // Gesture state restarts as at boot; the finish rebuilds the groups.
         for (int i = 0; i < CS_MAX_BINDINGS; i++) s_btn[i].pin = CS_GPIO_UNUSED;
@@ -2709,6 +2712,7 @@ void control_surfaces_init(void) {
     s_rl.phase = CS_RL_STASH;
     s_rl.slot = 0;
     while (!cs_reload_unit()) {}
+    memset(s_aux_carry, 0, sizeof(s_aux_carry));   // drop stashes no slot reclaimed
     cs_auto_boot();
 }
 

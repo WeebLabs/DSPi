@@ -30,6 +30,7 @@ void ap_play_init(ApPlay *p, uint32_t now) {
 
 static void to_fade(ApPlay *p) {
     p->state = AP_PL_FADE;
+    p->ended = false;
     p->fade_out = AP_FADE;
     p->win_bad = true;
 }
@@ -37,7 +38,13 @@ static void to_fade(ApPlay *p) {
 // Session and stream changes the receiver made since the last look.
 static AP_HOT_FLASH(13) void refresh(ApPlay *p, ApRecv *a) {
     if (!session(a)) {
-        p->state = AP_PL_IDLE;
+        // Without a FLUSH before it, a TEARDOWN finds audio staged: that ramps down first.
+        if (p->state == AP_PL_RUN && p->primed) {
+            to_fade(p);
+            p->ended = true;
+        } else if (!(p->state == AP_PL_FADE && p->ended)) {
+            p->state = AP_PL_IDLE;
+        }
         p->phase = PH_NONE;
         return;
     }
@@ -177,6 +184,7 @@ AP_HOT_FLASH(12) bool ap_play_unit(ApPlay *p, ApRecv *a) {
     }
     if (!a->st.playing) {   // no stream (after a FLUSH): silence keeps the outputs fed
         p->kind = AP_UK_ZERO;
+        if (p->fade_in != AP_FADE) tail_fade(p);
         stage_zero(p, p->rts + AP_STG_LOW);
         return true;
     }
@@ -209,6 +217,7 @@ static void sync(ApPlay *p, ApRecv *a, uint32_t now, uint32_t cover_us) {
     if (p->gen != a->st.gen) p->phase = PH_NONE;   // a packet in hand from the stream before
     p->gen = a->st.gen;
     p->rts = p->wts = ap_recv_ts_at(a, now + cover_us);
+    p->fade_in = AP_FADE;
     p->fell0 = a->st.fell_us;
     p->primed = false;
     p->st.resyncs++;
@@ -259,7 +268,7 @@ AP_HOT_FLASH(41) void ap_play_pull(ApPlay *p, ApRecv *a, int16_t (*o)[2], uint32
             o[i][1] = have ? (int16_t)(f[1] * g >> 6) : 0;
         }
         if (!p->fade_out) {
-            p->state = AP_PL_SYNC;
+            p->state = p->ended ? AP_PL_IDLE : AP_PL_SYNC;
             p->phase = PH_NONE;
         }
     } else if (p->state == AP_PL_RUN) {

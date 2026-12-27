@@ -18,6 +18,7 @@
 #define NET_TCP_RTO_MAX_US 8000000u
 #define NET_TCP_RETRIES    7u       // about 24 s without an ACK, then RST
 #define NET_TCP_IDLE_US    120000000u   // nothing received this long: RST (RTSP sends OPTIONS every 2 s)
+#define NET_TCP_QUIET_US   30000000u    // a new client may take the place: longer than a paused sender's keepalive
 #define NET_TCP_TIME_WAIT_US 2000000u
 
 // Values reach hosts (DIAG.RADIO_TCP_STATUS): append only.
@@ -39,6 +40,8 @@ typedef struct {
     uint16_t (*recv)(void *ctx, struct NetTcp *t, const uint8_t *data, uint16_t len);
     uint16_t (*space)(void *ctx);   // free receive space: the advertised window
     void     (*event)(void *ctx, struct NetTcp *t, uint8_t ev, uint8_t why);
+    // A connection quiet for NET_TCP_QUIET_US still serves its peer: a new SYN is refused. NULL: always.
+    bool     (*busy)(void *ctx);
 } NetTcpOps;
 
 typedef struct {
@@ -76,6 +79,11 @@ typedef struct NetTcp {
     uint32_t seed;
     NetTcpStats st;
 } NetTcp;
+
+// The connection's peer has sent nothing for NET_TCP_QUIET_US: it may be gone.
+static inline bool net_tcp_quiet(const NetTcp *t, uint32_t now) {
+    return t->state != TCP_CLOSED && now - t->last_rx >= NET_TCP_QUIET_US;
+}
 
 // Installs the receive hook on n.
 void net_tcp_init(NetTcp *t, NetIf *n);

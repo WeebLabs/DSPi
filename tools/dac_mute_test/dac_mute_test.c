@@ -83,6 +83,20 @@ static void test_not_the_owner(void) {
     CHECK(dac_hw_mute_is_asserted() && pass() && !dac_hw_mute_is_asserted(), "from then on it is the change's own");
 }
 
+// A discarded save hold takes the pin off and on again under a reset's mute (device_settings_discard()).
+static void test_reconfigured(void) {
+    new_device(0);
+    dac_hw_mute_assert();
+    const DacHwMuteConfig c = {.enabled = 1, .active_low = 1, .pin = 17, .hold_ms = HOLD_MS};
+    dac_hw_mute_init(NULL);
+    dac_hw_mute_init(&c);
+    CHECK(!dac_hw_mute_is_asserted(), "taking the pin off drops the mute");
+    dac_hw_mute_assert();
+    for (int i = 0; i < 50; i++) CHECK(!pass() && dac_hw_mute_is_asserted() && !g_level, "asserted again it stays");
+    dac_hw_mute_release();
+    CHECK(!dac_hw_mute_is_asserted() && g_level, "until the reset ends");
+}
+
 static void test_disabled(void) {
     dac_hw_mute_init(NULL);
     CHECK(dac_hw_mute_gate() && !dac_hw_mute_is_asserted(), "no hold without a mute pin");
@@ -94,6 +108,7 @@ int main(void) {
     test_reset();
     test_abandoned();
     test_not_the_owner();
+    test_reconfigured();
     test_disabled();
     printf("dac_mute_test: %u checks, %u failed: %s\n", s_checks, s_fails, s_fails ? "FAIL" : "PASS");
     return s_fails != 0;

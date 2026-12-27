@@ -59,6 +59,7 @@ typedef struct ApPlay {
     bool     primed;                 // staged far enough ahead to play (false: pulls are silence)
     bool     fresh;                  // the last pull took its time from the timeline
     bool     cfg_ok;
+    bool     ended;                  // FADE: the session is over, IDLE follows
     uint32_t win_t;
     int64_t  win_sum;
     uint32_t win_n;

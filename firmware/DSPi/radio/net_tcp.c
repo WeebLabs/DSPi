@@ -341,8 +341,10 @@ static uint32_t new_iss(NetTcp *t, uint32_t now) {
     return (now << 6) ^ t->seed ^ (t->pip * 2654435761u) ^ ((uint32_t)t->pport << 16);
 }
 
-// A closing connection gives way to a new SYN; a live one refuses it.
-static bool replaceable(const NetTcp *t) {
+// A closing connection gives way to a new SYN, and so does one whose peer left without a word. A live
+// one refuses it.
+static bool replaceable(const NetTcp *t, uint32_t now) {
+    if (net_tcp_quiet(t, now) && lst(t)->ops && lst(t)->ops->busy && !lst(t)->ops->busy(lst(t)->ctx)) return true;
     return t->state == TCP_CLOSED || t->state == TCP_TIME_WAIT || t->state == TCP_LAST_ACK ||
            t->state == TCP_CLOSING || t->state == TCP_FIN_WAIT_2;
 }
@@ -359,7 +361,7 @@ static bool syn_new(NetTcp *t, NetIf *n, RadioSvc *s, uint8_t *eth, uint32_t src
         return true;
     }
     const NetTcpListen *l = &t->lst[li];
-    if (!replaceable(t) || (t->flags & TF_RSTQ) || !l->ops->accept(l->ctx, src, sport)) {
+    if (!replaceable(t, now) || (t->flags & TF_RSTQ) || !l->ops->accept(l->ctx, src, sport)) {
         t->st.refused++;
         reply_rst(t, n, s, eth, src, h, seglen);
         return true;

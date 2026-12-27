@@ -32,4 +32,13 @@
 #define SETTINGS_LOG_BANK_BYTES  (16 * FLASH_LAYOUT_SECTOR)
 #define SETTINGS_LOG_OFFSET      (PRESET_SPARE_OFFSET - 2 * SETTINGS_LOG_BANK_BYTES)
 
+// Every RP2350 UF2 carries a block that erases the last flash sector when it is installed (chip
+// erratum RP2350-E10). That sector is in preset area 9, so a twelfth area takes its place.
+#if PICO_RP2350
+#define PRESET_TWELFTH_OFFSET    (SETTINGS_LOG_OFFSET - SLOT_BYTES)
+#define IMAGE_LIMIT_OFFSET       PRESET_TWELFTH_OFFSET
+#else
+#define IMAGE_LIMIT_OFFSET       SETTINGS_LOG_OFFSET
+#endif
+
 #endif // FLASH_LAYOUT_H

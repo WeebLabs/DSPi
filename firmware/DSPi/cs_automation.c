@@ -68,9 +68,10 @@ static bool bytes_zero(const void *p, size_t n) {
     return true;
 }
 
-// Smallest raw peak that reads at or above an 8.8 dB value; the nouns floor at -60.
+// Smallest raw peak at or above an 8.8 dB value. The nouns read -60 for everything quieter, so -60
+// is compared as a real level: "below -60" is silence.
 static uint16_t peak_threshold(int16_t db_q8) {
-    if (db_q8 <= -60 * 256) return 0;
+    if (db_q8 < -60 * 256) db_q8 = -60 * 256;
     return (uint16_t)ceilf(32767.0f * powf(10.0f, (float)db_q8 * (1.0f / (256.0f * 20.0f))));
 }
 
@@ -309,7 +310,7 @@ void cs_auto_revalidate(void) {
 // ---------------------------------------------------------------------------
 
 bool cs_auto_wants_tick(void) {
-    return cs_auto_armed() && (s_watch & (uint8_t)~s_tripped);
+    return cs_auto_armed() && s_watch;   // a tripped one waits for its refill
 }
 
 void cs_auto_note_own_change(uint8_t noun, uint8_t index) {
@@ -354,6 +355,11 @@ static void tick_budget(uint32_t now_ms) {
     for (uint8_t a = 0; a < CS_MAX_MACROS; a++) {
         uint32_t b = s_budget[a] + due;
         s_budget[a] = (uint8_t)(b > AUTO_BUDGET ? AUTO_BUDGET : b);
+        // With a run to spend it watches again, so a loop goes on at the refill rate at most.
+        if (s_tripped & (1u << a)) {
+            s_tripped &= (uint8_t)~(1u << a);
+            rebaseline(a);
+        }
     }
 }
 

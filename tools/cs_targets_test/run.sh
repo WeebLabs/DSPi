@@ -1,6 +1,6 @@
 #!/bin/bash
-# Host checks for Control Surfaces channel selection: the upgrade of old tables, target and flag
-# validation, and page titles, once per platform channel count.  Usage: run.sh [workdir]
+# Host checks for Control Surfaces: channel selection (the upgrade of old tables, target and flag
+# validation, page titles) and what aux outputs come back with.  Usage: run.sh [workdir]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FW="$HERE/../../firmware/DSPi"
@@ -32,6 +32,20 @@ awk '/^const CsNounDesc cs_noun_table\[/{on=1; next} on && /^};/{exit} on{sub(/\
     /^\[CS_NOUN_/ {noun = $0} /^CS_KIND_/ {kind = $0} want {print noun " = { .kind = " kind " .target_kind = " tk " .target_count = " $0 " },"; want = 0}
     /^CS_TARGET_/ {tk = $0; want = 1}' > "$WORK/nouns.inc"
 
+C="$FW/control_surfaces.c"
+{
+    fn "static bool cs_aux_restores(" "$C"
+    fn "void control_surfaces_aux_remember(" "$C"
+    fn "static void cs_aux_initial_from(" "$C"
+    fn "static void cs_aux_initial(" "$C"
+    fn "static void cs_seed_runtime(" "$C"
+    fn "static uint8_t cs_apply_binding_slot(" "$C"
+    fn "static void cs_load_stored_slot(" "$C"
+    awk '/^    CS_RL_STASH,/{on=1; print "enum {"} on{print} on && /^};/{exit}' "$C"
+    awk '/^static struct \{$/{buf=$0; next} buf!=""{buf=buf "\n" $0} /^} s_rl;/{print buf; exit} /^}/{buf=""}' "$C"
+    fn "static bool cs_reload_unit(" "$C"
+} > "$WORK/aux_reload.inc"
+
 source "$STORE/cut_limiter.sh"
 cut_limiter "$FW" "$WORK/limiter.inc"
 
@@ -43,5 +57,10 @@ for plat in 1 0; do
         -o "$WORK/cs_targets_test_$plat" "$HERE/cs_targets_test.c" \
         "$FW/settings_log.c" "$FW/flash_records.c" "$FW/crc32.c" "$FW/wiring_record.c" "$FW/ac3_config.c" "$FW/save_policy.c"
     "$WORK/cs_targets_test_$plat" || status=1
+    cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -g -O1 -fsanitize=address,undefined \
+        -fno-sanitize-recover=all -DPICO_RP2350="$plat" -DDSPI_RADIO=1 \
+        -I"$WORK" -I"$STORE" -I"$STORE/stubs" -I"$HERE/../radio_test/disp_stubs" -I"$FW" -I"$FW/vendor" \
+        -o "$WORK/aux_reload_test_$plat" "$HERE/aux_reload_test.c"
+    "$WORK/aux_reload_test_$plat" || status=1
 done
 exit $status

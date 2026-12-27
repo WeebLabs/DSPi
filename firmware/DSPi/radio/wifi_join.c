@@ -147,8 +147,11 @@ void wifi_join_event(void *ctx, const RadioEvent *ev) {
         else note_fail(w, ev->status == 3 ? WIFI_R_NOT_FOUND : WIFI_R_JOIN_FAILED, st);
         break;
     case EV_AUTH:
+        // Status 2 and 5 are no answer from the AP (it restarts, or is at the edge of its range), so
+        // no key was checked. Which status a wrong WPA3 password gives has not been measured.
         if (ev->status == 0) w->ev |= WJ_EV_AUTH_OK;
-        else if (ev->status != 6 && joining) note_fail(w, WIFI_R_HANDSHAKE, st);
+        else if (ev->status != 6 && joining)
+            note_fail(w, ev->status == 2 || ev->status == 5 ? WIFI_R_JOIN_FAILED : WIFI_R_HANDSHAKE, st);
         break;
     case EV_LINK:
         if ((ev->flags & 1u) && ev->status == 0) w->ev |= WJ_EV_LINK_UP;
@@ -188,7 +191,9 @@ static void begin_attempt(WifiJoin *w, uint32_t now) {
 static void retry_later(WifiJoin *w, uint8_t reason, uint32_t now) {
     w->reason = reason;
     w->step = 0;
-    if (reason == WIFI_R_HANDSHAKE && ++w->auth_fails >= WIFI_AUTH_FAIL_LIMIT) {
+    if (reason != WIFI_R_HANDSHAKE) {
+        w->auth_fails = 0;
+    } else if (++w->auth_fails >= WIFI_AUTH_FAIL_LIMIT) {
         w->reason = WIFI_R_AUTH_FAILED;
         enter(w, WIFI_ST_FAILED, now);
         return;

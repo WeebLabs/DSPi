@@ -442,6 +442,32 @@ static void test_no_m1_retries(void) {
     CHECK(until_state(WIFI_ST_JOINED, 1e6), "no M1: joins once the AP answers");
 }
 
+// AUTH events. No answer to the authentication (status 2 or 5) says nothing about the key, whatever the
+// security: retries go on. A refusal (1) three times in a row is a wrong password.
+static void test_auth_events(void) {
+    static const uint8_t st[] = { 2, 5, 2, 2, 5 };
+    for (int sae = 0; sae < 2; sae++) {
+        wj_setup();
+        creds("TestNet", "correct horse", WIFI_KEY_PASSPHRASE, sae ? WIFI_SEC_WPA3 : WIFI_SEC_WPA2);
+        wifi_join_set(&RB.wifi, &C, true, now32());
+        for (unsigned n = 0; n < sizeof st; n++) {
+            CHECK(until_ssid(F.nlog, 40e6) >= 0, "no auth answer: attempt %u", n + 1);
+            fake_queue_event_ex(&F, E_AUTH, st[n], 0, 0);
+            CHECK(until_state(WIFI_ST_RETRY_WAIT, 1e6) && RB.wifi.reason == WIFI_R_JOIN_FAILED && !RB.wifi.auth_fails,
+                  "no auth answer %u: state %u reason %u", n + 1, RB.wifi.state, RB.wifi.reason);
+        }
+        // Two refusals, an attempt lost to the air, then three: only the three in a row stop the retries.
+        static const uint8_t mix[] = { 1, 1, 2, 1, 1, 1 };
+        for (unsigned n = 0; n < sizeof mix; n++) {
+            until_ssid(F.nlog, 40e6);
+            fake_queue_event_ex(&F, E_AUTH, mix[n], 0, 0);
+            uint8_t want = n < 5 ? WIFI_ST_RETRY_WAIT : WIFI_ST_FAILED;
+            CHECK(until_state(want, 1e6), "auth refusals: event %u ends in state %u", n + 1, RB.wifi.state);
+        }
+        CHECK(RB.wifi.reason == WIFI_R_AUTH_FAILED, "auth refusals: AUTH_FAILED (%u)", RB.wifi.reason);
+    }
+}
+
 int main(void) {
     make_synthetic();
     make_synthetic_bt();
@@ -453,6 +479,7 @@ int main(void) {
     test_link_loss();
     test_busy_and_dead_radio();
     test_no_m1_retries();
+    test_auth_events();
     test_timeout_and_leave();
     test_radio_restart();
     test_country();

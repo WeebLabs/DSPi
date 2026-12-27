@@ -376,7 +376,7 @@ static void echo_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
     (void)ctx, (void)why;
     if (ev == TCP_EV_PEER_FIN) net_tcp_close(t);
 }
-static const NetTcpOps k_echo_ops = { echo_accept, echo_recv, echo_space, echo_event };
+static const NetTcpOps k_echo_ops = { echo_accept, echo_recv, echo_space, echo_event, NULL };
 static void tcp_echo_listen(void) {
     net_tcp_listen(&s_tcp, 1, TCP_ECHO_PORT, &k_echo_ops, NULL, s_echo_tx, sizeof s_echo_tx);
 }
@@ -1089,7 +1089,17 @@ uint16_t wireless_wifi_enable_pending(void) { return (uint16_t)((s_ops & OP_ENAB
 bool wireless_store_write_pending(void) { return s_ops != 0; }
 uint8_t wireless_stage_flags(void) { return s_stage; }
 
+static bool is_wireless(uint8_t src) {
+    return src == INPUT_SOURCE_BLUETOOTH || src == INPUT_SOURCE_AIRPLAY || src == INPUT_SOURCE_VBAN;
+}
+
 bool wireless_store_take(void) {
+    if (s_ops & OP_FORGET_ALL) {   // switches every wireless source off, so the input leaves them first
+        const bool on = is_wireless(active_input_source);
+        const uint8_t to = on ? (uint8_t)INPUT_SOURCE_USB : active_input_source;
+        if (input_source_change_pending ? is_wireless(pending_input_source) : on) input_source_queue(to, INPUT_REQ_HAND);
+        if (on) return false;
+    }
     if (s_ops & OP_COMMIT) {
         scan_drop();   // the flash owner takes the whole region
         return transient_region_radio_to_flash();

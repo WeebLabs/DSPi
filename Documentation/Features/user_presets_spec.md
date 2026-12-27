@@ -881,7 +881,7 @@ for (int ch = 0; ch < num_ch; ch++) {
 
 A host needs none of this. The full description is in `../current_architecture.md`, sections "Preset Areas and Records", "Flash Layout" and "Settings Storage".
 
-- **Areas.** Ten presets share eleven areas of 4 KB (RP2040) or 8 KB (RP2350). A save writes to a free one, and the slot moves there once the data is verified.
+- **Areas.** Ten presets share eleven areas of 4 KB (RP2040) or 8 KB (RP2350, where area 9 is retired and area 11 replaces it). A save writes to a free one, and the slot moves there once the data is verified.
 - **Content.** An area has a 48-byte header with a CRC-32, the slot, a sequence number and the preset's name. Then comes one record per group of settings.
 - **Compatibility.** Firmware skips a record it does not know and uses the default for one that is missing. A preset saved by newer firmware therefore loads on older firmware of the same storage format.
 - **The list.** The occupied slots, names and startup setting are records in the settings log. If the list is lost, it is rebuilt from the areas.

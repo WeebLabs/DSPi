@@ -1017,6 +1017,24 @@ static bool t_quiesce_running(void) {
     return pin_ramp_check(2, t0, false, half, 2) && pin_ramp_check(3, t0, false, half, 2) && globals_ok();
 }
 
+// Two slots trade pin pairs, so each takes the slice the other leaves: both run afterwards.
+static bool t_swap_slices(void) {
+    if (!start_running(2, g_rate, PWM_LEVEL_MEDIUM)) return false;
+    const uint l[2] = {S[0].inst.pin_l, S[1].inst.pin_l}, r[2] = {S[0].inst.pin_r, S[1].inst.pin_r};
+    for (int i = 0; i < 2; i++) {
+        audio_pwm_quiesce(&S[i].inst);
+        release_pins(&S[i].inst);
+    }
+    for (int i = 0; i < 2; i++) CHECK(audio_pwm_attach_pins(&S[i].inst, l[1 - i], r[1 - i]), "slot %d refused", i);
+    h_start(2);
+    run_ms(AUDIO_PWM_RAMP_MS + 5.0);
+    for (int i = 0; i < 2; i++) {
+        CHECK(S[i].inst.mode == AUDIO_PWM_MODE_RUN, "slot %d not running", i);
+        CHECK(pwm_hw->en & (1u << S[i].inst.slice), "slot %d: slice %u is off", i, S[i].inst.slice);
+    }
+    return globals_ok();
+}
+
 static bool t_change_pins_running(void) {
     if (!start_running(1, g_rate, PWM_LEVEL_MEDIUM)) return false;
     track_pin(2);
@@ -1026,7 +1044,9 @@ static bool t_change_pins_running(void) {
     observe_pins();
     double t0 = now_us();
     int half = (int)half_of(&S[0].inst);
-    CHECK(audio_pwm_change_pins(&S[0].inst, 10, 11), "change_pins refused");
+    audio_pwm_quiesce(&S[0].inst);
+    release_pins(&S[0].inst);
+    CHECK(audio_pwm_attach_pins(&S[0].inst, 10, 11), "attach refused");
     sim_us(500);
     if (!pin_ramp_check(2, t0, true, half, 2) || !pin_ramp_check(3, t0, true, half, 2)) return false;
     for (uint pin = 10; pin <= 11; pin++) {
@@ -1412,6 +1432,7 @@ int main(int argc, char **argv) {
         snprintf(nm, sizeof nm, "teardown_running_%u", rates[r]); reg(nm, t_teardown_running, rates[r], 0, 0, 0, NULL);
         snprintf(nm, sizeof nm, "quiesce_running_%u", rates[r]); reg(nm, t_quiesce_running, rates[r], 0, 0, 0, NULL);
         snprintf(nm, sizeof nm, "change_pins_running_%u", rates[r]); reg(nm, t_change_pins_running, rates[r], 0, 0, 0, NULL);
+        snprintf(nm, sizeof nm, "swap_slices_%u", rates[r]); reg(nm, t_swap_slices, rates[r], 0, 0, 0, NULL);
         snprintf(nm, sizeof nm, "disabled_hold_teardown_%u", rates[r]); reg(nm, t_disabled_hold_teardown, rates[r], 0, 0, 0, NULL);
         snprintf(nm, sizeof nm, "disabled_hold_ramp_down_wait_%u", rates[r]); reg(nm, t_disabled_hold_ramp_down_wait, rates[r], 0, 0, 0, NULL);
         snprintf(nm, sizeof nm, "teardown_mid_ramp_up_strict_%u", rates[r]);

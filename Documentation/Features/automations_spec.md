@@ -5,7 +5,8 @@
 `control_surfaces_macros_spec.md`, which stays authoritative for macro steps,
 channel masks and the sequencer.*
 
-*Last updated: 2026-12-23 (every edit saves itself; changes made by an automatic
+*Last updated: 2026-12-27 (a tripped automation resumes with its next refill,
+section 4.6). Previously 2026-12-23 (every edit saves itself; changes made by an automatic
 run are not saved; storage in the settings log, section 5).
 Previously 2026-12-23 (future work added, section 11).
 Previously 2026-12-22 (bench results; level terms pause for a restart of any
@@ -385,14 +386,20 @@ automation that fires with no budget left is tripped. Its bit is set in
 `tripped_mask`, it stops watching events, and the notification reports it.
 Manual fires still work.
 
+The next refill clears the trip. The automation watches again from the state it
+finds then, so what is already true does not fire. A burst of real events, such
+as a source that drops its lock a few times, therefore costs at most 3 minutes
+of automation and never needs a person.
+
 One budget catches both kinds of loop. A fast loop trips after 8 runs. A slow
 one trips once it has averaged more than 20 runs an hour for long enough, which
-a rate limit over a few seconds would never notice. An automatic run writes
+a rate limit over a few seconds would never notice. Either then goes on at 20
+runs an hour at most. An automatic run writes
 nothing to flash, because what it changes is temporary. There are two exceptions.
 A step can save a preset, and the Wi-Fi, Bluetooth and AirPlay switches always
 store their setting, because the wireless code runs from the stored record.
 
-A tripped automation re-arms with a full budget at boot, on an edit of its
+An automation gets its full budget back at once at boot, on an edit of its
 trigger, on a discarded save hold, and on `CS.AUTO_ARM` = 2. Setting `CS_NOUN_AUTOMATION_ARM` sends 0 or 1
 only, so a macro cannot clear its own trip.
 

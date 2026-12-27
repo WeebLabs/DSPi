@@ -205,27 +205,12 @@ void audio_i2s_setup(audio_i2s_instance_t *inst, uint32_t sample_freq,
  */
 void audio_i2s_set_enabled(audio_i2s_instance_t *inst, bool enabled);
 
-/** \brief Change the data pin of an I2S output instance
- * \ingroup pico_audio_i2s_multi
- *
- * The instance must be disabled before calling this function.
- * Aborts any stale DMA, releases the old data pin to high-Z,
- * reinitializes the PIO state machine with the new data pin,
- * and restores the clock divider.
- *
- * Clock pins (BCK/LRCLK) are NOT affected.
- *
- * \param inst    The I2S instance (must be disabled)
- * \param new_pin The new data GPIO pin number
- */
-void audio_i2s_change_data_pin(audio_i2s_instance_t *inst, uint new_pin);
-
 /** \brief Move an I2S output's data line onto a new GPIO without releasing the old one
  * \ingroup pico_audio_i2s_multi
  *
- * Same as audio_i2s_change_data_pin() except the old data pin is left
- * untouched, for callers that release outgoing pins themselves before claiming
- * incoming ones.
+ * Aborts any stale DMA, reinitializes the PIO state machine with the new data pin and
+ * restores the clock divider. Clock pins are not affected. The caller releases every
+ * outgoing pin before it claims any (or a swap releases a pin another output just took).
  *
  * \param inst    The I2S instance (must be disabled)
  * \param new_pin The new data GPIO pin number

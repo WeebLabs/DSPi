@@ -566,19 +566,16 @@ bool audio_pwm_attach_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r) {
     audio_pwm_quiesce(inst);
     pump_lock();
     ring_dma_stop(inst);
-    slice_off(inst->slice);
+    // An instance that moved just before may be on this one's old slice.
+    bool taken = false;
+    for (uint i = 0; i < pwm_instance_count; i++)
+        taken |= pwm_instances[i] != inst && pwm_instances[i]->slice == inst->slice;
+    if (!taken) slice_off(inst->slice);
     inst->slice = (uint8_t)slice;
     slice_init(inst);
     pump_unlock();
     claim_pins(inst, pin_l, pin_r);
     return true;
-}
-
-bool audio_pwm_change_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r) {
-    if (audio_pwm_pin_pair_slice(pin_l, pin_r) < 0) return false;
-    audio_pwm_quiesce(inst);
-    release_pins(inst);
-    return audio_pwm_attach_pins(inst, pin_l, pin_r);
 }
 
 bool audio_pwm_set_level(audio_pwm_instance_t *inst, pwm_level_t level) {

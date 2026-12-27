@@ -1,6 +1,6 @@
 # pico_audio_spdif_multi: Multi-Instance S/PDIF Output Library
 
-*Last updated: 2026-10-12*
+*Last updated: 2026-12-27 (the call that moved a pin and released the old one is gone)*
 
 ## Table of Contents
 
@@ -266,21 +266,13 @@ Starts or stops one instance. A call with the current state is a no-op.
 
 To start several instances aligned, use `audio_spdif_enable_sync()` instead.
 
-#### `audio_spdif_change_pin`
-
-```c
-void audio_spdif_change_pin(audio_spdif_instance_t *inst, uint new_pin);
-```
-
-Moves a disabled instance (asserted) to a new GPIO. It releases the old pin to high-Z, but only while the pin is still muxed to this instance's PIO, then does everything `audio_spdif_attach_pin()` does.
-
 #### `audio_spdif_attach_pin`
 
 ```c
 void audio_spdif_attach_pin(audio_spdif_instance_t *inst, uint new_pin);
 ```
 
-Same as `audio_spdif_change_pin()` without touching the old pin. It is for callers that release all outgoing pins themselves before claiming incoming ones, so a pin swap between two outputs cannot release a pin the other output just took. It stops any stale DMA, initializes the new pin, re-initializes the SM with the block's loaded program and restores the divider. The instance must be disabled (asserted).
+Moves a disabled instance to a new GPIO without touching the old pin. The caller releases every outgoing pin before it claims any incoming one, so a pin swap between two outputs cannot release a pin the other output just took. It stops any stale DMA, initializes the new pin, re-initializes the SM with the block's loaded program and restores the divider. The instance must be disabled (asserted).
 
 #### `audio_spdif_teardown`
 

@@ -138,8 +138,8 @@ void audio_pwm_teardown(audio_pwm_instance_t *inst);
 // instance refuses to start until a valid rate is applied.
 bool audio_pwm_apply_frequency(audio_pwm_instance_t *inst, uint32_t sample_freq);
 
-// Pin moves. A driven slice is stopped and ramped to 0 % first (blocking, see audio_pwm_quiesce).
-bool audio_pwm_change_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r);
+// Moves the slot onto a new pair. The caller quiesces it and releases every outgoing pin first, as
+// another slot may be taking the old ones. False (nothing changed) on an invalid pair.
 bool audio_pwm_attach_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r);
 
 // Stops DMA and ramps a driven slice to 0 % duty by direct compare writes, blocking for about

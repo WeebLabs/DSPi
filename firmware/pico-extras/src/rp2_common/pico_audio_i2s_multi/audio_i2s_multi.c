@@ -779,7 +779,7 @@ void audio_i2s_set_enabled(audio_i2s_instance_t *inst, bool enabled) {
 }
 
 // ---------------------------------------------------------------------------
-// audio_i2s_change_data_pin
+// Pin release
 // ---------------------------------------------------------------------------
 
 // Release a pin to high-Z, but only while it is still muxed to `pio`: a pin
@@ -788,14 +788,6 @@ static void i2s_release_pin(PIO pio, uint pin) {
     if (gpio_get_function(pin) != (gpio_function_t)pio_get_funcsel(pio)) return;
     gpio_set_function(pin, GPIO_FUNC_NULL);
     gpio_set_dir(pin, GPIO_IN);
-}
-
-void audio_i2s_change_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
-    assert(!inst->enabled);
-
-    i2s_release_pin(inst->pio, inst->data_pin);
-
-    audio_i2s_attach_data_pin(inst, new_pin);
 }
 
 // ---------------------------------------------------------------------------

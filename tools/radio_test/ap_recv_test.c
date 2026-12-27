@@ -5,6 +5,7 @@
  *   ap_recv_test [fuzz conversations]   (default 3,000)
  *   ap_recv_test --replay FILE CAP LAT_MS   (arrivals "A us seq ts len" from a capture: the counters)
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -498,7 +499,7 @@ static uint16_t d_space(void *ctx) {
     return (uint16_t)(AP_DOOR_PEEK_N - door.n);
 }
 static void d_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) { (void)ctx, (void)t, (void)ev, (void)why; }
-static const NetTcpOps DOOR_OPS = { d_accept, d_recv, d_space, d_event };
+static const NetTcpOps DOOR_OPS = { d_accept, d_recv, d_space, d_event, NULL };
 
 static void test_adopt(void) {
     for (int lost_update = 0; lost_update < 2; lost_update++) {
@@ -615,6 +616,23 @@ static void test_second_client_and_link(void) {
     build((uint16_t)(pport + 77), 1, 0, F_SYN, NULL, 0);
     CHECK(deliver(fr, fr_len) && (o.fl & F_RST), "second client: RST");
     CHECK(T.st.refused == r0 + 1 && A.info.state == AP_ST_RECORD, "first session untouched");
+
+    // The first sender left without a word (a phone out of range): after 30 s a new one takes its place.
+    // One that still plays, though quiet here, keeps it.
+    uint16_t old = pport;
+    set_now(now_us + 29900000u);
+    build((uint16_t)(old + 78), 1, 0, F_SYN, NULL, 0);
+    CHECK(deliver(fr, fr_len) && (o.fl & F_RST) && !net_tcp_quiet(&T, now_us), "quiet for 29.9 s: still refused");
+    set_now(now_us + 200000u);
+    A.st.playing = true;
+    build((uint16_t)(old + 79), 1, 0, F_SYN, NULL, 0);
+    CHECK(deliver(fr, fr_len) && (o.fl & F_RST) && A.info.state == AP_ST_RECORD, "quiet but playing: refused");
+    A.st.playing = false;
+    pport = (uint16_t)(old + 80);
+    cs = 0;
+    uint16_t taken = T.st.accepted;
+    to_record();
+    CHECK(T.pport == pport && T.st.accepted == taken + 1, "gone: the new client has the receiver");
 
     // Link loss mid-session, and in the middle of an RSA job.
     net_tcp_drop(&T);
@@ -795,8 +813,10 @@ static void cbc_enc(uint8_t *d, uint32_t n) {
 // 700 to 1,100 B) steps from packet to packet.
 static uint32_t sig_ts0;
 static bool sig_full;       // full-scale noise: every packet an escape frame
+static bool sig_tone;       // a loud 100 Hz tone, whose own steps are small: a larger one is a click
 static uint16_t pkt_pad;    // packets padded with zeros to this length (ALAC ignores bytes past its end)
 static int16_t sig(uint32_t ts, unsigned ch) {
+    if (sig_tone) return (int16_t)lround((ch ? -16000.0 : 16000.0) * sin(6.283185307 * (double)(ts % 441u) / 441.0));
     uint32_t i = (ts - sig_ts0) / AP_FRAMES, h = (ts * 2654435761u) ^ (ch ? 0x9E3779B9u : 0u);
     h ^= h >> 15;
     h *= 0x85EBCA6Bu;
@@ -947,6 +967,7 @@ static struct {
     bool sync;
     uint32_t flush_at;      // FLUSH (RTP-Info seq flush_seq) at this time, 0 none
     uint16_t flush_seq;
+    uint32_t teardown_at;   // TEARDOWN without a FLUSH at this time, 0 none
     uint32_t chal_at;       // OPTIONS with Apple-Challenge at this time, 0 none
     uint32_t garbage;       // fuzz: odds in 1000 of a junk control datagram each tick
     uint32_t age_at;        // at this time the stream is aged as if 71.6 min (start) and 31 min (clock) had passed
@@ -985,6 +1006,7 @@ static struct {
     int32_t err_worst;   // |timing error| of the closed windows after the first two, us
     uint32_t skip_n, skip;   // dry frames still to play; skipped frames owed to the next pull
     bool skip_go;
+    int32_t last, step;         // left: the last sample out and the largest step between two
 } ov;
 static void out_reset(void) {
     memset(&ov, 0, sizeof ov);
@@ -1017,6 +1039,11 @@ static void out_tick(uint32_t dt_us) {
             ap_play_pull(&P, &A, o, k, now_us, COVER_US);
             ap_play_skipped(&P, ov.skip);   // the outputs' dry spell before these frames, seen after the write
             ov.skip = 0;
+            for (uint32_t i = 0; i < k; i++) {
+                int32_t d = abs(o[i][0] - ov.last);
+                if (d > ov.step) ov.step = d;
+                ov.last = o[i][0];
+            }
             for (uint32_t i = 0; i < k; i++)
                 for (unsigned c = 0; c < 2; c++) {
                     int32_t e = sig(r0 + i, c), g = o[i][c];
@@ -1028,6 +1055,10 @@ static void out_tick(uint32_t dt_us) {
             ov.frames += k;
             n -= k;
         }
+    }
+    if (!lk) {   // the outputs go to silence without the playout
+        if (abs(ov.last) > ov.step) ov.step = abs(ov.last);
+        ov.last = 0;
     }
     if (ap_play_tick(&P, now_us) && P.st.windows > 2) {
         int32_t e = P.st.err_us < 0 ? -P.st.err_us : P.st.err_us;
@@ -1103,7 +1134,7 @@ static void stream_run(void) {
         if (sc.arr[i] != LOST && sc.arr[i] > last) last = sc.arr[i];
     int k = 0, seen = rsq_n;
     uint32_t next_sync = 0;
-    bool first_sync = true, flushed = false, chal = false;
+    bool first_sync = true, flushed = false, chal = false, down = false;
     pend_n = 0;
     out_reset();
     for (uint32_t t = 0; t <= last + sc.tail_us; t += 500) {
@@ -1123,6 +1154,10 @@ static void stream_run(void) {
             snprintf(ex, sizeof ex, "RTP-Info: seq=%u;rtptime=0\r\n", sc.flush_seq);
             send_req_inline(simple("FLUSH", cs++, ex));
             flushed = true;
+        }
+        if (sc.teardown_at && !down && t >= sc.teardown_at) {
+            send_req_inline(simple("TEARDOWN", cs++, ""));
+            down = true;
         }
         if (sc.chal_at && !chal && t >= sc.chal_at) {
             char ex[96];
@@ -1429,6 +1464,29 @@ static void test_stream_flush(void) {
     CHECK(S5(AP_S_STARTS) == 2 && S5(AP_S_STALE) == 3 && S5(AP_S_MISSED) == 0 && S5(AP_S_RS_REQ) == 0,
           "flush: starts %u stale %u missed %u requests %u", S5(AP_S_STARTS), S5(AP_S_STALE), S5(AP_S_MISSED), S5(AP_S_RS_REQ));
     CHECK(S5(AP_S_PLAYED) >= 880 && S5(AP_S_PLAYED) <= 900 && A.info.flushes == 1, "flush: played %u", S5(AP_S_PLAYED));
+}
+
+// A pause and resume, and a TEARDOWN without a FLUSH, at several points of a packet: no step larger than
+// the tone's own (228) plus its ramp's (16000 / 64).
+static void test_no_click(void) {
+    sig_tone = true;
+    for (unsigned j = 0; j < 12; j++) {
+        s5_begin(U_RP2350, 0);
+        sc_reset(1000, 3000000u);
+        uint32_t at = pkt_us(400) + (j % 6u) * 1500u;
+        if (j < 6) {
+            for (int i = 400; i < sc.n; i++) sc.arr[i] = pkt_us(i) + 2000000u;
+            sc.flush_at = at;
+            sc.flush_seq = (uint16_t)(sc.seq0 + 400);
+        } else {
+            sc.teardown_at = at;
+        }
+        stream_run();
+        CHECK(ov.exact > 100000u && ov.wrong == 0, "no click %u: %u exact, %u wrong", j, ov.exact, ov.wrong);
+        CHECK(ov.step < 500, "no click %u: a step of %d", j, ov.step);
+        CHECK(j < 6 || (P.state == AP_PL_IDLE && !ov.locked), "no click %u: idle after the TEARDOWN", j);
+    }
+    sig_tone = false;
 }
 
 static void test_stream_wrap_and_clock(void) {
@@ -1851,6 +1909,7 @@ int main(int argc, char **argv) {
     test_stream_start_stall();
     test_stream_holdoff();
     test_stream_flush();
+    test_no_click();
     test_stream_wrap_and_clock();
     test_stream_challenge_and_depths();
     test_playout();

@@ -1121,7 +1121,7 @@ static bool apply_restored_outputs(const uint8_t old_chosen[]) {
 // pins while disabled, synchronized restart.  Deferred from the vendor command
 // so the soft mute + DAC hardware-mute hold run without blocking the USB ISR.
 //
-// mask: bit N = slot N's output_pins[N] differs from its live data pin.
+// mask: bit N = slot N had a pin SET since the last pass.
 // ---------------------------------------------------------------------------
 static void process_pin_changes(uint8_t mask) {
     extern uint8_t output_types[];
@@ -1129,13 +1129,24 @@ static void process_pin_changes(uint8_t mask) {
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     extern audio_i2s_instance_t *i2s_instance_ptrs[];
 
+    // Every running slot off its pin, not only the flagged ones: one whose SET landed after the
+    // flags were read may still drive a pin taken here. One snapshot, so both stages agree.
+    uint8_t want_l[NUM_SPDIF_INSTANCES], want_r[NUM_SPDIF_INSTANCES], moved = 0;
+    uint32_t f = save_and_disable_interrupts();
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        want_l[i] = output_pins[i];
+        want_r[i] = output_pins_r[i];
+        if (!output_slot_used(&output_setup, (uint8_t)i)) continue;
+        if (output_types[i] == OUTPUT_TYPE_PWM ? pwm_slot_pins_moved(i) : slot_data_pin_moves(i, want_l[i]))
+            moved |= (uint8_t)(1u << i);
+    }
+    restore_interrupts(f);
+
     // PWM slots about to move ramp to 0 % duty while the wire is still fed.
     {
         uint8_t ramp_mask = 0;
-        for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-            if ((mask & (1u << i)) && output_types[i] == OUTPUT_TYPE_PWM && pwm_slot_pins_moved(i))
-                ramp_mask |= (uint8_t)(1u << i);
-        }
+        for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
+            if ((moved & (1u << i)) && output_types[i] == OUTPUT_TYPE_PWM) ramp_mask |= (uint8_t)(1u << i);
         pwm_ramp_down_serviced(ramp_mask);
     }
 
@@ -1153,43 +1164,56 @@ static void process_pin_changes(uint8_t mask) {
     }
     WL_PREFILL_CLEAR();   // Bluetooth re-runs its lock handshake after the restart below
 
-    // Disable every slot before mutating any pin — change_pin asserts !enabled.
+    // Disable every slot before mutating any pin; the attach calls assert !enabled.
     drain_and_disable_outputs();
 
-    // Apply the new pin to each flagged slot while it is disabled.  Skip if it
-    // already matches the live pin (e.g. a set-then-revert before this ran).
+    // Refused PWM pairs first, until none is left: a pair that stays may clash with one checked
+    // before. The live pins go back in the globals, unless a newer SET landed, and the host is told.
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (!(mask & (1u << i))) continue;
-        if (output_types[i] == OUTPUT_TYPE_I2S) {
-            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-            if (inst && inst->ring && inst->data_pin != output_pins[i])
-                audio_i2s_change_data_pin(inst, output_pins[i]);
+        if (!(moved & (1u << i)) || output_types[i] != OUTPUT_TYPE_PWM ||
+            pwm_slot_pins_valid(i, output_types, want_l, want_r, output_rate_hz)) continue;
+        printf("Slot %d: PWM pin pair refused\n", i);
+        const audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        moved &= (uint8_t)~(1u << i);
+        f = save_and_disable_interrupts();
+        if (output_pins[i] == want_l[i] && output_pins_r[i] == want_r[i]) {
+            output_pins[i] = inst->pin_l;
+            output_pins_r[i] = inst->pin_r;
+        }
+        restore_interrupts(f);
+        want_l[i] = inst->pin_l;
+        want_r[i] = inst->pin_r;
+        notify_slot_pins(i);
+        i = -1;   // from the first slot again
+    }
+
+    // Release stage: every outgoing pin is freed before any is claimed, or a slot moving off a pin
+    // disconnects the slot that just moved onto it.
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (!(moved & (1u << i))) continue;
+        if (output_types[i] != OUTPUT_TYPE_PWM) {
+            const int live = live_slot_data_pin(i);
+            if (live != AUDIO_SPDIF_PIN_NONE) release_slot_gpio((uint)live);
+            continue;
+        }
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+        audio_pwm_quiesce(inst);   // a driven pin released mid-duty pops
+        release_pwm_slot_gpio(inst->pin_l);
+        release_pwm_slot_gpio(inst->pin_r);
+    }
+
+    // Claim stage. A flagged PWM slot whose setup had failed retries here.
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_types[i] == OUTPUT_TYPE_PWM && !pwm_instance_ptrs[i]->ring) {
+            if ((mask & (1u << i)) && pwm_target_valid(i, output_types)) pwm_slot_setup(i);
+        } else if (!(moved & (1u << i))) {
+            continue;
         } else if (output_types[i] == OUTPUT_TYPE_PWM) {
-            // A refused pair puts the live pins back in the globals (and so the claims)
-            // and tells the host; a slot whose setup failed retries here.
-            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
-            if (inst->ring) {
-                const uint8_t want_l = output_pins[i], want_r = output_pins_r[i];
-                if (pwm_slot_pins_moved(i) &&
-                    (!pwm_target_valid(i, output_types) ||
-                     !audio_pwm_change_pins(inst, want_l, want_r))) {
-                    printf("Slot %d: PWM pin pair refused\n", i);
-                    // A newer SET that landed meanwhile is left for its own pass.
-                    uint32_t f = save_and_disable_interrupts();
-                    if (output_pins[i] == want_l && output_pins_r[i] == want_r) {
-                        output_pins[i] = inst->pin_l;
-                        output_pins_r[i] = inst->pin_r;
-                    }
-                    restore_interrupts(f);
-                    notify_slot_pins(i);
-                }
-            } else if (pwm_target_valid(i, output_types)) {
-                pwm_slot_setup(i);
-            }
+            (void)audio_pwm_attach_pins(pwm_instance_ptrs[i], want_l[i], want_r[i]);   // checked above
+        } else if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_attach_data_pin(i2s_instance_ptrs[i], want_l[i]);
         } else {
-            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-            if (inst && inst->ring && inst->pin != output_pins[i])
-                audio_spdif_change_pin(inst, output_pins[i]);
+            audio_spdif_attach_pin(spdif_instance_ptrs[i], want_l[i]);
         }
     }
 
@@ -2952,7 +2976,15 @@ static void device_settings_discard(void) {
     }
     if (uart_differs) ctrl_uart_last_status = uart_ctrl_apply(&device_settings.uart);
     if (i2c_differs) ctrl_i2c_last_status = i2c_ctrl_apply(&device_settings.i2c);
-    if (dac_differs) (void)dac_hw_mute_set_config(&device_settings.dac_mute);
+    if (dac_differs) {
+        (void)dac_hw_mute_set_config(&device_settings.dac_mute);
+        // The re-init dropped the swap's mute. The new hold runs out here: the clocks stop next, and
+        // preset_loading, sized before this hold, must not end while an input's prefill waits for it.
+        dac_hw_mute_assert();
+        output_rings_stall_begin();
+        while (!dac_hw_mute_hold_elapsed()) tight_loop_contents();
+        output_rings_stall_end();
+    }
 
     notify_end_bulk();
     save_policy_discarded();

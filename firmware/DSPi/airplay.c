@@ -338,7 +338,7 @@ static void door_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
     }
 }
 
-static const NetTcpOps k_door_ops = { door_accept, door_recv, door_space, door_event };
+static const NetTcpOps k_door_ops = { door_accept, door_recv, door_space, door_event, NULL };
 
 // Listening follows the settings; a peek or a wait past its deadline (or a switch gone elsewhere) ends.
 static void door_sync(uint32_t now) {
@@ -369,7 +369,9 @@ static void adv_sync(void) {
 
 // The session's end, then the return once no session has followed for WL_SHARE_HOLD_US (spec section 7).
 static void auto_poll(uint32_t now) {
-    bool live = s_door.st == AP_DOOR_WAIT || (s_ap && (s_ap->info.state != AP_ST_IDLE || ap_recv_playing(s_ap)));
+    // A paused sender keeps its session with a request every few seconds; one that left does not.
+    bool live = s_door.st == AP_DOOR_WAIT ||
+                (s_ap && (ap_recv_playing(s_ap) || (s_ap->info.state != AP_ST_IDLE && !net_tcp_quiet(s_tcp, now))));
     if (s_claim && s_door.st != AP_DOOR_WAIT && !(s_ap && s_ap->info.state != AP_ST_IDLE && !ap_recv_playing(s_ap)))
         s_claim = false;
     if (live) s_live_us = now;

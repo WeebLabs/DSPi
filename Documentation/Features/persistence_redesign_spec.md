@@ -1,6 +1,6 @@
 # Persistence Redesign
 
-*Last updated: 2026-12-24*
+*Last updated: 2026-12-27 (preset area 11 on RP2350, section 6.4)*
 *Target: v1.1.7-beta4, all phases*
 *Status: all three phases are built and tested, on the host for both boards and on RP2350 hardware (results in section 12). RP2040 hardware tests are owed. Decisions are in section 14.*
 *Platforms: RP2040 + RP2350*
@@ -232,6 +232,7 @@ Working down from the existing preset region, which does not move:
 | Wireless sector | 4 KB | 4 KB | Existing position |
 | Preset area 10 | 4 KB | 8 KB | New |
 | Settings log, banks A and B | 128 KB | 128 KB | New, 16 sectors per bank |
+| Preset area 11 | none | 8 KB | Added 2026-12-27, in place of area 9 |
 
 The log starts 1.91 MB into the Pico W's 2.10 MB of flash and 3.96 MB into the Pico 2 W's 4.19 MB. Today's images are about 0.70 MB and 0.99 MB. A link-time check keeps the image below the log.
 
@@ -271,6 +272,8 @@ A preset uses the same tagged records (section 6.7) behind a header with its pre
 If the log is lost, the preset list is rebuilt from the headers, taking the newest valid area for each preset number. A deleted preset can reappear in that case, which is better than losing all of them.
 
 Input-side and output-side sound data use separate tags. The shared speaker setup (section 10.1) can then move the output side to the device later without a new preset format.
+
+On RP2350 every UF2 install erases the last flash sector, which is half of area 9 (chip erratum RP2350-E10). Since 2026-12-27 area 9 is never written, a preset found there moves at boot, and area 11 below the settings log keeps the count at eleven.
 
 ### 6.5 Write time
 

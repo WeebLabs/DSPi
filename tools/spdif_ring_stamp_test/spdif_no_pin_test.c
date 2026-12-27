@@ -87,8 +87,8 @@ int main(void) {
     // The pin comes back as a transition brings it back: stop, attach, reset, start.
     const unsigned idle = g_gpio_calls;
     audio_spdif_set_enabled(&s_without, false);
-    audio_spdif_change_pin(&s_without, AUDIO_SPDIF_PIN_NONE);
-    CHECK(g_gpio_calls == idle, "no pin to release");
+    audio_spdif_attach_pin(&s_without, AUDIO_SPDIF_PIN_NONE);
+    CHECK(g_gpio_calls == idle, "no pin claims no GPIO");
     audio_spdif_attach_pin(&s_without, 9);
     memset(s_rings[1], 0xA5, sizeof s_rings[1]);
     audio_spdif_ring_reset(&s_without);
@@ -97,7 +97,7 @@ int main(void) {
     CHECK(!is_silence(s_rings[1]), "then audio");
 
     // Losing the pin moves the state machine off the GPIO.
-    audio_spdif_change_pin(&s_without, AUDIO_SPDIF_PIN_NONE);
+    audio_spdif_attach_pin(&s_without, AUDIO_SPDIF_PIN_NONE);
     CHECK(g_sm_pin[1] == (int)AUDIO_SPDIF_PADLESS_PIO_PIN && s_without.pin == AUDIO_SPDIF_PIN_NONE, "off its GPIO");
     const unsigned gone = g_gpio_calls;
     audio_spdif_teardown(&s_without);

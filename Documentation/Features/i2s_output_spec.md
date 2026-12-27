@@ -289,7 +289,7 @@ The data pin change command works with both S/PDIF and I2S slots.
 
 **GET:** `wValue` = pin output index. 1-byte reply, current GPIO.
 
-**Behavior for I2S slots:** The slot is briefly disabled, the data pin is changed via `audio_i2s_change_data_pin()`, and the slot is re-enabled. Clock pins (BCK/LRCLK) are NOT affected. A slot pin change is queued and applied by the main loop, which restarts the slot in phase with the others.
+**Behavior for I2S slots:** The slot is briefly disabled, the old data pin is released, the new one is claimed via `audio_i2s_attach_data_pin()`, and the slot is re-enabled. Clock pins (BCK/LRCLK) are NOT affected. A slot pin change is queued and applied by the main loop, which restarts the slot in phase with the others.
 
 ## Preset Persistence
 

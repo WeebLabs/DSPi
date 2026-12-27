@@ -505,7 +505,7 @@ void audio_spdif_setup(audio_spdif_instance_t *inst, uint32_t sample_freq,
 }
 
 // ---------------------------------------------------------------------------
-// audio_spdif_change_pin
+// Pin release
 // ---------------------------------------------------------------------------
 
 // Release the pin to high-Z, but only while it is still muxed to our PIO: a
@@ -515,14 +515,6 @@ static void spdif_release_pin(audio_spdif_instance_t *inst) {
     if (gpio_get_function(inst->pin) != (gpio_function_t)pio_get_funcsel(inst->pio)) return;
     gpio_set_function(inst->pin, GPIO_FUNC_NULL);
     gpio_set_dir(inst->pin, GPIO_IN);
-}
-
-void audio_spdif_change_pin(audio_spdif_instance_t *inst, uint new_pin) {
-    assert(!inst->enabled);
-
-    spdif_release_pin(inst);
-
-    audio_spdif_attach_pin(inst, new_pin);
 }
 
 // ---------------------------------------------------------------------------

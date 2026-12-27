@@ -59,7 +59,7 @@ static void a_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
         ev_end_why = why;
     }
 }
-static const NetTcpOps OPS = { a_accept, a_recv, a_space, a_event };
+static const NetTcpOps OPS = { a_accept, a_recv, a_space, a_event, NULL };
 
 // ---- harness ----
 static uint8_t out[RADIO_PKT_BYTES];
@@ -449,7 +449,7 @@ static void b_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
     ev2_open += ev == TCP_EV_OPEN;
     ev2_end += ev == TCP_EV_END;
 }
-static const NetTcpOps OPS2 = { a_accept, b_recv, b_space, b_event };
+static const NetTcpOps OPS2 = { a_accept, b_recv, b_space, b_event, NULL };
 
 static void test_handover(void) {
     static uint8_t tx2[1024];

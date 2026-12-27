@@ -637,6 +637,88 @@ static void test_old_in_place(void) {
     CHECK(w.input_blocks == input_blocks_encode(1, 2, 0), "and an edit beside it does not store that");
 }
 
+#if PICO_RP2350
+// Installing a UF2 erases the last sector and programs its last page (flash_layout.h).
+static void install_uf2(void) {
+    memset(g_flash + PICO_FLASH_SIZE_BYTES - FLASH_LAYOUT_SECTOR, 0xFF, FLASH_LAYOUT_SECTOR);
+    memset(g_flash + PICO_FLASH_SIZE_BYTES - FLASH_LAYOUT_PAGE, 0xEF, FLASH_LAYOUT_PAGE);
+}
+// Slot `s` as beta4 may have left it: its preset in the area that an install erases.
+static void put_in_wiped_area(uint8_t s) {
+    memcpy(g_flash + area_offset(PRESET_AREA_WIPED), preset_area(device_settings.index.area[s]), SLOT_BYTES);
+    device_settings.index.area[s] = PRESET_AREA_WIPED;
+    save_policy_changed(REC_PRESET_INDEX);
+    store_list();
+}
+
+static void test_install(void) {
+    static WireBulkParams sound[PRESET_SLOTS], a, b;
+    static uint8_t image[sizeof g_flash];
+    static OldPresetV47 old;
+    new_device();
+    for (int i = 0; i < 40; i++) {
+        const uint8_t s = (uint8_t)(i < PRESET_SLOTS ? i : (int)(rnd() % PRESET_SLOTS));
+        random_sound(); look(&sound[s]); ask(PRESET_OP_SAVE, s);
+        CHECK(device_settings.index.area[s] != PRESET_AREA_WIPED, "save %d went where an install erases", i);
+    }
+    install_uf2();
+    boot();
+    for (uint8_t s = 0; s < PRESET_SLOTS; s++) {
+        CHECK(preset_load(s) == PRESET_OK && sounds_like(&sound[s]), "slot %d after an install", s);
+    }
+
+    // The preset of every slot moves out at boot, whenever the power fails during it.
+    put_in_wiped_area(6);
+    memcpy(image, g_flash, sizeof image);
+    bool finished = false;
+    for (long cut = 0; !finished && cut < 200; cut++) {
+        memcpy(g_flash, image, sizeof image);
+        sim_reboot();
+        memset(&s, 0, sizeof s);
+        g_stage_held = true;
+        g_cut = cut, g_cut_bytes = (uint32_t)(cut * 53 % 257);
+        if (!setjmp(g_power)) { preset_boot_load(); finished = g_cut >= 0; }
+        boot();
+        CHECK(device_settings.index.area[6] != PRESET_AREA_WIPED, "cut %ld: moved", cut);
+        install_uf2();
+        boot();
+        for (uint8_t s = 0; s < PRESET_SLOTS; s++)
+            CHECK(preset_load(s) == PRESET_OK && sounds_like(&sound[s]), "cut %ld: slot %d", cut, s);
+    }
+    CHECK(finished, "the move ends");
+
+    // An undo copy moves too.
+    new_device();
+    random_sound(); look(&a); ask(PRESET_OP_SAVE, 2);
+    put_in_wiped_area(2);
+    random_sound(); ask(PRESET_OP_SAVE, 2);
+    store_list();
+    boot();
+    install_uf2();
+    boot();
+    ask(PRESET_OP_UNDO, 0);
+    ask(PRESET_OP_LOAD, 2);
+    CHECK(sounds_like(&a), "the undo survives an install");
+
+    // A preset of older firmware in slot 10 is found again after the list is lost.
+    new_device();
+    old_preset_store(&old, 47, 9, g_flash + SLOT_SECTOR_OFFSET(9));
+    device_settings.index.slot_occupied = 1u << 9;
+    device_settings.index.area[9] = 9;
+    save_policy_changed(REC_PRESET_INDEX);
+    store_list();
+    boot();
+    CHECK(device_settings.index.area[9] != 9 && preset_load(9) == PRESET_OK, "an old preset moves");
+    look(&a);
+    install_uf2();
+    CHECK(settings_log_erase(), "the settings are lost");
+    boot();
+    CHECK(device_settings.index.slot_occupied == 1u << 9 && preset_load(9) == PRESET_OK, "and is found");
+    look(&b);
+    CHECK(same_sound(&a, &b), "unchanged");
+}
+#endif
+
 // Spec 4.6: a preset whose wiring crashes the device goes back to the one before.
 static void test_crash(void) {
     new_device();
@@ -800,6 +882,9 @@ int main(void) {
     test_bulk();
     test_old_presets();
     test_old_in_place();
+#if PICO_RP2350
+    test_install();
+#endif
     test_crash();
     test_revert();
     test_wiring_leaves_sound();

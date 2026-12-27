@@ -26,7 +26,7 @@ extern volatile uint32_t nominal_feedback_10_14;
 extern usb_feedback_ctrl_t fb_ctrl;
 
 _Static_assert(OLD_DIR_OFFSET % FLASH_LAYOUT_SECTOR == 0 &&
-               SETTINGS_LOG_OFFSET >= PICO_FLASH_SIZE_BYTES / 2,
+               IMAGE_LIMIT_OFFSET >= PICO_FLASH_SIZE_BYTES / 2,
                "stored regions are whole sectors and leave the image at least half the flash");
 _Static_assert(FLASH_STAGE_BYTES % FLASH_LAYOUT_PAGE == 0 &&
                FLASH_STAGE_BYTES <= sizeof(transient_region.bytes),
@@ -35,7 +35,7 @@ _Static_assert(FLASH_STAGE_BYTES % FLASH_LAYOUT_PAGE == 0 &&
 // The first address an image may not reach; both linker scripts ASSERT against it.
 #define ASM_TEXT_(x)  #x
 #define ASM_TEXT(x)   ASM_TEXT_(x)
-__asm__(".global dspi_image_limit\n.set dspi_image_limit, 0x10000000 + " ASM_TEXT(SETTINGS_LOG_OFFSET));
+__asm__(".global dspi_image_limit\n.set dspi_image_limit, 0x10000000 + " ASM_TEXT(IMAGE_LIMIT_OFFSET));
 
 const void *flash_read_ptr(uint32_t offset) { return (const void *)(XIP_BASE + offset); }
 

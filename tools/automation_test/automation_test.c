@@ -368,10 +368,12 @@ static void test_levels(void) {
     CHECK(runs(1) == 0, "quiet, still in the hold-off");
     run_ms(700);
     CHECK(runs(1) == 1, "stopped audio counts as quiet");
+    // The bottom of the range: silence is below it, and an idle source is not at it.
+    CHECK(peak_threshold(-60 * 256) > 0, "below -60 dB can be true");
     static const int db[] = {0, -1, -20, -40, -59, -60};
     for (size_t i = 0; i < sizeof db / sizeof *db; i++) {
         uint16_t thr = peak_threshold((int16_t)(db[i] * 256));
-        float at = thr ? 20.0f * log10f(thr / 32767.0f) : -60.0f;
+        float at = 20.0f * log10f(thr / 32767.0f);
         CHECK(thr <= 32767 && at >= db[i] - 0.001f && at < db[i] + 0.3f, "threshold %d dB: %u", db[i], thr);
     }
 }
@@ -579,7 +581,6 @@ static void test_breaker(void) {
         g_val[CS_NOUN_SPDIF_LOCK][0] = 0; run_ms(50);
     }
     CHECK(runs(0) == 8 && s_tripped == 1 && notes(0, CS_AUTO_NOTE_TRIPPED) == 1, "fast loop: %d runs", runs(0));
-    CHECK(!cs_auto_wants_tick(), "nothing left to watch");
     CHECK(control_surfaces_macro_fire(0) == PIN_CONFIG_SUCCESS, "manual fires still work");
     run_ms(10);
     cs_auto_set_arm(CS_AUTO_ARM_ON);
@@ -589,7 +590,23 @@ static void test_breaker(void) {
     g_val[CS_NOUN_SPDIF_LOCK][0] = 1; run_ms(50);
     CHECK(s_tripped == 0 && runs(0) == 9, "reset by the arm command");
 
-    // Once a minute trips in the end; every four minutes never does.
+    // With its next refill a tripped one watches again, and what is true by then does not fire.
+    reset(false);
+    MACRO(0, step(CS_NOUN_LOUDNESS, CS_ACT_TOGGLE, 0));
+    arm(0, t); run_ms(20);
+    for (int i = 0; i < 9; i++) {
+        g_val[CS_NOUN_SPDIF_LOCK][0] = 1; run_ms(50);
+        g_val[CS_NOUN_SPDIF_LOCK][0] = 0; run_ms(50);
+    }
+    CHECK(runs(0) == 8 && s_tripped == 1, "tripped again");
+    CHECK(cs_auto_wants_tick(), "the tick goes on for the refill");
+    g_val[CS_NOUN_SPDIF_LOCK][0] = 1; run_ms(180000);
+    CHECK(!s_tripped && runs(0) == 8, "back after 3 minutes, without a run: %d", runs(0));
+    g_val[CS_NOUN_SPDIF_LOCK][0] = 0; run_ms(50);
+    g_val[CS_NOUN_SPDIF_LOCK][0] = 1; run_ms(50);
+    CHECK(runs(0) == 9, "and the next event fires: %d", runs(0));
+
+    // Once a minute is held to the refill rate; every four minutes never trips.
     for (int slow = 0; slow < 2; slow++) {
         reset(false);
         MACRO(0, step(CS_NOUN_LOUDNESS, CS_ACT_TOGGLE, 0));
@@ -599,7 +616,7 @@ static void test_breaker(void) {
             g_val[CS_NOUN_SPDIF_LOCK][0] = 0; run_ms(slow ? 40000 : 30000);
         }
         if (slow) CHECK(runs(0) == 40 && !s_tripped, "4 minute cycle: %d runs", runs(0));
-        else      CHECK(runs(0) >= 11 && runs(0) <= 13 && s_tripped == 1, "1 minute cycle: %d runs", runs(0));
+        else      CHECK(runs(0) >= 19 && runs(0) <= 22 && notes(0, CS_AUTO_NOTE_TRIPPED) > 0, "1 minute cycle: %d runs", runs(0));
     }
 }
 

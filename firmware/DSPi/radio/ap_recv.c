@@ -922,7 +922,10 @@ static void tcp_event(void *ctx, NetTcp *t, uint8_t ev, uint8_t why) {
     }
 }
 
-static const NetTcpOps k_ops = { tcp_accept, tcp_recv, tcp_space, tcp_event };
+// Some senders say nothing on this connection while they play.
+static bool tcp_busy(void *ctx) { return ((const ApRecv *)ctx)->st.playing; }
+
+static const NetTcpOps k_ops = { tcp_accept, tcp_recv, tcp_space, tcp_event, tcp_busy };
 
 // ---- background work: RTSP ----
 
