@@ -18,7 +18,7 @@
 typedef struct {
     uint32_t freq;
     int16_t volume;
-    int16_t vol_mul;
+    uint16_t vol_mul;  // Linear gain with 15 fractional bits (0x8000 = 0 dB)
     bool mute;
 } AudioState;
 
