@@ -149,10 +149,11 @@ copy of slot 0. That is why the magnitude measurements land within ~0.00 dB of t
 
 ### Polarity
 
-Unlike the old S/PDIF-receiver rig (whose decoder inverted polarity), the integrated capture
-is a **direct digital copy** of slot 0, so it is **not** polarity-inverted. The harness is
-polarity-agnostic regardless: magnitude checks ignore sign, phase checks remove a constant
-offset, and the phase-invert test only checks that the sign *flips* — so either polarity passes.
+The integrated capture is a **direct digital copy** of slot 0, so a flat path must come back with
+positive polarity (`scale` near +1). `loopback_integrity`, `output_type_i2s_audio` and
+`upmix_centre_off_passthrough` fail on an inverted path. `matrix_phase_invert` requires positive
+polarity with the flag off and negative with it on. The magnitude and phase-shape checks ignore
+the sign.
 
 ---
 
@@ -379,7 +380,7 @@ matched the expectation within the listed tolerance.
 
 | Test | What it does | Passes when |
 |---|---|---|
-| `loopback_integrity` | Plays a tone/sweep through a flat (no-effect) path. | Signal arrives at unity level, the noise floor is very low, THD ≈ 0, and the captured audio is a near bit-exact copy of what was played (the path gain magnitude is ≈ 1). |
+| `loopback_integrity` | Plays a tone/sweep through a flat (no-effect) path. | Signal arrives at unity level, the noise floor is very low, THD ≈ 0, and the captured audio is a near bit-exact copy of what was played, with positive polarity (the path gain is ≈ +1). |
 
 ### Parametric EQ (per-band filters)
 
@@ -403,7 +404,7 @@ matched the expectation within the listed tolerance.
 | `output_mute_silences` | Mutes, then un-mutes the output. | Muted → below `MUTE_FLOOR_DBFS` (−80 dBFS); un-mute restores the level. |
 | `level_controls` | Sets master volume, user (host) volume, and per-input preamp each to −6 dB. | Each scales the measured level by −6 dB (±0.5 dB). |
 | `matrix_routing` | Disables, then re-enables, a matrix crosspoint. | Routed → signal present; unrouted → silent (< −80 dBFS); re-route restores. |
-| `matrix_phase_invert` | Toggles the crosspoint phase-invert flag. | The fitted path-gain sign flips (e.g. −1.0 → +1.0). |
+| `matrix_phase_invert` | Toggles the crosspoint phase-invert flag. | The fitted path gain is positive with the flag off and negative with it on (+1.0 → −1.0). |
 | `output_delay` | Sets a 5 ms per-output delay on one leg vs an undelayed leg. | The two legs differ by exactly the set sample count (240 @ 48 kHz, ±1). |
 
 ### Alignment / latency stability
@@ -422,7 +423,7 @@ matched the expectation within the listed tolerance.
 
 | Test | What it does | Passes when |
 |---|---|---|
-| `output_type_i2s_audio` | Sets slot 0 to **I2S** output and measures a real tone. | Tone reaches the capture at unity, THD < 0.1%, near bit-exact, L/R aligned (skips if I2S unavailable). |
+| `output_type_i2s_audio` | Sets slot 0 to **I2S** output and measures a real tone. | Tone reaches the capture at unity, THD < 0.1%, near bit-exact, not polarity-inverted, L/R aligned (skips if I2S unavailable). |
 | `output_type_switch_stress` | Cycles slot 0 S/PDIF↔I2S four times, re-measuring after every switch. | Signal present, at unity level, and L/R aligned after each of the 8 switches (skips if I2S unavailable). |
 
 > The loopback tap is **pre-encoder**, so the captured samples are identical for either
@@ -515,7 +516,7 @@ If your OS shows the devices under different names, change `DSPI_OUT_NAME` /
 | Results are **erratic / low correlation** | An audio dropout (xrun). The harness already retries; if it persists, close other audio apps, or increase `play_record(max_retries=...)`. |
 | Magnitude off by a constant on **every** XO/PEQ test | A leftover filter on a band the test does not flatten, or the path is not unity (check master/user volume, preamp). The tests flatten the chain themselves, so this usually means a custom change. |
 | `pip install` refused ("externally managed") | Use a venv, `--user`, or `--break-system-packages` (see [setup](#6-software-setup)). |
-| Polarity shows inverted (`scale = -1`) | Expected — it is the S/PDIF receive path, not a bug. The tests are polarity-agnostic and still pass. |
+| Polarity shows inverted (`scale = -1`) | A firmware fault: the capture never inverts. Firmware up to v1.1.7 does this at 0 dB user volume, and those builds fail the polarity checks. |
 
 ---
 

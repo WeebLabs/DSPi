@@ -704,9 +704,16 @@ def loopback_baseline_clean(dev, profile, chk):
              f"ch_r={_band_ceiling(dev, rig['ch_r'])} (profile says {profile.band_ceiling})")
 
 
+def _check_unity(chk, scale, label):
+    """A flat path must fit at +1: right level, and never polarity-inverted."""
+    chk.ok(scale > 0, f"{label}: path not polarity-inverted (scale {scale:+.4f})")
+    chk.approx(20.0 * np.log10(abs(scale) + 1e-20), 0.0, GAIN_TOL_DB,
+               f"{label}: path gain ~0 dB (scale {scale:+.4f})")
+
+
 @test("audio", mutating=True)
 def loopback_integrity(dev, profile, chk):
-    """Flat path: signal reaches the DSPi capture at unity, low noise/THD, near bit-exact."""
+    """Flat path: signal reaches the DSPi capture at unity, low noise/THD, near bit-exact, not inverted."""
     rig = _get_rig(dev, profile)
     chk.note(f"out='{rig['out_name']}' in='{rig['in_name']}' slot={rig['slot']} "
              f"ch_l={rig['ch_l']} fs={rig['fs']}")
@@ -727,11 +734,7 @@ def loopback_integrity(dev, profile, chk):
     resid, scale = _capture(
         dev, lambda: audio.bit_exact_residual(rig["out"], rig["in"], rig["chan"], rig["fs"]))
     chk.ok(resid < RESIDUAL_MAX_DBFS, f"flat-path residual {resid:.1f} dBFS < {RESIDUAL_MAX_DBFS}")
-    # The S/PDIF path may invert polarity (scale < 0); that is fine for a DAC.
-    # Check |scale| for unity magnitude and just report the sign.
-    gain_db = 20.0 * np.log10(abs(scale) + 1e-20)
-    chk.approx(gain_db, 0.0, GAIN_TOL_DB,
-               f"path gain ~0 dB (|scale| {abs(scale):.4f}, polarity {'+' if scale >= 0 else '-'})")
+    _check_unity(chk, scale, "flat path")
     chk.note(f"level={level:.2f}dBFS thd={thd:.4f}% noise={noise:.1f}dBFS "
              f"residual={resid:.1f}dBFS scale={scale:.4f}")
 
@@ -1041,7 +1044,7 @@ def matrix_routing(dev, profile, chk):
 
 @test("audio", mutating=True)
 def matrix_phase_invert(dev, profile, chk):
-    """Matrix phase-invert flips output polarity (the fitted path-gain sign flips)."""
+    """Matrix phase-invert flips output polarity: positive with it off, negative with it on."""
     rig = _get_rig(dev, profile)
     out_l = _slot_indices(profile, rig["slot"])[0]
     try:
@@ -1050,8 +1053,8 @@ def matrix_phase_invert(dev, profile, chk):
         _r, scale_n = _capture(dev, lambda: audio.bit_exact_residual(rig["out"], rig["in"], rig["chan"], rig["fs"]))
         _route(dev, 0, out_l, 1, 0.0, 1); dev.wait_ready()
         _r, scale_i = _capture(dev, lambda: audio.bit_exact_residual(rig["out"], rig["in"], rig["chan"], rig["fs"]))
-        chk.ok(scale_n * scale_i < 0,
-               f"phase-invert flips polarity (scale {scale_n:+.3f} -> {scale_i:+.3f})")
+        chk.ok(scale_n > 0, f"phase-invert off keeps polarity (scale {scale_n:+.3f})")
+        chk.ok(scale_i < 0, f"phase-invert on inverts polarity (scale {scale_i:+.3f})")
         chk.note(f"phase_invert: scale normal={scale_n:+.3f} inverted={scale_i:+.3f}")
     finally:
         _route(dev, 0, out_l, 1, 0.0, 0); dev.wait_ready()
@@ -1208,10 +1211,9 @@ def output_type_i2s_audio(dev, profile, chk):
         resid, scale = _capture(
             dev, lambda: audio.bit_exact_residual(rig["out"], rig["in"], rig["chan"], rig["fs"]))
         chk.ok(resid < RESIDUAL_MAX_DBFS, f"I2S: flat-path residual {resid:.1f} dBFS < {RESIDUAL_MAX_DBFS}")
-        gain_db = 20.0 * np.log10(abs(scale) + 1e-20)
-        chk.approx(gain_db, 0.0, GAIN_TOL_DB, f"I2S: path gain ~0 dB (|scale| {abs(scale):.4f})")
+        _check_unity(chk, scale, "I2S")
         chk.note(f"i2s_audio: level={level:.2f}dBFS thd={thd:.4f}% resid={resid:.1f}dBFS "
-                 f"|scale|={abs(scale):.4f} lag={lag}")
+                 f"scale={scale:+.4f} lag={lag}")
     finally:
         _config_slot(dev, profile, slot, flatten_all=True, otype=TYPE_SPDIF)
         dev.wait_ready()
@@ -1763,8 +1765,7 @@ def upmix_centre_off_passthrough(dev, profile, chk):
         chk.eq(st[16], 0, "status: profile 0 is the running profile")
         chk.ok(resid < RESIDUAL_MAX_DBFS,
                f"centre OFF: A'/B' bit-exact in place of L/R ({resid:.1f} dBFS < {RESIDUAL_MAX_DBFS})")
-        chk.approx(20.0 * np.log10(abs(scale) + 1e-20), 0.0, GAIN_TOL_DB,
-                   f"centre OFF: unity gain (|scale| {abs(scale):.4f})")
+        _check_unity(chk, scale, "centre OFF")
         # SA replaces A' on the left output; the claim keeps row 0 off it.
         _upmix_route(dev, UPMIX_GEN_A, 0)
         _upmix_route(dev, UPMIX_GEN_SA, 1 << out_l)

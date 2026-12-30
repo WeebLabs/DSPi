@@ -229,15 +229,6 @@ def spatial_bench_xtc_response(dev, profile, chk):
                  f"side peak +{peak:.1f} dB")
 
 
-def _polarity(u, x):
-    """Sign of the loopback path with the stage off (the rig inverts on some builds)."""
-    u.set(enable=0)
-    cap = u.play([x, x]).astype(np.float64)
-    lag, _r = audio._xcorr_lag(cap[:, 0], x)
-    seg = cap[lag:lag + len(x), 0]
-    return 1.0 if float(np.dot(seg, x)) >= 0 else -1.0
-
-
 @test("audio", mutating=True)
 def spatial_bench_xtc_virtual_listener(dev, profile, chk):
     """Broadband noise through XTC, then through the acoustic crosstalk the canceller assumes, returns the input."""
@@ -246,9 +237,8 @@ def spatial_bench_xtc_virtual_listener(dev, profile, chk):
         n = int(1.5 * FS)
         nl = (0.04 * rng.standard_normal(n)).astype(np.float32)
         nr = (0.04 * rng.standard_normal(n)).astype(np.float32)
-        sign = _polarity(u, nl)
         u.set(mode=XTC, span=15.0, atten=3.0, mid=100.0, enable=1)
-        cap = sign * u.play([nl, nr]).astype(np.float64)
+        cap = u.play([nl, nr]).astype(np.float64)
         # Acoustic model: each ear hears its speaker plus g H of the other one, as an FIR from the
         # loop response, long enough for the 250 Hz pole to die out.
         nf = 1 << 15
@@ -264,8 +254,7 @@ def spatial_bench_xtc_virtual_listener(dev, profile, chk):
             res.append(_db(float(np.std(e)) / float(np.std(ref[mid]))))
             chk.ok(strength > 0.99, f"ear signal aligns with its input (r {strength:.5f})")
         chk.ok(max(res) < -50.0, f"virtual listener: residual {max(res):.1f} dB re input (below -50)")
-        chk.note(f"virtual listener at 15 degrees: residual L {res[0]:.1f} dB, R {res[1]:.1f} dB re input "
-                 f"(loopback polarity {sign:+.0f})")
+        chk.note(f"virtual listener at 15 degrees: residual L {res[0]:.1f} dB, R {res[1]:.1f} dB re input")
 
 
 @test("audio", mutating=True)

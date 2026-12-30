@@ -252,7 +252,7 @@ for fs in (44100, 96000, 32000):
     check(("x" + tag).isidentifier(), f"{fs} tag {tag!r} is identifier-safe")
 
 print("13. every test body is registered at every rate")
-from tools.dspi_test.framework import REGISTRY
+from tools.dspi_test.framework import Check, REGISTRY
 # The bench modules (audio_upmix, audio_spatial) run at 48 kHz only and are not replayed.
 BENCH = {tc.name for tc in REGISTRY if tc.group == "audio" and tc.fn.__module__ != L.__name__}
 audio_all = [tc.name for tc in REGISTRY if tc.group == "audio" and tc.name not in BENCH]
@@ -1333,6 +1333,21 @@ else:
     wave_lag, wave_strength = A._xcorr_lag(cap, ref)
     check(wave_strength < strength,
           f"waveform correlation is the weaker lock ({wave_strength:.2f} at lag {wave_lag})")
+
+print("35. a polarity-inverted capture fails the unity check")
+if L.np is None:
+    skip("polarity check needs numpy")
+else:
+    _play_record = L.audio.play_record
+    try:
+        for gain, bad in ((1.0, 0), (-1.0, 1), (0.5, 1)):
+            L.audio.play_record = lambda x, *_a, _g=gain, **_k: L.np.stack([x * _g, x * _g], axis=1)
+            _resid, fit = L.audio.bit_exact_residual(0, 0, 0, 48000)
+            chk = Check()
+            L._check_unity(chk, fit, "fake path")
+            check(len(chk.failures) == bad, f"path gain {gain:+.1f}: {len(chk.failures)} failure(s)")
+    finally:
+        L.audio.play_record = _play_record
 
 print()
 print(f"OK: {oks[0]}  SKIP: {len(skips)}  FAILURES: {len(fails)}")
