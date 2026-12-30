@@ -304,9 +304,9 @@ Where it drives the LED depends on the board. Pico W and Pico 2 W wire the LED t
 1. **Audio Control (AC)** — Interface 0
 2. **Audio Streaming (AS)** — Interface 1
    - Alt 0: Zero-bandwidth (idle)
-   - Alt 1: 16-bit PCM, 2 channels (44.1/48/96 kHz), wMaxPacketSize=582
+   - Alt 1: 16-bit PCM, 2 channels (44.1/48/96 kHz), wMaxPacketSize=388
    - Alt 2: 24-bit PCM, 2 channels (44.1/48/96 kHz), wMaxPacketSize=582
-   - RP2350 only: alts 3/4/5 = 4/6/8 channels 16-bit and alt 6 = 4 channels 24-bit, all 48 kHz. On RP2350 every alt uses wMaxPacketSize=788 (see "Multichannel USB Input").
+   - RP2350 only: alts 3/4/5 = 4/6/8 channels 16-bit and alt 6 = 4 channels 24-bit, all 48 kHz. wMaxPacketSize is 392/588/784 for alts 3/4/5 and 588 for alt 6 (see "Multichannel USB Input").
    - EP OUT 0x01 (isochronous async): Audio data
    - EP IN 0x82 (isochronous feedback): 10.14 fixed-point rate, bRefresh=2 (4 ms)
 
@@ -653,18 +653,18 @@ interface (existing interfaces 0/1/2 are unchanged):
 
 ### Full-speed isochronous bandwidth budget
 The host reserves FS isochronous bandwidth from each endpoint's declared
-`wMaxPacketSize`. The input OUT EP declares the 8-channel max
-(`AUDIO_EP_MAX_PKT` = 788 B on RP2350) for **every** input alt, so
-`input (788) + capture-IN + feedback (3)` must stay under the ~1150 B/frame FS
+`wMaxPacketSize`. Each input alt declares what its own format needs
+(`AUDIO_ISO_OUT_MPS`), at most 784 B for 8 channels, so
+`input (784) + capture-IN + feedback (3)` must stay under the ~1150 B/frame FS
 periodic ceiling. The capture EP is therefore sized at **52 frames (312 B)** —
 the servo's hard max is 50 frames/packet at 48 kHz — not 64 (384 B): at 384 the
 total was 1175 B and the host dropped output frames whenever the capture stream
-was active (periodic ~100-200 ms drop-outs); at 312 the total is 1103 B and fits
-for every input alt (stereo through 8-channel). **Do not** instead shrink the
-input OUT EP's per-alt `wMaxPacketSize` to save bandwidth: the device allocates
-and queues that endpoint at `AUDIO_EP_MAX_PKT` (`usbd_edpt_iso_alloc` /
-`usbd_edpt_xfer`), so a smaller descriptor value makes `iso_activate`'s maxpacket
-disagree with the queued length and desyncs iso reception (audible crunch). The
+was active (periodic ~100-200 ms drop-outs); at 312 the total is 1099 B and fits
+for every input alt (stereo through 8-channel). The input OUT EP is allocated once at
+`AUDIO_EP_MAX_PKT` (`usbd_edpt_iso_alloc`), but each transfer must queue exactly the
+open alt's `wMaxPacketSize` (`uac1.data_mps`). Queueing more makes `iso_activate`'s
+maxpacket disagree with the queued length: a packet that fills `wMaxPacketSize` then
+does not end the transfer, and iso reception desyncs (audible crunch). The
 capture EP is safe to shrink because it is the loopback driver's own endpoint —
 its `wMaxPacketSize`, `iso_alloc`, and `g_pkt` all derive from
 `LOOPBACK_EP_IN_SIZE`.

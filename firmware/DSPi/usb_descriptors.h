@@ -35,7 +35,8 @@
 // 0x0202 → 0x0203 for the 4ch/6ch input alts + the unified channel model
 // (per-input EQ/metering, wire V16 / slot V21).
 // 0x0203 → 0x0204 adds RP2350 alt 6 (4ch / 24-bit / 48 kHz).
-#define USB_BCD_DEVICE  0x0204
+// 0x0204 → 0x0205 sizes the iso OUT max-packet per alt.
+#define USB_BCD_DEVICE  0x0205
 
 // ----------------------------------------------------------------------------
 // ENDPOINT ADDRESSES
@@ -46,13 +47,23 @@
 #if PICO_RP2350
 // RP2350 also serves an 8-channel/48 kHz/16-bit alt (5): 48 frames × 8 ch ×
 // 2 B = 768 B, + 1 jitter frame (16 B) = 784, rounded up to a 4-byte-aligned
-// 788.  This single value sizes the iso OUT EP for all alts (the EP buffer is
-// allocated once at the max), the receive scratch buffer, and the USB ring
-// slot.  Comfortably under the 1023-byte full-speed isochronous ceiling.
+// 788.  This single value sizes the iso OUT EP buffer (allocated once at the
+// max), the receive scratch buffer, and the USB ring slot.  The descriptors
+// declare AUDIO_ISO_OUT_MPS instead.  Comfortably under the 1023-byte
+// full-speed isochronous ceiling.
 #define AUDIO_EP_MAX_PKT    788U
 #else
 #define AUDIO_EP_MAX_PKT    582U   // Sized for 24-bit stereo 96 kHz + 1 jitter sample
 #endif
+
+// wMaxPacketSize of one iso OUT alt: 1 ms of audio at the alt's highest rate,
+// plus the one extra frame the feedback clamp (FB_OUTER_CLAMP_Q16) can request.
+// Hosts reserve full-speed bus bandwidth from this value, not from the data
+// actually sent, so an oversized one keeps the stream from starting on a hub
+// shared with other full-speed devices.  The class driver must queue exactly
+// this length: on RP2040/RP2350 a packet that fills wMaxPacketSize does not end
+// a longer transfer, and the next packet would be appended to it.
+#define AUDIO_ISO_OUT_MPS(khz, nch, bits)  (((khz) + 1U) * (nch) * ((bits) / 8U))
 
 // Bulk IN endpoint on the vendor interface — device→host notifications
 // (master volume changes, future knob events, etc.).
