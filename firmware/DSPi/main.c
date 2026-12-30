@@ -1960,7 +1960,9 @@ static void complete_pipeline_reset(void) {
           (active_input_source == INPUT_SOURCE_I2S ||
            input_source_is_spdif(active_input_source) || SRC_IS_WL(active_input_source) ||
            active_input_source == INPUT_SOURCE_ADAT))) {
-        dac_hw_mute_release();
+        // A queued source switch resets again at once; boot into any input but USB comes this way.
+        if (input_source_change_pending) dac_hw_mute_yield();
+        else dac_hw_mute_release();
     }
 
     // Phase 5: re-phase a slave-role I2S input.  The synchronized start in
@@ -2335,7 +2337,7 @@ void core0_init() {
         DacHwMuteConfig hw = device_settings.dac_mute;
         // Judged against the IO just restored; a clash leaves the mute off and its pin stored.
         if (hw.enabled && dac_hw_mute_validate(&hw) != PIN_CONFIG_SUCCESS) hw.enabled = 0;
-        dac_hw_mute_init(&hw);
+        dac_hw_mute_boot(&hw);
     }
 
 #if PICO_RP2350

@@ -144,13 +144,13 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(DacHwMuteConfig) == 16,
                "DacHwMuteConfig must be 16 bytes for wire/flash stability");
 
-/* One-time initialization.  Called from core0_init() after
- * preset_boot_load() has loaded the settings.  Reserves GPIOs
- * (gpio_init + gpio_set_dir to OUT) and drives each configured pin
- * to its un-muted level per polarity.  Idempotent: subsequent calls
- * release any previously-claimed pins before claiming the new ones,
- * so this also serves as the re-init entry point used by
- * dac_hw_mute_set_config() on a live config change. */
+/* Boot claim, from core0_init() once the settings are loaded.  The pin comes
+ * up MUTED and stays so until the boot reset, or the stored input, has the
+ * outputs running.  If neither asks for the mute it lets go as a dropped gate. */
+void dac_hw_mute_boot(const DacHwMuteConfig *cfg);
+
+/* Re-applies a config on a live change; NULL frees the pin.  The pin comes up
+ * un-muted, unless a mute is held, which carries over. */
 void dac_hw_mute_init(const DacHwMuteConfig *cfg);
 
 /* Validate + apply + persist.  Called by the OUTPUT.DAC_MUTE_CONFIG SET
@@ -219,6 +219,10 @@ void dac_hw_mute_assert(void);
 /* The assert for a change that still waits: returns dac_hw_mute_hold_elapsed(). Call it every
  * main-loop pass until the reset runs, whose dac_hw_mute_assert() takes the mute over. */
 bool dac_hw_mute_gate(void);
+
+/* In place of dac_hw_mute_release() when another reset is already queued: the mute stays up for
+ * that change's dac_hw_mute_gate(), and lets go as a dropped gate if the change comes to nothing. */
+void dac_hw_mute_yield(void);
 
 /* Once per main-loop pass. True when a mute that dac_hw_mute_gate() opened is no longer asked for
  * since the last pass and no reset took it over: the caller must then release it. */

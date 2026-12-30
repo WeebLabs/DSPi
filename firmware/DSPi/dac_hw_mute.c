@@ -13,9 +13,9 @@
  *
  *   - "Un-muted level" is the polarity-inverse of "muted level":
  *     active_low=1 → un-muted = HIGH, muted = LOW; active_low=0 →
- *     un-muted = LOW, muted = HIGH.  Pins are driven to the un-muted
- *     level the moment they are claimed (gpio_init + set_dir), so
- *     there is no audible mute pulse during normal init.
+ *     un-muted = LOW, muted = HIGH.  Boot claims the pin muted
+ *     (dac_hw_mute_boot()); a live config change claims it un-muted
+ *     unless a reset already holds the mute.
  *
  *   - Pin release on config change drives the pin to high-Z input
  *     before re-init, not to a "safe" level — the GPIO is no longer
@@ -182,9 +182,9 @@ static void release_claimed_pin(void) {
  * momentarily floats during the dir change, which matters in cold-boot
  * scenarios where the DAC may have power before the RP2 finishes init.
  * `assert_muted` selects that pre-set level: false brings the pin up at
- * the idle (un-muted) level, as at boot; true brings it up MUTED so a
- * pin reassigned during an in-flight pipeline/flash mute never exposes an
- * un-muted window.  Records the claim for later release. */
+ * the idle (un-muted) level; true brings it up MUTED, as at boot and for a
+ * pin reassigned during an in-flight pipeline/flash mute, so neither exposes
+ * an un-muted window.  Records the claim for later release. */
 static void claim_pin(uint8_t pin, bool assert_muted) {
     gpio_init(pin);
     gpio_put(pin, assert_muted ? muted_level() : unmuted_level());
@@ -196,24 +196,7 @@ static void claim_pin(uint8_t pin, bool assert_muted) {
 /* Public API — initialization & configuration                        */
 /* ----------------------------------------------------------------- */
 
-void dac_hw_mute_init(const DacHwMuteConfig *cfg) {
-    /* Carry an in-flight pipeline/flash mute across a live config re-apply.
-     * set_config() is invoked from inside the flash-write brackets:
-     * prepare_flash_write_operation() (via prepare_pipeline_reset ->
-     * dac_hw_mute_assert) has ALREADY driven the pin muted and waited out
-     * the hold, and the settings save runs a flash blackout a few
-     * lines later.  A fresh boot init drops the pin to its un-muted level;
-     * doing that here would un-mute the DAC for that blackout, exposing the
-     * output-pool underrun as full-volume noise — the exact event this
-     * feature exists to hide, and the reported bug.  So when a lifecycle
-     * mute is currently held, preserve it: bring the (possibly new) pin up
-     * MUTED and keep s_lifecycle_asserted set, leaving the release to the
-     * completion path (complete_pipeline_reset / complete_flash_write_
-     * operation_full).  Same-source re-apply funnels through here for both the
-     * OUTPUT.DAC_MUTE_CONFIG SET handler and the bulk STORE.ALL_PARAMS
-     * apply, so both are covered. */
-    bool carry_assert = s_lifecycle_asserted && s_pin_claimed;
-
+static void apply_config(const DacHwMuteConfig *cfg, bool muted) {
     /* Tear the old pin down to high-Z only when the pin number actually
      * changes (or the feature is being disabled / has no pin).  A same-pin
      * re-apply — the common hold/release-timer edit — leaves the GPIO
@@ -238,25 +221,34 @@ void dac_hw_mute_init(const DacHwMuteConfig *cfg) {
     memcpy(&s_cfg, cfg, sizeof(s_cfg));
 
     /* Claim the pin only on a fresh/changed assignment (a same-pin re-apply
-     * keeps the existing claim).  Bring it up MUTED when carrying a mute so
-     * a changed pin never exposes an un-muted window; idle level otherwise,
-     * matching boot.  Validation is the caller's responsibility (set_config()
-     * does it before calling us; the boot path trusts persisted values). */
+     * keeps the existing claim).  Validation is the caller's responsibility
+     * (set_config() and the boot path both do it first). */
     if (s_cfg.pin != DAC_HW_MUTE_PIN_NONE && pin_changes) {
-        claim_pin(s_cfg.pin, carry_assert);
+        claim_pin(s_cfg.pin, muted);
     }
 
-    /* Adopt the carried lifecycle assertion under the new config.  The hold
-     * was already satisfied before this re-apply, so no deadline is re-armed;
-     * refresh_pin_assertion() drives the pin to the muted or idle level for
-     * the (possibly changed) polarity.  When not carrying a mute this is the
-     * original behavior: everything zeroed and the pin left un-muted. */
+    /* No hold is armed here: a carried mute already satisfied its own, and
+     * boot arms one itself.  refresh_pin_assertion() drives the level for the
+     * (possibly changed) polarity. */
     s_asserted = false;
-    s_lifecycle_asserted = carry_assert;
+    s_lifecycle_asserted = muted && s_pin_claimed;
     s_lifecycle_hold_us = 0;
     s_lifecycle_release_us = 0;
     s_test_release_us = 0;
     refresh_pin_assertion();
+}
+
+void dac_hw_mute_boot(const DacHwMuteConfig *cfg) {
+    apply_config(cfg, true);
+    if (!s_lifecycle_asserted) return;
+    s_lifecycle_hold_us = make_deadline_us((uint64_t)s_cfg.hold_ms * 1000ull);
+    dac_hw_mute_yield();
+}
+
+void dac_hw_mute_init(const DacHwMuteConfig *cfg) {
+    /* A held mute carries over: callers re-apply inside a reset bracket, and un-muting there
+     * plays the output underrun as noise (current_architecture.md "Mute-carry invariant"). */
+    apply_config(cfg, s_lifecycle_asserted && s_pin_claimed);
 }
 
 bool dac_hw_mute_scalars_valid(const DacHwMuteConfig *cfg) {
@@ -331,6 +323,12 @@ bool dac_hw_mute_gate(void) {
     if (!s_lifecycle_asserted) s_gate_owned = true;
     lifecycle_open();
     return dac_hw_mute_hold_elapsed();
+}
+
+void dac_hw_mute_yield(void) {
+    if (!s_lifecycle_asserted) return;
+    s_gate_owned = true;
+    s_gate_used = true;   /* the next request may only come one pass from now */
 }
 
 bool RADIO_LOOP_RAM(dac_hw_mute_gate_dropped)(void) {

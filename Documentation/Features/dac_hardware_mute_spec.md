@@ -1,6 +1,6 @@
 # DAC Hardware Mute Support — Implementation Spec
 
-*Last updated: 2026-12-27 (section 9: results for a discarded save hold). Previously 2026-12-24 (section 9: results for changes that are taken back). Previously 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2026-12-30 (sections 4, 7.2 and 9: boot claims the pin muted). Previously 2026-12-27 (section 9: results for a discarded save hold). Previously 2026-12-24 (section 9: results for changes that are taken back). Previously 2026-12-23 (the config saves itself). Previously 2026-11-16 (sections 5, 7, 9, 10 and 11: vendor commands on the paged protocol of firmware 1.1.7)*
 *Status: implemented*
 *Platforms: RP2040 + RP2350*
 
@@ -102,8 +102,12 @@ typedef struct __attribute__((packed)) {
                                        // I²C/register mute (explicitly excluded by feature scope).
 } DacHwMuteConfig;                     // 16 bytes
 
-// One-time init.  Called from core0_init() after preset_boot_load().
-// Reserves GPIOs and drives them un-muted per polarity.  Idempotent.
+// Boot claim.  Called from core0_init() after preset_boot_load().
+// Claims the pin MUTED; the boot reset or the stored input releases it.
+void dac_hw_mute_boot(const DacHwMuteConfig *cfg);
+
+// Re-applies a config on a live change; NULL frees the pin.  Claims it
+// un-muted unless a mute is held, which carries over.  Idempotent.
 void dac_hw_mute_init(const DacHwMuteConfig *cfg);
 
 // Validate + apply.  Called by the main loop for a queued
@@ -341,7 +345,7 @@ An `OUTPUT.DAC_MUTE_CONFIG` SET arriving during active audio: the SET handler is
 
 ### 7.2 Reboot / sound reset
 
-The stored config is applied at boot. `STORE.RESET_SOUND` leaves it alone.
+The stored config is applied at boot. The pin comes up muted and is released once the outputs run (USB input) or the stored input is ready (any other input). Before the firmware claims the pin it is only held by the chip's weak pull-down. Fit an external resistor to the muted level if the DAC must be muted from the moment power arrives. `STORE.RESET_SOUND` leaves the config alone.
 
 ### 7.3 Pin pre-empted by another feature
 
@@ -403,6 +407,7 @@ The audio-path zero-overhead is critical: the inner DSP loops never see this fea
 17. **Fast SPDIF re-lock honors the hold:** with SPDIF already present and stable, force a brief re-lock (e.g. momentary source toggle) so lock returns within a few ms. Confirm `drain_and_disable_outputs()` still waits for `dac_hw_mute_hold_elapsed()` — the assert→clock-stop gap stays ≥ `hold_ms` even though lock was near-instant.
 18. **Metadata-only write releases the mute (USB input):** with EMC enabled, hold_ms = 100, and USB as the active input streaming audio, issue a preset rename (`STORE.PRESET_NAME` SET). Confirm the mute pin asserts during the flash blackout and **deasserts within `release_ms` afterward**, so audio returns. Repeat for startup-policy, include_pins, master-volume-mode, master-volume save, and a DAC-mute config write. Before this fix the pin stayed asserted indefinitely (DAC silent until the next reset). With SPDIF input, confirm the pin instead releases after RX re-locks and prefills (lock-acquisition path owns it).
 19. **A change taken back during the hold releases the mute:** make a change that waits out `hold_ms`, then take it back or make it pointless before the hold ends. Confirm the pin releases and audio returns.
+20. **Boot stays muted:** power-cycle with an active-low pin on a scope, once with USB as the stored input and once with S/PDIF. Confirm the pin never goes high before the outputs run (USB) or the input locks (S/PDIF), then goes high once. Host tested in `tools/dac_mute_test`. Not yet run on hardware.
 
 **Results for item 19, RP2350, 2026-12-24** (`hold_ms` 400, `release_ms` 100, pin and S/PDIF output sampled with the wirecap rig). All release, and audio returns:
 
