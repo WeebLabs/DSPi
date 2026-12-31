@@ -6,7 +6,7 @@ It is my hope that the RP2040 and RP2350 will garner a reputation as the "swiss 
 
 Feel free to join the [official Discord server](https://discord.gg/RCyqxAQ5xS) for development updates, discussion or to request assistance!
 
-Need to record digital audio too? [Picorder](https://weeblabs.dev/store/picorder/) runs on the same boards and brings S/PDIF, ADAT, I2S or TDM into your computer over USB. There is a free demo.
+Need to record digital audio too? [Picorder](https://weeblabs.dev/store/picorder/) runs on the same boards and records up to eight channels into your computer over USB from S/PDIF, ADAT, I2S or TDM. There is a free demo.
 
 ---
 
