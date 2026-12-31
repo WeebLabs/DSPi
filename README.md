@@ -6,6 +6,8 @@ It is my hope that the RP2040 and RP2350 will garner a reputation as the "swiss 
 
 Feel free to join the [official Discord server](https://discord.gg/RCyqxAQ5xS) for development updates, discussion or to request assistance!
 
+Need to record digital audio too? [Picorder](https://weeblabs.dev/store/picorder/) runs on the same boards and brings S/PDIF, ADAT, I2S or TDM into your computer over USB. There is a free demo.
+
 ---
 
 ## Table of Contents
@@ -43,6 +45,7 @@ Feel free to join the [official Discord server](https://discord.gg/RCyqxAQ5xS) f
   - [USB Audio Loopback Capture (DSPI_LOOPBACK)](#usb-audio-loopback-capture-dspi_loopback)
 - [Building from Source](#building-from-source)
 - [Detailed Specifications](#detailed-specifications)
+- [More from Weeb Labs](#more-from-weeb-labs)
 - [License](#license)
 
 ---
@@ -723,6 +726,17 @@ In-depth specs for each subsystem are kept under [`Documentation/Features/`](Doc
 | S/PDIF DMA Starvation | [`spdif_starvation_spec.md`](Documentation/Features/spdif_starvation_spec.md) |
 | USB Error Diagnostics | [`usb_errors_spec.md`](Documentation/Features/usb_errors_spec.md) |
 | Firmware Update via USB | [`firmware_update.md`](Documentation/Features/firmware_update.md) |
+
+---
+
+## More from Weeb Labs
+
+DSPi is free and open source. These separate firmwares also run on Raspberry Pi Pico boards. You can find them all at [weeblabs.dev](https://weeblabs.dev/store/).
+
+| Firmware | What it does | Boards | Availability |
+| :--- | :--- | :--- | :--- |
+| [**Picorder**](https://weeblabs.dev/store/picorder/) | Records up to eight channels of S/PDIF, ADAT, I2S or TDM audio into your computer with no drivers | RP2040, RP2350 | Paid. The free demo has every feature and adds a short tone to the recording. |
+| [**MicroSRC**](https://weeblabs.dev/store/microsrc/) | Links two digital audio devices that each run on their own clock | RP2350 | Coming soon |
 
 ---
 
