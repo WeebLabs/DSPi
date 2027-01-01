@@ -64,6 +64,9 @@ echo "== wifi_join_test";   "$WORK/wifi_join_test" || status=1
 echo "== wifi_scan_test";   "$WORK/wifi_scan_test" || status=1
 echo "== net_ip_test (fuzz: one million frames)"; "$WORK/net_ip_test" 1000000 || status=1
 echo "== net_tcp_test (fuzz: 300000 segments)"; "$WORK/net_tcp_test" 300000 || status=1
+echo "== radio_watch_test (when a dead radio chip is restarted)"
+cc "${CFLAGS[@]}" -o "$WORK/radio_watch_test" "$HERE/radio_watch_test.c"
+"$WORK/radio_watch_test" || status=1
 echo "== net_dhcp_test";    "$WORK/net_dhcp_test" || status=1
 echo "== net_mdns_test (fuzz: 200000 packets)"; "$WORK/net_mdns_test" 200000 || status=1
 echo "== ctrl_wire_test (fuzz: 200000 datagrams)"; "$WORK/ctrl_wire_test" 200000 || status=1

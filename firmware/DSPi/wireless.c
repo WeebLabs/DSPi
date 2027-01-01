@@ -7,6 +7,7 @@
 #include "status_led.h"
 #include "audio_pipeline.h"
 #include "bt_audio.h"
+#include "radio/radio_watch.h"
 #include "radio/radio_id.h"
 #include "radio/radio_pio_bus.h"
 #include "radio/radio_port.h"
@@ -789,7 +790,19 @@ static RADIO_COLD bool pre_pass(uint32_t t0) {
     return false;
 }
 
+// A radio chip that no longer answers is restarted ("Radio watchdog" in current_architecture.md).
+static RADIO_COLD bool watch_pass(uint32_t t0) {
+    static RadioWatch w;
+    static const uint8_t k_st[] = { [RADIO_STATE_OFF] = RADIO_WATCH_OFF, [RADIO_STATE_BOOTING] = RADIO_WATCH_BOOTING,
+                                    [RADIO_STATE_UP] = RADIO_WATCH_UP, [RADIO_STATE_ERROR] = RADIO_WATCH_ERROR };
+    const RadioSvcStats *s = &s_radio.svc.stats;
+    if (!radio_watch(&w, t0, (RadioWatchState)k_st[s_radio.state], s->f2_rx, s_radio.bus.status_errors, s->ioctl_timeouts)) return false;
+    wireless_restart(false);
+    return true;
+}
+
 static RADIO_COLD void boot_pass(uint32_t t0) {
+    if (watch_pass(t0)) return;
     if (radio_boot_poll(&s_radio) != RADIO_STATE_UP) return;
     s_up_since_us = time_us_64();
     s_led_on = true;              // the boot's last gpioout lit it
@@ -861,6 +874,7 @@ static RADIO_COLD void coex_poll(uint32_t now) {
 static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, uint8_t what, const PassSnap *snap) {
     bool all = (what & TAIL_ALL) != 0, again = false;
     if (all) {
+        if (watch_pass(t0)) return;
         led_heartbeat(t0, s_radio.bus.transfers != xfers || time_us_32() - t0 >= LED_AFTER_US);
         coex_poll(t0);
         BTP(btp_mark(BTP_P_LED);)

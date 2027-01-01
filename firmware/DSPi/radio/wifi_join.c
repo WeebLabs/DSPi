@@ -193,10 +193,15 @@ static void retry_later(WifiJoin *w, uint8_t reason, uint32_t now) {
     w->step = 0;
     if (reason != WIFI_R_HANDSHAKE) {
         w->auth_fails = 0;
-    } else if (++w->auth_fails >= WIFI_AUTH_FAIL_LIMIT) {
+    } else if (w->auth_fails + 1u >= WIFI_AUTH_FAIL_LIMIT) {
+        w->auth_fails = WIFI_AUTH_FAIL_LIMIT;
         w->reason = WIFI_R_AUTH_FAILED;
+        w->configured = false;
+        w->t_us = now + WIFI_FAILED_RETRY_US;
         enter(w, WIFI_ST_FAILED, now);
         return;
+    } else {
+        w->auth_fails++;
     }
     uint32_t s = 1u << (w->retry_n < 5 ? w->retry_n : 5);
     if (s > WIFI_RETRY_MAX_S) s = WIFI_RETRY_MAX_S;
@@ -417,6 +422,8 @@ bool RADIO_HOT_RAM(wifi_join_due)(const WifiJoin *w, uint32_t now) {
         return true;
     case WIFI_ST_RETRY_WAIT:
         return after(now, w->t_us);
+    case WIFI_ST_FAILED:
+        return w->reason == WIFI_R_AUTH_FAILED && after(now, w->t_us);
     case WIFI_ST_JOINED:
         return (w->step & WJ_OUT) || w->outcome != WIFI_R_NONE || after(now, w->t_us);
     default:
@@ -432,6 +439,9 @@ void wifi_join_poll(WifiJoin *w, RadioSvc *s, uint32_t now) {
     case WIFI_ST_WAIT_RADIO:
         if (!w->hold && can_run(w)) begin_attempt(w, now);
         return;
+    case WIFI_ST_FAILED:
+        if (w->reason != WIFI_R_AUTH_FAILED) return;   // bad settings
+        // fall through
     case WIFI_ST_RETRY_WAIT:
         if (!w->hold && after(now, w->t_us)) begin_attempt(w, now);
         return;

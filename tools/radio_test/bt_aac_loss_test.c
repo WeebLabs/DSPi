@@ -329,6 +329,7 @@ int main(int argc, char **argv) {
         report(&c, &r);
         CHECK(r.elems_lost == 6 && g_lost_rep == 6 && g_a.lost == 6 && !g_unsure_rep && r.under == 0 && r.offset == c0.offset,
               "%s: first, middle, last and a pair: 6 elements counted and silent, no underrun, media time held", c.name);
+        free(r.out);
     }
 
     // A stall past the depth underruns once each time; the backlog must bring the queue back within a second.

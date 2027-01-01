@@ -224,10 +224,20 @@ static void test_wrong_passphrase(void) {
               RB.wifi.state, RB.wifi.reason);
     }
     CHECK(RB.wifi.reason == WIFI_R_AUTH_FAILED && RB.wifi.auth_fails == 3, "wrong passphrase: AUTH_FAILED after 3");
-    int n0 = F.nlog;
-    run_us(60e6);
-    CHECK(fake_find_ioctl(&F, C_SSID, NULL) < n0 || RB.wifi.attempts == 3, "wrong passphrase: retries stop");
-    CHECK(RB.wifi.attempts == 3 && RB.wifi.state == WIFI_ST_FAILED, "wrong passphrase: still FAILED after 60 s");
+    run_us(58e6);
+    CHECK(RB.wifi.attempts == 3 && RB.wifi.state == WIFI_ST_FAILED, "wrong passphrase: still FAILED after 58 s");
+    // Then one attempt a minute, for the case that the air lost the handshakes and not the passphrase.
+    for (int n = 4; n < 7; n++) {
+        CHECK(until_ssid(F.nlog, 62e6) >= 0 && RB.wifi.attempts == n, "wrong passphrase: attempt %d a minute later", n);
+        fake_queue_event_ex(&F, E_SET_SSID, 0, 0, 0);
+        fake_queue_event_ex(&F, E_PSK_SUP, 8, 15, 0);
+        CHECK(until_state(WIFI_ST_FAILED, 1e6) && RB.wifi.reason == WIFI_R_AUTH_FAILED && RB.wifi.auth_fails == 3,
+              "wrong passphrase: attempt %d FAILED at once (state %u)", n, RB.wifi.state);
+    }
+    CHECK(until_ssid(F.nlog, 62e6) >= 0, "handshakes lost to the air: attempt 7");
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6) && !RB.wifi.auth_fails && RB.wifi.reason == WIFI_R_NONE,
+          "handshakes lost to the air: joined in the end (state %u)", RB.wifi.state);
     CHECK(RB.bt.state == BT_STATE_READY && F.violations == 0, "wrong passphrase: Bluetooth READY, no violations");
     // A reason-2 deauthentication during the handshake counts the same way.
     wj_setup();

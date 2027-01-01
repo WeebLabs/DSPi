@@ -15,7 +15,8 @@
 #define WIFI_PASS_MIN        8u
 #define WIFI_PASS_MAX        63u
 #define WIFI_PMK_LEN         32u
-#define WIFI_AUTH_FAIL_LIMIT 3u          // consecutive handshake or auth failures before giving up
+#define WIFI_AUTH_FAIL_LIMIT 3u          // consecutive handshake or auth failures that count as a wrong passphrase
+#define WIFI_FAILED_RETRY_US 60000000u   // ...then one attempt this often: a crowded channel loses handshakes too
 #define WIFI_ATTEMPT_US      15000000u   // no outcome this long ends the attempt
 #define WIFI_RETRY_MAX_S     30u
 #define WIFI_LINK_POLL_US    2500000u    // JOINED: one RSSI or BSSID query this often
@@ -41,12 +42,12 @@ typedef struct {
     X(WIFI_ST_JOINING)      \
     X(WIFI_ST_JOINED)       \
     X(WIFI_ST_RETRY_WAIT)   /* back-off before the next attempt */ \
-    X(WIFI_ST_FAILED)       /* stopped retrying: passphrase likely wrong, or bad settings */
+    X(WIFI_ST_FAILED)       /* passphrase likely wrong: one attempt a minute; or bad settings: none */
 
 #define WIFI_REASON_LIST(X) \
     X(WIFI_R_NONE)          \
     X(WIFI_R_NOT_FOUND)     /* SET_SSID status 3: no network of that name heard */ \
-    X(WIFI_R_AUTH_FAILED)   /* WIFI_AUTH_FAIL_LIMIT failures in a row; retries stopped */ \
+    X(WIFI_R_AUTH_FAILED)   /* WIFI_AUTH_FAIL_LIMIT failures in a row */ \
     X(WIFI_R_HANDSHAKE)     /* one handshake timeout, auth failure or reason-2 deauth */ \
     X(WIFI_R_JOIN_FAILED)   /* SET_SSID with another nonzero status */ \
     X(WIFI_R_TIMEOUT)       /* no outcome within WIFI_ATTEMPT_US */ \
