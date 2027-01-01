@@ -10,6 +10,14 @@
 #include <stdbool.h>
 #include "flash_layout.h"
 
+// DSPI_PLATFORM_LIVE_FLASH: for a platform other than the RP2040 and RP2350 whose storage takes a write
+// without stopping the CPU. Begin and end do nothing there, and a save neither mutes nor restarts.
+// Checked by CPU, because a port may define PICO_RP2350: these boards are Cortex-M or RISC-V.
+#if defined(DSPI_PLATFORM_LIVE_FLASH) && \
+    ((defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M') || defined(__riscv))
+#error "DSPI_PLATFORM_LIVE_FLASH must never be defined for an RP2040 or RP2350 build"
+#endif
+
 const void *flash_read_ptr(uint32_t offset);
 
 // Bracket for the two calls below: Core 1 parked, interrupts masked but for the output stall

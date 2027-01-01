@@ -2214,6 +2214,15 @@ static void complete_flash_write_operation_full(void) {
     complete_pipeline_reset();
 }
 
+// The bracket around a save. With live flash (flash_write.h) the audio plays on through it.
+#ifndef DSPI_PLATFORM_LIVE_FLASH
+#define prepare_save   prepare_flash_write_operation
+#define complete_save  complete_flash_write_operation_full
+#else
+static void prepare_save(void) {}
+static void complete_save(void) {}
+#endif
+
 void core0_init() {
 #if DSPI_RADIO
     // GPIO 23 and 25 are WL_REG_ON and radio CS on a W board; the LED is radio GPIO 0.
@@ -2871,11 +2880,11 @@ static void save_service(void) {
     if (!save_policy_poll() || !transient_region_flash_acquire()) return;
     bool write = save_policy_prepare();
     if (write) {
-        prepare_flash_write_operation();
+        prepare_save();
         (void)save_policy_write(0);
     }
     transient_region_flash_release();
-    if (write) complete_flash_write_operation_full();
+    if (write) complete_save();
 }
 
 // Brackets a change to the whole live state (preset load, sound reset, bulk restore, discarded
@@ -3000,10 +3009,10 @@ static void preset_service(void) {
     if (rq.op == PRESET_OP_SAVE) {
         if (!transient_region_flash_acquire()) return;   // busy: it waits with the audio playing
         preset_request_take(&rq);
-        prepare_flash_write_operation();
+        prepare_save();
         uint8_t status = preset_save(rq.slot);
         transient_region_flash_release();
-        complete_flash_write_operation_full();
+        complete_save();
         if (status != PRESET_OK) save_policy_failed(status);
         return;
     }
