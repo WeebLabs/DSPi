@@ -190,6 +190,10 @@ static inline void ctrl_wire_poll(CtrlWire *w, const CtrlWireOps *ops, void *ctx
 void ctrl_wire_drop_peer(CtrlWire *w, const CtrlWireOps *ops, uint8_t why);
 // The same for one transport only: its holder and its owed control-taken notice.
 void ctrl_wire_drop_xport(CtrlWire *w, const CtrlWireOps *ops, bool ble, uint8_t why);
+// The same for one address: a connection that ended (a WebSocket of web_srv.h).
+void ctrl_wire_drop_addr(CtrlWire *w, const CtrlWireOps *ops, const CtrlAddr *a, uint8_t why);
+// The DISCOVER reply payload, for another way to ask (web_srv.h).
+void ctrl_wire_discover(const CtrlWire *w, const CtrlWireOps *ops, void *ctx, uint8_t out[CTRL_WIRE_DISCOVER_LEN]);
 // RADIO.TELEMETRY SET from the holder (p: CTRL_WIRE_TELEM_SUB_LEN bytes) and GET. Return VC result codes.
 uint8_t ctrl_wire_telem_set(CtrlWire *w, uint32_t now, const uint8_t *p, uint16_t n);
 uint16_t ctrl_wire_telem_cmd(uint8_t section);   // its GET id, 0 for an unknown section

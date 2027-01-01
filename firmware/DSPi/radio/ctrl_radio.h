@@ -12,10 +12,21 @@
 #include "vendor/vc_ctrl.h"
 
 void ctrl_radio_init(RadioBoot *rb);
+#if defined(DSPI_RADIO_WEB)
+#include "web_srv.h"
+// The web console: its WebSockets are clients like UDP's, on while UDP control is on ("Web console server").
+WebSrv *ctrl_radio_web(void);
+void ctrl_radio_web_init(RadioBoot *rb);   // after the TCP hook it stands in front of
+// Answers one waiting WebSocket request; true when it did, which ends the pass.
+bool ctrl_radio_web_step(RadioBoot *rb, uint32_t now);
+#endif
+// The holder's address for the readouts; a WebSocket's real one.
+void ctrl_radio_peer(uint32_t *ip, uint16_t *port);
 // The control port's datagram hook, which ctrl_radio_init() installs (hooks in front of it call it).
 bool ctrl_radio_udp(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u);
 // From the stored record (NULL: defaults, control off). Called at boot and after every write.
-void ctrl_radio_config(const RadioStoreRec *r);
+// own: the DSPi's own network is on, whose only use is control: on whatever the setting says.
+void ctrl_radio_config(const RadioStoreRec *r, bool own);
 // The holder, any owed control-taken notice, telemetry and the saved SET are dropped. why: CW_TE_TOKEN or CW_TE_RESTART.
 void ctrl_radio_drop_holder(uint8_t why);
 // RADIO.TELEMETRY. The SET runs only for the holder, UDP or BLE (vc_page_radio.c checks the source).

@@ -39,6 +39,9 @@
 #include "vban_probe.h"
 #endif
 
+#if defined(DSPI_RADIO_AP)
+#include "pico/rand.h"
+#endif
 #include "hardware/adc.h"
 #include "hardware/resets.h"
 #include "hardware/structs/io_bank0.h"
@@ -60,11 +63,12 @@
 #define TCP_TICK_LATE_US    10000u    // past this a busy pass serves TCP timers too
 #define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
 #define LED_DEFER_MAX_US    100000u   // ...but never for longer than this
+#define WEB_PACE_US         10000u    // web files while a phone plays to us: two segments this often, a page in about 3 s; requests: one
 #define COEX_RETRY_US       1000000u  // a failed btc_mode write is tried again this much later
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
 enum { OP_COMMIT = 0x01, OP_FORGET = 0x02, OP_FORGET_ALL = 0x04, OP_ENABLE = 0x10,
-       OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
+       OP_AP = 0x20, OP_CTRL = 0x40, OP_AIRPLAY = 0x80, OP_BT = 0x100, OP_BOND = 0x200, OP_FORGET_BT = 0x400 };
 #ifdef DSPI_BT_AAC
 #define OP_BT_AAC 0x800u
 #else
@@ -101,6 +105,11 @@ static uint32_t  s_tcp_tick;
 #else
 #define TCP_OPEN()   false   // no TCP user built: never open, due or owed
 #define TCP_TICK(t)  ((void)0)
+#endif
+#if defined(DSPI_RADIO_WEB)
+static bool      s_web_open;          // a web console connection may exist: its timers and output are asked for
+#else
+#define s_web_open false
 #endif
 static bool      s_rx_follow;         // a frame other than running media was handed up last pass: run the full path
 uint32_t         wireless_due_us;
@@ -152,9 +161,10 @@ static CcProbe   s_cc;                // DIAG.RADIO_COUNTRY readout
 #endif
 
 #define STAGE_REC ((RadioStoreRec *)(void *)transient_region.bytes)
+#define STAGE_AP  ((RadioApRec *)(void *)(transient_region.bytes + RADIO_AP_OFF))
 #define SCAN_SSID (transient_region.bytes + TRANSIENT_RADIO_SCAN_SSID)
 #define SCAN_TAB  ((WifiScanEntry *)(void *)(transient_region.bytes + TRANSIENT_RADIO_SCAN_TAB))
-_Static_assert(sizeof(RadioStoreRec) <= TRANSIENT_RADIO_STAGE_BYTES, "the record fits the radio stage");
+_Static_assert(sizeof(RadioStoreRec) + sizeof(RadioApRec) <= TRANSIENT_RADIO_STAGE_BYTES, "the records fit the radio stage");
 _Static_assert(TRANSIENT_RADIO_SCAN_TAB - TRANSIENT_RADIO_SCAN_SSID >= 33u &&
                TRANSIENT_RADIO_SCAN_MAX * sizeof(WifiScanEntry) == TRANSIENT_RADIO_BYTES - TRANSIENT_RADIO_SCAN_TAB,
                "scan request and table fit the radio extent");
@@ -359,6 +369,74 @@ const RadioStoreRec *wireless_store(void) {
     return radio_store_view(radio_sector_xip(), sizeof(RadioStoreRec));
 }
 
+static void stage_load(void) {
+    radio_store_load(STAGE_REC, radio_sector_xip(), sizeof(RadioStoreRec));
+    radio_ap_load(STAGE_AP, radio_sector_xip());
+}
+
+#if defined(DSPI_RADIO_AP)
+// ---- The DSPi's own network (current_architecture.md) ----
+enum { AP_NAME = 0x01, AP_KEY = 0x02, AP_NEW_KEY = 0x04, AP_AUTO_ON = 0x08, AP_AUTO_OFF = 0x10, AP_THEN_ON = 0x20 };
+static RadioApRec s_ap_set;           // name and password on their way to flash
+static uint8_t    s_ap_ops;           // AP_*
+static uint8_t    s_ap_name[16];      // the name it has by itself: "DSPi-1a2b", as in dspi-1a2b.local
+static bool       s_ap_was;           // control follows the session, so it is there when the network is
+
+static const RadioApRec *ap_stored(void) {
+    static RadioApRec none;           // stays zero
+    const RadioApRec *r = (const RadioApRec *)((const uint8_t *)radio_sector_xip() + RADIO_AP_OFF);
+    RadioApRec c;
+    radio_ap_load(&c, radio_sector_xip());
+    return c.key_len || c.name_len || c.flags ? r : &none;
+}
+
+static uint8_t ap_name(const RadioApRec *r, const uint8_t **p) {
+    *p = r->name_len ? r->name : s_ap_name;
+    return r->name_len ? r->name_len : (uint8_t)strlen((const char *)s_ap_name);
+}
+
+static void ap_config(bool changed) {
+    const RadioApRec *r = ap_stored();
+    if (s_radio.state == RADIO_STATE_UP)   // the radio's address is known from then on
+        snprintf((char *)s_ap_name, sizeof s_ap_name, "DSPi-%02x%02x", s_radio.mac[4], s_radio.mac[5]);
+    WifiApCfg c = { 0, r->key_len, NULL, r->key };
+    c.name_len = ap_name(r, &c.name);
+    wifi_ap_config(&s_radio.ap, r->key_len && c.name_len ? &c : NULL, (r->flags & RADIO_AP_AUTO) != 0, changed);
+}
+
+static void ap_apply(RadioApRec *n) {   // into the staged record
+    if (s_ap_ops & AP_NAME) {
+        n->name_len = s_ap_set.name_len;
+        memcpy(n->name, s_ap_set.name, sizeof n->name);
+    }
+    if (s_ap_ops & AP_KEY) {
+        n->key_len = s_ap_set.key_len;
+        memcpy(n->key, s_ap_set.key, sizeof n->key);
+        n->flags |= RADIO_AP_OWN_KEY;
+    }
+    if (s_ap_ops & AP_AUTO_ON) n->flags |= RADIO_AP_AUTO;
+    if (s_ap_ops & AP_AUTO_OFF) n->flags &= (uint8_t)~RADIO_AP_AUTO;
+    if ((s_ap_ops & AP_NEW_KEY) || !n->key_len) {
+        rng_128_t x;
+        get_rand_128(&x);
+        radio_ap_random_key(n, (const uint8_t *)&x);
+        memset(&x, 0, sizeof x);
+    }
+}
+
+static void ap_follow(void) {
+    if (!s_ap_name[0] && s_radio.state == RADIO_STATE_UP) ap_config(false);
+    bool on = s_radio.ap.session;
+    if (on == s_ap_was) return;
+    s_ap_was = on;
+    ctrl_radio_config(wireless_store(), on);
+    mdns_config();
+}
+#define AP_SESSION() s_radio.ap.session
+#else
+#define AP_SESSION() false
+#endif
+
 // The join reads the stored network straight from flash; nothing stored means nothing to join.
 static void join_apply(const RadioStoreRec *r, uint32_t now) {
     const WifiCreds *c = r && r->wifi.ssid_len ? &r->wifi : NULL;
@@ -485,7 +563,10 @@ void wireless_init(void) {
     const RadioStoreRec *r = wireless_store();
     join_apply(r, time_us_32());
     ctrl_radio_init(&s_radio);
-    ctrl_radio_config(r);
+    ctrl_radio_config(r, false);
+#if defined(DSPI_RADIO_AP)
+    ap_config(false);
+#endif
 #ifdef DSPI_VBAN_PROBE
     vban_probe_init(&s_radio.net);
 #endif
@@ -493,6 +574,9 @@ void wireless_init(void) {
     mdns_config();
 #if defined(DSPI_RADIO_TCP)
     net_tcp_init(&s_tcp, &s_radio.net);
+#endif
+#if defined(DSPI_RADIO_WEB)
+    ctrl_radio_web_init(&s_radio);
 #endif
 #ifdef DSPI_RADIO_BENCH
     tcp_echo_listen();
@@ -546,6 +630,9 @@ void wireless_restart(bool verify) {
     net_mdns_radio_reset(&s_mdns);
 #if defined(DSPI_RADIO_TCP)
     net_tcp_drop(&s_tcp);
+#endif
+#if defined(DSPI_RADIO_WEB)
+    web_srv_drop(ctrl_radio_web());
 #endif
     ctrl_radio_drop_holder(CW_TE_RESTART);
     radio_boot_restart(&s_radio, verify);
@@ -646,6 +733,26 @@ static void tcp_timers(uint32_t t0, bool busy) {
 static inline uint32_t tcp_next(uint32_t now) { return now; }   // only behind TCP_OPEN()
 static inline bool tcp_due(uint32_t now) { (void)now; return false; }
 #define tcp_timers(t0, busy) ((void)0)
+#endif
+
+#if defined(DSPI_RADIO_WEB)
+// When the web console's connections next need a pass ("Web console server"); link or address loss ends them at once.
+static RADIO_COLD uint32_t web_next(uint32_t now) {
+    if (!s_radio.net.ip || !s_radio.net.link) return now;
+    return web_srv_next_us(ctrl_radio_web(), now);
+}
+static RADIO_COLD bool web_due(uint32_t now) { return web_next(now) == now; }
+// One control request or one segment. True when it did either, which ends the pass.
+static RADIO_COLD bool web_pass(uint32_t t0) {
+    // Music first: at full speed a page load takes all the air Bluetooth needs.
+    web_srv_pace(ctrl_radio_web(), bt_audio_streaming() ? WEB_PACE_US : 0u);
+    bool did = ctrl_radio_web_step(&s_radio, t0) || web_srv_poll(ctrl_radio_web(), &s_radio.svc, t0);
+    s_web_open = web_srv_open(ctrl_radio_web());
+    return did;
+}
+#else
+static inline uint32_t web_next(uint32_t now) { return now; }   // only behind s_web_open
+static inline bool web_due(uint32_t now) { (void)now; return false; }
 #endif
 
 #ifdef DSPI_RADIO_BENCH
@@ -783,8 +890,11 @@ static RADIO_COLD bool pre_pass(uint32_t t0) {
         // their worst cases (current_architecture.md "TCP (AirPlay stage 1)").
         uint16_t segs = s_tcp.st.segs_out;
         net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, t0);
-        return s_tcp.st.segs_out != segs;
+        if (s_tcp.st.segs_out != segs) return true;
     }
+#endif
+#if defined(DSPI_RADIO_WEB)
+    if (s_radio.state == RADIO_STATE_UP && s_web_open && web_due(t0)) return web_pass(t0);
 #endif
     return false;
 }
@@ -813,6 +923,10 @@ static inline void next_due(void) {
     uint32_t now = time_us_32(), d = radio_boot_poll_due(&s_radio, now, IDLE_HK_US);
     if (TCP_OPEN()) {
         uint32_t t = tcp_next(now);
+        if ((int32_t)(t - d) < 0) d = t;
+    }
+    if (s_web_open) {
+        uint32_t t = web_next(now);
         if ((int32_t)(t - d) < 0) d = t;
     }
     // An AirPlay timer already due is the job's, which pulls the poll in when it finishes.
@@ -874,6 +988,12 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, uint8_t what, cons
 #endif
         BTP(btp_mark(BTP_P_BENCH);)
         name_follow();
+#if defined(DSPI_RADIO_AP)
+        ap_follow();
+#endif
+#if defined(DSPI_RADIO_WEB)
+        s_web_open = web_srv_open(ctrl_radio_web());   // a frame just taken brings a full pass
+#endif
     }
     if (all || (what & TAIL_CTRL)) {
         again = ctrl_radio_poll(&s_radio);
@@ -966,7 +1086,7 @@ static void RADIO_HOT_RAM(poll_body)(void) {
     BTP(btp_mark(BTP_P_BENCH);)
     bool up = s_radio.state == RADIO_STATE_UP;
     // TCP due: owed output goes out in pre_pass(), timers and link loss in the tail.
-    bool hk = !up || pre_due(t0) || (TCP_OPEN() && tcp_due(t0));
+    bool hk = !up || pre_due(t0) || (TCP_OPEN() && tcp_due(t0)) || (s_web_open && web_due(t0));
     if (hk && pre_pass(t0)) {
         BTP(btp_mark(BTP_P_PRE);)
         pass_end(t0, time_us_32() - t0, PASS_SNAP);
@@ -1020,7 +1140,7 @@ static VcResult stage_open(void) {
     if (!(s_stage & STAGE_OPEN)) {
         // Queued writes go first, so they never land on top of half-entered settings.
         if (s_ops || (!s_scan_hold && !transient_region_radio_acquire())) return VC_ERR_BUSY;
-        radio_store_load(STAGE_REC, radio_sector_xip(), sizeof(RadioStoreRec));
+        stage_load();
         s_stage = STAGE_OPEN;
     }
     s_stage_until = time_us_32() + STAGE_TIMEOUT_US;
@@ -1074,7 +1194,7 @@ uint8_t wireless_wifi_forget(uint8_t scope) {
     }
     // Forgetting everything supersedes the settings queued before it.
     if (scope == 1 && s_inited)
-        s_ops &= (uint16_t)~(OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
+        s_ops &= (uint16_t)~(OP_AP | OP_ENABLE | OP_CTRL | OP_AIRPLAY | OP_BT | OP_BOND | OP_FORGET_BT | OP_BT_AAC |
                              OP_AP_AUTO | OP_VBAN | OP_VB_NAME | OP_BT_APTX);
     return queue_op(scope == 1 ? OP_FORGET_ALL : OP_FORGET);
 }
@@ -1106,7 +1226,7 @@ bool wireless_store_take(void) {
     }
     if (s_stage) return false;   // the open stage holds the region; its commit or timeout frees it
     if (!transient_region_flash_acquire()) return false;
-    radio_store_load(STAGE_REC, radio_sector_xip(), sizeof(RadioStoreRec));
+    stage_load();
     return true;
 }
 
@@ -1126,7 +1246,10 @@ static RADIO_COLD void ble_addr_make(uint8_t a[6]) {
 void wireless_store_write(void) {
     RadioStoreRec *n = STAGE_REC;
     uint16_t ops = s_ops;
-    if (ops & OP_FORGET_ALL) radio_store_forget(n, true);
+    if (ops & OP_FORGET_ALL) {
+        radio_store_forget(n, true);
+        memset(STAGE_AP, 0, sizeof *STAGE_AP);
+    }
     if (ops & OP_FORGET) radio_store_forget(n, false);
     if (ops & OP_ENABLE) n->wifi_enable = s_op_enable;
     if (ops & OP_CTRL) {
@@ -1158,10 +1281,17 @@ void wireless_store_write(void) {
     static const uint8_t zero6[6];
     if ((n->ctrl_enable & RADIO_CTRL_BLE) && !memcmp(n->ble_addr, zero6, 6)) ble_addr_make(n->ble_addr);   // kept from then on
     radio_store_seal(n);
+#if defined(DSPI_RADIO_AP)
+    if (ops & OP_AP) ap_apply(STAGE_AP);
+    const RadioApRec *ap_old = ap_stored();
+    bool ap_changed = memcmp(ap_old->name, STAGE_AP->name, sizeof ap_old->name) != 0 ||
+                      memcmp(ap_old->key, STAGE_AP->key, sizeof ap_old->key) != 0;
+#endif
+    radio_ap_seal(STAGE_AP);
     const RadioStoreRec *o = wireless_store();
     bool join_changed = !o || memcmp(&o->wifi, &n->wifi, sizeof n->wifi) != 0 || o->wifi_enable != n->wifi_enable;
     bool token_changed = !o || memcmp(o->token, n->token, sizeof n->token) != 0;
-    int err = radio_sector_program(sizeof *n);
+    int err = radio_sector_program(sizeof *n + sizeof *STAGE_AP);
     memset(transient_region.bytes, 0, TRANSIENT_RADIO_STAGE_BYTES);
     s_stage = 0;
     s_ops = 0;
@@ -1169,7 +1299,13 @@ void wireless_store_write(void) {
     uint32_t now = time_us_32();
     const RadioStoreRec *r = wireless_store();
     if (err) printf("radio: settings write failed\n");
-    ctrl_radio_config(r);
+#if defined(DSPI_RADIO_AP)
+    ap_config(ap_changed);
+    if ((ops & OP_AP) && (s_ap_ops & AP_THEN_ON) && !err) wifi_ap_ask(&s_radio.ap, true, s_radio.net.sec);
+    memset(&s_ap_set, 0, sizeof s_ap_set);
+    if (ops & (OP_AP | OP_FORGET_ALL)) s_ap_ops = 0;
+#endif
+    ctrl_radio_config(r, AP_SESSION());
     if (token_changed) ctrl_radio_drop_holder(CW_TE_TOKEN);
     mdns_config();
 #if defined(DSPI_RADIO_AIRPLAY)
@@ -1279,6 +1415,55 @@ uint8_t wireless_vban_name_set(const uint8_t *p, uint8_t n) {
 }
 
 const uint8_t *wireless_vban_name_pending(void) { return (s_ops & OP_VB_NAME) ? s_op_vb_name : NULL; }
+#endif
+
+#if defined(DSPI_RADIO_AP)
+// what: 0 the name, 1 the password; one 0 byte is the DSPi's own name, or a new random password.
+uint8_t wireless_ap_set(uint8_t what, const uint8_t *p, uint8_t n) {
+    if (what == 0) {
+        if (!radio_ap_name(&s_ap_set, p, n)) return VC_ERR_VALUE;
+        s_ap_ops |= AP_NAME;
+    } else if (n == 1 && !p[0]) {
+        s_ap_ops = (uint8_t)((s_ap_ops & ~AP_KEY) | AP_NEW_KEY);
+    } else {
+        if (!radio_ap_key(&s_ap_set, p, n)) return VC_ERR_VALUE;
+        s_ap_ops = (uint8_t)((s_ap_ops & ~AP_NEW_KEY) | AP_KEY);
+    }
+    return queue_op(OP_AP);
+}
+
+// op: 0 off, 1 on, 2 no automatic start, 3 automatic start. The first use makes the password, which needs a write.
+uint8_t wireless_ap_mode(uint8_t op) {
+    if (op > 3) return VC_ERR_VALUE;
+    if (!s_inited) return VC_ERR_UNSUPPORTED;
+    if (op == 0) {
+        s_ap_ops &= (uint8_t)~AP_THEN_ON;
+        wifi_ap_ask(&s_radio.ap, false, s_radio.net.sec);
+        return VC_OK;
+    }
+    if (op == 1) {
+        if (!(s_ops & (OP_AP | OP_FORGET_ALL)) && wifi_ap_ask(&s_radio.ap, true, s_radio.net.sec)) return VC_OK;
+        s_ap_ops |= AP_THEN_ON;
+    } else {
+        s_ap_ops = (uint8_t)((s_ap_ops & ~(AP_AUTO_ON | AP_AUTO_OFF)) | (op == 3 ? AP_AUTO_ON : AP_AUTO_OFF));
+    }
+    return queue_op(OP_AP);
+}
+
+// GET bytes: pages/radio.def AP_CONFIG. air: asked over Wi-Fi or Bluetooth.
+void wireless_ap_config_get(uint8_t *o, bool air) {
+    const RadioApRec *r = ap_stored();
+    const uint8_t *name;
+    uint8_t n = ap_name(r, &name);
+    bool hide = air && (r->flags & RADIO_AP_OWN_KEY);
+    o[0] = (uint8_t)((r->key_len ? 1u : 0u) | ((r->flags & RADIO_AP_AUTO) ? 2u : 0u) |
+                     ((r->flags & RADIO_AP_OWN_KEY) ? 4u : 0u) | (hide ? 8u : 0u) | ((s_ops & OP_AP) ? 16u : 0u) |
+                     (r->name_len ? 32u : 0u));
+    o[1] = n;
+    o[2] = hide ? 0u : r->key_len;
+    memcpy(o + 4, name, n);
+    if (!hide) memcpy(o + 36, r->key, r->key_len);
+}
 #endif
 
 void wireless_big_return(const uint8_t *buf) {

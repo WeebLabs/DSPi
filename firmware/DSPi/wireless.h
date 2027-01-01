@@ -125,6 +125,12 @@ const uint8_t *wireless_vban_name_pending(void);   // the queued name (16 bytes)
 const WifiScanEntry *wireless_scan_table(void);   // NULL unless scan results are held
 
 // main.c LP_FLASH_SETS: take (as FLASH owner), prepare, write (releases), complete.
+#if defined(DSPI_RADIO_AP)
+// The DSPi's own network: RADIO.AP_CONFIG and AP_MODE.
+uint8_t wireless_ap_set(uint8_t what, const uint8_t *p, uint8_t n);
+uint8_t wireless_ap_mode(uint8_t op);
+void wireless_ap_config_get(uint8_t *o, bool air);
+#endif
 bool wireless_store_write_pending(void);
 bool wireless_store_take(void);
 void wireless_store_write(void);

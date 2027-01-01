@@ -321,7 +321,7 @@ def check_air_pin_sets(dev, present):
 
 
 def cmd_wired(a):
-    """Every SET the registry marks WIRED_ONLY, USB_ONLY or SET_USB_ONLY must be BLOCKED over UDP. Each
+    """Every SET the registry marks WIRED_ONLY, USB_ONLY or SET_USB_ONLY, and not SET_UDP, must be BLOCKED over UDP. Each
     is sent with a payload one byte longer than allowed, so a missing block could only fail the length.
     Then the output pin SETs, allowed over the air, must get past the gate (check_air_pin_sets)."""
     reg = json.loads((Path(__file__).resolve().parents[2] / "Documentation/protocol/dspi_commands.json").read_text())
@@ -330,7 +330,7 @@ def cmd_wired(a):
     res = {}
     for pg in reg["pages"]:
         for c in pg["commands"]:
-            if not c["set"] or not set(c["flags"]) & {"WIRED_ONLY", "USB_ONLY", "SET_USB_ONLY"}:
+            if not c["set"] or "SET_UDP" in c["flags"] or not set(c["flags"]) & {"WIRED_ONLY", "USB_ONLY", "SET_USB_ONLY"}:
                 continue
             if c["cmd"] not in present.get(pg["page"], (set(), set()))[1]:
                 continue

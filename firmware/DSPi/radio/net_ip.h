@@ -49,6 +49,7 @@ typedef void (*NetEthFn)(void *ctx, struct NetIf *n, struct RadioSvc *s, uint8_t
 typedef struct NetIf {
     const uint8_t *mac;      // the radio's MAC, valid once it is UP
     uint32_t ip;             // 0 until a lease is probed and bound
+    uint32_t host_ip;        // our own network's address: taken at link up instead of a lease; 0 otherwise
     uint16_t ip_id;
     bool     link;           // Wi-Fi JOINED as of the last net_poll()
     bool     mc_on;          // multicast frames go to on_mcast; set by discovery (net_mdns.c)

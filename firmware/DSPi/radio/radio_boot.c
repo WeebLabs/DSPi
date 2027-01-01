@@ -693,6 +693,9 @@ static void on_event(void *ctx, const RadioEvent *ev) {
     vban_probe_event(ev);
 #endif
     wifi_join_event(&rb->wifi, ev);
+#ifdef DSPI_RADIO_AP
+    if (wifi_ap_event(&rb->ap, ev)) dhcps_joined(&rb->dhcps, ev->addr);
+#endif
     wifi_scan_event(&rb->scan, ev, now_us(rb));
 }
 
@@ -758,6 +761,10 @@ static void reset_runtime(RadioBoot *rb) {
     rb->svc.pause = pause;
 #endif
     wifi_join_radio_reset(&rb->wifi, now_us(rb));
+#ifdef DSPI_RADIO_AP
+    wifi_ap_radio_reset(&rb->ap);
+    dhcps_detach(&rb->dhcps, &rb->net);
+#endif
     wifi_scan_radio_reset(&rb->scan);
     net_link_down(&rb->net);
 }
@@ -796,19 +803,38 @@ void radio_boot_stop(RadioBoot *rb) {
     rb->step = RADIO_STEP_NONE;
 }
 
+#ifdef DSPI_RADIO_AP
+#define AP_UP(rb) ((rb)->ap.state == WIFI_AP_UP)
+#else
+#define AP_UP(rb) false
+#endif
+#define LINK_UP(rb) ((rb)->wifi.state == WIFI_ST_JOINED || AP_UP(rb))
+
 // True when the Wi-Fi share of an UP pass could act: every input its pollers read is covered.
 bool RADIO_HOT_RAM(radio_boot_wifi_due)(const RadioBoot *rb, uint32_t now) {
     return rb->svc.ioctl_state != RADIO_IOCTL_IDLE || rb->scan.out || wifi_scan_busy(&rb->scan) ||
-           wifi_join_due(&rb->wifi, now) || net_due(&rb->net, rb->wifi.state == WIFI_ST_JOINED, now) ||
+           wifi_join_due(&rb->wifi, now) || net_due(&rb->net, LINK_UP(rb), now) ||
            (!rb->net.link && rb->svc.big_buf);
 }
 
 static RADIO_COLD void wifi_pass(RadioBoot *rb, uint32_t now) {
     // A scan waits out a join attempt; the join holds its next attempt while a scan runs.
     bool quiet = !rb->svc.quiesced && !radio_svc_pause_running(&rb->svc);
-    if (quiet) wifi_scan_poll(&rb->scan, &rb->svc, rb->wifi.state != WIFI_ST_JOINING, now);
+    bool may_scan = rb->wifi.state != WIFI_ST_JOINING;
+#ifdef DSPI_RADIO_AP
+    may_scan = may_scan && wifi_ap_scan_ok(&rb->ap);
+#endif
+    if (quiet) wifi_scan_poll(&rb->scan, &rb->svc, may_scan, now);
     wifi_join_poll(&rb->wifi, &rb->svc, now);
-    net_poll(&rb->net, &rb->svc, rb->wifi.state == WIFI_ST_JOINED, now);
+#ifdef DSPI_RADIO_AP
+    wifi_ap_poll(&rb->ap, &rb->wifi, &rb->svc, rb->net.sec, rb->wifi.state == WIFI_ST_JOINED && rb->net.ip, now);
+    bool own = AP_UP(rb);
+    rb->net.host_ip = own ? DHCPS_IP : 0;
+    rb->svc.sdpcm.iface = own ? 1u : 0u;
+    if (own) dhcps_attach(&rb->dhcps, &rb->net);
+    else dhcps_detach(&rb->dhcps, &rb->net);
+#endif
+    net_poll(&rb->net, &rb->svc, LINK_UP(rb), now);
     if (!rb->net.link && rb->svc.big_buf) radio_svc_take_big(&rb->svc);   // link loss withdraws the lend
 }
 

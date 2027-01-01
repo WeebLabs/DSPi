@@ -193,13 +193,108 @@ bool RADIO_HOT_RAM(ctrl_radio_ble_step)(void) {
 
 bool RADIO_UDP_RAM(ctrl_radio_udp)(void *ctx, NetIf *n, RadioSvc *s, const NetUdpRx *u) {
     (void)ctx;
-    // Source address 0, port 0 is how ctrl_wire tells the BLE central apart.
-    if (u->dport != s_cw.port || !u->sport) return false;
+    // Source address 0, port 0 is how ctrl_wire tells the BLE central apart, and 0.0.0.x a WebSocket.
+    if (u->dport != s_cw.port || !u->sport || !(u->src >> 8)) return false;
     Ctx c = { n, s };
     CtrlAddr from = { u->src, u->sport, { 0 } };
     memcpy(from.mac, u->smac, 6);
     ctrl_wire_rx(&s_cw, &k_ops, &c, &from, u->bcast, u->data, u->len);
     return true;
+}
+
+#if defined(DSPI_RADIO_WEB)
+// ---- the web console's WebSockets (web_srv.h): UDP's dispatch, with each reply built in the packet
+// buffer and copied into the connection's send buffer ----
+
+typedef struct {
+    Ctx      c;
+    CtrlAddr to;
+    bool     full;   // the last tx_buf() found no room for a message
+} WebCtx;
+
+static WebSrv s_web;
+
+static uint8_t *op_web_tx_buf(void *ctx, uint16_t *cap) {
+    WebCtx *c = ctx;
+    *cap = WEB_MSG_MAX;
+    c->full = web_srv_live(&s_web, &c->to) && !web_srv_room(&s_web, &c->to);
+    uint8_t *e = c->full ? NULL : radio_eth_tx_buf(c->c.s);
+    return e ? e + NET_UDP_OFF : NULL;
+}
+static bool op_web_tx_send(void *ctx, const CtrlAddr *to, uint16_t len) {
+    WebCtx *c = ctx;
+    if (!web_srv_live(&s_web, to)) return true;   // gone: nobody is owed it
+    const uint8_t *e = radio_eth_tx_buf(c->c.s);
+    return e && web_srv_send(&s_web, to, e + NET_UDP_OFF, len);
+}
+
+static const CtrlWireOps k_web_ops = {
+    op_get, op_set, op_get_done, op_discover, op_peer_active, op_notify_peek, op_notify_commit,
+    op_session_reset, op_web_tx_buf, op_web_tx_send, op_now, op_peek, op_telem_live, NULL,
+};
+
+extern const uint8_t web_page[], web_page_end[], web_list[], web_list_end[], web_hello[], web_hello_end[];   // web_blob.S
+
+static WebFile web_file(void *ctx, uint8_t id) {
+    (void)ctx;
+    WebFile f = { web_page, (uint32_t)(web_page_end - web_page) };
+    if (id == WEB_F_HEADPHONES) f = (WebFile){ web_list, (uint32_t)(web_list_end - web_list) };
+    if (id == WEB_F_WELCOME) f = (WebFile){ web_hello, (uint32_t)(web_hello_end - web_hello) };
+    return f;
+}
+static void web_about(void *ctx, uint8_t out[CTRL_WIRE_DISCOVER_LEN]) {
+    (void)ctx;
+    ctrl_wire_discover(&s_cw, &k_ops, NULL, out);
+}
+static void web_closed(void *ctx, const CtrlAddr *a) {
+    (void)ctx;
+    ctrl_wire_drop_addr(&s_cw, &k_ops, a, CW_TE_LINK);
+}
+#if defined(DSPI_RADIO_AP)
+static uint8_t web_guest(void *ctx, const uint8_t mac[6], uint8_t now) {
+    RadioBoot *rb = ctx;
+    return rb->ap.state == WIFI_AP_UP ? dhcps_guest(&rb->dhcps, mac, now) : 0u;
+}
+#else
+#define web_guest NULL
+#endif
+static const WebOps k_web = { web_file, web_about, web_closed, web_guest };
+
+WebSrv *ctrl_radio_web(void) { return &s_web; }
+void ctrl_radio_web_init(RadioBoot *rb) {
+    web_srv_init(&s_web, &rb->net, &k_web, rb);
+    web_srv_config(&s_web, s_cw.enabled);
+}
+
+bool ctrl_radio_web_step(RadioBoot *rb, uint32_t now) {
+    WebCtx c = { { &rb->net, &rb->svc }, { 0, 0, { 0 } }, false };
+    uint16_t n;
+    if (!radio_eth_tx_buf(&rb->svc)) return false;   // the reply is built there
+    const uint8_t *m = web_srv_req(&s_web, now, &c.to, &n);
+    if (!m) return false;
+    CtrlAddr from = c.to;
+    ctrl_wire_rx(&s_cw, &k_web_ops, &c, &from, false, m, n);
+    web_srv_req_done(&s_web, now, &from);
+    return true;
+}
+
+// The control-taken notice, notification or telemetry of a WebSocket. With no room in its send buffer the
+// poll waits CTRL_WIRE_OUT_RETRY_US, as for BLE, instead of asking every pass.
+static RADIO_COLD void web_poll(RadioBoot *rb, const CtrlAddr *to, const CtrlWireOps *ble) {
+    WebCtx c = { { &rb->net, &rb->svc }, *to, false };
+    ctrl_wire_poll2(&s_cw, &k_web_ops, &c, ble, NULL);
+    if (!c.full || (!s_cw.has_peer && !s_cw.taken_owed) || s_cw.out_wait) return;
+    s_cw.out_wait = CW_OW_BLOCKED;
+    s_cw.wake_at = time_us_32() + CTRL_WIRE_OUT_RETRY_US;
+}
+#endif
+
+void ctrl_radio_peer(uint32_t *ip, uint16_t *port) {
+#if defined(DSPI_RADIO_WEB)
+    if (web_srv_peer(&s_web, &s_cw.peer, ip, port)) return;
+#endif
+    *ip = s_cw.peer.ip;
+    *port = s_cw.peer.port;
 }
 
 void ctrl_radio_init(RadioBoot *rb) {
@@ -208,12 +303,15 @@ void ctrl_radio_init(RadioBoot *rb) {
     rb->net.udp_ctx = NULL;
 }
 
-void ctrl_radio_config(const RadioStoreRec *r) {
+void ctrl_radio_config(const RadioStoreRec *r, bool own) {
     static const uint8_t zero[CTRL_WIRE_TOKEN_LEN];
     const uint8_t *tok = r && memcmp(r->token, zero, sizeof zero) != 0 ? r->token : NULL;
-    ctrl_wire_config(&s_cw, &k_ops, r && (r->ctrl_enable & RADIO_CTRL_UDP), r && (r->ctrl_enable & RADIO_CTRL_OPEN),
+    ctrl_wire_config(&s_cw, &k_ops, own || (r && (r->ctrl_enable & RADIO_CTRL_UDP)), !r || (r->ctrl_enable & RADIO_CTRL_OPEN),
                      r ? r->ctrl_port : 0, tok);
     ctrl_wire_config_ble(&s_cw, &k_ble_ops, r && (r->ctrl_enable & RADIO_CTRL_BLE));
+#if defined(DSPI_RADIO_WEB)
+    web_srv_config(&s_web, s_cw.enabled);
+#endif
 }
 
 // A new token (the record keeps its flash address, so ctrl_wire_config() cannot see one) or a radio restart.
@@ -241,6 +339,13 @@ void ctrl_radio_telem_get(uint8_t out[CTRL_WIRE_TELEM_GET_LEN]) { ctrl_wire_tele
 bool ctrl_radio_poll(RadioBoot *rb) {
     if (s_ble_req) return true;
     if (!rb->net.ip) ctrl_wire_drop_xport(&s_cw, &k_ops, false, CW_TE_LINK);
+#if defined(DSPI_RADIO_WEB)
+    const CtrlAddr *to = s_cw.taken_owed ? &s_cw.taken_to : &s_cw.peer;
+    if (rb->net.ip && web_addr(to) && (s_cw.has_peer || s_cw.taken_owed)) {
+        web_poll(rb, to, bt_audio_le_host() ? &k_ble_ops : NULL);
+        return false;
+    }
+#endif
     Ctx c = { &rb->net, &rb->svc };
     ctrl_wire_poll2(&s_cw, rb->net.ip ? &k_ops : NULL, &c, bt_audio_le_host() ? &k_ble_ops : NULL, NULL);
     return false;

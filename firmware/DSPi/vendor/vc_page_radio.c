@@ -319,8 +319,11 @@ static VcResult radio_ctrl_status_get(VcCtx *c) {
     vc_out_u8(c, 1, CTRL_WIRE_VERSION);
     vc_out_u16(c, 2, w->port);
     if (w->has_peer) {
-        net_put32(c->out + 4, w->peer.ip);
-        vc_out_u16(c, 8, w->peer.port);
+        uint32_t ip;
+        uint16_t port;
+        ctrl_radio_peer(&ip, &port);
+        net_put32(c->out + 4, ip);
+        vc_out_u16(c, 8, port);
         vc_out_u16(c, 10, (uint16_t)(left > 0xFFFFu ? 0xFFFFu : left));
     }
     _Static_assert(sizeof(CtrlWireStats) == 26, "CTRL_STATUS carries 13 counters");
@@ -340,8 +343,11 @@ static VcResult radio_ctrl_holder_get(VcCtx *c) {
     if (w->has_peer) {
         int32_t left = (int32_t)(w->peer_until - time_us_32());
         vc_out_u16(c, 2, (uint16_t)(left > 0 ? ((uint32_t)left / 1000u > 0xFFFFu ? 0xFFFFu : (uint32_t)left / 1000u) : 0u));
-        net_put32(c->out + 4, w->peer.ip);
-        vc_out_u16(c, 8, w->peer.port);
+        uint32_t ip;
+        uint16_t port;
+        ctrl_radio_peer(&ip, &port);
+        net_put32(c->out + 4, ip);
+        vc_out_u16(c, 8, port);
         memcpy(c->out + 10, w->holder_id, CTRL_WIRE_ID_LEN);
         memcpy(c->out + 18, w->holder_name, CTRL_WIRE_NAME_LEN);
     }
@@ -599,6 +605,41 @@ static VcResult radio_bt_remote_set(VcCtx *c) {
     int r = bt_audio_remote(c->in[0]);
     return r > 0 ? VC_OK : r == 0 ? VC_ERR_BUSY : VC_ERR_STATE;
 }
+
+#if defined(DSPI_RADIO_AP)
+static VcResult radio_ap_config_get(VcCtx *c) {
+    if (c->addr) return VC_ERR_ADDRESS;
+    wireless_ap_config_get(c->out, ctrl_source_wireless(c->src));
+    return VC_OK;
+}
+
+static VcResult radio_ap_config_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    if (c->addr > 1) return VC_ERR_ADDRESS;
+    return (VcResult)wireless_ap_set((uint8_t)c->addr, c->in, (uint8_t)c->in_len);
+}
+
+static VcResult radio_ap_mode_get(VcCtx *c) {
+    const RadioBoot *rb = wireless_radio();
+    const WifiAp *a = &rb->ap;
+    vc_out_u8(c, 0, a->state);
+    vc_out_u8(c, 1, (uint8_t)((a->session ? 1u : 0u) | (a->by_itself ? 2u : 0u) | (a->fault ? 4u : 0u) | (a->ask ? 8u : 0u)));
+    vc_out_u8(c, 2, a->clients);
+    vc_out_u8(c, 3, a->channel);
+    net_put32(c->out + 4, DHCPS_IP);
+    vc_out_u16(c, 8, a->starts);
+    vc_out_u16(c, 10, rb->dhcps.acks);
+    vc_out_u32(c, 12, (uint32_t)a->last_status);
+    vc_out_u32(c, 16, rb->net.sec - a->since_s);
+    vc_out_u8(c, 20, (uint8_t)dhcps_leases(&rb->dhcps, rb->net.sec));
+    return VC_OK;
+}
+
+static VcResult radio_ap_mode_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    return (VcResult)wireless_ap_mode(c->in[0]);
+}
+#endif
 
 #define VC_PAGE_DEF "pages/radio.def"
 #include "vc_page_table.inc"

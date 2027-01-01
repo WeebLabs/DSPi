@@ -59,7 +59,12 @@ void net_poll(NetIf *n, RadioSvc *s, bool link, uint32_t now) {
     if (link != n->link) {
         if (link) {
             n->link = true;
-            dhcp_start(n, now);
+            if (n->host_ip) {
+                n->ip = n->host_ip;
+                n->dhcp.mask = 0xFFFFFF00u;
+            } else {
+                dhcp_start(n, now);
+            }
         } else {
             net_link_down(n);
         }

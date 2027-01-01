@@ -318,7 +318,7 @@ typedef enum {
     CS_NOUN_COUNT
 } CsNoun;
 
-// Nouns whose command is a USB-only SET (RADIO.WL_SOURCES). The front panel may
+// Nouns whose command is a USB-only SET (RADIO.WL_SOURCES, which Wi-Fi may send too). The front panel may
 // send it, so only USB may bind one or fire a macro holding one; see current_architecture.md, "Radio page nouns".
 static inline bool cs_noun_usb_only(uint8_t noun) {
     return noun == CS_NOUN_BT_ENABLE || noun == CS_NOUN_AIRPLAY_ENABLE;

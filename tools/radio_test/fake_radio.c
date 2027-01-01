@@ -637,12 +637,13 @@ static void clm_absorb(FakeRadio *f, const uint8_t *v, uint32_t vlen) {
     }
 }
 
-// A host data frame: SDPCM header 14 (2 pad bytes), BDC 0x20 for the station, Ethernet at 18.
+// A host data frame: SDPCM header 14 (2 pad bytes), BDC 0x20 and the interface (0 station, 1 own network), Ethernet at 18.
 static void eth_tx(FakeRadio *f, const uint8_t *p, uint16_t flen) {
     if (p[7] != 14 || flen < 18 + 14) { violation(f, "data frame header length %u, frame %u", p[7], flen); return; }
-    if (p[14] != 0x20 || p[16] != 0 || p[17] != 0) violation(f, "data frame BDC %02x %02x %02x", p[14], p[16], p[17]);
+    if (p[14] != 0x20 || p[16] > 1 || p[17] != 0) violation(f, "data frame BDC %02x %02x %02x", p[14], p[16], p[17]);
     if (flen - 18u < 60u) violation(f, "Ethernet frame of %u bytes, under the 60-byte minimum", flen - 18u);
     f->eth_tx_frames++;
+    f->eth_if = p[16];
     // Host policy check: data never spends the credits kept for ioctls.
     uint8_t room = (uint8_t)(f->credit - p[4]);
     if (room <= SDPCM_CTL_RESERVE) violation(f, "data frame seq %u sent into the control reserve (room %u)", p[4], room);
@@ -753,6 +754,7 @@ static void fw_rx_frame(FakeRadio *f, const uint8_t *p, uint32_t n) {
         if (cmd == 23 && clen >= 6) memcpy(rp, f->bssid, 6);
         if (cmd == 29 && clen >= 4) wr32(rp, f->channel);
         if (cmd == 127 && clen >= 4) wr32(rp, (uint32_t)f->rssi);
+        if (cmd == 159 && clen >= 4) wr32(rp, f->assoc);
     }
     q_push(f, r, rlen, f->now + f->resp_delay_us);
     free(r);
@@ -1057,6 +1059,8 @@ static void queue_event_at(FakeRadio *f, uint32_t type, uint16_t datalen, uint32
     wb32(e + 44, datalen);
     memcpy(e + 48, f->mac, 6);
     memcpy(e + 54, "wl0", 3);
+    e[70] = e[71] = f->ev_if;
+    if (memcmp(f->ev_addr, "\0\0\0\0\0", 6)) memcpy(e + 48, f->ev_addr, 6);
     for (uint16_t i = 0; i < datalen; i++) e[72 + i] = data ? data[i] : (uint8_t)i;
     q_push(f, b, len, ready);
     free(b);
