@@ -1753,6 +1753,7 @@ static void disp_seed_pages(void) {
         {.noun = CS_NOUN_SAMPLE_RATE,  .flags = CS_DPAGE_ACTIVE},
     };
     for (uint8_t i = 0; i < 4; i++) s_disp.pages[i] = seed[i];
+    if (disp_fits_overview()) s_disp.pages[0].flags |= CS_DPAGE_OVERVIEW | CS_DPAGE_BAR | CS_DPAGE_METERS;
     if (s_disp.cfg.overlay_hold == 0) s_disp.cfg.overlay_hold = 20;  // 2 s
     if (s_disp.cfg.dwell < 10) s_disp.cfg.dwell = 30;                // 3 s
     if (s_disp.cfg.edit_timeout == 0) s_disp.cfg.edit_timeout = 100; // 10 s

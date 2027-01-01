@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2027-01-01 (caps v31: the overview page of a 128x64 OLED, s1.3 and s5.5). Previously 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2027-01-01 (caps v31: the overview page of a 128x64 OLED, s1.3 and s5.5, and the first page such a panel is seeded with, s1.3). Previously 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -131,11 +131,16 @@ renders `--`, and an enum value with no
 table entry (out-of-range or unrecognised values) falls back to `#N`.
 
 The first time a display component attaches with an all-empty page table, it
-seeds pages 0-3 as volume (LARGE), preset, input source and sample rate,
+seeds pages 0-3 as volume (LARGE), preset, input source and sample rate. On a
+128x64 graphic OLED the volume page is an overview with its volume and level
+bars (OVERVIEW, BAR and METERS, s5.5) from caps v31. It also
 fills in any unset timing defaults (overlay hold 2 s, dwell 3 s, edit timeout
 10 s), and sets `CS_DCFG_EDIT_GATED`, so arm-before-edit is the out-of-box
 behaviour (s3.3). Seeding deliberately does *not* mark the CS config dirty:
-it is deterministic, so every boot reproduces the same live state. Every seeded
+it is deterministic, so every boot reproduces the same live state. It also means
+that a change of the seeds, such as the overview, reaches every device whose
+pages were never edited at its first boot on the new firmware. A device with
+saved pages keeps them. Every seeded
 page is editable or clearable like any other page, and the first host edit
 saves the seeded state with it.
 

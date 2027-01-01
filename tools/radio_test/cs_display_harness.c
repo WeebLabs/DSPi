@@ -1364,6 +1364,45 @@ static void overview_drift_checks(void) {
     check(NUMBER(NULL, 0, 0, "MUTED") <= CS_OVERVIEW_SPAN, "MUTED is %d px wide", NUMBER(NULL, 0, 0, "MUTED"));
 }
 
+// The pages a display without any is given, the same at every boot.
+static void seed_checks(void) {
+    world(0.0f, -20.0f);
+    for (uint8_t model = CS_DISP_MODEL_LCD1602; model < CS_DISP_MODEL_COUNT; model++) {
+        const bool big_oled = model == CS_DISP_MODEL_SSD1306_128X64 || model == CS_DISP_MODEL_SH1106_128X64;
+        const uint8_t want = CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | (big_oled ? OVER : 0);
+        for (int boot = 0; boot < 2; boot++) {
+            cs_display_detach();
+            cs_display_reset();
+            cs_display_load_stored();
+            CsBinding b;
+            memset(&b, 0, sizeof b);
+            b.index = model, b.gpio[0] = 4, b.gpio[1] = 5;
+            cs_display_attach(&b);
+            check(s_disp.pages[0].noun == CS_NOUN_USER_VOLUME && s_disp.pages[0].flags == want && cs_display_page_mask() == 0xF,
+                  "model %u is seeded four pages, the first with flags 0x%02x (0x%02x)", model, want, s_disp.pages[0].flags);
+            bool plain = true;
+            for (int i = 1; i < 4; i++) plain &= s_disp.pages[i].flags == CS_DPAGE_ACTIVE;
+            check(plain && disp_validate_page(&s_disp.pages[0]) == 0, "model %u: the other three plain", model);
+        }
+        if (!big_oled) continue;
+        run_to(g_t + 3000);
+        over_is("the seeded first page", "48 kHz 24-bit", "-20.0dB");
+        check(bar_len(Y_BAR, BAR_H) == cs_overview_px(-20.0f), "with its volume bar");
+    }
+    // Saved pages are left alone.
+    memset(&g_stored, 0, sizeof g_stored);
+    g_stored.version = CS_DISPLAY_CONFIG_VERSION;
+    g_stored.pages[0] = (CsDisplayPage){CS_NOUN_USER_VOLUME, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE, ""};
+    cs_display_detach();
+    cs_display_load_stored();
+    CsBinding b;
+    memset(&b, 0, sizeof b);
+    b.index = CS_DISP_MODEL_SSD1306_128X64, b.gpio[0] = 4, b.gpio[1] = 5;
+    cs_display_attach(&b);
+    check(!memcmp(&s_disp.pages, &g_stored.pages, sizeof g_stored.pages), "saved pages stay as they are");
+    memset(&g_stored, 0, sizeof g_stored);
+}
+
 static void overview_checks(void) {
     const int before = g_checks;
     overview_content_checks();
@@ -1372,6 +1411,7 @@ static void overview_checks(void) {
     overview_page_checks();
     overview_bus_checks();
     overview_drift_checks();
+    seed_checks();
     world(0.0f, 0.0f);
     printf("  overview: %d checks\n", g_checks - before);
 }

@@ -8341,8 +8341,8 @@ volume calls `cs_display_note_remote()` for User Volume, so it pops under
 `CS_DCFG_OVERLAY_ANY` too; that hook leaves an armed edit alone. USB host
 volume still pops only through a configured page. The three display nouns and
 `CS_NOUN_MACRO` never pop as themselves. The first attach on an empty page
-table seeds volume / preset / input source / sample rate and the timing
-defaults, and saves itself like any other live edit.
+table seeds volume (an overview on a 128x64 OLED) / preset / input source /
+sample rate and the timing defaults, and saves itself like any other live edit.
 
 **Level bars (caps v13).** `CS_DPAGE_BAR` plots the value's position within
 the noun's own range (`cs_noun_span()` decodes `min_q`/`max_q`, so no page
@@ -8365,7 +8365,7 @@ includes it (fixed alongside the first auxiliary output work).
 **Overview page (2027-01-01, caps v31).** *Last updated: 2027-01-01 (new)*
 `CS_DPAGE_OVERVIEW` on a User or Master Volume page fills a 128x64 OLED with the
 volume in 26-pixel digits, the sample format and the states that change what is
-heard; BAR adds the volume as a bar and `CS_DPAGE_METERS` the levels of input
+heard, and is what such a panel is seeded with; BAR adds the volume as a bar and `CS_DPAGE_METERS` the levels of input
 channels 1 and 2. Content, priorities and layout are in the display spec, s5.5.
 `disp_is_overview()` looks at the item on screen, page or pop-up, so the volume's
 own pop-up draws the same picture. Other models fall through to the plain page.
@@ -8383,8 +8383,8 @@ the depth of the last USB stream, since `usb_input_bit_depth` falls back to 16
 when the stream closes. Without an overview on screen the driver sends word for
 word what it sent before.
 
-Memory (2027-01-01, clean builds): RAM +1,096 B on both platforms. Flash +4,664 B
-(RP2350 radio), +4,968 B (RP2350) and +4,928 B (RP2040 radio). On a Pico 2 with
+Memory (2027-01-01, clean builds): RAM +1,096 B on both platforms. Flash +4,696 B
+(RP2350 radio), +5,008 B (RP2350) and +4,968 B (RP2040 radio). On a Pico 2 with
 an SSD1306 it leaves the lowest output buffer fill as it was (132 to 138 frames
 against 134 to 135). Not yet run on an SH1106 or an RP2040.
 
