@@ -118,8 +118,8 @@ static void vendor_cmd(BtHost *h, uint8_t label, const uint8_t *f, uint16_t n) {
         } else if (pl == 1 && d[0] == 0x02) {   // company IDs: the SIG's alone
             uint8_t c[5] = { 0x02, 1, 0x00, 0x19, 0x58 };
             vendor(h, label, R_STABLE, pdu, c, 5);
-        } else if (pl == 1 && d[0] == 0x03) {   // events: volume changed alone
-            uint8_t c[3] = { 0x03, 1, EVT_VOLUME };
+        } else if (pl == 1 && d[0] == 0x03) {   // events: volume changed alone; a source's play status alone
+            uint8_t c[3] = { 0x03, 1, BT_IS_SRC(h) ? EVT_PLAY : EVT_VOLUME };
             vendor(h, label, R_STABLE, pdu, c, 3);
         } else {
             reject(h, label, pdu, ST_INVALID_PARAM);
@@ -128,7 +128,12 @@ static void vendor_cmd(BtHost *h, uint8_t label, const uint8_t *f, uint16_t n) {
     case PDU_REGISTER:
         if (ct != CT_NOTIFY) {
             reject(h, label, pdu, ST_INVALID_CMD);
-        } else if (pl != 5 || d[0] != EVT_VOLUME) {
+#ifdef DSPI_BT_SOURCE
+        } else if (BT_IS_SRC(h) && pl == 5 && d[0] == EVT_PLAY) {   // a source always plays: no CHANGED ever follows
+            uint8_t c[2] = { EVT_PLAY, PS_PLAYING };
+            vendor(h, label, R_INTERIM, pdu, c, 2);
+#endif
+        } else if (pl != 5 || d[0] != EVT_VOLUME || BT_IS_SRC(h)) {
             reject(h, label, pdu, ST_INVALID_PARAM);
         } else {   // a newer registration replaces the held one
             r->reg = (uint8_t)(BT_RC_REG | label);
@@ -576,6 +581,7 @@ void bt_rc_open(BtHost *h, uint8_t idx) {
     r->flags = (uint8_t)(keep | BT_RC_TRIED);
     r->vol = vol_now(h, VOL_NONE);
     np_clear(h);
+    if (BT_IS_SRC(h)) return;   // headphones have no now playing to ask for
     h->np.flags = BT_NP_EV(0, BT_NP_OWED) | BT_NP_EV(1, BT_NP_OWED) | BT_NP_EV(2, BT_NP_OWED);
 }
 

@@ -3188,6 +3188,9 @@ int main(void) {
         LOOP_PROF(LP_WIRELESS);
         if (wireless_present()) {
             wireless_tick();
+#ifdef DSPI_BT_SOURCE
+            bt_audio_src_poll();
+#endif
         } else {
             // No radio: the LED is GPIO 25 as on a plain build; a W board drives radio GPIO 0.
             status_led_gpio_poll(time_us_32());

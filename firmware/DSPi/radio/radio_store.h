@@ -42,8 +42,22 @@ typedef struct {
     uint8_t   vban;          // 1: the VBAN input is on; older records read 0 (off)
     uint8_t   vban_name[16]; // VBAN stream name the auto switch takes, NUL padded; older records read empty (none)
     uint8_t   bt_aptx_off;   // 1: the Bluetooth aptX HD endpoint is hidden (RADIO.BT_APTX_CONFIG); older records read 0 (on)
+#ifdef DSPI_BT_SOURCE
+    uint8_t   reserved[13];
+    uint8_t   bt_src;        // RADIO_BT_SRC_*: older records read 0 (receive)
+    uint8_t   bt_src_addr[6];   // the headphones to send to, HCI order; zeros none
+#else
     uint8_t   reserved[20];
+#endif
 } RadioStoreRec;
+
+#ifdef DSPI_BT_SOURCE
+// At the record's end, away from the next field a later upstream version takes from reserved.
+#define RADIO_BT_SRC_SEND     0x01u         // Bluetooth sends an output pair instead of being an input
+#define RADIO_BT_SRC_PAIR(v)  (((v) >> 1) & 3u)   // the pair, 0 to 3
+#define RADIO_BT_SRC_MASK     0x07u
+#define RADIO_BOND_IS_HP      0x80u         // in a bond's key type byte: headphones we send to, not a phone
+#endif
 
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");
 _Static_assert(sizeof(WifiCreds) == 100, "WifiCreds is part of the frozen layout");
@@ -66,11 +80,18 @@ void radio_store_forget(RadioStoreRec *r, bool all);
 
 // Bond slot bytes: address (HCI order), link key, key type, u16 sequence (0: empty slot), volume.
 enum { RADIO_BOND_ADDR = 0, RADIO_BOND_KEY = 6, RADIO_BOND_TYPE = 22, RADIO_BOND_SEQ = 23, RADIO_BOND_VOL = 25 };
+// Paired devices; the headphones the output sends to are not counted.
 unsigned radio_store_bond_count(const RadioStoreRec *r);
 // Stores a new pairing in the slot of the same address, else an empty slot, else the slot with the
 // lowest sequence (the oldest pairing; a reconnect does not refresh it). Sets sequence and volume.
 void radio_store_bond_put(RadioStoreRec *r, const uint8_t b[RADIO_STORE_BOND_LEN]);
-// Every bond slot back to zero, keys included. Returns true when the record changed.
+#ifdef DSPI_BT_SOURCE
+// Makes the bonded device addr the headphones to send to and marks its bond; without a bond nothing changes.
+bool radio_store_src_choose(RadioStoreRec *r, const uint8_t addr[6]);
+// Forgets the headphones addr: their bond and the choice. Every other bond stays.
+void radio_store_src_forget(RadioStoreRec *r, const uint8_t addr[6]);
+#endif
+// Every bond slot back to zero, keys included, but for the headphones the output sends to. Returns true when the record changed.
 bool radio_store_forget_bonds(RadioStoreRec *r);
 
 #endif // RADIO_STORE_H

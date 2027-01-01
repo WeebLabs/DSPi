@@ -52,6 +52,13 @@ void adat_output_on_rate_change(uint32_t freq);
 // Stop the stream (outputs draining / disruptive work ahead).
 void adat_output_stream_stop(void);
 
+#ifdef DSPI_BT_SOURCE
+// The ring's memory while no ADAT output is configured: its address and size in bytes, NULL while the output
+// needs it. take_back is called from adat_output_resync() before the ring is written again; the borrower
+// uses the memory no more after that. Main loop only. A second call replaces the first borrower.
+void *adat_output_lend(uint32_t *bytes, void (*take_back)(void));
+#endif
+
 // Full stream (re)start against current config: reconfigure pin/divider, fill
 // the ring with silence, anchor the lead to the cushion plus slot 0's ring
 // fill, re-arm DMA, start the SM.  Called after every synchronized output

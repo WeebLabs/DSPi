@@ -12,6 +12,9 @@
 #include <stdint.h>
 #include "bt_gatt.h"
 #include "wl_share.h"
+#ifdef DSPI_BT_SOURCE
+#include "bt_src.h"
+#endif
 #ifdef DSPI_BT_AAC
 #include "aac_dec.h"
 #include "rate_win.h"
@@ -20,7 +23,11 @@
 #define BT_ACL_HDR          4u
 #define BT_L2_HDR           4u
 #define BT_CMDQ_BYTES       192u
+#ifdef DSPI_BT_SOURCE
+#define BT_ACLQ_BYTES       2100u    // media out in whole 1021 B ACL packets (acl_mtu is at most half of this)
+#else
 #define BT_ACLQ_BYTES       1200u    // one full-size ACL packet plus signalling replies
+#endif
 #define BT_ACL_CREDITS_MAX  3u       // decision B5: never more than three ACL packets out
 #define BT_L2_CHANS         5u
 #define BT_L2_REASM         1024u    // one L2CAP PDU of up to BT_L2_MTU_MEDIA, header included
@@ -109,7 +116,56 @@ typedef struct {
     bool le_on;                       // advertise and accept one LE central (bt_le_enable())
     // Asked at each AVDTP Start: false refuses it with BAD_STATE and the stream stays open. NULL: always.
     bool (*start_ok)(void *ctx);
+#ifdef DSPI_BT_SOURCE
+    bool source;                      // the role: an A2DP source to headphones (bt_src.h) instead of a sink
+    bool (*peer_ok)(void *ctx, const uint8_t addr[6]);   // whether this device may connect to us. NULL: any
+#endif
+#ifdef DSPI_BT_DUO
+    bool id_src;                      // a sink that sets the controller up for both hosts (bt_duo.h) while only the
+                                      // source is to be seen: class of device and EIR are a source's
+    bool lead;                        // the DSPi sets the timing on this host's link (central), as it must on every
+                                      // link while it sends to headphones: BtHost.lead follows it
+#endif
 } BtHostOps;
+
+// The role belongs to the host, so two hosts could differ. Constant without the switch: the code vanishes.
+#ifdef DSPI_BT_SOURCE
+#define BT_IS_SRC(h)        ((h)->ops.source)
+#else
+#define BT_IS_SRC(h)        false
+#endif
+// What the set-up script tells the world we are. With two hosts (bt_duo.h) the sink's script speaks for both.
+#ifdef DSPI_BT_DUO
+#define BT_ID_SRC(h)        (BT_IS_SRC(h) || (h)->ops.id_src)
+#define BT_SETUP_ONLY(h)    ((h)->ops.id_src)   // a sink host kept only to set the controller up: no link, no pairing
+// The timing role (central) on the link of a host told to lead (BtHostOps.lead). A link the DSPi opened has it.
+// One the other side opened is accepted asking for it, and asked for once more when it came up without. Held,
+// the link's policy is written to 0: no role change, no sniff. A refusal leaves the link as it is.
+#define BT_LEAD(h)          ((h)->ops.lead)
+#define BT_LEAD_HELD        0x01u    // BtHost.lead: the DSPi is central
+#define BT_LEAD_ASKED       0x02u    // Switch Role was sent, once a link
+#define BT_LEAD_REFUSED     0x04u    // and refused
+#define BT_LEAD_POLICY      0x08u    // policy 0 is written and confirmed
+#define BT_LEAD_EARLY       0x10u    // a Role Change to central came for lead_addr before its link did
+#define BT_LEAD_WRITE       0x20u    // the policy write is owed
+#define BT_LEAD_ASK         0x40u    // Switch Role is owed
+#define BT_WAITED_CALL      0x01u    // BtHost.waited: a call of the host's waits its turn (BT_INI_PAGE, not sent)
+#define BT_WAITED_USER      0x02u    // the user's connect or search does
+// The radio calls or searches for one host at a time (bt_duo_may_call()). A host that may not start waits in
+// place and asks again at its tick. user: the user's own connect or search, which goes before the other host's.
+#define BT_CALL_OK(h, user, bit) bt_host_may_call((h), (user), (bit))
+// The other host's stream plays, and every call takes the radio from it for up to 3.2 s: the headphones are
+// called less often, and of the stored phones only the most recently used one (the round ends after it).
+#define BT_OTHER_PLAYS(h)   ((h)->duo && bt_duo_other_plays((h)->duo, (h)))
+#define BT_ROUND_CUT(h, i)  ((i) && !BT_IS_SRC(h) && BT_OTHER_PLAYS(h))
+#else
+#define BT_LEAD(h)          false
+#define BT_CALL_OK(h, user, bit) true
+#define BT_OTHER_PLAYS(h)   false
+#define BT_ROUND_CUT(h, i)  false
+#define BT_ID_SRC(h)        BT_IS_SRC(h)
+#define BT_SETUP_ONLY(h)    false
+#endif
 
 typedef struct {
     uint16_t lcid, rcid, psm, rmtu;   // rmtu: largest SDU the peer takes
@@ -312,7 +368,7 @@ enum { BT_DR_ON = 1, BT_DR_SENT = 2, BT_DR_ACK = 4, BT_DR_NAK = 8 };
 #define BT_DR_GAP           2u      // looks and reports at least two 2^20 us ticks (over 1 s) apart
 
 // Small offsets for the fields bt_host_tx_due() and bt_ctl.c rx_gap() read from RAM: ops stays below them.
-typedef struct {
+typedef struct BtHost {
     uint8_t  state, step;    // BT_HOST_*, config script step
     uint8_t  scan, scan_set; // wanted (with BT_SCAN_HELD) and last written Write_Scan_Enable (0xFF never)
     bool     waiting;        // a command is out
@@ -354,12 +410,24 @@ typedef struct {
     uint8_t  sdp[BT_SDP_SCRATCH];
     BtNowPlaying np;
     BtLe     le;
+#ifdef DSPI_BT_DUO
+    uint8_t  lead;           // BT_LEAD_*: the timing role on the link
+    uint8_t  lead_addr[6];   // the device of BT_LEAD_EARLY
+    struct BtDuo *duo;       // the splitter of two hosts (bt_duo.h). NULL: this host has the controller to itself
+    uint16_t call_waits;     // calls and searches that had to wait for the other host's
+    uint8_t  waited;         // BT_WAITED_*: one waits now
+#endif
+#ifdef DSPI_BT_SOURCE
+    BtSrc    src;
+#endif
 } BtHost;
 
 // Reconnect round and the initiator path after it (current_architecture.md "Bluetooth reconnect").
 // AVDTP commands carry the phase as their transaction label.
 enum { BT_INI_NONE = 0, BT_INI_PAGE, BT_INI_CANCEL, BT_INI_AUTH, BT_INI_NEXT, BT_INI_L2SIG, BT_INI_DISCOVER,
-       BT_INI_CAPS, BT_INI_SETCONF, BT_INI_OPEN, BT_INI_L2MEDIA, BT_INI_WAIT };   // WAIT: for the retry tick
+       BT_INI_CAPS, BT_INI_SETCONF, BT_INI_OPEN, BT_INI_L2MEDIA, BT_INI_WAIT,   // WAIT: for the retry tick
+       BT_INI_START, BT_INI_SUSPEND, BT_INI_RECONF };   // source role: our Start, once the media channel is
+                                                        // open; Suspend and Reconfigure for a new sample rate
 #define BT_INI_SENT         0x08u    // the phase's packet is queued; clear: owed, sent when the queue takes it
 #define BT_INI_ARG          0x07u    // PAGE, AUTH, NEXT: bond index; CANCEL: 1 when the incoming phone is the paged one
 #define BT_INI(ph, arg)     ((uint8_t)((ph) << 4 | (arg)))
@@ -409,6 +477,20 @@ void bt_host_rssi_kick(BtHost *h, uint32_t now_us);
 
 // Internal, between the bt_*.c files of the host.
 bool bt_host_cmd(BtHost *h, uint16_t op, const uint8_t *p, uint8_t n);
+#ifdef DSPI_BT_SOURCE
+void bt_host_call(BtHost *h);         // pages the first bond once, when connectable and idle
+void bt_host_round_stop(BtHost *h);   // ends a reconnect round, cancelling a page that is out
+#endif
+#ifdef DSPI_BT_DUO
+// READY without a script of its own, for the second host on a controller the first has set up (bt_duo.c);
+// the reconnect round starts as at a script's end.
+void bt_host_ready(BtHost *h);
+// Whether the host may start a call or search now; a refusal is noted in waited (bit) and counted once.
+bool bt_host_may_call(BtHost *h, bool user, uint8_t bit);
+void bt_host_call_lost(BtHost *h);   // the end of its call or search was never reported: as if nobody had answered
+bool bt_duo_may_call(const struct BtDuo *d, const BtHost *h, bool user);   // bt_duo.c
+bool bt_duo_other_plays(const struct BtDuo *d, const BtHost *h);
+#endif
 bool bt_host_secure(BtHost *h);   // true when the link is encrypted; else starts pairing
 void bt_host_ini(BtHost *h, uint8_t ini);   // sets the reconnect phase and sends what it owes
 uint8_t *bt_l2_alloc(BtHost *h, uint16_t cid, uint16_t n);   // payload space, NULL when full

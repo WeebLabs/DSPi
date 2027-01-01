@@ -581,7 +581,7 @@ static VcResult radio_bt_aptx_config_get(VcCtx *c) {
     const RadioStoreRec *r = wireless_store();
     uint16_t q = wireless_bt_aptx_pending();
     vc_out_u8(c, 0, r && r->bt_aptx_off ? 0u : 1u);
-    vc_out_u8(c, 1, q ? 1u : 0u);
+    vc_out_u8(c, 1, (uint8_t)((q ? 1u : 0u) | (bt_audio_send_on() ? 2u : 0u)));
     vc_out_u8(c, 2, (uint8_t)q);
     return VC_OK;
 }
@@ -599,6 +599,20 @@ static VcResult radio_bt_remote_set(VcCtx *c) {
     int r = bt_audio_remote(c->in[0]);
     return r > 0 ? VC_OK : r == 0 ? VC_ERR_BUSY : VC_ERR_STATE;
 }
+
+#ifdef DSPI_BT_SOURCE
+static VcResult radio_bt_source_get(VcCtx *c) {
+    if (c->addr > BT_SRC_GET_BOTH) return VC_ERR_ADDRESS;
+    if (wireless_present()) bt_audio_src_get(c->out, c->addr);
+    return VC_OK;
+}
+
+static VcResult radio_bt_source_set(VcCtx *c) {
+    RADIO_SET_NEEDS_RADIO();
+    int r = bt_audio_src_set(c->in, c->in_len);
+    return r == 0 ? VC_OK : r == -1 ? VC_ERR_STATE : VC_ERR_VALUE;
+}
+#endif
 
 #define VC_PAGE_DEF "pages/radio.def"
 #include "vc_page_table.inc"

@@ -211,6 +211,29 @@ static void test_not_found_backoff(void) {
           (RB.wifi.t_us - now32()) / 1000);
 }
 
+// An attempt that would begin now if nothing held it: Bluetooth stops calling for it (bt_audio.c).
+static void test_owed(void) {
+    wj_setup();
+    CHECK(!wifi_join_owed(&RB.wifi, now32()), "owed: no network, no attempt");
+    creds("NoSuchNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    RB.wifi.hold = true;
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    run_us(1e6);
+    CHECK(!RB.wifi.attempts && wifi_join_owed(&RB.wifi, now32()), "owed: the first attempt, held (state %u)", RB.wifi.state);
+    RB.wifi.hold = false;
+    until_ssid(F.nlog, 40e6);
+    CHECK(RB.wifi.state == WIFI_ST_JOINING && !wifi_join_owed(&RB.wifi, now32()), "owed: not once it runs");
+    fake_queue_event_ex(&F, E_SET_SSID, 3, 0, 0);
+    until_state(WIFI_ST_RETRY_WAIT, 1e6);
+    CHECK(!wifi_join_owed(&RB.wifi, now32()), "owed: not during the back-off");
+    RB.wifi.hold = true;
+    run_us(3e6);
+    CHECK(RB.wifi.state == WIFI_ST_RETRY_WAIT && wifi_join_owed(&RB.wifi, now32()), "owed: when the back-off is over");
+    wifi_join_set(&RB.wifi, NULL, false, now32());
+    CHECK(!wifi_join_owed(&RB.wifi, now32()), "owed: Wi-Fi switched off");
+    RB.wifi.hold = false;
+}
+
 static void test_wrong_passphrase(void) {
     wj_setup();
     creds("TestNet", "wrong passphrase", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
@@ -224,10 +247,20 @@ static void test_wrong_passphrase(void) {
               RB.wifi.state, RB.wifi.reason);
     }
     CHECK(RB.wifi.reason == WIFI_R_AUTH_FAILED && RB.wifi.auth_fails == 3, "wrong passphrase: AUTH_FAILED after 3");
-    int n0 = F.nlog;
-    run_us(60e6);
-    CHECK(fake_find_ioctl(&F, C_SSID, NULL) < n0 || RB.wifi.attempts == 3, "wrong passphrase: retries stop");
-    CHECK(RB.wifi.attempts == 3 && RB.wifi.state == WIFI_ST_FAILED, "wrong passphrase: still FAILED after 60 s");
+    run_us(58e6);
+    CHECK(RB.wifi.attempts == 3 && RB.wifi.state == WIFI_ST_FAILED, "wrong passphrase: still FAILED after 58 s");
+    // Then one attempt a minute, for the case that the air lost the handshakes and not the passphrase.
+    for (int n = 4; n < 7; n++) {
+        CHECK(until_ssid(F.nlog, 62e6) >= 0 && RB.wifi.attempts == n, "wrong passphrase: attempt %d a minute later", n);
+        fake_queue_event_ex(&F, E_SET_SSID, 0, 0, 0);
+        fake_queue_event_ex(&F, E_PSK_SUP, 8, 15, 0);
+        CHECK(until_state(WIFI_ST_FAILED, 1e6) && RB.wifi.reason == WIFI_R_AUTH_FAILED && RB.wifi.auth_fails == 3,
+              "wrong passphrase: attempt %d FAILED at once (state %u)", n, RB.wifi.state);
+    }
+    CHECK(until_ssid(F.nlog, 62e6) >= 0, "handshakes lost to the air: attempt 7");
+    succeed(true);
+    CHECK(until_state(WIFI_ST_JOINED, 1e6) && !RB.wifi.auth_fails && RB.wifi.reason == WIFI_R_NONE,
+          "handshakes lost to the air: joined in the end (state %u)", RB.wifi.state);
     CHECK(RB.bt.state == BT_STATE_READY && F.violations == 0, "wrong passphrase: Bluetooth READY, no violations");
     // A reason-2 deauthentication during the handshake counts the same way.
     wj_setup();
@@ -475,6 +508,7 @@ int main(void) {
     g_blobs = syn;
     test_sequences();
     test_not_found_backoff();
+    test_owed();
     test_wrong_passphrase();
     test_link_loss();
     test_busy_and_dead_radio();

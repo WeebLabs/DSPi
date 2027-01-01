@@ -11,6 +11,9 @@
 #include "radio_boot.h"
 #include "../crc32.h"
 #include "test_util.h"
+#ifdef DSPI_BT_DUO
+#include "bt_duo.h"
+#endif
 
 #define PASS_US        80.0
 #define CALL_BUDGET_US 100.0   // slice 60 us + one backplane access (about 25 us) + margin
@@ -756,6 +759,11 @@ static void test_bt_stagger(void) {
 
 static BtHost g_lh;
 static BtLink g_link;
+#ifdef DSPI_BT_DUO
+static BtDuo g_lduo;   // the link's splitter: one host, so everything below must hold unchanged
+static BtHost g_lhp;   // test_bt_link_duo() alone: a second host on it, the headphones'
+static bool g_link_two;
+#endif
 
 static void link_force(void);
 
@@ -766,6 +774,17 @@ static void link_connected(void) {
     CHECK(bt_run(3e6), "link gate: Bluetooth READY");
     memset(&g_link, 0, sizeof g_link);
     g_link.host = &g_lh;
+#ifdef DSPI_BT_DUO
+    memset(&g_lduo, 0, sizeof g_lduo);
+    g_lduo.phone = &g_lh;
+    if (g_link_two) {
+        memset(&g_lhp, 0, sizeof g_lhp);
+        g_lhp.ops.source = true;
+        g_lduo.hp = &g_lhp;
+        g_lduo.hp_scan = BT_SCAN_PAGE;
+    }
+    g_link.duo = &g_lduo;
+#endif
     bt_ctl_attach(&RB.bt, &g_link);
     link_force();
 }
@@ -782,6 +801,20 @@ static void link_force(void) {
     g_lh.scan = g_lh.scan_set = 0;
     g_lh.connected = true;
     g_lh.handle = 0x000B;
+#ifdef DSPI_BT_DUO
+    if (g_lduo.hp) {   // the second host likewise, on a handle of its own; nothing is out and nothing to write
+        g_lhp.state = BT_HOST_READY;
+        g_lhp.waiting = false;
+        g_lhp.cmd_credits = 1;
+        g_lhp.scan = g_lhp.scan_set = 0;
+        g_lhp.connected = true;
+        g_lhp.handle = 0x000C;
+        g_lduo.hp_up = true;
+        g_lduo.owner = BT_DUO_NONE;
+        g_lduo.credits = 1;
+        g_lduo.scan_set = 0;
+    }
+#endif
     passes(200);
 }
 
@@ -802,6 +835,57 @@ static double link_wait_recs(uint32_t want, double max_us) {
     while (g_link.rx_recs < want && F.now - t0 < max_us) pass();
     return F.now - t0;
 }
+
+#ifdef DSPI_BT_DUO
+// An L2CAP echo request on a link: the host connected on that handle answers it.
+static void link_echo(uint16_t handle, uint8_t id) {
+    uint8_t p[14] = { 0, 0, 10, 0, 6, 0, 0x01, 0x00, 0x08, 0, 2, 0, 0xA5, 0x5A };
+    p[0] = (uint8_t)handle;
+    p[1] = (uint8_t)(0x20u | handle >> 8);
+    p[9] = id;
+    fake_bt_queue(&F, 2, p, sizeof p);
+}
+
+// Two hosts on the link's splitter, each connected on a handle: a record reaches the host of its handle, and
+// that host's answer leaves through the ring.
+static void test_bt_link_duo(void) {
+    g_link_two = true;
+    link_connected();
+    g_link_two = false;
+    CHECK(g_link.duo == &g_lduo && g_lduo.hp == &g_lhp && g_lhp.connected && g_lh.connected, "link duo: two hosts on the link, both connected");
+    CHECK(g_lh.acl_credits_max == 2 && g_lhp.acl_credits_max == 3, "link duo: ACL packets, phone %u and headphones %u", g_lh.acl_credits_max,
+          g_lhp.acl_credits_max);
+    static const struct { uint16_t handle; uint8_t id; } k[2] = { { 0x000C, 0x31 }, { 0x000B, 0x32 } };
+    for (int i = 0; i < 2; i++) {
+        BtHost *to = i ? &g_lh : &g_lhp, *other = i ? &g_lhp : &g_lh;
+        const char *who = i ? "phone" : "headphone";
+        uint16_t in = to->n[BT_N_ACL_IN], out = to->n[BT_N_ACL_OUT], oin = other->n[BT_N_ACL_IN], oout = other->n[BT_N_ACL_OUT];
+        uint32_t recs = g_link.rx_recs, h2b = F.bt_h2b_recs;
+        link_echo(k[i].handle, k[i].id);
+        double dt = link_wait_recs(recs + 1u, 20000.0);
+        CHECK(g_link.rx_recs == recs + 1u && to->n[BT_N_ACL_IN] == in + 1 && other->n[BT_N_ACL_IN] == oin,
+              "link duo: a record for handle %04X reaches the %s host alone, in %.0f us", k[i].handle, who, dt);
+        int n = 0;
+        while (F.bt_h2b_recs == h2b && n++ < 50) pass();
+        const FakeBtRec *r = fake_bt_h2b(&F, h2b);
+        CHECK(F.bt_h2b_recs == h2b + 1u && n <= 4 && to->n[BT_N_ACL_OUT] == out + 1 && other->n[BT_N_ACL_OUT] == oout,
+              "link duo: the %s host's answer leaves through the ring in %d passes", who, n);
+        CHECK(r && r->type == 2 && r->len == 14 && r->data[0] == (uint8_t)k[i].handle && !(r->data[1] & 0x0F) && r->data[6] == 0x01 &&
+              r->data[8] == 0x09 && r->data[9] == k[i].id && r->data[12] == 0xA5,
+              "link duo: it is the echo of the %s's request, on its handle", who);
+        passes(50);
+    }
+    // A record for a handle neither is connected on: counted, taken by no host, and nothing is sent for it.
+    uint16_t in_p = g_lh.n[BT_N_ACL_IN], in_h = g_lhp.n[BT_N_ACL_IN];
+    uint32_t recs = g_link.rx_recs, h2b = F.bt_h2b_recs;
+    link_echo(0x0033, 0x33);
+    link_wait_recs(recs + 1u, 20000.0);
+    passes(50);
+    CHECK(g_link.rx_recs == recs + 1u && g_lduo.stray == 1 && g_lhp.n[BT_N_ACL_IN] == in_h && g_lh.n[BT_N_ACL_IN] == in_p && F.bt_h2b_recs == h2b,
+          "link duo: a record for no link is counted and dropped (%u stray)", g_lduo.stray);
+    CHECK(F.violations == 0, "link duo: no violations (%s)", F.first_violation);
+}
+#endif
 
 static void test_bt_link_gate(void) {
     link_connected();
@@ -903,7 +987,14 @@ static void test_bt_link_gate(void) {
     CHECK(F.violations == 0, "link gate: no violations (%s)", F.first_violation);
     printf("link gate: idle %.0f ring reads/s, %.1f per packet, worst %.0f us without the interrupt; streaming %.0f/s, "
            "worst %.0f us\n", rate, per, worst, srate, sworst);
+    CHECK(!bt_ctl_resets(&RB.bt), "link gate: nothing of an earlier link is left while one runs");
     bt_ctl_detach(&RB.bt, &RB.bus);
+    CHECK(bt_ctl_resets(&RB.bt), "link gate: after a detach the controller still has the link");
+    uint16_t up = RB.bt.readies;
+    pass();
+    CHECK(bt_ctl_resets(&RB.bt) && RB.bt.readies == up, "link gate: and until its reset is through");
+    for (int n = 0; n < 100000 && RB.bt.readies == up; n++) pass();
+    CHECK(RB.bt.readies != up && !bt_ctl_resets(&RB.bt), "link gate: then no more");
 }
 
 // ---- link mode payload reads that do not wait: the bus is leased between passes ----
@@ -1470,6 +1561,9 @@ int main(int argc, char **argv) {
     test_bt_irq_line();
     test_bt_stagger();
     test_bt_link_gate();
+#ifdef DSPI_BT_DUO
+    test_bt_link_duo();
+#endif
     test_bt_async_rx();
     test_svc_due();
     test_poll_gate();

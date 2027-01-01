@@ -239,6 +239,44 @@ static void test_bonds(void) {
     CHECK(radio_store_bond_count(&a) == 1 && seq_at(&a, 0) == 1, "pairing after a forget starts over");
 }
 
+#ifdef DSPI_BT_SOURCE
+// Bluetooth as a source: the fields at the record's end, and one pair of headphones among phones.
+static void test_source(void) {
+    RadioStoreRec r;
+    radio_store_defaults(&r);
+    CHECK(!r.bt_src && offsetof(RadioStoreRec, bt_src) == 377 && offsetof(RadioStoreRec, bt_src_addr) == 378 &&
+          sizeof r.reserved == 13, "at the record's end; an older record receives");
+    uint8_t b[RADIO_STORE_BOND_LEN], hp[6], old[6];
+    for (uint8_t i = 1; i <= 3; i++) make_bond(b, i), radio_store_bond_put(&r, b);
+    memcpy(old, r.bonds[0] + RADIO_BOND_ADDR, 6);
+    memcpy(hp, r.bonds[1] + RADIO_BOND_ADDR, 6);
+    RadioStoreRec was = r;
+    static const uint8_t none[6] = { 9, 9, 9, 9, 9, 9 }, zero[RADIO_STORE_BOND_LEN];
+    CHECK(!radio_store_src_choose(&r, none) && !memcmp(&r, &was, sizeof r), "no bond: no choice");
+    CHECK(radio_store_src_choose(&r, hp) && !memcmp(r.bt_src_addr, hp, 6), "chosen");
+    CHECK((r.bonds[1][RADIO_BOND_TYPE] & RADIO_BOND_IS_HP) && !memcmp(r.bonds[1], was.bonds[1], RADIO_BOND_TYPE), "marked, its key kept");
+    CHECK(!memcmp(r.bonds[0], was.bonds[0], sizeof r.bonds[0]) && !memcmp(r.bonds[2], was.bonds[2], 6 * RADIO_STORE_BOND_LEN), "phones untouched");
+    radio_store_src_forget(&r, old);   // headphones replaced before the write: the named ones go
+    CHECK(!memcmp(r.bonds[0], zero, sizeof zero) && radio_store_bond_count(&r) == 2 && !memcmp(r.bt_src_addr, zero, 6), "forgets the named bond");
+    radio_store_src_choose(&r, hp);
+    radio_store_src_forget(&r, hp);
+    CHECK(radio_store_bond_count(&r) == 1 && !memcmp(r.bonds[1], zero, sizeof zero), "the phone stays");
+    radio_store_src_choose(&r, r.bonds[2] + RADIO_BOND_ADDR);
+    // The input's list and its "forget" are about phones: the chosen headphones are neither counted nor forgotten.
+    radio_store_defaults(&r);
+    for (uint8_t i = 1; i <= 4; i++) make_bond(b, i), radio_store_bond_put(&r, b);
+    radio_store_src_choose(&r, r.bonds[3] + RADIO_BOND_ADDR);   // earlier headphones: replaced below
+    memcpy(hp, r.bonds[1] + RADIO_BOND_ADDR, 6);
+    radio_store_src_choose(&r, hp);
+    CHECK(radio_store_bond_count(&r) == 3, "headphones are no paired phone (%u)", radio_store_bond_count(&r));
+    was = r;
+    CHECK(radio_store_forget_bonds(&r) && !radio_store_bond_count(&r), "the phones are forgotten");
+    CHECK(!memcmp(r.bonds[1], was.bonds[1], RADIO_STORE_BOND_LEN) && !memcmp(r.bt_src_addr, hp, 6), "the chosen headphones stay, key and choice");
+    CHECK(!memcmp(r.bonds[0], zero, sizeof zero) && !memcmp(r.bonds[2], zero, sizeof zero) && !memcmp(r.bonds[3], zero, sizeof zero), "nobody else does");
+    CHECK(!radio_store_forget_bonds(&r), "a second forget changes nothing");
+}
+#endif
+
 int main(void) {
     test_layout();
     test_corruption();
@@ -246,5 +284,8 @@ int main(void) {
     test_transforms();
     test_forget();
     test_bonds();
+#ifdef DSPI_BT_SOURCE
+    test_source();
+#endif
     return test_summary("radio_store_test");
 }

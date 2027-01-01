@@ -30,6 +30,9 @@
 #include "adat_output.h"
 #include "output_s24.h"
 #include "matrix_mix.h"
+#ifdef DSPI_BT_SOURCE
+#include "radio/bt_tap.h"
+#endif
 #include "loopback.h"   // DSPI_LOOPBACK slot-0 capture tap (self-guarded; empty otherwise)
 #include "output_latency.h"
 #if DSPI_RADIO
@@ -108,7 +111,11 @@ static uint32_t cpu0_load_q8 = 0;         // EMA in Q8 fixed point (0-25600 = 0-
 #if DSPI_RADIO
 // Main-loop work outside the packet meter, Q8 percent, summed before the one rounding.
 static inline uint32_t cpu0_shares_q8(void) {
+#ifdef DSPI_BT_SOURCE
+    return ((uint32_t)spdif_decode_cpu_pct << 8) + bt_audio_cpu_q8 + bt_src_cpu_q8 + wireless_cpu_q8;
+#else
     return ((uint32_t)spdif_decode_cpu_pct << 8) + bt_audio_cpu_q8 + wireless_cpu_q8;
+#endif
 }
 
 void cpu0_load_idle_publish(void) {
@@ -336,6 +343,11 @@ uint8_t __noinline DSP_TIME_CRITICAL output_pairs_meter_finalize(int first_pair,
             int out = l + k;
             rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], n);
             pk[out] = conv ? output_block_to_s24_inplace(buf_out[out], n) : 0.0f;
+#ifdef DSPI_BT_SOURCE
+            // Ahead of the delay lines, which align speakers. A disabled output is silence.
+            if (bt_tap.put && bt_tap.pair == (uint8_t)(l / 2))
+                bt_tap_put((unsigned)k, en[k] ? (const int32_t *)buf_out[out] : NULL, n);
+#endif
             if (dly)
                 delay24_run(out, (delay_s24_t *)buf_out[out], delay_widx, n, en[k]);
         }
@@ -391,6 +403,9 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // those rows instead and never sets a bit.
     uint8_t slot_silent = 0;
     if (!rings_admit && sample_count) output_ring_drops++;
+#ifdef DSPI_BT_SOURCE
+    bt_tap_begin(rings_admit ? sample_count : 0u);   // before core 1 gets its pairs
+#endif
 
     // Watermark tracking is diagnostic-only; run at lower cadence to keep
     // the packet callback lean under heavy DSP/output load.
