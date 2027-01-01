@@ -207,7 +207,7 @@ static const tusb_desc_device_t device_descriptor = {
     11, TUSB_DESC_CS_INTERFACE, AUDIO_CS_AS_INTERFACE_FORMAT_TYPE, 0x01, \
         (nch), (bits) / 8, (bits), 0x01, RATE_LE(48000), \
     9, TUSB_DESC_ENDPOINT, AUDIO_OUT_ENDPOINT, 0x05, \
-        U16_TO_U8S_LE(AUDIO_EP_MAX_PKT), 0x01, 0x00, AUDIO_IN_ENDPOINT, \
+        U16_TO_U8S_LE(AUDIO_ISO_OUT_MPS(48U, (nch), (bits))), 0x01, 0x00, AUDIO_IN_ENDPOINT, \
     7, TUSB_DESC_CS_ENDPOINT, AUDIO_CS_EP_SUBTYPE_GENERAL, 0x01, 0x00, U16_TO_U8S_LE(0x0000), \
     9, TUSB_DESC_ENDPOINT, AUDIO_IN_ENDPOINT, 0x11, U16_TO_U8S_LE(3), 0x01, 0x02, 0x00
 
@@ -340,7 +340,7 @@ const uint8_t usb_config_descriptor[] = {
     TUSB_DESC_ENDPOINT,
     AUDIO_OUT_ENDPOINT,                 // bEndpointAddress
     0x05,                               // bmAttributes: iso, async
-    U16_TO_U8S_LE(AUDIO_EP_MAX_PKT),    // wMaxPacketSize = 582
+    U16_TO_U8S_LE(AUDIO_ISO_OUT_MPS(96U, 2U, 16U)),  // wMaxPacketSize = 388
     0x01,                               // bInterval
     0x00,                               // bRefresh
     AUDIO_IN_ENDPOINT,                  // bSynchAddress (feedback EP)
@@ -400,7 +400,7 @@ const uint8_t usb_config_descriptor[] = {
     TUSB_DESC_ENDPOINT,
     AUDIO_OUT_ENDPOINT,
     0x05,
-    U16_TO_U8S_LE(AUDIO_EP_MAX_PKT),
+    U16_TO_U8S_LE(AUDIO_ISO_OUT_MPS(96U, 2U, 24U)),  // wMaxPacketSize = 582
     0x01,
     0x00,
     AUDIO_IN_ENDPOINT,
@@ -589,6 +589,16 @@ _Static_assert(sizeof(usb_config_descriptor) == CONFIG_TOTAL_LEN,
                "usb_config_descriptor byte count must equal CONFIG_TOTAL_LEN");
 
 const uint16_t usb_config_descriptor_len = CONFIG_TOTAL_LEN;
+
+// The EP buffer, the receive scratch and the ring slot are sized once, at
+// AUDIO_EP_MAX_PKT, so the largest alt of each platform must fit in it.
+_Static_assert(AUDIO_ISO_OUT_MPS(96U, 2U, 24U) <= AUDIO_EP_MAX_PKT,
+               "stereo iso OUT packet exceeds AUDIO_EP_MAX_PKT");
+#if PICO_RP2350
+_Static_assert(AUDIO_ISO_OUT_MPS(48U, 8U, 16U) <= AUDIO_EP_MAX_PKT &&
+               AUDIO_ISO_OUT_MPS(48U, 4U, 24U) <= AUDIO_EP_MAX_PKT,
+               "multichannel iso OUT packet exceeds AUDIO_EP_MAX_PKT");
+#endif
 
 // Per-alt EP descriptor pointers consumed by the UAC1 class driver, indexed
 // [alt-1].  RP2350 adds multichannel alts 3..6 at indices [2..5].

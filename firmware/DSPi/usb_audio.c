@@ -586,12 +586,10 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
 
     uint32_t bytes_per_frame = (uint32_t)channels * (bit_depth / 8u);
     uint32_t sample_count = data_len / bytes_per_frame;
-    // Clamp to the fixed decode-buffer depth.  The iso OUT EP is armed for
-    // AUDIO_EP_MAX_PKT (788 on RP2350 to fit 8-channel frames); a conformant
-    // host never sends more than ~1 ms of audio per frame (<=97 stereo / 49
-    // eight-channel samples), but a non-conformant host or USB anomaly could
-    // deliver a larger transfer.  Without this guard a 16-bit stereo packet of
-    // 788 B would decode 197 samples and overrun buf_l/buf_r[192].
+    // Clamp to the fixed decode-buffer depth.  The iso OUT EP is armed for the
+    // current alt's wMaxPacketSize (<=97 stereo / 49 multichannel samples), but
+    // a packet still queued across a format change could decode as more: 784 B
+    // read as 16-bit stereo is 196 samples and would overrun buf_l/buf_r[192].
     if (sample_count > AUDIO_BUFFER_SAMPLES) sample_count = AUDIO_BUFFER_SAMPLES;
 
     // USB-specific gap detection + sync tracking
@@ -802,6 +800,7 @@ static struct {
     uint8_t as_itf;
     uint8_t vendor_itf;      // 0xFF = not claimed
     uint8_t cur_alt;         // Current AS alt setting (0..6 on RP2350, 0..2 on RP2040)
+    uint16_t data_mps;       // wMaxPacketSize of the open data OUT alt; every xfer queues exactly this
     bool    ep_data_open;
     bool    ep_fb_open;
     bool    notify_ep_open;  // Interrupt IN EP 0x83 on the vendor interface
@@ -990,7 +989,7 @@ static uint16_t uac1_driver_open(uint8_t rhport, tusb_desc_interface_t const *it
 // Arm a fresh data OUT xfer.  Called once on alt>0 activation and from xfer_cb
 // completion.
 static inline void uac1_arm_data_out(uint8_t rhport) {
-    usbd_edpt_xfer(rhport, AUDIO_OUT_ENDPOINT, ep_out_buf, AUDIO_EP_MAX_PKT);
+    usbd_edpt_xfer(rhport, AUDIO_OUT_ENDPOINT, ep_out_buf, uac1.data_mps);
 }
 
 // Arm a fresh feedback IN xfer with the current 10.14 feedback value.
@@ -1044,6 +1043,7 @@ static bool uac1_open_stream_eps(uint8_t rhport, uint8_t alt) {
     usbd_edpt_stall(rhport, AUDIO_IN_ENDPOINT);
     usbd_edpt_clear_stall(rhport, AUDIO_IN_ENDPOINT);
 
+    uac1.data_mps = tu_edpt_packet_size((tusb_desc_endpoint_t const *)data_ep);
     uac1.ep_data_open = true;
     uac1.ep_fb_open = true;
 

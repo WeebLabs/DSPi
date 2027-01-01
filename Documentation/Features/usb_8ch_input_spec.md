@@ -103,9 +103,11 @@ continues to work for 2-channel control.
 
 ## USB / electrical
 
-- Iso OUT endpoint max packet (`AUDIO_EP_MAX_PKT`) rises to **788** on RP2350
+- Iso OUT endpoint buffer (`AUDIO_EP_MAX_PKT`) rises to **788** on RP2350
   (48 frames × 8 ch × 2 B = 768 + one jitter frame), under the 1023-byte full-speed
   isochronous ceiling. The USB ring slot (`USB_RING_MAX_PKT`) matches. RP2040 stays at 582.
+  Each alt declares only what its own format needs as `wMaxPacketSize` (`AUDIO_ISO_OUT_MPS`),
+  784 for 8 channels, because hosts reserve bus bandwidth from it.
 - `USB_BCD_DEVICE` bumped (0x0201 → 0x0202) so Windows re-reads the descriptor.
 - Asynchronous feedback (EP 0x82, 10.14 format) is unchanged — it is rate-based and
   independent of channel count.
@@ -125,7 +127,7 @@ timing before release.
    build. RP2350 `usb_config_descriptor` is 265 bytes; RP2040 is 207 (unchanged).
 2. Enumerate (`lsusb -v` / USBView) on RP2350: confirm alts 0-3, alt 3 Format Type I =
    8ch/16-bit/48 kHz only, Input Terminal `bNrChannels=8` / `wChannelConfig=0x063F`, iso OUT
-   max-packet 788. Diff the RP2040 descriptor against the pre-change dump to confirm it is
+   max-packet 784. Diff the RP2040 descriptor against the pre-change dump to confirm it is
    byte-identical (apart from `bcdDevice`).
 3. Host (Windows + macOS): both 2-channel and 8-channel formats appear; selecting 8ch sets
    alt 3 and locks 48 kHz; stereo formats unaffected.
