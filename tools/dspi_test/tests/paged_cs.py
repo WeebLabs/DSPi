@@ -95,6 +95,9 @@ def pcs_reads_shape(dev, profile, chk):
     chk.ok(cfg[1] < caps[0], f"DISPLAY_CONFIG home page {cfg[1]} below the page count {caps[0]}")
     chk.ok(cfg[10] == 0 or 10 <= cfg[10] <= 250, f"DISPLAY_CONFIG scroll step {cfg[10]} is 0 or 10-250")
     chk.eq(cfg[11], 0, "DISPLAY_CONFIG reserved")
+    pwr = dev.pget("CS.DISPLAY_POWER")
+    chk.eq(len(pwr), 4, "DISPLAY_POWER length")
+    chk.ok(pwr[2] <= 3 and pwr[3] == 0, f"DISPLAY_POWER flags {pwr[2]:#04x} known, reserved {pwr[3]} is 0")
     for p in range(lim["pages"]):
         pg = dev.pget("CS.DISPLAY_PAGE", addr=p)
         chk.eq(len(pg), 24, f"DISPLAY_PAGE {p} length")
@@ -103,6 +106,7 @@ def pcs_reads_shape(dev, profile, chk):
     chk.eq(len(ds), 8, "DISPLAY_STATUS length")
     chk.in_range(ds[0], 0, 3, "display init state")
     chk.ok(ds[1] < caps[0] or ds[1] == 0xFF, f"display current page {ds[1]}")
+    chk.ok(ds[2] < 0x0C, f"display flags {ds[2]:#04x}: none unknown, not dimmed and off at once")
     chk.ok(ds[3] < caps[1], f"display model {ds[3]} below the model count {caps[1]}")
     chk.eq(ds[6:], b"\0\0", "DISPLAY_STATUS reserved")
 
@@ -119,7 +123,7 @@ def pcs_address_errors(dev, profile, chk):
                ("CS.MACRO_STEP", lim["steps"] << 8), ("CS.MACRO_STEP", lim["macros"]),
                ("CS.AUX_STATE", lim["slots"]), ("CS.AUX_LEVEL", lim["slots"]), ("CS.DISPLAY_PAGE", lim["pages"])]
     bad_get += [(n, 1) for n in ("CS.CAPS", "CS.STATUS", "CS.EXT_STATUS", "CS.IR_LEARN_STATUS", "CS.AUX_ALL",
-                                 "CS.DISPLAY_CONFIG", "CS.DISPLAY_CAPS", "CS.DISPLAY_STATUS")]
+                                 "CS.DISPLAY_CONFIG", "CS.DISPLAY_CAPS", "CS.DISPLAY_STATUS", "CS.DISPLAY_POWER")]
     for name, a in bad_get:
         expect_stall(chk, lambda: dev.pget(name, addr=a), "VC_ERR_ADDRESS", f"GET {name} @0x{a:04X}")
     bad_set = [("CS.BINDING", lim["slots"], 24), ("CS.SLOT_NAME", lim["slots"], 4), ("CS.IR_CMD", lim["ir"], 16),
@@ -127,6 +131,7 @@ def pcs_address_errors(dev, profile, chk):
                ("CS.MACRO_STEP", lim["steps"] << 8, 12), ("CS.MACRO_FIRE", lim["macros"], 0),
                ("CS.AUX_STATE", lim["slots"], 1), ("CS.AUX_LEVEL", lim["slots"], 2),
                ("CS.DISPLAY_PAGE", lim["pages"], 24), ("CS.DISPLAY_CONFIG", 1, 12),
+               ("CS.DISPLAY_POWER", 1, 4),
                ("CS.MACRO_CANCEL", 1, 0), ("CS.IR_LEARN_CANCEL", 1, 0)]
     for name, a, n in bad_set:
         expect_stall(chk, lambda: dev.pset(name, bytes(n), addr=a), "VC_ERR_ADDRESS", f"SET {name} @0x{a:04X}")
@@ -142,7 +147,8 @@ def pcs_length_and_direction(dev, profile, chk):
                ("CS.IR_CMD", 15), ("CS.IR_CMD", 17), ("CS.MACRO_HEADER", 35),
                ("CS.MACRO_STEP", 11), ("CS.MACRO_STEP", 13), ("CS.AUX_STATE", 0), ("CS.AUX_STATE", 2),
                ("CS.AUX_LEVEL", 1), ("CS.DISPLAY_CONFIG", 11), ("CS.DISPLAY_CONFIG", 13),
-               ("CS.DISPLAY_PAGE", 23), ("CS.DISPLAY_PAGE", 25), ("CS.MACRO_FIRE", 1), ("CS.MACRO_CANCEL", 1),
+               ("CS.DISPLAY_PAGE", 23), ("CS.DISPLAY_PAGE", 25), ("CS.DISPLAY_POWER", 3), ("CS.DISPLAY_POWER", 5),
+               ("CS.MACRO_FIRE", 1), ("CS.MACRO_CANCEL", 1),
                ("CS.IR_LEARN_ARM", 1), ("CS.IR_LEARN_CANCEL", 1)]
     for name, n in bad_len:
         expect_stall(chk, lambda: dev.pset(name, bytes(n)), "VC_ERR_LENGTH", f"{n}-byte SET {name}")
@@ -269,11 +275,17 @@ def pcs_records_roundtrip_and_save(dev, profile, chk):
         put("CS.DISPLAY_PAGE", full, page, 0x50 | page)
         chk.eq(dev.pget("CS.DISPLAY_PAGE", addr=page), full[:23] + b"\0", "a 19-byte label keeps a NUL terminator")
 
+        power = bytes([30, 20, 1, 0])                 # dim after 5 min, off after 20 min, DIM_PLAYING
+        put("CS.DISPLAY_POWER", power, 0, 0x50)
+        chk.eq(dev.pget("CS.DISPLAY_POWER"), power, "DISPLAY_POWER round trip")
+
         # Refused records leave the stored one alone and post their reason.
         for name, a, tag, payload, why, what in (
                 ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17), INVALID_TARGET, "no channels"),
                 ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17, targets=0x8001), INVALID_TARGET,
                  "one unknown channel"),
+                ("CS.DISPLAY_POWER", 0, 0x50, bytes([1, 1, 0x04, 0]), INVALID_VALUE, "an unknown flag"),
+                ("CS.DISPLAY_POWER", 0, 0x50, bytes([1, 1, 0, 1]), INVALID_VALUE, "a reserved byte set"),
                 ("CS.IR_CMD", sub, 0x80 | sub, ir_cmd(3, 4, targets=0x01, code=1), INVALID_TARGET,
                  "channels on an untargeted noun"),
                 ("CS.IR_CMD", sub, 0x80 | sub, ir_cmd(18, 4, targets=0x03, flags=0x20, code=1), INVALID_VALUE,
@@ -290,6 +302,7 @@ def pcs_records_roundtrip_and_save(dev, profile, chk):
         put("CS.DISPLAY_CONFIG", bytes(cfg), 0, 0x50)
         chk.eq(dev.pget("CS.DISPLAY_CONFIG"), bytes(cfg), "DISPLAY_CONFIG round trip")
         chk.eq(dev.pget("CS.DISPLAY_CAPS")[0], lim["pages"], "DISPLAY_CAPS unchanged by a config write")
+        chk.eq(dev.pget("CS.DISPLAY_POWER"), power, "DISPLAY_POWER unchanged by a config write")
         # A silent device may save a second after the last write, so look right after one.
         put("CS.DISPLAY_CONFIG", snap["display"], 0, 0x50)
         chk.eq(cs_status(dev)["dirty"], 1, "a written record waits to be saved")

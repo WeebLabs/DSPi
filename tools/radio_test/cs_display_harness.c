@@ -5,7 +5,7 @@
  * and stream summaries.
  *
  *   cs_display_harness           sample frames of the now playing pages (16x2, 20x4, 128x64)
- *   cs_display_harness --check   assertions only: panel equals the driver's lines, rows step in phase
+ *   cs_display_harness --check   assertions only: panel equals the driver's lines, rows step in phase, dim and off
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -71,8 +71,14 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 };
 static float g_gain[NUM_OUTPUT_CHANNELS];
 
+static float g_level = -60.0f;   // loudest input, dBFS; -60 is the meter floor
+static bool g_suspended;         // the USB host sleeps
+volatile uint8_t active_input_source = INPUT_SOURCE_USB;
+bool tud_suspended(void) { return g_suspended; }
+
 float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
     (void)index;
+    if (noun == CS_NOUN_INPUT_LEVEL_MAX) return g_level;
     if (noun == CS_NOUN_OUTPUT_GAIN) return g_gain[target];
     if (noun == CS_NOUN_WIFI_RSSI) return g_rssi;
     if (noun == CS_NOUN_BT_SIGNAL) return g_bt_signal;
@@ -119,6 +125,9 @@ static bool g_mode8 = true, g_half, g_cgram;
 static uint8_t g_hi, g_prev = 0;
 static uint8_t g_fb[8][132], g_page, g_col;   // SSD1306 / SH1106
 static int g_ox_state;                        // 0 control byte next, 1 command, 2 command argument, 3 data
+static bool g_lit;                            // display on
+static uint8_t g_contrast, g_precharge, g_vcomh;
+static uint32_t g_power_cmds;                 // contrast, precharge, VCOMH, on and off commands taken
 
 // US2066 extended-set bytes land here as stray addresses before the clear; the CGRAM upload readdresses each glyph.
 static void hd_byte(uint8_t b, bool rs) {
@@ -162,28 +171,40 @@ static void panel_word(uint32_t w) {
     if (g_ox_state == 0) g_ox_state = b == 0x40 ? 3 : 1;
     else if (g_ox_state == 3) {
         if (g_col < 132) g_fb[g_page][g_col++] = b;
+    } else if (g_ox_state == 2) {
+        if (cmd == 0x81) g_contrast = b;
+        else if (cmd == 0xD9) g_precharge = b;
+        else if (cmd == 0xDB) g_vcomh = b;
     } else if (g_ox_state == 1) {
         cmd = b;
+        g_power_cmds += b == 0x81 || b == 0xD9 || b == 0xDB || b == 0xAE || b == 0xAF;
         if ((b & 0xF0) == 0xB0) g_page = b & 7;
         else if (b < 0x10) g_col = (uint8_t)((g_col & 0xF0) | b);
         else if (b < 0x20) g_col = (uint8_t)((g_col & 0x0F) | (b & 0x0F) << 4);
+        else if (b == 0xAE || b == 0xAF) g_lit = b == 0xAF;
+        g_ox_state = 2;
     }
-    (void)cmd;
     if (w & TXW_STOP) g_ox_state = 0;
 }
 
 static uint32_t g_words;   // bus words the panel has taken
+static uint32_t g_hash;    // over every word and the ms it went out
+static uint32_t g_rate, g_tick_words;   // words the bus takes a tick, 0 = no limit
 static void capture(void) {
-    if (g_hw.data_cmd != NO_WORD) panel_word(g_hw.data_cmd), g_words++;
+    if (g_hw.data_cmd != NO_WORD) {
+        panel_word(g_hw.data_cmd), g_words++, g_tick_words++;
+        g_hash = (g_hash ^ g_hw.data_cmd ^ g_t << 12) * 16777619u;
+    }
     g_hw.data_cmd = NO_WORD;
 }
 size_t i2c_get_write_available(i2c_inst_t *i) {
     (void)i;
     capture();   // the word written since the last call
-    return 16;
+    return g_rate && g_tick_words >= g_rate ? 0 : 16;
 }
 
 static void tick(void) {
+    g_tick_words = 0;
     cs_display_tick();
     capture();
     g_t++;
@@ -902,6 +923,387 @@ static void label_checks(void) {
     memset(&g_stored, 0, sizeof g_stored);
 }
 
+// ---- Dim and off (CS.DISPLAY_POWER) ----
+
+// What the glass shows, from the registers the panel was sent; -1 for a mixture.
+static int glass(void) {
+    if (!g_lit) return DPANEL_OFF;
+    if (g_contrast == 0x01 && g_precharge == 0x11 && g_vcomh == 0x20) return DPANEL_DIM;
+    return g_contrast == (s_disp.cfg.brightness ? s_disp.cfg.brightness : 0x7F) && g_precharge == 0xF1 &&
+           g_vcomh == 0x40 ? DPANEL_ON : -1;
+}
+
+static uint8_t status_flags(void) {
+    CsDisplayStatus st;
+    control_surfaces_get_display_status(&st);
+    return st.flags & 0x0Cu;
+}
+
+static uint8_t set_power(uint8_t dim, uint8_t off, uint8_t flags) {
+    CsDisplayPower p = {dim, off, flags, 0};
+    return control_surfaces_apply_display_power(&p);
+}
+
+// A panel showing one output gain in silence, with the host awake; g_t is 0 at the SET.
+static void power_setup(uint8_t model, uint8_t dim, uint8_t off, uint8_t flags) {
+    g_level = -60.0f, g_suspended = false, active_input_source = INPUT_SOURCE_USB;
+    g_gain[0] = -10.0f;
+    s_ms = 0;   // renders and polls fall in the same milliseconds every time
+    setup(model, CS_NOUN_BT_BITRATE, 0, 0);
+    CsDisplayPage p = {CS_NOUN_OUTPUT_GAIN, 0, 0x1, CS_DPAGE_ACTIVE, ""};
+    control_surfaces_apply_display_page(0, &p);
+    check(set_power(dim, off, flags) == 0, "power %u %u %u taken", dim, off, flags);
+    g_t = 0;
+}
+
+static void run_for(uint32_t ms) { run_to(g_t + ms); }
+
+static void expect(int want, const char *what) {
+    static const uint8_t bits[] = {0, 4, 8};
+    check(glass() == want && status_flags() == bits[want], "%s: panel state %d, status 0x%02x, want state %d", what, glass(),
+          status_flags(), want);
+}
+
+// Runs for ms and tells whether the panel stayed in one state throughout.
+static bool stays(int want, uint32_t ms) {
+    bool ok = glass() == want;
+    for (uint32_t end = g_t + ms; g_t < end;) tick(), ok &= glass() == want;
+    return ok;
+}
+
+static const uint8_t k_oled = CS_DISP_MODEL_SSD1306_128X64;
+
+static void power_default_checks(void) {
+    // All zero: nothing but rows goes out, however long the silence and the host's sleep.
+    power_setup(k_oled, 0, 0, 0);
+    uint32_t cmds = g_power_cmds;
+    g_suspended = true;
+    run_for(40u * 60000u);
+    check(g_power_cmds == cmds && glass() == DPANEL_ON && !status_flags(), "all zero: %u power commands", g_power_cmds - cmds);
+    // A setting adds no traffic before it acts: the same words in the same milliseconds.
+    uint32_t hash[2];
+    for (int i = 0; i < 2; i++) {
+        power_setup(k_oled, i ? 2 : 0, 0, i ? CS_DPWR_DIM_PLAYING : 0);
+        g_hash = 0;
+        for (int k = 0; k < 19; k++) g_gain[0] -= 1.0f, run_for(500);
+        cs_display_note_adjust(CS_NOUN_OUTPUT_GAIN, 0x1, 0);
+        run_for(5000);
+        hash[i] = g_hash;
+    }
+    check(hash[0] == hash[1], "a setting that has not acted yet leaves the I2C stream as it was");
+}
+
+static void power_time_checks(void) {
+    power_setup(k_oled, 3, 2, 0);
+    check(stays(DPANEL_ON, 29990), "bright until 30 s");
+    run_for(20);
+    expect(DPANEL_DIM, "dim after 30 s");
+    check(stays(DPANEL_DIM, 89970), "dim until 2 min");
+    run_for(20);
+    expect(DPANEL_OFF, "off after 2 min");
+    // The dark panel keeps taking rows, and a control wakes it on the pop-up.
+    g_gain[0] = -11.5f;
+    s_poll_cache[0] = -11.5f;   // not a host change
+    check(stays(DPANEL_OFF, 300) && row_is(3, "-11.5 dB"), "off, with the memory kept current");
+    cs_display_note_adjust(CS_NOUN_OUTPUT_GAIN, 0x1, 0);
+    run_for(3);
+    expect(DPANEL_ON, "a control wakes it at once");
+    check(s_ov_active, "and pops its page");
+    check(stays(DPANEL_ON, 29980), "bright for another 30 s");
+    run_for(30);
+    expect(DPANEL_DIM, "then dim again");
+    // The rest of what counts as use.
+    cs_display_note_use();
+    run_for(3);
+    expect(DPANEL_ON, "a control at its end stop wakes it");
+    run_for(30000);
+    cs_display_select_page(0);
+    run_for(3);
+    expect(DPANEL_ON, "page selection wakes it");
+    run_for(30000);
+    cs_display_note_remote(CS_NOUN_OUTPUT_GAIN, 0x2, 0);   // no page for it
+    run_for(3);
+    expect(DPANEL_ON, "a phone's change wakes it");
+    run_for(30000);
+    set_power(3, 2, 0);
+    run_for(3);
+    expect(DPANEL_ON, "a changed setting wakes it");
+    // A host's change of a page's item, with pop-ups on and off.
+    for (int hold = 20; hold >= 0; hold -= 20) {
+        CsDisplayCfg c = s_disp.cfg;
+        c.overlay_hold = (uint16_t)hold, c.brightness = 0xC0;
+        control_surfaces_apply_display_cfg(&c);
+        run_for(30000);
+        expect(DPANEL_DIM, "idle again");
+        g_gain[0] -= 1.0f;
+        run_for(DISP_POLL_DECIM + 50);
+        expect(DPANEL_ON, hold ? "a host's change wakes it" : "a host's change wakes it with pop-ups off");
+        check(g_contrast == 0xC0, "at the configured brightness");
+    }
+    // Off without a dim stage, and a dim stage longer than off.
+    power_setup(k_oled, 0, 1, 0);
+    check(stays(DPANEL_ON, 59990), "no dim stage: bright until 1 min");
+    run_for(20);
+    expect(DPANEL_OFF, "then off");
+    power_setup(k_oled, 255, 1, 0);
+    run_for(60010);
+    expect(DPANEL_OFF, "off comes first when it is shorter");
+    set_power(0, 0, 0);
+    run_for(3);
+    expect(DPANEL_ON, "all zero brings a dark panel back");
+}
+
+static void power_audio_checks(void) {
+    power_setup(k_oled, 1, 1, 0);
+    g_level = -59.5f;
+    run_for(200);
+    check(stays(DPANEL_ON, 300000), "audio just above the floor holds it bright");
+    g_level = -60.0f;
+    run_for(10200);
+    expect(DPANEL_DIM, "dim 10 s after the audio ends");
+    run_for(50000);
+    expect(DPANEL_OFF, "off 1 min after the audio ends");
+    g_level = -20.0f;
+    run_for(DISP_POLL_DECIM + 3);
+    expect(DPANEL_ON, "audio wakes it");
+    // DIM_PLAYING: dim while it plays, never off, and a track gap is no new start.
+    power_setup(k_oled, 2, 1, CS_DPWR_DIM_PLAYING);
+    g_level = -20.0f;
+    run_for(DISP_POLL_DECIM);   // the first audio
+    check(stays(DPANEL_ON, 19800), "DIM_PLAYING: bright for 20 s from the start");
+    run_for(300);
+    check(stays(DPANEL_DIM, 600000), "then dim, and not off, for 10 min of music");
+    g_level = -60.0f;
+    check(stays(DPANEL_DIM, 9000), "a 9 s gap");
+    g_level = -20.0f;
+    check(stays(DPANEL_DIM, 60000), "does not wake it");
+    CsDisplayPage p = {CS_NOUN_BT_TITLE, 0, 0, CS_DPAGE_ACTIVE, ""};
+    control_surfaces_apply_display_page(1, &p);
+    track("Next song", "Band", "Album", 0, 200000);
+    check(stays(DPANEL_DIM, 1000) && s_ov_active, "nor does a new track title, which still pops");
+    g_level = -60.0f;
+    check(stays(DPANEL_DIM, 11000), "an 11 s silence");
+    g_level = -20.0f;
+    run_for(DISP_POLL_DECIM + 3);
+    expect(DPANEL_ON, "ends in a new start, which wakes it");
+    track("", "", "", CS_TEXT_UNKNOWN, CS_TEXT_UNKNOWN);
+}
+
+static void power_host_checks(void) {
+    // Alone, without either time.
+    power_setup(k_oled, 0, 0, CS_DPWR_HOST_SLEEP);
+    check(stays(DPANEL_ON, 120000), "HOST_SLEEP: bright while the host is awake");
+    g_suspended = true;
+    check(stays(DPANEL_ON, 4990), "bright for 5 s of the host's sleep");
+    run_for(20);
+    expect(DPANEL_OFF, "then off");
+    cs_display_note_use();
+    run_for(3);
+    expect(DPANEL_ON, "a control wakes it");
+    run_for(5000);
+    expect(DPANEL_OFF, "for 5 s");
+    g_suspended = false;
+    run_for(3);
+    expect(DPANEL_ON, "the host's return wakes it");
+    // Another input plays on without the host; switching to it wakes the panel.
+    g_suspended = true;
+    run_for(6000);
+    expect(DPANEL_OFF, "off again");
+    active_input_source = INPUT_SOURCE_SPDIF;
+    run_for(3);
+    expect(DPANEL_ON, "another input does not need the host");
+    check(stays(DPANEL_ON, 60000), "and stays bright");
+    // The wake restarts the other times.
+    power_setup(k_oled, 1, 1, CS_DPWR_HOST_SLEEP);
+    g_suspended = true;
+    run_for(3600000);
+    g_suspended = false;
+    run_for(3);
+    check(stays(DPANEL_ON, 9900), "after an hour's sleep: bright for the dim time");
+    // Without the flag the host's sleep is nothing.
+    power_setup(k_oled, 0, 0, 0);
+    g_suspended = true;
+    check(stays(DPANEL_ON, 60000), "no HOST_SLEEP: the host's sleep is ignored");
+}
+
+static void power_edit_checks(void) {
+    power_setup(k_oled, 1, 1, CS_DPWR_DIM_PLAYING | CS_DPWR_HOST_SLEEP);
+    CsDisplayCfg c = s_disp.cfg;
+    c.edit_timeout = 0;
+    control_surfaces_apply_display_cfg(&c);
+    run_for(10100);
+    expect(DPANEL_DIM, "dim before the edit");
+    cs_display_set_edit(true);
+    run_for(3);
+    g_suspended = true;
+    check(stays(DPANEL_ON, 200000), "an armed edit keeps it bright, the host asleep included");
+    g_suspended = false;
+    cs_display_set_edit(false);
+    check(stays(DPANEL_ON, 9900), "bright for the dim time after it");
+    run_for(200);
+    expect(DPANEL_DIM, "then dim");
+}
+
+// A NAK: the driver drops the ring, waits out its retry and runs the init script again.
+static void bus_fault(void) {
+    g_hw.tx_abrt_source = 1;
+    tick();
+    g_hw.tx_abrt_source = 0;
+    g_ox_state = 0;
+    check(s_state == DSTATE_ERROR, "the NAK is a fault");
+}
+
+static void power_fault_checks(void) {
+    power_setup(k_oled, 1, 1, 0);
+    run_for(60100);
+    bus_fault();
+    memset(g_fb, 0, sizeof g_fb);
+    check(stays(DPANEL_OFF, 3000) && s_state == DSTATE_LIVE, "a fault while off: re-initialised without lighting up");
+    expect(DPANEL_OFF, "still off");
+    cs_display_note_adjust(CS_NOUN_OUTPUT_GAIN, 0x1, 0);
+    run_for(3);
+    expect(DPANEL_ON, "a control wakes it");
+    run_for(50);
+    check(row_is(3, "-10.0 dB"), "with the page on it");
+    run_for(10100);
+    bus_fault();
+    run_for(3000);
+    expect(DPANEL_DIM, "a fault while dim: dim again");
+    // A control used while the bus is down is not lost.
+    run_for(50000);
+    bus_fault();
+    cs_display_note_adjust(CS_NOUN_OUTPUT_GAIN, 0x1, 0);
+    run_for(2000);
+    expect(DPANEL_ON, "a control used during the fault wakes it");
+
+    // A new attach starts bright, whatever the last panel was told.
+    power_setup(k_oled, 1, 1, 0);
+    run_for(60100);
+    expect(DPANEL_OFF, "off before the re-attach");
+    power_setup(CS_DISP_MODEL_SH1106_128X64, 1, 1, 0);
+    expect(DPANEL_ON, "another model starts bright");
+    run_for(10100);
+    expect(DPANEL_DIM, "and dims");
+    cs_display_detach();
+    check(!status_flags(), "no display: no flags");
+
+    // A character panel stores the setting and ignores it.
+    static const uint8_t k_chars[] = {CS_DISP_MODEL_LCD1602, CS_DISP_MODEL_CHAR_OLED_20X4};
+    for (unsigned i = 0; i < sizeof k_chars; i++) {
+        power_setup(k_chars[i], 1, 1, CS_DPWR_FLAGS_ALL);
+        const CsDisplayFlash *f = control_surfaces_display_flash();
+        run_for(300);   // the page itself
+        uint32_t words = g_words;
+        run_for(120000);
+        check(g_words == words && !status_flags(), "model %u: no traffic, no flags", k_chars[i]);
+        check(f->dim_after == 1 && f->off_after == 1 && f->power_flags == CS_DPWR_FLAGS_ALL, "and the setting kept");
+    }
+}
+
+static void power_wrap_checks(void) {
+    // 49.7 days idle: the ms clock and every elapsed time run out together.
+    power_setup(k_oled, 1, 1, CS_DPWR_HOST_SLEEP);
+    g_suspended = true;
+    run_for(61000);
+    s_ms = UINT32_MAX - 1000u;
+    s_since_use = s_since_audio = s_host_asleep = UINT32_MAX - 1000u;
+    check(stays(DPANEL_OFF, 90000) && s_ms < 100000u, "off across the ms clock's wrap");
+    check(s_since_use == UINT32_MAX && s_since_audio == UINT32_MAX && s_host_asleep == UINT32_MAX, "the times saturate");
+    cs_display_note_use();
+    g_suspended = false;
+    run_for(3);
+    expect(DPANEL_ON, "and a control still wakes it");
+    // Half the range, where a signed deadline would turn over.
+    run_for(61000);
+    s_ms = 0x80000000u - 500u;
+    s_since_use = s_since_audio = 0x80000000u - 500u;
+    check(stays(DPANEL_OFF, 2000), "off across half the range");
+    // The longest times there are.
+    power_setup(k_oled, 255, 255, 0);
+    s_since_use = s_since_audio = 255u * 10000u - 100u;
+    run_for(50);
+    expect(DPANEL_ON, "bright until 42.5 min");
+    run_for(100);
+    expect(DPANEL_DIM, "dim after 42.5 min");
+    s_since_use = s_since_audio = 255u * 60000u - 100u;
+    run_for(50);
+    expect(DPANEL_DIM, "dim until 255 min");
+    run_for(100);
+    expect(DPANEL_OFF, "off after 255 min");
+}
+
+// Rows and power commands competing for the bus, at the 16 words a tick of a full FIFO and on a slower one:
+// nothing tears and waking is prompt.
+static void power_bus_checks(void) {
+    static const struct { uint8_t rate, limit_ms; } k_bus[] = {{16, 20}, {4, 60}};
+    for (unsigned b = 0; b < sizeof k_bus / sizeof k_bus[0]; b++) {
+        power_setup(k_oled, 1, 0, 0);
+        CsDisplayPage p = {CS_NOUN_OUTPUT_GAIN, 0, 0x1, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE, ""};
+        control_surfaces_apply_display_page(0, &p);
+        g_rate = k_bus[b].rate;
+        uint32_t worst = 0;
+        bool whole = true;
+        for (uint32_t i = 0; i < 200; i++) {
+            s_dirty = 0xFF;       // the whole panel to send
+            run_for(i % 37);      // a different point in it each time
+            s_since_use = s_since_audio = 10000u;
+            uint32_t t0 = g_t;
+            while (glass() != DPANEL_DIM && g_t - t0 < 1000) tick();
+            uint32_t t1 = g_t;
+            cs_display_note_use();
+            while (glass() != DPANEL_ON && g_t - t1 < 1000) tick();
+            if (t1 - t0 > worst) worst = t1 - t0;
+            if (g_t - t1 > worst) worst = g_t - t1;
+            run_for(400);
+            whole &= row_is(3, "-10.0 dB") && !s_dirty;
+        }
+        g_rate = 0;
+        check(whole, "%u words a tick: a full repaint broken into by dim and wake arrives whole", k_bus[b].rate);
+        check(worst <= k_bus[b].limit_ms, "%u words a tick: the slowest change of state took %u ms", k_bus[b].rate, worst);
+    }
+}
+
+static void power_setting_checks(void) {
+    power_setup(k_oled, 3, 5, CS_DPWR_DIM_PLAYING);
+    const CsDisplayFlash *f = control_surfaces_display_flash();
+    static const CsDisplayPower bad[] = {{1, 1, 0x04, 0}, {1, 1, 0x80, 0}, {1, 1, 0, 1}, {1, 1, 0, 0x80}};
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        check(control_surfaces_apply_display_power(&bad[i]) == CS_STATUS_INVALID_VALUE && f->dim_after == 3 &&
+                  f->off_after == 5 && f->power_flags == CS_DPWR_DIM_PLAYING,
+              "flags 0x%02x reserved 0x%02x: refused, setting unchanged", bad[i].flags, bad[i].reserved);
+    // A host that writes back the config or a page it read leaves the setting alone.
+    CsDisplayCfg c = f->cfg;
+    CsDisplayPage p = f->pages[0];
+    check(control_surfaces_apply_display_cfg(&c) == 0 && control_surfaces_apply_display_page(0, &p) == 0 &&
+              f->dim_after == 3 && f->off_after == 5 && f->power_flags == CS_DPWR_DIM_PLAYING,
+          "writing the config and a page back keeps it");
+    // From flash: kept, unknown flag bits dropped, and an old record reads all zero.
+    memset(&g_stored, 0, sizeof g_stored);
+    g_stored.version = CS_DISPLAY_CONFIG_VERSION;
+    g_stored.dim_after = 200, g_stored.off_after = 255, g_stored.power_flags = 0xFE;
+    cs_display_load_stored();
+    check(f->dim_after == 200 && f->off_after == 255 && f->power_flags == CS_DPWR_HOST_SLEEP, "a stored setting loads");
+    memset(&g_stored, 0, sizeof g_stored);
+    g_stored.version = CS_DISPLAY_CONFIG_VERSION;
+    cs_display_load_stored();
+    check(!f->dim_after && !f->off_after && !f->power_flags, "a record from before caps v31 loads as always on");
+    memset(&g_stored, 0, sizeof g_stored);
+}
+
+static void power_checks(void) {
+    int before = g_checks;
+    power_default_checks();
+    power_time_checks();
+    power_audio_checks();
+    power_host_checks();
+    power_edit_checks();
+    power_fault_checks();
+    power_wrap_checks();
+    power_bus_checks();
+    power_setting_checks();
+    printf("  dim and off: %d checks\n", g_checks - before);
+}
+
 static void checks(void) {
     const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
     const char *al = "A Night at the Opera (2011 Remaster) longer";
@@ -944,6 +1346,7 @@ static void checks(void) {
     stream_checks();
     signal_checks();
     label_checks();
+    power_checks();
 }
 
 int main(int argc, char **argv) {

@@ -139,6 +139,10 @@
  * See Documentation/Features/automations_spec.md.
  *
  * Caps v29 appends the tone nouns (111-114: TONE, _BASS, _TREBLE, _TILT), and v30 TONE_MODE (115).
+ *
+ * Caps v31 dims and switches off an idle graphic OLED: CS.DISPLAY_POWER, kept in
+ * the three spare header bytes of CsDisplayFlash, and two CsDisplayStatus flags.
+ * No structure sizes change, and all zero is the old always-on panel.
  */
 
 #ifndef CONTROL_SURFACES_H
@@ -449,6 +453,11 @@ typedef enum {
 #define CS_DCFG_SCROLL_MIN   10     // 100 ms
 #define CS_DCFG_SCROLL_MAX   250    // 2.5 s
 
+// CsDisplayPower.flags bits (caps v31)
+#define CS_DPWR_DIM_PLAYING  0x01   // audio does not hold the panel bright, only its start does
+#define CS_DPWR_HOST_SLEEP   0x02   // off while the host sleeps, with USB as the active input
+#define CS_DPWR_FLAGS_ALL    0x03
+
 // Horizontal alignment, both CS_DCFG_*_ALIGN fields.  Encoding 3 is
 // reserved; the renderer treats it as LEFT.
 #define CS_DALIGN_LEFT    0
@@ -703,6 +712,15 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved;      // write 0
 } CsDisplayCfg;             // 12 bytes
 
+// Idle panel dim and off, CS.DISPLAY_POWER payload.  A command of its own, so a
+// host that writes CsDisplayCfg back whole cannot clear it.  Graphic models only.
+typedef struct __attribute__((packed)) {
+    uint8_t  dim_after;     // 10 s units without use or audio; 0 = never
+    uint8_t  off_after;     // minutes without use or audio; 0 = never
+    uint8_t  flags;         // CS_DPWR_*
+    uint8_t  reserved;      // write 0
+} CsDisplayPower;           // 4 bytes
+
 // One display page; 24 bytes, wire (CS.DISPLAY_PAGE) and flash.
 // All-zero = empty slot.  Rendering is generic from the noun's kind/unit.
 typedef struct __attribute__((packed)) {
@@ -718,7 +736,9 @@ typedef struct __attribute__((packed)) {
 #define CS_DISPLAY_CONFIG_VERSION  2
 typedef struct __attribute__((packed)) {
     uint8_t       version;  // CS_DISPLAY_CONFIG_VERSION
-    uint8_t       reserved[3];
+    uint8_t       dim_after;      // CsDisplayPower; these three were reserved, always 0, before caps v31
+    uint8_t       off_after;
+    uint8_t       power_flags;
     CsDisplayCfg  cfg;
     CsDisplayPage pages[CS_MAX_DISPLAY_PAGES];
 } CsDisplayFlash;           // 400 bytes
@@ -727,7 +747,7 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     uint8_t  init_state;    // 0 down, 1 initializing, 2 live, 3 error/backoff
     uint8_t  current_page;  // shown page slot (0xFF = none/synthesized overlay)
-    uint8_t  flags;         // bit0 overlay showing, bit1 edit armed
+    uint8_t  flags;         // bit0 overlay showing, bit1 edit armed, bit2 dimmed, bit3 panel off
     uint8_t  model;         // live CS_DISP_MODEL_*
     uint16_t nak_count;     // cumulative I2C aborts (saturating)
     uint8_t  reserved[2];
@@ -902,9 +922,10 @@ bool control_surfaces_macro_has_usb_only(uint8_t idx);
 bool control_surfaces_macro_stores_usb_only(uint8_t idx);
 void    control_surfaces_macro_cancel(void);
 
-// Validate and apply the display config / one page (all-zero page clears the
-// slot).  Returns PIN_CONFIG_* / CS_STATUS_*.
+// Validate and apply the display config / panel power / one page (all-zero page
+// clears the slot).  Returns PIN_CONFIG_* / CS_STATUS_*.
 uint8_t control_surfaces_apply_display_cfg(const CsDisplayCfg *c);
+uint8_t control_surfaces_apply_display_power(const CsDisplayPower *p);
 uint8_t control_surfaces_apply_display_page(uint8_t idx, const CsDisplayPage *p);
 
 // Live display config (what a save stores) and GET accessors.
@@ -985,11 +1006,13 @@ extern uint8_t          cs_set_macro_step_slot;   // macro index
 extern uint8_t          cs_set_macro_step_idx;    // step index
 extern CsMacroStep      cs_set_macro_step_val;
 
-// Deferred display SETs (CS.DISPLAY_CONFIG / CS.DISPLAY_PAGE); same single-deep
+// Deferred display SETs (CS.DISPLAY_CONFIG / _POWER / _PAGE); same single-deep
 // handoff shape.  Results land in cs_last_status with cs_last_slot =
-// 0x50 | page (0x50 alone for the cfg).
+// 0x50 | page (0x50 alone for the cfg and the power).
 extern volatile bool    cs_set_disp_cfg_pending;
 extern CsDisplayCfg     cs_set_disp_cfg_val;
+extern volatile bool    cs_set_disp_power_pending;
+extern CsDisplayPower   cs_set_disp_power_val;
 extern volatile bool    cs_set_disp_page_pending;
 extern uint8_t          cs_set_disp_page_slot;
 extern CsDisplayPage    cs_set_disp_page_val;

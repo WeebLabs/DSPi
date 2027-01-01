@@ -874,7 +874,7 @@ class FakePagedFirmware:
         return b"DSPi" + struct.pack("<BBBBHHI", 1, 0, len(self._pages()), 0, 64, 256, 0)
 
     def _page_list(self, c, a):
-        return b"".join(bytes([p, {1: 3, 2: 2, 5: 2, 10: 4}.get(p, 1)]) for p in self._pages())
+        return b"".join(bytes([p, {1: 3, 2: 2, 5: 2, 10: 5}.get(p, 1)]) for p in self._pages())
 
     def _page_commands(self, c, a):
         if a not in self._pages():

@@ -25,6 +25,7 @@ _Static_assert(sizeof(CsMacroStep) == 12, "CS.MACRO_STEP size");
 _Static_assert(sizeof(CsAutoTrigger) == 54, "CS.AUTO_TRIGGER size");
 _Static_assert(sizeof(CsAutoStatusPacket) == 24, "CS.AUTO_STATUS size");
 _Static_assert(sizeof(CsDisplayCfg) == 12, "CS.DISPLAY_CONFIG size");
+_Static_assert(sizeof(CsDisplayPower) == 4, "CS.DISPLAY_POWER size");
 _Static_assert(sizeof(CsDisplayPage) == 24, "CS.DISPLAY_PAGE size");
 _Static_assert(sizeof(CsDisplayStatus) == 8, "CS.DISPLAY_STATUS size");
 _Static_assert(3 * CS_MAX_BINDINGS == 48, "CS.AUX_ALL size");
@@ -349,6 +350,26 @@ static VcResult cs_display_config_set(VcCtx *c) {
     cs_report(CS_STATUS_PENDING, CS_TAG_DISP);
     __dmb();
     cs_set_disp_cfg_pending = true;
+    return VC_OK;
+}
+
+static VcResult cs_display_power_get(VcCtx *c) {
+    const CsDisplayFlash *f = control_surfaces_display_flash();
+    vc_out_u8(c, 0, f->dim_after);
+    vc_out_u8(c, 1, f->off_after);
+    vc_out_u8(c, 2, f->power_flags);
+    return VC_OK;
+}
+
+static VcResult cs_display_power_set(VcCtx *c) {
+    if (cs_set_disp_power_pending) {
+        cs_report(CS_STATUS_BUSY, CS_TAG_DISP);
+        return VC_ERR_BUSY;
+    }
+    memcpy((void *)&cs_set_disp_power_val, c->in, sizeof(CsDisplayPower));
+    cs_report(CS_STATUS_PENDING, CS_TAG_DISP);
+    __dmb();
+    cs_set_disp_power_pending = true;
     return VC_OK;
 }
 

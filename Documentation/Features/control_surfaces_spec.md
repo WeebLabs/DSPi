@@ -3,7 +3,7 @@
 *Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
 *Directory version: 22*
-*Last updated: 2026-12-23 (caps v30: tone mode noun 115). Previously 2026-12-23 (edits save themselves; the save and revert commands are gone, sections 3 and 3.5). Previously 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
+*Last updated: 2027-01-01 (caps v31: `CS.DISPLAY_POWER`). Previously 2026-12-23 (caps v30: tone mode noun 115). Previously 2026-12-23 (edits save themselves; the save and revert commands are gone, sections 3 and 3.5). Previously 2026-12-23 (caps v29: tone nouns 111-114). Previously 2026-12-22 (caps v28: automations, nouns 107-110, status 0x27 and 0x28, section 11.0). Previously 2026-12-21 (caps v27: records hold a channel mask, `targets`, and target groups are gone; new layouts in 2.2 and 2.7, new numbers for `CS.BINDING` and `CS.IR_CMD`, section 11.0.1). Previously 2026-12-14 (`WIFI_RSSI` and `BT_SIGNAL` pages show a five-block signal meter grouped with the number; rendering only, no caps change). Previously 2026-12-14 (`BT_SIGNAL` (103) is dBm on the `WIFI_RSSI` scale, -100..-20; real Wi-Fi and Bluetooth readings are held above the -100 floor). Previously 2026-12-14 (caps v26: the stream pages, nouns 101-106, and unit `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: the radio page, nouns 94-100: Wi-Fi status, address, signal and link, and the Wi-Fi, Bluetooth and AirPlay enables). Previously 2026-12-08 (caps v24 also refuses trigger-only nouns as display pages, and honours `CsDisplayCfg` byte 10, `scroll_step`, before v24 shipped). Previously 2026-12-08 (caps v24 gains nouns 92 and 93, the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, before v24 shipped). Previously 2026-12-08 (caps v24 gains noun 91, `BT_PROGRESS`, before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing, nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`). Previously 2026-12-08 (caps v23: Bluetooth transport triggers, nouns 81-86). Previously 2026-11-16 (host commands on the paged protocol of firmware 1.1.7)*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
@@ -156,6 +156,10 @@ Caps v29 adds the tone controls as nouns 111-114: `TONE` (111) is a switch, and
 existing structure changes. `noun_count` reads 115.
 Caps v30 adds `TONE_MODE` (115), an enum of three: Standard, Quad 33 and Quad 34.
 `noun_count` reads 116.
+Caps v31 adds `CS.DISPLAY_POWER` (0x75, 4 bytes), which dims and switches off an
+idle graphic OLED, and two flags in `CsDisplayStatus`, bit2 dimmed and bit3 off
+(`control_surfaces_display_spec.md` s1.7 and s2.5). No noun is added and no
+existing structure changes size.
 
 Also in caps v24, before it shipped: `CsDisplayCfg` byte 10 (formerly
 reserved) is `scroll_step`, the text page scroll time per column in 10 ms
@@ -397,7 +401,7 @@ the firmware stores and what `STORE.ALL_PARAMS` does **not** contain.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `caps_version` | capability format version (29) |
+| 0 | 1 | `caps_version` | capability format version (31) |
 | 1 | 1 | `max_bindings` | `CS_MAX_BINDINGS` (16) |
 | 2 | 1 | `type_count` | `CS_TYPE_COUNT` (11); the type table has this many entries, indexed by `CsType` |
 | 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (115) |
@@ -1662,7 +1666,17 @@ readback are unaffected until they opt in. The directory becomes V21, which is
 byte-identical to V19; the V20 aux table is dropped, so any aux output
 configured on a V20 build is lost and must be recreated as a binding slot.
 
-### 11.0 v27 -> v28 (directory V31)
+### 11.0 v30 -> v31 (stored settings unchanged)
+
+- Panel dim and off adds `CS.DISPLAY_POWER` 0x75, on `CS` page revision 5. No
+  existing command changes length or meaning.
+- `CsDisplayStatus.flags` gains bit2 (dimmed) and bit3 (off). Both stay 0 until a
+  host sets a time or HOST_SLEEP.
+- The setting takes the three header bytes of the display record that were
+  reserved and always 0. Stored records load as they are, always bright, and
+  older firmware ignores the bytes.
+
+### 11.0.1 v27 -> v28 (directory V31)
 
 - Automations add `CS.AUTO_TRIGGER` 0x5A, `CS.AUTO_STATUS` 0x5B and
   `CS.AUTO_ARM` 0x5C. No existing command changes length or meaning.
@@ -1671,7 +1685,7 @@ configured on a V20 build is lost and must be recreated as a binding slot.
   `CS_AUTO_FLAG_GATE_MANUAL`. Stored macros are unaffected.
 - The directory becomes V31. V30 data is kept and starts with no automations.
 
-### 11.0.1 v26 -> v27 (directory V30)
+### 11.0.2 v26 -> v27 (directory V30)
 
 - **`CsBinding` and `IrCommand` keep their size and change their layout.** The
   one-byte `target` becomes the 16-bit mask `targets`, and the other fields move

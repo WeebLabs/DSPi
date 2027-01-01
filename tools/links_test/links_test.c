@@ -87,6 +87,8 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
 };
 static int g_dispatches;
 void cs_display_note_adjust(uint8_t n, uint16_t t, uint8_t i) { (void)n, (void)t, (void)i; }
+static int g_uses;
+void cs_display_note_use(void) { g_uses++; }
 float cs_noun_get(uint8_t noun, uint8_t t, uint8_t index) {
     return noun == CS_NOUN_PREAMP ? global_preamp_db[t] : noun == CS_NOUN_OUTPUT_GAIN ? matrix_mixer.outputs[t].gain_db
          : noun == CS_NOUN_OUTPUT_MUTE ? matrix_mixer.outputs[t].mute : filter_recipes[t][index].freq;
@@ -300,7 +302,7 @@ static void test_surfaces(void) {
     CHECK(g_dispatches == 2, "an unlinked band is written per channel");
 }
 
-// A knob on the shown value: pages without a step or a toggle ignore it.
+// A knob on the shown value: pages without a step or a toggle ignore it, and it keeps the display awake all the same.
 static void test_page_value(void) {
     static const struct { uint8_t noun; int steps, presses; } want[] = {
         {CS_NOUN_MASTER_VOLUME, 1, 0}, {CS_NOUN_LOUDNESS, 0, 1}, {CS_NOUN_CPU_LOAD, 0, 0}, {CS_NOUN_MACRO, 0, 0}};
@@ -310,10 +312,17 @@ static void test_page_value(void) {
         CsMultiOp mop = {0};
         uint32_t key = 0;
         g_shown = (CsDisplayPage){.noun = want[i].noun};
-        g_steps = g_presses = 0;
+        g_steps = g_presses = g_uses = 0;
         cs_pagevalue_apply(&knob, &op, &mop, &key, 1, 1, CS_ACT_STEP);
         CHECK(g_steps == want[i].steps && g_presses == want[i].presses, "noun %u: %d steps, %d presses", want[i].noun, g_steps, g_presses);
+        CHECK(g_uses == 1, "noun %u: the display hears of it %d times", want[i].noun, g_uses);
     }
+    // So does a step that finds its end stop (the stub's cs_enum_step()).
+    CsBinding mute = bind(CS_NOUN_OUTPUT_MUTE, 0x3, CS_ACT_INC);
+    CsMultiOp mop = {0};
+    g_uses = 0;
+    cs_multi_step(&mute, &mop, +1, 1);
+    CHECK(g_uses == 1 && !mop.pend_mask, "an end stop: the display hears of it %d times", g_uses);
 }
 
 int main(void) {

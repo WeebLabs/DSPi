@@ -31,6 +31,7 @@
 #include "limiter.h"
 #include "output_latency.h"
 #include "iec61937.h"
+#include "tusb.h"
 #ifdef DSPI_RADIO
 #include "bt_audio.h"
 #include "control_surfaces_text.h"
@@ -206,6 +207,20 @@ static uint32_t   s_last_drain = 0;   // ms of the last word leaving the ring
 // A wedged bus (target stretching SCL forever, SDA held low) raises no
 // abort; if queued words make no progress this long, fault and re-init.
 #define DISP_STALL_MS  500u
+
+// Panel power (CS.DISPLAY_POWER, graphic models): what the panel was last told.
+#define DPANEL_ON   0
+#define DPANEL_DIM  1
+#define DPANEL_OFF  2
+#define DISP_HOST_SLEEP_MS  5000u    // suspended and unused this long before HOST_SLEEP turns it off
+#define DISP_AUDIO_GAP_MS   10000u   // a shorter silence is a gap between tracks, not a new start
+
+// Elapsed times saturate rather than compare deadlines on s_ms: a panel idle for
+// weeks would wake as that clock wraps.
+static uint8_t    s_panel = DPANEL_ON;
+static uint32_t   s_since_use = 0;        // ms since a control, a host change or the start of audio
+static uint32_t   s_since_audio = 0;      // ms since the input was last above the meter floor
+static uint32_t   s_host_asleep = 0;      // ms the host has slept; 0 = awake or not watched
 
 // Producer: init script cursor, then row serialization progress.
 static uint16_t   s_init_pos = 0;
@@ -434,7 +449,7 @@ static bool disp_init_step(void) {
             case 12: ox_cmd2(0xDB, 0x40); break;
             case 13: ox_cmd1(0xA4); break;
             case 14: ox_cmd1(0xA6); break;
-            case 15: ox_cmd1(0xAF); break;
+            case 15: if (s_panel != DPANEL_OFF) ox_cmd1(0xAF); break;   // a bus fault does not light a dark panel
             default: s_init_done = true; return true;
         }
     }
@@ -1422,7 +1437,10 @@ static void disp_pop_item(uint8_t noun, uint16_t targets, uint8_t index) {
     disp_pop(&it);
 }
 
+void cs_display_note_use(void) { s_since_use = 0; }
+
 void cs_display_note_adjust(uint8_t noun, uint16_t targets, uint8_t index) {
+    cs_display_note_use();
     if (!s_attached || s_state != DSTATE_LIVE) return;
     if (noun == CS_NOUN_MACRO || noun == CS_NOUN_DISPLAY_PAGE ||
         noun == CS_NOUN_DISPLAY_EDIT || noun == CS_NOUN_PAGE_VALUE)
@@ -1434,6 +1452,7 @@ void cs_display_note_adjust(uint8_t noun, uint16_t targets, uint8_t index) {
 }
 
 void cs_display_note_remote(uint8_t noun, uint16_t targets, uint8_t index) {
+    cs_display_note_use();
     if (!s_attached || s_state != DSTATE_LIVE || s_edit) return;
     disp_pop_item(noun, targets, index);
 }
@@ -1452,6 +1471,7 @@ uint16_t cs_display_page_mask(void) {
 
 void cs_display_select_page(uint8_t idx) {
     if (!s_attached || !disp_page_valid(idx)) return;
+    cs_display_note_use();
     s_cur_page = idx;
     // Manual navigation dismisses the overlay so the user sees the page.
     s_ov_active = false;
@@ -1462,6 +1482,7 @@ void cs_display_select_page(uint8_t idx) {
 bool cs_display_edit_armed(void) { return s_attached && s_edit; }
 
 void cs_display_set_edit(bool on) {
+    cs_display_note_use();
     if (!s_attached || s_state != DSTATE_LIVE) return;
     s_edit = on;
     if (on && s_disp.cfg.edit_timeout)
@@ -1531,6 +1552,16 @@ uint8_t control_surfaces_apply_display_cfg(const CsDisplayCfg *c) {
     return PIN_CONFIG_SUCCESS;
 }
 
+uint8_t control_surfaces_apply_display_power(const CsDisplayPower *p) {
+    if (control_surfaces_busy()) return CS_STATUS_BUSY;
+    if (!p || p->reserved || (p->flags & (uint8_t)~CS_DPWR_FLAGS_ALL)) return CS_STATUS_INVALID_VALUE;
+    s_disp.dim_after = p->dim_after;
+    s_disp.off_after = p->off_after;
+    s_disp.power_flags = p->flags;
+    cs_display_note_use();
+    return PIN_CONFIG_SUCCESS;
+}
+
 uint8_t control_surfaces_apply_display_page(uint8_t idx, const CsDisplayPage *p) {
     if (control_surfaces_busy()) return CS_STATUS_BUSY;
     if (idx >= CS_MAX_DISPLAY_PAGES || !p) return CS_STATUS_INVALID_PAGE;
@@ -1557,7 +1588,8 @@ void control_surfaces_get_display_status(CsDisplayStatus *out) {
     memset(out, 0, sizeof(*out));
     out->init_state = s_state;
     out->current_page = cs_display_current_page();
-    out->flags = (uint8_t)((s_ov_active ? 1 : 0) | (s_edit ? 2 : 0));
+    out->flags = (uint8_t)((s_ov_active ? 1 : 0) | (s_edit ? 2 : 0) |
+                           (s_panel == DPANEL_DIM ? 4 : 0) | (s_panel == DPANEL_OFF ? 8 : 0));
     out->model = s_attached ? s_model : 0;
     out->nak_count = s_nak;
 }
@@ -1601,6 +1633,7 @@ void cs_display_load_stored(void) {
     if (s_disp.cfg.scroll_step && (s_disp.cfg.scroll_step < CS_DCFG_SCROLL_MIN ||
                                    s_disp.cfg.scroll_step > CS_DCFG_SCROLL_MAX))
         s_disp.cfg.scroll_step = 0;
+    s_disp.power_flags &= CS_DPWR_FLAGS_ALL;
     // Full noun/target validation happens HERE, not in the flash sanitizer
     // (it is platform-dependent): a blob written by a different build must
     // never hand the render or PAGE_VALUE paths an out-of-range index.
@@ -1672,6 +1705,8 @@ void cs_display_attach(const CsBinding *b) {
     memset(s_bar_out, 0, sizeof(s_bar_out));
     s_bar_px = 0;
     s_view_bar = false;
+    s_since_use = 0;
+    s_since_audio = UINT32_MAX;   // the first audio is a start
     s_state = DSTATE_INIT;
     s_attached = true;
     disp_seed_pages();
@@ -1684,6 +1719,7 @@ void cs_display_detach(void) {
     i2c_deinit(s_i2c);
     s_attached = false;
     s_state = DSTATE_DOWN;
+    s_panel = DPANEL_ON;
     s_edit = false;
     s_ov_active = false;
 }
@@ -1699,9 +1735,62 @@ int cs_display_live_instance(void) {
 // Tick
 // ---------------------------------------------------------------------------
 
+static void disp_age(uint32_t *ms) { if (*ms != UINT32_MAX) (*ms)++; }
+
+// Runs in every driver state, so a control used during a bus fault still counts.
+static void disp_power_clock(void) {
+    disp_age(&s_since_use);
+    disp_age(&s_since_audio);
+    if ((s_ms % DISP_POLL_DECIM) == 0 && cs_noun_get(CS_NOUN_INPUT_LEVEL_MAX, 0, 0) > -60.0f) {
+        if (s_since_audio >= DISP_AUDIO_GAP_MS) cs_display_note_use();
+        s_since_audio = 0;
+    }
+    // Only USB audio needs the host awake; the other inputs play on without it (as in save_policy.c).
+    if ((s_disp.power_flags & CS_DPWR_HOST_SLEEP) && active_input_source == INPUT_SOURCE_USB && tud_suspended()) {
+        disp_age(&s_host_asleep);
+    } else if (s_host_asleep) {
+        s_host_asleep = 0;
+        cs_display_note_use();
+    }
+    if (s_edit) cs_display_note_use();
+}
+
+static uint8_t disp_panel_want(void) {
+    if (!s_models[s_model].graphic) return DPANEL_ON;
+    const uint32_t idle = s_since_use < s_since_audio ? s_since_use : s_since_audio;
+    if (s_disp.off_after && idle >= s_disp.off_after * 60000u) return DPANEL_OFF;
+    if (s_host_asleep >= DISP_HOST_SLEEP_MS && s_since_use >= DISP_HOST_SLEEP_MS) return DPANEL_OFF;
+    const uint32_t dim_idle = (s_disp.power_flags & CS_DPWR_DIM_PLAYING) ? s_since_use : idle;
+    if (s_disp.dim_after && dim_idle >= s_disp.dim_after * 10000u) return DPANEL_DIM;
+    return DPANEL_ON;
+}
+
+// Brings the panel to the power state it should be in; call between rows only.  False
+// while the ring has no room for it, and the next row waits, so waking is never late.
+// Contrast alone does not visibly dim an SSD1306, so precharge and VCOMH go down with
+// it; VCOMH 0x00 is too dark to read.  Rows are still sent to a dark panel, which keeps
+// its memory, so it wakes up current.
+static bool disp_panel_step(void) {
+    const uint8_t want = disp_panel_want();
+    if (want == s_panel) return true;
+    if (txq_free() < 12) return false;
+    if (want == DPANEL_OFF) {
+        ox_cmd1(0xAE);
+    } else {
+        const bool dim = want == DPANEL_DIM;
+        ox_cmd2(0x81, dim ? 0x01 : s_disp.cfg.brightness ? s_disp.cfg.brightness : 0x7F);
+        ox_cmd2(0xD9, dim ? 0x11 : 0xF1);
+        ox_cmd2(0xDB, dim ? 0x20 : 0x40);
+        ox_cmd1(0xAF);
+    }
+    s_panel = want;
+    return true;
+}
+
 void cs_display_tick(void) {
     if (!s_attached) return;
     s_ms++;
+    disp_power_clock();
 
     if (s_state == DSTATE_ERROR) {
         if ((int32_t)(s_ms - s_retry_at) < 0) return;
@@ -1716,6 +1805,7 @@ void cs_display_tick(void) {
         while (!s_init_done && disp_init_step()) {}
         if (s_init_done && txq_empty() && !s_delay_until) {
             s_state = DSTATE_LIVE;
+            if (s_panel == DPANEL_DIM) s_panel = DPANEL_ON;   // the init script restored full brightness
             s_dirty = (uint8_t)((1u << s_models[s_model].rows) - 1);
             s_render_now = true;
             // Seed the change-poll baseline from live values, or the first
@@ -1731,7 +1821,7 @@ void cs_display_tick(void) {
 #endif
         }
     } else if (s_state == DSTATE_LIVE) {
-        if (s_row_cur == 0xFF && s_dirty) {
+        if (s_row_cur == 0xFF && disp_panel_step() && s_dirty) {
             s_row_cur = (uint8_t)__builtin_ctz(s_dirty);
             s_row_phase = 0;
             s_row_col = 0;
@@ -1807,6 +1897,7 @@ void cs_display_tick(void) {
             if (!ok) continue;
             if (fabsf(v - s_poll_cache[i]) > 0.05f) {
                 s_poll_cache[i] = v;
+                cs_display_note_use();
                 disp_pop(p);
             }
         }

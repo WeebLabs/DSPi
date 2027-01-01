@@ -1,6 +1,6 @@
 # DSPi Vendor Command Reference
 
-*Last updated: 2026-12-24*
+*Last updated: 2027-01-01*
 
 This is the complete reference for the vendor control protocol of DSPi firmware 1.1.7. It is written for anyone who drives the device from a host program, a network bridge or a microcontroller, such as DSPi Console and its ports, test scripts, an ESP32 front panel or a TCP gateway. It describes every request byte for byte, so a client can be written without reading the firmware source. The command tables are generated from the firmware's own command table, and the prose around them explains what the tables cannot.
 
@@ -445,7 +445,7 @@ The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F`
 | 0x07 | `DYN` | 4 | 24 | Limiter, leveller, loudness, tone |
 | 0x08 | `FX` | 3 | 74 | Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer |
 | 0x09 | `MEAS` | 1 | 20 | Level meters, clip flags, spectrum analyser, signal generator |
-| 0x0A | `CS` | 4 | 26 | Control Surfaces |
+| 0x0A | `CS` | 5 | 27 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
 | 0x0D | `RADIO` | 4 | 35 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
@@ -1813,14 +1813,15 @@ Control Surfaces bind physical controls and indicators on spare GPIOs (buttons, 
 | 0x62 | `AUX_ALL` | G | none | 48 | - |  | 16 state bytes then 16 levels; non-aux slots read zero |
 | 0x70 | `DISPLAY_CONFIG` | G, S | none | 12 | 12 | DEFERRED | Display mode, timing, brightness, flags and text scroll step |
 | 0x71 | `DISPLAY_CAPS` | G | none | 4 | - |  | Display page count and model count |
-| 0x73 | `DISPLAY_STATUS` | G | none | 8 | - |  | Link state, shown page, live model and I2C NAK count |
+| 0x73 | `DISPLAY_STATUS` | G | none | 8 | - |  | Link state, shown page, dimmed or off, live model and I2C NAK count |
 | 0x74 | `DISPLAY_PAGE` | G, S | CS page | 24 | 24 | DEFERRED | One display page with its label; all zero is empty |
+| 0x75 | `DISPLAY_POWER` | G, S | none | 4 | 4 | DEFERRED | Dim and switch off an idle graphic OLED; all zero is always on |
 
 <!-- VC:END CS -->
 
 ### 15.1 Edits, status and saving
 
-The edit SETs (`CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.AUTO_TRIGGER`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`) take effect live and save themselves.
+The edit SETs (`CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `CS.AUTO_TRIGGER`, `CS.DISPLAY_CONFIG`, `CS.DISPLAY_PAGE`, `CS.DISPLAY_POWER`) take effect live and save themselves.
 
 1. The dispatcher checks the address and the length. A bad one is refused (`VC_ERR_ADDRESS`, `VC_ERR_LENGTH`) and leaves the status packet alone.
 2. The handler copies the record into that kind's single pending slot and sets `CS.STATUS` byte 0 to `0x16` (PENDING). If the slot is still occupied by an earlier SET of the same kind, the request is `VC_ERR_BUSY` and the status becomes `0x1B` (BUSY). The earlier one is kept.
@@ -1831,7 +1832,7 @@ So `VC_OK` on an edit SET means queued. Poll `CS.STATUS` until byte 0 is no long
 | `last_slot` (byte 1) | Source |
 |---|---|
 | `0x00` to `0x0F` | `CS.BINDING` or `CS.SLOT_NAME` of that slot, or a refused aux SET |
-| `0x50` | `CS.DISPLAY_CONFIG` (and `CS.DISPLAY_PAGE` of page 0) |
+| `0x50` | `CS.DISPLAY_CONFIG` and `CS.DISPLAY_POWER` (and `CS.DISPLAY_PAGE` of page 0) |
 | `0x50` to `0x5F` | `CS.DISPLAY_PAGE`, `0x50 \| page` |
 | `0x60` to `0x67` | `CS.MACRO_HEADER`, `CS.MACRO_STEP`, `0x60 \| macro` |
 | `0x70` to `0x77` | `CS.AUTO_TRIGGER`, `0x70 \| automation` |
@@ -2046,6 +2047,17 @@ The display is a binding of type 8. Its GPIO 0 is SDA, GPIO 1 is SCL and the ind
 | 10 | u8 | Text scroll step, 10 ms a column: 0 is the default 350 ms, else 10 to 250 (0.1 to 2.5 s). Other values are refused |
 | 11 | u8 | Reserved, write 0 |
 
+`CS.DISPLAY_POWER` (4 bytes) dims an idle graphic OLED and switches it off, against burn-in. The character models store it and ignore it. All zero, the default, is always bright.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | Dim after, 10 s units. 0 is never |
+| 1 | u8 | Off after, minutes. 0 is never |
+| 2 | u8 | Flags: bit 0 dims while audio plays too, and only the start of audio wakes the panel, bit 1 switches it off while the USB host sleeps with USB as the active input. Others are refused |
+| 3 | u8 | Reserved, write 0 |
+
+Both times run from the last use of a control, the last change a host made to an item on a page, or the last audio above -60 dBFS. The panel is never switched off for idleness while audio plays. It needs `CS` page revision 5.
+
 `CS.DISPLAY_CAPS` (4 bytes) is the page count (16), the model count (9) and 2 reserved bytes.
 
 `CS.DISPLAY_PAGE` (24 bytes, address = page 0 to 15). All zero is an empty page.
@@ -2066,7 +2078,7 @@ A noun whose only action is trigger (it fires a command and has no value) is ref
 |---|---|---|
 | 0 | u8 | State: 0 down, 1 starting, 2 live, 3 error |
 | 1 | u8 | Page shown, `0xFF` for none or the overlay |
-| 2 | u8 | Flags: bit 0 overlay showing, bit 1 edit armed |
+| 2 | u8 | Flags: bit 0 overlay showing, bit 1 edit armed, bit 2 dimmed, bit 3 panel switched off |
 | 3 | u8 | Live model |
 | 4 | u16 | I2C NAK count |
 | 6 | u8[2] | Reserved |
@@ -2801,6 +2813,7 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | DISPLAY_CAPS | [`CS.DISPLAY_CAPS`](#15-cs-0x0a) | `0x0A71` |  |
 | DISPLAY_CONFIG | [`CS.DISPLAY_CONFIG`](#15-cs-0x0a) | `0x0A70` |  |
 | DISPLAY_PAGE | [`CS.DISPLAY_PAGE`](#15-cs-0x0a) | `0x0A74` |  |
+| DISPLAY_POWER | [`CS.DISPLAY_POWER`](#15-cs-0x0a) | `0x0A75` |  |
 | DISPLAY_STATUS | [`CS.DISPLAY_STATUS`](#15-cs-0x0a) | `0x0A73` |  |
 | DTS_PROF | [`DIAG.DTS_PROF`](#18-diag-0xf0) | `0xF062` | `DSPI_AC3_BENCH` |
 | DTS_PROF_INFO | [`DIAG.DTS_PROF_INFO`](#18-diag-0xf0) | `0xF063` | `DSPI_AC3_BENCH` |

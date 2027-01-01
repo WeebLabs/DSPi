@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2027-01-01 (caps v31: an idle graphic OLED dims and switches off, s1.7, s2.5). Previously 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -208,6 +208,53 @@ moved, so future layered controls (one encoder, several nouns via a layer
 switch) display correctly with no changes here. A layer-switch event would
 simply become one more poppable page.
 
+### 1.7 Dim and off (caps v31)
+*Last updated: 2027-01-01 (new)*
+
+An OLED wears wherever it is lit, so a page shown all day burns in.
+`CS.DISPLAY_POWER` (s2.5) dims the panel and then switches it off while nobody
+needs it. It acts on the graphic models (6-8). The character models store the
+setting and ignore it. All zero, the default, keeps the panel bright for good
+and sends nothing extra on the bus.
+
+Two things keep the panel bright:
+
+- **Use.** A control of any kind (knob, button, IR command, a macro or
+  automation step), even at its end stop or on a page that takes no edit. A page
+  selection. Arming or disarming an edit, and the whole time one is armed, so an
+  edit with `edit_timeout` 0 left armed keeps the panel lit. A change a host
+  makes to an item that has a page, and a phone's volume change, with pop-ups on
+  or off. A new `CS.DISPLAY_POWER`.
+- **Audio.** INPUT_LEVEL_MAX (51) above its -60 dBFS floor, so every input
+  source counts alike. An input whose noise is above the floor always counts as
+  playing.
+
+| Stage | Begins |
+|---|---|
+| Dim | `dim_after` after the last use or audio. With DIM_PLAYING, after the last use or the last *start* of audio: music then dims too |
+| Off | `off_after` after the last use or audio, so never while audio plays |
+| Off, with HOST_SLEEP | 5 s after the USB host suspended the bus or the last use, whichever is later. Only while USB is the active input, since the others play on without the host |
+
+Audio starts when it follows at least 10 s of silence. A shorter silence is a
+gap between tracks and wakes nothing. Nor does a new track title, which pops as
+before on a dimmed panel.
+
+Use, the start of audio, and with HOST_SLEEP the host's return or a change to
+another input all wake the panel. Without DIM_PLAYING so does any audio. A
+control takes a few milliseconds. Audio and a host's change are polled and take
+up to 130 ms. Rows are still sent to a dark panel, which keeps its memory, so it
+wakes on current content. A board with its own supply may see an unplugged
+USB cable as a sleeping host.
+
+| | Contrast `0x81` | Precharge `0xD9` | VCOMH `0xDB` | Power |
+|---|---|---|---|---|
+| Bright | `brightness`, or 0x7F for 0 | 0xF1 | 0x40 | 0xAF |
+| Dim | 0x01 | 0x11 | 0x20 | 0xAF |
+| Off | as it was | as it was | as it was | 0xAE |
+
+The dim values were chosen by eye on an SSD1306. Contrast alone makes no visible
+difference there, and VCOMH 0x00 is almost unreadable.
+
 ## 2. Wire reference
 
 ### 2.1 Display binding (existing 24-byte CsBinding)
@@ -232,7 +279,8 @@ rejected with `CS_STATUS_DISPLAY_IN_USE`.
 | 11 | 1 | `reserved` | write 0 |
 
 Brightness reaches the panel through the init script, so a change takes
-effect on the next attach or after an I2C fault re-init; character modules
+effect on the next attach or after an I2C fault re-init, and when a dimmed or
+dark panel wakes (s1.7); character modules
 ignore it (their backlight line is driven on unconditionally).
 
 ### 2.3 `CsDisplayPage` (24 bytes)
@@ -255,6 +303,7 @@ All-zero clears the slot.
 | `CS.DISPLAY_CAPS` | 0x0A | 0x71 | GET | none (0) | GET 4 | `{max_pages, model_count, reserved[2]}` |
 | `CS.DISPLAY_PAGE` | 0x0A | 0x74 | GET, SET | page 0-15 | GET 24, SET 24 | `CsDisplayPage`. All-zero clears |
 | `CS.DISPLAY_STATUS` | 0x0A | 0x73 | GET | none (0) | GET 8 | `CsDisplayStatus` |
+| `CS.DISPLAY_POWER` | 0x0A | 0x75 | GET, SET | none (0) | GET 4, SET 4 | `CsDisplayPower` (s2.5). GET reads the live record, SET is deferred. Caps v31 |
 
 In firmware 1.1.6 the config GET (opcode 0x28) returned 16 bytes, the four
 limit bytes followed by the config. They are now two commands,
@@ -263,13 +312,14 @@ the same 12 bytes.
 
 `CsDisplayStatus`: `init_state` (0 down / 1 initializing / 2 live / 3
 error-backoff), `current_page` (0xFF = none or a synthesized overlay),
-`flags` (bit0 overlay showing, bit1 edit armed), `model`, `nak_count`
+`flags` (bit0 overlay showing, bit1 edit armed, bit2 dimmed, bit3 panel
+switched off, the last two from caps v31), `model`, `nak_count`
 (uint16, saturating count of I2C aborts), `reserved[2]`.
 
 All SETs are deferred single-deep handoffs in the established shape. Every
 change saves itself (see "Saving device settings" in `../commands.md`).
 `cs_last_slot` tags:
-`0x50` bare for the config, `0x50 | page` for a page (0x50 = display
+`0x50` bare for the config and the panel power, `0x50 | page` for a page (0x50 = display
 namespace, distinct from 0x60 macros). New status codes:
 `CS_STATUS_DISPLAY_IN_USE` 0x22, `CS_STATUS_PIN_NOT_I2C` 0x23,
 `CS_STATUS_I2C_IN_USE` 0x24, `CS_STATUS_INVALID_PAGE` 0x25.
@@ -290,6 +340,20 @@ one pre-existing GET whose length changes at caps v10; external clients that
 do exact-length readback (see the ESP32 front-panel client) must be updated
 before shipping this firmware to them. Display limits are served separately
 by `CS.DISPLAY_CAPS`.
+
+### 2.5 `CsDisplayPower` (4 bytes, caps v31)
+*Last updated: 2027-01-01 (new)*
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 1 | `dim_after` | 10 s units (10 s to 42.5 min), 0 = never |
+| 1 | 1 | `off_after` | minutes (1 min to 4 h 15 min), 0 = never |
+| 2 | 1 | `flags` | bit0 DIM_PLAYING: audio does not hold the panel bright, only its start does; bit1 HOST_SLEEP: off while the USB host sleeps. Other bits are rejected |
+| 3 | 1 | `reserved` | write 0 |
+
+It is a command of its own rather than part of `CsDisplayCfg`, whose last spare
+byte could not hold it. A host that reads the config and writes it back whole
+therefore leaves it alone. Firmware before caps v31 answers `VC_ERR_UNKNOWN`.
 
 ## 3. IR commands on several channels
 
@@ -799,7 +863,7 @@ not sufficient for I2C at 400 kHz with module capacitance; external
 
 ## 8. Persistence
 
-`CsDisplayFlash` (version + reserved[3] + `CsDisplayCfg` 12 B +
+`CsDisplayFlash` (version + the first 3 bytes of `CsDisplayPower` + `CsDisplayCfg` 12 B +
 16 pages of 4 B = 80 B at V19, 24 B pages and 400 B since V30) is one versioned blob. Since 1.1.7-beta4 it is a settings record.
 Before that it was part of the directory,
 appended after `cs_macros`; the V18 prefix stays byte-identical (frozen
@@ -808,12 +872,16 @@ migration is a prefix copy with the new blob zero-filled. A migrated device
 shows nothing until configured: the display feature is idle and page seeding
 (s1.3) happens only when a display binding is first applied, never at
 migration. The check on load resets the whole blob on an
-implausible version or dirty reserved bytes, clamps `mode` and `home_page`,
+implausible version, clamps `mode` and `home_page`,
 and clears any page carrying unknown flag bits; noun validity is
 platform-dependent and checked at apply/render time. `CsDisplayCfg.scroll_step`
 needs no version bump: older firmware only ever stored 0 there (its apply
 rejected a non-zero byte), which is the default. Loading a stored step outside
-0 or 10-250 sets it to 0. A stored page that fails validation at load (a
+0 or 10-250 sets it to 0. The panel power bytes were `reserved[3]` before caps
+v31 and need no version bump either: every firmware stored 0 there, which is the
+default, and the directory's loader and the import of settings older than V30
+took a record with anything else as not its own. Unknown flag bits are dropped on
+load. Older firmware carries the bytes along unread. A stored page that fails validation at load (a
 page saved before trigger-only nouns were refused, or a noun this build lacks)
 is cleared alone; the rest of the config and the other pages stay. If it was
 the home page, `home_page` moves to the first page left, or to 0 when none is
@@ -830,6 +898,7 @@ table, and the display config and pages are a settings record of their own.
 | RAM | ~1070 B BSS on both platforms: ~690 B in the display module (400 B live blob, 128 B TX ring, 2 x 22 B last-transmitted line buffers, 64 B poll cache, driver state) plus the engine-side PAGE_VALUE keys (16 binding + 16 IR) and the 2-entry multi-channel IR context pool |
 | Flash | ~12 KB: per-model drivers and init scripts, the ~480 B font table, the noun label table, plus the `dir_cache` mirror of the 400 B blob |
 | Flash | 400 B settings record |
+| Dim and off (caps v31) | 16 to 20 B RAM and about 1 KB of flash. No bus traffic but the change of state itself, at most 11 words |
 | Main loop | a few microseconds per tick while redrawing; zero when idle |
 
 ## 10. Validation summary
@@ -839,6 +908,8 @@ the same free I2C instance, one display per device, all other binding fields
 0. Config: mode 0-2, `home_page` < 16, `dwell` >= 10 when a cycle mode is
 set, no unknown flag bits, `scroll_step` 0 or 10-250, `reserved` (byte 11)
 0. Every failure is `CS_STATUS_INVALID_VALUE` and leaves the config unchanged.
+Panel power: no unknown flag bits, `reserved` 0, the same status and effect; any
+`dim_after` and `off_after` are valid, in either order.
 Page: ACTIVE implies the noun exists on this platform (non-empty action
 mask, or `CS_NDF_DISPLAY` in its `dflags` for the text nouns of s5.3) and
 its mask is not TRIGGER alone (`CS_STATUS_INVALID_PAGE`, s1.3); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns

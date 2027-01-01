@@ -1,6 +1,6 @@
 // Grammar: Documentation/Features/vendor_command_overhaul_plan.md section 8.8.
 // Deferred SETs only stage the record; the result arrives through CS.STATUS.
-VC_PAGE(CS, 0x0A, 4, "Control Surfaces")
+VC_PAGE(CS, 0x0A, 5, "Control Surfaces")
 
 VC_CMD(0x10, CAPS, cs_caps_get, VC_NONE,
        NONE, 51, 0, 0, 0, REC_NO_SET, 0, "Capability header and component type table")
@@ -57,6 +57,8 @@ VC_CMD(0x70, DISPLAY_CONFIG, cs_display_config_get, cs_display_config_set,
 VC_CMD(0x71, DISPLAY_CAPS, cs_display_caps_get, VC_NONE,
        NONE, 4, 0, 0, 0, REC_NO_SET, 0, "Display page count and model count")
 VC_CMD(0x73, DISPLAY_STATUS, cs_display_status_get, VC_NONE,
-       NONE, 8, 0, 0, 0, REC_NO_SET, 0, "Link state, shown page, live model and I2C NAK count")
+       NONE, 8, 0, 0, 0, REC_NO_SET, 0, "Link state, shown page, dimmed or off, live model and I2C NAK count")
 VC_CMD(0x74, DISPLAY_PAGE, cs_display_page_get, cs_display_page_set,
        CS_PAGE, 24, 24, 24, VC_F_DEFERRED, REC_CS_DISPLAY, 0, "One display page with its label; all zero is empty")
+VC_CMD(0x75, DISPLAY_POWER, cs_display_power_get, cs_display_power_set,
+       NONE, 4, 4, 4, VC_F_DEFERRED, REC_CS_DISPLAY, 0, "Dim and switch off an idle graphic OLED; all zero is always on")

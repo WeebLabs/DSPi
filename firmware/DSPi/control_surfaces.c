@@ -120,6 +120,8 @@ IrCommand        cs_set_ir_cmd_val;
 // Deferred display SET handoffs (caps v10)
 volatile bool    cs_set_disp_cfg_pending = false;
 CsDisplayCfg     cs_set_disp_cfg_val;
+volatile bool    cs_set_disp_power_pending = false;
+CsDisplayPower   cs_set_disp_power_val;
 volatile bool    cs_set_disp_page_pending = false;
 uint8_t          cs_set_disp_page_slot = 0;
 CsDisplayPage    cs_set_disp_page_val;
@@ -146,7 +148,7 @@ CsAutoTrigger    cs_set_auto_val;
 // ---------------------------------------------------------------------------
 
 static const CsCapsHeader s_caps = {
-    .caps_version = 30,
+    .caps_version = 31,
     .max_bindings = CS_MAX_BINDINGS,
     .type_count   = CS_TYPE_COUNT,
     .noun_count   = CS_NOUN_COUNT,
@@ -656,6 +658,7 @@ static void cs_multi_step(const CsBinding *b, CsMultiOp *mop, int dir, int steps
         }
         int t = cs_enum_step(&av, &tmp, dir);
         if (t >= 0) cs_multi_abs(b, mop, (float)t, false);
+        else cs_display_note_use();
     }
 }
 
@@ -794,6 +797,7 @@ static void cs_display_page_nav(int dir) {
 static void cs_pagevalue_apply(const CsBinding *pv, CsOpState *op, CsMultiOp *mop,
                                uint32_t *key, int dir, int steps, uint8_t action) {
     CsDisplayPage pg;
+    cs_display_note_use();   // most of the returns below change nothing
     if (!cs_display_resolve_current(&pg)) return;
     if ((control_surfaces_display_flash()->cfg.flags & CS_DCFG_EDIT_GATED) &&
         !cs_display_edit_armed()) {
@@ -921,6 +925,7 @@ static void cs_apply_step(const CsBinding *b, CsOpState *op, int dir, int steps)
     } else {
         int t = cs_enum_step(b, op, dir);
         if (t >= 0) cs_queue_op(b, op, (float)t);
+        else cs_display_note_use();
     }
 }
 
@@ -2674,7 +2679,7 @@ static uint16_t *cs_reload_estimate(void) {
 bool cs_requests_queued(void) {
     return cs_set_binding_pending || cs_set_name_pending || cs_set_ir_cmd_pending ||
            cs_set_macro_hdr_pending || cs_set_macro_step_pending ||
-           cs_set_disp_cfg_pending || cs_set_disp_page_pending ||
+           cs_set_disp_cfg_pending || cs_set_disp_power_pending || cs_set_disp_page_pending ||
            cs_set_auto_pending;
 }
 
