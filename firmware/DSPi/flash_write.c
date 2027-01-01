@@ -48,6 +48,7 @@ uint32_t flash_mute_hold_samples(void) {
     return samples < 512u ? 512u : (uint32_t)samples;
 }
 
+#ifndef DSPI_PLATFORM_LIVE_FLASH
 // ---------------------------------------------------------------------------
 // Interrupt blackout
 // ---------------------------------------------------------------------------
@@ -133,6 +134,10 @@ void flash_write_begin(void) {
 #endif
     flash_irq_blackout_begin();
 }
+#else
+void flash_write_begin(void) {}
+void flash_write_end(void) {}
+#endif
 
 void flash_write_erase(uint32_t offset, size_t len) { dspi_flash_range_erase(offset, len); }
 
@@ -140,6 +145,7 @@ void flash_write_program(uint32_t offset, const uint8_t *data, size_t len) {
     dspi_flash_range_program(offset, data, len);
 }
 
+#ifndef DSPI_PLATFORM_LIVE_FLASH
 void flash_write_end(void) {
     flash_irq_blackout_end();
 #ifdef DSPI_RADIO
@@ -157,6 +163,7 @@ void flash_write_end(void) {
     preset_mute_counter = flash_mute_hold_samples();
     preset_loading = true;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Whole-sector writes from the stage

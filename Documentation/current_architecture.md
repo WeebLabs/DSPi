@@ -5248,6 +5248,11 @@ Flash erase/program requires quiescing XIP (execute-in-place): only the erase/pr
 - **Window length:** a sector erase takes about 45 ms and a 256 B page program well under 1 ms. A preset save erases and programs one area in one window, which is one sector on RP2040 and two on RP2350. A settings save normally only programs pages, and at most one further window erases a sector of the spare bank (see "Settings Storage"). The mute bracket around both is the same.
 - **Interrupt blackout:** Since 2026-07-25 this is a *selective* blackout, not PRIMASK (see below). The existing mute strategy (`preset_loading` + `preset_mute_counter`) and feedback reseed still cover the audio gap.
 
+#### Live flash on other platforms (`DSPI_PLATFORM_LIVE_FLASH`)
+*Last updated: 2027-01-01*
+
+A port to a platform whose storage takes a write without stopping the CPU can define `DSPI_PLATFORM_LIVE_FLASH`. `flash_write_begin()` and `flash_write_end()` then do nothing, and the preset save and `save_service()` run without `prepare_flash_write_operation()` and `complete_flash_write_operation_full()`, so a save neither mutes nor restarts the outputs and S/PDIF and I2S inputs keep running. Everything else that uses that bracket keeps it, which is the DAC mute config, the output latency and `STORE.ERASE`. The platform's `dspi_flash_range_erase()` and `dspi_flash_range_program()` must take effect at once for `flash_read_ptr()`, because every save reads back what it wrote. It must never be defined for an RP2040 or RP2350, whose flash writes stop the CPU. `flash_write.h` stops such a build with an error. Their images are the same with and without the hook. *Updated 2027-01-01*
+
 #### Selective NVIC blackout — outputs keep clocking through the window
 *Last updated: 2026-12-02 (PDM paragraph replaced: Core 1 drives no output). Previously 2026-10-10 (output rings: the kept line is now the output-ring stall alarm, since the outputs no longer use DMA IRQs). Previously, 2026-07-25 (RP2350: NVIC word 1 now masked too, since flash-resident UART/I2C control ISRs could fire mid-window; restore ordering word 0 then word 1)*
 
