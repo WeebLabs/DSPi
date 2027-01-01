@@ -319,8 +319,11 @@ static VcResult radio_ctrl_status_get(VcCtx *c) {
     vc_out_u8(c, 1, CTRL_WIRE_VERSION);
     vc_out_u16(c, 2, w->port);
     if (w->has_peer) {
-        net_put32(c->out + 4, w->peer.ip);
-        vc_out_u16(c, 8, w->peer.port);
+        uint32_t ip;
+        uint16_t port;
+        ctrl_radio_peer(&ip, &port);
+        net_put32(c->out + 4, ip);
+        vc_out_u16(c, 8, port);
         vc_out_u16(c, 10, (uint16_t)(left > 0xFFFFu ? 0xFFFFu : left));
     }
     _Static_assert(sizeof(CtrlWireStats) == 26, "CTRL_STATUS carries 13 counters");
@@ -340,8 +343,11 @@ static VcResult radio_ctrl_holder_get(VcCtx *c) {
     if (w->has_peer) {
         int32_t left = (int32_t)(w->peer_until - time_us_32());
         vc_out_u16(c, 2, (uint16_t)(left > 0 ? ((uint32_t)left / 1000u > 0xFFFFu ? 0xFFFFu : (uint32_t)left / 1000u) : 0u));
-        net_put32(c->out + 4, w->peer.ip);
-        vc_out_u16(c, 8, w->peer.port);
+        uint32_t ip;
+        uint16_t port;
+        ctrl_radio_peer(&ip, &port);
+        net_put32(c->out + 4, ip);
+        vc_out_u16(c, 8, port);
         memcpy(c->out + 10, w->holder_id, CTRL_WIRE_ID_LEN);
         memcpy(c->out + 18, w->holder_name, CTRL_WIRE_NAME_LEN);
     }
