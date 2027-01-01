@@ -8,7 +8,7 @@
 #include <string.h>
 
 enum { WEB_M_HEAD = 0, WEB_M_SEND, WEB_M_WS };
-enum { WEB_R_NONE = 0, WEB_R_PAGE, WEB_R_HEADPHONES, WEB_R_DEVICES, WEB_R_WS };
+enum { WEB_R_NONE = 0, WEB_R_PAGE, WEB_R_HEADPHONES, WEB_R_DEVICES, WEB_R_WS, WEB_R_WELCOME, WEB_R_GO_ON, WEB_R_GO_APP };
 
 #define WS_CLOSE 8u
 #define WS_PING  9u
@@ -151,6 +151,66 @@ static void answer_devices(WebConn *c) {
     finish(c);
 }
 
+// What each system expects from its own address when the way to the internet is open. Anything else opens its
+// sign-in window, which is how the welcome page gets seen.
+static const struct { const char *path, *status, *type, *text; } k_probe[] = {
+    { "/generate_204",              "204 No Content", NULL,        "" },   // Android, Chrome
+    { "/gen_204",                   "204 No Content", NULL,        "" },
+    { "/hotspot-detect.html",       "200 OK", "text/html",
+      "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>" },   // Apple
+    { "/library/test/success.html", "200 OK", "text/html",
+      "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>" },
+    { "/connecttest.txt",           "200 OK", "text/plain", "Microsoft Connect Test" },
+    { "/ncsi.txt",                  "200 OK", "text/plain", "Microsoft NCSI" },
+    { "/canonical.html",            "200 OK", "text/html",
+      "<meta http-equiv=\"refresh\" content=\"0;url=https://support.mozilla.org/kb/captive-portal\"/>" },   // Firefox
+    { "/success.txt",               "200 OK", "text/plain", "success\n" },
+};
+
+// To a page of ours, by address.
+static void go_to(WebConn *c, const char *path) {
+    put(c, "302 Found\r\nLocation: http://");
+    put_ip(c);
+    put(c, path);
+    put(c, "\r\nContent-Length: 0");
+}
+static void answer_empty(WebConn *c, const char *path) {
+    put(c, "HTTP/1.1 ");
+    if (path) go_to(c, path);
+    else put(c, "204 No Content");
+    put(c, "\r\nCache-Control: no-store\r\n");
+    put(c, k_common);
+    put(c, "\r\n");
+    c->left = 0;
+    finish(c);
+}
+
+// A foreign name in our own network, where every name leads here. Nothing of ours is served under it: the
+// asker is sent to our address, or told that all is well once its user has gone on from the welcome page.
+static void answer_guest(WebConn *c, bool met) {
+    unsigned i = c->u.h.probe;
+    c->w->st.guests++;
+    put(c, "HTTP/1.1 ");
+    if (met && i) {
+        i--;
+        put(c, k_probe[i].status);
+        if (k_probe[i].type) {
+            put(c, "\r\nContent-Type: ");
+            put(c, k_probe[i].type);
+            put(c, "\r\nContent-Length: ");
+            put_num(c, (uint32_t)strlen(k_probe[i].text));
+        }
+    } else {
+        go_to(c, "/welcome");
+    }
+    put(c, "\r\nCache-Control: no-store\r\n");
+    put(c, k_common);
+    put(c, "\r\n");
+    if (met && c->u.h.probe) put(c, k_probe[i].text);
+    c->left = 0;
+    finish(c);
+}
+
 static void base64(const uint8_t *p, unsigned n, char *o) {
     static const char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for (unsigned i = 0; i < n; i += 3) {
@@ -239,7 +299,12 @@ static void request_line(WebHead *h) {
             : path_is(p, "/api/autoeq")                    ? WEB_R_HEADPHONES
             : path_is(p, "/api/devices")                   ? WEB_R_DEVICES
             : path_is(p, "/ws")                            ? WEB_R_WS
+            : strncmp(p, "/welcome?on", 11) == 0           ? WEB_R_GO_ON
+            : strncmp(p, "/welcome?app", 12) == 0          ? WEB_R_GO_APP
+            : path_is(p, "/welcome")                       ? WEB_R_WELCOME
                                                            : WEB_R_NONE;
+    for (unsigned i = 0; i < sizeof k_probe / sizeof *k_probe; i++)
+        if (path_is(p, k_probe[i].path)) h->probe = (uint8_t)(i + 1u);
 }
 
 // The value of the header called name (lower case, with its colon), or NULL.
@@ -276,7 +341,12 @@ static void respond(WebConn *c) {
     WebHead *h = &c->u.h;
     WebSrv *w = c->w;
     w->st.requests++;
-    if (!host_ours(h->host) || !same_site(h)) {
+    bool ours = host_ours(h->host);
+    uint8_t now = !ours || !same_site(h) ? 0u : h->what == WEB_R_GO_ON ? WEB_GUEST_ON : h->what == WEB_R_GO_APP ? WEB_GUEST_APP : 0u;
+    uint8_t guest = w->ops->guest ? w->ops->guest(w->ctx, c->t.mac, now) : 0u;
+    if (!ours && guest) {
+        answer_guest(c, guest == WEB_GUEST_ON);
+    } else if (!ours || !same_site(h)) {
         w->st.refused++;
         answer_text(c, "403 Forbidden", "Not from this address");
     } else if (!h->get) {
@@ -289,6 +359,12 @@ static void respond(WebConn *c) {
         answer_devices(c);
     } else if (h->what == WEB_R_WS) {
         answer_ws(c);
+    } else if (guest && h->what == WEB_R_GO_APP) {
+        answer_empty(c, NULL);
+    } else if (guest == WEB_GUEST_APP && h->what == WEB_R_WELCOME) {
+        answer_empty(c, "/");
+    } else if (guest && (h->what == WEB_R_WELCOME || h->what == WEB_R_GO_ON)) {
+        answer_file(c, WEB_F_WELCOME, "text/html; charset=utf-8");
     } else {
         answer_text(c, "404 Not Found", "Nothing here");
     }

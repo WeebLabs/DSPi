@@ -90,6 +90,7 @@ static void ioctl_queue(RadioSvc *s, uint32_t cmd, bool set, uint16_t used, uint
     s->ioctl_resp_cap = resp_cap;
     s->ioctl_len = 0;
     s->ioctl_status = 0;
+    s->ioctl_if = 0;
     s->ioctl_err = 0;
     s->ioctl_deadline = now_us(s) + RADIO_IOCTL_TIMEOUT_US;
     s->ioctl_rx_seen = false;
@@ -254,7 +255,7 @@ static void eth_send(RadioSvc *s) {
 
 static void ioctl_send(RadioSvc *s) {
     uint16_t payload = (uint16_t)(s->tx_head_len + s->tx_body_len);
-    sdpcm_build_ioctl(&s->sdpcm, radio_pkt, s->ioctl_cmd, s->ioctl_set, 0, payload);
+    sdpcm_build_ioctl(&s->sdpcm, radio_pkt, s->ioctl_cmd, s->ioctl_set, s->ioctl_if, payload);
     RadioSeg seg[3];
     uint8_t n = 0;
     uint16_t head = round4(SDPCM_CTL_HDR_LEN + s->tx_head_len);

@@ -43,6 +43,11 @@ for d in "" -DDSPI_RADIO_BENCH; do   # the AAC sink build (DSPI_BT_AAC, RP2350),
         cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_BT_AAC -DDSPI_BT_APTX -c "$RADIO/$f" -o "$WORK/${f%.c}.btaptx.o"
     done
 done
+for d in "" -DDSPI_RADIO_BENCH; do   # the DSPi's own network (DSPI_RADIO_AP)
+    for f in radio_boot.c wifi_ap.c net_dhcps.c; do
+        cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 $d -DDSPI_RADIO_AP -c "$RADIO/$f" -o "$WORK/${f%.c}.ap.o"
+    done
+done
 printf '#include "bt_auto.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
 printf '#include "wl_share.h"\n' | cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -I"$RADIO" -fsyntax-only -x c -
 echo "ok"
@@ -76,6 +81,15 @@ echo "== radio_id_test (boot ID check, bit-banged, against a pin-level model)"; 
 for t in wifi_join_test net_dhcp_test; do
     cc "${CFLAGS[@]}" -DRADIO_TEST_GATED -o "$WORK/${t}_gated" "$HERE/$t.c" "$HERE/fake_radio.c" "${SRCS[@]}"
     echo "== ${t} (gated)"; "$WORK/${t}_gated" || status=1
+done
+
+echo "== wifi_ap_test (the DSPi's own network: start, joins, addresses, automatic start and return, refusals)"
+AP=(-DDSPI_RADIO_AP "$RADIO/wifi_ap.c" "$RADIO/net_dhcps.c")
+cc "${CFLAGS[@]}" -o "$WORK/wifi_ap_test" "$HERE/wifi_ap_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${AP[@]}"
+"$WORK/wifi_ap_test" || status=1
+for t in wifi_join_test net_dhcp_test radio_boot_test; do   # and what was there before must not notice it
+    cc "${CFLAGS[@]}" -o "$WORK/${t}_ap" "$HERE/$t.c" "$HERE/fake_radio.c" "${SRCS[@]}" "${AP[@]}"
+    echo "== ${t} (own network built in)"; "$WORK/${t}_ap" || status=1
 done
 
 echo "== bt_host_test (Bluetooth host over scripted HCI traces; fuzz: 20000 rounds)"

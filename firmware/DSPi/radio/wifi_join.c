@@ -79,7 +79,7 @@ static bool can_run(const WifiJoin *w) {
 // Idle state for the current settings: OFF, FAILED on bad settings, or waiting for the radio.
 static void settle(WifiJoin *w, uint32_t now) {
     w->step = 0;
-    if (!w->enabled || !w->creds) {
+    if (!w->enabled || !w->creds || w->parked) {
         enter(w, WIFI_ST_OFF, now);
     } else if (wifi_creds_check(w->creds) != WIFI_R_NONE) {
         w->reason = WIFI_R_BAD_CONFIG;
@@ -108,6 +108,13 @@ void wifi_join_set(WifiJoin *w, const WifiCreds *c, bool enabled, uint32_t now) 
     memset(w->bssid, 0, sizeof w->bssid);
     settle(w, now);
 }
+
+void wifi_join_park(WifiJoin *w, bool parked, uint32_t now) {
+    w->parked = parked;
+    wifi_join_set(w, w->creds, w->enabled, now);
+}
+
+bool wifi_join_parked(const WifiJoin *w) { return w->parked && w->state == WIFI_ST_OFF && !w->leave && !w->orphan; }
 
 void wifi_join_radio_reset(WifiJoin *w, uint32_t now) {
     bool was_joined = w->state == WIFI_ST_JOINED;
@@ -360,7 +367,7 @@ static void poll_joined(WifiJoin *w, RadioSvc *s, uint32_t now) {
             memcpy(w->bssid, radio_pkt, 6);
             w->link_errs = 0;
         } else if (q == Q_CHANNEL && n >= 4) {
-            w->channel = (uint8_t)get32(radio_pkt);
+            w->channel = w->last_channel = (uint8_t)get32(radio_pkt);
         } else if (q == Q_RSSI && n >= 4) {
             w->rssi = (int8_t)(int32_t)get32(radio_pkt);
         }

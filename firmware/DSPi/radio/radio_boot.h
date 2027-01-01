@@ -14,6 +14,9 @@
 #include "net_ip.h"
 #include "wifi_join.h"
 #include "wifi_scan.h"
+#ifdef DSPI_RADIO_AP
+#include "wifi_ap.h"
+#endif
 
 // Work done by one radio_boot_poll() call stops once this much time has passed.
 #define RADIO_BOOT_SLICE_US   60u
@@ -151,6 +154,10 @@ typedef struct RadioBoot {
     WifiScan   scan;           // table owned by the caller (wireless.c: transient region)
     BtCtl      bt;             // started when Wi-Fi reaches UP
     NetIf      net;            // IP over the station link; DHCP restarts on every join
+#ifdef DSPI_RADIO_AP
+    WifiAp     ap;             // our own network instead, while its state is WIFI_AP_UP
+    NetDhcps   dhcps;
+#endif
 } RadioBoot;
 
 // blobs must outlive rb.

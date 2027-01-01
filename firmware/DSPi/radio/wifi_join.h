@@ -70,10 +70,12 @@ typedef struct {
     uint8_t  retry_n;         // back-off exponent
     uint8_t  poll_i;          // JOINED: next link query
     bool     enabled, hold, configured;
+    bool     parked;          // the DSPi's own network is on (wifi_ap.c): joins nothing, settings kept
     bool     orphan;          // an ioctl from a dropped attempt is still out: collect, discard
     bool     leave;           // the chip may hold an association no longer wanted: disassociate
     int8_t   rssi;
     uint8_t  channel;
+    uint8_t  last_channel;    // of the last network joined, 0 none since boot
     uint8_t  link_errs;       // JOINED: failed link queries in a row
     uint8_t  bssid[6];
     uint8_t  ev_type, ev_status;   // last event seen
@@ -89,6 +91,9 @@ typedef struct {
 void wifi_join_init(WifiJoin *w);
 // New settings, or Wi-Fi switched on or off: leaves any network, the next attempt is a full join.
 void wifi_join_set(WifiJoin *w, const WifiCreds *c, bool enabled, uint32_t now_us);
+// Leaves the network and joins none until parked is taken back; then a full join. parked(): all done.
+void wifi_join_park(WifiJoin *w, bool parked, uint32_t now_us);
+bool wifi_join_parked(const WifiJoin *w);
 // The radio powered off or restarted: everything set in the chip is gone.
 void wifi_join_radio_reset(WifiJoin *w, uint32_t now_us);
 // RadioEventFn for RadioSvc.on_event; ctx is the WifiJoin.

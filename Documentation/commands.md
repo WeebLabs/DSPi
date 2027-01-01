@@ -449,7 +449,7 @@ The page map is generated from the firmware's page table. Pages `0x0F` to `0x7F`
 | 0x0A | `CS` | 4 | 26 | Control Surfaces |
 | 0x0B | `XPORT` | 1 | 5 | UART and I2C control transports |
 | 0x0C | `CLOCK` | 1 | 9 | I2S clock pins and modes, MCK |
-| 0x0D | `RADIO` | 4 | 35 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
+| 0x0D | `RADIO` | 4 | 37 | Wireless radio status, Wi-Fi join and settings, Bluetooth status |
 | 0x0E | `LINK` | 1 | 4 | Channel links and single-channel moves within a link |
 | 0xF0 | `DIAG` | 1 | 53 | Bench and diagnostic commands with no stability promise |
 
@@ -2226,6 +2226,8 @@ The on-board CYW43439 radio of Pico W and Pico 2 W boards. Only wireless builds 
 | 0x59 | `BT_AAC_CONFIG` | G, S | none | 4 | 1 | SET_USB_ONLY, DEFERRED, FLASH | GET u8 stored enable (1 the AAC endpoint is offered, the default; 0 hidden, SBC only), flags (1 write queued), queued enable, 0. SET u8 0 or 1: stored, then applied once written; a stream already configured keeps its codec until the next configuration (build: `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` only) |
 | 0x5A | `BT_APTX_CONFIG` | G, S | none | 4 | 1 | SET_USB_ONLY, DEFERRED, FLASH | GET u8 stored enable (1 the aptX HD and aptX endpoints are offered, the default; 0 both hidden), flags (1 write queued), queued enable, 0. SET u8 0 or 1: stored, then applied once written; a stream already configured keeps its codec until the next configuration (build: `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` only) |
 | 0x5B | `BT_APTX_STATUS` | G | none | 32 | - |  | u8 flags (1 aptX HD and aptX endpoints offered, 2 setting write queued, 4 decoder kernel and tables loaded, 8 aptX holds the codec decoder memory, 16 finding the sync index, 32 muted or ramping up after a decoder restart), configured codec (0 SBC, 1 AAC, 2 aptX HD, 3 aptX, 255 none), aptX configuration byte (A2DP codec element byte 10, either variant: 32 44.1 kHz, 16 48 kHz, plus 2 stereo; 0 unless the stream is aptX HD or aptX), aptX streams refused the decoder memory and played as silence (since boot, saturates at 255); u32 payload bit/s, mean of the last second (0 unless the stream is aptX HD or aptX). From 8, zero unless Bluetooth is the input and the stream is aptX HD or aptX: u16 decoder restarts (saturate), sync indexes found (saturate); u32 blocks played as silence for loss, sync parity failures; u16 ring bytes, ring bytes in use, stage samples, blocks still muted, kernel and table bytes loaded, kernel and table bytes (build: `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` only) |
+| 0x61 | `AP_CONFIG` | G, S | index | 100 | 1-63 | SET_USB_ONLY, DEFERRED, FLASH | GET u8 flags (1 set up: a password exists, 2 starts by itself, 4 the password was typed by the user, 8 withheld here: such a password is read over USB only, 16 write queued, 32 the name was typed too), name length, password length, 0; char[32] name, char[64] password, NUL padded. SET wValue 0 the name (1 to 32 bytes), 1 the password (8 to 63 printable characters); a single 0 byte brings back the DSPi's own name, or makes a new random password. Stored, then a network that is on starts over with it (build: `defined(DSPI_RADIO) && defined(DSPI_RADIO_AP)` only) |
+| 0x62 | `AP_MODE` | G, S | none | 24 | 1 | DEFERRED, FLASH | GET u8 state (0 off, 1 leaving the home network, 2 starting, 3 on, 4 stopping, 5 looking for the home network), flags (1 wanted, 2 started by itself, 4 the radio refused the last start, 8 a switch is on its way), devices joined, channel; u8[4] the DSPi's address in it; u16 starts, addresses given out; i32 status of the last refused command; u32 s since the home network, a device or the search last counted; u8 addresses in use, 0, 0, 0. SET u8 0 off, 1 on (both after 1 to 2 s, so the answer still arrives), 2 no automatic start, 3 start when the home network is out of reach for 90 s. On leaves the home network; with nobody in it for 10 min the DSPi looks for home and returns when it is there. Not on again after a power cycle unless it starts by itself (build: `defined(DSPI_RADIO) && defined(DSPI_RADIO_AP)` only) |
 
 <!-- VC:END RADIO -->
 
@@ -2744,6 +2746,8 @@ Every command, sorted by name and then by page, with its 16-bit ID. Each command
 | APTX_BENCH_HIST | [`DIAG.APTX_BENCH_HIST`](#18-diag-0xf0) | `0xF06C` | `DSPI_APTX_BENCH` |
 | APTX_BENCH_RUN | [`DIAG.APTX_BENCH_RUN`](#18-diag-0xf0) | `0xF06A` | `DSPI_APTX_BENCH` |
 | APTX_MICRO | [`DIAG.APTX_MICRO`](#18-diag-0xf0) | `0xF06B` | `DSPI_APTX_BENCH` |
+| AP_CONFIG | [`RADIO.AP_CONFIG`](#17a-radio-0x0d) | `0x0D61` | `defined(DSPI_RADIO) && defined(DSPI_RADIO_AP)` |
+| AP_MODE | [`RADIO.AP_MODE`](#17a-radio-0x0d) | `0x0D62` | `defined(DSPI_RADIO) && defined(DSPI_RADIO_AP)` |
 | AP_PROF | [`DIAG.AP_PROF`](#18-diag-0xf0) | `0xF088` | `DSPI_AP_PROF` |
 | AUTO_ARM | [`CS.AUTO_ARM`](#15-cs-0x0a) | `0x0A5C` |  |
 | AUTO_STATUS | [`CS.AUTO_STATUS`](#15-cs-0x0a) | `0x0A5B` |  |

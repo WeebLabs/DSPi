@@ -239,7 +239,7 @@ option(DSPI_AIRPLAY "Build the AirPlay receiver (RADIO.AIRPLAY_*) and the VBAN i
 # DSPI_WEB: the web console served over Wi-Fi ("Web console server"). Page and headphone list are gzip files
 # made by its npm run pack; about 440 KB of flash.
 option(DSPI_WEB "Serve the web console from the DSPi; radio builds only" OFF)
-set(DSPI_WEB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web" CACHE PATH "Directory with page.gz and headphones.gz")
+set(DSPI_WEB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web" CACHE PATH "Directory with page.gz, headphones.gz and welcome.gz")
 set(DSPI_RADIO_FW_DIR "$ENV{HOME}/.pico-sdk/sdk/2.2.0/lib/cyw43-driver/firmware" CACHE PATH
     "cyw43-driver firmware directory the radio blobs are extracted from")
 if (DSPI_RADIO_BENCH AND NOT DSPI_RADIO)
@@ -332,7 +332,7 @@ if (DSPI_RADIO)
         message(STATUS "DSPI_AIRPLAY is OFF: no AirPlay code, key or bench in this image")
     endif()
     if (DSPI_WEB)
-        set(WEB_FILES ${DSPI_WEB_DIR}/page.gz ${DSPI_WEB_DIR}/headphones.gz)
+        set(WEB_FILES ${DSPI_WEB_DIR}/page.gz ${DSPI_WEB_DIR}/headphones.gz ${DSPI_WEB_DIR}/welcome.gz)
         foreach(f ${WEB_FILES})
             if (NOT EXISTS "${f}")
                 message(FATAL_ERROR "DSPI_WEB is ON but ${f} does not exist; make it with \"npm run pack\" in "
@@ -340,12 +340,15 @@ if (DSPI_RADIO)
             endif()
         endforeach()
         target_sources(DSPi PRIVATE radio/web_srv.c radio/web_blob.S)
+        # The DSPi's own network (current_architecture.md) is there to reach that page without another one.
+        target_sources(DSPi PRIVATE radio/wifi_ap.c radio/net_dhcps.c)
+        target_link_libraries(DSPi pico_rand)
         if (NOT DSPI_AIRPLAY)
             target_sources(DSPi PRIVATE radio/ap_sha1.c)
         endif()
         set_source_files_properties(radio/web_blob.S PROPERTIES
             COMPILE_OPTIONS "-Wa,-I${DSPI_WEB_DIR}" OBJECT_DEPENDS "${WEB_FILES}")
-        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_WEB=1)
+        target_compile_definitions(DSPi PRIVATE DSPI_RADIO_WEB=1 DSPI_RADIO_AP=1)
     endif()
     if (DSPI_RADIO_BENCH)
         target_compile_definitions(DSPi PRIVATE DSPI_RADIO_BENCH=1)

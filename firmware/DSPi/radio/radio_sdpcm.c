@@ -62,7 +62,8 @@ uint16_t sdpcm_build_data(Sdpcm *s, uint8_t hdr[SDPCM_DATA_HDR_LEN], uint16_t et
     hdr[4] = s->tx_seq++;
     hdr[5] = SDPCM_CHAN_DATA;
     hdr[7] = SDPCM_HDR_LEN + 2u;
-    hdr[SDPCM_HDR_LEN + 2u] = 0x20;   // BDC version 2, priority 0, interface 0 (station), offset 0
+    hdr[SDPCM_HDR_LEN + 2u] = 0x20;   // BDC version 2, priority 0, offset 0
+    hdr[SDPCM_HDR_LEN + 4u] = s->iface;
     return len;
 }
 

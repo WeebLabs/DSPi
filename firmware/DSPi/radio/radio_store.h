@@ -48,6 +48,30 @@ typedef struct {
 _Static_assert(sizeof(RadioStoreRec) == 384, "radio store layout v1 is frozen");
 _Static_assert(sizeof(WifiCreds) == 100, "WifiCreds is part of the frozen layout");
 
+// The DSPi's own network, right behind the record in the same sector and written with it. A record of its own:
+// older firmware reads past it, and rewriting its settings there only loses this part.
+#define RADIO_AP_MAGIC        0x50414144u   // "DAAP"
+#define RADIO_AP_AUTO         0x01u         // start when the home network is out of reach
+#define RADIO_AP_OWN_KEY      0x02u         // the user typed the password: read back over USB only
+typedef struct {
+    uint32_t magic, crc;     // the CRC covers what follows
+    uint8_t  flags;          // RADIO_AP_*
+    uint8_t  name_len;       // 0: the name the DSPi has by itself
+    uint8_t  key_len;        // 0: not set up
+    uint8_t  reserved0;
+    uint8_t  name[32];
+    uint8_t  key[64];        // 8 to 63 printable characters, zero padded
+    uint8_t  reserved[20];
+} RadioApRec;
+_Static_assert(sizeof(RadioApRec) == 128, "RadioApRec fills the second page");
+#define RADIO_AP_OFF          sizeof(RadioStoreRec)
+
+void radio_ap_load(RadioApRec *r, const void *sector);   // all zero when none is stored
+void radio_ap_seal(RadioApRec *r);
+bool radio_ap_name(RadioApRec *r, const uint8_t *p, uint8_t n);   // one 0 byte: the DSPi's own name again
+bool radio_ap_key(RadioApRec *r, const uint8_t *p, uint8_t n);
+void radio_ap_random_key(RadioApRec *r, const uint8_t rnd[12]);   // "abcd-efgh-jkmn", 60 bits
+
 void radio_store_defaults(RadioStoreRec *r);
 void radio_store_seal(RadioStoreRec *r);                 // magic, version, size and CRC
 // p points at avail bytes of the sector; NULL unless it holds a valid record (v1 or newer).

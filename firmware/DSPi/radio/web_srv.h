@@ -23,7 +23,10 @@
 #define WEB_PACE_MAX_US 1000000u  // the longest pace and hold: what is further ahead is from before a rest
 
 // Files. Every body is gzip data in flash, sent with Content-Encoding: gzip.
-enum { WEB_F_PAGE = 0, WEB_F_HEADPHONES, WEB_FILES };
+enum { WEB_F_PAGE = 0, WEB_F_HEADPHONES, WEB_F_WELCOME, WEB_FILES };
+// New: gets the welcome page. On: went on from it, its system is told that all is well. App: its sign-in window
+// (Android) is about to open the browser at the welcome's address, which leads to the console from now on.
+enum { WEB_GUEST_NEW = 1, WEB_GUEST_ON, WEB_GUEST_APP };
 typedef struct {
     const uint8_t *data;
     uint32_t len;
@@ -33,6 +36,8 @@ typedef struct {
     WebFile (*file)(void *ctx, uint8_t id);                         // len 0: not in this image
     void (*about)(void *ctx, uint8_t out[CTRL_WIRE_DISCOVER_LEN]);   // the DISCOVER reply payload
     void (*ws_closed)(void *ctx, const CtrlAddr *a);                 // its WebSocket is gone
+    // In the DSPi's own network: WEB_GUEST_* of the device, which becomes now if that is not 0. 0 in any other network.
+    uint8_t (*guest)(void *ctx, const uint8_t mac[6], uint8_t now);
 } WebOps;
 
 struct WebSrv;
@@ -41,6 +46,7 @@ typedef struct {
     char line[200], host[72], origin[84], key[32], inm[24];
     uint16_t n, total;          // bytes in line; bytes of the whole head
     uint8_t  what;              // WEB_R_* in web_srv.c
+    uint8_t  probe;             // a system's question whether this is the internet: k_probe, from 1
     bool     started, upgrade, cut, get;
 } WebHead;
 
@@ -63,6 +69,7 @@ typedef struct {
 
 typedef struct {
     uint16_t requests, pages, upgrades, refused;   // refused: foreign Host or Origin
+    uint16_t guests;            // foreign names answered in the own network
     uint16_t full, bad;         // full: a SYN with no free connection; bad: heads and frames
 } WebStats;
 

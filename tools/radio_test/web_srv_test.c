@@ -40,7 +40,14 @@ static WebFile op_file(void *ctx, uint8_t id) {
 }
 static void op_about(void *ctx, uint8_t out[CTRL_WIRE_DISCOVER_LEN]) { (void)ctx; memcpy(out, about, sizeof about); }
 static void op_closed(void *ctx, const CtrlAddr *a) { (void)ctx; closed_n++; closed_a = *a; }
-static const WebOps OPS = { op_file, op_about, op_closed };
+static uint8_t guest;   // op_guest's answer: WEB_GUEST_*
+static uint8_t op_guest(void *ctx, const uint8_t mac[6], uint8_t now) {
+    (void)ctx;
+    CHECK(!memcmp(mac, PEER, 6), "asked about the device itself");
+    if (now && guest) guest = now;
+    return guest;
+}
+static const WebOps OPS = { op_file, op_about, op_closed, op_guest };
 
 // ---- browsers ----
 #define F_FIN 0x01
@@ -666,6 +673,75 @@ static void fuzz(unsigned long rounds) {
     CHECK(W.st.requests > rounds / 100 && W.st.upgrades > 0, "the fuzz got through (%u requests, %u pages open)", W.st.requests, W.st.upgrades);
 }
 
+// The own network: every name leads here, and nothing but the way to the welcome page is served under a foreign one.
+static void test_guests(void) {
+    static const char *const to = "HTTP/1.1 302 Found\r\nLocation: http://192.168.1.32/welcome\r\n";
+    static const struct { const char *req, *ok; } probe[] = {
+        { "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n", "204" },
+        { "GET /gen_204 HTTP/1.1\r\nHost: www.google.com\r\n\r\n", "204" },
+        { "GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\n\r\n", "<BODY>Success</BODY></HTML>" },
+        { "GET /library/test/success.html HTTP/1.1\r\nHost: www.apple.com\r\n\r\n", "<BODY>Success</BODY></HTML>" },
+        { "GET /connecttest.txt HTTP/1.1\r\nHost: www.msftconnecttest.com\r\n\r\n", "Microsoft Connect Test" },
+        { "GET /ncsi.txt HTTP/1.1\r\nHost: www.msftncsi.com\r\n\r\n", "Microsoft NCSI" },
+        { "GET /canonical.html HTTP/1.1\r\nHost: detectportal.firefox.com\r\n\r\n", "captive-portal\"/>" },
+        { "GET /success.txt?ipv4 HTTP/1.1\r\nHost: detectportal.firefox.com\r\n\r\n", "success\n" },
+    };
+    static const char *const other[] = {
+        "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        "GET /redirect HTTP/1.1\r\nHost: www.msftconnecttest.com\r\n\r\n",
+        "GET /api/devices HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        "GET /welcome?on HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "POST /form HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    };
+    setup();
+    uint16_t port = 44000;
+    const char *t;
+#define ASK(req) (hang_up(0), tick(2100000), t = fetch(0, port++, req))
+    guest = 0;
+    CHECK(strncmp(ASK(probe[0].req) + 9, "403", 3) == 0, "at home a foreign name stays refused");
+    CHECK(strncmp(ASK("GET /welcome HTTP/1.1\r\n" HOST "\r\n") + 9, "404", 3) == 0, "and there is no welcome");
+    CHECK(strncmp(ASK("GET /welcome?app HTTP/1.1\r\n" HOST "\r\n") + 9, "404", 3) == 0 && guest == 0, "nor a way out of one");
+    for (guest = 1; guest <= 3; guest++) {
+        for (unsigned i = 0; i < sizeof other / sizeof *other; i++) {
+            uint8_t g = guest;
+            CHECK(strncmp(ASK(other[i]), to, strlen(to)) == 0 && P[0].fin && guest == g, "guest %u, foreign %u: %.40s", guest, i, t);
+            CHECK(strcmp(t + body_at(0), "") == 0, "with nothing in it");
+        }
+        CHECK(strncmp(ASK("GET / HTTP/1.1\r\n" HOST "\r\n") + 9, "200", 3) == 0, "the console is there");
+    }
+    // Android's sign-in window: its next page opens the browser at the welcome's address, which leads to the console.
+    // Until then the network must go on looking like one to sign in to, or the window closes by itself.
+    guest = 1;
+    CHECK(strncmp(ASK("GET /welcome?app HTTP/1.1\r\n" HOST "Origin: http://evil.example\r\n\r\n") + 9, "403", 3) == 0 && guest == 1,
+          "a foreign page cannot ask for the browser");
+    CHECK(strncmp(ASK("GET /welcome?app HTTP/1.1\r\n" HOST "\r\n") + 9, "204", 3) == 0 && P[0].fin && guest == 3, "on the way to the browser: %.40s", t);
+    for (unsigned i = 0; i < sizeof probe / sizeof *probe; i++)
+        CHECK(strncmp(ASK(probe[i].req), to, strlen(to)) == 0 && guest == 3, "question %u still leads to the welcome: %.40s", i, t);
+    static const char *const home = "HTTP/1.1 302 Found\r\nLocation: http://192.168.1.32/\r\nContent-Length: 0\r\n";
+    CHECK(strncmp(ASK("GET /welcome HTTP/1.1\r\n" HOST "\r\n"), home, strlen(home)) == 0 && P[0].fin && guest == 3, "and that to the console: %.80s", t);
+    CHECK(strstr(t, "Cache-Control: no-store") && !strcmp(t + body_at(0), ""), "this time only");
+    CHECK(strncmp(ASK("GET /welcome?on HTTP/1.1\r\n" HOST "\r\n") + 9, "200", 3) == 0 && guest == 2, "it can still go on the other way");
+    guest = 1;
+    for (unsigned i = 0; i < sizeof probe / sizeof *probe; i++)
+        CHECK(strncmp(ASK(probe[i].req), to, strlen(to)) == 0, "a new device's question %u leads to the welcome: %.40s", i, t);
+    CHECK(strncmp(ASK("GET /welcome HTTP/1.1\r\n" HOST "\r\n") + 9, "200", 3) == 0 && guest == 1, "seeing it changes nothing");
+    CHECK(strncmp(ASK("GET /welcome?on HTTP/1.1\r\n" HOST "Origin: http://evil.example\r\n\r\n") + 9, "403", 3) == 0 && guest == 1,
+          "a foreign page cannot go on for the user");
+    CHECK(strncmp(ASK("GET /welcome?on HTTP/1.1\r\n" HOST "\r\n") + 9, "200", 3) == 0 && guest == 2, "going on does");
+    for (unsigned i = 0; i < sizeof probe / sizeof *probe; i++) {
+        ASK(probe[i].req);
+        bool none = !strcmp(probe[i].ok, "204");
+        const char *b = t + body_at(0);
+        CHECK(none ? !strncmp(t + 9, "204", 3) && !*b
+                   : !strncmp(t + 9, "200", 3) && strlen(b) >= strlen(probe[i].ok) && !strcmp(b + strlen(b) - strlen(probe[i].ok), probe[i].ok),
+              "then question %u is answered: %s", i, t);
+        CHECK(P[0].fin && strstr(t, "Cache-Control: no-store"), "and forgotten");
+    }
+#undef ASK
+    guest = 0;
+}
+
 int main(int argc, char **argv) {
     unsigned long rounds = argc > 1 ? strtoul(argv[1], NULL, 0) : 20000ul;
     for (unsigned i = 0; i < sizeof page; i++) page[i] = (uint8_t)(i * 31 + (i >> 8));
@@ -673,6 +749,7 @@ int main(int argc, char **argv) {
     test_page();
     test_list_and_devices();
     test_refusals();
+    test_guests();
     test_many();
     test_pace();
     test_ask_pace();

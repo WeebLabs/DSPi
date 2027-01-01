@@ -87,6 +87,7 @@ typedef struct RadioSvc {
     uint16_t  ioctl_len;      // response payload bytes at radio_pkt
     uint16_t  ioctl_resp_cap; // response bytes wanted
     int32_t   ioctl_status;   // CDC status of the last response
+    uint8_t   ioctl_if;       // interface of the queued ioctl: 0 unless set right after its start
     uint32_t  ioctl_deadline;
     uint32_t  last_irq_check_us;
     uint16_t  rx_frame_len;

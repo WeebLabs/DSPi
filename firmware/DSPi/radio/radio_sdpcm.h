@@ -38,6 +38,7 @@ typedef struct {
     uint8_t credit;        // highest sequence the radio accepts
     uint8_t flow;          // nonzero: the radio asked the host to stop sending data
     uint8_t rx_seq;        // last received sequence
+    uint8_t iface;         // of data frames sent: 0 the station, 1 our own network
     uint16_t ioctl_id;     // request id of the last ioctl built
     uint32_t credit_rejects;   // credit updates outside the sane window
 } Sdpcm;

@@ -132,3 +132,49 @@ bool radio_store_forget_bonds(RadioStoreRec *r) {
     memset(r->bonds, 0, sizeof r->bonds);
     return changed;
 }
+
+void radio_ap_seal(RadioApRec *r) {
+    r->magic = RADIO_AP_MAGIC;
+    r->crc = crc32_update(0, &r->flags, sizeof *r - offsetof(RadioApRec, flags));
+}
+
+void radio_ap_load(RadioApRec *r, const void *sector) {
+    memcpy(r, (const uint8_t *)sector + RADIO_AP_OFF, sizeof *r);
+    if (r->magic != RADIO_AP_MAGIC || r->name_len > sizeof r->name || r->key_len > WIFI_PASS_MAX ||
+        r->crc != crc32_update(0, &r->flags, sizeof *r - offsetof(RadioApRec, flags)))
+        memset(r, 0, sizeof *r);
+}
+
+bool radio_ap_name(RadioApRec *r, const uint8_t *p, uint8_t n) {
+    if (!n || n > sizeof r->name) return false;
+    if (n == 1 && !p[0]) n = 0;
+    for (uint8_t i = 0; i < n; i++)
+        if (p[i] < 0x20u || p[i] == 0x7Fu) return false;
+    memset(r->name, 0, sizeof r->name);
+    memcpy(r->name, p, n);
+    r->name_len = n;
+    return true;
+}
+
+bool radio_ap_key(RadioApRec *r, const uint8_t *p, uint8_t n) {
+    if (n < WIFI_PASS_MIN || n > WIFI_PASS_MAX) return false;
+    for (uint8_t i = 0; i < n; i++)
+        if (p[i] < 0x20u || p[i] > 0x7Eu) return false;
+    memset(r->key, 0, sizeof r->key);
+    memcpy(r->key, p, n);
+    r->key_len = n;
+    r->flags |= RADIO_AP_OWN_KEY;
+    return true;
+}
+
+void radio_ap_random_key(RadioApRec *r, const uint8_t rnd[12]) {
+    static const char set[33] = "abcdefghijkmnpqrstuvwxyz23456789";   // nothing that looks like something else
+    memset(r->key, 0, sizeof r->key);
+    uint8_t k = 0;
+    for (uint8_t i = 0; i < 12u; i++) {
+        if (i && !(i & 3u)) r->key[k++] = '-';
+        r->key[k++] = (uint8_t)set[rnd[i] & 31u];
+    }
+    r->key_len = k;
+    r->flags &= (uint8_t)~RADIO_AP_OWN_KEY;
+}
