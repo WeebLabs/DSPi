@@ -1,6 +1,6 @@
 # DSPi Vendor Command Reference
 
-*Last updated: 2026-12-24*
+*Last updated: 2027-01-01*
 
 This is the complete reference for the vendor control protocol of DSPi firmware 1.1.7. It is written for anyone who drives the device from a host program, a network bridge or a microcontroller, such as DSPi Console and its ports, test scripts, an ESP32 front panel or a TCP gateway. It describes every request byte for byte, so a client can be written without reading the firmware source. The command tables are generated from the firmware's own command table, and the prose around them explains what the tables cannot.
 
@@ -2055,10 +2055,12 @@ The display is a binding of type 8. Its GPIO 0 is SDA, GPIO 1 is SCL and the ind
 | 0 | u8 | Noun |
 | 1 | u8 | Index |
 | 2 | u16 | Channel mask (15.3). The page shows the lowest channel |
-| 4 | u8 | Flags: `0x01` active, `0x04` large, `0x08` bar. Others are refused |
+| 4 | u8 | Flags: `0x01` active, `0x04` large, `0x08` bar, `0x10` overview, `0x20` level bars on the overview. Others are refused |
 | 5 | char[19] | Label, up to 18 characters and a NUL. It replaces the whole title. All zero gives the automatic title |
 
 A noun whose only action is trigger (it fires a command and has no value) is refused as a page.
+
+Flag `0x10` (`CS.CAPS` version 31) draws a User Volume or Master Volume page as one screen of volume, sample format and states on a 128x64 graphic OLED, and as the plain page on any other display. It is refused on other nouns, and `0x20` is refused without it.
 
 `CS.DISPLAY_STATUS` (8 bytes).
 

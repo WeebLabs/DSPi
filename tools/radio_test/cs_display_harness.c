@@ -4,14 +4,16 @@
  * PCF8574, or SSD1306 pixels read back into glyphs. Fake Bluetooth now playing text, track times, Wi-Fi state
  * and stream summaries.
  *
- *   cs_display_harness           sample frames of the now playing pages (16x2, 20x4, 128x64)
- *   cs_display_harness --check   assertions only: panel equals the driver's lines, rows step in phase
+ *   cs_display_harness                  sample frames of the now playing pages (16x2, 20x4, 128x64)
+ *   cs_display_harness --check          assertions only: panel equals the driver's lines, rows step in phase
+ *   cs_display_harness --overview DIR   the overview page in several states, a PBM picture of the glass each
  */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "control_surfaces_display.c"
+#include "cs_overview.c"
 
 // ---- Fake world --------------------------------------------------------------------------------------------
 
@@ -44,8 +46,20 @@ uint8_t cs_radio_text_seq(uint8_t noun) {
     return noun == CS_NOUN_BT_STREAM || noun == CS_NOUN_AIRPLAY_STREAM ? g_stream_seq : g_wifi_seq;
 }
 
-// The firmware's Bluetooth and radio page rows of cs_noun_table and the other trigger nouns (CLIP,
+// Fake volumes, stream and meters of the overview page.
+volatile AudioState audio_state = {.freq = 48000, .vol_mul = 0x8000};
+volatile SystemStatusPacket global_status;
+volatile uint8_t active_input_source = INPUT_SOURCE_USB;
+volatile bool user_mute, loudness_enabled;
+volatile float master_volume_db;
+static uint8_t g_bits = 24;
+static bool g_live = true;
+uint8_t usb_audio_stream_bits(void) { return g_bits; }
+bool pipeline_input_is_live(void) { return g_live; }
+
+// The firmware's volume, Bluetooth and radio page rows of cs_noun_table and the other trigger nouns (CLIP,
 // DAC_MUTE_TEST, PRESET_RELOAD, PRESET_SAVE), cut from control_surfaces_nouns.c by run.sh.
+#define CS_CONT_RW  (CS_ACT_BIT(CS_ACT_ADJUST) | CS_ACT_BIT(CS_ACT_INC) | CS_ACT_BIT(CS_ACT_DEC) | CS_CONT_RO)
 #define CS_BOOL_RO  CS_ACT_BIT(CS_ACT_IND_EQUALS)
 #define CS_CONT_RO  (CS_ACT_BIT(CS_ACT_IND_ABOVE) | CS_ACT_BIT(CS_ACT_IND_LEVEL))
 #define CS_BT_ACTS  CS_ACT_BIT(CS_ACT_TRIGGER)
@@ -74,6 +88,8 @@ static float g_gain[NUM_OUTPUT_CHANNELS];
 float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
     (void)index;
     if (noun == CS_NOUN_OUTPUT_GAIN) return g_gain[target];
+    if (noun == CS_NOUN_USER_VOLUME) return (float)audio_state.volume / 256.0f;
+    if (noun == CS_NOUN_MASTER_VOLUME) return master_volume_db < MASTER_VOL_MIN_DB ? MASTER_VOL_MIN_DB : master_volume_db;
     if (noun == CS_NOUN_WIFI_RSSI) return g_rssi;
     if (noun == CS_NOUN_BT_SIGNAL) return g_bt_signal;
     if (noun == CS_NOUN_BT_BITRATE || noun == CS_NOUN_AIRPLAY_BITRATE) return g_kbps;
@@ -119,6 +135,7 @@ static bool g_mode8 = true, g_half, g_cgram;
 static uint8_t g_hi, g_prev = 0;
 static uint8_t g_fb[8][132], g_page, g_col;   // SSD1306 / SH1106
 static int g_ox_state;                        // 0 control byte next, 1 command, 2 command argument, 3 data
+static void (*g_row_done)(uint8_t row);       // told of each row that has reached a graphic panel
 
 // US2066 extended-set bytes land here as stray addresses before the clear; the CGRAM upload readdresses each glyph.
 static void hd_byte(uint8_t b, bool rs) {
@@ -169,6 +186,7 @@ static void panel_word(uint32_t w) {
         else if (b < 0x20) g_col = (uint8_t)((g_col & 0x0F) | (b & 0x0F) << 4);
     }
     (void)cmd;
+    if ((w & TXW_STOP) && g_ox_state == 3 && g_row_done) g_row_done(g_page);
     if (w & TXW_STOP) g_ox_state = 0;
 }
 
@@ -177,13 +195,15 @@ static void capture(void) {
     if (g_hw.data_cmd != NO_WORD) panel_word(g_hw.data_cmd), g_words++;
     g_hw.data_cmd = NO_WORD;
 }
+static unsigned g_bus, g_sent;   // words the bus takes a tick (0 = any number), and those of this tick
 size_t i2c_get_write_available(i2c_inst_t *i) {
     (void)i;
     capture();   // the word written since the last call
-    return 16;
+    return !g_bus || g_sent++ < g_bus ? 16 : 0;
 }
 
 static void tick(void) {
+    g_sent = 0;
     cs_display_tick();
     capture();
     g_t++;
@@ -902,6 +922,496 @@ static void label_checks(void) {
     memset(&g_stored, 0, sizeof g_stored);
 }
 
+// ---- Overview page (CS_DPAGE_OVERVIEW) ----
+
+#define OVER     (CS_DPAGE_OVERVIEW | CS_DPAGE_BAR | CS_DPAGE_METERS)
+#define OVER_Y(y) ((unsigned)(y) + s_scr_dy)
+
+static bool lit(unsigned x, unsigned y) {   // a pixel of the glass, the picture's move taken out of x
+    const unsigned col = x + s_scr_dx + (s_models[s_model].graphic == 2 ? 2u : 0u);
+    return x + s_scr_dx < 128u && y < 64u && (g_fb[y >> 3][col] >> (y & 7) & 1);
+}
+static uint32_t glass_col(unsigned x, unsigned y, unsigned h) {
+    uint32_t v = 0;
+    for (unsigned k = 0; k < h; k++) v |= (uint32_t)lit(x, y + k) << k;
+    return v;
+}
+// The top line as its 21 columns read, blanks trimmed.
+static const char *top(void) {
+    static char out[24];
+    int n = 0;
+    for (unsigned c = 0; c < TOP_CHARS; c++) {
+        uint8_t g[5];
+        for (unsigned k = 0; k < 5; k++) g[k] = (uint8_t)glass_col(c * CHAR_W + k, OVER_Y(Y_TOP), 8);
+        char ch = glyph(g);
+        out[c] = ch ? ch : '%';
+        if (out[c] != ' ') n = (int)c + 1;
+    }
+    out[n] = 0;
+    return out;
+}
+// The large line read back glyph by glyph; "dB" when the unit follows.
+static const char *big(void) {
+    static char out[24];
+    int n = 0;
+    for (unsigned x = 0; x < CS_OVERVIEW_SPAN && n < 20; x++) {
+        if (!glass_col(x, OVER_Y(Y_NUMBER), OVERVIEW_NUMBER_H)) continue;
+        const OverviewGlyph *hit = NULL;
+        for (unsigned i = 0; i < sizeof overview_number / sizeof *overview_number && !hit; i++) {
+            hit = &overview_number[i];
+            for (unsigned k = 0; k < hit->w; k++)
+                if (glass_col(x + k, OVER_Y(Y_NUMBER), OVERVIEW_NUMBER_H) != overview_number_cols[hit->at + k]) { hit = NULL; break; }
+        }
+        if (hit) {
+            out[n++] = hit->c;
+            x += hit->w - 1u;
+            continue;
+        }
+        const unsigned uy = OVER_Y(Y_NUMBER + OVERVIEW_NUMBER_H - OVERVIEW_UNIT_H);
+        for (unsigned i = 0; i < 2; i++) {
+            bool same = true;
+            for (unsigned k = 0; k < overview_unit[i].w; k++)
+                same &= glass_col(x + k, uy, OVERVIEW_UNIT_H) == overview_unit_cols[overview_unit[i].at + k];
+            if (!same) { out[n++] = '%'; break; }
+            out[n++] = overview_unit[i].c;
+            x += overview_unit[i].w + (i ? 0u : GLYPH_GAP);
+        }
+    }
+    out[n] = 0;
+    return out;
+}
+// Lit length of a bar h high at row y; -1 when it has gaps or ragged ends.
+static int bar_len(unsigned y, unsigned h) {
+    unsigned n = 0;
+    while (n < CS_OVERVIEW_SPAN && glass_col(n, OVER_Y(y), h) == (1u << h) - 1u) n++;
+    for (unsigned x = n; x < CS_OVERVIEW_SPAN; x++)
+        if (glass_col(x, OVER_Y(y), h) == (1u << h) - 1u) return -1;
+    return (int)n;
+}
+static int meter_len(uint8_t ch) { return bar_len(CS_OVERVIEW_METER_Y(ch), CS_OVERVIEW_METER_H); }
+
+static void world(float master, float user) {
+    master_volume_db = master, audio_state.volume = (int16_t)(user * 256.0f);
+    audio_state.vol_mul = user <= -60.0f ? 0 : 0x8000, audio_state.freq = 48000, audio_state.mute = false;
+    user_mute = loudness_enabled = false, active_input_source = INPUT_SOURCE_USB, g_bits = 24, g_live = true;
+    global_status.clip_flags = 0, global_status.peaks[0] = global_status.peaks[1] = 0;
+    s_clip_hold = 0;
+}
+// To the start of a minute of the driver's clock, so the picture does not move during a check.
+static void fresh_minute(void) { do tick(); while (s_ms % 60000u != 1u); }
+static uint16_t peak(float db) { return (uint16_t)(32767.0f * powf(10.0f, db / 20.0f)); }
+// A tenth of a second: a change is on the glass and nothing is under way.
+static void settle(void) { run_to(g_t + 100); }
+static void over_is(const char *what, const char *line, const char *number) {
+    settle();
+    check(!strcmp(top(), line) && !strcmp(big(), number), "overview, %s: \"%s\" / \"%s\", want \"%s\" / \"%s\"", what,
+          top(), big(), line, number);
+}
+static void over_cfg(uint8_t mode, uint16_t hold, uint8_t flags) {
+    CsDisplayCfg c = {mode, 0, 10, hold, 0, flags, 100, 0, 0};
+    check(control_surfaces_apply_display_cfg(&c) == 0, "overview config taken");
+}
+
+static void overview_content_checks(void) {
+    world(-28.1f, 0.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    over_is("plain", "48 kHz 24-bit", "-28.1dB");
+    check(bar_len(Y_BAR, BAR_H) == cs_overview_px(-28.1f) && cs_overview_px(-28.1f) == 66, "the volume bar is %d px",
+          bar_len(Y_BAR, BAR_H));
+    check(bar_len(Y_BAR + BAR_H / 2, 1) == CS_OVERVIEW_SPAN && !lit(66, OVER_Y(Y_BAR)), "a thin line to the end of the range");
+    check(cs_overview_px(0.0f) == CS_OVERVIEW_SPAN && cs_overview_px(-60.0f) == 0 && cs_overview_px(-127.0f) == 0 &&
+              cs_overview_px(3.0f) == CS_OVERVIEW_SPAN, "the bars run from -60 to 0 dB and stop there");
+    // Every digit, the widest and the narrowest number.
+    static const struct { float db; const char *want; } num[] = {
+        {0.0f, "0.0dB"}, {-0.1f, "-0.1dB"}, {-1.0f, "-1.0dB"}, {-12.3f, "-12.3dB"}, {-45.6f, "-45.6dB"}, {-78.9f, "-78.9dB"},
+        {-100.0f, "-100.0"}, {-127.0f, "-127.0"}, {-111.1f, "-111.1"}};
+    for (unsigned i = 0; i < sizeof num / sizeof num[0]; i++) {
+        master_volume_db = num[i].db;
+        settle();
+        check(!strcmp(big(), num[i].want), "overview at %.1f dB reads \"%s\"", (double)num[i].db, big());
+    }
+    // The states, and the format giving way to them.
+    world(-28.1f, 0.0f);
+    loudness_enabled = true;
+    over_is("loudness", "48 kHz 24-bit    LOUD", "-28.1dB");
+    audio_state.volume = -12 * 256;
+    over_is("the user volume lowered", "48k/24   USER-12 LOUD", "-28.1dB");
+    global_status.clip_flags = 1u << 9;
+    over_is("clip as well", "    CLIP USER-12 LOUD", "-28.1dB");
+    cs_display_set_edit(true);
+    over_is("edit armed", "    CLIP USER-12 EDIT", "-28.1dB");
+    cs_display_set_edit(false);
+    world(-28.1f, -0.4f);
+    over_is("-0.4 dB of the other is no news", "48 kHz 24-bit", "-28.1dB");
+    audio_state.volume = -128;
+    over_is("-0.5 dB is", "48 kHz 24-bit  USER-1", "-28.1dB");
+    audio_state.freq = 44100, g_bits = 16, audio_state.volume = 0;
+    over_is("44.1 kHz", "44.1 kHz 16-bit", "-28.1dB");
+    audio_state.freq = 96000, g_bits = 0;
+    over_is("no stream yet", "96 kHz", "-28.1dB");
+    g_bits = 24, active_input_source = INPUT_SOURCE_SPDIF;
+    over_is("another input shows the rate alone", "96 kHz", "-28.1dB");
+
+    // Everything that silences the outputs, and nothing else.
+    world(-28.1f, 0.0f);
+    user_mute = true;
+    over_is("user mute", "48 kHz 24-bit", "MUTED");
+    user_mute = false, audio_state.mute = true;
+    over_is("the host's mute", "48 kHz 24-bit", "MUTED");
+    active_input_source = INPUT_SOURCE_SPDIF;
+    over_is("the host's mute has no say over S/PDIF", "48 kHz", "-28.1dB");
+    world(MASTER_VOL_MUTE_DB, 0.0f);
+    over_is("master volume at its mute step", "48 kHz 24-bit", "MUTED");
+    world(-28.1f, -60.0f);
+    over_is("user volume at the bottom", "48 kHz 24-bit USER-60", "MUTED");
+
+    // The User Volume page names the other one.
+    world(-127.0f, -20.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_USER_VOLUME, OVER, 0);
+    over_is("user volume page", "48k/24     MASTER-127", "-20.0dB");
+    global_status.clip_flags = 1, loudness_enabled = true;
+    cs_display_set_edit(true);
+    over_is("all states at once: loudness goes first", " CLIP MASTER-127 EDIT", "-20.0dB");
+
+    // A label in place of the format, cut when the states need the room; without BAR and METERS the rest stays dark.
+    world(-28.1f, 0.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, CS_DPAGE_OVERVIEW, 0);
+    CsDisplayPage p = {CS_NOUN_MASTER_VOLUME, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_OVERVIEW, "Living room hi-fi"};
+    check(control_surfaces_apply_display_page(0, &p) == 0, "a labelled overview: taken");
+    global_status.peaks[0] = global_status.peaks[1] = 32767;
+    over_is("label", "Living room hi-fi", "-28.1dB");
+    bool dark = true;
+    for (unsigned x = 0; x < 128; x++) for (unsigned y = 45; y < 64; y++) dark &= !lit(x, y);
+    check(dark, "no bar and no meters asked for: nothing below the number");
+    loudness_enabled = true, global_status.clip_flags = 1;
+    over_is("label and states", "Living room CLIP LOUD", "-28.1dB");
+    p.flags |= CS_DPAGE_LARGE;
+    control_surfaces_apply_display_page(0, &p);
+    over_cfg(CS_DMODE_FIXED, 20, CS_DALIGN_RIGHT << CS_DCFG_LABEL_ALIGN_SHIFT | CS_DALIGN_RIGHT << CS_DCFG_VALUE_ALIGN_SHIFT);
+    over_is("LARGE and the alignments change nothing", "Living room CLIP LOUD", "-28.1dB");
+}
+
+static void overview_meter_checks(void) {
+    world(-28.1f, 0.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    fresh_minute();
+    settle();
+    check(meter_len(0) == 0 && meter_len(1) == 0, "silence: no level bars");
+    global_status.peaks[0] = peak(-9.0f), global_status.peaks[1] = peak(-20.0f);
+    settle();
+    check(meter_len(0) == cs_overview_px(-9.0f) && meter_len(1) == cs_overview_px(-20.0f), "level bars %d and %d px",
+          meter_len(0), meter_len(1));
+    // Only their own rows are sent while the levels move, and they fall back evenly.
+    memset(g_fb[0], 0xA5, sizeof g_fb[0] * 6);
+    global_status.peaks[0] = 0;
+    int last = meter_len(0), worst = 0;
+    for (int i = 0; i < 2000; i++) {
+        tick();
+        if (s_row_cur != 0xFF || s_dirty) continue;
+        const int now = meter_len(0);
+        if (last - now > worst) worst = last - now;
+        last = now;
+    }
+    check(last == 0 && worst > 0 && worst <= 6, "a level bar falls in small steps (%d px at most) to %d", worst, last);
+    bool kept = true;
+    for (int r = 0; r < 6; r++) for (int x = 0; x < 128; x++) kept &= g_fb[r][x] == 0xA5;
+    check(kept, "a moving level sends no row above its own");
+    // No block delivery: the peaks freeze, the bars do not.
+    g_live = false;
+    run_to(g_t + 2000);
+    check(meter_len(1) == 0, "a source that stopped has no level");
+    uint32_t w = g_words;
+    run_to(g_t + 20000);
+    check(g_words == w, "a still picture sends nothing (%u words)", g_words - w);
+}
+
+static void overview_clip_checks(void) {
+    world(-28.1f, 0.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    global_status.clip_flags = 4;
+    run_to(g_t + 40);
+    global_status.clip_flags = 0;   // a host that clears the flag right after
+    run_to(g_t + 2900);
+    check(strstr(top(), "CLIP") != NULL, "a clip cleared at once still shows 2.9 s later");
+    run_to(g_t + 300);
+    check(!strstr(top(), "CLIP"), "and is gone at 3.2 s");
+    global_status.clip_flags = 4;
+    run_to(g_t + 10000);
+    check(strstr(top(), "CLIP") != NULL, "a flag nobody clears stays");
+}
+
+static void overview_page_checks(void) {
+    // Taken for the two volumes only, and METERS only with OVERVIEW.
+    static const struct { uint8_t noun, flags, want; } rule[] = {
+        {CS_NOUN_USER_VOLUME, CS_DPAGE_OVERVIEW, 0}, {CS_NOUN_MASTER_VOLUME, OVER | CS_DPAGE_LARGE, 0},
+        {CS_NOUN_MASTER_VOLUME, CS_DPAGE_METERS, CS_STATUS_INVALID_PAGE},
+        {CS_NOUN_MASTER_VOLUME, CS_DPAGE_METERS | CS_DPAGE_BAR | CS_DPAGE_LARGE, CS_STATUS_INVALID_PAGE},
+        {CS_NOUN_WIFI_RSSI, CS_DPAGE_OVERVIEW, CS_STATUS_INVALID_PAGE},
+        {CS_NOUN_CLIP, CS_DPAGE_OVERVIEW, CS_STATUS_INVALID_PAGE},
+        {CS_NOUN_MASTER_VOLUME, 0x40, CS_STATUS_INVALID_PAGE}, {CS_NOUN_MASTER_VOLUME, 0x80, CS_STATUS_INVALID_PAGE},
+        {CS_NOUN_MASTER_VOLUME, CS_DPAGE_OVERVIEW | 0x02, CS_STATUS_INVALID_PAGE}};
+    for (unsigned i = 0; i < sizeof rule / sizeof rule[0]; i++) {
+        CsDisplayPage p = {rule[i].noun, 0, 0, (uint8_t)(CS_DPAGE_ACTIVE | rule[i].flags), ""};
+        const uint8_t st = control_surfaces_apply_display_page(1, &p);
+        check(st == rule[i].want, "noun %u flags 0x%02x: status %u, want %u", rule[i].noun, rule[i].flags, st, rule[i].want);
+    }
+
+    // Every other model draws the page as if the flags were not there.
+    static const uint8_t other[] = {CS_DISP_MODEL_LCD1602, CS_DISP_MODEL_LCD2004, CS_DISP_MODEL_CHAR_OLED_16X2,
+                                    CS_DISP_MODEL_CHAR_OLED_20X2, CS_DISP_MODEL_CHAR_OLED_20X4, CS_DISP_MODEL_SSD1306_128X32};
+    for (unsigned i = 0; i < sizeof other; i++) {
+        static uint8_t ddram[2][128], fb[2][8][132];
+        uint32_t words[2];
+        for (int k = 0; k < 2; k++) {
+            world(-28.1f, 0.0f);
+            global_status.peaks[0] = 32767;
+            setup(other[i], CS_NOUN_MASTER_VOLUME, (uint8_t)(CS_DPAGE_BAR | (k ? OVER : 0)), 0);
+            words[k] = g_words;
+            run_to(3000);
+            words[k] = g_words - words[k];
+            memcpy(ddram[k], g_ddram, sizeof g_ddram);
+            memcpy(fb[k], g_fb, sizeof g_fb);
+        }
+        check(!memcmp(ddram[0], ddram[1], 128) && !memcmp(fb[0], fb[1], sizeof fb[0]) && words[0] == words[1] && !s_scr_on,
+              "model %u: the plain page, flags or not", other[i]);
+    }
+
+    // The SH1106 has its picture 2 columns in.
+    world(-28.1f, 0.0f);
+    loudness_enabled = true;
+    setup(CS_DISP_MODEL_SH1106_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    over_is("SH1106", "48 kHz 24-bit    LOUD", "-28.1dB");
+
+    // A pop-up of the page's own volume looks the same; another item covers it and gives it back.
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    fresh_minute();
+    settle();
+    uint8_t was[8][132];
+    memcpy(was, g_fb, sizeof was);
+    uint32_t w = g_words;
+    cs_display_note_adjust(CS_NOUN_MASTER_VOLUME, 0, 0);
+    check(s_ov_active, "the volume pops its own page");
+    run_to(g_t + 3000);
+    check(!s_ov_active && g_words == w && !memcmp(was, g_fb, sizeof was), "and nothing moves on the glass (%u words)", g_words - w);
+    over_cfg(CS_DMODE_FIXED, 20, CS_DCFG_OVERLAY_ANY);
+    cs_display_note_adjust(CS_NOUN_CLIP, 0, 0);
+    settle();
+    check(s_ov_active && !s_scr_on && row_is(0, "Clip"), "another item pops a plain page over it");
+    master_volume_db = -27.0f;
+    cs_display_note_adjust(CS_NOUN_MASTER_VOLUME, 0, 0);
+    over_is("a turn of the knob replaces that pop-up at once", "48 kHz 24-bit    LOUD", "-27.0dB");
+    run_to(g_t + 3000);
+    over_is("and the page is back", "48 kHz 24-bit    LOUD", "-27.0dB");
+
+    // From another page the volume pops as the overview and leaves no trace.
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_CLIP, 0, 0);
+    CsDisplayPage p = {CS_NOUN_MASTER_VOLUME, 0, 0, CS_DPAGE_ACTIVE | OVER, ""};
+    control_surfaces_apply_display_page(1, &p);
+    settle();
+    memcpy(was, g_fb, sizeof was);
+    cs_display_note_adjust(CS_NOUN_MASTER_VOLUME, 0, 0);
+    over_is("popped over another page", "48 kHz 24-bit    LOUD", "-27.0dB");
+    run_to(g_t + 3000);
+    check(!s_scr_on && !memcmp(was, g_fb, sizeof was), "the page under the pop-up is back, pixel for pixel");
+    // Shown again, the level bars start from what is heard now, not from where they were.
+    global_status.peaks[0] = global_status.peaks[1] = 32767;
+    cs_display_select_page(1);
+    settle();
+    cs_display_select_page(0);
+    settle();
+    global_status.peaks[0] = global_status.peaks[1] = 0;
+    cs_display_select_page(1);
+    settle();
+    check(s_scr_on && meter_len(0) == 0, "no old level on the way back (%d px)", meter_len(0));
+    // The dashboard rotation shows it in turn; the rotation over every function stays plain.
+    over_cfg(CS_DMODE_CYCLE_SELECTED, 20, 0);
+    bool over = false, plain = false;
+    for (int i = 0; i < 4000; i++) {
+        tick();
+        over |= s_scr_on && cs_display_current_page() == 1 && !strcmp(big(), "-27.0dB");
+        plain |= !s_scr_on && cs_display_current_page() == 0 && !s_dirty && row_is(0, "Clip");
+    }
+    check(over && plain, "the page rotation shows the overview and the other page in turn");
+    over_cfg(CS_DMODE_CYCLE_ALL, 20, 0);
+    settle();
+    over = plain = false;
+    for (unsigned i = 0; i < CS_NOUN_COUNT * 1000u + 2000u; i++) {
+        tick();
+        over |= s_scr_on;
+        plain |= s_cycle_noun == CS_NOUN_MASTER_VOLUME && !s_dirty && row_is(0, "Max Volume");
+    }
+    check(!over && plain, "the rotation over every function shows the volume plainly");
+
+    // Stored and loaded: the flags stay, and a record with METERS alone is dropped like any invalid page.
+    memset(&g_stored, 0, sizeof g_stored);
+    g_stored.version = CS_DISPLAY_CONFIG_VERSION;
+    g_stored.pages[0] = p;
+    g_stored.pages[1] = (CsDisplayPage){CS_NOUN_MASTER_VOLUME, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_METERS, ""};
+    cs_display_load_stored();
+    check(s_disp.pages[0].flags == (CS_DPAGE_ACTIVE | OVER) && cs_display_page_mask() == 1, "the flags survive a reload");
+    memset(&g_stored, 0, sizeof g_stored);
+}
+
+// The rows picked to be sent, as they should arrive, oldest first.
+static struct { uint8_t row, px[128]; } g_want[4];
+static int g_wants, g_rows, g_torn;
+static void row_arrived(uint8_t row) {
+    g_rows++;
+    g_torn += !g_wants || g_want[0].row != row || memcmp(g_want[0].px, g_fb[row], 128) != 0;
+    if (g_wants) memmove(&g_want[0], &g_want[1], sizeof g_want[0] * (size_t)--g_wants);
+}
+
+static void overview_bus_checks(void) {
+    // Each part of the picture takes a tick of its own, and no row starts before the last.
+    world(-28.1f, 0.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    settle();
+    master_volume_db = -33.3f;
+    s_render_now = true;
+    int parts = 0;
+    bool held = true;
+    tick();
+    while (s_scr_left && parts < 10) {
+        held &= s_row_cur == 0xFF && !strcmp(big(), "-28.1dB");
+        parts++;
+        tick();
+    }
+    check(parts == CS_OVERVIEW_PARTS - 1 && held, "drawn over %d ticks, the old picture on the glass until then", parts + 1);
+    over_is("after them", "48 kHz 24-bit", "-33.3dB");
+
+    // A slow bus with everything moving: every row that arrives belongs to one picture, never to two.
+    static const unsigned bus[] = {16, 5};
+    for (unsigned k = 0; k < 2; k++) {
+        world(-28.1f, 0.0f);
+        setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+        settle();
+        g_bus = bus[k], g_wants = g_rows = g_torn = 0, g_row_done = row_arrived;
+        uint8_t cur = 0xFF;
+        for (int i = 0; i < 60000; i++) {
+            if (i % 37 == 0) master_volume_db = -(float)(i % 600) / 10.0f;
+            global_status.peaks[i & 1] = (uint16_t)(i * 7919u);
+            tick();
+            if (s_row_cur != cur && s_row_cur != 0xFF && g_wants < 4) {
+                static uint8_t whole[CS_OVERVIEW_ROWS][CS_OVERVIEW_W];   // the picture drawn afresh, in one go
+                for (uint8_t part = 0; part < CS_OVERVIEW_PARTS; part++)
+                    cs_overview_draw(whole, &s_scr_view, s_font, s_scr_dx, s_scr_dy, part);
+                g_want[g_wants].row = s_row_cur;
+                for (int x = 0; x < 128; x++) {
+                    uint8_t px = whole[s_row_cur][x];
+                    for (uint8_t c = 0; c < 2; c++)
+                        if (x >= s_scr_dx && x - s_scr_dx < s_scr_level[c]) px |= cs_overview_meter_mask(c, s_scr_dy, s_row_cur);
+                    g_want[g_wants].px[x] = px;
+                }
+                g_wants++;
+            }
+            cur = s_row_cur;
+        }
+        check(g_rows > 1000 && !g_torn, "%u words a tick: %d rows, %d of them torn or of an unfinished picture", bus[k], g_rows, g_torn);
+        g_row_done = NULL;
+        g_bus = 0;
+        global_status.peaks[0] = global_status.peaks[1] = 0;
+        master_volume_db = -12.0f;
+        run_to(g_t + 2000);
+        check(!strcmp(big(), "-12.0dB") && meter_len(0) == 0, "and the last one is right");
+    }
+
+    // A fault in the middle of a row or of a drawing: the panel comes back with the current picture.
+    for (int when = 0; when < 2; when++) {
+        world(-28.1f, 0.0f);
+        setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+        master_volume_db = -40.0f;
+        g_bus = 5;
+        s_render_now = true;
+        for (int i = 0; i < 100 && (when ? s_scr_left != 2 : s_row_cur == 0xFF); i++) tick();
+        g_hw.tx_abrt_source = 1;
+        tick();
+        g_hw.tx_abrt_source = 0;
+        g_bus = 0;
+        check(s_state == DSTATE_ERROR, "the fault is taken");
+        memset(g_fb, 0xFF, sizeof g_fb);
+        g_ox_state = 0;
+        run_to(g_t + 1500);
+        check(s_state == DSTATE_LIVE, "the driver is back");
+        over_is(when ? "after a fault while drawing" : "after a fault in a row", "48 kHz 24-bit", "-40.0dB");
+    }
+}
+
+static void overview_drift_checks(void) {
+    // An hour: the picture goes round its loop, is whole at every place and never wider than the glass.
+    world(-127.0f, 0.0f);
+    global_status.peaks[0] = global_status.peaks[1] = 32767;
+    loudness_enabled = true;
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    uint16_t seen = 0;
+    for (int m = 0; m < 13; m++) {
+        run_to(g_t + 60000);
+        seen |= (uint16_t)(1u << (s_scr_dy * 4 + s_scr_dx));
+        over_is("wherever it is", "48 kHz 24-bit    LOUD", "-127.0");
+        check(meter_len(0) == CS_OVERVIEW_SPAN && meter_len(1) == CS_OVERVIEW_SPAN && bar_len(Y_BAR, BAR_H) == 0,
+              "at %u,%u the level bars are whole (%d, %d)", s_scr_dx, s_scr_dy, meter_len(0), meter_len(1));
+        unsigned edge = 0;
+        for (unsigned y = 0; y < 64; y++) edge += lit(127u - s_scr_dx, y) && s_scr_dx != CS_OVERVIEW_DRIFT;
+        check(!edge, "at %u,%u nothing is left at the right edge", s_scr_dx, s_scr_dy);
+    }
+    check(seen == 0xF99F, "12 places around the edge of a 4x4 square (0x%04x)", seen);
+    // No number, state or format is wider than the line.
+    for (int t = -1270; t <= 0; t++) {
+        char n[12];
+        snprintf(n, sizeof n, "%s%d.%d", t < 0 ? "-" : "", -t / 10, -t % 10);
+        if (NUMBER(NULL, 0, 0, n) <= CS_OVERVIEW_SPAN) continue;
+        check(false, "%s is %d px wide", n, NUMBER(NULL, 0, 0, n));
+    }
+    check(NUMBER(NULL, 0, 0, "MUTED") <= CS_OVERVIEW_SPAN, "MUTED is %d px wide", NUMBER(NULL, 0, 0, "MUTED"));
+}
+
+static void overview_checks(void) {
+    const int before = g_checks;
+    overview_content_checks();
+    overview_meter_checks();
+    overview_clip_checks();
+    overview_page_checks();
+    overview_bus_checks();
+    overview_drift_checks();
+    world(0.0f, 0.0f);
+    printf("  overview: %d checks\n", g_checks - before);
+}
+
+// The glass as a PBM picture, for documentation.
+static void picture(const char *dir, const char *name) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.pbm", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(1); }
+    fprintf(f, "P1\n128 64\n");
+    for (unsigned y = 0; y < 64; y++) for (unsigned x = 0; x < 128; x++) fprintf(f, "%d%s", g_fb[y >> 3][x] >> (y & 7) & 1, x == 127 ? "\n" : " ");
+    fclose(f);
+}
+
+static void overview_pictures(const char *dir) {
+    world(-28.1f, 0.0f);
+    loudness_enabled = true;
+    global_status.peaks[0] = peak(-9.0f), global_status.peaks[1] = peak(-14.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    settle();
+    picture(dir, "normal");
+    user_mute = true;
+    settle();
+    picture(dir, "muted");
+    user_mute = false, global_status.clip_flags = 1, audio_state.volume = -12 * 256;
+    settle();
+    picture(dir, "clip");
+    world(-28.1f, 0.0f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_MASTER_VOLUME, OVER, 0);
+    CsDisplayPage p = {CS_NOUN_MASTER_VOLUME, 0, 0, CS_DPAGE_ACTIVE | CS_DPAGE_OVERVIEW | CS_DPAGE_BAR, "Desk DAC"};
+    control_surfaces_apply_display_page(0, &p);
+    settle();
+    picture(dir, "label");
+    world(0.0f, -28.1f);
+    setup(CS_DISP_MODEL_SSD1306_128X64, CS_NOUN_USER_VOLUME, CS_DPAGE_LARGE, 0);
+    settle();
+    picture(dir, "plain");
+}
+
 static void checks(void) {
     const char *t = "Bohemian Rhapsody (Remastered 2011) and a much longer title here", *a = "Queen and the very long band name";
     const char *al = "A Night at the Opera (2011 Remaster) longer";
@@ -944,6 +1454,7 @@ static void checks(void) {
     stream_checks();
     signal_checks();
     label_checks();
+    overview_checks();
 }
 
 int main(int argc, char **argv) {
@@ -951,6 +1462,10 @@ int main(int argc, char **argv) {
         checks();
         printf("cs_display_harness: %d checks, %d failed: %s\n", g_checks, g_fail, g_fail ? "FAIL" : "PASS");
         return g_fail != 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "--overview")) {
+        overview_pictures(argv[2]);
+        return 0;
     }
     samples();
     return 0;

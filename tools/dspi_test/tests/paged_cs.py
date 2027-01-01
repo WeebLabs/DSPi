@@ -10,7 +10,7 @@ from ..helpers import expect_stall, registry, require_page
 from ._cs import (AUX_TYPES, CS, binding, cs_limits, cs_settle, cs_snapshot, cs_status, display_page, ir_cmd, macro_step,
                   put_record, restore_records)
 
-INVALID_VALUE, INVALID_TARGET = 0x14, 0x17
+INVALID_VALUE, INVALID_TARGET, INVALID_PAGE = 0x14, 0x17, 0x25
 INVALID_AUX = 0x26
 NO_IR = 0x1E
 TYPE_IR = 7
@@ -268,12 +268,19 @@ def pcs_records_roundtrip_and_save(dev, profile, chk):
         full = display_page(17, targets=0x03, label=b"L" * 19)
         put("CS.DISPLAY_PAGE", full, page, 0x50 | page)
         chk.eq(dev.pget("CS.DISPLAY_PAGE", addr=page), full[:23] + b"\0", "a 19-byte label keeps a NUL terminator")
+        over = display_page(1, flags=0x39)            # Master Volume: overview, volume bar, level bars
+        put("CS.DISPLAY_PAGE", over, page, 0x50 | page)
+        chk.eq(dev.pget("CS.DISPLAY_PAGE", addr=page), over, "an overview page round trip")
 
         # Refused records leave the stored one alone and post their reason.
         for name, a, tag, payload, why, what in (
                 ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17), INVALID_TARGET, "no channels"),
                 ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17, targets=0x8001), INVALID_TARGET,
                  "one unknown channel"),
+                ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(17, targets=0x01, flags=0x11), INVALID_PAGE,
+                 "an overview of something else than a volume"),
+                ("CS.DISPLAY_PAGE", page, 0x50 | page, display_page(1, flags=0x21), INVALID_PAGE,
+                 "level bars without the overview"),
                 ("CS.IR_CMD", sub, 0x80 | sub, ir_cmd(3, 4, targets=0x01, code=1), INVALID_TARGET,
                  "channels on an untargeted noun"),
                 ("CS.IR_CMD", sub, 0x80 | sub, ir_cmd(18, 4, targets=0x03, flags=0x20, code=1), INVALID_VALUE,

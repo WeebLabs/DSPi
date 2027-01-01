@@ -17,6 +17,7 @@
  */
 
 #include "control_surfaces_display.h"
+#include "cs_overview.h"
 #include "config.h"
 #include "preset_store.h"
 #include "settings_records.h"
@@ -236,6 +237,23 @@ static bool       s_edit = false;
 static uint32_t   s_edit_until = 0;
 static bool       s_render_now = false;
 static float      s_poll_cache[CS_MAX_DISPLAY_PAGES];
+
+// Overview page (CS_DPAGE_OVERVIEW, cs_overview.h).
+#define DISP_CLIP_HOLD_MS  3000u   // CLIP stays this long after the flag was last seen: a host may clear it at once
+static union { uint8_t px[CS_OVERVIEW_ROWS][CS_OVERVIEW_W]; uint32_t w[CS_OVERVIEW_ROWS][CS_OVERVIEW_W / 4]; } s_scr;
+static uint32_t   s_scr_hash[CS_OVERVIEW_ROWS];       // of each row as last made dirty
+static bool       s_scr_on = false;                   // rows are sent from s_scr, not from the lines
+static uint8_t    s_scr_left = 0;                     // parts still to draw; no row starts before the last one
+static CsOverview s_scr_view;                         // what s_scr holds or is being given
+static uint8_t    s_scr_dx = 0, s_scr_dy = 0;
+static uint8_t    s_scr_level[2] = {0, 0};            // lit pixels of the level bars
+static uint16_t   s_clip_hold = 0;                    // ms CLIP is still shown
+
+static void disp_overview_off(void) {
+    s_scr_on = false;
+    s_scr_left = 0;
+    s_scr_level[0] = s_scr_level[1] = 0;
+}
 
 // ---------------------------------------------------------------------------
 // TX ring and pump
@@ -512,6 +530,20 @@ static bool disp_row_step(void) {
         s_row_phase = 1;
         s_row_col = 0;
         return false;
+    }
+    if (s_scr_on) {
+        const uint8_t m0 = cs_overview_meter_mask(0, s_scr_dy, s_row_cur);
+        const uint8_t m1 = cs_overview_meter_mask(1, s_scr_dy, s_row_cur);
+        while (s_row_col < CS_OVERVIEW_W) {
+            if (txq_free() < 2) return false;
+            uint8_t px = s_scr.px[s_row_cur][s_row_col];
+            const int at = s_row_col - s_scr_dx;
+            if (at >= 0 && at < s_scr_level[0]) px |= m0;
+            if (at >= 0 && at < s_scr_level[1]) px |= m1;
+            txq_push((uint16_t)(px | (s_row_col == CS_OVERVIEW_W - 1 ? TXW_STOP : 0)));
+            s_row_col++;
+        }
+        return true;
     }
     uint8_t glyph_w = large ? 10 : 6;
     uint8_t ncols = large ? DISP_LARGE_COLS : DISP_MAX_COLS;
@@ -1222,9 +1254,90 @@ static uint16_t disp_hash(const char *t) {
 }
 #endif
 
+// The overview needs 128x64 pixels; any other panel shows such a page plainly.
+static bool disp_fits_overview(void) {
+    return s_models[s_model].graphic && s_models[s_model].rows == CS_OVERVIEW_ROWS;
+}
+static bool disp_is_overview(const CsDisplayPage *p) { return (p->flags & CS_DPAGE_OVERVIEW) && disp_fits_overview(); }
+
+static void disp_overview_step(void) {
+    cs_overview_draw(s_scr.px, &s_scr_view, s_font, s_scr_dx, s_scr_dy,
+                     (uint8_t)(CS_OVERVIEW_PARTS - s_scr_left));
+    if (--s_scr_left) {
+        s_render_now = true;   // the next part on the next tick
+        return;
+    }
+    for (uint8_t r = 0; r < CS_OVERVIEW_ROWS; r++) {
+        // The level bars move with the picture, also over a row that is otherwise blank.
+        uint32_t h = (uint32_t)s_scr_dx << 8 | s_scr_dy;
+        for (uint8_t i = 0; i < CS_OVERVIEW_W / 4; i++) h = (h ^ s_scr.w[r][i]) * 16777619u;   // FNV-1a by words
+        if (!s_scr_on || h != s_scr_hash[r]) s_dirty |= (uint8_t)(1u << r);
+        s_scr_hash[r] = h;
+    }
+    s_scr_on = true;
+}
+
+static void disp_render_overview(const CsDisplayPage *page) {
+    if (s_scr_left) {
+        disp_overview_step();
+        return;
+    }
+    // A bar jumps up at once and falls back evenly.
+    for (uint8_t ch = 0; ch < 2; ch++) {
+        const uint16_t pk = ((page->flags & CS_DPAGE_METERS) && pipeline_input_is_live()) ? global_status.peaks[ch] : 0;
+        uint8_t px = pk ? cs_overview_px(20.0f * log10f((float)pk * (1.0f / 32767.0f))) : 0;
+        if ((page->flags & CS_DPAGE_METERS) && s_scr_level[ch] > px + 3u) px = (uint8_t)(s_scr_level[ch] - 3u);
+        if (px == s_scr_level[ch]) continue;
+        s_scr_level[ch] = px;
+        s_dirty |= cs_overview_meter_rows(ch, s_scr_dy);
+    }
+    if (global_status.clip_flags) s_clip_hold = DISP_CLIP_HOLD_MS;
+
+    const bool master = page->noun == CS_NOUN_MASTER_VOLUME;
+    const float db = cs_noun_get(page->noun, 0, 0);
+    const float other = cs_noun_get(master ? CS_NOUN_USER_VOLUME : CS_NOUN_MASTER_VOLUME, 0, 0);
+    CsOverview v;
+    memset(&v, 0, sizeof(v));
+    v.tenths = (int16_t)lrintf(db * 10.0f);
+    v.rate_100hz = (uint16_t)(audio_state.freq / 100u);
+    if (active_input_source == INPUT_SOURCE_USB) v.bits = usb_audio_stream_bits();
+    strncpy(v.label, page->label, sizeof(v.label) - 1);
+    // Silent whoever caused it: either mute, the bottom of the User Volume or the mute step under the Master Volume.
+    if (user_mute || (audio_state.mute && active_input_source == INPUT_SOURCE_USB) || audio_state.vol_mul == 0 ||
+        master_volume_db <= MASTER_VOL_MUTE_DB)
+        v.flags |= CS_OVERVIEW_MUTED;
+    if (other <= -0.5f) {
+        v.other_db = (int8_t)lrintf(other - 0.01f);   // -0.5 reads -1, never -0
+        v.flags |= master ? CS_OVERVIEW_USER : CS_OVERVIEW_MASTER;
+    }
+    if (page->flags & CS_DPAGE_BAR) {
+        v.bar_px = cs_overview_px(db);
+        v.flags |= CS_OVERVIEW_BAR;
+    }
+    if (loudness_enabled) v.flags |= CS_OVERVIEW_LOUD;
+    if (s_clip_hold) v.flags |= CS_OVERVIEW_CLIP;
+    if (s_edit) v.flags |= CS_OVERVIEW_EDIT;
+
+    uint8_t dx, dy;
+    cs_overview_drift(s_ms / 60000u, &dx, &dy);
+    if (s_scr_on && dx == s_scr_dx && dy == s_scr_dy && memcmp(&v, &s_scr_view, sizeof(v)) == 0) return;
+    s_scr_view = v;
+    s_scr_dx = dx;
+    s_scr_dy = dy;
+    s_scr_left = CS_OVERVIEW_PARTS;
+    disp_overview_step();
+}
+
 static void disp_render(void) {
     const DispModelDesc *m = &s_models[s_model];
     CsDisplayPage it;
+    const bool shown = disp_current_item(&it);
+    if (shown && disp_is_overview(&it)) {
+        disp_render_overview(&it);
+        return;
+    }
+    if (s_scr_on) s_dirty = (uint8_t)((1u << m->rows) - 1);
+    disp_overview_off();
     char label[DISP_MAX_COLS + 1] = "DSPi";
     char value[DISP_MAX_COLS + 1] = "";
     // With no page current the label line names the board.
@@ -1241,7 +1354,7 @@ static void disp_render(void) {
     float norm = 0.0f;
     char marker = 0;         // edit marker glyph, 0 while unarmed
     uint8_t sig = 0xFF;      // signal page block count, 0xFF on other pages
-    if (disp_current_item(&it)) {
+    if (shown) {
         large = (it.flags & CS_DPAGE_LARGE) || s_ov_active;
         bar_on = (it.flags & CS_DPAGE_BAR) && disp_bar_norm(&it, &norm);
         // Character modules ignore LARGE, so they keep the long names.
@@ -1485,7 +1598,9 @@ static uint8_t disp_validate_page(const CsDisplayPage *p) {
             if (b[i] != 0) return CS_STATUS_INVALID_PAGE;
         return PIN_CONFIG_SUCCESS;
     }
-    if (p->flags & (uint8_t)~(CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR))
+    if (p->flags & (uint8_t)~CS_DPAGE_ALL) return CS_STATUS_INVALID_PAGE;
+    if ((p->flags & CS_DPAGE_OVERVIEW) ? p->noun != CS_NOUN_USER_VOLUME && p->noun != CS_NOUN_MASTER_VOLUME
+                                       : (p->flags & CS_DPAGE_METERS) != 0)
         return CS_STATUS_INVALID_PAGE;
     if (p->noun >= CS_NOUN_COUNT) return CS_STATUS_INVALID_NOUN;
     // A bar plots a position within a range; bools and enums have none.
@@ -1672,6 +1787,8 @@ void cs_display_attach(const CsBinding *b) {
     memset(s_bar_out, 0, sizeof(s_bar_out));
     s_bar_px = 0;
     s_view_bar = false;
+    disp_overview_off();
+    s_clip_hold = 0;
     s_state = DSTATE_INIT;
     s_attached = true;
     disp_seed_pages();
@@ -1731,7 +1848,7 @@ void cs_display_tick(void) {
 #endif
         }
     } else if (s_state == DSTATE_LIVE) {
-        if (s_row_cur == 0xFF && s_dirty) {
+        if (s_row_cur == 0xFF && s_dirty && !s_scr_left) {
             s_row_cur = (uint8_t)__builtin_ctz(s_dirty);
             s_row_phase = 0;
             s_row_col = 0;
@@ -1752,6 +1869,7 @@ void cs_display_tick(void) {
     if (s_state != DSTATE_LIVE) return;
 
     // Timers
+    if (s_clip_hold) s_clip_hold--;
     if (s_ov_active && (int32_t)(s_ms - s_ov_until) >= 0 && disp_ov_may_end()) {
         s_ov_active = false;
 #ifdef DSPI_RADIO

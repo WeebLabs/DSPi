@@ -8,7 +8,7 @@ PAGE_VALUE). Caps v11 adds per-line horizontal alignment and the
 edit markers (s5.1, marker placement revised 2026-08-24), and caps v13 adds
 level bars (s5.2); no structure size changes.*
 
-*Last updated: 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
+*Last updated: 2027-01-01 (caps v31: the overview page of a 128x64 OLED, s1.3 and s5.5). Previously 2026-12-23 (every edit saves itself). Previously 2026-12-21 (caps v27: 24-byte pages with a channel mask and a custom label, s1.3 and s2.3; `CS.DISPLAY_PAGE` is 0x74; automatic titles, s1.3; groups are gone). Previously 2026-12-14 (s5.4: the signal meter's blocks and number are one group, placed by the value alignment). Previously 2026-12-14 (s5, s5.2, s5.4: the signal meter on pages 96 and 103, a sixth CGRAM glyph). Previously 2026-12-14 (s4, s5.3: `BT_SIGNAL` (103) renders dBm on the `WIFI_RSSI` scale). Previously 2026-12-14 (s4, s5.3: the stream pages 101-106, caps v26). Previously 2026-12-11 (s5.3: the Wi-Fi text pages 94 and 95, and the signal page 96, caps v25). Previously 2026-12-08 (s1.3, s1.4, s8, s10: trigger-only nouns are refused as pages and skipped by CYCLE_ALL, caps v24). Previously 2026-12-08 (s2.2, s5.3, s8, s10: `CsDisplayCfg.scroll_step`, the text scroll step per column). Previously 2026-12-08 (s5.3: the two-line now playing pages `BT_NOW_PLAYING` and `BT_TRACK`, one scroll clock for both lines). Previously 2026-12-08 (s5.3: the `BT_PROGRESS` page, elapsed and total times). Previously 2026-12-08 (s5.3 text pages: the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (s2.4 on the paged protocol of firmware 1.1.7)*
 
 A display is a new Control Surfaces component: a small I2C character or
 OLED module wired to two spare GPIOs that shows what the device is doing.
@@ -67,8 +67,12 @@ targets, flags, label}`. `targets` is the channel mask, with the same rules as
 bindings. Flags: bit0 = ACTIVE (all-zero record = empty slot), bit2 = LARGE (render the
 value pixel-doubled on graphic OLEDs; ignored on character modules), bit3 =
 BAR (draw a level bar for the value; continuous nouns only, rejected with
-`CS_STATUS_INVALID_PAGE` on bools and enums, see s5.2). Bit1 is unassigned and
-refused.
+`CS_STATUS_INVALID_PAGE` on bools and enums, see s5.2), bit4 = OVERVIEW (draw a
+User or Master Volume page as one screen of volume, sample format and states on
+a 128x64 graphic OLED, see s5.5; `CS_STATUS_INVALID_PAGE` on any other noun) and
+bit5 = METERS (two input level bars on that screen; `CS_STATUS_INVALID_PAGE`
+without OVERVIEW). Bit1 is unassigned and refused. Bits 4 and 5 are refused
+before caps v31.
 
 A noun whose action mask is exactly TRIGGER (it fires a command and has no
 value, so a page would show its label over `Off`) is refused as a page with
@@ -146,7 +150,8 @@ the small font).
 
 The overlay is orthogonal to mode and enabled by default: when a monitored
 item changes, its page is shown for `overlay_hold`, then the home content
-returns. An overlay always renders its value LARGE on graphic models.
+returns. An overlay always renders its value LARGE on graphic models, or the whole
+overview when the page it matches is one (s5.5).
 `overlay_hold` = 0 disables the overlay entirely. Two triggers:
 
 - **Any CS dispatch** (physical control, IR, macro step): the engine's op
@@ -242,7 +247,7 @@ ignore it (their backlight line is driven on unconditionally).
 | 0 | 1 | `noun` | `CsNoun` to show |
 | 1 | 1 | `index` | filter band for band nouns, else 0 |
 | 2 | 2 | `targets` (uint16) | channel mask, 0 for untargeted nouns |
-| 4 | 1 | `flags` | `CS_DPAGE_ACTIVE` 0x01, `CS_DPAGE_LARGE` 0x04, `CS_DPAGE_BAR` 0x08 |
+| 4 | 1 | `flags` | `CS_DPAGE_ACTIVE` 0x01, `CS_DPAGE_LARGE` 0x04, `CS_DPAGE_BAR` 0x08, `CS_DPAGE_OVERVIEW` 0x10, `CS_DPAGE_METERS` 0x20 |
 | 5 | 19 | `label` | custom title, all zero = automatic. The firmware forces the last byte to 0 |
 
 All-zero clears the slot.
@@ -341,7 +346,8 @@ same font **pixel-doubled at render time** through a 16-entry nibble LUT,
 producing 10x16 glyphs at a 10 px pitch, so 12 large columns fit across
 128 px and the value occupies two page rows (`value_row` and `value_row + 1`).
 Rendering is column-on-the-fly from the font into the transmit ring; there is
-no pixel framebuffer and no staging bitmap. Character modules ignore fonts
+no pixel framebuffer and no staging bitmap, except for the overview page, which
+also has digits of its own (s5.5). Character modules ignore fonts
 entirely (glyphs in module ROM), apart from the CGRAM cells uploaded for level
 bars (s5.2) and the signal meter (s5.4).
 
@@ -752,6 +758,75 @@ shown. The value line is diffed as before, so the row is sent again only when
 the number or the block count changes. Init on a character panel sends one
 more glyph (about 3.5 ms on the 100 kHz PCF8574 bus).
 
+### 5.5 Overview page (caps v31)
+*Last updated: 2027-01-01 (new)*
+
+`CS_DPAGE_OVERVIEW` turns a page of `USER_VOLUME` (0) or `MASTER_VOLUME` (1)
+into one screen that answers what a listener looks up most: how loud, in which
+format, and is anything in the way. It needs 128x64 pixels (models 6 and 8).
+Any other model draws the page as if the flag were not set, so one configuration
+serves every panel.
+
+It stays a volume page in every other respect: it takes part in the home modes,
+pops when the volume changes, and `PAGE_VALUE` adjusts its volume. LARGE and the
+alignment fields have no effect on it. CYCLE_ALL shows the volumes plainly,
+since it has no pages and so no flags.
+
+| Part | Shows | Asked for by |
+|---|---|---|
+| Top left | The custom label, else the sample format: `48 kHz 24-bit` | always |
+| Top right | The states below | always |
+| Middle | The page's volume, 26-pixel digits, with `dB` where it fits (not from -100.0 down) | always |
+| Bar | That volume from -60 to 0 dB; a thin line marks the rest of the range | BAR |
+| Two lines | Input channels 1 and 2, -60 to 0 dBFS | METERS |
+
+**States.** From left to right:
+
+| Word | When |
+|---|---|
+| `CLIP` | A clip flag is set, and for 3 s after it was last seen set, as a host may clear it at once |
+| `USER-12` or `MASTER-12` | The volume the page is not about is at -0.5 dB or below |
+| `LOUD` | Loudness compensation is on |
+| `EDIT` | An edit is armed; this screen has no edit markers |
+
+`MUTED` takes the place of the number whenever nothing can be heard: User Mute,
+the host's mute with USB as the input, the User Volume at its bottom step
+(-60 dB, which is silence) or the Master Volume at its mute step (-128).
+
+The line holds 21 characters. The states go first: a label is cut to what they
+leave, and the format shrinks to `48k/24`, then goes. Should the states not fit
+either, LOUD is left out first, then the other volume.
+
+**Format.** The rate is the one the device runs at, which follows whatever input
+is active, as on the `SAMPLE_RATE` page. The bit depth is that of the open USB
+stream, or the last one while the host pauses; it is left out before the first
+stream and for every other input, whose word length the device does not know.
+
+**Level bars.** A bar jumps to a higher level at once and falls 3 pixels a
+render pass (32 ms). A source that stops delivering shows none.
+
+**Burn-in.** This screen is meant to stay up, so the whole picture moves by up
+to 3 pixels right and down, one pixel a minute, round a loop of 12 places. That
+is why the layout is 125 pixels wide.
+
+**Drawing.** The picture is drawn into a 1 KB framebuffer, a third of it a tick,
+because drawing it at once delays the audio loop enough to drain an output ring.
+No row is sent until it is complete. Each row's hash tells whether it changed,
+so a volume step sends the rows of the number and the bar. The level bars are
+not in the framebuffer: they are laid over their rows as these are sent, and a
+moving level costs one or two rows a pass and no drawing. Nothing is drawn while
+nothing changes. The drawing (`cs_overview.c`) is SDK-free.
+
+The digits, `MUTED` and `dB` are drawn from IBM Plex Sans SemiBold by
+`scripts/gen_overview_font.py`, under the SIL Open Font License 1.1
+(`cs_overview_font_LICENSE.txt`). Everything else uses the 5x8 font.
+
+Checked by `tools/radio_test/cs_display_harness.c` against an emulated panel, on
+a fast and a slow bus. Run on a Pico 2 with an SSD1306 (2027-01-01): the lowest
+output buffer fill is the same as with the plain page, also while the volume
+moves ten times a second. Turning the knob very fast shows slight tearing, as
+the panel refreshes while rows arrive. Not yet run on an SH1106 or an RP2040.
+
 ## 6. Driver architecture
 
 One byte-budget state machine on the existing 1 kHz tick, per the
@@ -759,7 +834,8 @@ established rule that nothing on the main loop may block:
 
 - Content is two logical text lines (label and value, 21 chars max) plus the
   last-transmitted copy of each; a render pass diffs them and sets a
-  per-physical-row dirty bit. There is no full-screen shadow buffer.
+  per-physical-row dirty bit. There is no full-screen shadow buffer. The
+  overview page is the exception on both counts (s5.5).
 - All bus traffic goes through a 64-entry uint16 TX ring whose words are the
   DW `data_cmd` encoding verbatim (low 8 bits data, bit 9 STOP), plus
   `0x8000 | ms` delay sentinels. Per tick the producer (init script, then
@@ -809,7 +885,8 @@ shows nothing until configured: the display feature is idle and page seeding
 (s1.3) happens only when a display binding is first applied, never at
 migration. The check on load resets the whole blob on an
 implausible version or dirty reserved bytes, clamps `mode` and `home_page`,
-and clears any page carrying unknown flag bits; noun validity is
+and clears any page carrying unknown flag bits, which is what firmware before
+caps v31 does to an overview page; noun validity is
 platform-dependent and checked at apply/render time. `CsDisplayCfg.scroll_step`
 needs no version bump: older firmware only ever stored 0 there (its apply
 rejected a non-zero byte), which is the default. Loading a stored step outside
@@ -830,6 +907,8 @@ table, and the display config and pages are a settings record of their own.
 | RAM | ~1070 B BSS on both platforms: ~690 B in the display module (400 B live blob, 128 B TX ring, 2 x 22 B last-transmitted line buffers, 64 B poll cache, driver state) plus the engine-side PAGE_VALUE keys (16 binding + 16 IR) and the 2-entry multi-channel IR context pool |
 | Flash | ~12 KB: per-model drivers and init scripts, the ~480 B font table, the noun label table, plus the `dir_cache` mirror of the 400 B blob |
 | Flash | 400 B settings record |
+| Overview page (caps v31) | 1,096 B RAM, of which 1,024 B framebuffer; about 5 KB of flash, 1.4 KB of it glyphs |
+| Overview page, redraw | About 5,500 to 6,700 instructions in each of three ticks on RP2350 and 7,400 to 9,100 on RP2040, counted in an emulator. At 307.2 MHz that is an estimated 25 to 45 us a tick |
 | Main loop | a few microseconds per tick while redrawing; zero when idle |
 
 ## 10. Validation summary
@@ -843,7 +922,8 @@ Page: ACTIVE implies the noun exists on this platform (non-empty action
 mask, or `CS_NDF_DISPLAY` in its `dflags` for the text nouns of s5.3) and
 its mask is not TRIGGER alone (`CS_STATUS_INVALID_PAGE`, s1.3); DISPLAY_PAGE, DISPLAY_EDIT and PAGE_VALUE are rejected as page nouns
 (`CS_STATUS_INVALID_PAGE`); a non-ACTIVE record must be all-zero;
-targets/index rules identical to bindings, and flag bit1 is refused. A label is
+targets/index rules identical to bindings, and flag bits 1, 6 and 7 are refused.
+OVERVIEW needs a volume noun and METERS needs OVERVIEW (`CS_STATUS_INVALID_PAGE`). A label is
 not checked beyond its NUL. PAGE_VALUE bindings: actions STEP/INC/DEC/TOGGLE only, untargeted
 (targets/index 0), value/step/range 0; PAGE_VALUE IR commands additionally
 require value/step 0; PAGE_VALUE is rejected in macro steps. DISPLAY_EDIT
