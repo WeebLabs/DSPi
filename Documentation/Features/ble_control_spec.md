@@ -573,7 +573,7 @@ Measured at a 250 ms interval during a 1,000-operation soak: 4.01 pushes per sec
 
 ### 13.1 Refused commands
 
-Exactly the commands refused over UDP are refused over BLE, with `VC_ERR_BLOCKED` (0x16). There are no BLE-only refusals.
+The commands refused over UDP are refused over BLE too, with `VC_ERR_BLOCKED` (0x16). Since 2026-12-30 two SETs work over UDP and stay refused over BLE (`SET_UDP` in `dspi_commands.json`): `RADIO.WL_SOURCES` and `RADIO.VBAN_NAME`, which change the Bluetooth the BLE link itself runs on.
 
 - The one wired-only SET, `SYS.ENTER_BOOTLOADER`.
 - Every command flagged `USB_ONLY` in `dspi_commands.json`, in both directions, except `STORE.ALL_PARAMS_CHUNK`.

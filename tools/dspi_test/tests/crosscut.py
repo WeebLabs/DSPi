@@ -19,7 +19,7 @@ REGISTRY = Path(__file__).resolve().parents[3] / "Documentation" / "protocol" / 
 # SYS.COMMAND_INFO flag bits and address kind numbers (commands.md 2.4 and 4.5).
 FLAG_BITS = {"USB_ONLY": 0x01, "SET_USB_ONLY": 0x02, "BULK": 0x04, "DEFERRED": 0x08, "FLASH": 0x10,
              "RESTART": 0x20, "KEEPALIVE": 0x40,
-             "WIRED_ONLY": 0x80}
+             "WIRED_ONLY": 0x80, "SET_UDP": 0x100}
 ADDR_KINDS = ("NONE", "CHANNEL", "INPUT", "OUTPUT", "OUTPUT_ALL", "SLOT", "PIN_OUTPUT", "PRESET", "CH_BAND",
               "IN_OUT", "SOURCE", "SPDIF_RX", "I2S_PAIR", "ROLE", "CS_SLOT", "CS_SUB", None, "CS_MACRO",
               "CS_MACRO_STEP", "CS_PAGE", "CS_NOUN", "PAGE", "PAGE_CMD", "OFFSET", "INDEX",
