@@ -211,6 +211,29 @@ static void test_not_found_backoff(void) {
           (RB.wifi.t_us - now32()) / 1000);
 }
 
+// An attempt that would begin now if nothing held it: Bluetooth stops calling for it (bt_audio.c).
+static void test_owed(void) {
+    wj_setup();
+    CHECK(!wifi_join_owed(&RB.wifi, now32()), "owed: no network, no attempt");
+    creds("NoSuchNet", "correct horse", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
+    RB.wifi.hold = true;
+    wifi_join_set(&RB.wifi, &C, true, now32());
+    run_us(1e6);
+    CHECK(!RB.wifi.attempts && wifi_join_owed(&RB.wifi, now32()), "owed: the first attempt, held (state %u)", RB.wifi.state);
+    RB.wifi.hold = false;
+    until_ssid(F.nlog, 40e6);
+    CHECK(RB.wifi.state == WIFI_ST_JOINING && !wifi_join_owed(&RB.wifi, now32()), "owed: not once it runs");
+    fake_queue_event_ex(&F, E_SET_SSID, 3, 0, 0);
+    until_state(WIFI_ST_RETRY_WAIT, 1e6);
+    CHECK(!wifi_join_owed(&RB.wifi, now32()), "owed: not during the back-off");
+    RB.wifi.hold = true;
+    run_us(3e6);
+    CHECK(RB.wifi.state == WIFI_ST_RETRY_WAIT && wifi_join_owed(&RB.wifi, now32()), "owed: when the back-off is over");
+    wifi_join_set(&RB.wifi, NULL, false, now32());
+    CHECK(!wifi_join_owed(&RB.wifi, now32()), "owed: Wi-Fi switched off");
+    RB.wifi.hold = false;
+}
+
 static void test_wrong_passphrase(void) {
     wj_setup();
     creds("TestNet", "wrong passphrase", WIFI_KEY_PASSPHRASE, WIFI_SEC_WPA2);
@@ -485,6 +508,7 @@ int main(void) {
     g_blobs = syn;
     test_sequences();
     test_not_found_backoff();
+    test_owed();
     test_wrong_passphrase();
     test_link_loss();
     test_busy_and_dead_radio();

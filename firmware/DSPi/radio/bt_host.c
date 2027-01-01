@@ -26,6 +26,9 @@
 #define OP_USER_CONFIRM     0x042Cu
 #define OP_IO_CAP_NEG       0x0434u
 #define OP_DEF_LINK_POLICY  0x080Fu
+#define OP_SWITCH_ROLE      0x080Bu
+#define OP_LINK_POLICY      0x080Du
+#define EVT_ROLE_CHANGE     0x12u
 #define OP_EVENT_MASK       0x0C01u
 #define OP_LOCAL_NAME       0x0C13u
 #define OP_PAGE_TIMEOUT     0x0C18u
@@ -66,6 +69,7 @@
 #define ACL_PACKET_TYPES    0xCC18u     // DM1 DH1 DM3 DH3 DM5 DH5, EDR allowed
 #define MIN_KEY_SIZE        7u
 #define COD_SPEAKER         0x240428u   // decision B9: rendering + audio, audio/video, loudspeaker
+#define COD_SOURCE          0x200408u   // source role: audio, audio/video
 #define IO_NO_IN_NO_OUT     0x03u
 #define AUTH_GENERAL_BOND   0x04u       // general bonding, no MITM (Just Works)
 
@@ -191,7 +195,7 @@ static uint16_t name_cmd(const BtHost *h, uint16_t op, uint8_t *o) {
         uint8_t *u = p + 3 + nl;
         u[0] = 3;
         u[1] = 0x03;   // complete list of 16-bit service UUIDs: Audio Sink
-        wr16(u + 2, 0x110Bu);
+        wr16(u + 2, BT_ID_SRC(h) ? 0x110Au : 0x110Bu);
     }
     wr16(o, op);
     o[2] = n;
@@ -205,7 +209,10 @@ static uint16_t script_cmd(BtHost *h, uint8_t *o) {
     case S_MASK: op = OP_EVENT_MASK; memcpy(p, k_event_mask, 8); n = 8; break;
     case S_SSP: op = OP_SSP_MODE; p[0] = 1; n = 1; break;
     case S_POLICY: op = OP_DEF_LINK_POLICY; wr16(p, 0x0005u); n = 2; break;   // role switch, sniff
-    case S_COD: op = OP_COD; p[0] = (uint8_t)COD_SPEAKER; p[1] = (uint8_t)(COD_SPEAKER >> 8); p[2] = (uint8_t)(COD_SPEAKER >> 16); n = 3; break;
+    case S_COD: {
+        uint32_t cod = BT_ID_SRC(h) ? COD_SOURCE : COD_SPEAKER;
+        op = OP_COD; p[0] = (uint8_t)cod; p[1] = (uint8_t)(cod >> 8); p[2] = (uint8_t)(cod >> 16); n = 3; break;
+    }
     case S_NAME: return name_cmd(h, OP_LOCAL_NAME, o);
     case S_EIR: return name_cmd(h, OP_EIR, o);
     case S_PAGE_TYPE: op = OP_PAGE_SCAN_TYPE; p[0] = 1; n = 1; break;   // interlaced
@@ -309,6 +316,9 @@ uint16_t bt_host_tx(BtHost *h, uint8_t *out, uint16_t cap, uint8_t *type) {
 
 static void link_down(BtHost *h) {
     bt_l2_reset(h);
+#ifdef DSPI_BT_DUO
+    h->lead &= BT_LEAD_EARLY;   // the role went with the link; one reported for a link still to come stays (until that link, its failure or the device's next call)
+#endif
     h->connected = h->encrypted = h->auth_pending = h->disc_sent = false;
     h->key_size = 0;
     h->rssi = BT_RSSI_NONE;
@@ -329,13 +339,80 @@ void bt_host_disconnect(BtHost *h) {
     if (h->connected && !h->disc_sent) disconnect(h, REASON_USER_ENDED);
 }
 
+#ifdef DSPI_BT_DUO
+// ---- the timing role (BT_LEAD_*) ----
+
+// Sends what is owed: Switch Role, once a link, or the policy that keeps a role held. One the queue refused
+// goes at the next tick.
+static void lead_kick(BtHost *h) {
+    uint8_t p[7];
+    if (!h->connected || h->disc_sent) return;
+    if (h->lead & BT_LEAD_ASK) {
+        memcpy(p, h->peer, 6);
+        p[6] = 0x00;   // central
+        if (bt_host_cmd(h, OP_SWITCH_ROLE, p, 7)) h->lead = (uint8_t)((h->lead & ~BT_LEAD_ASK) | BT_LEAD_ASKED);
+    } else if (h->lead & BT_LEAD_WRITE) {
+        wr16(p, h->handle);
+        wr16(p + 2, 0x0000u);   // no role change, no hold, no sniff
+        if (bt_host_cmd(h, OP_LINK_POLICY, p, 4)) h->lead &= (uint8_t)~BT_LEAD_WRITE;
+    }
+}
+
+// A link has come. ours: the DSPi called, and such a call offers no role change.
+static void lead_up(BtHost *h, bool ours) {
+    bool early = (h->lead & BT_LEAD_EARLY) && !memcmp(h->lead_addr, h->peer, 6);
+    h->lead = 0;
+    if (!BT_LEAD(h)) return;
+    h->lead = ours || early ? BT_LEAD_HELD | BT_LEAD_WRITE : BT_LEAD_ASK;
+    lead_kick(h);
+}
+
+static void lead_event(BtHost *h, const uint8_t *q, uint8_t len) {   // Role Change: status, address, new role
+    if (len < 8 || !BT_LEAD(h)) return;
+    bool central = q[7] == 0x00;
+    if (!h->connected) {   // while a call the host accepted asking for the role becomes a link
+        if (!q[0] && central) {
+            memcpy(h->lead_addr, q + 1, 6);
+            h->lead |= BT_LEAD_EARLY;
+        }
+        return;
+    }
+    if (memcmp(q + 1, h->peer, 6)) return;
+    if (q[0]) {   // only an answer to our own asking is a refusal
+        if ((h->lead & (BT_LEAD_ASKED | BT_LEAD_HELD)) == BT_LEAD_ASKED) h->lead |= BT_LEAD_REFUSED;
+    } else if (central) {
+        if (!(h->lead & BT_LEAD_HELD)) h->lead = (uint8_t)((h->lead & ~(BT_LEAD_REFUSED | BT_LEAD_ASK)) | BT_LEAD_HELD | BT_LEAD_WRITE);
+        lead_kick(h);
+    } else {   // taken back: it shows, and is not asked for again
+        h->lead &= (uint8_t)~(BT_LEAD_HELD | BT_LEAD_POLICY | BT_LEAD_WRITE | BT_LEAD_ASK);
+    }
+}
+#endif
+
 // ---- reconnect round: page bonded phones, newest first, each once ----
 
 static void page_at(BtHost *h, uint8_t i) { h->ini = i <= BT_INI_ARG ? BT_INI(BT_INI_PAGE, i) : 0u; }
 
+#ifdef DSPI_BT_DUO
+bool bt_host_may_call(BtHost *h, bool user, uint8_t bit) {
+    if (!h->duo || bt_duo_may_call(h->duo, h, user)) {
+        h->waited &= (uint8_t)~bit;
+        return true;
+    }
+    if (!(h->waited & bit)) {
+        h->waited |= bit;
+        if (h->call_waits < 0xFFFFu) h->call_waits++;
+    }
+    return false;
+}
+#endif
+
 // Each phase sends at most one packet; one the queue refused goes at the next packet in (its queue drains).
 static void ini_kick(BtHost *h) {
     uint8_t v = h->ini, ph = BT_INI_PH(v), arg = v & BT_INI_ARG;
+#ifdef DSPI_BT_DUO
+    if (ph != BT_INI_PAGE || (v & BT_INI_SENT)) h->waited &= (uint8_t)~BT_WAITED_CALL;   // no call waits any more
+#endif
     if (ph == BT_INI_NEXT) {   // the paged phone refused our key: off the link, then the next bond
         if (h->connected && !h->disc_sent) disconnect(h, REASON_AUTH_FAIL);
         return;
@@ -349,16 +426,24 @@ static void ini_kick(BtHost *h) {
     switch (ph) {
     case BT_INI_PAGE: {
         uint8_t p[13];
-        if (!h->ops.bond_at || !h->ops.bond_at(h->ops.ctx, arg, p)) {   // the round is over
+#ifdef DSPI_BT_SOURCE
+        if (h->src.user && arg == BT_INI_ARG) memcpy(p, h->src.target, 6);
+        else
+#endif
+        if (BT_ROUND_CUT(h, arg) || !h->ops.bond_at || !h->ops.bond_at(h->ops.ctx, arg, p)) {   // the round is over
             if (h->retry & BT_RETRY_OUT) h->retry = 0;   // the bond in retry is gone
             h->ini = h->retry ? BT_INI(BT_INI_WAIT, 0) : 0u;
             return;
         }
+#ifdef DSPI_BT_DUO
+        // There is somebody to call, and it is the other host's turn: this call waits here and is tried again at the tick.
+        if (!BT_CALL_OK(h, h->src.user && arg == BT_INI_ARG, BT_WAITED_CALL)) return;
+#endif
         memcpy(h->peer, p, 6);   // reads back as the phone being paged
         wr16(p + 6, ACL_PACKET_TYPES);
         p[8] = 0x01;   // page scan repetition R1 (1.28 s), the phones' default
         p[9] = p[10] = p[11] = 0;   // reserved, clock offset unknown
-        p[12] = 0x01;   // the phone may take central: A2DP sources want it
+        p[12] = BT_IS_SRC(h) || BT_LEAD(h) ? 0x00 : 0x01;   // the phone may take central: A2DP sources want it (so do we as one)
         sent = bt_host_cmd(h, OP_CREATE_CONN, p, 13);
         break;
     }
@@ -394,14 +479,53 @@ static void round_start(BtHost *h) {
 #ifdef WL_SHARE_WIFI_STREAMS
     if (h->scan & BT_SCAN_HELD) return;
 #endif
+#ifdef DSPI_BT_SOURCE
+    if (BT_IS_SRC(h) && h->src.hold) return;   // bt_src_tick() calls them later
+#endif
     if (h->state == BT_HOST_READY && (h->scan & BT_SCAN_PAGE) && !h->connected && !h->ini) bt_host_ini(h, BT_INI(BT_INI_PAGE, 0));
 }
+
+#ifdef DSPI_BT_DUO
+void bt_host_ready(BtHost *h) {
+    h->state = BT_HOST_READY;
+    round_start(h);
+}
+#endif
+
+#ifdef DSPI_BT_SOURCE
+// As a retry with no window left: a time-out schedules no other, a refused key ends it.
+void bt_host_call(BtHost *h) {
+    if (h->state != BT_HOST_READY || h->connected || h->ini) return;
+    h->retry = BT_RETRY_ON | BT_RETRY_OUT;
+    h->retry_left = 0;
+    round_start(h);
+    if (!h->ini) h->retry = 0;   // not connectable, held, or no bond
+}
+#endif
 
 void bt_host_tick(BtHost *h, uint32_t now_us) {
     bt_rc_kick(h, now_us);
     bt_av_kick(h, now_us);
     if (h->le_conn) bt_le_tick(h, now_us);
+#ifdef DSPI_BT_SOURCE
+    if (BT_IS_SRC(h)) bt_src_tick(h, now_us);
+#endif
+#ifdef DSPI_BT_DUO
+    if (h->waited & BT_WAITED_CALL) ini_kick(h);   // a call that waited for the other host's: its turn may have come
+    if (h->lead & (BT_LEAD_ASK | BT_LEAD_WRITE)) lead_kick(h);
+#endif
     if (BT_INI_PH(h->ini) != BT_INI_WAIT || (int32_t)(now_us - h->retry_at) < 0) return;
+#ifdef DSPI_BT_SOURCE
+    if (BT_IS_SRC(h) && h->src.hold) return;
+#endif
+#ifdef DSPI_BT_DUO
+    if (BT_IS_SRC(h) && bt_src_let_be(h)) {
+        h->retry_at = now_us;   // due the moment the phone pauses, however long it played
+        return;
+    }
+    // While the phone plays the headphones' retries keep the distance their regular calls keep (bt_src.c): 30 s, not 10 s.
+    if (BT_IS_SRC(h) && BT_OTHER_PLAYS(h) && (int32_t)(now_us - h->retry_at) < (int32_t)(BT_SRC_CALL2_US - BT_RETRY_TIMEOUT_US)) return;
+#endif
     h->retry |= BT_RETRY_OUT;
     bt_host_ini(h, BT_INI(BT_INI_PAGE, h->retry & BT_INI_ARG));
 }
@@ -419,6 +543,10 @@ static void round_stop(BtHost *h) {
         if (h->connected && !h->disc_sent) disconnect(h, REASON_AUTH_FAIL);
     }
 }
+
+#ifdef DSPI_BT_SOURCE
+void bt_host_round_stop(BtHost *h) { round_stop(h); }
+#endif
 
 #ifdef WL_SHARE_WIFI_STREAMS
 void bt_host_scan_hold(BtHost *h, bool on) {
@@ -453,6 +581,9 @@ static bool retry_next(BtHost *h, uint8_t status) {
 // timeout drops it: one bond is paged again after the round (see "Bluetooth reconnect").
 static void page_failed(BtHost *h, uint8_t status) {
     note(h, BT_HE_PAGE, OP_CREATE_CONN, status);
+#ifdef DSPI_BT_DUO
+    if (BT_IS_SRC(h) && status == STATUS_PAGE_TIMEOUT && h->src.missed < 0xFFu) h->src.missed++;
+#endif
     uint8_t i = h->ini & BT_INI_ARG;
     if (BT_INI_PH(h->ini) != BT_INI_PAGE) {
         h->ini = h->retry = 0;   // a cancel: the round was already over
@@ -471,9 +602,19 @@ static void page_failed(BtHost *h, uint8_t status) {
     ini_kick(h);
 }
 
+#ifdef DSPI_BT_DUO
+void bt_host_call_lost(BtHost *h) {
+    h->src.scanning = false;
+    if (BT_INI_PH(h->ini) == BT_INI_PAGE || BT_INI_PH(h->ini) == BT_INI_CANCEL) page_failed(h, STATUS_PAGE_TIMEOUT);
+}
+#endif
+
 static void security_done(BtHost *h, bool ok) {
     h->auth_pending = false;
     if (!ok) note(h, BT_HE_SECURITY, 0, 0);
+#ifdef DSPI_BT_SOURCE
+    if (!ok) h->src.parked = true;
+#endif
     bt_l2_security(h, ok);
     if (BT_INI_PH(h->ini) != BT_INI_AUTH) return;
     if (ok) {
@@ -514,6 +655,11 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
         else if (rn >= 3 && h->connected && (rd16(r) & 0x0FFFu) == h->handle) h->rssi = (int8_t)r[2];
         return;
     }
+#ifdef DSPI_BT_DUO
+    // The controller would not even ask. (An answer that comes after the link has gone finds nothing asked.)
+    if (op == OP_SWITCH_ROLE && status && (h->lead & (BT_LEAD_ASKED | BT_LEAD_HELD)) == BT_LEAD_ASKED) h->lead |= BT_LEAD_REFUSED;
+    if (op == OP_LINK_POLICY && !status && (h->lead & BT_LEAD_HELD)) h->lead |= BT_LEAD_POLICY;   // not for a role that went meanwhile
+#endif
     if (status) {
         h->n[BT_N_CMD_FAILS]++;
         note(h, BT_HE_CMD, op, status);
@@ -522,6 +668,9 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
             h->disc_sent = false;
             if (status == STATUS_UNKNOWN_CONN && h->connected) link_gone(h);
         }
+#ifdef DSPI_BT_SOURCE
+        if (op == 0x0401u && BT_IS_SRC(h)) bt_src_scan_failed(h);   // Inquiry
+#endif
         uint8_t ph = BT_INI_PH(h->ini);
         if (op == OP_CREATE_CONN && (ph == BT_INI_PAGE || ph == BT_INI_CANCEL)) page_failed(h, status);
         // No page left to cancel: its Connection Complete has been and gone. One already up still reports.
@@ -544,6 +693,15 @@ static void cmd_done(BtHost *h, uint16_t op, uint8_t status, const uint8_t *r, u
         }
     }
 }
+
+#ifdef DSPI_BT_DUO
+// Class of device: headset, hands-free set, loudspeaker, headphones or hi-fi set. With the output on such a caller is
+// never a phone: headphones the DSPi has forgotten still call it, and would hold the one link phones have.
+static bool plays_sound(const uint8_t cod[3]) {
+    uint8_t minor = cod[0] >> 2;
+    return (cod[1] & 0x1Fu) == 4u && (minor == 1u || minor == 2u || minor == 5u || minor == 6u || minor == 10u);
+}
+#endif
 
 static void event(BtHost *h, const uint8_t *e, uint16_t n) {
     h->n[BT_N_EVENTS]++;
@@ -571,8 +729,18 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         if (len < 10) break;
         // ACL, nobody else, and connectable as wanted (a scan 0 not yet written lets a page through)
         bool ok = q[9] == 0x01 && !h->connected && h->state == BT_HOST_READY && (h->scan & BT_SCAN_PAGE);
+#ifdef DSPI_BT_SOURCE
+        ok = ok && (bt_src_may_pair(h, q) || !h->ops.peer_ok || h->ops.peer_ok(h->ops.ctx, q));
+#endif
+#ifdef DSPI_BT_DUO
+        ok = ok && !(h->duo && !BT_IS_SRC(h) && plays_sound(q + 6));
+#endif
         uint8_t ph = BT_INI_PH(h->ini), same = memcmp(q, h->peer, 6) == 0;
         if (ok) h->retry = 0;
+#ifdef DSPI_BT_DUO
+        // A role reported for an earlier call of this device that never became a link is not this call's.
+        if (ok && !memcmp(q, h->lead_addr, 6)) h->lead &= (uint8_t)~BT_LEAD_EARLY;
+#endif
         if (ok && ph == BT_INI_WAIT) {
             h->ini = 0;
         } else if (ok && ph == BT_INI_PAGE) {   // the phone coming to us wins: cancel queued ahead of the accept
@@ -581,8 +749,12 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         } else if (ok && ph == BT_INI_CANCEL) {
             h->ini |= same;
         }
-        uint8_t x = ok ? 0x01u : REASON_RESOURCES;   // accept: stay peripheral; reject: decision B10
+        // accept: stay peripheral (a source becomes central); reject: decision B10
+        uint8_t x = ok ? (BT_IS_SRC(h) || BT_LEAD(h) ? 0x00u : 0x01u) : REASON_RESOURCES;
         cmd_addr(h, ok ? OP_ACCEPT_CONN : OP_REJECT_CONN, q, &x, 1);
+#ifdef DSPI_BT_SOURCE
+        if (ok && BT_IS_SRC(h)) bt_src_accepted(h, q);
+#endif
         if (!ok) h->n[BT_N_CONN_REJECTS]++;
         break;
     }
@@ -593,8 +765,9 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         uint16_t handle = rd16(q + 1) & 0x0FFFu;
         if (q[0] == 0) {
             // One link only. A page that completed past its cancel goes, unless that phone is the one calling us.
+            // A host kept only to set the controller up takes none: it asked for none (BT_SETUP_ONLY).
             if (h->connected && handle == h->handle) break;   // the link we have, reported twice
-            if (h->connected || (ours && ph == BT_INI_CANCEL && !(v & 1u))) {
+            if (h->connected || (ours && ph == BT_INI_CANCEL && !(v & 1u)) || BT_SETUP_ONLY(h)) {
                 disconnect_handle(h, handle, REASON_USER_ENDED);
                 if (!h->connected) h->ini = 0;
                 break;
@@ -609,12 +782,26 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
             // A retried phone refusing our key ends the round (index 7 has no next).
             uint8_t arg = h->retry & BT_RETRY_OUT ? BT_INI_ARG : v & BT_INI_ARG;
             h->retry = 0;
+#ifdef DSPI_BT_DUO
+            lead_up(h, ours && ph == BT_INI_PAGE);
+#endif
             if (ours && ph == BT_INI_PAGE) bt_host_ini(h, BT_INI(BT_INI_AUTH, arg));
-        } else if (ours) {
-            page_failed(h, q[0]);
+        } else {
+#ifdef DSPI_BT_DUO
+            if (!memcmp(q + 3, h->lead_addr, 6)) h->lead &= (uint8_t)~BT_LEAD_EARLY;   // the link it was reported for did not come
+#endif
+            if (ours) page_failed(h, q[0]);
+#ifdef DSPI_BT_SOURCE
+            else if (BT_IS_SRC(h)) bt_src_no_link(h);
+#endif
         }
         break;
     }
+#ifdef DSPI_BT_DUO
+    case EVT_ROLE_CHANGE:
+        lead_event(h, q, len);
+        break;
+#endif
     case EVT_LE_META:
         bt_le_meta(h, q, len);
         break;
@@ -667,7 +854,12 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
     case EVT_LINK_KEY_REQ: {
         if (len < 6) break;
         uint8_t key[16];
-        if (h->ops.bond_find && h->ops.bond_find(h->ops.ctx, q, key)) {
+#ifdef DSPI_BT_SOURCE
+        bool stale = h->src.repair && bt_src_may_pair(h, q);   // the user asked to pair afresh
+#else
+        const bool stale = false;
+#endif
+        if (!stale && h->ops.bond_find && h->ops.bond_find(h->ops.ctx, q, key)) {
             h->n[BT_N_KEY_FOUND]++;
             cmd_addr(h, OP_LINK_KEY_REPLY, q, key, 16);
         } else {
@@ -684,7 +876,13 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         break;
     case EVT_IO_CAP_REQUEST: {
         if (len < 6) break;
+#ifdef DSPI_BT_SOURCE
+        // A source pairs only with what the user is connecting. A sink does not pair anew with a phone it paged
+        // without our key, and not at all while it is kept only to set the controller up (BT_SETUP_ONLY).
+        if (BT_IS_SRC(h) ? !bt_src_may_pair(h, q) : (BT_INI_PH(h->ini) == BT_INI_AUTH || BT_SETUP_ONLY(h))) {
+#else
         if (BT_INI_PH(h->ini) == BT_INI_AUTH) {   // a phone we paged without our key: no new pairing
+#endif
             uint8_t r = REASON_NO_PAIRING;
             cmd_addr(h, OP_IO_CAP_NEG, q, &r, 1);
             break;
@@ -701,6 +899,9 @@ static void event(BtHost *h, const uint8_t *e, uint16_t n) {
         if (len >= 7 && q[0]) note(h, BT_HE_PAIRING, 0, q[0]);
         break;
     default:
+#ifdef DSPI_BT_SOURCE
+        if (BT_IS_SRC(h)) bt_src_event(h, code, q, len);
+#endif
         break;
     }
 }
@@ -717,7 +918,14 @@ void bt_host_init(BtHost *h, const BtHostOps *ops, uint8_t scan, uint16_t acl_le
     uint16_t starts = h->ms.starts;   // bt_audio.c follows this count; a controller restart must not rewind it
     BtHostOps o = *ops;               // ops may be h's own (bt_ctl.c restarts the host with them)
     if (h->le_conn && o.le_link) o.le_link(o.ctx, false);   // a controller restart drops the central
+#ifdef DSPI_BT_DUO
+    uint8_t *lent = h->src.rsv.mem;   // the send reserve's memory is its owner's to take back, not a restart's
+    uint32_t lent_bytes = h->src.rsv.cap;
+#endif
     memset(h, 0, sizeof *h);
+#ifdef DSPI_BT_DUO
+    bt_rsv_set(&h->src.rsv, lent, lent_bytes, 0);   // empty; the next stream sets its limit
+#endif
     h->ms.starts = starts;
     h->ops = o;
     h->rssi = BT_RSSI_NONE;
@@ -741,7 +949,12 @@ void bt_host_set_scan(BtHost *h, uint8_t scan) {
     h->scan = scan & (BT_SCAN_INQUIRY | BT_SCAN_PAGE);
 #endif
     if (!(h->scan & BT_SCAN_PAGE)) round_stop(h);
-    else if (!(was & BT_SCAN_PAGE)) round_start(h);
+    else if (!(was & BT_SCAN_PAGE)) {
+#ifdef DSPI_BT_SOURCE
+        h->src.parked = false;   // switched on again: an earlier Disconnect no longer holds
+#endif
+        round_start(h);
+    }
 }
 
 void bt_host_rx(BtHost *h, uint8_t type, const uint8_t *p, uint16_t n, uint32_t now_us) {

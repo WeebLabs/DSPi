@@ -13,6 +13,7 @@
 #include "sbc_dec.h"
 #include "sbc_bench_frames.h"
 #include "test_util.h"
+#include "via_duo.h"   // last: with -DTEST_VIA_DUO the host calls below go through the splitter
 
 static BtHost g_h;
 static uint8_t g_out[1100], g_type;

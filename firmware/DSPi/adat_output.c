@@ -367,6 +367,17 @@ void adat_output_release_moving_pin(void) {
     adat_release_pin();
 }
 
+#ifdef DSPI_BT_SOURCE
+static void (*adat_take_back)(void);
+
+void *adat_output_lend(uint32_t *bytes, void (*take_back)(void)) {
+    if (adat_running || adat_cfg_enabled) return NULL;
+    adat_take_back = take_back;
+    *bytes = sizeof adat_ring;
+    return adat_ring;
+}
+#endif
+
 void adat_output_resync(void) {
     adat_stop_hw();
     adat_output_config_dirty = false;
@@ -383,6 +394,10 @@ void adat_output_resync(void) {
         return;
     }
 
+#ifdef DSPI_BT_SOURCE
+    if (adat_take_back) adat_take_back();   // the ring is ours again before the silence below
+    adat_take_back = NULL;
+#endif
     adat_hw_init_once();
     if (adat_hw_pin != adat_cfg_pin) {
         adat_release_pin();

@@ -39,6 +39,7 @@ extern const RadioBus *const wireless_bus;
 // Polls at the next pass, for a change made outside wireless_poll() that an idle radio would
 // otherwise see only at its next timer (up to 5 ms out).
 static inline void wireless_wake(void) { wireless_due_us = time_us_32(); }
+bool wireless_coex_settled(void);    // the radio holds the btc_mode it should: see wl_share_btc_mode()
 // Polls no later than t, for a timer moved earlier outside wireless_poll().
 static inline void wireless_due_by(uint32_t t) {
     if ((int32_t)(t - wireless_due_us) < 0) wireless_due_us = t;
@@ -105,6 +106,10 @@ uint8_t wireless_bt_aptx_set(bool on);      // queues the stored aptX HD endpoin
 uint16_t wireless_bt_aptx_pending(void);    // 0x100 | enable while that write is queued
 #endif
 uint8_t wireless_bt_bond_queue(void);   // the stored record in flash, NULL when none
+#ifdef DSPI_BT_SOURCE
+uint8_t wireless_bt_src_queue(void);    // queues a write of what bt_audio_src_apply() holds (VcResult)
+bool wireless_bt_src_pending(void);
+#endif
 uint8_t wireless_stage_flags(void);          // nonzero while a settings stage is open
 uint8_t wireless_wifi_scan(uint8_t action, const uint8_t *ssid, uint8_t n);
 // Wireless control (Phase 4). Both queue a settings write and return a VcResult. The token is

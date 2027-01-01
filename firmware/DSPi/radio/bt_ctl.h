@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include "bt_hci.h"
 #include "bt_host.h"
+#ifdef DSPI_BT_DUO
+#include "bt_duo.h"
+#endif
 #include "bt_ring.h"
 #include "radio_bus.h"
 #include "radio_svc.h"
@@ -66,7 +69,11 @@ typedef void (*BtSnoopFn)(uint8_t dir, uint8_t type, const uint8_t *pkt, uint16_
 
 // Link mode: a Bluetooth host in a lease takes over the READY controller (bt_audio.c).
 #define BT_LINK_REC     1032u   // one ring record: header, ACL header and 1,021 B, rounded to 4
+#ifdef DSPI_BT_SOURCE
+#define BT_LINK_TX      1060u
+#else
 #define BT_LINK_TX      608u    // what the host sends: ring header, ACL header, acl_mtu (at most BT_ACLQ_BYTES / 2)
+#endif
 _Static_assert(BT_LINK_TX >= 4u + BT_ACL_HDR + BT_ACLQ_BYTES / 2u && BT_LINK_TX >= 4u + 3u + 255u, "host packets fit tx");
 #define BT_LINK_CHUNK   128u    // ring bytes written per pass (two 64 B backplane transfers)
 // A received record is read, then released to the controller, then handed to the host, each in a
@@ -77,6 +84,9 @@ enum { LINK_TX_ROOM = 0, LINK_TX_WRITE, LINK_TX_PUBLISH };
 
 typedef struct {
     BtHost  *host;            // its ops carry over each restart after a controller READY
+#ifdef DSPI_BT_DUO
+    struct BtDuo *duo;        // the splitter and its two hosts stand in for host (bt_duo.h)
+#endif
     uint8_t  scan;            // Write_Scan_Enable value the host runs with
     uint8_t  rx_type;
     uint16_t readies;         // BtCtl readies the host was started for
@@ -142,12 +152,22 @@ void bt_ctl_collect(BtCtl *c, RadioBus *b);
 // controller through the HCI script so no connection or scan outlives the lease.
 void bt_ctl_attach(BtCtl *c, BtLink *l);
 void bt_ctl_detach(BtCtl *c, RadioBus *b);
+// Whether the link's host side has a packet to send: one host, or the splitter in front of two.
+#ifdef DSPI_BT_DUO
+#define BT_LINK_DUE(l) bt_duo_tx_due((l)->duo)
+#else
+#define BT_LINK_DUE(l) bt_host_tx_due((l)->host)
+#endif
+
 // Link work under way (a record half moved, or one waiting to go): the radio is not idle.
 // Inline, as its one firmware caller is the RAM-resident poll gate.
 static inline bool bt_ctl_busy(const BtCtl *c) {
     const BtLink *l = c->link;
     return c->rehci || (l && c->state == BT_STATE_READY &&
-                        (l->rx_len || l->tx_total || l->readies != c->readies || bt_host_tx_due(l->host)));
+                        (l->rx_len || l->tx_total || l->readies != c->readies || BT_LINK_DUE(l)));
 }
+
+// Links of before may still be up in the controller: its reset has not gone out, or bring-up is not over.
+static inline bool bt_ctl_resets(const BtCtl *c) { return c->rehci || (c->state == BT_STATE_BOOTING && c->step == BT_STEP_HCI); }
 
 #endif // BT_CTL_H

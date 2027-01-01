@@ -31,6 +31,7 @@ enum { BT_AF2_SELECTED = 0x01, BT_AF2_LOCKED = 0x02, BT_AF2_INJECTING = 0x04, BT
 
 void bt_audio_init(struct RadioBoot *rb);
 void bt_audio_config(uint8_t cfg);   // the stored bt_cfg, at init and after each settings write
+void bt_audio_radio_lost(void);   // before the radio is restarted: a phone that plays now is told to play again
 void bt_audio_poll(bool busy);       // each wireless pass while the radio is UP; busy: it already did work
 bool bt_audio_poll_due(uint32_t now);
 bool bt_audio_wifi_hold(void);      // a Wi-Fi stream's hold is on, so its next packets need no full pass to arm it
@@ -42,7 +43,9 @@ void bt_audio_rename(void);          // the unit name changed: the controller's 
 void bt_audio_le_config(bool on);
 BtHost *bt_audio_le_host(void);       // the host while an LE central is connected, else NULL
 bool bt_audio_connected(void);       // a phone holds the ACL link
-bool bt_audio_streaming(void);       // AVDTP streaming (the phone sent START), whether or not playout is ready
+bool bt_audio_streaming(void);       // A2DP runs in either direction, whether or not playout is ready: a Wi-Fi stream waits
+bool bt_audio_calling(void);         // the output is on, and the headphones are being called: a Wi-Fi join waits for the end
+bool bt_audio_send_on(void);         // the Bluetooth output is on (RADIO.BT_SOURCE): headphones may connect
 // The input the auto switch would return to, plus one (BT_AUTO_NONE), and RADIO.WL_SOURCES live flags.
 uint8_t bt_audio_auto_ret(void);
 uint8_t bt_audio_wl_live(void);
@@ -87,6 +90,9 @@ extern volatile bool bt_audio_live;  // the same, for RAM callers (siggen pump, 
 extern volatile bool bt_audio_on_input;   // selected: the playout holds the arena
 // Decode, delivery and servo share of core 0 (1 s window), Q8 percent, added into cpu0_load; 0 unless live.
 extern volatile uint16_t bt_audio_cpu_q8;
+#ifdef DSPI_BT_SOURCE
+extern volatile uint16_t bt_src_cpu_q8;   // the same for encoding to headphones
+#endif
 uint32_t bt_audio_rate(void);        // the stream's rate, 0 when none
 void bt_audio_deliver(void);         // a delivery point: decodes ahead, then pulls up to slot 0's target
 void bt_audio_seed_servo(void);      // at lock, outputs stopped: the trim the estimate holds
@@ -137,6 +143,22 @@ void bt_audio_aac_inject_get(uint8_t out[BT_AAC_INJ_LEN], uint16_t page);
 #if defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_APTX)
 // DIAG.BT_APTX_INJECT: the same, sending aptX HD packets at AOSP's sizes; GET is DIAG.BT_AAC_INJECT's.
 int bt_audio_aptx_inject_set(const uint8_t *in, uint16_t len);
+#endif
+
+#ifdef DSPI_BT_SOURCE
+// Bluetooth as a source (radio/bt_src.h): RADIO.BT_SOURCE. GET 0 status, 1 to 8 inquiry results, 9 the
+// settings, 10 both links; layouts in pages/radio.def.
+#define BT_SRC_STATUS_LEN 64u
+#define BT_SRC_GET_CONFIG 9u
+#define BT_SRC_GET_BOTH   10u   // both links and the send reserve
+enum { BT_SRC_OP_CONFIG = 1, BT_SRC_OP_SCAN, BT_SRC_OP_CONNECT, BT_SRC_OP_DISCONNECT, BT_SRC_OP_FORGET, BT_SRC_OP_CLEAR };
+void bt_audio_src_poll(void);        // every main-loop pass
+void bt_audio_src_get(uint8_t out[BT_SRC_STATUS_LEN], uint16_t index);
+int bt_audio_src_set(const uint8_t *in, uint16_t n);   // 0, -1 not now, -2 bad value
+// Settings write (wireless.c). apply: moves what is queued into
+// the record, or drops it (NULL). config: the stored record (NULL none), before bt_audio_config().
+void bt_audio_src_apply(RadioStoreRec *n);
+void bt_audio_src_config(const RadioStoreRec *r);
 #endif
 
 #ifdef DSPI_BT_PROF

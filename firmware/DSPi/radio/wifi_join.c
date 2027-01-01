@@ -431,6 +431,11 @@ bool RADIO_HOT_RAM(wifi_join_due)(const WifiJoin *w, uint32_t now) {
     }
 }
 
+bool wifi_join_owed(const WifiJoin *w, uint32_t now) {
+    return (w->state == WIFI_ST_WAIT_RADIO && can_run(w)) ||
+           ((w->state == WIFI_ST_RETRY_WAIT || (w->state == WIFI_ST_FAILED && w->reason == WIFI_R_AUTH_FAILED)) && after(now, w->t_us));
+}
+
 void wifi_join_poll(WifiJoin *w, RadioSvc *s, uint32_t now) {
     // A bench pause run or a flash quiesce owns the ioctl engine.
     if (s->quiesced || radio_svc_pause_running(s)) return;

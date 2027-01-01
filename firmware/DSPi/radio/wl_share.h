@@ -33,6 +33,14 @@ WL_SHARE_INLINE bool wl_share_bt_reachable(bool sink_on, bool auto_switch, bool 
 WL_SHARE_INLINE bool wl_share_ap_start_ok(bool bt_streaming) { return !bt_streaming; }
 WL_SHARE_INLINE bool wl_share_bt_start_ok(bool ap_playing) { return !ap_playing; }
 
+// The radio's btc_mode: 4 (Bluetooth first) while a phone plays to us, 0 (no arbitration) for as long as
+// Bluetooth is set to play to headphones, else 1 (shared in time). Sending in mode 4 starves Wi-Fi until the
+// join is lost; modes 1, 2 and 5 at times let only 37 of 54 packets/s out. Mode 0 does not follow the stream:
+// written while one ran it left the radio deaf to unicast frames after 23 of 55 switches, written with
+// Bluetooth idle or connecting after none of 20 (2026-12-30). Our stream starts only once the radio holds the
+// mode (bt_audio.c start_gate()).
+WL_SHARE_INLINE uint8_t wl_share_btc_mode(bool bt_streaming, bool send_on) { return send_on ? 0u : bt_streaming ? 4u : 1u; }
+
 // AirPlay's doorman (airplay.c) listens and the service is advertised while AirPlay is not leased.
 WL_SHARE_INLINE bool wl_share_ap_door(bool enabled, bool auto_sw, bool leased) { return enabled && auto_sw && !leased; }
 

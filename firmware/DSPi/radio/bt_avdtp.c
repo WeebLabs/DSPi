@@ -14,9 +14,18 @@ enum { SIG_DISCOVER = 0x01, SIG_GET_CAPS, SIG_SET_CONFIG, SIG_GET_CONFIG, SIG_RE
 enum { MSG_CMD = 0, MSG_GEN_REJECT, MSG_ACCEPT, MSG_REJECT };
 enum { E_BAD_ACP_SEID = 0x12, E_SEP_IN_USE = 0x13, E_UNSUPPORTED_CONFIG = 0x29, E_BAD_STATE = 0x31 };
 #define SEID          1u
+#define TSEP_SINK     0x08u      // audio, sink; clear in a source's
+#define TSEP_OURS(h)  (BT_IS_SRC(h) ? 0x00u : TSEP_SINK)
 #define CAT_TRANSPORT 0x01u
 #define CAT_CODEC     0x07u
 #define CAT_DELAY     0x08u
+#ifdef DSPI_BT_SOURCE
+#define DELAY_OK(h)   (BT_IS_SRC(h) || (h)->ops.delay_get)   // headphones report theirs to us
+#define SRC_PH(ph)    ((ph) >= BT_INI_START)   // the phases only a source has
+#else
+#define DELAY_OK(h)   ((h)->ops.delay_get)
+#define SRC_PH(ph)    false      // the phone sends Start
+#endif
 #define RELOCK_US     5000000u
 #define LEAK_US       5000u      // the line rises 1 us and may fall 5 us per this long (200 and 1000 ppm)
 #define WIN_US        1000000u
@@ -203,7 +212,7 @@ static uint8_t set_config(BtHost *h, const uint8_t *d, uint16_t n, uint8_t *cat)
             *cat = CAT_CODEC;
             if (d[o + 1] != 6 || d[o + 2] != 0x00 || d[o + 3] != 0x00 || !sbc_ok(d + o + 4)) return E_UNSUPPORTED_CONFIG;
             sbc = d + o + 4;
-        } else if (d[o] == CAT_DELAY && !d[o + 1] && h->ops.delay_get) {
+        } else if (d[o] == CAT_DELAY && !d[o + 1] && DELAY_OK(h)) {
             dr = BT_DR_ON;
         } else if (d[o] != CAT_TRANSPORT) {
             *cat = d[o];
@@ -229,6 +238,7 @@ static const uint8_t k_ini_sig[4] = { SIG_DISCOVER, SIG_GET_CAPS, SIG_SET_CONFIG
 // CAPS arg 0 asks Get All Capabilities, to see delay reporting; arg 1 is the plain fallback for AVDTP 1.0 to 1.2.
 static uint8_t ini_sig(uint8_t v) {
     uint8_t ph = BT_INI_PH(v);
+    if (SRC_PH(ph)) return ph == BT_INI_START ? SIG_START : ph == BT_INI_SUSPEND ? SIG_SUSPEND : SIG_RECONFIG;
     return ph == BT_INI_CAPS && !(v & 1u) ? SIG_GET_ALL_CAPS : k_ini_sig[ph - BT_INI_DISCOVER];
 }
 
@@ -244,6 +254,18 @@ static bool sbc_pick(const uint8_t *c, uint8_t out[4]) {
     out[3] = c[3] < BT_SBC_MAX_BITPOOL ? c[3] : BT_SBC_MAX_BITPOOL;
     return sbc_ok(out);
 }
+#ifdef DSPI_BT_SOURCE
+// A source's rate follows the audio chain: 44.1 kHz is not on offer when 48 is wanted and both are there.
+static bool src_pick(const BtHost *h, const uint8_t *c, uint8_t out[4]) {
+    uint8_t k[4];
+    memcpy(k, c, 4);
+    if (BT_IS_SRC(h) && h->src.want48 && (k[0] & 0x10u)) k[0] &= (uint8_t)~0x20u;
+    return sbc_pick(k, out);
+}
+#define SBC_PICK(h, c, out) src_pick(h, c, out)
+#else
+#define SBC_PICK(h, c, out) sbc_pick(c, out)
+#endif
 
 #ifdef DSPI_BT_AAC
 // Our pick from the phone's AAC capabilities: MPEG-2 LC, 44.1 kHz and stereo first, VBR when offered,
@@ -307,6 +329,13 @@ bool bt_av_send(BtHost *h) {
         d[13] = 0;
         n = (h->ini & 1u) ? 14 : 12;   // arg 1: the phone offered delay reporting
     }
+#ifdef DSPI_BT_SOURCE
+    if (ph == BT_INI_RECONF) {
+        const uint8_t c[8] = { CAT_CODEC, 6, 0x00, 0x00, (uint8_t)(a->sbc[0] ^ 0x30u), a->sbc[1], a->sbc[2], a->sbc[3] };
+        memcpy(d + 1, c, sizeof c);
+        n = 9;
+    }
+#endif
     if (!put(h, ph, ini_sig(h->ini), MSG_CMD, d, n)) return false;
     if (ph == BT_INI_SETCONF) a->state = BT_AV_CONFIGURED;   // ours from here: a phone's Set Configuration finds it in use
 #ifdef DSPI_BT_APTX
@@ -330,15 +359,24 @@ static void ini_end(BtHost *h, uint8_t sig) {
 }
 
 // The source endpoint after int_seid, lowest SEID first: audio, source, not in use. 0 when none.
-static uint8_t next_source(const uint8_t *d, uint16_t n, uint8_t after) {
+#ifdef DSPI_BT_SOURCE   // a source looks for sinks
+#define OURS_PAR    uint8_t ours,
+#define OURS_ARG(h) TSEP_OURS(h),
+#else
+#define OURS_PAR
+#define OURS_ARG(h)
+#define ours        TSEP_SINK
+#endif
+static uint8_t next_source(OURS_PAR const uint8_t *d, uint16_t n, uint8_t after) {
     uint8_t best = 0;
     for (uint16_t i = 0; i + 1u < n; i += 2) {
         uint8_t seid = d[i] >> 2;
-        if ((d[i] & 2u) || (d[i + 1] >> 4) != 0 || (d[i + 1] & 0x08u) || seid <= after) continue;
+        if ((d[i] & 2u) || (d[i + 1] >> 4) != 0 || (d[i + 1] & TSEP_SINK) == ours || seid <= after) continue;
         if (!best || seid < best) best = seid;
     }
     return best;
 }
+#undef ours
 
 // The first capability of category cat, NULL when none.
 static const uint8_t *cap_find(const uint8_t *d, uint16_t n, uint8_t cat) {
@@ -412,7 +450,7 @@ static void aptx_fallback(BtHost *h, bool all_seen) {
 static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t type, const uint8_t *d, uint16_t n) {
     uint8_t ph = BT_INI_PH(h->ini), v = h->ini;
     bool all = ph == BT_INI_CAPS && !(v & 1u), ok = msg == MSG_ACCEPT && type == 0;
-    if (ph < BT_INI_DISCOVER || ph > BT_INI_OPEN || !(v & BT_INI_SENT) || label != ph ||
+    if (ph < BT_INI_DISCOVER || (ph > BT_INI_OPEN && !SRC_PH(ph)) || !(v & BT_INI_SENT) || label != ph ||
         (sig != ini_sig(v) && !(all && msg == MSG_GEN_REJECT)))
         return;
     BtAvdtp *a = &h->av;
@@ -423,20 +461,20 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
         if (ok && a->pass != 1u) {   // passes 2 and 0 ask every listed source in turn without discovering again
             memset(a->srcs, 0, sizeof a->srcs);
             a->sbc_at = a->aac_at = a->lo_at = 0;
-            for (uint8_t s = next_source(d, n, 0); s; s = next_source(d, n, s)) a->srcs[s >> 3] |= (uint8_t)(1u << (s & 7u));
+            for (uint8_t s = next_source(OURS_ARG(h) d, n, 0); s; s = next_source(OURS_ARG(h) d, n, s)) a->srcs[s >> 3] |= (uint8_t)(1u << (s & 7u));
             a->int_seid = 0;
         }
-        if (!ok || !(a->int_seid = a->pass == 1u ? next_source(d, n, a->int_seid) : next_src(a, 0))) ini_end(h, sig);
+        if (!ok || !(a->int_seid = a->pass == 1u ? next_source(OURS_ARG(h) d, n, a->int_seid) : next_src(a, 0))) ini_end(h, sig);
 #elif defined(DSPI_BT_AAC)
         if (ok && !a->pass) {   // pass 0 asks every listed source in turn without discovering again
             memset(a->srcs, 0, sizeof a->srcs);
             a->sbc_at = 0;
-            for (uint8_t s = next_source(d, n, 0); s; s = next_source(d, n, s)) a->srcs[s >> 3] |= (uint8_t)(1u << (s & 7u));
+            for (uint8_t s = next_source(OURS_ARG(h) d, n, 0); s; s = next_source(OURS_ARG(h) d, n, s)) a->srcs[s >> 3] |= (uint8_t)(1u << (s & 7u));
             a->int_seid = 0;
         }
-        if (!ok || !(a->int_seid = a->pass ? next_source(d, n, a->int_seid) : next_src(a, 0))) ini_end(h, sig);
+        if (!ok || !(a->int_seid = a->pass ? next_source(OURS_ARG(h) d, n, a->int_seid) : next_src(a, 0))) ini_end(h, sig);
 #else
-        if (!ok || !(a->int_seid = next_source(d, n, a->int_seid))) ini_end(h, sig);   // no SBC source to use
+        if (!ok || !(a->int_seid = next_source(OURS_ARG(h) d, n, a->int_seid))) ini_end(h, sig);   // no SBC source to use
 #endif
         else bt_host_ini(h, BT_INI(BT_INI_CAPS, h->ops.delay_get ? 0 : 1));
         break;
@@ -453,7 +491,7 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
                 bt_host_ini(h, BT_INI(BT_INI_CAPS, 1));
                 break;
             }
-            if (!a->sbc_at && ok && (c = sbc_caps(d, n)) != NULL && sbc_pick(c, a->sbc))
+            if (!a->sbc_at && ok && (c = sbc_caps(d, n)) != NULL && SBC_PICK(h, c, a->sbc))
                 a->sbc_at = (uint8_t)(a->int_seid | (dr ? 0x80u : 0u));
             if (!a->aac_at && ok && (c = aac_caps(d, n)) != NULL && aac_pick(c, a->aac))
                 a->aac_at = (uint8_t)(a->int_seid | (dr ? 0x80u : 0u));
@@ -480,7 +518,7 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
                 bt_host_ini(h, BT_INI(BT_INI_CAPS, 1));
                 break;
             }
-            if (!a->sbc_at && ok && (c = sbc_caps(d, n)) != NULL && sbc_pick(c, a->sbc))
+            if (!a->sbc_at && ok && (c = sbc_caps(d, n)) != NULL && SBC_PICK(h, c, a->sbc))
                 a->sbc_at = (uint8_t)(a->int_seid | (dr ? 0x80u : 0u));
             if ((nx = next_src(a, a->int_seid)) != 0) {
                 a->int_seid = nx;
@@ -491,11 +529,34 @@ static void ini_rsp(BtHost *h, uint8_t label, uint8_t sig, uint8_t msg, uint8_t 
             break;
         }
 #endif
-        if (ok && (c = sbc_caps(d, n)) != NULL && sbc_pick(c, a->sbc))
+        if (ok && (c = sbc_caps(d, n)) != NULL && SBC_PICK(h, c, a->sbc))
             bt_host_ini(h, BT_INI(BT_INI_SETCONF, all && h->ops.delay_get && cap_find(d, n, CAT_DELAY) ? 1 : 0));
         else if (all) bt_host_ini(h, BT_INI(BT_INI_CAPS, 1));   // retried as plain Get Capabilities
         else bt_host_ini(h, BT_INI(BT_INI_DISCOVER, 0));
         break;
+#ifdef DSPI_BT_SOURCE
+    case BT_INI_SUSPEND:
+        if (ok || a->state == BT_AV_OPEN) {   // open as well when they suspended it at the same moment
+            a->state = BT_AV_OPEN;
+            bt_host_ini(h, BT_INI(BT_INI_RECONF, 0));
+        } else {
+            bt_src_reopen(h);
+        }
+        break;
+    case BT_INI_RECONF:
+        if (ok) {
+            a->sbc[0] ^= 0x30u;   // the other rate, all else as it was
+            bt_host_ini(h, BT_INI(BT_INI_START, 0));
+        } else {
+            bt_src_reopen(h);
+        }
+        break;
+    case BT_INI_START:
+        h->ini = 0;
+        if (ok) a->state = BT_AV_STREAMING;   // bt_src_run() takes it from here
+        else if (a->state != BT_AV_STREAMING) ini_end(h, sig);   // open, for the headphones to start
+        break;
+#endif
     case BT_INI_SETCONF:
         if (ok) {
 #ifdef DSPI_BT_APTX
@@ -556,7 +617,8 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     uint8_t ph = BT_INI_PH(h->ini), before = h->av.state;
     bool ini = ph >= BT_INI_DISCOVER && ph <= BT_INI_L2MEDIA;
     bool committed = ph > BT_INI_SETCONF || (ph == BT_INI_SETCONF && (h->ini & BT_INI_SENT));
-    if (ini && !committed) h->ini = 0;
+    // Headphones may ask questions while we drive; a configuration of theirs ends it below.
+    if (ini && !committed && !BT_IS_SRC(h)) h->ini = 0;
     if (type != 0) {   // fragmented commands: nothing this endpoint takes is that long
         rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
         return;
@@ -569,7 +631,7 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
     case SIG_DISCOVER: {
 #ifdef DSPI_BT_APTX
         uint8_t use = st != BT_AV_IDLE ? 2u : 0u, k = 2;   // one decoder: a configured stream takes every endpoint
-        uint8_t info[8] = { (uint8_t)(SEID << 2 | use), 0x08 };
+        uint8_t info[8] = { (uint8_t)(SEID << 2 | use), TSEP_OURS(h) };
         if (!h->ops.aac_off) {
             info[k++] = (uint8_t)(SEID_AAC << 2 | use);
             info[k++] = 0x08;
@@ -583,10 +645,10 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         rsp(h, label, sig, MSG_ACCEPT, info, k);
 #elif defined(DSPI_BT_AAC)
         uint8_t use = st != BT_AV_IDLE ? 2u : 0u;   // one decoder: a configured stream takes both endpoints
-        uint8_t info[4] = { (uint8_t)(SEID << 2 | use), 0x08, (uint8_t)(SEID_AAC << 2 | use), 0x08 };
+        uint8_t info[4] = { (uint8_t)(SEID << 2 | use), TSEP_OURS(h), (uint8_t)(SEID_AAC << 2 | use), 0x08 };
         rsp(h, label, sig, MSG_ACCEPT, info, h->ops.aac_off ? 2u : 4u);
 #else
-        uint8_t info[2] = { (uint8_t)(SEID << 2 | (st != BT_AV_IDLE ? 2u : 0u)), 0x08 };   // audio, sink
+        uint8_t info[2] = { (uint8_t)(SEID << 2 | (st != BT_AV_IDLE ? 2u : 0u)), TSEP_OURS(h) };   // audio, sink
         rsp(h, label, sig, MSG_ACCEPT, info, 2);
 #endif
         break;
@@ -666,6 +728,17 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         }
         break;
     case SIG_START:
+#ifdef DSPI_BT_SOURCE
+        if (BT_IS_SRC(h)) {
+            if (seid_ok && (st == BT_AV_OPEN || st == BT_AV_STREAMING) && h->av.media) {   // ours may be out as well
+                h->av.state = BT_AV_STREAMING;
+                rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
+            } else {
+                reject1(h, label, sig, dn ? d[0] : 0, seid_ok ? E_BAD_STATE : E_BAD_ACP_SEID, true);
+            }
+            break;
+        }
+#endif
         if (seid_ok && st == BT_AV_OPEN && h->av.media && (!h->ops.start_ok || h->ops.start_ok(h->ops.ctx))) {
             h->av.state = BT_AV_STREAMING;
             h->av.timed = false;
@@ -698,6 +771,11 @@ static void signal(BtHost *h, const uint8_t *p, uint16_t n) {
         h->av.state = BT_AV_IDLE;
         rsp(h, label, sig, MSG_ACCEPT, NULL, 0);
         break;
+#ifdef DSPI_BT_SOURCE
+    case SIG_DELAY_REPORT:
+        rsp(h, label, sig, BT_IS_SRC(h) ? MSG_ACCEPT : MSG_GEN_REJECT, NULL, 0);
+        break;
+#endif
     default:   // security control, delay report (a source's signal) and anything newer
         rsp(h, label, sig, MSG_GEN_REJECT, NULL, 0);
         break;
@@ -1169,6 +1247,16 @@ void bt_av_open(BtHost *h, uint8_t idx) {
     if (h->ch[idx].role == BT_ROLE_AV_SIG) h->av.pass = h->ops.aac_off ? 1u : 0u;   // the initiator's first pass
 #endif
     if (h->ch[idx].role == BT_ROLE_AV_MEDIA) h->av.seq_ok = h->av.seq_probe = false;
+#ifdef DSPI_BT_SOURCE
+    if (BT_IS_SRC(h)) {   // whoever opened the channels: the source sets the stream up and starts it
+#ifdef DSPI_BT_AAC
+        h->av.pass = 1;   // SBC only
+#endif
+        if (h->ch[idx].role == BT_ROLE_AV_SIG) bt_host_ini(h, BT_INI(BT_INI_DISCOVER, 0));
+        else bt_src_start(h);
+        return;
+    }
+#endif
     if (ph == BT_INI_L2SIG && h->ch[idx].role == BT_ROLE_AV_SIG) bt_host_ini(h, BT_INI(BT_INI_DISCOVER, 0));
     else if (ph == BT_INI_L2MEDIA && h->ch[idx].role == BT_ROLE_AV_MEDIA) h->ini = 0;   // done: the phone sends Start
 }
@@ -1177,17 +1265,18 @@ void bt_av_closed(BtHost *h, uint8_t idx) {
     if (h->av.sig == idx + 1u) {
         uint8_t m = h->av.media;
         bt_av_reset(h);
-        if (BT_INI_PH(h->ini) >= BT_INI_DISCOVER && BT_INI_PH(h->ini) <= BT_INI_L2MEDIA) h->ini = 0;
+        if ((BT_INI_PH(h->ini) >= BT_INI_DISCOVER && BT_INI_PH(h->ini) <= BT_INI_L2MEDIA) || SRC_PH(BT_INI_PH(h->ini))) h->ini = 0;
         if (m) bt_l2_disconnect(h, (uint8_t)(m - 1u));
     } else if (h->av.media == idx + 1u) {
         h->av.media = 0;
+        if (SRC_PH(BT_INI_PH(h->ini))) h->ini = 0;
         if (h->av.state == BT_AV_STREAMING || h->av.state == BT_AV_OPEN) h->av.state = BT_AV_IDLE;
     }
 }
 
 void bt_av_rx(BtHost *h, uint8_t idx, const uint8_t *p, uint16_t n) {
     if (h->av.sig == idx + 1u) signal(h, p, n);
-    else if (h->av.media == idx + 1u) media(h, p, n);
+    else if (h->av.media == idx + 1u && !BT_IS_SRC(h)) media(h, p, n);   // nothing comes back on a source's
 }
 
 void bt_av_kick(BtHost *h, uint32_t now_us) {

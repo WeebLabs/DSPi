@@ -341,6 +341,25 @@ else()
     message(STATUS "DSPI_RADIO is OFF: no AirPlay in this image, whatever DSPI_AIRPLAY says")
 endif()
 
+# DSPI_BT_SOURCE: one output pair to Bluetooth headphones (A2DP source, radio/bt_src.h and bt_tap.h), beside the
+# Bluetooth input: two hosts on one controller (DSPI_BT_DUO, radio/bt_duo.h), each switched by itself (RADIO.BT_SOURCE).
+# The encoder is Bluedroid's (Apache-2.0) from the SDK's btstack submodule; no BTstack code is built.
+option(DSPI_BT_SOURCE "Send an output pair to Bluetooth headphones, beside the Bluetooth input; needs DSPI_RADIO on RP2350" OFF)
+if (DSPI_BT_SOURCE)
+    if (NOT DSPI_RADIO OR PICO_PLATFORM STREQUAL "rp2040")
+        message(FATAL_ERROR "DSPI_BT_SOURCE needs DSPI_RADIO on RP2350")
+    endif()
+    set(SBC_ENC_DIR ${PICO_SDK_PATH}/lib/btstack/3rd-party/bluedroid/encoder)
+    set(SBC_ENC_SOURCES sbc_analysis.c sbc_dct.c sbc_dct_coeffs.c sbc_enc_bit_alloc_mono.c sbc_enc_bit_alloc_ste.c
+                        sbc_enc_coeffs.c sbc_encoder.c sbc_packing.c)
+    list(TRANSFORM SBC_ENC_SOURCES PREPEND ${SBC_ENC_DIR}/srce/)
+    target_sources(DSPi PRIVATE radio/bt_src.c radio/bt_duo.c radio/bt_rsv.c radio/bt_tap.c radio/sbc_enc.c ${SBC_ENC_SOURCES})
+    # Its quantizer relies on wrapping signed arithmetic.
+    set_source_files_properties(${SBC_ENC_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-fwrapv;-w")
+    target_include_directories(DSPi PRIVATE ${SBC_ENC_DIR}/include)
+    target_compile_definitions(DSPi PRIVATE DSPI_BT_SOURCE=1 DSPI_BT_DUO=1)
+endif()
+
 # DSPI_VBAN_PROBE (bench measurement): VBAN arrival statistics on UDP 6980, read through DIAG.VBAN_PROBE.
 # Discards the audio; nothing reaches the audio path. Builds without it are byte-identical.
 option(DSPI_VBAN_PROBE "Build the VBAN arrival probe (DIAG.VBAN_PROBE); needs DSPI_RADIO_BENCH" OFF)

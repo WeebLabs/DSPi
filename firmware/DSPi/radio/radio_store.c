@@ -96,9 +96,16 @@ void radio_store_forget(RadioStoreRec *r, bool all) {
 
 static uint16_t bond_seq(const uint8_t *b) { return (uint16_t)(b[RADIO_BOND_SEQ] | (b[RADIO_BOND_SEQ + 1] << 8)); }
 
+// The bond of the headphones the output sends to: theirs, not the input's to count or to forget.
+#ifdef DSPI_BT_SOURCE
+#define SRC_CHOSEN(r, b) (bond_seq(b) && !memcmp((b) + RADIO_BOND_ADDR, (r)->bt_src_addr, 6))
+#else
+#define SRC_CHOSEN(r, b) false
+#endif
+
 unsigned radio_store_bond_count(const RadioStoreRec *r) {
     unsigned n = 0;
-    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) n += bond_seq(r->bonds[i]) != 0;
+    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) n += bond_seq(r->bonds[i]) != 0 && !SRC_CHOSEN(r, r->bonds[i]);
     return n;
 }
 
@@ -126,9 +133,39 @@ void radio_store_bond_put(RadioStoreRec *r, const uint8_t b[RADIO_STORE_BOND_LEN
     slot[RADIO_BOND_VOL] = vol;
 }
 
+#ifdef DSPI_BT_SOURCE
+bool radio_store_src_choose(RadioStoreRec *r, const uint8_t addr[6]) {
+    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) {
+        uint8_t *s = r->bonds[i];
+        if (!bond_seq(s) || memcmp(s + RADIO_BOND_ADDR, addr, 6) != 0) continue;
+        s[RADIO_BOND_TYPE] |= RADIO_BOND_IS_HP;
+        memcpy(r->bt_src_addr, addr, 6);
+        return true;
+    }
+    return false;
+}
+
+void radio_store_src_forget(RadioStoreRec *r, const uint8_t addr[6]) {
+    for (unsigned i = 0; i < RADIO_STORE_BONDS; i++) {
+        uint8_t *s = r->bonds[i];
+        if (bond_seq(s) && memcmp(s + RADIO_BOND_ADDR, addr, 6) == 0) memset(s, 0, RADIO_STORE_BOND_LEN);
+    }
+    memset(r->bt_src_addr, 0, 6);
+}
+#endif
+
 bool radio_store_forget_bonds(RadioStoreRec *r) {
     bool changed = false;
+#ifdef DSPI_BT_SOURCE
+    for (unsigned k = 0; k < RADIO_STORE_BONDS; k++) {
+        uint8_t *b = r->bonds[k];
+        if (SRC_CHOSEN(r, b)) continue;
+        for (unsigned i = 0; i < RADIO_STORE_BOND_LEN; i++) changed |= b[i] != 0;
+        memset(b, 0, RADIO_STORE_BOND_LEN);
+    }
+#else
     for (unsigned i = 0; i < sizeof r->bonds; i++) changed |= ((const uint8_t *)r->bonds)[i] != 0;
     memset(r->bonds, 0, sizeof r->bonds);
+#endif
     return changed;
 }

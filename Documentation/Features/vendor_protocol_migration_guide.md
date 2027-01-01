@@ -1631,6 +1631,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `RADIO.BT_AAC_CONFIG` | 0x0D | 0x59 | none | 4 | `defined(DSPI_RADIO) && defined(DSPI_BT_AAC)` |  |
 | `RADIO.BT_APTX_CONFIG` | 0x0D | 0x5A | none | 4 | `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` |  |
 | `RADIO.BT_APTX_STATUS` | 0x0D | 0x5B | none | 32 | `defined(DSPI_RADIO) && defined(DSPI_BT_APTX)` |  |
+| `RADIO.BT_SOURCE` | 0x0D | 0x60 | index | 64 | `defined(DSPI_RADIO) && defined(DSPI_BT_SOURCE)` |  |
 | `LINK.ENTRY` | 0x0E | 0x10 | index | 24 |  |  |
 | `LINK.CHANNEL_GAIN` | 0x0E | 0x20 | channel | 4 |  |  |
 | `LINK.CHANNEL_DELAY` | 0x0E | 0x21 | output | 4 |  |  |
