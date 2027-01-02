@@ -3121,6 +3121,10 @@ static void apply_queued_settings(void) {
         cs_set_disp_cfg_pending = false;
         cs_result(0x50, control_surfaces_apply_display_cfg(&cs_set_disp_cfg_val));
     }
+    if (cs_set_disp_power_pending) {
+        cs_set_disp_power_pending = false;
+        cs_result(0x50, control_surfaces_apply_display_power(&cs_set_disp_power_val));
+    }
     if (cs_set_disp_page_pending) {
         cs_set_disp_page_pending = false;
         cs_result(0x50 | cs_set_disp_page_slot,

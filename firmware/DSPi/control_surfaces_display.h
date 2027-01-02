@@ -40,6 +40,10 @@ void cs_display_note_adjust(uint8_t noun, uint16_t targets, uint8_t index);
 // edit alone and does not extend its timeout.
 void cs_display_note_remote(uint8_t noun, uint16_t targets, uint8_t index);
 
+// A control was used and changed nothing (an end stop, a page that takes no edit):
+// keeps the panel awake, pops nothing.
+void cs_display_note_use(void);
+
 // The function half of an automatic page title ("Gain"); "?" for an unknown noun.
 const char *cs_display_noun_label(uint8_t noun);
 

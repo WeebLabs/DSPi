@@ -1587,6 +1587,7 @@ Every command that has a GET, by page and command number, with its exact reply l
 | `CS.DISPLAY_CAPS` | 0x0A | 0x71 | none | 4 |  |  |
 | `CS.DISPLAY_STATUS` | 0x0A | 0x73 | none | 8 |  |  |
 | `CS.DISPLAY_PAGE` | 0x0A | 0x74 | CS page | 24 |  |  |
+| `CS.DISPLAY_POWER` | 0x0A | 0x75 | none | 4 |  |  |
 | `XPORT.UART_CONFIG` | 0x0B | 0x10 | none | 8 |  |  |
 | `XPORT.I2C_CONFIG` | 0x0B | 0x11 | none | 8 |  |  |
 | `XPORT.STATUS` | 0x0B | 0x12 | none | 8 |  |  |

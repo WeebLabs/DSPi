@@ -47,7 +47,7 @@ def cs_snapshot(dev, lim):
     return {"binding": rng("CS.BINDING", lim["slots"]), "name": rng("CS.SLOT_NAME", lim["slots"]),
             "ir": rng("CS.IR_CMD", lim["ir"]),
             "macro": rng("CS.MACRO", lim["macros"]), "page": rng("CS.DISPLAY_PAGE", lim["pages"]),
-            "display": dev.pget("CS.DISPLAY_CONFIG")}
+            "display": dev.pget("CS.DISPLAY_CONFIG"), "power": dev.pget("CS.DISPLAY_POWER")}
 
 
 def binding(kind=0, noun=0, action=0, flags=0, gpio=(0xFF, 0xFF), targets=0, event=0, index=0, base_bright=0,
@@ -125,6 +125,7 @@ def restore_records(dev, lim, snap):
     for p in range(lim["pages"]):
         fix("CS.DISPLAY_PAGE", dev.pget("CS.DISPLAY_PAGE", addr=p), snap["page"][p], p, 0x50 | p)
     fix("CS.DISPLAY_CONFIG", dev.pget("CS.DISPLAY_CONFIG"), snap["display"], 0, 0x50)
+    fix("CS.DISPLAY_POWER", dev.pget("CS.DISPLAY_POWER"), snap["power"], 0, 0x50)
     left = _snapshot_diff(snap, cs_snapshot(dev, lim))
     if left:
         raise AssertionError(f"CS records {left} differ from the pre-test snapshot"

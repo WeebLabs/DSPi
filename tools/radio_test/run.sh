@@ -119,7 +119,7 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -c "$ROOT/firmware/DSPi/c
 cc "${CFLAGS[@]}" -I"$ROOT/firmware/DSPi" -o "$WORK/cs_text_test" "$HERE/cs_text_test.c" "$ROOT/firmware/DSPi/control_surfaces_text.c"
 "$WORK/cs_text_test" 200000 || status=1
 
-echo "== cs_display_harness (the display driver against an emulated panel: now playing, Wi-Fi and stream pages, in-phase scroll, pop)"
+echo "== cs_display_harness (the display driver against an emulated panel: now playing, Wi-Fi and stream pages, in-phase scroll, pop, dim and off)"
 awk '/^ *\[CS_NOUN_(BT_[A-Z_]*|WIFI_[A-Z_]*|AIRPLAY_[A-Z_]*|CLIP|DAC_MUTE_TEST|PRESET_RELOAD|PRESET_SAVE)\]/{on=1} on{print} on && /},$/{on=0}' \
     "$ROOT/firmware/DSPi/control_surfaces_nouns.c" > "$WORK/cs_noun_rows.inc"
 cc "${CFLAGS[@]}" -Wno-unused-function -DDSPI_RADIO=1 -I"$HERE/disp_stubs" -I"$HERE/../settings_log_test/stubs" -I"$WORK" \

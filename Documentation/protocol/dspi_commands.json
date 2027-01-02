@@ -243,7 +243,7 @@
        {"cmd": 73, "name": "SIGGEN_STOP", "id": 2377, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_STOP", "build": null, "doc": "Fade out, then stop"},
        {"cmd": 74, "name": "SIGGEN_STOP_NOW", "id": 2378, "get": false, "set": true, "addr": "NONE", "get_len": null, "set_min": 0, "set_max": 0, "flags": [], "arg": "SIGGEN_CTL_STOP_NOW", "build": null, "doc": "Stop at once, no fade"}
      ]},
-    {"page": 10, "mnemonic": "CS", "revision": 4, "doc": "Control Surfaces",
+    {"page": 10, "mnemonic": "CS", "revision": 5, "doc": "Control Surfaces",
      "commands": [
        {"cmd": 16, "name": "CAPS", "id": 2576, "get": true, "set": false, "addr": "NONE", "get_len": 51, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Capability header and component type table"},
        {"cmd": 17, "name": "NOUN_DESC", "id": 2577, "get": true, "set": false, "addr": "CS_NOUN", "get_len": 12, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Descriptor of one noun"},
@@ -269,8 +269,9 @@
        {"cmd": 98, "name": "AUX_ALL", "id": 2658, "get": true, "set": false, "addr": "NONE", "get_len": 48, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "16 state bytes then 16 levels; non-aux slots read zero"},
        {"cmd": 112, "name": "DISPLAY_CONFIG", "id": 2672, "get": true, "set": true, "addr": "NONE", "get_len": 12, "set_min": 12, "set_max": 12, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Display mode, timing, brightness, flags and text scroll step"},
        {"cmd": 113, "name": "DISPLAY_CAPS", "id": 2673, "get": true, "set": false, "addr": "NONE", "get_len": 4, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Display page count and model count"},
-       {"cmd": 115, "name": "DISPLAY_STATUS", "id": 2675, "get": true, "set": false, "addr": "NONE", "get_len": 8, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Link state, shown page, live model and I2C NAK count"},
-       {"cmd": 116, "name": "DISPLAY_PAGE", "id": 2676, "get": true, "set": true, "addr": "CS_PAGE", "get_len": 24, "set_min": 24, "set_max": 24, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "One display page with its label; all zero is empty"}
+       {"cmd": 115, "name": "DISPLAY_STATUS", "id": 2675, "get": true, "set": false, "addr": "NONE", "get_len": 8, "set_min": 0, "set_max": 0, "flags": [], "arg": "0", "build": null, "doc": "Link state, shown page, dimmed or off, live model and I2C NAK count"},
+       {"cmd": 116, "name": "DISPLAY_PAGE", "id": 2676, "get": true, "set": true, "addr": "CS_PAGE", "get_len": 24, "set_min": 24, "set_max": 24, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "One display page with its label; all zero is empty"},
+       {"cmd": 117, "name": "DISPLAY_POWER", "id": 2677, "get": true, "set": true, "addr": "NONE", "get_len": 4, "set_min": 4, "set_max": 4, "flags": ["DEFERRED"], "arg": "0", "build": null, "doc": "Dim and switch off an idle graphic OLED; all zero is always on"}
      ]},
     {"page": 11, "mnemonic": "XPORT", "revision": 1, "doc": "UART and I2C control transports",
      "commands": [
