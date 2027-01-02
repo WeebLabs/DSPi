@@ -425,11 +425,14 @@ volatile uint64_t start_time_us = 0;
 volatile bool sync_started = false;
 static volatile uint64_t last_packet_time_us = 0;
 static volatile uint8_t usb_input_bit_depth = 16;
+static uint8_t usb_stream_bits = 0;   // usb_input_bit_depth falls back to 16 as a stream closes; this keeps it
 // Active USB input channel count: 2 (stereo alts 1/2) or 4/6/8
 // (RP2350 alts 3..6). Used by the input-agnostic audio pipeline to
 // select the number of active input channels. Always 2 on RP2040.
 volatile uint8_t usb_input_channels = 2;
 #define AUDIO_GAP_THRESHOLD_US 50000  // 50ms - reset sync if packets stop this long
+
+uint8_t usb_audio_stream_bits(void) { return usb_stream_bits; }
 
 // True while USB audio packets are actively arriving.  The in-band gap check
 // in process_audio_packet only fires on the NEXT packet, so a host that stops
@@ -1174,6 +1177,7 @@ static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
     usb_audio_alt_set = alt;
     uac1.cur_alt = alt;
     usb_input_bit_depth = new_bit_depth;
+    if (alt > 0) usb_stream_bits = new_bit_depth;
     usb_input_channels  = new_channels;
 
     // If the format (bit depth or channel count) is changing, any packets still

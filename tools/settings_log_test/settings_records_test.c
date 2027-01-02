@@ -196,6 +196,19 @@ static void test_rows(void) {
     }
 }
 
+// The store knows every page flag, or pages saved with one would come back empty.
+static void test_display_page_flags(void) {
+    static CsDisplayFlash d;
+    for (unsigned f = 0; f < 256; f++) {
+        memset(&d, 0, sizeof d);
+        d.pages[0] = (CsDisplayPage){.noun = CS_NOUN_MASTER_VOLUME, .flags = (uint8_t)f, .label = "Kept"};
+        k_rows[REC_CS_DISPLAY].check(&d);
+        const bool known = !(f & ~(unsigned)(CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR | CS_DPAGE_OVERVIEW | CS_DPAGE_METERS));
+        CHECK(known ? d.pages[0].flags == f && d.pages[0].label[0] == 'K' : !d.pages[0].flags && !d.pages[0].label[0],
+              "page flags 0x%02x: %s", f, known ? "kept" : "the page is emptied");
+    }
+}
+
 static void test_new_device(void) {
     memset(g_flash, 0xFF, sizeof g_flash);
     long ops = g_ops;
@@ -603,6 +616,7 @@ static void test_upgrade(void) {
 
 int main(void) {
     test_rows();
+    test_display_page_flags();
     test_new_device();
     test_save_power_cuts();
     test_refusals();

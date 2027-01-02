@@ -7533,7 +7533,7 @@ format version is unchanged by this feature.
 ---
 
 ## Control Surfaces (User-Wired Physical Controls)
-*Last updated: 2026-12-23 (caps v30: tone mode noun 115). Previously 2026-12-23 (every edit saves itself; the save and revert commands are gone). Previously 2026-12-23 (caps v29: tone nouns 111-114, see "Tone Controls"). Previously 2026-12-22 (caps v28: automations and nouns 107-110, see "Automations"). Previously 2026-12-21 (caps v27: every record holds its own channel mask, target groups are gone, display pages take a custom label, five new command numbers, directory V30). Previously 2026-12-14 (caps v26: stream page nouns 101-106 and `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: radio page nouns 94-100; the front panel may send `VC_F_SET_USB_ONLY` SETs). Previously 2026-12-08 (caps v24 gains `BT_NOW_PLAYING` (92) and `BT_TRACK` (93) before v24 shipped). Previously 2026-12-08 (caps v24 gains `BT_PROGRESS` (91) before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`, radio builds only). Previously 2026-12-08 (caps v23: Bluetooth transport trigger nouns 81-86, radio builds only). Previously 2026-11-16 (commands named by `CS.*` and the paged commands each noun dispatches through). Previously 2026-11-02 (caps v22: `OUTPUT_LATENCY` enum noun 80); 2026-10-26 (caps v21: `PRESET_SAVE` trigger noun 79; 2026-09-28 caps v20: output limiter nouns 74-78 and unit `CS_UNIT_MS_LOG`; 2026-09-18 caps v19: tube preamp nouns 70-73, all four through the indexed command 0x3E; 2026-09-07 caps v18: auxiliary outputs are binding-slot components CS_TYPE_AUX_OUT 9 / CS_TYPE_AUX_PWM 10, nouns 68-69 target the slot, commands 0x04-0x07, directory V21; caps v17 never shipped; caps v16: subharmonic band-level nouns widened to +12 dB; 2026-09-04 caps v15: subharmonic synthesizer nouns 61-67; 2026-09-02 caps v14: subharmonic synthesizer nouns 57-60; 2026-08-24: input-source stepping skips unselectable sources; caps v13: display level bars; caps v12: per-LED PWM brightness ceiling; caps v11: display line alignment and edit markers; caps v10: I2C display component, IR group support, nouns 53-56, commands 0x27-0x2B, directory V19; 2026-07-22: PWM LED and aux PWM binds reject the soft-VCXO reserved slice)*
+*Last updated: 2027-01-01 (caps v31: overview page flags, see "Overview page"). Previously 2026-12-23 (caps v30: tone mode noun 115). Previously 2026-12-23 (every edit saves itself; the save and revert commands are gone). Previously 2026-12-23 (caps v29: tone nouns 111-114, see "Tone Controls"). Previously 2026-12-22 (caps v28: automations and nouns 107-110, see "Automations"). Previously 2026-12-21 (caps v27: every record holds its own channel mask, target groups are gone, display pages take a custom label, five new command numbers, directory V30). Previously 2026-12-14 (caps v26: stream page nouns 101-106 and `CS_UNIT_KBPS`). Previously 2026-12-11 (caps v25: radio page nouns 94-100; the front panel may send `VC_F_SET_USB_ONLY` SETs). Previously 2026-12-08 (caps v24 gains `BT_NOW_PLAYING` (92) and `BT_TRACK` (93) before v24 shipped). Previously 2026-12-08 (caps v24 gains `BT_PROGRESS` (91) before v24 shipped). Previously 2026-12-08 (caps v24: Bluetooth now playing nouns 87-90, `CS_KIND_TEXT`, `CS_NDF_DISPLAY`, radio builds only). Previously 2026-12-08 (caps v23: Bluetooth transport trigger nouns 81-86, radio builds only). Previously 2026-11-16 (commands named by `CS.*` and the paged commands each noun dispatches through). Previously 2026-11-02 (caps v22: `OUTPUT_LATENCY` enum noun 80); 2026-10-26 (caps v21: `PRESET_SAVE` trigger noun 79; 2026-09-28 caps v20: output limiter nouns 74-78 and unit `CS_UNIT_MS_LOG`; 2026-09-18 caps v19: tube preamp nouns 70-73, all four through the indexed command 0x3E; 2026-09-07 caps v18: auxiliary outputs are binding-slot components CS_TYPE_AUX_OUT 9 / CS_TYPE_AUX_PWM 10, nouns 68-69 target the slot, commands 0x04-0x07, directory V21; caps v17 never shipped; caps v16: subharmonic band-level nouns widened to +12 dB; 2026-09-04 caps v15: subharmonic synthesizer nouns 61-67; 2026-09-02 caps v14: subharmonic synthesizer nouns 57-60; 2026-08-24: input-source stepping skips unselectable sources; caps v13: display level bars; caps v12: per-LED PWM brightness ceiling; caps v11: display line alignment and edit markers; caps v10: I2C display component, IR group support, nouns 53-56, commands 0x27-0x2B, directory V19; 2026-07-22: PWM LED and aux PWM binds reject the soft-VCXO reserved slice)*
 
 User-wired push buttons, toggle switches, potentiometers, quadrature rotary
 encoders, plain indicator LEDs, PWM-dimmed LEDs, an IR remote receiver, an
@@ -7877,6 +7877,8 @@ both, as for every text noun. Outside radio builds their action mask and
   (`control_surfaces_apply_display_cfg` / `_page`,
   `control_surfaces_display_flash`, `control_surfaces_get_display_status`)
   are declared in `control_surfaces.h`.
+- `cs_overview.c` / `.h`, `cs_overview_font.h` (caps v31): draws the overview
+  page of a 128x64 OLED into a framebuffer. SDK-free and without state.
 - `vendor/vc_page_cs.c` with `vendor/pages/cs.def`: the `CS` page handlers.
   `CS.BINDING`, `CS.SLOT_NAME`, `CS.IR_CMD`, `CS.MACRO_HEADER`,
   `CS.MACRO_STEP`, `CS.DISPLAY_CONFIG` and `CS.DISPLAY_PAGE` latch single-deep
@@ -8242,7 +8244,7 @@ validity). The status codes are `CS_STATUS_INVALID_MACRO` (0x20) and
 `CS_STATUS_INVALID_STEP` (0x21).
 
 ### I2C display component (caps v10-v13, `CS.DISPLAY_*`)
-*Last updated: 2026-12-24 (`PAGE_VALUE` on a macro page tested on RP2350). Previously 2026-12-23 (`PAGE_VALUE` skips pages that only take SET). Previously 2026-12-21 (24-byte pages with a channel mask and a custom label, automatic titles; caps v27). Previously 2026-12-14 (the signal meter's blocks and number are one group placed by the value alignment, see "Signal meter" below). Previously 2026-12-14 (the signal pages draw a five-block meter; a sixth CGRAM glyph). Previously 2026-12-09 (a Bluetooth volume change pops User Volume through `cs_display_note_remote()`). Previously 2026-12-08 (trigger-only nouns refused as pages, see "Trigger-only nouns" below). Previously 2026-12-08 (text scroll step set by `CsDisplayCfg.scroll_step`, byte 10). Previously 2026-12-08 (two-line now playing pages 92 and 93 on one scroll clock). Previously 2026-12-08 (the `BT_PROGRESS` page shows elapsed and total times). Previously 2026-12-08 (text pages for the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (control plumbing on `CS.DISPLAY_*`; the caps bytes moved to `CS.DISPLAY_CAPS`). Previously 2026-09-05 (CS_DPAGE_BAR added to the directory sanitize mask, so saved level-bar pages survive a boot; 2026-08-24: alignment-aware edit marker placement; caps v13: level bars; caps v11: per-line alignment, edit markers)*
+*Last updated: 2027-01-01 (the overview page, see "Overview page" below). Previously 2026-12-24 (`PAGE_VALUE` on a macro page tested on RP2350). Previously 2026-12-23 (`PAGE_VALUE` skips pages that only take SET). Previously 2026-12-21 (24-byte pages with a channel mask and a custom label, automatic titles; caps v27). Previously 2026-12-14 (the signal meter's blocks and number are one group placed by the value alignment, see "Signal meter" below). Previously 2026-12-14 (the signal pages draw a five-block meter; a sixth CGRAM glyph). Previously 2026-12-09 (a Bluetooth volume change pops User Volume through `cs_display_note_remote()`). Previously 2026-12-08 (trigger-only nouns refused as pages, see "Trigger-only nouns" below). Previously 2026-12-08 (text scroll step set by `CsDisplayCfg.scroll_step`, byte 10). Previously 2026-12-08 (two-line now playing pages 92 and 93 on one scroll clock). Previously 2026-12-08 (the `BT_PROGRESS` page shows elapsed and total times). Previously 2026-12-08 (text pages for the Bluetooth now playing nouns, caps v24). Previously 2026-11-16 (control plumbing on `CS.DISPLAY_*`; the caps bytes moved to `CS.DISPLAY_CAPS`). Previously 2026-09-05 (CS_DPAGE_BAR added to the directory sanitize mask, so saved level-bar pages survive a boot; 2026-08-24: alignment-aware edit marker placement; caps v13: level bars; caps v11: per-line alignment, edit markers)*
 
 Wire detail (every struct, status code, model table and command payload) is in
 `Documentation/Features/control_surfaces_display_spec.md`; this subsection
@@ -8317,7 +8319,8 @@ into 32 bits.
 
 **Content model.** A page is a 24-byte `{noun, index, targets, flags, label}`
 record from the ordinary noun catalog (16 device-global slots), rendered generically
-by the noun's kind and unit, with flags for ACTIVE / LARGE / BAR. A page with
+by the noun's kind and unit, with flags for ACTIVE / LARGE / BAR / OVERVIEW /
+METERS. A page with
 several channels reads the lowest one, and one with none shows `--`. Enum
 nouns with fixed value sets render names from per-noun label tables
 (`disp_enum_label()`: input source, sample rate, crossfeed preset, leveller
@@ -8340,8 +8343,8 @@ volume calls `cs_display_note_remote()` for User Volume, so it pops under
 `CS_DCFG_OVERLAY_ANY` too; that hook leaves an armed edit alone. USB host
 volume still pops only through a configured page. The three display nouns and
 `CS_NOUN_MACRO` never pop as themselves. The first attach on an empty page
-table seeds volume / preset / input source / sample rate and the timing
-defaults, and saves itself like any other live edit.
+table seeds volume (an overview on a 128x64 OLED) / preset / input source /
+sample rate and the timing defaults, and saves itself like any other live edit.
 
 **Level bars (caps v13).** `CS_DPAGE_BAR` plots the value's position within
 the noun's own range (`cs_noun_span()` decodes `min_q`/`max_q`, so no page
@@ -8360,6 +8363,32 @@ merged line nor a bar row takes the configured alignment. `CS_DPAGE_BAR` was
 missing from the stored blob check's accepted flag mask, so since caps
 v13 every saved page carrying a bar was cleared at the next boot. The mask now
 includes it (fixed alongside the first auxiliary output work).
+
+**Overview page (2027-01-01, caps v31).** *Last updated: 2027-01-01 (new)*
+`CS_DPAGE_OVERVIEW` on a User or Master Volume page fills a 128x64 OLED with the
+volume in 26-pixel digits, the sample format and the states that change what is
+heard, and is what such a panel is seeded with; BAR adds the volume as a bar and `CS_DPAGE_METERS` the levels of input
+channels 1 and 2. Content, priorities and layout are in the display spec, s5.5.
+`disp_is_overview()` looks at the item on screen, page or pop-up, so the volume's
+own pop-up draws the same picture. Other models fall through to the plain page.
+
+`cs_overview.c` draws (SDK-free, integer text, glyphs in `cs_overview_font.h`
+from `scripts/gen_overview_font.py`); `control_surfaces_display.c` gathers a
+28-byte `CsOverview` each render pass and compares it with the one on screen.
+A difference draws the picture again in `CS_OVERVIEW_PARTS` ticks. Drawn in one
+go, an earlier version drained an output ring about once a minute on RP2350.
+`s_scr_left` keeps rows from starting until the last part is done, and a render
+pass runs only with no row in flight, so no row mixes two pictures. A hash per
+row, rather than a second buffer, finds the rows that changed. The level bars
+are laid over their rows in `disp_row_step()`. `usb_audio_stream_bits()` keeps
+the depth of the last USB stream, since `usb_input_bit_depth` falls back to 16
+when the stream closes. Without an overview on screen the driver sends word for
+word what it sent before.
+
+Memory (2027-01-01, clean builds): RAM +1,096 B on both platforms. Flash +4,696 B
+(RP2350 radio), +5,008 B (RP2350) and +4,968 B (RP2040 radio). On a Pico 2 with
+an SSD1306 it leaves the lowest output buffer fill as it was (132 to 138 frames
+against 134 to 135). Not yet run on an SH1106 or an RP2040.
 
 **Signal meter (2026-12-14).** `WIFI_RSSI` (96) and `BT_SIGNAL` (103) pages
 show five blocks, a space and the number as one group, `####o -58 dBm`, on

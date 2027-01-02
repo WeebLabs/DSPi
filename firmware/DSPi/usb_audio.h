@@ -36,6 +36,9 @@ extern volatile float global_preamp_linear[NUM_INPUT_CHANNELS];
 // select the number of active input channels. Always 2 on RP2040.
 extern volatile uint8_t usb_input_channels;
 
+// Bits per sample of the open USB stream, else of the last one; 0 before the first.
+uint8_t usb_audio_stream_bits(void);
+
 // Longest gap between audio-carrying host packets since reset_buffer_watermarks(),
 // in microseconds (SYS.USB_AUDIO_STATUS).  Unlike spdif_underruns it is not capped at 50 ms:
 // a host that stops sending without closing the stream shows here.

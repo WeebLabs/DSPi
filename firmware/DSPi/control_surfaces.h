@@ -139,6 +139,9 @@
  * See Documentation/Features/automations_spec.md.
  *
  * Caps v29 appends the tone nouns (111-114: TONE, _BASS, _TREBLE, _TILT), and v30 TONE_MODE (115).
+ *
+ * Caps v31 adds the overview page: CsDisplayPage.flags gains CS_DPAGE_OVERVIEW
+ * and CS_DPAGE_METERS for the two volume nouns.  No structure sizes change.
  */
 
 #ifndef CONTROL_SURFACES_H
@@ -461,6 +464,11 @@ typedef enum {
 #define CS_DPAGE_BAR     0x08       // level bar for the value (continuous nouns
                                     // only); character rows draw it in CGRAM
                                     // cells, graphic panels invert behind text
+#define CS_DPAGE_OVERVIEW 0x10      // User or Master Volume: one screen of volume,
+                                    // format and states on a 128x64 graphic OLED,
+                                    // the plain page on any other (caps v31)
+#define CS_DPAGE_METERS  0x20       // with OVERVIEW: two input level bars
+#define CS_DPAGE_ALL     0x3D
 
 // IR remote control.  One CS_TYPE_IR binding (the receiver) may be live at a
 // time; its remote-button commands live in a separate table of sub-slots so

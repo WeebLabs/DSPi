@@ -229,7 +229,7 @@ static void cs_display_check(void *rec) {
     if (c->cfg.mode > CS_DMODE_CYCLE_ALL) c->cfg.mode = CS_DMODE_FIXED;
     if (c->cfg.home_page >= CS_MAX_DISPLAY_PAGES) c->cfg.home_page = 0;
     for (int p = 0; p < CS_MAX_DISPLAY_PAGES; p++) {
-        if (c->pages[p].flags & ~(uint8_t)(CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR))
+        if (c->pages[p].flags & ~(uint8_t)CS_DPAGE_ALL)
             memset(&c->pages[p], 0, sizeof(CsDisplayPage));
         c->pages[p].label[CS_PAGE_LABEL_LEN - 1] = '\0';
     }
