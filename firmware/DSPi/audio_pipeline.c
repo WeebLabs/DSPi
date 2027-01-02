@@ -1313,6 +1313,46 @@ void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
 // ring dry, and is judged when it ends (see output_rings_pre_give()).
 enum { RINGS_DRY_NONE, RINGS_DRY_OWED, RINGS_DRY_EXCUSED };
 static uint8_t output_rings_dry = RINGS_DRY_NONE;
+static uint32_t output_rings_dry_frames;   // silence this episode has played so far
+static uint32_t output_rings_skipped;      // every skip, excused or not (output_rings_skipped_frames())
+
+// One recovery inside a dry episode. It is an underrun only if a producer owed audio throughout: nothing
+// playing, a mute window, a reset's first block or a closed USB stream excuses all of it (a host stops
+// sending a few ms before it selects alt 0). Flash: an excused episode calls this once.
+static void __noinline rings_dry_note(uint32_t skip, bool fresh) {
+    if (output_rings_dry == RINGS_DRY_NONE) {
+        output_rings_dry = RINGS_DRY_OWED;
+        output_rings_dry_frames = 0;
+    }
+    output_rings_dry_frames += skip;
+    bool owed;
+    if (active_input_source == INPUT_SOURCE_USB)   // a second without packets is a paused host that kept its stream open
+        owed = siggen_running || (usb_audio_alt_set != 0 && output_rings_dry_frames < output_rate_hz);
+    else
+        owed = pipeline_producer_is_streaming();
+    if (fresh || preset_loading || !owed) output_rings_dry = RINGS_DRY_EXCUSED;
+}
+
+// Audio is back. One episode counts once, however many passes the idle pump re-anchored.
+static void __noinline rings_dry_end(void) {
+    bool owed = output_rings_dry == RINGS_DRY_OWED;
+    output_rings_dry = RINGS_DRY_NONE;
+    if (!owed) return;
+    extern volatile int overruns;
+    overruns++;
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled) inst->underrun_frames += output_rings_dry_frames;
+        } else if (output_types[i] == OUTPUT_TYPE_PWM) {
+            audio_pwm_instance_t *inst = pwm_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled) inst->underrun_frames += output_rings_dry_frames;
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled) inst->underrun_frames += output_rings_dry_frames;
+        }
+    }
+}
 
 // Pre-give gate, once per block: (1) underrun recovery, deficit measured
 // against the worst enabled slot, one identical skip everywhere; then
@@ -1398,18 +1438,10 @@ static bool output_rings_pre_give(uint32_t frames) {
 #if PICO_RP2350
         adat_output_on_slot_skip(skip);
 #endif
-        // An episode is an underrun only if a producer owed audio throughout.
-        // Any part in a mute window or a closed USB stream excuses it: a host
-        // stops sending a few ms before it selects alt 0.
-        bool owed = !preset_loading &&
-            (active_input_source != INPUT_SOURCE_USB || usb_audio_alt_set != 0 || siggen_running);
-        if (!owed) output_rings_dry = RINGS_DRY_EXCUSED;
-        else if (output_rings_dry == RINGS_DRY_NONE) output_rings_dry = RINGS_DRY_OWED;
-    } else if (max_deficit == 0 && frames > 0) {
-        // One count per episode, however many passes the idle pump re-anchored.
-        extern volatile int overruns;
-        if (output_rings_dry == RINGS_DRY_OWED) overruns++;
-        output_rings_dry = RINGS_DRY_NONE;
+        output_rings_skipped += skip;
+        if (output_rings_dry != RINGS_DRY_EXCUSED) rings_dry_note(skip, fresh);
+    } else if (max_deficit == 0 && frames > 0 && output_rings_dry != RINGS_DRY_NONE) {
+        rings_dry_end();
     }
 
     // Group admission: every enabled slot ring must fit the whole block.
@@ -1749,12 +1781,8 @@ bool get_slot_consumer_fill_frames(uint slot, uint32_t *frames) {
 }
 
 #if DSPI_RADIO
-// Flash: read by the Bluetooth playout outside the audio path.
-uint32_t slot_skipped_frames(uint slot) {
-    if (output_types[slot] == OUTPUT_TYPE_I2S) return i2s_instance_ptrs[slot] ? i2s_instance_ptrs[slot]->underrun_frames : 0u;
-    if (output_types[slot] == OUTPUT_TYPE_PWM) return pwm_instance_ptrs[slot] ? pwm_instance_ptrs[slot]->underrun_frames : 0u;
-    return spdif_instance_ptrs[slot] ? spdif_instance_ptrs[slot]->underrun_frames : 0u;
-}
+// Flash: read by the wireless playouts outside the audio path.
+uint32_t output_rings_skipped_frames(void) { return output_rings_skipped; }
 #endif
 
 bool RADIO_LOOP_RAM(slot_fill_at_target)(uint slot) {

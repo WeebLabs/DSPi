@@ -269,7 +269,6 @@ void audio_pwm_ring_reset(audio_pwm_instance_t *inst) {
 }
 
 void __not_in_flash_func(audio_pwm_ring_skip)(audio_pwm_instance_t *inst, uint32_t frames) {
-    inst->underrun_frames += frames;
     inst->wr_frames += frames;
     uint32_t target = inst->wr_frames + PICO_AUDIO_PWM_ERASE_AHEAD;
     uint32_t e = inst->erased_frames;

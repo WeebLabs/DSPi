@@ -213,7 +213,7 @@ void audio_pwm_flash_silence(void);
 void audio_pwm_flash_resume(void);
 
 // ---------------------------------------------------------------------------
-// Diagnostics (same units as the siblings: frames of silence exposed by skips)
+// Diagnostics (same units as the siblings: frames of silence played while audio was owed)
 // ---------------------------------------------------------------------------
 
 void audio_pwm_reset_dma_starvations(void);

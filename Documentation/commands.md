@@ -482,7 +482,7 @@ Discovery, identity, the device name, the last result, the bootloader jump, and 
 | 0x41 | `USB_AUDIO_STATUS` | G | none | 16 | - |  | USB audio packets, ring overruns, worst packet gap us, alt, mounted |
 | 0x42 | `BUFFER_STATS` | G | none | 44 | - |  | BufferStatsPacket; each read advances its sequence counter |
 | 0x43 | `PIPELINE_STATS` | G | none | 24 | - |  | Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes |
-| 0x45 | `SPDIF_TX_STATS` | G | none | 24 | - |  | USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3 |
+| 0x45 | `SPDIF_TX_STATS` | G | none | 24 | - |  | USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3 (frames of silence while an input owed audio) |
 | 0x4F | `STATS_RESET` | S | none | - | 1 |  | Bitmask; bit 0 resets buffer watermarks and worst-gap fields |
 | 0x50 | `PIN_STATE` | G | none | 24 | - |  | Pin map generation, GPIO count, claim count, last restore substitutions, GPIO mask |
 | 0x51 | `PIN_CLAIMS` | G | none | var | - |  | Generation, entry count, then one 4-byte claim per pin use, sorted by GPIO |
@@ -574,7 +574,7 @@ Firmware 1.1.7 beta 1 on RP2350 answers `01 01 17 09 01 07 01`. The version is f
 
 `0x44` is retired and answers `VC_ERR_UNKNOWN`. Page revision 2 of `SYS` marks the change.
 
-`SYS.SPDIF_TX_STATS` (24 bytes) is six u32 counters. The first, named `spdif_underruns` in the firmware, counts USB audio packet gaps longer than 2 ms and shorter than 50 ms (not counted during a preset load), the gaps that would starve the outputs. It does not measure the S/PDIF transmitters. Then come total output DMA starvations and the starvations of slots 0, 1, 2 and 3. Slots 2 and 3 read 0 on RP2040.
+`SYS.SPDIF_TX_STATS` (24 bytes) is six u32 counters. The first, named `spdif_underruns` in the firmware, counts USB audio packet gaps longer than 2 ms and shorter than 50 ms (not counted during a preset load), the gaps that would starve the outputs. It does not measure the S/PDIF transmitters. Then come total output DMA starvations and the starvations of slots 0, 1, 2 and 3, in frames of silence. They rise when an underrun ends and stay still while nothing plays. Slots 2 and 3 read 0 on RP2040.
 
 `SYS.BUFFER_STATS` (44 bytes) is the per-slot ring fill picture. Each read advances its sequence counter, so it is the one read with a visible counter of its own.
 

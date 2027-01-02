@@ -82,7 +82,7 @@ typedef struct audio_i2s_instance {
     volatile uint32_t wr_frames;        // frames of real audio written
     uint32_t erased_frames;             // silence stamped through this total
     uint32_t pad_tail_frames;           // pad frames contiguous below erased_frames (capped)
-    volatile uint32_t underrun_frames;  // silence frames exposed to the wire
+    volatile uint32_t underrun_frames;  // silence frames played while audio was owed; the caller counts them
     volatile uint32_t drop_frames;      // producer frames dropped on ring-full
 
     // Consumed-side unwrap state (mutated only in the consumed getter).

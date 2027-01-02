@@ -199,7 +199,7 @@ static uint8_t    s_cfg;
 static bool       s_le_on;    // BLE control (RADIO.CTRL_CONFIG): holds the lease without the sink
 static uint16_t   s_starts;   // stream starts already followed
 static uint16_t   s_auto_seen;   // stream starts auto_switch() already saw
-static uint32_t   s_skip_seen;   // slot 0's skipped frames as skip_trueup() last saw them
+static uint32_t   s_skip_seen;   // the outputs' skipped frames as skip_trueup() last saw them
 static int32_t    s_ahead;       // samples pull_gap() dropped that no skip has matched yet
 static bool       s_armed;       // a lock handshake finished on this stream: only then is a stop or skip owed
 static uint8_t    s_settle;      // after bt_audio_flash_restart(): 1 waits for a packet, 2 times the settle, 3 settled
@@ -690,7 +690,7 @@ static uint32_t frames_us(uint32_t frames) {
 // (audio_pipeline.c output_rings_pre_give()). That time is the playout's to drop, less what pull_gap()
 // dropped on its estimate, which waits for the skip; the difference moves the playout, either way.
 static void skip_trueup(BtSel *s) {
-    uint32_t c = slot_skipped_frames(0);
+    uint32_t c = output_rings_skipped_frames();
     if (c == s_skip_seen) return;
     int32_t skip = (int32_t)(c - s_skip_seen), ahead = s_ahead, d = skip - ahead;
     s_skip_seen = c;
@@ -729,7 +729,7 @@ void bt_audio_prefill_begin(void) {
 void bt_audio_prefill_end(void) {
     BtSel *s = s_sel;
     if (!s) return;
-    s_skip_seen = slot_skipped_frames(0);   // the outputs were stopped: nothing skipped is owed
+    s_skip_seen = output_rings_skipped_frames();   // the outputs were stopped: nothing skipped is owed
     s_ahead = 0;
     s_armed = s->play.state == BT_PLAY_RUN || s->play.state == BT_PLAY_UNDER;
     if (s->gap_us) return;
@@ -1438,7 +1438,7 @@ void bt_audio_select(void) {
     bt_play_init(&s->play, (uint8_t *)s + BT_SEL_RING_OFF, BT_SEL_END - BT_SEL_RING_OFF);
     s->win_us = time_us_32();
     gap_limit(s);
-    s_skip_seen = slot_skipped_frames(0);
+    s_skip_seen = output_rings_skipped_frames();
     s_ahead = 0;
     s_armed = false;
     s_settle = 0;

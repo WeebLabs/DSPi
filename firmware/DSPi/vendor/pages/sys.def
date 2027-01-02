@@ -37,7 +37,7 @@ VC_CMD(0x42, BUFFER_STATS, sys_buffer_stats_get, VC_NONE,
 VC_CMD(0x43, PIPELINE_STATS, sys_pipeline_stats_get, VC_NONE,
        NONE, 24, 0, 0, 0, REC_NO_SET, 0, "Output ring underruns, drops, min prewrite, input gap us, background over budget, PWM late writes")
 VC_CMD(0x45, SPDIF_TX_STATS, sys_spdif_tx_stats_get, VC_NONE,
-       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3")
+       NONE, 24, 0, 0, 0, REC_NO_SET, 0, "USB audio packet gaps of 2 to 50 ms, total output DMA starvations, starvations of instances 0-3 (frames of silence while an input owed audio)")
 VC_CMD(0x4F, STATS_RESET, VC_NONE, sys_stats_reset_set,
        NONE, 0, 1, 1, 0, REC_NONE, 0, "Bitmask; bit 0 resets buffer watermarks and worst-gap fields")
 

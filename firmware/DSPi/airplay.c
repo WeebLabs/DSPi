@@ -94,7 +94,7 @@ static uint32_t   s_live_us;      // last full pass that saw a session: the retu
 static ApDoor     s_door;
 static char       s_name[32];     // the instance name mDNS advertises, until it commits a rename
 static uint16_t   s_latency_ms;   // fixed latency of the next stream, 0 for the ring's default
-static uint32_t   s_skip_seen;    // slot 0's skipped frames after the last write
+static uint32_t   s_skip_seen;    // the outputs' skipped frames after the last write
 static uint8_t   *s_lent;         // codec_dec, held from select to deselect; NULL: the arena-only ring
 volatile bool     wifi_input_live;
 
@@ -516,7 +516,7 @@ void airplay_select(void) {
 #endif
     ap_play_init(play(), time_us_32());
     s_sel = true;
-    s_skip_seen = slot_skipped_frames(0);
+    s_skip_seen = output_rings_skipped_frames();
     wireless_wake();   // the lease and the advertisement follow on the next pass
 }
 
@@ -547,7 +547,7 @@ void airplay_prefill_begin(void) {
 }
 
 void airplay_prefill_end(void) {
-    s_skip_seen = slot_skipped_frames(0);   // the outputs were stopped: nothing skipped is owed
+    s_skip_seen = output_rings_skipped_frames();   // the outputs were stopped: nothing skipped is owed
     if (s_ap) ap_play_resync(play());
 }
 
@@ -584,8 +584,8 @@ void RADIO_HOT_RAM(airplay_deliver)(void) {
     }
     process_input_block(n);
     // Re-anchors since the last write (the idle pump's and this write's) put this pull's frames late by
-    // the dry spell before them. A restart that reset the count is no skip.
-    uint32_t sk = slot_skipped_frames(0);
+    // the dry spell before them.
+    uint32_t sk = output_rings_skipped_frames();
     int32_t dsk = (int32_t)(sk - s_skip_seen);
     s_skip_seen = sk;
     ap_play_skipped(p, dsk > 0 ? (uint32_t)dsk : 0u);

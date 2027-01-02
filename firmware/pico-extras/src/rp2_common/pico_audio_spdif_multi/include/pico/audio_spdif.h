@@ -88,7 +88,7 @@ typedef struct audio_spdif_instance {
     uint32_t *ring;                     // slot ring base (caller-owned words)
     volatile uint32_t wr_frames;        // frames of real audio written
     uint32_t erased_frames;             // silence stamped through this total
-    volatile uint32_t underrun_frames;  // silence frames exposed to the wire
+    volatile uint32_t underrun_frames;  // silence frames played while audio was owed; the caller counts them
     volatile uint32_t drop_frames;      // producer frames dropped on ring-full
 
     // Consumed-side unwrap state; mutated only by the
@@ -213,7 +213,8 @@ void audio_spdif_ring_reset(audio_spdif_instance_t *inst);
 
 /** \brief Group re-anchor primitive: advance the write position by
  * `frames` without writing audio (the skipped region already carries
- * erase-ahead silence). Counted in underrun_frames. The caller applies
+ * erase-ahead silence). Not counted in underrun_frames: only the
+ * caller knows whether audio was owed. The caller applies
  * the SAME skip to every enabled slot so inter-slot alignment holds.
  */
 void audio_spdif_ring_skip(audio_spdif_instance_t *inst, uint32_t frames);

@@ -239,7 +239,6 @@ void audio_spdif_ring_reset(audio_spdif_instance_t *inst) {
 
 SPDIF_TIME_CRITICAL
 void audio_spdif_ring_skip(audio_spdif_instance_t *inst, uint32_t frames) {
-    inst->underrun_frames += frames;
     inst->wr_frames += frames;
     // Restamp silence through the new margin: the reader immediately
     // traverses the skipped span, which beyond the old erase-ahead may
@@ -660,7 +659,7 @@ void audio_spdif_enable_sync(audio_spdif_instance_t *instances[], uint count) {
 
 // ---------------------------------------------------------------------------
 // Starvation / diagnostics API (unit change: counts are now FRAMES of
-// silence exposed to the wire, not silence-buffer DMA starts)
+// silence played while audio was owed, added by the caller of ring_skip())
 // ---------------------------------------------------------------------------
 
 void audio_spdif_reset_dma_starvations(void) {

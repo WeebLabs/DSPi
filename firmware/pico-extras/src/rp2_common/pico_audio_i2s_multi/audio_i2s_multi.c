@@ -286,7 +286,6 @@ void audio_i2s_ring_reset(audio_i2s_instance_t *inst) {
 
 I2S_TIME_CRITICAL
 void audio_i2s_ring_skip(audio_i2s_instance_t *inst, uint32_t frames) {
-    inst->underrun_frames += frames;
     inst->wr_frames += frames;
     // Restamp silence through the new margin (see the S/PDIF twin).
     uint32_t target = inst->wr_frames + PICO_AUDIO_I2S_ERASE_AHEAD;
@@ -945,8 +944,8 @@ void audio_i2s_enable_sync(audio_i2s_instance_t *instances[], uint count) {
     restore_interrupts(save);
 }
 
-// Starvation counters are FRAMES of silence exposed to the wire (ring
-// underrun accounting, always on).
+// Starvation counters are FRAMES of silence played while audio was owed,
+// added by the caller of ring_skip().
 void audio_i2s_reset_dma_starvations(void) {
     for (uint i = 0; i < i2s_instance_count; i++) {
         i2s_instances[i]->underrun_frames = 0;

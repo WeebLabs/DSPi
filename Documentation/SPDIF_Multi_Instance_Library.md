@@ -165,7 +165,7 @@ typedef struct audio_spdif_instance {
     uint32_t *ring;                     // slot ring base (caller-owned words)
     volatile uint32_t wr_frames;        // frames of real audio written
     uint32_t erased_frames;             // silence stamped through this total
-    volatile uint32_t underrun_frames;  // silence frames exposed to the wire
+    volatile uint32_t underrun_frames;  // silence frames played while audio was owed; the caller counts them
     volatile uint32_t drop_frames;      // producer frames dropped on ring-full
 
     // Consumed-side unwrap state
@@ -191,7 +191,7 @@ typedef struct audio_spdif_instance {
 | `ring` | Ring base taken from `config->ring_base`. NULL after teardown, which callers use as "not set up". |
 | `wr_frames` | Frames of audio written since the last ring reset, including frames advanced by `audio_spdif_ring_skip()`. |
 | `erased_frames` | Absolute frame position up to which silence has been stamped. |
-| `underrun_frames` | Frames advanced by `audio_spdif_ring_skip()`. Reported by the starvation getters. |
+| `underrun_frames` | Frames of silence played while audio was owed. The library only clears it. The caller adds to it, because only the caller knows whether a source was playing. Reported by the starvation getters. |
 | `drop_frames` | Frames rejected by the writer because the block did not fit. |
 | `consumed_words`, `consumed_frames` | Monotonic DMA consumption since the last ring reset. Fill and deficit arithmetic must use `consumed_frames`, because `consumed_words` wraps four times sooner. |
 | `snap_produced_frames`, `snap_consumed_frames` | Produced and consumed totals latched together at the end of each block write. They are sampled at a constant production phase, which is what DSPi's clock servo observes. |
@@ -331,7 +331,7 @@ Re-anchors all accounting at ring position 0 and restarts IEC block framing from
 void audio_spdif_ring_skip(audio_spdif_instance_t *inst, uint32_t frames);
 ```
 
-The group re-anchor primitive. It advances the write position by `frames` without writing audio, counts them in `underrun_frames`, and restamps silence through the new margin. The skipped region already holds silence or is restamped, so the reader plays silence across it. To keep instances aligned, the caller applies the same skip to every enabled instance.
+The group re-anchor primitive. It advances the write position by `frames` without writing audio and restamps silence through the new margin. The skipped region already holds silence or is restamped, so the reader plays silence across it. To keep instances aligned, the caller applies the same skip to every enabled instance.
 
 #### `audio_spdif_ring_silence_pump`
 
@@ -549,7 +549,7 @@ The ring has three regions ahead of the reader. Real audio runs up to `wr_frames
 
 **Producer stops.** The caller runs `audio_spdif_ring_silence_pump()` so the silence region keeps growing to a full ring ahead of the reader. Stale content from an earlier lap would not only replay old audio but also break IEC block framing, because 1024 is not a multiple of 192. Each replayed lap would sit 64 frames out of block step and could make receivers unlock.
 
-**Reader overtakes writer.** When production resumes, consumed frames exceed `wr_frames` by some deficit. The caller measures the worst deficit across all enabled instances and calls `audio_spdif_ring_skip()` with the same length on every one. Each write position jumps past the silence the reader played, plus a cushion, and every instance moves by the same amount. The skipped frames are counted in `underrun_frames`.
+**Reader overtakes writer.** When production resumes, consumed frames exceed `wr_frames` by some deficit. The caller measures the worst deficit across all enabled instances and calls `audio_spdif_ring_skip()` with the same length on every one. Each write position jumps past the silence the reader played, plus a cushion, and every instance moves by the same amount. The caller adds the skipped frames to `underrun_frames` if a source owed audio (DSPi does this when the dry spell ends).
 
 **Ring full.** The writer refuses any block that does not fit entirely and counts it in `drop_frames`. Callers that pre-check every instance, as DSPi does, never reach this case.
 
@@ -650,7 +650,7 @@ The writer, skip, silence pump and the consumed and fill readers are marked `SPD
 
 ### Clicks or silence gaps
 
-1. Read the starvation counters. They are in frames, and each underrun adds the full re-anchor length.
+1. Read the starvation counters. They are in frames. Each underrun adds its full re-anchor length when it ends, and an idle source adds nothing.
 2. Check the producer completes every block within its period, and that main-loop waits longer than a ring lap (21.3 ms at 48 kHz, 10.7 ms at 96 kHz) keep a silence pump running from a timer.
 
 ### Receiver loses lock after a stall

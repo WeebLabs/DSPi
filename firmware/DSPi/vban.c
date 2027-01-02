@@ -153,7 +153,7 @@ void vban_select(void) {
     v->map = b->map;
     v->lat_ms = airplay_latency_ms();
     vb_start(v, time_us_32());
-    b->skip_seen = slot_skipped_frames(0);
+    b->skip_seen = output_rings_skipped_frames();
     s_f |= VF_SEL;
     wireless_wake();   // the large-frame buffer is lent on a full pass
 }
@@ -186,7 +186,7 @@ void vban_prefill_begin(void) {
 
 void vban_prefill_end(void) {
     if (!(s_f & VF_SEL)) return;
-    blk()->skip_seen = slot_skipped_frames(0);   // the outputs were stopped: nothing skipped is owed
+    blk()->skip_seen = output_rings_skipped_frames();   // the outputs were stopped: nothing skipped is owed
     vb_resync(core());
 }
 
@@ -217,7 +217,7 @@ void vban_deliver(void) {
         buf_r[i] = (float)pcm[i][1] * (1.0f / 32768.0f) * global_preamp_linear[1];
     }
     process_input_block(n);
-    uint32_t sk = slot_skipped_frames(0);
+    uint32_t sk = output_rings_skipped_frames();
     int32_t dsk = (int32_t)(sk - b->skip_seen);
     b->skip_seen = sk;
     vb_skipped(v, dsk > 0 ? (uint32_t)dsk : 0u);
