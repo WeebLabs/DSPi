@@ -60,6 +60,7 @@
 #define TCP_TICK_LATE_US    10000u    // past this a busy pass serves TCP timers too
 #define LED_AFTER_US        40u       // a pass that has run this long leaves a blink for a later one
 #define LED_DEFER_MAX_US    100000u   // ...but never for longer than this
+#define WEB_PACE_US         10000u    // web files while a phone plays to us: two segments this often, a page in about 3 s; requests: one
 #define COEX_RETRY_US       1000000u  // a failed btc_mode write is tried again this much later
 
 // Settings writes waiting for the main loop (wireless_store_take / _write).
@@ -101,6 +102,11 @@ static uint32_t  s_tcp_tick;
 #else
 #define TCP_OPEN()   false   // no TCP user built: never open, due or owed
 #define TCP_TICK(t)  ((void)0)
+#endif
+#if defined(DSPI_RADIO_WEB)
+static bool      s_web_open;          // a web console connection may exist: its timers and output are asked for
+#else
+#define s_web_open false
 #endif
 static bool      s_rx_follow;         // a frame other than running media was handed up last pass: run the full path
 uint32_t         wireless_due_us;
@@ -494,6 +500,9 @@ void wireless_init(void) {
 #if defined(DSPI_RADIO_TCP)
     net_tcp_init(&s_tcp, &s_radio.net);
 #endif
+#if defined(DSPI_RADIO_WEB)
+    ctrl_radio_web_init(&s_radio);
+#endif
 #ifdef DSPI_RADIO_BENCH
     tcp_echo_listen();
     s_radio.net.on_big_udp = wireless_big_sink_udp;
@@ -546,6 +555,9 @@ void wireless_restart(bool verify) {
     net_mdns_radio_reset(&s_mdns);
 #if defined(DSPI_RADIO_TCP)
     net_tcp_drop(&s_tcp);
+#endif
+#if defined(DSPI_RADIO_WEB)
+    web_srv_drop(ctrl_radio_web());
 #endif
     ctrl_radio_drop_holder(CW_TE_RESTART);
     radio_boot_restart(&s_radio, verify);
@@ -646,6 +658,26 @@ static void tcp_timers(uint32_t t0, bool busy) {
 static inline uint32_t tcp_next(uint32_t now) { return now; }   // only behind TCP_OPEN()
 static inline bool tcp_due(uint32_t now) { (void)now; return false; }
 #define tcp_timers(t0, busy) ((void)0)
+#endif
+
+#if defined(DSPI_RADIO_WEB)
+// When the web console's connections next need a pass ("Web console server"); link or address loss ends them at once.
+static RADIO_COLD uint32_t web_next(uint32_t now) {
+    if (!s_radio.net.ip || !s_radio.net.link) return now;
+    return web_srv_next_us(ctrl_radio_web(), now);
+}
+static RADIO_COLD bool web_due(uint32_t now) { return web_next(now) == now; }
+// One control request or one segment. True when it did either, which ends the pass.
+static RADIO_COLD bool web_pass(uint32_t t0) {
+    // Music first: at full speed a page load takes all the air Bluetooth needs.
+    web_srv_pace(ctrl_radio_web(), bt_audio_streaming() ? WEB_PACE_US : 0u);
+    bool did = ctrl_radio_web_step(&s_radio, t0) || web_srv_poll(ctrl_radio_web(), &s_radio.svc, t0);
+    s_web_open = web_srv_open(ctrl_radio_web());
+    return did;
+}
+#else
+static inline uint32_t web_next(uint32_t now) { return now; }   // only behind s_web_open
+static inline bool web_due(uint32_t now) { (void)now; return false; }
 #endif
 
 #ifdef DSPI_RADIO_BENCH
@@ -783,8 +815,11 @@ static RADIO_COLD bool pre_pass(uint32_t t0) {
         // their worst cases (current_architecture.md "TCP (AirPlay stage 1)").
         uint16_t segs = s_tcp.st.segs_out;
         net_tcp_poll(&s_tcp, &s_radio.net, &s_radio.svc, t0);
-        return s_tcp.st.segs_out != segs;
+        if (s_tcp.st.segs_out != segs) return true;
     }
+#endif
+#if defined(DSPI_RADIO_WEB)
+    if (s_radio.state == RADIO_STATE_UP && s_web_open && web_due(t0)) return web_pass(t0);
 #endif
     return false;
 }
@@ -813,6 +848,10 @@ static inline void next_due(void) {
     uint32_t now = time_us_32(), d = radio_boot_poll_due(&s_radio, now, IDLE_HK_US);
     if (TCP_OPEN()) {
         uint32_t t = tcp_next(now);
+        if ((int32_t)(t - d) < 0) d = t;
+    }
+    if (s_web_open) {
+        uint32_t t = web_next(now);
         if ((int32_t)(t - d) < 0) d = t;
     }
     // An AirPlay timer already due is the job's, which pulls the poll in when it finishes.
@@ -874,6 +913,9 @@ static RADIO_COLD void tail_pass(uint32_t t0, uint32_t xfers, uint8_t what, cons
 #endif
         BTP(btp_mark(BTP_P_BENCH);)
         name_follow();
+#if defined(DSPI_RADIO_WEB)
+        s_web_open = web_srv_open(ctrl_radio_web());   // a frame just taken brings a full pass
+#endif
     }
     if (all || (what & TAIL_CTRL)) {
         again = ctrl_radio_poll(&s_radio);
@@ -966,7 +1008,7 @@ static void RADIO_HOT_RAM(poll_body)(void) {
     BTP(btp_mark(BTP_P_BENCH);)
     bool up = s_radio.state == RADIO_STATE_UP;
     // TCP due: owed output goes out in pre_pass(), timers and link loss in the tail.
-    bool hk = !up || pre_due(t0) || (TCP_OPEN() && tcp_due(t0));
+    bool hk = !up || pre_due(t0) || (TCP_OPEN() && tcp_due(t0)) || (s_web_open && web_due(t0));
     if (hk && pre_pass(t0)) {
         BTP(btp_mark(BTP_P_PRE);)
         pass_end(t0, time_us_32() - t0, PASS_SNAP);

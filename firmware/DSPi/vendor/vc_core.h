@@ -54,6 +54,9 @@ typedef enum {
 #else
 #define VC_F_WIRED_ONLY    0u
 #endif
+// Enforced, goes with VC_F_SET_USB_ONLY: the SET is accepted over Wi-Fi as well. Never on a command that can cut the
+// link or lock the owner out. Still refused over BLE, whose link shares the Bluetooth controller these settings change.
+#define VC_F_SET_UDP       0x0100u
 
 typedef struct {
     CtrlSource     src;       // transport of this request

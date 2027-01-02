@@ -213,6 +213,11 @@ void ctrl_wire_drop_xport(CtrlWire *w, const CtrlWireOps *ops, bool ble, uint8_t
     if (w->has_peer && ctrl_wire_addr_ble(&w->peer) == ble) holder_drop(w, ops, why);
 }
 
+void ctrl_wire_drop_addr(CtrlWire *w, const CtrlWireOps *ops, const CtrlAddr *a, uint8_t why) {
+    if (w->taken_owed && w->taken_to.ip == a->ip && w->taken_to.port == a->port) w->taken_owed = false;
+    if (w->has_peer && w->peer.ip == a->ip && w->peer.port == a->port) holder_drop(w, ops, why);
+}
+
 static RADIO_COLD void holder_lapse(CtrlWire *w, const CtrlWireOps *ops) {
     holder_drop(w, ops, CW_TE_LAPSE);
     w->hst.lapses++;
@@ -324,15 +329,7 @@ static RADIO_COLD bool holder_slow(CtrlWire *w, const CtrlWireOps *ops, void *ct
     return false;
 }
 
-static RADIO_COLD void do_discover(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from,
-                                   const Req *q) {
-    uint16_t cap;
-    uint8_t *buf = ops->tx_buf(ctx, &cap);
-    if (!buf || cap < CTRL_WIRE_REPLY_HDR + CTRL_WIRE_DISCOVER_LEN) {
-        w->st.tx_lost++;
-        return;
-    }
-    uint8_t *p = buf + CTRL_WIRE_REPLY_HDR;
+void ctrl_wire_discover(const CtrlWire *w, const CtrlWireOps *ops, void *ctx, uint8_t p[CTRL_WIRE_DISCOVER_LEN]) {
     ops->discover(p);
     p[0] = CTRL_WIRE_VERSION;
     // Bit 0 token required (clear in open mode; only answered while on), bit 1 one is provisioned.
@@ -346,6 +343,17 @@ static RADIO_COLD void do_discover(CtrlWire *w, const CtrlWireOps *ops, void *ct
         memcpy(h + 1, w->holder_id, CTRL_WIRE_ID_LEN);
         memcpy(h + 1 + CTRL_WIRE_ID_LEN, w->holder_name, CTRL_WIRE_NAME_LEN);
     }
+}
+
+static RADIO_COLD void do_discover(CtrlWire *w, const CtrlWireOps *ops, void *ctx, const CtrlAddr *from,
+                                   const Req *q) {
+    uint16_t cap;
+    uint8_t *buf = ops->tx_buf(ctx, &cap);
+    if (!buf || cap < CTRL_WIRE_REPLY_HDR + CTRL_WIRE_DISCOVER_LEN) {
+        w->st.tx_lost++;
+        return;
+    }
+    ctrl_wire_discover(w, ops, ctx, buf + CTRL_WIRE_REPLY_HDR);
     if (send_reply(w, ops, ctx, from, buf, q->type, q->seq, ST_OK, CTRL_WIRE_DISCOVER_LEN)) w->st.discovers++;
 }
 

@@ -128,25 +128,31 @@ ParamSource vc_param_src(CtrlSource src) {
     }
 }
 
+// Whether a control source may send a command with these VC_F_* flags (tools/vc_gate_test).
+static bool vc_source_allowed(CtrlSource src, bool is_get, uint16_t flags) {
+    if (src == CTRL_SOURCE_USB) return true;
+#ifdef DSPI_RADIO
+    // Over the air a USB-only bulk command is left to vc_bulk_ext_check(), which admits
+    // only STORE.ALL_PARAMS_CHUNK.
+    bool air = ctrl_source_wireless(src);
+    if ((flags & VC_F_USB_ONLY) && !(air && (flags & VC_F_BULK))) return false;
+    if (air && !is_get && (flags & VC_F_WIRED_ONLY)) return false;
+    if (src == CTRL_SOURCE_UDP && !is_get && (flags & VC_F_SET_UDP)) return true;
+#else
+    if (flags & VC_F_USB_ONLY) return false;
+#endif
+    // The front panel passes: only USB may bind or fire what sends these (cs_noun_usb_only()).
+    if (!is_get && (flags & VC_F_SET_USB_ONLY) && src != CTRL_SOURCE_GPIO) return false;
+    return true;
+}
+
 VcResult vc_check(CtrlSource src, bool is_get, uint8_t page, uint8_t cmd,
                   uint16_t addr, uint16_t in_len, const VcCmd **entry) {
     const VcCmd *e = vc_find_cmd(vc_find_page(page), cmd);
     if (!e) return VC_ERR_UNKNOWN;
     if (!(is_get ? e->get : e->set)) return VC_ERR_DIRECTION;
 
-    if (src != CTRL_SOURCE_USB) {
-#ifdef DSPI_RADIO
-        // Over the air a USB-only bulk command is left to vc_bulk_ext_check(), which admits
-        // only STORE.ALL_PARAMS_CHUNK.
-        bool air = ctrl_source_wireless(src);
-        if ((e->flags & VC_F_USB_ONLY) && !(air && (e->flags & VC_F_BULK))) return VC_ERR_BLOCKED;
-        if (air && !is_get && (e->flags & VC_F_WIRED_ONLY)) return VC_ERR_BLOCKED;
-#else
-        if (e->flags & VC_F_USB_ONLY) return VC_ERR_BLOCKED;
-#endif
-        // The front panel passes: only USB may bind or fire what sends these (cs_noun_usb_only()).
-        if (!is_get && (e->flags & VC_F_SET_USB_ONLY) && src != CTRL_SOURCE_GPIO) return VC_ERR_BLOCKED;
-    }
+    if (!vc_source_allowed(src, is_get, e->flags)) return VC_ERR_BLOCKED;
     VcResult r = vc_bulk_ext_check(src, (uint16_t)((page << 8) | cmd), e);
     if (r != VC_OK) return r;
 

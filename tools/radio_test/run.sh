@@ -27,7 +27,7 @@ CRYPTO=("$RADIO/ap_rsa.c" "$RADIO/ap_sha1.c" "$RADIO/ap_aes.c")
 KEY="${DSPI_AIRPLAY_KEY:-$RADIO/airplay_key.pem}"
 
 echo "== compile check: firmware sources, -std=c11 -pedantic-errors, bench and non-bench"
-for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/ap_recv.c" "$RADIO/ap_door.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c" "$RADIO/vban_recv.c"; do
+for f in "${SRCS[@]}" "${CRYPTO[@]}" "$RADIO/web_srv.c" "$RADIO/ap_recv.c" "$RADIO/ap_door.c" "$RADIO/ap_play.c" "$RADIO/alac_dec.c" "$RADIO/vban_recv.c"; do
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -c "$f" -o "$WORK/$(basename "$f" .c).o"
     cc -std=c11 -Wall -Wextra -Werror -pedantic-errors -O2 -DDSPI_MDNS_RAOP -DDSPI_RADIO_BENCH -c "$f" -o "$WORK/$(basename "$f" .c).b.o"
 done
@@ -64,6 +64,9 @@ echo "== wifi_join_test";   "$WORK/wifi_join_test" || status=1
 echo "== wifi_scan_test";   "$WORK/wifi_scan_test" || status=1
 echo "== net_ip_test (fuzz: one million frames)"; "$WORK/net_ip_test" 1000000 || status=1
 echo "== net_tcp_test (fuzz: 300000 segments)"; "$WORK/net_tcp_test" 300000 || status=1
+echo "== web_srv_test (fuzz: 100000 rounds)"
+cc "${CFLAGS[@]}" -o "$WORK/web_srv_test" "$HERE/web_srv_test.c" "$HERE/fake_radio.c" "${SRCS[@]}" "$RADIO/web_srv.c" "$RADIO/ap_sha1.c"
+"$WORK/web_srv_test" 100000 || status=1
 echo "== net_dhcp_test";    "$WORK/net_dhcp_test" || status=1
 echo "== net_mdns_test (fuzz: 200000 packets)"; "$WORK/net_mdns_test" 200000 || status=1
 echo "== ctrl_wire_test (fuzz: 200000 datagrams)"; "$WORK/ctrl_wire_test" 200000 || status=1
